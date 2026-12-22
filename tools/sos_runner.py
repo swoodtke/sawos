@@ -3773,7 +3773,8 @@ def _builder_only(case):
             raise ToolError(f"case {case['name']!r} states {keys} in its "
                             "`limits`, which only the image builder builds "
                             "(unset SOS_IMAGE_BUILDER=python)")
-    for key in ("limits", "slab_block", "psram", "flash_switch", "board"):
+    for key in ("limits", "slab_block", "psram", "flash_switch", "board",
+                "asm_set"):
         if case.get(key):
             raise ToolError(f"case {case['name']!r} has `{key}`, which only "
                             "the image builder builds (unset "
@@ -3951,6 +3952,11 @@ def expectations(arch):
         "segments_meet_at": f"0x{meet_at:0{width}x}",
         # The device window's base, which `payload_devices_meet.S` declares.
         "device_grant_base": f"0x{arch.get('device_base', 0):0{width}x}",
+        # The page after it, and the length of two pages, which
+        # `payload_device_grant.S` declares for a window of one.
+        "device_grant_next":
+            f"0x{arch.get('device_base', 0) + 0x1000:0{width}x}",
+        "two_pages": f"0x{0x2000:0{width}x}",
         "entry": f"0x{arch['root_entry']:0{width}x}",
         # A pool's numbers as `Pool.available` reports them, in decimal: the
         # granularity set (one bit, the grain) and a fresh pool's bytes.
@@ -17558,14 +17564,19 @@ TEST_CASES = [
         # carry the connection's own outlet; a take makes room and the kernel
         # re-reads the record. The caller is blocked, so nothing faults: the
         # slot arrives empty, the outlet stays in the caller's table, and the
-        # connection frees once the ends are dropped.
+        # connection frees once the ends are dropped. Three more calls are
+        # rewritten the same way to carry a handle without `Transfer`, a
+        # System and a Process, and each arrives without it.
         "name": "pipe_parked_rewrite",
         "src": os.path.join(KERNEL_DIR, "main.saw"),
         "root_pkg": PIPE_PARKED_REWRITE_PKG,
-        "expect_out": ["{banner}",
-                       "SOS parkedrewrite: the call is parked",
-                       "SOS parkedrewrite: the record names the outlet",
-                       "SOS parkedrewrite: the message arrived without it",
+        "expect_out": ["{banner}", *(
+            line for what in ("its own outlet", "a handle without Transfer",
+                              "a System", "a Process")
+            for line in (f"SOS parkedrewrite: the call is parked, its record "
+                         f"names {what}\n",
+                         f"SOS parkedrewrite: the message arrived without "
+                         f"{what}\n")),
                        "SOS parkedrewrite: the connection was freed"],
         "expect_clean_exit": True,
     },
@@ -30838,6 +30849,753 @@ def _dczid_mutants(cases):
 
 TEST_CASES += _dczid_mutants(TEST_CASES)
 
+# =============================================================================
+# The kernel's refusals: a case for each check and a kernel without it
+# =============================================================================
+
+REFUSALS_ROOT_PKG = os.path.join(TESTS_DIR, "refusals-root")
+CHILD_REFUSALS_PKG = os.path.join(TESTS_DIR, "child-refusals")
+CHILD_IMAGE_REFUSED_PKG = os.path.join(TESTS_DIR, "child-image-refused")
+
+# The profiles a kernel mutant below is compiled and booted on. The flat
+# profile has the same `kcore` and boots none of them, so it compiles none.
+_REFUSAL_MUTANT_ARCHES = ["riscv32", "arm64"]
+
+
+def _lacks(right, obj="obj"):
+    """The kernel's test for a missing right."""
+    return f"if not {obj}.allows({right}) {{"
+
+
+def _no_right(right, obj="obj"):
+    """The edit that takes the one test for `right` out of `dispatch.saw`."""
+    return ("dispatch.saw", _lacks(right, obj), "if false {")
+
+
+def _no_right_at(before, right, after=""):
+    """`_no_right` for a right that several ops ask for: the test between
+    the text `before` and `after`."""
+    return ("dispatch.saw", before + _lacks(right) + after,
+            before + "if false {" + after)
+
+
+# What an edit has an op do where the kernel ends its caller.
+_OK = "return op_status(SosStatus.Ok)"
+
+
+def _any_op(enum):
+    """The edit that has an op number `enum` does not name answer `Ok`."""
+    old = (f"guard let op = {enum}.from(raw: raw_op) else {{ "
+           "fault_process(p, FaultReason.BadOp) }")
+    return ("dispatch.saw", old,
+            old.replace("fault_process(p, FaultReason.BadOp)", _OK))
+
+
+def _answers(old, fault="fault_process(p, error)"):
+    """The edit that has the op answer `Ok` where the text `old` ends the
+    caller with `fault`: for a check whose place the op cannot go on past,
+    having no span to copy through, or an object it would break."""
+    return ("dispatch.saw", old, old.replace(fault, _OK))
+
+
+def _door(call):
+    """The edit that has the op answer `Ok` where the copy door refuses the
+    buffer of the arguments `call`."""
+    return _answers(f"{call}) catch {{\n        fault_process(p, error)")
+
+
+def _never(test, new="if false {"):
+    """The edit that makes the text `test`, an `if` of `dispatch.saw` up to
+    its brace, false."""
+    return ("dispatch.saw", test, new)
+
+
+def _waits_on_event(kind):
+    """The edit that attaches the first Event in place of a handle of `kind`,
+    which is not waitable."""
+    return ("dispatch.saw",
+            f"case {kind} -> fault_process(p, FaultReason.NotWaitable),",
+            f"case {kind} -> Waitable(kind: WaitableKind.Event, slot: 0),")
+
+
+class _Fault(str):
+    """What a later check ends a row's caller with, in place of an answer."""
+
+
+_DENIED = "access denied"
+_BAD_OP = "bad op"
+_BAD_ARG = "argument outside its domain"
+_BAD_HANDLE = "bad handle"
+_BAD_STATE = "object in the wrong state"
+_NOT_WAITABLE = "not a waitable"
+_NOT_SELF = "not the caller"
+_ELSEWHERE = "buffer is outside the process's memory"
+
+# The two edits of a carried handle's checks, which every sending op shares.
+_CARRY_ANY_RIGHTS = ("dispatch.saw",
+                     "            "
+                     "if not rights_allow_transfer(entry.rights) {\n"
+                     "                fault_process",
+                     "            if false {\n                fault_process")
+_CARRY_ANY_KIND = ("dispatch.saw",
+                   "            "
+                   "guard let _ = msg_kind_of(entry.obj_type) else {\n"
+                   "                fault_process(p, FaultReason.BadArg)\n"
+                   "            }\n", "")
+
+
+def _unbound(before, taken):
+    """The edit that takes a word that names nothing for `taken`, in the match
+    whose first arms are the end of the text `before`."""
+    arm = "case Unbound -> "
+    return ("dispatch.saw",
+            f"{before}{arm}fault_process(p, FaultReason.BadHandle),",
+            f"{before}{arm}{taken},")
+
+
+# The two edits that take any word for a Process, and for the second Waiter of
+# the machine, which is the child's ready one beside root's.
+_ANY_PROCESS = (
+    "dispatch.saw",
+    "        case Process -> ProcessIndex(entry.target),\n"
+    "        case Unbound -> fault_process(p, FaultReason.BadHandle),\n"
+    "        case _ -> fault_process(p, FaultReason.BadHandle),",
+    "        case _ -> ProcessIndex(entry.target),")
+_ANY_WAITER = (
+    "dispatch.saw",
+    "            WaiterIndex(w.slot)\n        },\n"
+    "        case Unbound -> fault_process(p, FaultReason.BadHandle),\n"
+    "        case _ -> fault_process(p, FaultReason.BadHandle),",
+    "            WaiterIndex(w.slot)\n        },\n"
+    "        case _ -> WaiterIndex(1),")
+
+# The door a message's record comes in through hands its caller a span, so a
+# kernel that does not refuse the record reads one of no bytes, an empty
+# message.
+_NO_RECORD = (("span.saw",
+               "func no_bytes(perms: UInt8) -> KernelSpan {\n"
+               "    KernelSpan(addr: 0, bytes: 0, perms: perms, align: 0, "
+               "user: NO_USER_ADDR,\n               gen: 0)",
+               "func no_bytes(perms: UInt8, gen: UInt64 = 0) -> KernelSpan {\n"
+               "    KernelSpan(addr: 0, bytes: 0, perms: perms, align: 0, "
+               "user: NO_USER_ADDR,\n               gen: gen)"),)
+
+
+def _any_record(after):
+    """The edits that take a message's record from anywhere, in the function
+    the text `after` follows."""
+    door = ("        src, bytes, SOURCE) catch { fault_process(p, error) }\n"
+            "}\n\n")
+    return (*_NO_RECORD,
+            ("dispatch.saw", door + after,
+             door.replace("fault_process(p, error)",
+                          "no_bytes(SOURCE, gen: generation_of(b))") + after))
+
+
+# The rows of `tests/child-refusals`, in its order: the name it prints, the
+# fault the kernel ends it with, the edit that takes the check out (or several,
+# or None where the note beside it says why there is none), and what the call
+# answers without it, as root spells the status, or the fault a later check
+# then ends it with. No Clock handle has `Transfer`, so a message that carries
+# one is refused for that, and the kind's check, which would refuse it too, is
+# never asked: its row goes on only with both checks out. A dead word has no
+# rights, so a message that carries one goes on likewise.
+_REFUSALS = [
+    ("DebugPrint without Debug", _DENIED, _no_right("SystemRight.Debug"), "ok"),
+    ("ProcessSelf without ProcessSelf", _DENIED,
+     _no_right("SystemRight.ProcessSelf"), "ok"),
+    ("ClockGet without ClockGet", _DENIED,
+     _no_right("SystemRight.ClockGet"), "ok"),
+    ("ProcessCreate without ProcessCreate", _DENIED,
+     _no_right("SystemRight.ProcessCreate"), "not a loadable process image"),
+    ("SlabDonate without SlabDonate", _DENIED,
+     _no_right("SystemRight.SlabDonate"), "ok"),
+    ("StatsRegionMap without StatsRegionMap", _DENIED,
+     _no_right("SystemRight.StatsRegionMap"), "ok"),
+    ("ThreadCreate without ThreadCreate", _DENIED,
+     _no_right("ProcessRight.ThreadCreate"), "ok"),
+    ("ThreadSelf without ThreadSelf", _DENIED,
+     _no_right("ProcessRight.ThreadSelf"), "ok"),
+    ("Process Exit without Exit", _DENIED, _no_right("ProcessRight.Exit"),
+     "ok"),
+    ("EventCreate without EventCreate", _DENIED,
+     _no_right("ProcessRight.EventCreate"), "ok"),
+    ("WaiterCreate without WaiterCreate", _DENIED,
+     _no_right("ProcessRight.WaiterCreate"), "ok"),
+    ("BootHandleNext without BootHandles", _DENIED,
+     _no_right("ProcessRight.BootHandles"), "ok"),
+    ("Give without Give", _DENIED, _no_right("ProcessRight.Give"), "ok"),
+    ("PipeCreate without PipeCreate", _DENIED,
+     _no_right("ProcessRight.PipeCreate"), "ok"),
+    ("Map into a Process without Map", _DENIED,
+     _no_right("ProcessRight.Map", obj="target"), "ok"),
+    ("Start without Start", _DENIED, _no_right("ProcessRight.Start"), "ok"),
+    ("Yield without Control", _DENIED,
+     _no_right_at("case Yield -> {\n            ", "ThreadRight.Control"),
+     "ok"),
+    ("Thread Exit without Control", _DENIED,
+     _no_right_at("case Exit -> {\n            ", "ThreadRight.Control"),
+     "ok"),
+    ("Receive without Receive", _DENIED, _no_right("EventRight.Receive"),
+     "ok"),
+    ("Wait without Wait", _DENIED, _no_right("WaiterRight.Wait"), "ok"),
+    ("Ack without Ack", _DENIED, _no_right("InterruptRight.Ack"), "ok"),
+    ("TimerCreate without TimerCreate", _DENIED,
+     _no_right("ClockRight.TimerCreate"), "ok"),
+    ("Take without Take", _DENIED, _no_right("PipeOutletRight.Take"), "ok"),
+    ("ReplyWait on a Waiter without Wait", _DENIED,
+     _no_right("WaiterRight.Wait", obj="w"), "ok"),
+    ("Disarm without Arm", _DENIED,
+     _no_right_at("case Disarm -> {\n            ", "TimerRight.Arm"), "ok"),
+    ("Remove without Attach", _DENIED,
+     _no_right_at("case Remove -> {\n            ", "WaiterRight.Attach"),
+     "ok"),
+    ("Carve without Carve", _DENIED, _no_right("IoMemoryRight.Carve"), "ok"),
+    ("Ready without Wait", _DENIED, _no_right("PipeReplyRight.Wait"),
+     "the other end of this connection is gone"),
+    ("WriteArea without Area", _DENIED,
+     _no_right_at("case WriteArea -> {\n            ",
+                  "PipeRequestRight.Area"), "ok"),
+    ("attach an Event without Wait", _DENIED,
+     _no_right("EventRight.Wait", obj="ev"), "ok"),
+    ("attach an Interrupt without Wait", _DENIED,
+     _no_right("InterruptRight.Wait", obj="irq"), "ok"),
+    ("attach a Timer without Wait", _DENIED,
+     _no_right("TimerRight.Wait", obj="t"), "ok"),
+    ("attach a Process without Wait", _DENIED,
+     _no_right("ProcessRight.Wait", obj="pr"), "ok"),
+    ("attach a PipeInlet without Wait", _DENIED,
+     _no_right("PipeInletRight.Wait", obj="inlet"), "ok"),
+    ("attach a PipeOutlet without Wait", _DENIED,
+     _no_right("PipeOutletRight.Wait", obj="outlet"), "ok"),
+    ("attach a PipeReply without Wait", _DENIED,
+     _no_right("PipeReplyRight.Wait", obj="claim"), "ok"),
+    ("attach a PipeRequest without Wait", _DENIED,
+     _no_right("PipeRequestRight.Wait", obj="obligation"), "ok"),
+    ("Post carrying a handle without Transfer", _DENIED, _CARRY_ANY_RIGHTS,
+     "ok"),
+    ("Call carrying a handle without Transfer", _DENIED, _CARRY_ANY_RIGHTS,
+     "the other end of this connection is gone"),
+    ("Reply carrying a handle without Transfer", _DENIED, _CARRY_ANY_RIGHTS,
+     "ok"),
+    ("ReplyWait carrying a handle without Transfer", _DENIED,
+     _CARRY_ANY_RIGHTS, "ok"),
+    ("Post carrying a System", _BAD_ARG, _CARRY_ANY_KIND, "ok"),
+    ("Post carrying a Process", _BAD_ARG, _CARRY_ANY_KIND, "ok"),
+    ("Post carrying a Clock", _DENIED, _CARRY_ANY_RIGHTS, "ok"),
+    *((f"{article} {kind} op that is none", _BAD_OP, _any_op(f"{kind}Op"),
+       "ok")
+      for article, kind in (
+          ("a", "System"), ("a", "Process"), ("a", "Thread"), ("an", "Event"),
+          ("a", "Waiter"), ("an", "Interrupt"), ("a", "Clock"),
+          ("a", "Timer"), ("a", "Memory"))),
+    ("a Pool op that is none", _BAD_OP,
+     ("dispatch.saw",
+      "guard let op = PoolOp.from(raw: raw_op) else {\n"
+      "        fault_process(p, FaultReason.BadOp)\n",
+      "guard let op = PoolOp.from(raw: raw_op) else {\n"
+      "        return op_status(SosStatus.Ok)\n"), "ok"),
+    *((f"{article} {kind} op that is none", _BAD_OP, _any_op(f"{kind}Op"),
+       "ok")
+      for article, kind in (
+          ("an", "IoMemory"), ("a", "Mapping"), ("a", "PipeInlet"),
+          ("a", "PipeOutlet"), ("a", "PipeReply"), ("a", "PipeRequest"))),
+    ("ProcessCreate from a dead word", _BAD_HANDLE,
+     _unbound("                         rights: entry.rights, slot: "
+              "entry.target)\n        },\n        ",
+              "MemoryObject(handle: MemoryHandle(handle),\n"
+              "                                     rights: entry.rights, "
+              "slot: entry.target)"), _Fault(_DENIED)),
+    # Taken for a Process, either word names root's record, and one allocation
+    # is the image and the destination: `BadImage`.
+    ("ProcessCreate bounded by a dead word", _BAD_HANDLE, _ANY_PROCESS,
+     "not a loadable process image"),
+    ("Give of a dead word", _BAD_HANDLE,
+     _unbound("tag: UInt) -> BootHandleKind {\n    match entry.obj_type {\n"
+              "        ", "{}"), _Fault(_DENIED)),
+    ("attach a dead word", _BAD_HANDLE,
+     ("dispatch.saw",
+      "case Unbound -> fault_process(p, FaultReason.BadHandle),\n"
+      "        case System -> fault_process(",
+      "case Unbound -> Waitable(kind: WaitableKind.Event, slot: 0),\n"
+      "        case System -> fault_process("), "ok"),
+    ("Mint from a dead word", _BAD_HANDLE,
+     _unbound("func mint_sibling(p: ProcessIndex, entry: HandleEntry, "
+              "keep: UInt) -> SyscallResult {\n    match entry.obj_type {\n"
+              "        ", "{}"), _Fault(_DENIED)),
+    ("Post carrying a dead word", _BAD_HANDLE,
+     _unbound("            let entry = lookup_handle(p, word)\n"
+              "            match entry.obj_type {\n                ", "{}"),
+     "ok"),
+    ("ReplyWait on a dead word", _BAD_HANDLE, _ANY_WAITER, "ok"),
+    *((f"attach {article} {kind}", _NOT_WAITABLE, _waits_on_event(kind), "ok")
+      for article, kind in (
+          ("a", "Thread"), ("a", "Waiter"), ("a", "Clock"), ("a", "Memory"),
+          ("an", "IoMemory"), ("a", "Mapping"))),
+    ("Map into an Event", _BAD_HANDLE,
+     ("dispatch.saw",
+      "            record\n        },\n"
+      "        case _ -> fault_process(p, FaultReason.BadHandle),",
+      "            record\n        },\n        case _ -> p,"), "ok"),
+    # Taken for a region, the Process's record names the memory the child runs
+    # in, which its rows hold.
+    ("SlabDonate of a Process", _BAD_HANDLE,
+     ("dispatch.saw",
+      "        case Pool -> MemoryIndex(entry.target),\n"
+      "        case _ -> fault_process(p, FaultReason.BadHandle),",
+      "        case Pool -> MemoryIndex(entry.target),\n"
+      "        case _ -> MemoryIndex(entry.target),"), _Fault(_BAD_STATE)),
+    ("ProcessCreate bounded by an Event", _BAD_HANDLE, _ANY_PROCESS,
+     "not a loadable process image"),
+    ("ReplyWait on an Event", _BAD_HANDLE, _ANY_WAITER, "ok"),
+    ("QuotaPeak of no kind", _BAD_ARG,
+     _answers("func process_quota_peak(p: ProcessIndex, target: ProcessIndex, "
+              "raw: UInt) -> SyscallResult {\n"
+              "    guard let kind = QuotaKind.from(raw: raw) else {\n"
+              "        fault_process(p, FaultReason.BadArg)",
+              "fault_process(p, FaultReason.BadArg)"), "ok"),
+    ("SlabDonate to no slab", _BAD_ARG,
+     _answers("guard let kind = SlabKind.from(raw: raw_kind) else {\n"
+              "        fault_process(p, FaultReason.BadArg)",
+              "fault_process(p, FaultReason.BadArg)"), "ok"),
+    ("Start with no tag form", _BAD_ARG,
+     _answers("guard let form = BootTagForm.from(raw: raw_form) else {\n"
+              "        fault_process(caller, FaultReason.BadArg)",
+              "fault_process(caller, FaultReason.BadArg)"), "ok"),
+    ("Map with a bit that is no access", _BAD_ARG,
+     _never("if (raw & (MAP_ACCESS_MASK as UInt)) != raw {"), "ok"),
+    ("Map written and not read", _BAD_ARG,
+     _never("&& (access & (MapAccess.Read as UInt32)) == 0) {",
+            "&& false) {"), "ok"),
+    ("Map with no access", _BAD_ARG, _never("    if access == 0 {",
+                                            "    if false {"), "ok"),
+    # Without the check the board's rule for a window refuses it the same way.
+    ("Carve of no bytes", _BAD_ARG, None, None),
+    ("Carve past the window", _BAD_ARG,
+     _never("if len == 0 || offset > parent_len || len > parent_len - offset "
+            "{"), "ok"),
+    ("SlabDonate of what is no RAM", _BAD_ARG,
+     _answers("|| not hal.map_source_ok(region_base, region_base + "
+              "region_len))) {\n        fault_process(p, FaultReason.BadArg)",
+              "fault_process(p, FaultReason.BadArg)"), "ok"),
+    ("Map of a window no board can grant", _BAD_ARG,
+     _answers("                (w.base, w.len)\n            }\n"
+              "            if not hal.device_window_ok(base, len) {\n"
+              "                fault_process(p, FaultReason.BadArg)",
+              "fault_process(p, FaultReason.BadArg)"), "ok"),
+    *((f"{op} into a short record", _BAD_ARG,
+       _never(f"if {cap} < ({record}_record_bytes() as UInt) {{"), answer)
+      for op, cap, record, answer in (
+          ("BootHandleNext", "cap", "boot_handle", "ok"),
+          ("Stats", "cap", "process_stats", "ok"),
+          ("Now", "cap", "clock_now", "ok"),
+          ("Wait", "cap", "wait", "ok"),
+          ("Take", "rec_cap", "pipe_take", "ok"),
+          ("Resolve", "cap", "pipe_msg",
+           "the other end of this connection is gone"),
+          ("StatsRegionMap", "cap", "stats_region_map", "ok"))),
+    ("Post of a record of no published length", _BAD_ARG,
+     _never("if bytes != (pipe_send_record_bytes() as UInt) &&\n"
+            "       bytes != (pipe_send_areas_record_bytes() as UInt) {"),
+     "ok"),
+    ("Start of a thread twice", _BAD_STATE,
+     _answers("case Invalid -> { return op_status(SosStatus.Revoked) },\n"
+              "                case _ -> fault_process(p, "
+              "FaultReason.BadState),\n            }\n            // No thread",
+              "fault_process(p, FaultReason.BadState)"), "ok"),
+    ("Join of the caller itself", _BAD_STATE,
+     _answers("            if target == e.thread {\n"
+              "                fault_process(p, FaultReason.BadState)",
+              "fault_process(p, FaultReason.BadState)"), "ok"),
+    ("attach an Event twice", _BAD_STATE,
+     _answers("    if waitable_attachment(target.kind, target.slot) != 0 {\n"
+              "        fault_process(p, FaultReason.BadState)",
+              "fault_process(p, FaultReason.BadState)"), "ok"),
+    ("Remove of a key nothing has", _BAD_STATE,
+     _answers("    if a == NO_ATTACHMENT {\n"
+              "        fault_process(p, FaultReason.BadState)",
+              "fault_process(p, FaultReason.BadState)"), "ok"),
+    ("Exit of another thread", _NOT_SELF,
+     _answers("fault_process(p, FaultReason.NotSelf)\n            }\n"
+              "            // A thread that ends itself",
+              "fault_process(p, FaultReason.NotSelf)"), "ok"),
+    ("Yield of another thread", _NOT_SELF,
+     _answers("fault_process(p, FaultReason.NotSelf)\n            }\n"
+              "            // The yielder does resume",
+              "fault_process(p, FaultReason.NotSelf)"), "ok"),
+    ("Post of a record elsewhere", _ELSEWHERE,
+     _any_record("/// `send_args` for the ops that may lend areas"), "ok"),
+    ("Take into memory elsewhere", _ELSEWHERE,
+     _door("rec_dst, pipe_take_record_bytes() as UInt, DEST"), "ok"),
+    ("Resolve into memory elsewhere", _ELSEWHERE,
+     _door("        dst, pipe_msg_record_bytes() as UInt, DEST"), "ok"),
+    ("Stats into memory elsewhere", _ELSEWHERE,
+     _door("dst, process_stats_record_bytes() as UInt, DEST"), "ok"),
+    ("StatsRegionMap into memory elsewhere", _ELSEWHERE,
+     _door("dst, stats_region_map_record_bytes() as UInt, DEST"), "ok"),
+    ("Death into memory elsewhere", _ELSEWHERE,
+     _door("dst, death_record_bytes() as UInt, DEST"), "ok"),
+    ("Reply of a record elsewhere", _ELSEWHERE,
+     _any_record("/// The send record `Post` and `Call` name"), "ok"),
+    ("Reply of a body elsewhere", _ELSEWHERE,
+     ("dispatch.saw",
+      "UserAddr(word: args.body), len, SOURCE) catch {\n"
+      "                    fault_process(p, error)",
+      "UserAddr(word: args.body), len, SOURCE) catch {\n"
+      "                    return SosStatus.Ok"), "ok"),
+    ("Call answered into memory elsewhere", _ELSEWHERE,
+     _door("reply_dst, pipe_msg_record_bytes() as UInt, DEST"), "ok"),
+    ("ReplyWait of a record elsewhere", _ELSEWHERE,
+     _door("args_src, args_bytes, SOURCE"), "ok"),
+    ("ReplyWait answered into memory elsewhere", _ELSEWHERE,
+     _door("rec_dst, wait_record_bytes() as UInt, DEST"), "ok"),
+    ("BootHandleNext into memory elsewhere", _ELSEWHERE,
+     _door("dst, boot_handle_record_bytes() as UInt, DEST"), "ok"),
+    ("Park on a wait word unmapped since", _ELSEWHERE,
+     ("dispatch.saw",
+      "            &processes().at(b).grants) catch { "
+      "fault_process(p, error) }",
+      "            &processes().at(b).grants) catch {\n"
+      "            return Park(wakeable: true, deadline: 0)\n        }"),
+     "the wait's deadline came first"),
+]
+
+
+def _edit_rows(edit):
+    """The kernel edits one row of `_REFUSALS` names: none, one or several."""
+    if edit is None:
+        return ()
+    return edit if isinstance(edit[0], tuple) else (edit,)
+
+
+def _refusal_cases():
+    """The mistakes a caller of `dispatch.saw`'s ops is ended for
+    (`tests/refusals-root`): a child for each row of `_REFUSALS`, whose name is
+    followed at once by the kernel's fault line. Everything else about each
+    call is in order.
+
+    `kernel_refusals_mutant` is a kernel without any of the checks. One row's
+    mistake is one thing, a missing right, a carried handle, a word or a
+    record, and its own check is the only one out that looks at it, but for
+    the two messages the table's comment names. So each row goes on for want of
+    its own check, and root names every one.
+    """
+    clean = {
+        "name": "kernel_refusals",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": REFUSALS_ROOT_PKG,
+        "children": [CHILD_REFUSALS_PKG],
+        "pool": True,
+        "device": True,
+        "odd_regions": True,
+        "expect_out": ["{banner}", *(
+            f"SOS refusals: {name}\nSOS: process fault: {fault} "
+            "process={one}\n" for name, fault, _edit, _answer in _REFUSALS),
+            f"SOS refusals: ran {len(_REFUSALS)} rows"],
+        "expect_clean_exit": True,
+    }
+    edits = list(dict.fromkeys(row for _n, _f, edit, _a in _REFUSALS
+                               for row in _edit_rows(edit)))
+
+    def red(i, name, answer):
+        if isinstance(answer, _Fault):
+            return (f"SOS refusals: {name}\\nSOS: process fault: {answer} "
+                    "process={one}\\n")
+        return f"SOS refusals: row {i} went on: {answer}\\n"
+
+    return [clean, dict(
+        clean, name="kernel_refusals_mutant", arches=_REFUSAL_MUTANT_ARCHES,
+        mutate=edits, expect_red=True,
+        red_by=[red(i, name, answer)
+                for i, (name, _f, edit, answer) in enumerate(_REFUSALS)
+                if edit is not None])]
+
+
+def _parked_rewrite_mutant(cases):
+    """`pipe_parked_rewrite` on a kernel whose resume of a parked call stages
+    any handle its rewritten record names: the message carries the Event, and
+    the System, which the take cannot tell its receiver of, stops the
+    kernel."""
+    base = {c["name"]: c for c in cases}["pipe_parked_rewrite"]
+    return [dict(
+        base, name="pipe_parked_rewrite_mutant_stageable",
+        arches=_REFUSAL_MUTANT_ARCHES, expect_red=True,
+        red_by=["SOS parkedrewrite: the message carried a handle without "
+                "Transfer\\n",
+                "a staged handle named a kind the record cannot spell"],
+        mutate=[("refs.saw", "    may_send && spellable && not own",
+                 "    (may_send || true) && (spellable || true) && not own")])]
+
+
+# The images `tests/child-image-refused` writes, in its order, and what the
+# create answers each.
+_CHILD_IMAGES = [
+    ("no slip", "loaded"),
+    ("a segment that starts past the image", "BadImage"),
+    ("a segment that runs past the image", "BadImage"),
+    ("a segment of no bytes with bytes in the image", "BadImage"),
+    ("a segment written and not read", "BadImage"),
+    ("a segment neither read nor executed", "BadImage"),
+    ("a declared device window", "BadImage"),
+    ("a declared device window that executes", "BadImage"),
+    ("no segments", "BadImage"),
+    ("as many segments as an image may have", "loaded"),
+    ("one segment more", "BadImage"),
+    ("a segment table the image ends after", "loaded"),
+    ("a segment table past the image", "BadImage"),
+    ("a segment used in place and not read", "BadImage"),
+    ("a segment past the address space", "BadImage"),
+    ("an entry past the address space", "BadImage"),
+    ("a segment a byte shorter than its bytes in the image", "BadImage"),
+]
+
+
+def _drop_check(rel, head):
+    """The edit that makes the test at the text `head`, an indented `if` up to
+    its opening brace, false."""
+    pad = head[:len(head) - len(head.lstrip())]
+    return (rel, head, pad + "if false {")
+
+
+def _child_image_cases():
+    """A child image with one slip, for each check `validate_image` makes of
+    it (`tests/child-image-refused`): each create is `BadImage`, and root goes
+    on. And the kernels without the checks, held to the same transcript:
+
+    - `child_image_refused_mutant_checks`: the checks whose image then loads,
+      all of them at once, since each image has one slip and it is one check's.
+      The last image's `mem_len`, a byte short of its `file_len`, then runs
+      the kernel's own subtraction below zero.
+    - `child_image_refused_mutant_starts`: without the check of where a
+      segment's bytes start, the check of where they end subtracts below zero.
+    - `child_image_refused_mutant_load_addr` and `_mutant_entry`, on the
+      32-bit board, whose word is the only one an address of the format can
+      pass: the kernel's narrowing of the address stops it. The first also
+      drops the readable check of a segment used in place, a rule of the
+      boards that use one so.
+
+    An image of no segments has no mutant: without that check its entry is in
+    no segment, and the create is `BadImage` all the same. Nor have the three
+    checks of a device window's shape, which only root's image reaches: a
+    child's window is refused before them (`_device_grant_cases`).
+    """
+    clean = {
+        "name": "child_image_refused",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": CHILD_IMAGE_REFUSED_PKG,
+        "pool": True,
+        "pool_head": 56,
+        "expect_out": ["{banner}",
+                       "SOS: boot regions={two}",
+                       *(f"SOS childimage: {what}: {answer}\n"
+                         for what, answer in _CHILD_IMAGES),
+                       "SOS childimage: done"],
+        "expect_clean_exit": True,
+    }
+
+    def mutant(suffix, edits, red_by, arches=_REFUSAL_MUTANT_ARCHES):
+        return dict(clean, name=f"child_image_refused_mutant_{suffix}",
+                    arches=arches, mutate=edits, expect_red=True,
+                    red_by=red_by)
+
+    def loaded(*whats):
+        return [f"SOS childimage: {what}: loaded\\n" for what in whats]
+
+    loader = "loader.saw"
+    return [
+        clean,
+        mutant("checks", [
+            _drop_check(loader, "    if file_len > img_len - file_off {"),
+            _drop_check(loader, "    if not seg.mem_covers_file() {"),
+            _drop_check(loader, "    if not seg.has_sane_perms() {"),
+            _drop_check(loader, "        if not allow_device {"),
+            _drop_check(loader, "    if seg_count > hal.MAX_ROOT_SEGMENTS {"),
+            _drop_check(loader, "    if table_len > img_len - header_len {"),
+        ], loaded("a segment that runs past the image",
+                  "a segment of no bytes with bytes in the image",
+                  "a segment written and not read",
+                  "a segment neither read nor executed",
+                  "a declared device window",
+                  "a declared device window that executes",
+                  "one segment more",
+                  "a segment table past the image") + ["panic at loader.saw:"]),
+        mutant("starts", [_drop_check(loader, "    if file_off > img_len {")],
+               ["SOS childimage: no slip: loaded\\npanic at loader.saw:"]),
+        mutant("load_addr", [
+            _drop_check(loader, "    if not fits_target_word(seg.load_addr) {"),
+            _drop_check(loader, "    if not seg.is_readable() {"),
+        ], loaded("a segment used in place and not read")
+           + ["panic at loader.saw:"], arches=["riscv32"]),
+        mutant("entry",
+               [_drop_check(loader,
+                            "    if not fits_target_word(header.entry) {")],
+               ["SOS childimage: a segment past the address space: BadImage\\n"
+                "panic at loader.saw:"], arches=["riscv32"]),
+    ]
+
+
+def _device_grant_cases():
+    """A device window with one slip in root's own image
+    (`payload_device_grant.S`): the boot stops with the reason and the number
+    that is wrong. Without the checks, in one kernel the three share, each
+    image is accepted and its program runs."""
+    def case(name, slip, reason, detail):
+        return {"name": f"root_image_device_{name}",
+                "src": os.path.join(KERNEL_DIR, "main.saw"),
+                "asm": "payload_device_grant.S",
+                "asm_set": slip,
+                "expect_out": f"SOS: bad root image: {reason} ({detail})",
+                "expect_clean_exit": False}
+
+    cases = [
+        case("bytes", {"WINDOW_BYTES": 16}, "device grant carries image bytes",
+             "{sixteen}"),
+        case("elsewhere", {"WINDOW_MOVE": 0x1000},
+             "device grant names a window this board does not offer",
+             "{device_grant_next}"),
+        case("size", {"WINDOW_GROW": 0x1000},
+             "device grant is not the size of that window", "{two_pages}"),
+    ]
+    edits = [_drop_check("loader.saw", f"    if {test} {{") for test in (
+        "file_len != 0", "load_addr != hal.DEVICE_GRANT_BASE",
+        "mem_len != hal.DEVICE_GRANT_LEN")]
+    return cases + [
+        dict(c, name=f"{c['name']}_mutant_nocheck",
+             arches=_REFUSAL_MUTANT_ARCHES,
+             mutant_kernel="device_grant_nocheck",
+             mutate=edits, expect_red=True, red_by=["SOS-M"]) for c in cases]
+
+
+def _region_table_cases(cases):
+    """The boot region table's refusals (spec §12), a table with one slip
+    each, and each again on a kernel without the checks (one kernel, which
+    they share): a table has one slip, so what the boot then does is what one
+    check held back. Most tables are taken and root runs; the rest say what
+    the kernel meets instead.
+
+    `more boot regions than the kernel can hold` is `image_rows_past_capacity`'s
+    and has no mutant: a table of more rows than the two slabs hold between
+    them spends one of the two, or root's handles, and stops there.
+
+    Two reasons have no table. `region table bounds inverted` compares two
+    symbols of the board's linker script, which the section between them
+    orders. `no boot-record room for the boot regions` comes after the handle
+    table's own stop: a row takes a handle and a record, the two tables are one
+    length, and root's first three handles have no record.
+    """
+    hello = "SOS root: hello from U-mode via a System op"
+    ram = {"base": 0, "len": 0}
+    pool = dict(ram, kind=REGION_KIND_POOL)
+    device = dict(ram, kind=REGION_KIND_DEVICE)
+    narrow = ["riscv32", "riscv32-flat"]
+    more = [{"kind": "memories", "slots": 17}]
+    rows = [
+        # A section one byte short of a header: the byte past it is read as
+        # the header's flags, and the rows begin past the section, which
+        # leaves less than nothing after them.
+        ("region_table_short", {"table_bytes": 7},
+         "region table is shorter than its header", "panic at areas.saw:",
+         None),
+        ("region_table_magic", {"table_magic": REGION_TABLE_MAGIC ^ 1},
+         "region table has bad magic", hello, None),
+        ("region_table_old_version", None, None, hello, None),
+        ("region_table_flags", {"table_flags": 2},
+         "region table sets boot flags this build cannot honor", hello, None),
+        # The rows end past the section, likewise.
+        ("region_table_rows_past", {"row_count": 255},
+         "region table rows run past the section", "panic at areas.saw:",
+         None),
+        # A base and a length no 32-bit word holds: the kernel's narrowing
+        # stops it.
+        ("region_base_past_word", {"rows": [{"base": 1 << 32, "len": 16}]},
+         "boot region is past this machine's address space",
+         "panic at process.saw:", narrow),
+        ("region_len_past_word", {"rows": [{"base": 0, "len": 1 << 32}]},
+         "boot region is past this machine's address space",
+         "panic at process.saw:", narrow),
+        ("region_unknown_kind", {"rows": [dict(ram, kind=3)]},
+         "boot region has a kind this build cannot name", hello, None),
+        # One row more than the slab holds, all of a kind the two slabs could
+        # hold between them. Without the check the row is written to no slot.
+        ("region_memories_spent", {"rows": 17},
+         "out of Memory slots for the boot regions", "panic at ", None),
+        ("region_pools_spent", {"rows": [ram] * 16 + [pool]},
+         "out of Memory slots for the boot regions", "panic at ", None),
+        ("region_iomemories_spent", {"rows": [device] * 9},
+         "out of IoMemory slots for the boot regions", "panic at ", None),
+        # Root's table filled by `Ram` rows, and a row of each kind that then
+        # has no handle.
+        ("region_memory_no_handle", {"rows": 30, "areas": more},
+         "no handle table room for the boot regions", hello, None),
+        ("region_pool_no_handle",
+         {"rows": [ram] * 29 + [pool], "areas": more},
+         "no handle table room for the boot regions", hello, None),
+        ("region_iomemory_no_handle",
+         {"rows": [ram] * 29 + [device], "areas": more},
+         "no handle table room for the boot regions", hello, None),
+    ]
+    by_name = {c["name"]: c for c in cases}
+    clean = [_slab_stop(name, spec, reason, arches=arches, root=True)
+             for name, spec, reason, _red, arches in rows if spec is not None]
+    by_name.update({c["name"]: c for c in clean})
+
+    process = "process.saw"
+
+    def no_handle(mint):
+        old = f"{mint}\n                if handle == NO_HANDLE {{"
+        return (process, old, old.replace("handle == NO_HANDLE", "false"))
+
+    def no_slot(alloc, none, unique):
+        old = (f"let slot = {alloc}()\n                if slot == {none} {{\n"
+               f"                    {unique}")
+        return (process, old, old.replace(f"slot == {none}", "false"))
+
+    out = 'fatal_image("out of Memory slots for the boot regions", i)\n' \
+          "                }\n                "
+    edits = [
+        _drop_check(process, "    if len < header_len {"),
+        (process, "    if header.magic != REGION_TABLE_MAGIC {\n"
+                  "        fatal_image(",
+         "    if false {\n        fatal_image("),
+        (process, "    if header.version != REGION_TABLE_VERSION {\n"
+                  "        fatal_image(",
+         "    if false {\n        fatal_image("),
+        _drop_check(process,
+                    "    if (header.flags & (BOOT_FLAGS_KNOWN ^ 0xFF)) != 0 {"),
+        _drop_check(process, "    if count * row_len > len - header_len {"),
+        _drop_check(process, "        if not fits_word(row.base) || "
+                             "not fits_word(row.len) {"),
+        (process,
+         "        guard let kind = RegionKind.from(raw: row.kind) else {\n"
+         '            fatal_image("boot region has a kind this build cannot '
+         'name",\n'
+         "                        row.kind as UInt)\n"
+         "            return\n        }\n",
+         "        let kind = RegionKind.from(raw: row.kind) ?? "
+         "RegionKind.Ram\n"),
+        no_slot("alloc_memory", "NO_MEMORY", out + "// `refs: 1` is the mint"),
+        no_slot("alloc_memory", "NO_MEMORY", out + "// A pool is trimmed to"),
+        no_slot("alloc_iomemory", "NO_IOMEMORY", "fatal_image("),
+        no_handle("mint_handle(p, ObjType.Memory, memory_rights(), slot)"),
+        no_handle("mint_handle(p, ObjType.Pool, pool_rights(), slot)"),
+        no_handle("mint_handle(p, ObjType.IoMemory, iomemory_rights(),\n"
+                  "                                         slot)"),
+    ]
+    return clean + [
+        dict(by_name[name], name=f"{name}_mutant_nocheck", root_pkg=ROOT_PKG,
+             arches=[a for a in _REFUSAL_MUTANT_ARCHES
+                     if arches is None or a in arches],
+             mutant_kernel="region_table_nocheck", mutate=edits,
+             expect_red=True, red_by=[red])
+        for name, _spec, _reason, red, arches in rows]
+
+
+TEST_CASES += _refusal_cases()
+TEST_CASES += _parked_rewrite_mutant(TEST_CASES)
+TEST_CASES += _child_image_cases()
+TEST_CASES += _device_grant_cases()
+TEST_CASES += _region_table_cases(TEST_CASES)
+
 # The kernel stack's depth, measured on cases that exercise the heaviest
 # paths. Each name below is an existing case, run again on `stack_peak.saw`,
 # the shipping kernel with the stack report on: the run ends with the stack's
@@ -32088,6 +32846,13 @@ def _region_row_specs(case, arch):
                                  "end of the address space",
                          "kind": "ram", "base": arch["pool_base"],
                          "len": (1 << 32) - 0x1000})
+    if case.get("pool_head"):
+        # The pool's first bytes a second time, as an allocation of exactly
+        # that many: one shorter than the pool makes on a board whose grain is
+        # a page. What the pool's first allocation holds, it holds.
+        rows.append({"what": "the pool's first bytes, as an allocation",
+                     "kind": "ram", "base": arch["pool_base"],
+                     "len": case["pool_head"]})
     if case.get("empty_region"):
         # A row of no bytes whose base is ordinary RAM, so only its length
         # says it is empty.
@@ -32114,6 +32879,16 @@ def _region_row_specs(case, arch):
                              "page",
                      "kind": "device", "base": arch["device_base"],
                      "len": arch["device_len"]})
+    # `odd_regions`: a row for each kind over what the board cannot give a
+    # process: an allocation over the console UART's registers, which are no
+    # RAM, and a window a page and a half long, which is neither a power of two
+    # nor whole pages.
+    if case.get("odd_regions"):
+        rows.append({"what": "an allocation over no RAM", "kind": "ram",
+                     "base": arch["device_base"], "len": arch["device_len"]})
+        rows.append({"what": "a window of no shape the hardware grants",
+                     "kind": "device", "base": arch["device_base"],
+                     "len": 0x1800})
     # `devices`: a row per device the case names, in its order, as the
     # board states it (`_resolve_case`).
     if case.get("devices"):
@@ -38550,9 +39325,11 @@ def _profile_in_tree(profile, tree, case):
 def _case_kernel_key(case):
     """What names the kernel a case boots: its entry's path, or for a mutant
     case (`mutate`) the entry's path and the case's name, since its kernel is
-    compiled from a changed copy of the core."""
+    compiled from a changed copy of the core. Cases that make the same edits
+    may share one kernel, compiled once, by naming it in `mutant_kernel`
+    (`_kernel_entries` refuses a name two different edits share)."""
     if _kernel_mutate(case):
-        return f"{case['src']}#{case['name']}"
+        return f"{case['src']}#{case.get('mutant_kernel', case['name'])}"
     return case["src"]
 
 
@@ -38620,6 +39397,81 @@ def _mutant_profile(arch, profile, case):
     return out
 
 
+def _kernel_entries(cases):
+    """The kernels `cases` boot, in order: each kernel's key and the first
+    case that names it. Two mutants that name one kernel (`mutant_kernel`) and
+    make different edits are a `ToolError` naming both, since the second would
+    boot the first's."""
+    by_key = {}
+    for case in cases:
+        key = _case_kernel_key(case) if "name" in case else case["src"]
+        first = by_key.setdefault(key, case)
+        if "#" in key and _kernel_mutate(case) != _kernel_mutate(first):
+            raise ToolError(f"mutants {first['name']} and {case['name']} name "
+                            "one kernel and make different edits")
+    return by_key
+
+
+def _check_kernel_entries(entries=_kernel_entries):
+    """Hold `_kernel_entries` to its rule: mutants that name one kernel and
+    make the same edits share it, mutants that name none have one each, and
+    two that name one and differ, in an edit or in how many they make, are
+    refused by name."""
+    def mutant(name, *edits, kernel="shared"):
+        case = {"name": name, "src": "main.saw", "mutate": list(edits)}
+        return dict(case, mutant_kernel=kernel) if kernel else case
+
+    one, other = ("a.saw", "x", "y"), ("a.saw", "x", "z")
+    clean = {"name": "clean", "src": "main.saw"}
+    got = {key: case["name"] for key, case in entries(
+        [clean, mutant("first", one), mutant("second", one),
+         mutant("third", other, kernel=None)]).items()}
+    want = {"main.saw": "clean", "main.saw#shared": "first",
+            "main.saw#third": "third"}
+    if got != want:
+        raise ToolError(f"mutants of the same edits: the kernels are {got}, "
+                        f"not {want}")
+    for second in ([other], [one, other], [other, one]):
+        try:
+            entries([clean, mutant("first", one), mutant("second", *second)])
+        except ToolError as e:
+            if "mutants first and second name one kernel" not in str(e):
+                raise
+        else:
+            raise ToolError("two mutants that name one kernel and make "
+                            f"different edits ({second}) were not refused")
+
+
+def _check_kernel_entries_red():
+    """`_check_kernel_entries`'s red cases: entries that take the second
+    mutant for the first, and entries that refuse the same edits twice."""
+    def by_name_alone(cases):
+        by_key = {}
+        for case in cases:
+            by_key.setdefault(_case_kernel_key(case), case)
+        return by_key
+
+    def one_each(cases):
+        by_key = _kernel_entries(cases)
+        named = [c["name"] for c in cases if c.get("mutant_kernel")]
+        if len(named) > 1:
+            raise ToolError(f"mutants {named[0]} and {named[1]} name one "
+                            "kernel and make different edits")
+        return by_key
+
+    for broken, want in ((by_name_alone, "were not refused"),
+                         (one_each, "mutants first and second name one")):
+        try:
+            _check_kernel_entries(broken)
+        except ToolError as e:
+            if want not in str(e):
+                raise ToolError("the shared kernels' check refused a broken "
+                                f"rule for another reason: {e}") from e
+        else:
+            raise ToolError("the shared kernels' check passed a broken rule: "
+                            f"{broken.__name__}")
+
+
 def _build_kernels(builder, profile, arch, cases, jobs):
     """`sosimage kernel` once for each entry `cases` use; return each entry's
     failure, or None for one that compiled.
@@ -38627,13 +39479,8 @@ def _build_kernels(builder, profile, arch, cases, jobs):
     The compiles run `jobs` at a time and print nothing: an entry that fails
     is reported by each case that boots it, with the builder's message.
     """
-    entries = []
-    by_key = {}
-    for case in cases:
-        key = _case_kernel_key(case) if "name" in case else case["src"]
-        if key not in entries:
-            entries.append(key)
-            by_key[key] = case
+    by_key = _kernel_entries(cases)
+    entries = list(by_key)
 
     def compile_entry(key):
         src = key.partition("#")[0]
@@ -38703,7 +39550,8 @@ def _link_image(builder, profile, case, arch, output, flash=None,
     A `slab_block` case's payload is its hand-made table, written into the
     staging directory from the kernel's own slab sizes (`_slab_block_asm`).
     Any other payload the caller writes is `payload`, the assembly's text,
-    written there as `payload.S`.
+    written there as `payload.S`; so is a case's `asm` with the symbols its
+    `asm_set` defines (name to number) ahead of it.
     """
     kernel_obj = _kernel_object(arch, _case_kernel_key(case))
     board_limits = None
@@ -38711,6 +39559,11 @@ def _link_image(builder, profile, case, arch, output, flash=None,
         board_limits = _board_defaults(builder, arch, kernel_obj)
     description = _image_description(case, arch, kernel_obj, output, flash,
                                      link_args, board_limits)
+    if case.get("asm_set"):
+        # The case's symbols, ahead of the fixture that reads them.
+        with open(description["asm"]) as f:
+            payload = "".join(f"    .equ {name}, {value}\n" for name, value
+                              in case["asm_set"].items()) + f.read()
     if payload is not None:
         os.makedirs(description["staging"], exist_ok=True)
         path = os.path.join(description["staging"], "payload.S")
@@ -38878,6 +39731,11 @@ def _slab_block_asm(case, arch, facts):
     The spec (`case["slab_block"]`) is a dict:
 
       `version`  the table's version, when it is not `REGION_TABLE_VERSION`
+      `table_magic`, `table_flags`, `row_count`  the table's magic, its boot
+                 flags and the count its header states, when they are not the
+                 table's, the case's and the rows'
+      `table_bytes`  write only this many bytes of the table's header, and
+                 nothing after them
       `rows`     rows in the table, before the block: a count of zero-length
                  `Ram` rows, or a list of rows, each a dict with `base` (a
                  number or a symbol expression) or `root_offset`
@@ -38918,7 +39776,7 @@ def _slab_block_asm(case, arch, facts):
         return v(facts) if callable(v) else v
 
     def word64(expr):
-        if wide:
+        if wide or isinstance(expr, int):
             return [f"    .8byte {expr}"]
         return [f"    .4byte {expr}", "    .4byte 0"]
 
@@ -38928,10 +39786,15 @@ def _slab_block_asm(case, arch, facts):
     lines = ["/* GENERATED by tools/sos_runner.py: a hand-made slab block */",
              "    .section .regions, \"a\", @progbits",
              "    .balign 8",
-             f"    .4byte {REGION_TABLE_MAGIC:#010x}",
+             f"    .4byte {spec.get('table_magic', REGION_TABLE_MAGIC):#010x}",
              f"    .2byte {spec.get('version', REGION_TABLE_VERSION)}",
-             f"    .byte  {len(rows)}",
-             f"    .byte  {boot_flags(case)}"]
+             f"    .byte  {spec.get('row_count', len(rows))}",
+             f"    .byte  {spec.get('table_flags', boot_flags(case))}"]
+    if "table_bytes" in spec:
+        header = struct.pack("<IHBB", REGION_TABLE_MAGIC, REGION_TABLE_VERSION,
+                             len(rows), boot_flags(case))
+        return "\n".join(lines[:3] + ["    .byte  " + ", ".join(
+            str(b) for b in header[:spec["table_bytes"]]), ""])
     for row in rows:
         base = (arch["root_region"][0] + row["root_offset"]
                 if "root_offset" in row else value(row["base"]))
@@ -41690,8 +42553,13 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
     main_src = os.path.join(KERNEL_DIR, "main.saw")
     kernel_failures = {}
     if builder is not None:
-        kernel_failures = _build_kernels(builder, profile, arch,
-                                         [*cases, {"src": main_src}], jobs)
+        try:
+            kernel_failures = _build_kernels(
+                builder, profile, arch, [*cases, {"src": main_src}], jobs)
+        except ToolError as e:
+            print(f"{CROSS} the {arch['name']} kernels cannot be built\n{e}",
+                  file=sys.stderr)
+            return 0, len(cases)
         _lap("kernel compiles")
 
     # The board's `[limits.default]`, planned against the shipping kernel as
@@ -51925,8 +52793,13 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         entries = [c for c in built if variant(c) == key and "src" in c]
         if key in firsts.values():
             entries.append({"src": main_src})
-        failures = _build_kernels(builder, profiles[key], variant_arch(key),
-                                  entries, jobs)
+        try:
+            failures = _build_kernels(builder, profiles[key],
+                                      variant_arch(key), entries, jobs)
+        except ToolError as e:
+            print(f"{CROSS} the smoke's kernels cannot be built\n{e}",
+                  file=sys.stderr)
+            sys.exit(1)
         for src, failure in failures.items():
             kernel_failures[(src, key)] = failure
     _lap("kernel compiles")
@@ -54810,6 +55683,8 @@ def main():
                     _check_build_sharing()
                     _check_split_build_dir()
                     _check_freshness_judge()
+                    _check_kernel_entries()
+                    _check_kernel_entries_red()
                     _check_arch_regions()
                     _check_command_profile()
                     _lap("wipe and seed checks")

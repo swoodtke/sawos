@@ -1,19 +1,24 @@
-// A parked call's record is rewritten to carry its own connection's outlet
-// (spec.md §3). Expected outcome:
+// A parked call's record is rewritten to carry what no message may (spec.md
+// §2.1, §3). Expected outcome:
 //
-//   SOS parkedrewrite: the call is parked
-//   SOS parkedrewrite: the record names the outlet
-//   SOS parkedrewrite: the message arrived without it
+//   SOS parkedrewrite: the call is parked, its record names its own outlet
+//   SOS parkedrewrite: the message arrived without its own outlet
+//   SOS parkedrewrite: the call is parked, its record names a handle without
+//                      Transfer
+//   SOS parkedrewrite: the message arrived without a handle without Transfer
+//   ... and so for a System and a Process
 //   SOS parkedrewrite: the connection was freed
 //
 // A fused call that meets a full ring parks with its args record still in the
 // caller's memory, and the kernel re-reads the record when room appears. The
 // record passed `check_send` while the call was being made, and a sibling
 // thread may rewrite it before the resume. The caller is blocked at the
-// resume, so there is no fault to raise: the slot naming an outlet of the
-// call's own connection must arrive empty, and the outlet must stay in the
-// caller's table. Staging it would let the connection hold a reference to
-// itself that nothing outside could drop.
+// resume, so there is no fault to raise: a slot naming what the check refuses
+// must arrive empty, and the handle must stay in the caller's table. The
+// refused words are an outlet of the call's own connection (staging it would
+// let the connection hold a reference to itself that nothing outside could
+// drop), a handle that lacks `Transfer`, and a handle of each kind that has
+// `Transfer` and that no message carries.
 //
 // The ordering is the cooperative scheduler's: the kernel booting this image
 // arms no timer, so the call is parked by the time a yield returns, and the
@@ -24,9 +29,11 @@
 // `_start`, which tells the worker from the initial thread by the parked boot
 // handle, as `thread-basics` does.
 
-import sos.{System, SosStatus, sos_system_process_self, sos_process_pipe_create,
+import sos.{System, Process, SosStatus, EventRight, EventMode,
+            sos_system_process_self, sos_process_pipe_create,
             sos_pipe_inlet_post, sos_pipe_inlet_call, sos_pipe_outlet_take,
-            sos_pipe_request_reply, sos_handle_release, ALL_RIGHTS,
+            sos_pipe_request_reply, sos_handle_release, sos_handle_mint,
+            sos_handle_info, sos_process_event_create, HandleInfo, ALL_RIGHTS,
             PIPE_MSG_HANDLES, PIPE_MSG_AREAS}
 
 static EXIT_FAILED: UInt = 1
@@ -82,17 +89,17 @@ func set_inlet(word: UInt) unsafe {
     INLET = word
 }
 
-/// Put the connection's outlet in the args record's first handle slot.
-func rewrite_args(outlet: UInt) unsafe {
-    ARGS[2] = outlet
+/// Put `word` in the args record's first handle slot.
+func rewrite_args(word: UInt) unsafe {
+    ARGS[2] = word
 }
 
 func call_status() unsafe -> UInt {
     CALL_STATUS
 }
 
-/// The worker: one fused call through the parked inlet, which parks until the
-/// initial thread makes room, then exits.
+/// The worker, one per round: one fused call through the parked inlet, which
+/// parks until the initial thread makes room, then exits.
 func worker() unsafe {
     let system = System(boot_handle: parked_boot_handle())
     let proc = try system.process_self() catch { return }
@@ -192,8 +199,96 @@ func connections_free(proc: UInt) unsafe -> Bool {
     true
 }
 
+/// An Event of this process's own through a handle that lacks `Transfer`, or
+/// `NONE`.
+func event_without_transfer(proc: UInt) unsafe -> UInt {
+    var event: UInt = NONE
+    var stuck: UInt = NONE
+    let keep = ALL_RIGHTS & ~(EventRight.Transfer as UInt32)
+    if sos_process_event_create(
+        proc, EventMode.Or as UInt,
+        (&var event) as UnsafePointer<UInt>) != STATUS_OK {
+        return NONE
+    }
+    let _ = sos_handle_mint(event, keep as UInt,
+                            (&var stuck) as UnsafePointer<UInt>)
+    stuck
+}
+
+/// Whether `word` still names something in this process's table. A word that
+/// names nothing ends the process at the ask.
+func still_held(word: UInt) unsafe -> Bool {
+    var rights: UInt = 0
+    sos_handle_info(word, HandleInfo.Rights as UInt,
+                    (&var rights) as UnsafePointer<UInt>) == STATUS_OK
+}
+
+/// One round: fill the ring, park a call on it with a clean record, rewrite
+/// the record to carry `word`, make room and read what arrived. The answer is
+/// what went wrong, or nothing.
+func one_round(proc: &Process, inlet: UInt, outlet: UInt,
+               word: UInt, what: String) unsafe -> String {
+    let me = try proc.thread_self() catch { return "no thread handle" }
+    let depth = fill(inlet)
+    if depth == 0 {
+        return "the fill was refused"
+    }
+
+    // The record starts clean, so the call passes `check_send` and parks.
+    rewrite_args(NONE)
+    let worker_thread = try proc.thread_create(stack_top: stack_top(),
+                                               arg: 1) catch {
+        return "no worker thread"
+    }
+    let _ = worker_thread.start()
+    let _ = me.yield_now()
+
+    // The sibling's rewrite, then room: taking and dropping one tell settles
+    // it, which resumes the parked call.
+    rewrite_args(word)
+    print("SOS parkedrewrite: the call is parked, its record names {}", what)
+    var rec: [UInt; REC_WORDS] = [NONE; REC_WORDS]
+    if take(outlet, &var rec) != STATUS_OK {
+        return "the first take was refused"
+    }
+    let _ = sos_handle_release(rec[0])
+
+    // The other tells, then the call's message, which is last in the ring.
+    var taken: Int = 1
+    while taken < depth {
+        if take(outlet, &var rec) != STATUS_OK {
+            return "a tell was missing"
+        }
+        let _ = sos_handle_release(rec[0])
+        taken = taken + 1
+    }
+    rec = [NONE; REC_WORDS]
+    if take(outlet, &var rec) != STATUS_OK {
+        return "the call's message was missing"
+    }
+    if bare(&rec) {
+        if not still_held(word) {
+            return "the handle left the table"
+        }
+        print("SOS parkedrewrite: the message arrived without {}", what)
+    } else {
+        print("SOS parkedrewrite: the message carried {}", what)
+    }
+
+    var none: [UInt; SEND_WORDS] = [NONE; SEND_WORDS]
+    if sos_pipe_request_reply(rec[0], (&var none) as UnsafePointer<UInt>,
+                              (SEND_WORDS * sizeof<UInt>()) as UInt) != STATUS_OK {
+        return "the reply was refused"
+    }
+    let _ = worker_thread.join()
+    if call_status() != STATUS_OK {
+        return "the call did not answer Ok"
+    }
+    ""
+}
+
 func fail(system: &System, why: String) {
-    print("SOS parkedrewrite: {}\n", why)
+    print("SOS parkedrewrite: {}", why)
     let _ = system.shutdown(EXIT_FAILED)
 }
 
@@ -202,10 +297,6 @@ func initial(boot_handle: UInt) unsafe {
     let system = System(boot_handle: boot_handle)
     let proc = try system.process_self() catch {
         fail(&system, "no process handle")
-        return
-    }
-    let me = try proc.thread_self() catch {
-        fail(&system, "no thread handle")
         return
     }
     let raw_proc = ask_process(boot_handle)
@@ -218,65 +309,24 @@ func initial(boot_handle: UInt) unsafe {
     }
     let inlet = ends[0]
     let outlet = ends[1]
-
-    let depth = fill(inlet)
-    if depth == 0 {
-        fail(&system, "the fill was refused")
-        return
-    }
-
-    // The record starts clean, so the call passes `check_send` and parks.
     set_inlet(inlet)
-    let worker_thread = try proc.thread_create(stack_top: stack_top(), arg: 1) catch {
-        fail(&system, "no worker thread")
+    let stuck = event_without_transfer(raw_proc)
+    if stuck == NONE {
+        fail(&system, "no Event")
         return
     }
-    let _ = worker_thread.start()
-    let _ = me.yield_now()
-    let _ = system.debug_print("SOS parkedrewrite: the call is parked\n")
 
-    // The sibling's rewrite, then room: taking and dropping one tell settles
-    // it, which resumes the parked call.
-    rewrite_args(outlet)
-    let _ = system.debug_print("SOS parkedrewrite: the record names the outlet\n")
-    var rec: [UInt; REC_WORDS] = [NONE; REC_WORDS]
-    if take(outlet, &var rec) != STATUS_OK {
-        fail(&system, "the first take was refused")
-        return
-    }
-    let _ = sos_handle_release(rec[0])
-
-    // The other tells, then the call's message, which is last in the ring.
-    var taken: Int = 1
-    while taken < depth {
-        if take(outlet, &var rec) != STATUS_OK {
-            fail(&system, "a tell was missing")
+    let names = ["its own outlet", "a handle without Transfer", "a System",
+                 "a Process"]
+    let carried = [outlet, stuck, boot_handle, raw_proc]
+    var i: Int = 0
+    while i < 4 {
+        let wrong = one_round(&proc, inlet, outlet, carried[i], names[i])
+        if not wrong.is_empty() {
+            fail(&system, wrong)
             return
         }
-        let _ = sos_handle_release(rec[0])
-        taken = taken + 1
-    }
-    rec = [NONE; REC_WORDS]
-    if take(outlet, &var rec) != STATUS_OK {
-        fail(&system, "the call's message was missing")
-        return
-    }
-    if not bare(&rec) {
-        fail(&system, "the message carried the outlet")
-        return
-    }
-    let _ = system.debug_print("SOS parkedrewrite: the message arrived without it\n")
-
-    var none: [UInt; SEND_WORDS] = [NONE; SEND_WORDS]
-    if sos_pipe_request_reply(rec[0], (&var none) as UnsafePointer<UInt>,
-                              (SEND_WORDS * sizeof<UInt>()) as UInt) != STATUS_OK {
-        fail(&system, "the reply was refused")
-        return
-    }
-    let _ = worker_thread.join()
-    if call_status() != STATUS_OK {
-        fail(&system, "the call did not answer Ok")
-        return
+        i = i + 1
     }
 
     // The outlet never left this table, so releasing the two ends frees the

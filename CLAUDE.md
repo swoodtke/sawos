@@ -505,9 +505,10 @@ process that reaches the package by a
 `path` dependency builds the changed copy, for a described image (`image_file`)
 and for a case built by the runner (`root_pkg`, `children`) alike; the tree
 itself is never touched. Each edit must match once, or the case fails naming
-the row (`ns_mutant_edit_none` and `ns_mutant_edit_twice` hold that). A full
-run also
-compiles `tests/wipe_volatile.saw` to IR (`_check_wipe_volatile`) and fails
+the row (`ns_mutant_edit_none` and `ns_mutant_edit_twice` hold that). Cases
+that make the same kernel edits may share one compiled kernel, by naming it in
+`mutant_kernel`; two different edits under one name fail the run. A full run
+also compiles `tests/wipe_volatile.saw` to IR (`_check_wipe_volatile`) and fails
 unless `sosrt.wipe.wipe` holds `store volatile`, which no test of a buffer's
 value can tell from a plain store. It also runs `vendor musl check`
 (`_check_vendored_musl`), which holds the vendored musl to its pin and each

@@ -1,0 +1,194 @@
+// The caller's mistakes the kernel ends a process for, a child each (spec
+// §2.7, §2.1).
+//
+// Root runs `child-refusals` once for each of its rows, one after another in
+// one destination. The child prints the row's name and makes the row's call:
+//
+//   SOS refusals: DebugPrint without Debug
+//   SOS: process fault: access denied process=1
+//
+// The second line is the kernel's, which ended the child at the call. Of a
+// child that ended any other way root says how:
+//
+//   SOS refusals: row 0 went on: ok
+//
+// which is the call's status, or that a step before the call was refused. A
+// child whose row does not exist says so by its code, which ends the loop:
+//
+//   SOS refusals: ran 114 rows
+//
+// Every child is given what any row needs: its System, an allocation, the pool
+// and the console UART's window, and the two regions the build writes that no
+// board can give, an allocation over no RAM and a window of a shape the
+// hardware cannot grant (`odd_regions` in the runner's case).
+
+import sos.{System, Process, Memory, Pool, IoMemory, SosStatus}
+
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+
+/// A status no arm of this case can produce honestly.
+static BUG: SosStatus = SosStatus.Unknown
+
+/// The tags a child finds its boot set under. The allocation's carries the row.
+static TAG_BOOT: UInt = 1
+static TAG_POOL: UInt = 2
+static TAG_WINDOW: UInt = 3
+static TAG_NO_RAM: UInt = 4
+static TAG_NO_WINDOW: UInt = 5
+static TAG_LEFT: UInt = 6
+static TAG_ROW: UInt = 1000
+
+static KEY_CHILD: UInt = 9
+
+/// The §8 status word's two halves, and the kinds read here.
+static KIND_SHIFT: UInt = 16
+static CODE_MASK: UInt = 0xFFFF
+static EXITED: UInt = 1
+static FAULTED: UInt = 2
+
+/// A child's codes: the call came back with the status past `WENT_ON`, a step
+/// before it was refused, or there is no such row.
+static WENT_ON: UInt = 100
+static SET_UP_REFUSED: UInt = 300
+static NO_ROW: UInt = 400
+
+/// More rows than the child has, which the loop gives up after.
+static MAX_ROWS: UInt = 200
+
+static PAGE: UInt = 0x1000
+
+/// What every child is given a name for.
+struct Kit {
+    image: Memory,
+    dest: Memory,
+    memory: Memory,
+    pool: Pool,
+    window: IoMemory,
+    no_ram: Memory,
+    no_window: IoMemory,
+}
+
+extension Kit: NoCopy {}
+
+@export("_start")
+func _start(boot_handle: UInt) {
+    let system = System(boot_handle: boot_handle)
+
+    let proc = try system.process_self() catch {
+        let _ = system.debug_print("SOS refusals: no process handle\n")
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    try run(&system, &proc) catch {
+        print("SOS refusals: refused: {}", error)
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    let _ = system.shutdown(EXIT_OK)
+}
+
+func run(system: &System, proc: &Process) -> Result<Void, SosStatus> {
+    // The table's order: the child's image and its destination, the pool, the
+    // window, the two regions no board can give.
+    var image_rec = try proc.boot_handle_next()
+    var dest_rec = try proc.boot_handle_next()
+    var pool_rec = try proc.boot_handle_next()
+    var window_rec = try proc.boot_handle_next()
+    var no_ram_rec = try proc.boot_handle_next()
+    var no_window_rec = try proc.boot_handle_next()
+    guard let image = image_rec.take_memory() else { return BUG }
+    guard let dest = dest_rec.take_memory() else { return BUG }
+    guard let pool = pool_rec.take_pool() else { return BUG }
+    guard let window = window_rec.take_iomemory() else { return BUG }
+    guard let no_ram = no_ram_rec.take_memory() else { return BUG }
+    guard let no_window = no_window_rec.take_iomemory() else { return BUG }
+    let memory = try pool.allocate(len: PAGE)
+    let kit = Kit(image: move image, dest: move dest, memory: move memory,
+                  pool: move pool, window: move window,
+                  no_ram: move no_ram, no_window: move no_window)
+
+    var row: UInt = 0
+    while row < MAX_ROWS {
+        let status = try one_row(&system, &proc, &kit, row)
+        let kind = status >> KIND_SHIFT
+        let code = status & CODE_MASK
+        if kind == EXITED && code == NO_ROW {
+            print("SOS refusals: ran {} rows", row)
+            return
+        }
+        if kind == EXITED && code >= SET_UP_REFUSED {
+            print("SOS refusals: row {}: a step before the call answered {}",
+                  row, status_of(code - SET_UP_REFUSED))
+        } else if kind == EXITED && code >= WENT_ON {
+            print("SOS refusals: row {} went on: {}", row,
+                  status_of(code - WENT_ON))
+        } else if kind != FAULTED {
+            print("SOS refusals: row {} ended with status {}", row, status)
+        }
+        row = row + 1
+    }
+    return BUG
+}
+
+func status_of(code: UInt) -> SosStatus {
+    SosStatus.from(raw: UInt8.from(truncating: code)) ?? SosStatus.Unknown
+}
+
+/// Run the child on row `row`, answering its §8 status word.
+func one_row(system: &System, proc: &Process, kit: &Kit,
+             row: UInt) -> Result<UInt, SosStatus> {
+    let child = try system.process_create(image: &kit.image, memory: &kit.dest)
+    let boot = try system.mint()
+    try child.give(system: move boot, tag: TAG_BOOT) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    let memory = try kit.memory.mint()
+    try child.give(memory: move memory, tag: TAG_ROW + row) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    let pool = try kit.pool.mint()
+    try child.give(pool: move pool, tag: TAG_POOL) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    let window = try kit.window.mint()
+    try child.give(iomemory: move window, tag: TAG_WINDOW) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    let no_ram = try kit.no_ram.mint()
+    try child.give(memory: move no_ram, tag: TAG_NO_RAM) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    let no_window = try kit.no_window.mint()
+    try child.give(iomemory: move no_window, tag: TAG_NO_WINDOW) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    // The child leaves this one in its set.
+    let left = try kit.memory.mint()
+    try child.give(memory: move left, tag: TAG_LEFT) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+
+    let waiter = try proc.waiter_create()
+    try waiter.add(process: &child, key: KEY_CHILD)
+    try child.start(boot_tag: TAG_BOOT)
+    let woke = try waiter.wait()
+    match woke.what {
+        case Process(word) -> { return word },
+        case _ -> { return BUG },
+    }
+}

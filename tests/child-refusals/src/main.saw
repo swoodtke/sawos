@@ -1,0 +1,1173 @@
+// Test child: makes the one call its row names, which the kernel must refuse.
+//
+// Its boot set holds what the rows need: an allocation, a pool and the console
+// UART's window, and two regions of the build's that no board can give, an
+// allocation over no RAM and a window of a shape the hardware cannot grant.
+// The allocation's tag, less `TAG_ROW`, is the row. One record more is left in
+// the set, for the rows that ask for the next. The child prints the row's name,
+// then makes the call:
+//
+//   an op on a handle that lacks the one right the op asks for;
+//   an attach of a waitable whose handle lacks `Wait`;
+//   a message that carries a handle without `Transfer`, or of a kind no
+//   message carries;
+//   an op number the handle's kind has not got;
+//   a word that names nothing, passed where a handle is wanted;
+//   a handle of a kind the call does not take, or an attach of one that is not
+//   waitable;
+//   a word outside its domain;
+//   a record of a length that is not the record's;
+//   an object in the wrong state, or another thread where the op is the
+//   caller's own;
+//   a record or a buffer in no memory of this process.
+//
+// Every one is the caller's mistake, so the kernel ends the process at the
+// call and its fault line follows the name. Everything else about each call is
+// in order, so that a kernel without the check answers it, and the child exits
+// with `WENT_ON` and the status. A row whose op ends the thread or the process
+// passes `WENT_ON` as the code. A row past the last exits with `NO_ROW`.
+//
+// The calls are made with raw words, so that nothing above the kernel stops
+// one first. A handle is narrowed by minting a sibling, or, for the three kinds
+// that have one name, by the process's own ceiling before the handle is made.
+
+import sos.{System, SystemRight, ProcessRight, ThreadRight, EventRight,
+            WaiterRight, InterruptRight, ClockRight, TimerRight, IoMemoryRight,
+            PipeInletRight, PipeOutletRight, PipeReplyRight, PipeRequestRight,
+            HandleKind, SlabKind, ClockType, EventMode, MapAccess, ALL_RIGHTS,
+            PIPE_MSG_HANDLES,
+            sos_system_debug_print, sos_system_process_self,
+            sos_system_process_create, sos_system_slab_donate,
+            sos_system_interrupt_bind, sos_system_clock_get,
+            sos_process_thread_create, sos_process_thread_self,
+            sos_process_exit, sos_process_event_create,
+            sos_process_waiter_create, sos_process_start, sos_process_give,
+            sos_process_boot_handle_next, sos_process_pipe_create,
+            sos_process_restrict_rights, sos_thread_exit, sos_thread_yield,
+            sos_event_signal, sos_event_receive, sos_interrupt_ack,
+            sos_clock_timer_create, sos_waiter_add, sos_waiter_wait,
+            sos_pool_allocate, sos_memory_map, sos_iomemory_map,
+            sos_mapping_unmap,
+            sos_pipe_inlet_post, sos_pipe_inlet_call, sos_pipe_outlet_take,
+            sos_pipe_request_reply, sos_pipe_request_reply_wait,
+            sos_pipe_request_write_area, sos_handle_mint, sos_handle_release,
+            sos_wait_word, sos_park}
+import sosabi.{SystemOp, ProcessOp, ThreadOp, WaiterOp, ClockOp, TimerOp,
+               MemoryOp, IoMemoryOp, MappingOp, PipeInletOp, PipeOutletOp,
+               PipeReplyOp, PipeRequestOp, ResolvePending,
+               ENTRY_IMAGE}
+
+// The raw form, for the ops with no floor function and the numbers that are
+// no op.
+extern "C" {
+    func sos_syscall3(handle: UInt, op: UInt, arg0: UInt, arg1: UInt,
+                      arg2: UInt, value_out: UnsafePointer<UInt>) -> UInt
+}
+
+/// What the launcher gives, by tag. The allocation's is `TAG_ROW` and the row.
+static TAG_POOL: UInt = 2
+static TAG_WINDOW: UInt = 3
+static TAG_NO_RAM: UInt = 4
+static TAG_NO_WINDOW: UInt = 5
+static TAG_ROW: UInt = 1000
+
+/// The records this process takes: every tag's but the last.
+static TAKEN: UInt = 5
+
+/// How this process ends when the call under test came back: this and the
+/// status it answered.
+static WENT_ON: UInt = 100
+/// A step before the call under test was refused.
+static SET_UP_REFUSED: UInt = 300
+/// There is no such row.
+static NO_ROW: UInt = 400
+
+/// How many rows each table has.
+static SYSTEM_ROWS: UInt = 6
+static PROCESS_ROWS: UInt = 10
+static OBJECT_ROWS: UInt = 13
+static ATTACH_ROWS: UInt = 8
+static MESSAGE_ROWS: UInt = 7
+static BAD_OP_ROWS: UInt = 16
+static DEAD_ROWS: UInt = 7
+static KIND_ROWS: UInt = 10
+static WORD_ROWS: UInt = 10
+static LENGTH_ROWS: UInt = 8
+static STATE_ROWS: UInt = 6
+static PLACE_ROWS: UInt = 13
+
+static STATUS_OK: UInt = 0
+
+/// The word that names nothing.
+static NONE: UInt = 0
+
+/// An op number no kind has, and one inside the Process ops' numbers that
+/// names no op.
+static NO_OP: UInt = 99
+static PROCESS_OP_GAP: UInt = 17
+
+/// A word past the values of every enum an op takes.
+static NO_VALUE: UInt = 99
+
+/// An aligned address in no memory of any process.
+static NOWHERE: UInt = 8
+
+/// A length no record has: one word.
+static SHORT_WORDS: Int = 1
+
+/// A line every board wires and none asserts unasked.
+static QUIET_LINE: UInt = 5
+
+/// The console UART's line and the register and bit that make it assert that
+/// line while its transmitter is empty: the 16550 of the 32-bit board (IER bit
+/// 1, a byte wide) and the PL011 of the 64-bit one (IMSC bit 5, a word wide).
+static NS16550_LINE: UInt = 10
+static NS16550_IER: UInt = 0x01
+static NS16550_TX_EMPTY: UInt8 = 0x02
+static PL011_LINE: UInt = 33
+static PL011_IMSC: UInt = 0x38
+static PL011_TX: UInt32 = 0x20
+
+static PAGE: UInt = 0x1000
+
+/// A created process's destination: a page of code and the kernel's stack
+/// grant at the top on every profile here.
+static CREATED_LEN: UInt = 0x1_0000
+
+/// The sosimg format as `imgformat` lays it out: a 24-byte header, then a
+/// 24-byte record per segment, little-endian.
+static MAGIC: UInt32 = 0x4953_4F53
+static VERSION: UInt32 = 3
+static PRIO: UInt32 = 0x0101_0100
+static ARCH_RISCV32: UInt32 = 1
+static ARCH_ARM64: UInt32 = 2
+static READ_EXECUTE: UInt32 = 5
+
+/// arm64's canonical link base, `hal.USER_IMAGE_BASE`.
+static ARM64_LINK_BASE: UInt = 0x4020_0000
+
+/// A send record's words: body address, length, then the handle words. A
+/// `ReplyWait` record is a Waiter's word and then those.
+static SEND_WORDS: Int = 2 + PIPE_MSG_HANDLES
+static REPLY_WAIT_WORDS: Int = 1 + SEND_WORDS
+static BOOT_WORDS: Int = 3
+
+/// Room for any record the kernel writes.
+static REC_WORDS: Int = 64
+
+static KEY: UInt = 7
+
+/// A second thread's stack, which no thread runs on.
+static STACK_WORDS: Int = 64
+static STACK_ALIGN: UInt = 16
+unsafe static var STACK: [UInt64; STACK_WORDS] = [0; STACK_WORDS]
+
+/// Where the kernel's answers land.
+unsafe static var REC: [UInt; REC_WORDS] = [0; REC_WORDS]
+unsafe static var BYTES: [UInt8; 8] = [0; 8]
+
+/// What this process holds, as raw words.
+struct Held {
+    system: UInt,
+    process: UInt,
+    memory: UInt,
+    pool: UInt,
+    window: UInt,
+    no_ram: UInt,
+    no_window: UInt,
+}
+
+func rec_at() unsafe -> UnsafePointer<UInt> {
+    (&var REC) as UnsafePointer<UInt>
+}
+
+func words(n: Int) -> UInt {
+    (n * sizeof<UInt>()) as UInt
+}
+
+func stack_top() unsafe -> UInt {
+    let base = ((&var STACK) as UnsafePointer<UInt64>) as UInt
+    let top = base + (STACK_WORDS as UInt) * 8
+    top - (top % STACK_ALIGN)
+}
+
+/// End here when a step before the call under test was refused.
+func need(process: UInt, status: UInt) {
+    if status != STATUS_OK {
+        let _ = sos_process_exit(process, SET_UP_REFUSED + status)
+    }
+}
+
+/// `word` without `right`: a sibling that keeps every other right.
+func without(h: &Held, word: UInt, right: UInt32) unsafe -> UInt {
+    var out: UInt = NONE
+    need(h.process, sos_handle_mint(word, (ALL_RIGHTS & ~right) as UInt,
+                                    (&var out) as UnsafePointer<UInt>))
+    out
+}
+
+/// Every handle of `kind` this process is handed from here on lacks `right`.
+func cap(h: &Held, kind: HandleKind, right: UInt32) unsafe {
+    need(h.process, sos_process_restrict_rights(
+        h.process, kind as UInt, (ALL_RIGHTS & ~right) as UInt))
+}
+
+func event(h: &Held) unsafe -> UInt {
+    var out: UInt = NONE
+    need(h.process, sos_process_event_create(h.process, EventMode.Or as UInt,
+                                             (&var out) as UnsafePointer<UInt>))
+    out
+}
+
+func waiter(h: &Held) unsafe -> UInt {
+    var out: UInt = NONE
+    need(h.process, sos_process_waiter_create(
+        h.process, (&var out) as UnsafePointer<UInt>))
+    out
+}
+
+/// A Waiter a wait on answers at once: a signalled Event is attached to it.
+func ready_waiter(h: &Held) unsafe -> UInt {
+    let w = waiter(&h)
+    let e = event(&h)
+    need(h.process, sos_event_signal(e, 1))
+    need(h.process, sos_waiter_add(w, e, KEY, 0))
+    w
+}
+
+func clock(h: &Held) unsafe -> UInt {
+    var out: UInt = NONE
+    need(h.process, sos_system_clock_get(h.system, ClockType.Monotonic as UInt,
+                                         (&var out) as UnsafePointer<UInt>))
+    out
+}
+
+func timer(h: &Held) unsafe -> UInt {
+    var out: UInt = NONE
+    need(h.process, sos_clock_timer_create(clock(&h),
+                                           (&var out) as UnsafePointer<UInt>))
+    out
+}
+
+func thread(h: &Held) unsafe -> UInt {
+    var out: UInt = NONE
+    need(h.process, sos_process_thread_self(h.process,
+                                            (&var out) as UnsafePointer<UInt>))
+    out
+}
+
+func interrupt(h: &Held, line: UInt) unsafe -> UInt {
+    var out: UInt = NONE
+    need(h.process, sos_system_interrupt_bind(
+        h.system, line, (&var out) as UnsafePointer<UInt>))
+    out
+}
+
+/// A Mapping over the allocation.
+func mapping(h: &Held) unsafe -> UInt {
+    var out: UInt = NONE
+    need(h.process, sos_memory_map(h.memory, h.process, MapAccess.Read as UInt,
+                                   0, (&var out) as UnsafePointer<UInt>))
+    out
+}
+
+/// A connection's two ends: inlet, then outlet.
+func pipe(h: &Held) unsafe -> (UInt, UInt) {
+    var ends: [UInt; 2] = [NONE; 2]
+    need(h.process, sos_process_pipe_create(h.process,
+                                            (&var ends) as UnsafePointer<UInt>,
+                                            words(2)))
+    (ends[0], ends[1])
+}
+
+/// Post an empty message through `inlet` carrying `carried`, answering the
+/// status, with the claim in `claim`.
+func post(inlet: UInt, carried: UInt, claim: &var UInt) unsafe -> UInt {
+    var msg: [UInt; SEND_WORDS] = [NONE; SEND_WORDS]
+    msg[2] = carried
+    sos_pipe_inlet_post(inlet, (&var msg) as UnsafePointer<UInt>,
+                        words(SEND_WORDS), (&var claim) as UnsafePointer<UInt>)
+}
+
+/// The claim of a message this process posted to itself.
+func reply(h: &Held) unsafe -> UInt {
+    let (inlet, _outlet) = pipe(&h)
+    var claim: UInt = NONE
+    need(h.process, post(inlet, NONE, &var claim))
+    claim
+}
+
+/// The obligation of a message this process posted to itself and took, its
+/// claim still held.
+func request(h: &Held) unsafe -> UInt {
+    let (inlet, outlet) = pipe(&h)
+    var claim: UInt = NONE
+    need(h.process, post(inlet, NONE, &var claim))
+    need(h.process, sos_pipe_outlet_take(outlet, rec_at(), words(REC_WORDS)))
+    REC[0]
+}
+
+/// Where mapping `view` lies.
+func base_of(h: &Held, view: UInt) unsafe -> UInt {
+    var base: UInt = 0
+    need(h.process, sos_syscall3(view, MappingOp.Base as UInt, 0, 0, 0,
+                                 (&var base) as UnsafePointer<UInt>))
+    base
+}
+
+/// `len` bytes of the pool, mapped to be written: the allocation, then where
+/// it is mapped and the Mapping.
+func room(h: &Held, len: UInt) unsafe -> (UInt, UInt, UInt) {
+    var memory: UInt = NONE
+    need(h.process, sos_pool_allocate(h.pool, len, 0, 0,
+                                      (&var memory) as UnsafePointer<UInt>))
+    var view: UInt = NONE
+    need(h.process, sos_memory_map(memory, h.process,
+                                   MapAccess.Read | MapAccess.Write, 0,
+                                   (&var view) as UnsafePointer<UInt>))
+    (memory, base_of(&h, view), view)
+}
+
+func poke(at: UInt, value: UInt32) unsafe {
+    UnsafeMemory<UInt32, Device>(at).write(value)
+}
+
+/// A process this one created and did not start, from an image written here:
+/// one zero-filled page to read and execute, linked at its entry. That is the
+/// canonical base on arm64, and on riscv32 the destination's own address,
+/// which is where a mapping of it lies.
+func created(h: &Held) unsafe -> UInt {
+    let (dest, dest_at, dest_view) = room(&h, CREATED_LEN)
+    need(h.process, sos_mapping_unmap(dest_view))
+    let (image, at, _view) = room(&h, PAGE)
+    let wide = sizeof<UInt>() == 8
+    let link = if wide { ARM64_LINK_BASE } else { dest_at }
+    let arch = if wide { ARCH_ARM64 } else { ARCH_RISCV32 }
+    poke(at, MAGIC)
+    poke(at + 4, VERSION | (1 << 16) | (arch << 24))
+    poke(at + 8, PRIO)
+    poke(at + 12, 0)
+    poke(at + 16, link as UInt32)
+    poke(at + 20, 0)
+    poke(at + 24, link as UInt32)
+    poke(at + 28, 0)
+    poke(at + 32, 0)
+    poke(at + 36, 0)
+    poke(at + 40, PAGE as UInt32)
+    poke(at + 44, READ_EXECUTE)
+    var child: UInt = NONE
+    need(h.process, sos_system_process_create(
+        h.system, image, dest, NONE, (&var child) as UnsafePointer<UInt>))
+    child
+}
+
+/// The claim of a message this process posted to itself on a connection whose
+/// outlet is gone, so a call that asks for the reply answers and never parks.
+func dead_reply(h: &Held) unsafe -> UInt {
+    let (inlet, outlet) = pipe(&h)
+    var claim: UInt = NONE
+    need(h.process, post(inlet, NONE, &var claim))
+    need(h.process, sos_handle_release(outlet))
+    claim
+}
+
+/// `ReplyWait` through `request` with an empty reply, on the Waiter `waiter`
+/// names, its answer at `at`.
+func reply_wait(request: UInt, waiter: UInt, at: UInt) unsafe -> UInt {
+    var msg: [UInt; REPLY_WAIT_WORDS] = [NONE; REPLY_WAIT_WORDS]
+    msg[0] = waiter
+    call(request, PipeRequestOp.ReplyWait as UInt,
+         ((&var msg) as UnsafePointer<UInt>) as UInt, words(REPLY_WAIT_WORDS),
+         at)
+}
+
+/// The word of an Event this process has let go of, which names nothing.
+func dead(h: &Held) unsafe -> UInt {
+    let word = event(&h)
+    need(h.process, sos_handle_release(word))
+    word
+}
+
+/// The outlet of a connection with one message in it.
+func full_outlet(h: &Held) unsafe -> UInt {
+    let (inlet, outlet) = pipe(&h)
+    var claim: UInt = NONE
+    need(h.process, post(inlet, NONE, &var claim))
+    outlet
+}
+
+/// A second thread of this process, not started.
+func second_thread(h: &Held) unsafe -> UInt {
+    var out: UInt = NONE
+    need(h.process, sos_process_thread_create(
+        h.process, ENTRY_IMAGE, stack_top(), 0,
+        (&var out) as UnsafePointer<UInt>))
+    out
+}
+
+/// Attach `target` to a new Waiter.
+func attach(h: &Held, target: UInt) unsafe -> UInt {
+    sos_waiter_add(waiter(&h), target, KEY, 0)
+}
+
+/// Call op `op` of `handle` with arguments of zero.
+func op(handle: UInt, op: UInt) unsafe -> UInt {
+    var ignored: UInt = 0
+    sos_syscall3(handle, op, 0, 0, 0, (&var ignored) as UnsafePointer<UInt>)
+}
+
+/// Call op `op` of `handle` with three words.
+func call(handle: UInt, op: UInt, a: UInt, b: UInt, c: UInt) unsafe -> UInt {
+    var ignored: UInt = 0
+    sos_syscall3(handle, op, a, b, c, (&var ignored) as UnsafePointer<UInt>)
+}
+
+/// Whether the console UART asserts its line while its transmitter is empty,
+/// which it is once nothing prints.
+func transmit_line(base: UInt, on: Bool) unsafe {
+    if sizeof<UInt>() == 8 {
+        UnsafeMemory<UInt32, Device>(base + PL011_IMSC).write(
+            if on { PL011_TX } else { 0 })
+    } else {
+        UnsafeMemory<UInt8, Device>(base + NS16550_IER).write(
+            if on { NS16550_TX_EMPTY } else { 0 })
+    }
+}
+
+/// The console UART's Interrupt without `Ack`, fired and not acknowledged.
+func fired_interrupt(h: &Held) unsafe -> UInt {
+    cap(&h, HandleKind.Interrupt, InterruptRight.Ack as UInt32)
+    let irq = interrupt(&h, if sizeof<UInt>() == 8 { PL011_LINE }
+                            else { NS16550_LINE })
+    let w = waiter(&h)
+    need(h.process, sos_waiter_add(w, irq, KEY, 0))
+    var view: UInt = NONE
+    need(h.process, sos_iomemory_map(h.window, h.process,
+                                     (&var view) as UnsafePointer<UInt>))
+    let base = base_of(&h, view)
+    transmit_line(base, true)
+    need(h.process, sos_waiter_wait(w, rec_at(), words(REC_WORDS)))
+    transmit_line(base, false)
+    irq
+}
+
+/// The rows of a System handle that lacks a right.
+func system_row(n: UInt, h: &Held) unsafe -> UInt {
+    var out: UInt = NONE
+    let value = (&var out) as UnsafePointer<UInt>
+    if n == 0 {
+        say("DebugPrint without Debug")
+        return sos_system_debug_print(
+            without(&h, h.system, SystemRight.Debug as UInt32), 0x2E)
+    }
+    if n == 1 {
+        say("ProcessSelf without ProcessSelf")
+        return sos_system_process_self(
+            without(&h, h.system, SystemRight.ProcessSelf as UInt32),
+            ALL_RIGHTS as UInt, value)
+    }
+    if n == 2 {
+        say("ClockGet without ClockGet")
+        return sos_system_clock_get(
+            without(&h, h.system, SystemRight.ClockGet as UInt32),
+            ClockType.Monotonic as UInt, value)
+    }
+    if n == 3 {
+        // One allocation as image and destination: `BadImage`, a status.
+        say("ProcessCreate without ProcessCreate")
+        return sos_system_process_create(
+            without(&h, h.system, SystemRight.ProcessCreate as UInt32),
+            h.memory, h.memory, NONE, value)
+    }
+    if n == 4 {
+        say("SlabDonate without SlabDonate")
+        var gift: UInt = NONE
+        need(h.process, sos_pool_allocate(h.pool, PAGE, 0, 0,
+                                          (&var gift) as UnsafePointer<UInt>))
+        return sos_system_slab_donate(
+            without(&h, h.system, SystemRight.SlabDonate as UInt32),
+            SlabKind.Events as UInt, gift)
+    }
+    say("StatsRegionMap without StatsRegionMap")
+    sos_syscall3(without(&h, h.system, SystemRight.StatsRegionMap as UInt32),
+                 SystemOp.StatsRegionMap as UInt, rec_at() as UInt,
+                 words(REC_WORDS), 0, value)
+}
+
+/// The rows of a Process handle that lacks a right.
+func process_row(n: UInt, h: &Held) unsafe -> UInt {
+    var out: UInt = NONE
+    let value = (&var out) as UnsafePointer<UInt>
+    if n == 0 {
+        say("ThreadCreate without ThreadCreate")
+        return sos_process_thread_create(
+            without(&h, h.process, ProcessRight.ThreadCreate as UInt32),
+            ENTRY_IMAGE, stack_top(), 0, value)
+    }
+    if n == 1 {
+        say("ThreadSelf without ThreadSelf")
+        return sos_process_thread_self(
+            without(&h, h.process, ProcessRight.ThreadSelf as UInt32), value)
+    }
+    if n == 2 {
+        say("Process Exit without Exit")
+        return sos_process_exit(
+            without(&h, h.process, ProcessRight.Exit as UInt32), WENT_ON)
+    }
+    if n == 3 {
+        say("EventCreate without EventCreate")
+        return sos_process_event_create(
+            without(&h, h.process, ProcessRight.EventCreate as UInt32),
+            EventMode.Or as UInt, value)
+    }
+    if n == 4 {
+        say("WaiterCreate without WaiterCreate")
+        return sos_process_waiter_create(
+            without(&h, h.process, ProcessRight.WaiterCreate as UInt32), value)
+    }
+    if n == 5 {
+        say("BootHandleNext without BootHandles")
+        return sos_process_boot_handle_next(
+            without(&h, h.process, ProcessRight.BootHandles as UInt32),
+            rec_at(), words(BOOT_WORDS))
+    }
+    if n == 6 {
+        say("Give without Give")
+        return sos_process_give(
+            without(&h, created(&h), ProcessRight.Give as UInt32), event(&h),
+            KEY, ALL_RIGHTS as UInt)
+    }
+    if n == 7 {
+        say("PipeCreate without PipeCreate")
+        return sos_process_pipe_create(
+            without(&h, h.process, ProcessRight.PipeCreate as UInt32),
+            rec_at(), words(2))
+    }
+    if n == 8 {
+        say("Map into a Process without Map")
+        return sos_memory_map(
+            h.memory, without(&h, h.process, ProcessRight.Map as UInt32),
+            MapAccess.Read as UInt, 0, value)
+    }
+    say("Start without Start")
+    sos_process_start(
+        without(&h, created(&h), ProcessRight.Start as UInt32), 0, 0)
+}
+
+/// The rows of the other kinds, each op on a handle without its right.
+func object_row(n: UInt, h: &Held) unsafe -> UInt {
+    var out: UInt = NONE
+    let value = (&var out) as UnsafePointer<UInt>
+    if n == 0 {
+        say("Yield without Control")
+        return sos_thread_yield(
+            without(&h, thread(&h), ThreadRight.Control as UInt32))
+    }
+    if n == 1 {
+        say("Thread Exit without Control")
+        return sos_thread_exit(
+            without(&h, thread(&h), ThreadRight.Control as UInt32), WENT_ON)
+    }
+    if n == 2 {
+        say("Receive without Receive")
+        return sos_event_receive(
+            without(&h, event(&h), EventRight.Receive as UInt32), value)
+    }
+    if n == 3 {
+        say("Wait without Wait")
+        return sos_waiter_wait(
+            without(&h, ready_waiter(&h), WaiterRight.Wait as UInt32),
+            rec_at(), words(REC_WORDS))
+    }
+    if n == 4 {
+        let irq = fired_interrupt(&h)
+        say("Ack without Ack")
+        return sos_interrupt_ack(irq)
+    }
+    if n == 5 {
+        say("TimerCreate without TimerCreate")
+        return sos_clock_timer_create(
+            without(&h, clock(&h), ClockRight.TimerCreate as UInt32), value)
+    }
+    if n == 6 {
+        say("Take without Take")
+        let (inlet, outlet) = pipe(&h)
+        var claim: UInt = NONE
+        need(h.process, post(inlet, NONE, &var claim))
+        return sos_pipe_outlet_take(
+            without(&h, outlet, PipeOutletRight.Take as UInt32), rec_at(),
+            words(REC_WORDS))
+    }
+    if n == 7 {
+        say("ReplyWait on a Waiter without Wait")
+        var msg: [UInt; REPLY_WAIT_WORDS] = [NONE; REPLY_WAIT_WORDS]
+        msg[0] = without(&h, ready_waiter(&h), WaiterRight.Wait as UInt32)
+        return sos_pipe_request_reply_wait(
+            request(&h), (&var msg) as UnsafePointer<UInt>,
+            words(REPLY_WAIT_WORDS), rec_at(), value)
+    }
+    if n == 8 {
+        say("Disarm without Arm")
+        return op(without(&h, timer(&h), TimerRight.Arm as UInt32),
+                  TimerOp.Disarm as UInt)
+    }
+    if n == 9 {
+        // The Waiter holds an attachment under the key.
+        say("Remove without Attach")
+        return call(without(&h, ready_waiter(&h), WaiterRight.Attach as UInt32),
+                    WaiterOp.Remove as UInt, KEY, 0, 0)
+    }
+    if n == 10 {
+        say("Carve without Carve")
+        return call(without(&h, h.window, IoMemoryRight.Carve as UInt32),
+                    IoMemoryOp.Carve as UInt, 0, PAGE, 0)
+    }
+    if n == 11 {
+        say("Ready without Wait")
+        cap(&h, HandleKind.PipeReply, PipeReplyRight.Wait as UInt32)
+        return op(dead_reply(&h), PipeReplyOp.Ready as UInt)
+    }
+    // The message lent no area, and a write of no bytes asks for none.
+    say("WriteArea without Area")
+    cap(&h, HandleKind.PipeRequest, PipeRequestRight.Area as UInt32)
+    let nothing = (&var BYTES) as UnsafePointer<UInt8>
+    sos_pipe_request_write_area(request(&h), 0, 0,
+                                nothing as UnsafeConstPointer<UInt8>, 0, value)
+}
+
+/// The attaches of a waitable whose handle lacks `Wait`, a kind each.
+func attach_row(n: UInt, h: &Held) unsafe -> UInt {
+    if n == 0 {
+        say("attach an Event without Wait")
+        return attach(&h, without(&h, event(&h), EventRight.Wait as UInt32))
+    }
+    if n == 1 {
+        say("attach an Interrupt without Wait")
+        cap(&h, HandleKind.Interrupt, InterruptRight.Wait as UInt32)
+        return attach(&h, interrupt(&h, QUIET_LINE))
+    }
+    if n == 2 {
+        say("attach a Timer without Wait")
+        return attach(&h, without(&h, timer(&h), TimerRight.Wait as UInt32))
+    }
+    if n == 3 {
+        say("attach a Process without Wait")
+        return attach(
+            &h, without(&h, created(&h), ProcessRight.Wait as UInt32))
+    }
+    if n == 4 {
+        say("attach a PipeInlet without Wait")
+        let (inlet, _outlet) = pipe(&h)
+        return attach(&h, without(&h, inlet, PipeInletRight.Wait as UInt32))
+    }
+    if n == 5 {
+        say("attach a PipeOutlet without Wait")
+        let (_inlet, outlet) = pipe(&h)
+        return attach(&h, without(&h, outlet, PipeOutletRight.Wait as UInt32))
+    }
+    if n == 6 {
+        say("attach a PipeReply without Wait")
+        cap(&h, HandleKind.PipeReply, PipeReplyRight.Wait as UInt32)
+        return attach(&h, reply(&h))
+    }
+    say("attach a PipeRequest without Wait")
+    cap(&h, HandleKind.PipeRequest, PipeRequestRight.Wait as UInt32)
+    attach(&h, request(&h))
+}
+
+/// The messages that carry a handle they may not.
+func message_row(n: UInt, h: &Held) unsafe -> UInt {
+    var msg: [UInt; SEND_WORDS] = [NONE; SEND_WORDS]
+    var claim: UInt = NONE
+    let stuck = without(&h, event(&h), EventRight.Transfer as UInt32)
+    msg[2] = stuck
+    if n == 0 {
+        say("Post carrying a handle without Transfer")
+        let (inlet, _outlet) = pipe(&h)
+        return post(inlet, stuck, &var claim)
+    }
+    if n == 1 {
+        // With the outlet gone the call answers rather than parks, once the
+        // message has been checked.
+        say("Call carrying a handle without Transfer")
+        let (inlet, outlet) = pipe(&h)
+        need(h.process, sos_handle_release(outlet))
+        return sos_pipe_inlet_call(inlet, (&var msg) as UnsafePointer<UInt>,
+                                   words(SEND_WORDS), rec_at(),
+                                   (&var claim) as UnsafePointer<UInt>)
+    }
+    if n == 2 {
+        say("Reply carrying a handle without Transfer")
+        return sos_pipe_request_reply(request(&h),
+                                      (&var msg) as UnsafePointer<UInt>,
+                                      words(SEND_WORDS))
+    }
+    if n == 3 {
+        say("ReplyWait carrying a handle without Transfer")
+        var both: [UInt; REPLY_WAIT_WORDS] = [NONE; REPLY_WAIT_WORDS]
+        both[0] = ready_waiter(&h)
+        both[3] = stuck
+        return sos_pipe_request_reply_wait(
+            request(&h), (&var both) as UnsafePointer<UInt>,
+            words(REPLY_WAIT_WORDS), rec_at(),
+            (&var claim) as UnsafePointer<UInt>)
+    }
+    let (inlet, _outlet) = pipe(&h)
+    if n == 4 {
+        say("Post carrying a System")
+        return post(inlet, h.system, &var claim)
+    }
+    if n == 5 {
+        say("Post carrying a Process")
+        return post(inlet, h.process, &var claim)
+    }
+    say("Post carrying a Clock")
+    post(inlet, clock(&h), &var claim)
+}
+
+/// An op number no op of the kind has, a kind each.
+func bad_op_row(n: UInt, h: &Held) unsafe -> UInt {
+    if n == 0 {
+        say("a System op that is none")
+        return op(h.system, NO_OP)
+    }
+    if n == 1 {
+        say("a Process op that is none")
+        return op(h.process, PROCESS_OP_GAP)
+    }
+    if n == 2 {
+        say("a Thread op that is none")
+        return op(thread(&h), NO_OP)
+    }
+    if n == 3 {
+        say("an Event op that is none")
+        return op(event(&h), NO_OP)
+    }
+    if n == 4 {
+        say("a Waiter op that is none")
+        return op(waiter(&h), NO_OP)
+    }
+    if n == 5 {
+        say("an Interrupt op that is none")
+        return op(interrupt(&h, QUIET_LINE), NO_OP)
+    }
+    if n == 6 {
+        say("a Clock op that is none")
+        return op(clock(&h), NO_OP)
+    }
+    if n == 7 {
+        say("a Timer op that is none")
+        return op(timer(&h), NO_OP)
+    }
+    if n == 8 {
+        say("a Memory op that is none")
+        return op(h.memory, NO_OP)
+    }
+    if n == 9 {
+        say("a Pool op that is none")
+        return op(h.pool, NO_OP)
+    }
+    if n == 10 {
+        say("an IoMemory op that is none")
+        return op(h.window, NO_OP)
+    }
+    if n == 11 {
+        say("a Mapping op that is none")
+        return op(mapping(&h), NO_OP)
+    }
+    let (inlet, outlet) = pipe(&h)
+    if n == 12 {
+        say("a PipeInlet op that is none")
+        return op(inlet, NO_OP)
+    }
+    if n == 13 {
+        say("a PipeOutlet op that is none")
+        return op(outlet, NO_OP)
+    }
+    if n == 14 {
+        say("a PipeReply op that is none")
+        return op(reply(&h), NO_OP)
+    }
+    say("a PipeRequest op that is none")
+    op(request(&h), NO_OP)
+}
+
+/// A word that names nothing, where a call takes a handle in an argument. An
+/// Event is made ahead of the attach, so that a kernel without the refusal has
+/// one to take the word for.
+func dead_row(n: UInt, h: &Held) unsafe -> UInt {
+    var out: UInt = NONE
+    let value = (&var out) as UnsafePointer<UInt>
+    if n == 0 {
+        say("ProcessCreate from a dead word")
+        return sos_system_process_create(h.system, dead(&h), h.memory, NONE,
+                                         value)
+    }
+    if n == 1 {
+        say("ProcessCreate bounded by a dead word")
+        return sos_system_process_create(h.system, h.memory, h.memory,
+                                         dead(&h), value)
+    }
+    if n == 2 {
+        say("Give of a dead word")
+        return sos_process_give(created(&h), dead(&h), KEY, ALL_RIGHTS as UInt)
+    }
+    if n == 3 {
+        say("attach a dead word")
+        let _ = event(&h)
+        return attach(&h, dead(&h))
+    }
+    if n == 4 {
+        say("Mint from a dead word")
+        return sos_handle_mint(dead(&h), ALL_RIGHTS as UInt, value)
+    }
+    if n == 5 {
+        say("Post carrying a dead word")
+        let (inlet, _outlet) = pipe(&h)
+        return post(inlet, dead(&h), &var out)
+    }
+    say("ReplyWait on a dead word")
+    let _ = ready_waiter(&h)
+    reply_wait(request(&h), dead(&h), rec_at() as UInt)
+}
+
+/// A handle of a kind the call does not take. An Event is made ahead of each
+/// attach, so that a kernel without the refusal has one to take the handle for.
+func kind_row(n: UInt, h: &Held) unsafe -> UInt {
+    var out: UInt = NONE
+    let e = event(&h)
+    if n == 0 {
+        say("attach a Thread")
+        return attach(&h, thread(&h))
+    }
+    if n == 1 {
+        say("attach a Waiter")
+        return attach(&h, waiter(&h))
+    }
+    if n == 2 {
+        say("attach a Clock")
+        return attach(&h, clock(&h))
+    }
+    if n == 3 {
+        say("attach a Memory")
+        return attach(&h, h.memory)
+    }
+    if n == 4 {
+        say("attach an IoMemory")
+        return attach(&h, h.window)
+    }
+    if n == 5 {
+        say("attach a Mapping")
+        return attach(&h, mapping(&h))
+    }
+    if n == 6 {
+        say("Map into an Event")
+        return call(h.memory, MemoryOp.Map as UInt, e, MapAccess.Read as UInt,
+                    0)
+    }
+    if n == 7 {
+        say("SlabDonate of a Process")
+        return sos_system_slab_donate(h.system, SlabKind.Events as UInt,
+                                      h.process)
+    }
+    if n == 8 {
+        say("ProcessCreate bounded by an Event")
+        return sos_system_process_create(h.system, h.memory, h.memory, e,
+                                         (&var out) as UnsafePointer<UInt>)
+    }
+    say("ReplyWait on an Event")
+    let _ = ready_waiter(&h)
+    reply_wait(request(&h), e, rec_at() as UInt)
+}
+
+/// A word outside its domain.
+func word_row(n: UInt, h: &Held) unsafe -> UInt {
+    let map = MemoryOp.Map as UInt
+    let carve = IoMemoryOp.Carve as UInt
+    if n == 0 {
+        say("QuotaPeak of no kind")
+        return call(h.process, ProcessOp.QuotaPeak as UInt, NO_VALUE, 0, 0)
+    }
+    if n == 1 {
+        say("SlabDonate to no slab")
+        return sos_system_slab_donate(h.system, NO_VALUE, h.memory)
+    }
+    if n == 2 {
+        say("Start with no tag form")
+        return sos_process_start(created(&h), NO_VALUE, 0)
+    }
+    if n == 3 {
+        say("Map with a bit that is no access")
+        return call(h.memory, map, h.process, (MapAccess.Read as UInt) | 8, 0)
+    }
+    if n == 4 {
+        say("Map written and not read")
+        return call(h.memory, map, h.process, MapAccess.Write as UInt, 0)
+    }
+    if n == 5 {
+        say("Map with no access")
+        return call(h.memory, map, h.process, 0, 0)
+    }
+    if n == 6 {
+        say("Carve of no bytes")
+        return call(h.window, carve, 0, 0, 0)
+    }
+    if n == 7 {
+        say("Carve past the window")
+        return call(h.window, carve, 0, 2 * PAGE, 0)
+    }
+    if n == 8 {
+        say("SlabDonate of what is no RAM")
+        return sos_system_slab_donate(h.system, SlabKind.Events as UInt,
+                                      h.no_ram)
+    }
+    say("Map of a window no board can grant")
+    call(h.no_window, IoMemoryOp.Map as UInt, h.process, 0, 0)
+}
+
+/// A record of a length that is not the record's: a buffer shorter than the
+/// answer, and a message's record of neither published length.
+func length_row(n: UInt, h: &Held) unsafe -> UInt {
+    let at = rec_at() as UInt
+    let short = words(SHORT_WORDS)
+    if n == 0 {
+        say("BootHandleNext into a short record")
+        return call(h.process, ProcessOp.BootHandleNext as UInt, at, short, 0)
+    }
+    if n == 1 {
+        say("Stats into a short record")
+        return call(h.process, ProcessOp.Stats as UInt, at, short, 0)
+    }
+    if n == 2 {
+        say("Now into a short record")
+        return call(clock(&h), ClockOp.Now as UInt, at, 1, 0)
+    }
+    if n == 3 {
+        say("Wait into a short record")
+        return call(ready_waiter(&h), WaiterOp.Wait as UInt, at, short, 0)
+    }
+    if n == 4 {
+        say("Take into a short record")
+        return call(full_outlet(&h), PipeOutletOp.Take as UInt, at, short, 0)
+    }
+    if n == 5 {
+        say("Resolve into a short record")
+        return call(dead_reply(&h), PipeReplyOp.Resolve as UInt, at, short,
+                    ResolvePending.Park as UInt)
+    }
+    if n == 6 {
+        say("StatsRegionMap into a short record")
+        return call(h.system, SystemOp.StatsRegionMap as UInt, at, 1, 0)
+    }
+    say("Post of a record of no published length")
+    let (inlet, _outlet) = pipe(&h)
+    call(inlet, PipeInletOp.Post as UInt, at, short, 0)
+}
+
+/// An object in the wrong state, and another thread's handle for the two ops
+/// a thread makes on itself.
+func state_row(n: UInt, h: &Held) unsafe -> UInt {
+    if n == 0 {
+        say("Start of a thread twice")
+        let t = second_thread(&h)
+        need(h.process, op(t, ThreadOp.Start as UInt))
+        return op(t, ThreadOp.Start as UInt)
+    }
+    if n == 1 {
+        say("Join of the caller itself")
+        return op(thread(&h), ThreadOp.Join as UInt)
+    }
+    if n == 2 {
+        say("attach an Event twice")
+        let w = waiter(&h)
+        let e = event(&h)
+        need(h.process, sos_waiter_add(w, e, KEY, 0))
+        return sos_waiter_add(w, e, KEY + 1, 0)
+    }
+    if n == 3 {
+        say("Remove of a key nothing has")
+        return call(waiter(&h), WaiterOp.Remove as UInt, KEY, 0, 0)
+    }
+    if n == 4 {
+        say("Exit of another thread")
+        return op(second_thread(&h), ThreadOp.Exit as UInt)
+    }
+    say("Yield of another thread")
+    op(second_thread(&h), ThreadOp.Yield as UInt)
+}
+
+/// A record the kernel would read, or a buffer it would write, in no memory of
+/// this process.
+func place_row(n: UInt, h: &Held) unsafe -> UInt {
+    var msg: [UInt; SEND_WORDS] = [NONE; SEND_WORDS]
+    let message = ((&var msg) as UnsafePointer<UInt>) as UInt
+    let len = words(REC_WORDS)
+    if n == 0 {
+        say("Post of a record elsewhere")
+        let (inlet, _outlet) = pipe(&h)
+        return call(inlet, PipeInletOp.Post as UInt, NOWHERE,
+                    words(SEND_WORDS), 0)
+    }
+    if n == 1 {
+        say("Take into memory elsewhere")
+        return call(full_outlet(&h), PipeOutletOp.Take as UInt, NOWHERE, len,
+                    0)
+    }
+    if n == 2 {
+        say("Resolve into memory elsewhere")
+        return call(dead_reply(&h), PipeReplyOp.Resolve as UInt, NOWHERE, len,
+                    ResolvePending.Park as UInt)
+    }
+    if n == 3 {
+        say("Stats into memory elsewhere")
+        return call(h.process, ProcessOp.Stats as UInt, NOWHERE, len, 0)
+    }
+    if n == 4 {
+        say("StatsRegionMap into memory elsewhere")
+        return call(h.system, SystemOp.StatsRegionMap as UInt, NOWHERE, len, 0)
+    }
+    if n == 5 {
+        say("Death into memory elsewhere")
+        return call(h.process, ProcessOp.Death as UInt, NOWHERE, PAGE, 0)
+    }
+    if n == 6 {
+        say("Reply of a record elsewhere")
+        return call(request(&h), PipeRequestOp.Reply as UInt, NOWHERE,
+                    words(SEND_WORDS), 0)
+    }
+    if n == 7 {
+        say("Reply of a body elsewhere")
+        msg[0] = NOWHERE
+        msg[1] = 1
+        return call(request(&h), PipeRequestOp.Reply as UInt, message,
+                    words(SEND_WORDS), 0)
+    }
+    if n == 8 {
+        say("Call answered into memory elsewhere")
+        let (inlet, _outlet) = pipe(&h)
+        return call(inlet, PipeInletOp.Call as UInt, message,
+                    words(SEND_WORDS), NOWHERE)
+    }
+    if n == 9 {
+        say("ReplyWait of a record elsewhere")
+        return call(request(&h), PipeRequestOp.ReplyWait as UInt, NOWHERE,
+                    words(REPLY_WAIT_WORDS), rec_at() as UInt)
+    }
+    if n == 10 {
+        say("ReplyWait answered into memory elsewhere")
+        return reply_wait(request(&h), ready_waiter(&h), NOWHERE)
+    }
+    if n == 11 {
+        say("BootHandleNext into memory elsewhere")
+        return call(h.process, ProcessOp.BootHandleNext as UInt, NOWHERE, len,
+                    0)
+    }
+    // The word was this process's when it was registered.
+    say("Park on a wait word unmapped since")
+    let (_memory, at, view) = room(&h, PAGE)
+    need(h.process, sos_wait_word(at, NONE))
+    need(h.process, sos_mapping_unmap(view))
+    sos_park()
+}
+
+func say(name: String) {
+    print("SOS refusals: {}", name)
+}
+
+/// Make row `row`'s call: the tables one after another, each numbered from 0.
+func make_call(row: UInt, h: &Held) unsafe -> UInt {
+    var n = row
+    if n < SYSTEM_ROWS {
+        return system_row(n, &h)
+    }
+    n = n - SYSTEM_ROWS
+    if n < PROCESS_ROWS {
+        return process_row(n, &h)
+    }
+    n = n - PROCESS_ROWS
+    if n < OBJECT_ROWS {
+        return object_row(n, &h)
+    }
+    n = n - OBJECT_ROWS
+    if n < ATTACH_ROWS {
+        return attach_row(n, &h)
+    }
+    n = n - ATTACH_ROWS
+    if n < MESSAGE_ROWS {
+        return message_row(n, &h)
+    }
+    n = n - MESSAGE_ROWS
+    if n < BAD_OP_ROWS {
+        return bad_op_row(n, &h)
+    }
+    n = n - BAD_OP_ROWS
+    if n < DEAD_ROWS {
+        return dead_row(n, &h)
+    }
+    n = n - DEAD_ROWS
+    if n < KIND_ROWS {
+        return kind_row(n, &h)
+    }
+    n = n - KIND_ROWS
+    if n < WORD_ROWS {
+        return word_row(n, &h)
+    }
+    n = n - WORD_ROWS
+    if n < LENGTH_ROWS {
+        return length_row(n, &h)
+    }
+    n = n - LENGTH_ROWS
+    if n < STATE_ROWS {
+        return state_row(n, &h)
+    }
+    n = n - STATE_ROWS
+    if n < PLACE_ROWS {
+        return place_row(n, &h)
+    }
+    let _ = sos_process_exit(h.process, NO_ROW)
+    STATUS_OK
+}
+
+/// Take the boot set but its last record into `h`, answering the row.
+func drain(h: &var Held) unsafe -> UInt {
+    var row: UInt = NO_ROW
+    var rec: [UInt; BOOT_WORDS] = [0; BOOT_WORDS]
+    var taken: UInt = 0
+    while taken < TAKEN {
+        need(h.process, sos_process_boot_handle_next(
+            h.process, (&var rec) as UnsafePointer<UInt>, words(BOOT_WORDS)))
+        taken = taken + 1
+        let tag = rec[0]
+        if tag == TAG_POOL {
+            h.pool = rec[2]
+        } else if tag == TAG_WINDOW {
+            h.window = rec[2]
+        } else if tag == TAG_NO_RAM {
+            h.no_ram = rec[2]
+        } else if tag == TAG_NO_WINDOW {
+            h.no_window = rec[2]
+        } else {
+            h.memory = rec[2]
+            row = tag - TAG_ROW
+        }
+    }
+    row
+}
+
+func run(boot_handle: UInt) unsafe {
+    var process: UInt = NONE
+    let _ = sos_system_process_self(boot_handle, ALL_RIGHTS as UInt,
+                                    (&var process) as UnsafePointer<UInt>)
+    var held = Held(system: boot_handle, process: process, memory: NONE,
+                    pool: NONE, window: NONE, no_ram: NONE, no_window: NONE)
+    let row = drain(&var held)
+    let status = make_call(row, &held)
+    let _ = sos_process_exit(process, WENT_ON + status)
+}
+
+@export("_start")
+func _start(boot_handle: UInt) {
+    let system = System(boot_handle: boot_handle)
+    run(boot_handle)
+    let _ = move system
+}

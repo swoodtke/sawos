@@ -1,0 +1,325 @@
+// Every check a child image must pass (spec §5.6): an image is bytes a
+// launcher was handed, so one that is malformed is `BadImage`, a status, and
+// the launcher goes on.
+//
+// Root writes each image itself, into an allocation out of the pool, and
+// creates a process from it into another. Each is the same loadable image (a
+// code segment, and a data segment a page above it) with one slip, or none:
+//
+//   SOS childimage: no slip: loaded
+//   SOS childimage: a segment that runs past the image: BadImage
+//   ...
+//   SOS childimage: done
+//
+// An image that loads is a process that is created and never started; its
+// handle goes at once.
+//
+// Three lines rest on an allocation shorter than any the pool makes on a
+// board whose grain is a page: the build gives root the pool's first bytes a
+// second time, as an allocation of `SHORT_LEN` bytes, which holds the header
+// and one segment's record and not two. The image is the pool's first
+// allocation, so what root writes there the short one holds too; an image of
+// one segment, created from the short one, loads.
+//
+// On a 64-bit board an address past 32 bits is one the machine has, so the
+// two images that name one are refused as an entry in no segment and as a
+// segment above the destination. There every segment is copied, so the one
+// linked at its own bytes in the image is refused as one above the
+// destination too. On the 32-bit boards each of the three is refused for what
+// its line says.
+//
+// The images carry the architecture's tag, its link base and the most
+// segments it takes, by the word size: a 64-bit word is arm64, whose images
+// link at one canonical base (`hal.USER_IMAGE_BASE`), and a 32-bit word is
+// riscv32, whose images link where their destination is, and where a mapping
+// takes its memory's own address.
+
+import sos.{System, Process, Memory, MapAccess, SosStatus}
+
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+
+/// A status no arm of this case can produce honestly.
+static BUG: SosStatus = SosStatus.Unknown
+
+static RW: UInt32 = MapAccess.Read | MapAccess.Write
+
+/// The destination: the two segments below the kernel's stack grant on every
+/// profile. The image: its records and any segment's bytes, in a page.
+static DEST_LEN: UInt = 0x1_0000
+static IMAGE_LEN: UInt = 0x1000
+
+/// The sosimg format as `imgformat` lays it out: a 24-byte header and a
+/// 24-byte record per segment, little-endian.
+static MAGIC: UInt32 = 0x4953_4F53
+static VERSION: UInt32 = 3
+static PRIO: UInt32 = 0x0101_0100
+static HEADER_BYTES: UInt = 24
+static SEG_BYTES: UInt = 24
+static ARCH_RISCV32: UInt32 = 1
+static ARCH_ARM64: UInt32 = 2
+
+/// `SegFlag`'s bits.
+static READ: UInt32 = 1
+static WRITE: UInt32 = 2
+static EXECUTE: UInt32 = 4
+static DEVICE: UInt32 = 8
+
+/// `hal.MAX_ROOT_SEGMENTS`, the most segments an image may have.
+static RISCV32_SEGMENTS: UInt = 7
+static ARM64_SEGMENTS: UInt = 8
+
+/// The device window an image of root's may declare, the console UART's page
+/// (`hal.DEVICE_GRANT_BASE`).
+static RISCV32_WINDOW: UInt = 0x1000_0000
+static ARM64_WINDOW: UInt = 0x0900_0000
+static WINDOW_LEN: UInt32 = 0x1000
+
+/// arm64's canonical link base, `hal.USER_IMAGE_BASE`.
+static ARM64_LINK_BASE: UInt = 0x4020_0000
+
+/// Where the data segment lies above the code segment, and how many bytes
+/// each holds.
+static DATA_AT: UInt = 0x1000
+static SEG_LEN: UInt32 = 64
+
+/// Where in the image a segment's bytes lie, past every record.
+static BYTES_AT: UInt = 0x800
+
+/// One segment record. `high` is the upper half of its 64-bit address.
+struct Seg {
+    addr: UInt,
+    high: UInt32,
+    file_off: UInt32,
+    file_len: UInt32,
+    mem_len: UInt32,
+    flags: UInt32,
+}
+
+/// What the images are written with and created from: the image, the short
+/// name of its first bytes, the destination, where the image is mapped, and
+/// the architecture's facts.
+struct Bench {
+    image: Memory,
+    short: Memory,
+    dest: Memory,
+    at: UInt,
+    link: UInt,
+    arch: UInt32,
+    segments: UInt,
+    window: UInt,
+}
+
+extension Bench: NoCopy {}
+
+@export("_start")
+func _start(boot_handle: UInt) {
+    let system = System(boot_handle: boot_handle)
+
+    let proc = try system.process_self() catch {
+        let _ = system.debug_print("SOS childimage: no process handle\n")
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    try run(&system, &proc) catch {
+        print("SOS childimage: refused: {}", error)
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    let _ = system.debug_print("SOS childimage: done\n")
+    let _ = system.shutdown(EXIT_OK)
+}
+
+func run(system: &System, proc: &Process) -> Result<Void, SosStatus> {
+    var pool_rec = try proc.boot_handle_next()
+    var short_rec = try proc.boot_handle_next()
+    guard let pool = pool_rec.take_pool() else { return BUG }
+    guard let short = short_rec.take_memory() else { return BUG }
+    let image = try pool.allocate(len: IMAGE_LEN)
+    let dest = try pool.allocate(len: DEST_LEN)
+    let view = try proc.map(memory: &image, access: RW)
+    let at = try view.base()
+    let wide = sizeof<UInt>() == 8
+    let link = if wide { ARM64_LINK_BASE } else { try base_of(&proc, &dest) }
+    let b = Bench(image: move image, short: move short, dest: move dest,
+                  at: at, link: link,
+                  arch: if wide { ARCH_ARM64 } else { ARCH_RISCV32 },
+                  segments: if wide { ARM64_SEGMENTS }
+                            else { RISCV32_SEGMENTS },
+                  window: if wide { ARM64_WINDOW } else { RISCV32_WINDOW })
+
+    try segments(&system, &b)
+    try tables(&system, &b)
+    try addresses(&system, &b)
+    // A byte the image has and the segment does not.
+    var short_seg = data(&b)
+    short_seg.file_off = BYTES_AT as UInt32
+    short_seg.file_len = SEG_LEN
+    short_seg.mem_len = SEG_LEN - 1
+    try expect(&system, &b, &short_seg,
+               "a segment a byte shorter than its bytes in the image")
+    try view.unmap()
+    return
+}
+
+/// The slips of a segment's own record.
+func segments(system: &System, b: &Bench) -> Result<Void, SosStatus> {
+    var seg = data(&b)
+    try expect(&system, &b, &seg, "no slip")
+
+    seg.file_off = (IMAGE_LEN + 4) as UInt32
+    try expect(&system, &b, &seg, "a segment that starts past the image")
+
+    seg = data(&b)
+    seg.file_off = (IMAGE_LEN as UInt32) - SEG_LEN + 1
+    seg.file_len = SEG_LEN
+    try expect(&system, &b, &seg, "a segment that runs past the image")
+
+    seg = data(&b)
+    seg.file_off = BYTES_AT as UInt32
+    seg.file_len = SEG_LEN
+    seg.mem_len = 0
+    try expect(&system, &b, &seg,
+               "a segment of no bytes with bytes in the image")
+
+    seg = data(&b)
+    seg.flags = WRITE
+    try expect(&system, &b, &seg, "a segment written and not read")
+
+    seg = data(&b)
+    seg.flags = 0
+    try expect(&system, &b, &seg, "a segment neither read nor executed")
+
+    seg = window(&b)
+    try expect(&system, &b, &seg, "a declared device window")
+
+    seg.flags = READ | EXECUTE | DEVICE
+    try expect(&system, &b, &seg, "a declared device window that executes")
+    return
+}
+
+/// The slips of the segment table.
+func tables(system: &System, b: &Bench) -> Result<Void, SosStatus> {
+    let seg = data(&b)
+    write_image(&b, &seg, 0)
+    try answer(&system, &b.image, &b.dest, "no segments")
+    write_image(&b, &seg, b.segments)
+    try answer(&system, &b.image, &b.dest,
+               "as many segments as an image may have")
+    write_image(&b, &seg, b.segments + 1)
+    try answer(&system, &b.image, &b.dest, "one segment more")
+    write_image(&b, &seg, 1)
+    try answer(&system, &b.short, &b.dest,
+               "a segment table the image ends after")
+    write_image(&b, &seg, 2)
+    try answer(&system, &b.short, &b.dest, "a segment table past the image")
+    return
+}
+
+/// The slips of what the image names outside itself.
+func addresses(system: &System, b: &Bench) -> Result<Void, SosStatus> {
+    var seg = data(&b)
+    seg.addr = b.at + BYTES_AT
+    seg.file_off = BYTES_AT as UInt32
+    seg.file_len = SEG_LEN
+    seg.flags = EXECUTE
+    try expect(&system, &b, &seg, "a segment used in place and not read")
+
+    seg = data(&b)
+    seg.high = 1
+    try expect(&system, &b, &seg, "a segment past the address space")
+
+    seg.high = 0
+    write_image(&b, &seg, 2)
+    poke(b.at + 20, 1)
+    try answer(&system, &b.image, &b.dest, "an entry past the address space")
+    return
+}
+
+/// The loadable data segment: zero-filled, a page above the code.
+func data(b: &Bench) -> Seg {
+    Seg(addr: b.link + DATA_AT, high: 0, file_off: 0, file_len: 0,
+        mem_len: SEG_LEN, flags: READ | WRITE)
+}
+
+/// The device window an image of root's may declare.
+func window(b: &Bench) -> Seg {
+    Seg(addr: b.window, high: 0, file_off: 0, file_len: 0, mem_len: WINDOW_LEN,
+        flags: READ | WRITE | DEVICE)
+}
+
+/// Where an image linked for `dest` begins on a board whose mappings lie at
+/// their memory's own address: learned through one, gone again when this
+/// returns.
+func base_of(proc: &Process, dest: &Memory) -> Result<UInt, SosStatus> {
+    let view = try proc.map(memory: &dest, access: RW)
+    let base = try view.base()
+    try view.unmap()
+    return base
+}
+
+/// Write the image whose second segment is `seg`, create a process from it and
+/// print what the create answered.
+func expect(system: &System, b: &Bench, seg: &Seg,
+            line: String) -> Result<Void, SosStatus> {
+    write_image(&b, &seg, 2)
+    try answer(&system, &b.image, &b.dest, line)
+    return
+}
+
+func answer(system: &System, image: &Memory, dest: &Memory,
+            line: String) -> Result<Void, SosStatus> {
+    match system.process_create(image: &image, memory: &dest) {
+        case Ok(child) -> {
+            let _ = move child
+            print("SOS childimage: {}: loaded", line)
+        },
+        case Err(why) -> {
+            match why {
+                case BadImage -> {
+                    print("SOS childimage: {}: BadImage", line)
+                },
+                case _ -> { return why },
+            }
+        },
+    }
+    return
+}
+
+func poke(at: UInt, value: UInt32) unsafe {
+    UnsafeMemory<UInt32, Device>(at).write(value)
+}
+
+/// Segment `n`'s record.
+func write_seg(b: &Bench, n: UInt, seg: &Seg) {
+    let at = b.at + HEADER_BYTES + n * SEG_BYTES
+    poke(at, seg.addr as UInt32)
+    poke(at + 4, seg.high)
+    poke(at + 8, seg.file_off)
+    poke(at + 12, seg.file_len)
+    poke(at + 16, seg.mem_len)
+    poke(at + 20, seg.flags)
+}
+
+/// The image: a header that says `count` segments, a zero-filled code segment
+/// at the link base, which is the entry, `seg`, and segments of no bytes for
+/// the rest of the count. `seg`'s record is written whatever the count says.
+func write_image(b: &Bench, seg: &Seg, count: UInt) {
+    poke(b.at, MAGIC)
+    poke(b.at + 4, VERSION | ((count as UInt32) << 16) | (b.arch << 24))
+    poke(b.at + 8, PRIO)
+    poke(b.at + 12, 0)
+    poke(b.at + 16, b.link as UInt32)
+    poke(b.at + 20, 0)
+    let code = Seg(addr: b.link, high: 0, file_off: 0, file_len: 0,
+                   mem_len: SEG_LEN, flags: READ | EXECUTE)
+    write_seg(&b, 0, &code)
+    write_seg(&b, 1, &seg)
+    var none = data(&b)
+    none.mem_len = 0
+    var n: UInt = 2
+    while n < count {
+        write_seg(&b, n, &none)
+        n = n + 1
+    }
+}
