@@ -3415,6 +3415,14 @@ probe that settled it is SO-276, whose closing comment holds the counts.
   | math | 199 | 0 | 0 | 0 | 0 | 0 | 199 |
   | all | 244 | 22 | 34 | 9 | 21 | 17 | 347 |
 
+  *As built (U20):* 237 pass, 25 fail as `expected.toml` lists them, and 84
+  are in no shard, as `not-run.toml` lists them: 62 math tests that have no
+  rows for a 113-bit `long double`, which would pass whatever musl did; 18
+  thread tests that do nothing certain when a thread cannot be made; and four
+  shared objects. `functional/fnmatch.c` is left out for its licence. The
+  tests are two programs that the archive links at each test's own path, and
+  not one program each. What follows is the estimate this was planned from.
+
   The first three columns, 300 tests, are expected to pass on M6; the last
   three, 47, are the expected-failure list's first contents (`fork`,
   threads, and other needs M6 does not meet, such as `dlopen`), each entry
@@ -3449,9 +3457,12 @@ probe that settled it is SO-276, whose closing comment holds the counts.
   `file:line:` lines when it fails, so the whole test is the unit, judged by
   its status, and its lines are the failure's report. M6's stack is the
   backend's (Section 4.3), and no test relies on the 100 KiB limit to pass.
-- libc-test's floating-point tests (`math/`, `strtold`, `printf` of `long
-  double`) exercise the binary128 helpers of Section 6.3 as nothing else in
-  M6 does.
+- libc-test hardly tests the binary128 helpers of Section 6.3, since its
+  `long double` tests have no rows for aarch64's format. The case `binary128`
+  does.
+- musl is compiled with `-ffp-contract=off`. clang fuses a multiply and an add
+  where musl's functions are written for two roundings, and `yn` was over
+  three units in the last place off for it.
 
 **4. Acceptance: toybox's own tests.** toybox's `tests/*.test` for the
 configured commands, vendored with toybox (Section 6.1) and run by toysh
