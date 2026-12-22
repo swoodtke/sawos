@@ -9,9 +9,11 @@ tree to it.
 ## What is here
 
 - `upstream/`: the part of the release the package takes, byte for byte: the
-  build's scripts and `kconfig/`, `lib/`, every command's source under
-  `toys/`, toybox's own `tests/`, and the entry point, its headers and the
-  licence. `upstream.sha256` has the SHA-256 of each file.
+  build's scripts, `lib/`, every command's source under `toys/`, toybox's own
+  `tests/`, and the entry point, its headers and the licence.
+  `upstream.sha256` has the SHA-256 of each file. `kconfig/`, the editor of
+  `make menuconfig`, is left out: it is the release's one part under the GPL,
+  and the package's build does not read it.
 - `patches/spawn.patch`: everything this tree changes in toybox, held by
   its digest and by the files it changes. toybox is built for no-MMU
   (`CONFIG_TOYBOX_FORCE_NOMMU`), where every child is a `vfork` and then code
