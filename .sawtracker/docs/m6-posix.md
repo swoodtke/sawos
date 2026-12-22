@@ -3400,6 +3400,11 @@ probe that settled it is SO-276, whose closing comment holds the counts.
   the uncompressed tar of that commit,
   `e3130643a9207b6ad229fcbda94c9361dca8abdf926b641583b21706ba11139b`, since
   the bytes of a gzip of it vary from one tool to another.
+- **What is left out.** Two directories of the math tests' vectors are not
+  under libc-test's MIT licence: `src/math/crlibm/` is under the GPL and
+  `src/math/ucb/` under a licence of Sun's that limits what may be charged
+  for a copy. Neither enters the tree, whose history is public. The tests
+  that read them run over libc-test's own vectors (`sanity/`, `special/`).
 - **What runs.** Every test of `functional/`, `regression/` and `math/`,
   sorted by what it needs:
 
