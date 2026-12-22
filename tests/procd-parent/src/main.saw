@@ -41,6 +41,10 @@
 //!     one SIGKILL ends it and the child waited for, so the claim is let go
 //!     and the child ended before `procd` looks again: the child's end is
 //!     still there for the next `Wait`;
+//!   - `unheard`: as `letgo`, and the same SIGKILL ends a process begun after
+//!     the `Wait` was held, whose end `procd` hears of first: it answers the
+//!     `Wait` before it knows the claim is let go, and the child's end is
+//!     still there for the next `Wait`;
 //!   - `orphanwait`: a child gives this process the claim of a `Wait` it posted
 //!     and ends: the claim is answered by nobody, and says so;
 //!   - `ring`: a child is sent more signals than its signal pipe holds before
@@ -572,7 +576,21 @@ func flood(proc: &PipeInlet, pid: Int) -> Bool {
     true
 }
 
-func letgo_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
+/// Spawns a child that waits for ever, in the group `group` leads: its pid.
+func join_newer(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?, group: Int) -> Int {
+    let (errno, pid, _) = start(&ns, &proc, "hang", "", false)
+    procdkit.check(&fd, errno == 0, "parent: a newer child is spawned while the Wait is held")
+    let joined = procdkit.ask(&proc, &ProcRequest.SetPgid(pid, group), ProcOp.SetPgid).errno
+    procdkit.check(&fd, joined == 0, "parent: the newer child joins the keeper's group")
+    pid
+}
+
+/// Another process holds the claim of this one's `Wait` on a child, and one
+/// SIGKILL ends both. With `newer` it ends a third process too, spawned once
+/// the `Wait` is held: its death is then the newest attachment of `procd`'s
+/// Waiter, which delivers it ahead of the claim let go.
+@inline(never)
+func kept_claim(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?, newer: Bool) {
     // The keeper leads a group, and the child waited for joins it, so that
     // one SIGKILL ends both and not this process.
     let (keeper, sink, request) = start_held(&ns, &proc, &fd, "keep", FLAG_SETPGROUP)
@@ -587,15 +605,26 @@ func letgo_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     }
     procdkit.answer_line_with(move request, "child: ready", move claim)
     let _ = procdkit.serve_up(&sink!.waiter, "child: kept", &fd)
-    // `procd` ends both while it serves this one request: its next wait finds
-    // the claim let go and the child ended.
-    procdkit.check(&fd, procdkit.kill(&proc, -keeper, SIGKILL) == 0,
-                   "parent: one SIGKILL ends the claim's keeper and the child")
+    var third = 0
+    var killed = "parent: one SIGKILL ends the claim's keeper and the child"
+    var left = "parent: a Wait let go as the child ended left its end to the next Wait"
+    if newer {
+        third = join_newer(&ns, &proc, &fd, keeper)
+        killed = "parent: one SIGKILL ends the keeper, the child and the newer child"
+        left = "parent: a status answered to a claim let go is the next Wait's"
+    }
+    // `procd` ends them all while it serves this one request: its next wait
+    // finds the claim let go and the child ended.
+    procdkit.check(&fd, procdkit.kill(&proc, -keeper, SIGKILL) == 0, killed)
     let ended = procdkit.wait(&proc, child, 0)
     procdkit.check(&fd, ended.errno == 0 && ended.id == child && ended.status == status_signaled(9),
-                   "parent: a Wait let go as the child ended left its end to the next Wait")
+                   left)
     let kept = procdkit.wait(&proc, keeper, 0)
     procdkit.check(&fd, kept.errno == 0 && kept.id == keeper, "parent: the keeper is reaped")
+    if newer {
+        let last = procdkit.wait(&proc, third, 0)
+        procdkit.check(&fd, last.errno == 0 && last.id == third, "parent: the newer child is reaped")
+    }
 }
 
 func orphanwait_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
@@ -778,6 +807,7 @@ func driver_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     run_one(&ns, &proc, &fd, "limit", 0, false)
     run_one(&ns, &proc, &fd, "caps", 0, false)
     run_one(&ns, &proc, &fd, "letgo", 0, false)
+    run_one(&ns, &proc, &fd, "unheard", 0, false)
     run_one(&ns, &proc, &fd, "orphanwait", 0, false)
     run_one(&ns, &proc, &fd, "ring", 0, false)
     run_one(&ns, &proc, &fd, "ringexec", 0, false)
@@ -842,7 +872,9 @@ func main() unsafe -> Int {
     } else if scenario.equals("slab") {
         slab_scenario(&ns, &proc, &fd)
     } else if scenario.equals("letgo") {
-        letgo_scenario(&ns, &proc, &fd)
+        kept_claim(&ns, &proc, &fd, false)
+    } else if scenario.equals("unheard") {
+        kept_claim(&ns, &proc, &fd, true)
     } else if scenario.equals("orphanwait") {
         orphanwait_scenario(&ns, &proc, &fd)
     } else if scenario.equals("ring") {

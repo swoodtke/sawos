@@ -442,17 +442,6 @@ extension KernelHost {
         conn
     }
 
-    /// Answers `ticket` with `reply`; the ticket is free after.
-    func answer(&var self, ticket: Int, reply: &Reply) {
-        if ticket < 0 || ticket >= self.requests.len() { return }
-        self.unwatch(ticket)
-        guard let request = self.requests[ticket].take() else { return }
-        var body = ProcBody.empty()
-        let n = reply.encode(self.ops[ticket], &var body)
-        let r = move request
-        let _ = (move r).reply(&body.bytes, n)
-    }
-
     /// Drops `ticket`'s obligation without an answer.
     func drop_request(&var self, ticket: Int) {
         if ticket < 0 || ticket >= self.requests.len() { return }
@@ -643,6 +632,21 @@ func write_at(base: UInt, header: &RecordHeader) unsafe -> Result<Void, procprot
 }
 
 extension KernelHost: Host {
+    /// A reply that does not land, to a claim the client let go, has
+    /// discharged the obligation all the same.
+    func answer(&var self, ticket: Int, reply: &Reply) -> Bool {
+        if ticket < 0 || ticket >= self.requests.len() { return false }
+        self.unwatch(ticket)
+        guard let request = self.requests[ticket].take() else { return false }
+        var body = ProcBody.empty()
+        let n = reply.encode(self.ops[ticket], &var body)
+        let r = move request
+        match (move r).reply(&body.bytes, n) {
+            case Ok(_) -> true,
+            case Err(_) -> false,
+        }
+    }
+
     func copy_area(&var self, ticket: Int, index: Int, into: &var [UInt8]) -> Result<Void, CopyError> {
         if ticket < 0 || ticket >= self.requests.len() || self.requests[ticket].is_none() {
             return CopyError.Revoked
@@ -1072,27 +1076,18 @@ extension Shell {
             case Err(_) -> { served = self.core.malformed(conn, &handles) },
         }
         match served {
-            case Now(reply) -> self.core.host.answer(ticket, &reply),
+            // Nothing the core does with this reply waits on its landing.
+            case Now(reply) -> { let _ = self.core.host.answer(ticket, &reply) },
+            case Answered -> {},
             case Held -> {
                 // The claim is watched while the request is held; a Waiter
                 // that cannot take the watch ends the wait instead.
                 if not self.core.host.watch_claim(ticket) {
                     self.core.claim_let_go(conn, ticket)
-                    self.core.host.answer(ticket, &Reply.refused(Errno.EINTR))
+                    let _ = self.core.host.answer(ticket, &Reply.refused(Errno.EINTR))
                 }
             },
             case Silent -> self.core.host.drop_request(ticket),
-        }
-        self.settle()
-    }
-
-    /// Answers whatever the core finished while serving.
-    func settle(&var self) {
-        let answers = self.core.take_answers()
-        var i = 0
-        while i < answers.len() {
-            self.core.host.answer(answers[i].ticket, &answers[i].reply)
-            i = i + 1
         }
     }
 
@@ -1154,7 +1149,6 @@ extension Shell {
     func died(&var self, kpid: Int) {
         guard let death = self.core.host.take_death(kpid) else { return }
         self.core.died(kpid, &death)
-        self.settle()
         if per_death() {
             let (handles, records) = self.core.host.holds()
             report_end(death.status_word(), self.core.spawns_pending(), handles, records)

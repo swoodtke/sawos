@@ -1906,11 +1906,6 @@ TIMEOUT_RED_ALLOWED = {
         "memory; without it nothing at the program's level runs again, the "
         "thread that would end it on `^C` and the shell among them, and the "
         "program makes no system call to say so",
-    "posix_core_files_mutant_resolve_pending":
-        "the rule is that a resolve asked not to wait answers while the "
-        "server still holds the request; without it the resolve waits for an "
-        "answer the held request never makes, and nothing the program could "
-        "print comes first",
     "area_root_unmapped_mutant_noroot":
         "root's end is the machine's, so with root's end not the machine's "
         "nothing is left to run: root's end tears down its children, the "
@@ -29576,6 +29571,9 @@ def _procd_mutants(cases):
       executable's image.
     - `procd_spawn_eacces_mutant_exec`: `Image` is answered on a description
       not opened to execute.
+    - `procd_claimdrop_mutant_gone`: a claim let go is delivered and not acted
+      on, so its wait stays held under a key the delivery spent, and the
+      child's end takes that key off the Waiter again.
     """
     by = {c["name"]: c for c in cases}
     return [
@@ -29598,13 +29596,13 @@ def _procd_mutants(cases):
         dict(by["procd_wait"], name="procd_wait_mutant_status", expect_red=True,
              red_by=["Wait answers the child's pid and its exit status"],
              mutate=[("package", "drivers/procserve", "src/core.saw",
-                      "return Reply.waited(self.procs[found].pid, self.procs[found].status)",
-                      "return Reply.waited(self.procs[found].pid, 0)")]),
+                      "let reply = Reply.waited(self.procs[found].pid, self.procs[found].status)",
+                      "let reply = Reply.waited(self.procs[found].pid, 0)")]),
         dict(by["procd_zombie"], name="procd_zombie_mutant_reap", expect_red=True,
              red_by=["after the reap the pid is gone"],
              mutate=[("package", "drivers/procserve", "src/core.saw",
-                      "            self.procs[found].live = false\n            return Reply.waited(",
-                      "            self.procs[found].live = true\n            return Reply.waited(")]),
+                      "if self.host.answer(w.ticket, &reply) { self.procs[found].live = false }",
+                      "let _ = self.host.answer(w.ticket, &reply)")]),
         dict(by["procd_kill"], name="procd_kill_mutant_sigkill", expect_red=True,
              red_by=["Wait reads the SIGKILL as signal 9"],
              mutate=[("package", "drivers/svc-proc", "src/main.saw",
@@ -29623,8 +29621,8 @@ def _procd_mutants(cases):
         dict(by["procd_held"], name="procd_held_mutant_answer", expect_red=True,
              red_by=["a Wait held when the child ends is answered by its end"],
              mutate=[("package", "drivers/procserve", "src/core.saw",
-                      "case Some(reply) -> try! self.answers.push(Delivery(ticket: w.ticket, reply: reply)),",
-                      "case Some(_) -> try! self.answers.push(Delivery(ticket: w.ticket, reply: Reply.refused(Errno.EINTR))),")]),
+                      "if not self.answer_wait(self.conns[c].pid, &w) { try! keep.push(w) }",
+                      "let _ = self.host.answer(w.ticket, &Reply.refused(Errno.EINTR))")]),
         dict(by["procd_grand"], name="procd_grand_mutant_namespace", expect_red=True,
              red_by=["driver: scenario grand"],
              mutate=[("package", "drivers/svc-proc", "src/main.saw",
@@ -29661,7 +29659,7 @@ def _procd_mutants(cases):
                       "if self.conns[c].waits.len() >= WAITS_HELD_MAX {",
                       "if self.conns[c].waits.len() >= WAITS_HELD_MAX + 1 {")]),
         dict(by["procd_claimdrop"], name="procd_claimdrop_mutant_gone", expect_red=True,
-             red_by=["left the child's end to the next Wait"],
+             red_by=["SOS: process fault: object in the wrong state"],
              mutate=[("package", "drivers/svc-proc", "src/main.saw",
                       "            s.claim_gone((key - KEY_CLAIM) as Int)\n",
                       "            let _ = key\n")]),
@@ -30159,6 +30157,11 @@ def _procd_life(cases):
       SIGKILL ends it and the child waited for, both in one turn of `procd`'s
       loop, so its next wait delivers a claim let go while the child's death
       is unread. `procd` serves on, and the next `Wait` answers the child.
+    - `procd_unheard`: as `procd_letgo`, and the one SIGKILL also ends a
+      process begun after the `Wait` was held. Its death is the newest
+      attachment, so it is the next delivery, and `procd` reads every death
+      and answers the `Wait` with the child before it hears that the claim is
+      let go. The reply does not land, and the next `Wait` answers the child.
     - `procd_orphanwait`: a process ends with a `Wait` held whose claim another
       process has: the obligation goes with the process, so the claim is
       told and does not wait for ever.
@@ -30194,6 +30197,8 @@ def _procd_life(cases):
     - `procd_letgo_mutant_late`: a claim's delivery is acted on after the
       deaths are read, so its wait is answered first and the key it is then
       taken off under is gone.
+    - `procd_unheard_mutant_unasked`: a reply that did not land is taken for
+      one that did.
     - `procd_orphanwait_mutant_kept`: a connection's requests outlive it.
     - `procd_ring_mutant_unwatched`: the host does not watch a full ring.
     - `procd_ring_mutant_unread`: the loop does not act on the room.
@@ -30249,6 +30254,14 @@ def _procd_life(cases):
             "parent: one SIGKILL ends the claim's keeper and the child",
             "parent: a Wait let go as the child ended left its end to the next Wait",
             "parent: the keeper is reaped"]),
+        scenario("unheard", [
+            "child: kept",
+            "parent: a newer child is spawned while the Wait is held",
+            "parent: the newer child joins the keeper's group",
+            "parent: one SIGKILL ends the keeper, the child and the newer child",
+            "parent: a status answered to a claim let go is the next Wait's",
+            "parent: the keeper is reaped",
+            "parent: the newer child is reaped"]),
         scenario("orphanwait", [
             "parent: the child that posted the Wait ended",
             "parent: a Wait whose process has ended is dropped, and its claim says so",
@@ -30333,6 +30346,9 @@ def _procd_life(cases):
                     "            let _ = key\n"),
                edit("            // Its wait is dropped above.\n",
                     "            s.claim_gone((key - KEY_CLAIM) as Int)\n")),
+        mutant("procd_unheard", "unasked",
+               "a status answered to a claim let go is the next Wait's",
+               edit("            case Err(_) -> false,\n", "            case Err(_) -> true,\n")),
         mutant("procd_orphanwait", "kept", "SOS: deadlock",
                edit("            if self.requests[t].is_some() && self.ticket_conns[t] == conn { self.drop_request(t) }\n",
                     "")),
@@ -34578,6 +34594,18 @@ HOSTED_MUTANTS = [
          new='            if true {',
          test='budget',
          why='a held Wait whose claim is let go stays held and is answered'),
+    dict(name='procserve-unlanded-status-reaps', package=os.path.join(DRIVERS_DIR, 'procserve'),
+         file='src/core.saw',
+         old='            if self.host.answer(w.ticket, &reply) { self.procs[found].live = false }\n',
+         new='            let _ = self.host.answer(w.ticket, &reply)\n            self.procs[found].live = false\n',
+         test='unlanded',
+         why='a child is reaped though the reply with its status did not land'),
+    dict(name='procserve-unlanded-wait-held', package=os.path.join(DRIVERS_DIR, 'procserve'),
+         file='src/core.saw',
+         old='            return true\n        }\n        if any &&',
+         new='            return not self.procs[found].live\n        }\n        if any &&',
+         test='unlanded',
+         why='a Wait whose reply did not land is held again'),
     dict(name='procserve-spawn-right-unchecked', package=os.path.join(DRIVERS_DIR, 'procserve'),
          file='src/core.saw',
          old='        if not self.conn_may_spawn(c) {\n            self.release_slice(&handles)',

@@ -3,12 +3,13 @@
 //! `FakeHost` models what `procd` asks of the kernel and records it: handles
 //! it was given and has not released or passed on, the pool's charge, the
 //! areas a request lent (each a byte string a test sets for a ticket), the
-//! processes made, started and killed, the signals posted and the fences. A
-//! test makes each call fail where the kernel can: an area copy, the charge,
-//! the creation or start of a process, a full signal ring.
+//! processes made, started and killed, the signals posted, the fences and the
+//! answers that landed. A test makes each call fail where the kernel can: an
+//! area copy, the charge, the creation or start of a process, a full signal
+//! ring, an answer to a claim let go.
 
-import procproto.{BlockError, BlockInfo, Errno, RECORD_HEADER_BYTES, RecordHeader, parse_block,
-                  read_header, write_header}
+import procproto.{BlockError, BlockInfo, Errno, RECORD_HEADER_BYTES, RecordHeader, Reply,
+                  parse_block, read_header, write_header}
 import procserve.host.{ChildSpec, CopyError, Handle, HandleKind, Host}
 
 /// What the fake kernel saw `procd` do, in order.
@@ -25,6 +26,15 @@ public enum Event {
 
 @synthesize
 extension Event: Equatable {}
+
+/// An answer that landed.
+public struct Delivery {
+    ticket: Int,
+    reply: Reply,
+}
+
+@synthesize
+extension Delivery: Equatable {}
 
 /// A process the fake made: what `procd` told it.
 public struct Made {
@@ -112,6 +122,13 @@ public struct FakeHost {
     /// How many more signals the ring takes while it has room, or -1 for any
     /// number.
     ring_budget: Int,
+    /// The answers that landed and nothing has taken, in the order they were
+    /// made.
+    landed: Vector<Delivery>,
+    /// The tickets answered, landed or not.
+    answered: Vector<Int>,
+    /// The tickets whose claims are let go.
+    let_go: Vector<Int>,
 }
 
 extension FakeHost: NoCopy {}
@@ -125,7 +142,36 @@ extension FakeHost {
                  made: Vector<Made>(), offset: 1_700_000_000_000_000_000,
                  next_kpid: 100, events: Vector<Event>(),
                  fail_create: Errno.Ok, fail_start: Errno.Ok, ring_room: true,
-                 ring_budget: -1)
+                 ring_budget: -1, landed: Vector<Delivery>(), answered: Vector<Int>(),
+                 let_go: Vector<Int>())
+    }
+
+    /// The client of request `ticket`, made or to come, lets its claim go, and
+    /// the core is not told: an answer to it does not land.
+    public func lose_claim(&var self, ticket: Int) {
+        try! self.let_go.push(ticket)
+    }
+
+    /// Whether request `ticket` was answered, landed or not.
+    public func was_answered(&self, ticket: Int) -> Bool {
+        holds_int(&self.answered, ticket)
+    }
+
+    /// The answers that landed since the last call, in the order they were
+    /// made.
+    public func take_answers(&var self) -> Vector<Delivery> {
+        let out = self.landed.copy()
+        self.landed.clear()
+        move out
+    }
+
+    /// The last answer that landed, taken, when it is `ticket`'s.
+    public func take_answer(&var self, ticket: Int) -> Reply? {
+        let n = self.landed.len()
+        if n == 0 || self.landed[n - 1].ticket != ticket { return None }
+        let reply = self.landed[n - 1].reply
+        let _ = self.landed.pop()
+        return reply
     }
 
     /// A handle the core is given, `inlet` or not.
@@ -314,7 +360,24 @@ extension FakeHost {
     }
 }
 
+func holds_int(list: &Vector<Int>, value: Int) -> Bool {
+    var i = 0
+    while i < list.len() {
+        if list[i] == value { return true }
+        i = i + 1
+    }
+    false
+}
+
 extension FakeHost: Host {
+    func answer(&var self, ticket: Int, reply: &Reply) -> Bool {
+        if self.was_answered(ticket) { panic("fake: request {ticket} is answered twice") }
+        try! self.answered.push(ticket)
+        if holds_int(&self.let_go, ticket) { return false }
+        try! self.landed.push(Delivery(ticket: ticket, reply: reply))
+        true
+    }
+
     func copy_area(&var self, ticket: Int, index: Int, into: &var [UInt8]) -> Result<Void, CopyError> {
         let n = self.copies
         self.copies = n + 1

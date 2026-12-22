@@ -4,7 +4,8 @@
 //! the process table: pids, the tree, groups and sessions, zombies, the
 //! half-built spawns, held `Wait`s and the signals held across an exec. It
 //! touches no kernel object: it asks the `Host` for each area copy, each
-//! process made, started or killed, and each signal posted.
+//! process made, started or killed, each signal posted and each `Wait`'s
+//! answer.
 //!
 //! # The process's loop
 //!
@@ -12,10 +13,9 @@
 //! take a request on connection c, ticket t, with its handles and areas:
 //!     match core.serve(c, t, req, &handles, &areas):
 //!         Now(reply)  answer t with the reply
-//!         Held        keep t's obligation: a Wait, answered later
+//!         Answered    nothing: a Wait, which the core answered by the host
+//!         Held        keep t's obligation: a Wait, answered by the host later
 //!         Silent      nothing: the caller was replaced by an exec
-//! after anything that can end a request held (a death, a disconnect):
-//!     for d in core.take_answers(): answer d.ticket with d.reply
 //! when a process ends:        core.died(kernel pid, death record)
 //! when a connection's peer is gone: core.disconnect(c)
 //! when a signal pipe the core asked the host to watch has room again:
@@ -80,6 +80,31 @@
 //! and is held in its place, and `claim_let_go` drops a held wait whose client
 //! no longer waits on it, answering nothing.
 //!
+//! # A reply that does not land
+//!
+//! A client can let its claim go while its request is staged or held, and the
+//! core can answer before it hears of it: the reply then goes nowhere. An ended
+//! child's status is told by the reply to one `Wait` and nothing else, so the
+//! core gives that reply through the host, which says whether it landed, and
+//! reaps the child only if it did. A child whose status went to a claim that
+//! was gone stays a zombie, for the next `Wait` that matches it: another one
+//! held, or one its parent makes later.
+//!
+//! No other answer leaves its client with something it cannot learn, so the
+//! rest are given and forgotten:
+//!
+//!   - `SpawnGo`'s pid: the child runs and cannot be taken back, and it is in
+//!     the tree, where its parent's `Wait` on any child finds it;
+//!   - `SpawnBegin`, `SpawnArgs` and `SpawnFds`: the half-built spawn, and the
+//!     signals an exec's holds, wait for the connection's next message, which
+//!     goes on with it or abandons it, as they do when the reply lands and
+//!     the client stops there; an exec's `Fence` rides the signal pipe;
+//!   - an evicted spawn's `EAGAIN`: the spawn is gone, so a message that goes
+//!     on with it is refused all the same, `EINVAL`;
+//!   - `SetPgid` and `SetSid`: `GetPgid` reads what they set;
+//!   - `Kill`: the signal is on its way whoever hears of it;
+//!   - every refusal, and a `Wait` that answers no child: nothing changed.
+//!
 //! # The spawn right
 //!
 //! Each process has a bit that says whether it may spawn. A child has its
@@ -112,8 +137,10 @@ public static PID_LIMIT: Int = 0x7FFF_FFFF
 public enum Served {
     /// Answered: the reply.
     case Now(reply: Reply),
-    /// Kept: the process holds the obligation, a `Wait`'s; its answer comes
-    /// from `take_answers`.
+    /// The core answered it through the host: a `Wait`.
+    case Answered,
+    /// Kept: the process holds the obligation, a `Wait`'s, which the core
+    /// answers through the host later.
     case Held,
     /// Nothing is answered: a successful exec ended the caller.
     case Silent,
@@ -121,15 +148,6 @@ public enum Served {
 
 @synthesize
 extension Served: Equatable {}
-
-/// An answer to a request that was held.
-public struct Delivery {
-    ticket: Int,
-    reply: Reply,
-}
-
-@synthesize
-extension Delivery: Equatable {}
 
 /// A process the table holds.
 public struct Proc {
@@ -245,7 +263,6 @@ public struct Procd<H: Host> {
     procs: Vector<Proc>,
     conns: Vector<Conn>,
     spawns: Vector<Spawn>,
-    answers: Vector<Delivery>,
     /// The kernel pids of images `procd` ended whose deaths are not yet read:
     /// each still counts against `PROCS_MAX`.
     retired: Vector<Int>,
@@ -261,9 +278,8 @@ extension Procd<H: Host> {
     /// A server with no process, over `host`.
     public static func new(host: H) -> Procd<H> {
         Procd<H>(host: move host, procs: Vector<Proc>(), conns: Vector<Conn>(),
-                 spawns: Vector<Spawn>(), answers: Vector<Delivery>(),
-                 retired: Vector<Int>(), next_pid: 1, seq: 0,
-                 finished: false, finished_status: 0)
+                 spawns: Vector<Spawn>(), retired: Vector<Int>(),
+                 next_pid: 1, seq: 0, finished: false, finished_status: 0)
     }
 
     // -- connections -----------------------------------------------------
@@ -324,13 +340,6 @@ extension Procd<H: Host> {
     /// Whether the connection is open.
     public func is_open(&self, conn: Int) -> Bool {
         conn >= 0 && conn < self.conns.len() && self.conns[conn].open
-    }
-
-    /// The answers to requests that were held, in the order they were made.
-    public func take_answers(&var self) -> Vector<Delivery> {
-        let out = self.answers.copy()
-        self.answers.clear()
-        move out
     }
 
     // -- queries ---------------------------------------------------------
@@ -987,39 +996,42 @@ extension Procd<H: Host> {
         return self.procs[i].pgid == -who
     }
 
-    /// The answer to a wait, or `None` when it must be held.
-    func try_wait(&var self, caller: Int, who: Int, options: UInt32) -> Reply? {
+    /// Answers a wait of `caller`, when it can be; false when it must be held.
+    /// The child whose status the reply carries is reaped only once the reply
+    /// has landed: one that does not was the only word of that child's end, so
+    /// the child stays a zombie. The wait is over either way.
+    func answer_wait(&var self, caller: Int, w: &HeldWait) -> Bool {
         var found = -1
         var any = false
         var i = 0
         while i < self.procs.len() {
-            if self.procs[i].live && self.procs[i].parent == caller && self.wait_matches(i, caller, who) {
+            if self.procs[i].live && self.procs[i].parent == caller && self.wait_matches(i, caller, w.who) {
                 any = true
                 if self.procs[i].zombie && found < 0 { found = i }
             }
             i = i + 1
         }
         if found >= 0 {
-            self.procs[found].live = false
-            return Reply.waited(self.procs[found].pid, self.procs[found].status)
+            let reply = Reply.waited(self.procs[found].pid, self.procs[found].status)
+            if self.host.answer(w.ticket, &reply) { self.procs[found].live = false }
+            return true
         }
-        if not any { return Reply.refused(Errno.ECHILD) }
-        if (options & WNOHANG) != 0 { return Reply.waited(0, 0) }
-        return None
+        if any && (w.options & WNOHANG) == 0 { return false }
+        let none = if any { Reply.waited(0, 0) } else { Reply.refused(Errno.ECHILD) }
+        let _ = self.host.answer(w.ticket, &none)
+        true
     }
 
     func wait_op(&var self, c: Int, ticket: Int, who: Int, options: UInt32) -> Served {
         if (options & ~(WNOHANG | WAIT_IGNORED)) != 0 { return refuse(Errno.EINVAL) }
         let caller = self.conns[c].pid
         if caller == 0 { return refuse(Errno.ECHILD) }
-        match self.try_wait(caller, who, options) {
-            case Some(reply) -> return Served.Now(reply),
-            case None -> {},
-        }
+        let wait = HeldWait(ticket: ticket, who: who, options: options)
+        if self.answer_wait(caller, &wait) { return Served.Answered }
         if self.conns[c].waits.len() >= WAITS_HELD_MAX {
             // The oldest is answered `EINTR` and the newcomer takes its place.
             let oldest = self.conns[c].waits[0]
-            try! self.answers.push(Delivery(ticket: oldest.ticket, reply: Reply.refused(Errno.EINTR)))
+            let _ = self.host.answer(oldest.ticket, &Reply.refused(Errno.EINTR))
             var keep = Vector<HeldWait>()
             var i = 1
             while i < self.conns[c].waits.len() {
@@ -1028,11 +1040,12 @@ extension Procd<H: Host> {
             }
             self.conns[c].waits = move keep
         }
-        try! self.conns[c].waits.push(HeldWait(ticket: ticket, who: who, options: options))
+        try! self.conns[c].waits.push(wait)
         Served.Held
     }
 
-    /// Answers every held wait that a death or a reap has settled.
+    /// Answers every held wait that a death or a reap has settled, the oldest
+    /// first: one whose reply does not land leaves its child to the next.
     func settle_waits(&var self) {
         var c = 0
         while c < self.conns.len() {
@@ -1042,10 +1055,7 @@ extension Procd<H: Host> {
                 var i = 0
                 while i < n {
                     let w = self.conns[c].waits[i]
-                    match self.try_wait(self.conns[c].pid, w.who, w.options) {
-                        case Some(reply) -> try! self.answers.push(Delivery(ticket: w.ticket, reply: reply)),
-                        case None -> try! keep.push(w),
-                    }
+                    if not self.answer_wait(self.conns[c].pid, &w) { try! keep.push(w) }
                     i = i + 1
                 }
                 self.conns[c].waits = move keep

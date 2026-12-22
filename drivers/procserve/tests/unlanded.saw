@@ -1,0 +1,154 @@
+// A reply that does not land: the client let its claim go and the core has not
+// heard. An ended child whose status went that way stays a zombie, with its
+// status, for the next `Wait` that matches it.
+
+import procproto.{Errno, ProcRequest, Reply, WAITS_HELD_MAX, WNOHANG, status_exited}
+import procserve.bench.{Rig}
+import procserve.core.{Served}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func wait_as(r: &var Rig, pid: Int, who: Int, options: UInt32) -> Served {
+    let c = r.conn_of(pid)
+    r.call(c, ProcRequest.Wait(who, options))
+}
+
+/// A `Wait` whose claim is let go before `procd` takes it.
+func lost_wait(r: &var Rig, pid: Int, who: Int, options: UInt32) -> Served {
+    r.core.host.lose_claim(r.last_ticket() + 1)
+    wait_as(&var r, pid, who, options)
+}
+
+/// A `Wait` that is held, and whose claim is let go while it is: its ticket.
+func held_and_lost(r: &var Rig, pid: Int, who: Int) -> Int {
+    let s = wait_as(&var r, pid, who, 0)
+    check(s == Served.Held, "the wait is held")
+    let ticket = r.last_ticket()
+    r.core.host.lose_claim(ticket)
+    ticket
+}
+
+/// The child is a zombie, its end told to nobody, and the next `Wait` on
+/// `who` answers it; the one after finds no child.
+func the_next_wait_has_it(r: &var Rig, parent: Int, who: Int, child: Int, code: UInt32) {
+    check(r.core.host.take_answers().len() == 0, "nobody was answered")
+    check(r.core.process(child) != None, "the child is not reaped")
+    check(r.core.process(child)!.zombie, "the child is a zombie")
+    check(r.core.process(child)!.status == status_exited(code), "with its status")
+    let next = wait_as(&var r, parent, who, 0)
+    check(r.reply(&next) == Reply.waited(child, status_exited(code)), "the next Wait answers it")
+    check(r.core.process(child) == None, "and reaps it")
+    let after = wait_as(&var r, parent, who, 0)
+    check(r.errno(&after) == Errno.ECHILD, "once")
+}
+
+func a_held_wait_on_one_child() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let ticket = held_and_lost(&var r, a, b)
+    r.exit(b, 5)
+    check(r.core.host.was_answered(ticket), "the reply was sent")
+    check(r.core.waits_held(r.conn_of(a)) == 0, "the wait is over")
+    // The claim's word comes late, and changes nothing.
+    r.core.claim_let_go(r.conn_of(a), ticket)
+    the_next_wait_has_it(&var r, a, b, b, 5)
+}
+
+func a_held_wait_on_any_child() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let ticket = held_and_lost(&var r, a, -1)
+    r.exit(b, 6)
+    check(r.core.host.was_answered(ticket), "the reply was sent")
+    check(r.core.waits_held(r.conn_of(a)) == 0, "the wait is over")
+    the_next_wait_has_it(&var r, a, -1, b, 6)
+}
+
+func a_wait_answered_at_once() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    r.exit(b, 7)
+    check(lost_wait(&var r, a, b, 0) == Served.Answered, "on the child")
+    check(lost_wait(&var r, a, -1, 0) == Served.Answered, "on any")
+    check(lost_wait(&var r, a, -1, WNOHANG) == Served.Answered, "and one that would not wait")
+    the_next_wait_has_it(&var r, a, -1, b, 7)
+}
+
+func the_next_held_wait_takes_the_child() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let first = held_and_lost(&var r, a, -1)
+    let second = held_and_lost(&var r, a, b)
+    check(wait_as(&var r, a, -1, 0) == Served.Held, "a third is held")
+    let third = r.last_ticket()
+    check(wait_as(&var r, a, b, 0) == Served.Held, "and a fourth")
+    let fourth = r.last_ticket()
+    r.exit(b, 8)
+    check(r.core.host.was_answered(first) && r.core.host.was_answered(second), "two did not land")
+    let landed = r.core.host.take_answers()
+    check(landed.len() == 2, "two did")
+    check(landed[0].ticket == third && landed[0].reply == Reply.waited(b, status_exited(8)),
+          "the first whose client is there has the child")
+    check(landed[1].ticket == fourth && landed[1].reply == Reply.refused(Errno.ECHILD),
+          "and the one after it has none left")
+    check(r.core.process(b) == None, "it is reaped")
+    check(r.core.waits_held(r.conn_of(a)) == 0, "none is held")
+}
+
+func every_held_wait_lost() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    var i = 0
+    while i < WAITS_HELD_MAX {
+        let _ = held_and_lost(&var r, a, if i % 2 == 0 { b } else { -1 })
+        i = i + 1
+    }
+    r.exit(b, 9)
+    check(r.core.waits_held(r.conn_of(a)) == 0, "every wait is over")
+    the_next_wait_has_it(&var r, a, -1, b, 9)
+}
+
+func one_lost_wait_leaves_the_other_child_alone() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let c = r.child_of(a)
+    let _ = held_and_lost(&var r, a, -1)
+    r.exit(b, 1)
+    r.exit(c, 2)
+    let first = wait_as(&var r, a, -1, 0)
+    check(r.reply(&first) == Reply.waited(b, status_exited(1)), "b, whose status did not land")
+    the_next_wait_has_it(&var r, a, -1, c, 2)
+}
+
+func the_parents_end_reaps_it() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let c = r.child_of(b)
+    let _ = held_and_lost(&var r, b, c)
+    r.exit(c, 3)
+    check(r.core.procs_counted() == 3, "a zombie counts")
+    r.exit(b, 0)
+    check(r.core.process(c) == None, "its parent's end reaps it")
+}
+
+func main() {
+    a_held_wait_on_one_child()
+    a_held_wait_on_any_child()
+    a_wait_answered_at_once()
+    the_next_held_wait_takes_the_child()
+    every_held_wait_lost()
+    one_lost_wait_leaves_the_other_child_alone()
+    the_parents_end_reaps_it()
+}
