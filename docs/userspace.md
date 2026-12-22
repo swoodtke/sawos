@@ -1,0 +1,226 @@
+# The userspace
+
+The kernel knows processes, memory, interrupts and pipes. Files, terminals,
+networks, and POSIX's processes and signals are what processes serve to one
+another. This guide says which processes an image is made of, what each one
+serves, and how a POSIX program reaches them. `spec.md` specifies the kernel and
+`docs/formats.md` the description files. Each protocol is specified in its
+package, starting from the header of `src/lib.saw`, which this guide points at.
+
+## How an image starts
+
+An image is a kernel, a root process and the processes its description lists
+(`tests/images/`, or a product's `images/`). The image builder,
+`tools/sosimage`, builds each package, places it, and writes the plan root
+follows.
+
+The kernel starts one process by itself, root. The stock root (`root/`) creates
+every process of the image, gives each one the handles its `process.toml`
+declares (and, in an image with a console, gives each of the others a client end
+of it, below), starts them all, and then supervises: it reports a process that
+ends, and stops the machine when one marked `on-exit = "shutdown"` does or when
+none is left. It serves nothing.
+
+What a process can do is decided by the handles it holds, and it starts with:
+
+- a **System** handle, cut down to the rights its declaration names;
+- the **serving end** of each connection it serves, and the **client end** of
+  each it uses;
+- the **device windows** and **interrupt lines** a driver drives;
+- **pools** of memory, and for a file server the image's archive.
+
+An image's description decides which client is connected to which server
+(`clients = { uart = "console.uart" }`). A process that holds no client end of a
+connection cannot ask the server behind it for anything.
+
+A server's work is one loop. It takes a request with the obligation to answer
+it, and answers now or keeps the obligation until it can. A read of an empty
+pipe and a wait for a child are both an obligation somebody is holding. Data too
+large for a message is not copied through one: the client lends the server a
+range of its memory for the length of the request (`spec.md` §2.1, areas), or
+the two share a ring.
+
+## The servers
+
+Most servers are in two halves. The `svc-` package is the process: its handles,
+its Waiter, its loop. The other half is its decisions, a library with no kernel
+in it, whose tests run on the host. To learn what a server does, read the
+library; to learn what it is given and why, read its `process.toml`.
+
+| process | package | serves | protocol | decisions in |
+|---|---|---|---|---|
+| `namespaced` | `drivers/svc-namespace` | the root of the namespace: it passes each path to the server mounted there | `nsproto` | `nscore` |
+| imagefs | `drivers/svc-imagefs` | the image's archive, read-only | `nsproto` | `nscore`, `imagefs` |
+| tmpfs | `drivers/svc-tmpfs` | files kept in memory | `nsproto` | `nscore`, `tmpfs` |
+| devfs | `drivers/svc-devfs` | `null`, `zero`, `urandom`, and the names `console` and `tty` | `nsproto` | `nscore`, and its own `src/tree.saw` |
+| `ttyd` | `drivers/svc-tty` | the terminal, over a UART driver | `nsproto` | `nscore`, `ttycore` |
+| `piped` | `drivers/svc-pipe` | POSIX pipes | `nsproto` | `pipeserve` |
+| `procd` | `drivers/svc-proc` | processes: spawn, exec, wait, signals, groups, sessions | `procproto` | `procserve` |
+| UART driver | `drivers/svc-uart-pl011`, `-ns16550`, `-esp32s3` | a UART's bytes, both ways | `uartproto` | `uartcore` |
+| `svc-console` | `drivers/svc-console` | output through the kernel's console, for a board or image with no UART driver | `uartproto` | `consolecore` |
+| network driver | `drivers/svc-virtio-net`, `svc-openeth`, `svc-radio-esp32s3` | Ethernet frames, in a shared ring | `netdevproto` | `virtio`, `openeth`, `netdevserve` |
+| network server | `drivers/svc-net` | TCP and UDP sockets, and name lookups by DNS | `sockproto` | `netserve`, `netstack` |
+
+The libraries and protocol packages are all under `drivers/`. The names in the
+first column are the usual ones; an image names its processes itself.
+
+### Files and names
+
+The namespace is a tree of servers. `namespaced` has no files: it holds the
+image's mount table, and its clients hold the client end of its connection. The
+image says what is mounted where, and the usual layout is:
+
+| path | server |
+|---|---|
+| `/` | imagefs |
+| `/tmp` | tmpfs |
+| `/dev` | devfs |
+| `/dev/term` | `ttyd`, mounted into devfs |
+
+An open goes to `namespaced` as a request carrying the path. `namespaced` finds
+the longest mount point that begins the path and forwards the request, with its
+obligation, to the server mounted there; devfs does the same for what is mounted
+into it. The server that has the file answers the client directly, and its
+answer carries the client end of a new connection: the open file. From then on
+every read and write goes to that server, and `namespaced` is not involved.
+The file is closed when the last handle on that end is let go.
+
+A mounted server joins the namespace itself. Root gives it a mount handle, the
+client end of a connection its host serves, and it sends `Mount` with the client
+end of its own service. A path under a mount whose server has not arrived yet
+waits; one whose server is gone answers `ENXIO`.
+
+What each file server holds:
+
+- **imagefs** has the archive, a read-only region of memory the builder filled
+  with the description's `[archive]` entries, and a pool. An executable is
+  answered as a `Memory` holding its image, which is what a process is made
+  from.
+- **tmpfs** has a pool for the same purpose and a clock for its timestamps. Its
+  files are in fixed tables of its own memory, whose bounds are the constants of
+  `drivers/tmpfs`.
+- **devfs** has the right to draw random numbers, for `urandom`. `console` and
+  `tty` are names for the first terminal, which it forwards to `ttyd`.
+
+### The terminal and the console
+
+A UART driver is given its device's window and interrupt line, and knows bytes
+only. `ttyd` is its client, and knows lines: it echoes, edits, turns `^C` into a
+signal, and serves the result as a file. It asks `procd` to signal the
+terminal's foreground group.
+
+An image may also name one `uartproto` server as its console, with
+`[image] console`. Every other process of the image is then given a client end
+of it, and the output of `print` in a Saw program written with `main` goes
+there. One driver can serve both: in `tests/images/posix_tty_arm64.toml` the
+PL011 driver is the image's console and `ttyd`'s UART.
+
+### Processes
+
+`procd` turns kernel processes into POSIX ones. It keeps the process tree: pids,
+parents, groups, sessions, zombies and who is waiting for whom. The image names
+it as its spawner (`[image] spawner`), which makes it the one process of the
+image that root gives the right to create processes. It also holds the pool that
+its children's memory comes from, and a client end of `piped` and of
+`namespaced`.
+
+Its build input `firstprograms` names programs it starts by itself. The first of
+them is pid 1. Each gets the terminal, `/dev/console`, as fds 0, 1 and 2 when
+the image has one, and when pid 1 ends `procd` ends with its status.
+
+### The network
+
+The driver owns the device and moves frames through a ring it shares with
+`svc-net`. `svc-net` runs the TCP/IP stack, gets the interface an address by
+DHCP unless its build input `netconfig` sets one, and serves sockets to
+applications, whose data crosses in a ring each application shares with it.
+`svc-virtio-net` drives QEMU's network card on the `virt` boards, `svc-openeth`
+the one in the ESP32-S3's emulator, and `svc-radio-esp32s3` the ESP32-S3's Wi-Fi
+(its README says which build inputs make it serve). The radio serves a second
+protocol, `wlanproto`, through which a network manager chooses the network to
+join.
+
+The clients of `svc-net` are native programs. The POSIX backend has no sockets:
+`socket` answers `EAFNOSUPPORT`.
+
+### Other drivers
+
+`svc-gpio-esp32s3` (`gpioproto`) and `svc-pwm-esp32s3` (`pwmproto`) serve the
+ESP32-S3's pins and servo outputs. Their declarations name no other server.
+
+## How a POSIX program reaches them
+
+A POSIX program is a C program linked with musl (`posix/musl`) and the POSIX
+backend. The backend is two packages: `posix/rt` (`sosposix`), which decides
+what each call does, and `posix/port` (`posixport`), which makes the calls into
+the kernel. There is no system call for `open` or `fork` to trap into: the
+backend runs in the program's own process, and turns each call it cannot answer
+itself into a message to a server.
+
+**It starts from a spawn record.** `procd` creates the process and gives it:
+
+- a System handle with the few rights a program needs;
+- the spawn record, which holds its arguments, environment, pid, umask, working
+  directory and signal state;
+- a handle on the pool its memory comes from;
+- a client end of `namespaced`, of `piped` and of `procd`;
+- the serving end of its signal pipe, on which `procd` posts its signals;
+- a client end of the open file behind each fd.
+
+The backend's `_start` reads the record, makes the program's stack, builds the
+fd table and calls musl's start-up, which calls `main`.
+`drivers/procproto/src/record.saw` is the record's layout and the tag of each
+handle.
+
+**A system call is a function call.** Where musl would trap into Linux it calls
+`__sos_syscall` (`posix/rt/src/linux/decode.saw`), with Linux's numbers and
+structs. What happens next depends on the call:
+
+| calls | who answers |
+|---|---|
+| `open`, `stat`, `mkdir`, `rename`, `unlink` | the namespace, by path |
+| `read`, `write`, `lseek`, `fstat`, `getdents`, `ioctl` | the server behind the fd: a file server, `piped` or `ttyd` |
+| `pipe` | `piped`, which answers two client ends, one for each end |
+| `poll` | the servers behind the fds, asked at once; a file or a directory is always ready, which the program answers itself |
+| `posix_spawn`, `exec`, `wait`, `kill` | `procd` |
+| `mmap`, `munmap` | the program itself, from its pool; a private map of a file is read in from the file's server |
+| `getpid`, `umask`, `sigaction`, `dup`, `close` | the program itself, from the state it keeps |
+
+`dup`'s fds and a child's inherited ones lead to the same open file, so they
+share its offset, as POSIX has it.
+
+**A process is spawned, not forked.** There is no `fork`. The parent opens the
+executable, asks its server for its image, works out the child's fds and
+directory, and sends `procd` the image, the arguments and the fds. `procd`
+creates the process and answers its pid. `exec` is the same exchange with the
+caller replaced.
+
+**A signal is a message.** `kill` goes to `procd`, which posts the signal on the
+target's signal pipe. A thread the backend runs beside the program's reads it
+and marks it pending, and the handler runs on the program's thread as its next
+call ends, or cuts short a call that is waiting. `SIGKILL` is `procd` killing
+the process.
+
+## Where it runs
+
+The POSIX userspace is for boards whose hardware translates addresses, since a
+program in an archive is linked once and runs wherever it is loaded. It runs on
+arm64: `procd` and `ttyd` name that board in their declarations, and imagefs
+serves an archive, which only such a board's image has.
+
+`namespaced`, tmpfs, devfs and `piped` need no translation, and the gate builds
+images of them for riscv32 and its flat profile too. The UART drivers, the
+network drivers and `svc-net` run on the boards that have their devices.
+
+## Where to read on
+
+- An image with a terminal: `tests/images/posix_tty_arm64.toml`. One with files
+  and pipes: `tests/images/posix_files_arm64.toml`.
+- A server from the outside in: `drivers/svc-pipe/process.toml`,
+  `drivers/svc-pipe/src/main.saw`, then `drivers/pipeserve/src/core.saw`.
+- What a path request goes through: `drivers/nscore/src/serve.saw`.
+- What a spawn carries: `drivers/procproto/src/wire.saw` and
+  `posix/rt/src/core/spawn.saw`.
+- A POSIX program's package: `posix/tests/hello`; how musl is vendored and
+  linked: `posix/musl/README.md`.
+- An image of your own: `templates/product/README.md`.

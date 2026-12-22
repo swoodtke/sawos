@@ -8,7 +8,7 @@
 //     nothing compiled from Saw beneath it, so the report survives a broken
 //     Saw side;
 //   * `sos_icache_config` is C because it must run from IRAM, where Saw has
-//     no way to put a function. Spec §5c's list covers neither;
+//     no way to put a function. These are spec §5c's reasons 4 and 3;
 //   * the core-1 leaves are C for a linker symbol's address (spec §5c's
 //     reason 2): its entry's, its handover record's and a board stage's
 //     count's.

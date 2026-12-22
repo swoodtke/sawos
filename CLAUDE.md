@@ -141,7 +141,13 @@ drivers/           # userspace device drivers and the protocol packages their
                    # svc-uart-esp32s3/ is the ESP32-S3's UART0 driver on it,
                    # interrupt-driven both ways, which holds the console claim
                    # while it serves and whose rings and thresholds are its
-                   # build input `uartconfig`; nsproto/ is the namespace
+                   # build input `uartconfig`, and svc-uart-ns16550/ and
+                   # svc-uart-pl011/ are the same for the riscv32 and arm64
+                   # `virt` boards' UARTs; uartpipe/ is `uartproto`'s client
+                   # transport over a pipe; svc-console/ serves `uartproto`'s
+                   # output through the kernel's debug print, for an image with
+                   # no UART driver, its answers decided by the hosted
+                   # consolecore/; nsproto/ is the namespace
                    # protocol's wire (the path ops, the description ops, the
                    # mount handle's) and nscore/ the namespace servers' hosted
                    # core: path reading from the forwarded offset and the
@@ -182,10 +188,14 @@ drivers/           # userspace device drivers and the protocol packages their
                    # for ttyd's mount, and the `console` and `tty` aliases
                    # nscore forwards to `/term/0` with the path inline);
                    # svc-radio-esp32s3/ is the
-                   # ESP32-S3's radio as far as its link: Espressif's Wi-Fi,
-                   # PHY, coexistence and BLE archives linked windowed behind
-                   # stub adapter tables, against the mask ROM's scripts (its
-                   # README says how it is built and held); procproto/ is the
+                   # ESP32-S3's radio, serving wlanproto and netdevproto:
+                   # Espressif's Wi-Fi, PHY, coexistence and BLE archives and
+                   # ESP-IDF's WPA supplicant, linked windowed behind the
+                   # adapter's tables, against the mask ROM's scripts (its
+                   # README says how it is built and held), and radiothread/
+                   # what the adapter's C takes of Saw's typed layer (threads,
+                   # the interrupt threads, the frames heap, random words);
+                   # procproto/ is the
                    # process server's wire (the ops, errno values, the spawn's
                    # bounds, the spawn block's writer and parser, Linux's
                    # status words) and procserve/ its hosted core: pids, the
@@ -242,7 +252,9 @@ posix/             # the POSIX userspace's C and its backend, arm64 only:
                    # kept claim among them, and the signal thread's) and tests/
                    # (C programs of its cases: musl-smoke, binary128 with the
                    # vectors `tools/binary128_vectors.py` writes, start,
-                   # hello, answers, files (the files through musl, run
+                   # hello, answers, malloc, ttyposix (the terminal's ioctls
+                   # and a line typed, as `procd`'s first program), files (the
+                   # files through musl, run
                    # by `procd`), procs (processes through musl: spawn, wait,
                    # kill, the file actions and what a child inherits, which
                    # spawns itself in its `child-` modes, and in signals.c
@@ -257,16 +269,19 @@ posix/             # the POSIX userspace's C and its backend, arm64 only:
                    # spawner/, the test
                    # root that launches one POSIX program with a spawn record,
                    # its arguments and fds the build input `spawnconfig`, and
-                   # prints what the program writes to fds 1 and 2; and
-                   # split-check/, the fixture trees of `posix_split`'s red
-                   # cases)
+                   # prints what the program writes to fds 1 and 2;
+                   # depth/, a program at another depth in the tree, for the
+                   # link's paths; and split-check/, the fixture trees of
+                   # `posix_split`'s red cases)
 root/              # the stock root: it launches an image's processes as
                    # the plan the image builder writes for the image
                    # (`imageplan`) says; bootplan/ holds the plan's types.
                    # It builds only with a plan (tools/sosimage/src/plan.saw)
 docs/              # formats.md: every key of the board, process and image
-formats templates/product/ # the product template `tools/product.py new` copies:
-a
+                   # formats; userspace.md: a guide to the processes of an
+                   # image, what each serves and how a POSIX program reaches
+                   # them
+templates/product/ # the product template `tools/product.py new` copies: a
                    # product's tools/sawos.py, a process package and an image
                    # (its README says how a product builds)
 tests/             # kernel entries, test packages, hand-assembled payloads

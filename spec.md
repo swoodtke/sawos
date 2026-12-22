@@ -6,9 +6,11 @@ each answers, the invariants the kernel keeps, and the protocols built on
 them. Where something is specified but not built, the text says so; §11
 collects what is not built, the known limits, and the plan.
 
-The first hardware target is the ESP32-P4 (riscv32) through Saw's freestanding
-profile, and the design must not preclude MMU-class targets. Two profiles run
-under QEMU (§5b).
+Two profiles run under QEMU, riscv32 with memory protection and arm64 with an
+MMU (§5b). The first hardware targets are Espressif's Xtensa parts, the ESP32-S3
+and the plain ESP32, on the flat tier (§5b.1). The ESP32-P4 (riscv32) is the
+part the protection-region profile is designed for, and the design must not
+preclude MMU-class targets.
 
 ## 1. Requirements
 
@@ -163,16 +165,19 @@ it existed.
 
 **The name.** The object is a **Pipe**. Saw has its own `Channel` with different
 semantics (any-holder close and fire-and-forget sends, where a Pipe is a bounded
-request/reply connection whose ends close separately), and the planned Plan
-9-style namespace resolves paths like `/dev/uart0` to a server-owned object
-speaking a protocol, which is the named-pipe model nearly verbatim
-(path-registered, message-framed, transactional). `Pipe` names the per-client
-connection; the path-attached acceptor the namespace will need is a separate,
-later object, named in the namespace design and not built. Handle types follow
-the abi's object-kind convention: `PipeInletHandle` and `PipeOutletHandle` for
-the two ends, and the auxiliary pair `PipeRequestHandle` / `PipeReplyHandle`
-(the prefix also reserves bare Request/Reply for a future protocol layer's own
-message types). Rights and ops are per endpoint kind
+request/reply connection whose ends close separately), and the Plan 9-style
+namespace, which is userspace's (`drivers/svc-namespace` and the servers mounted
+into it, over `drivers/nsproto`), resolves a path like `/dev/null` to a
+server-owned object reached over a connection of its own, which is the
+named-pipe model nearly verbatim (path-registered, message-framed,
+transactional). `Pipe` names the per-client connection. A path-attached
+acceptor, a kernel object a path would be registered on, is a separate object
+and not built: the namespace's servers need none, since a server makes a
+connection for each open and sends its client end in the reply. Handle types
+follow the abi's object-kind convention: `PipeInletHandle` and
+`PipeOutletHandle` for the two ends, and the auxiliary pair `PipeRequestHandle`
+/ `PipeReplyHandle` (the prefix also reserves bare Request/Reply for a future
+protocol layer's own message types). Rights and ops are per endpoint kind
 (`PipeInletRight`/`PipeInletOp` and so on).
 
 **The client API.** Blocking-ness is never a parameter — a runtime flag cannot
@@ -812,10 +817,11 @@ with no added op, kind, right or status:
   to correlate. `tests/uart-service` pins two
   outstanding reads in a fixed order — the ring delivers in post order, so its
   FIFO decides it — and each answer lands at its own claim in its own table.
-- **What the namespace still owes is a path and nothing else.** A client finds
-  this service by a boot tag its launcher chose; `/dev/uart0` is the same
-  connection reached by a name, and the acceptor object that resolves one is
-  the separate, later design named above.
+- **A path is a server's to add, and nothing here.** A client finds this service
+  by a boot tag its launcher chose. A namespace server gives a service a path in
+  userspace, as `drivers/svc-tty` serves a terminal at `/dev/term/0` over a UART
+  driver it is a client of; the kernel object that would resolve a path itself
+  is the acceptor named above, not built.
 
 **A spelling note.** The tree renders a §2 object name short at its typed tier
 — `MemoryObject` is `Memory`, `PipeInlet`'s handle alias is `PipeInletHandle`
@@ -930,16 +936,16 @@ a reply delivery carries, which is why there is one type and not two — and
   memory: the image it linked and the mappings it holds). A single kernel
   funnel performs that check for everything that copies out, §2.1's message
   body included: the grant record's check, whose answer, a span of kernel
-  memory, is the only thing the copy door `copy_out` copies through. With its
-  mirror `copy_in` that door is the only place the kernel dereferences a user
-  address, which is what keeps a per-address-space mapping switch a one-place
-  change. A buffer that was
-  valid when a call parked and is not when the answer arrives (a mapping
-  unmapped in between, or replaced by one that does not permit the access)
-  ends its process as a bad buffer does: the delivery asks again before it
-  spends anything, so what it was handing over is disposed of as for a
-  receiver that died, and the process ends with `BadBuffer` at the next switch
-  point rather than inside the delivery.
+  memory, is the only thing the copy door `copy_out` copies through. Its mirror
+  `copy_in` is the same door inward, and the other doors to memory a process
+  names (§5.7 lists them) take such a span too, which is what keeps a
+  per-address-space mapping switch a one-place change. A buffer that was valid
+  when a call parked and is not when the answer arrives (a mapping unmapped in
+  between, or replaced by one that does not permit the access) ends its process
+  as a bad buffer does: the delivery asks again before it spends anything, so
+  what it was handing over is disposed of as for a receiver that died, and the
+  process ends with `BadBuffer` at the next switch point rather than inside the
+  delivery.
 - **A third door copies between two processes.** `copy_across` moves the
   bytes of a span checked for reading into one checked for writing, which is
   how an area op (§2.1) reaches the sender's memory and the server's, or two
@@ -2279,15 +2285,15 @@ of the process or its record.
 
 **Ops**, each on its own `ProcessRight`: the creation ops `ThreadCreate`,
 `EventCreate`, `WaiterCreate` and `PipeCreate`, then `ThreadSelf`, `Exit`,
-`GetStatus` (on `Wait`), `Death` (§8), `Start`, `BootHandleNext` (on
-`BootHandles`), `Give`, `Kill` (§8), `Stats`, `RestrictRights` and `Ceiling`
-(on `Stats`; both below). `QuotaSet` sets and `QuotaGet` (on `Stats`) reads the
-named process's quota rows (below). `BandMap` sets its band map and `Cores`
-its cores (§7).
-`ProcessRight.Map` is the target-side right `MemoryOp.Map` and `IoMemoryOp.Map`
-spend (§2.5). Creating a process is not an op on this object:
-`ProcessCreate` is on System, because a process is a machine-wide resource
-(§12), and binding an interrupt line is on System for the same reason (§2.8).
+`GetStatus` (on `Stats`), `Death` (§8), `Start`, `BootHandleNext` (on
+`BootHandles`), `Give`, `Kill` (§8), `Stats`, `RestrictRights` and `Ceiling` (on
+`Stats`; both below). `QuotaSet` sets, and `QuotaGet` and `QuotaPeak` (on
+`Stats`) read, the named process's quota rows (below). `BandMap` sets its band
+map and `Cores` its cores (§7). `ProcessRight.Map` is the target-side right
+`MemoryOp.Map` and `IoMemoryOp.Map` spend (§2.5). Creating a process is not an
+op on this object: `ProcessCreate` is on System, because a process is a
+machine-wide resource (§12), and binding an interrupt line is on System for the
+same reason (§2.8).
 
 **Which process an op acts on is part of its contract**, and the ops fall into
 three groups:
@@ -2434,9 +2440,10 @@ child's Process ceiling, which caps the Process handle the child derives through
   those of an optional **ceiling source**: a Process handle passed to
   `ProcessCreate` (§2.8). The intersection means naming a source can only
   restrict, so any handle naming the source process serves, whatever its rights.
-  A spawn service that creates a child on a client's behalf names the client,
-  and the child is held to the client's ceilings as well as the service's. A
-  client that hands its own Process handle to such a service should hand it a
+  A spawn service that creates a child on a client's behalf may name the client,
+  and the child is then held to the client's ceilings as well as the service's;
+  or it may name none and narrow the child's ceilings itself (`RestrictRights`).
+  A client that hands its own Process handle to such a service should hand it a
   `MINT_OP` sibling narrowed to no rights: the handle serves as a ceiling source
   with none, and a full-rights one would also give the service `RestrictRights`,
   `Map`, `Give` and the rest over the client. A source naming a `Gone` process
@@ -2493,9 +2500,9 @@ sets its own, and nobody sets a row once its process has started.
   the longest table, and a `Handle` limit needing more handle blocks than
   the slab has free each answer `NoResource`, and set and attach nothing.
   They are statuses because the caller could not have known the bound: how
-  many rows an image spends is a fact of an image the launcher never parses
-  (§12), and no op reports the size of a board's handle table or the blocks
-  the machine has free. Otherwise the row is set and the call answers `Ok`.
+  many rows an image spends is a fact of an image its launcher need not parse
+  (§12), and no op reports the size of a board's handle table or the blocks the
+  machine has free. Otherwise the row is set and the call answers `Ok`.
 - **Reading.** `ProcessOp.QuotaGet(kind)` answers the named process's limit
   and use for one `QuotaKind` as one value word, the limit in bits 0 to 15
   and the use in bits 16 to 31. It is gated by `ProcessRight.Stats` on the
@@ -3091,22 +3098,23 @@ names its clients through the sender handle (§2.1), which asks no System right.
   within it whose table is full answers `NoResource` (§2.9's policy first). A
   refused mint writes nothing, so the cursor stands and asking again answers
   the same process if the table still holds it.
-- **What a tool reads through the handle.** With `Stats`, the pid and the trap
-  counters, live or final (§2.7), and, while the process lives, its rights
-  ceilings (`ProcessOp.Ceiling`, which answers `Revoked` once it is `Gone`)
-  and its quota rows (`ProcessOp.QuotaGet`, likewise);
-  with `Wait`, the §8 status word, through `GetStatus` or a Waiter. Nothing
-  else: the observe set carries no right to map into, start, give to, create
-  through, exit, restrict or kill the process (kill, §8), nor to read how it
-  died (its death record, §8), and
-  neither `Transfer` nor `Mint`. Like any handle naming a process, it can serve
-  as a ceiling source to `ProcessCreate`, which only ever restricts (§2.7). The
-  kernel records no name, image, argument or parent for a process, so a `ps`
-  built on these ops shows each process's pid, whether it has ended and how, its
-  counters and, while it lives, its ceilings, and anything else is recorded in
-  userspace (a spawn service keeps its own tree, keyed by pid, §2.7). Everything
-  these ops answer was started, so a status word that reads `Running` through
-  their handle is a process that is running. A handle
+- **What a tool reads through the handle.** Each read here is on `Stats`: the
+  pid and the trap counters, live or final (§2.7), the §8 status word, through
+  `GetStatus`, the quota peaks (`ProcessOp.QuotaPeak`), live or final, and,
+  while the process lives, its rights ceilings (`ProcessOp.Ceiling`, which
+  answers `Revoked` once it is `Gone`) and its quota rows (`ProcessOp.QuotaGet`,
+  likewise). Nothing else: the observe set carries no `Wait`, so the handle
+  cannot be attached to a Waiter and a tool that wants to know when a process
+  ends asks again, and no right to map into, start, give to, create through,
+  exit, restrict or kill the process (kill, §8), nor to read how it died (its
+  death record, §8), and neither `Transfer` nor `Mint`. Like any handle naming a
+  process, it can serve as a ceiling source to `ProcessCreate`, which only ever
+  restricts (§2.7). The kernel records no name, image, argument or parent for a
+  process, so a `ps` built on these ops shows each process's pid, whether it has
+  ended and how, its counters and, while it lives, its ceilings, and anything
+  else is recorded in userspace (a spawn service keeps its own tree, keyed by
+  pid, §2.7). Everything these ops answer was started, so a status word that
+  reads `Running` through their handle is a process that is running. A handle
   obtained another way can name a process not yet started, whose status word
   reads `Running` as a started one's does until it ends (§8): a launcher's own
   handle onto a child it has not started.
@@ -3117,9 +3125,10 @@ names its clients through the sender handle (§2.1), which asks no System right.
 - **The right.** `root_system_rights()` carries `SystemRight.ProcessObserve`:
   root is the machine's first observer, and a right not minted at boot could
   never appear later (§3). A launcher gives it or withholds it in the keep mask
-  it builds a child's System sibling with; §12's convention, whose mask is
-  at most `Debug | ProcessSelf | ClockGet | Transfer`, withholds it, so a
-  process holds it only if a holder of the right gave it on.
+  it builds a child's System sibling with. §12's convention, whose mask is at
+  most `Debug | ProcessSelf | ClockGet | Transfer | Random`, withholds it from
+  every process but the image's spawner, whose declaration may name it, so any
+  other process holds it only if a holder of the right gave it on.
 
 ### 2.9 Quotas
 
@@ -4228,7 +4237,7 @@ word it is looked up as every op is, and no kind's table reaches it.
 | `CORE_OP` | `0xFFF4` | answers the core the caller is running on (§7) |
 
 `OP_BAND_FLOOR`, the number every per-object table stays below, is
-`SECTION_WORD_OP`'s. The numbers are not ABI (below).
+`CORE_OP`'s. The numbers are not ABI (below).
 
 **A park's bound is a word in memory, not an argument.** A deadline and a
 wake apply to every park the kernel offers, and none of those ops takes a
@@ -4282,21 +4291,28 @@ runtime behind it (a `sos` build profile carrying the floor alone, or generated
 numbers). The C-ABI surface itself is correct; it is the linkability, not the
 exports, that is missing.
 
-**Three copy doors are the only places the kernel touches user memory.**
-`copy_out` (§2.2 — the wait record and every answer wider than the registers,
-including the boot-set record), its mirror `copy_in` (`Timer.Arm` and the
-message records) and `copy_across` (the area ops, §2.1) are the only code in
-the kernel that dereferences a user address, and each copies only through a
-span the grant record's check answered.
-The check validates alignment and containment and terminates the process on a
-violation, on the faults ruling above; the asymmetry between what the two
-doors accept is deliberate and is stated at §2.2. That keeps "where does the
-kernel read user memory" a three-site audit rather than a property of the whole
-dispatch table, and keeps a per-address-space mapping switch a one-place change.
-A handle word arriving through any of them is data until dispatch resolves it
-against
-the caller's table, which is the rule every op follows for a handle in a
-register.
+**The kernel reaches the memory a process names through four doors.** `copy_out`
+(§2.2 — the wait record and every answer wider than the registers, including the
+boot-set record), its mirror `copy_in` (`Timer.Arm`, the message records and
+every other argument passed in memory), `copy_across` (the area ops, §2.1) and
+`swap_word` (the compare-and-swap of a lock's word, §7) are in one module,
+`kcore.span`, the only one that turns an address a process passed into one the
+kernel uses, and each goes only through a span the grant record's check
+answered. The check validates alignment and containment and terminates the
+process on a violation, on the faults ruling above; the asymmetry between what
+the two directions accept is deliberate and is stated at §2.2. That keeps "where
+does the kernel follow a user address" an audit of one module rather than a
+property of the whole dispatch table, and keeps a per-address-space mapping
+switch a one-place change. One address outlives its check: a thread's section
+pair is checked at its registration, and the scheduler then reads its depth and
+writes its flag where that check found them, which is sound because an unmap of
+its row unregisters it first (§7). Memory a process names by a handle and not by
+an address is reached outside the doors, at the physical addresses its object
+holds: the image and the destination of a create, which the loader reads and
+writes, with the band it plants at the stack's bottom (§8), and an allocation or
+donated memory as it is cleared. A handle word arriving through a door is data
+until dispatch resolves it against the caller's table, which is the rule every
+op follows for a handle in a register.
 
 **Growing an op costs no register and no ABI.** Because the numbers are not ABI,
 a new op takes the next value in its own table and displaces nothing, and each
@@ -4368,8 +4384,8 @@ the plain record alone:
   resume, in whichever context freed the slot. So the record is checked at the
   call, while the caller is still the running process and a refusal can still
   terminate it, and the resume asks the late door (§2.2), since a mapped row
-  can go while the caller is parked. The audit stays two sites: it is the same
-  door, asked its question a moment earlier.
+  can go while the caller is parked. That adds no door: it is the same one,
+  asked its question a moment earlier.
 - **Validation happens before anything is unbound.** A send's handle words are
   resolved, checked for `Transfer`, and checked against the kinds a message may
   carry, all before the ring slot is touched — and the unbinds that take the
@@ -4454,7 +4470,12 @@ SOS targets two first-class profiles, both QEMU-runnable for a fast dev loop:
 - **Profile B — MMU**: arm64 (aarch64), QEMU `virt` (`-cpu neoverse-v1`).
   Kernel at EL1, processes at EL0, real per-process page-table address
   spaces (§5.5). 64-bit. (arm64 moots the RISC-V S-mode/SBI question: QEMU
-  enters EL1 directly; no firmware protocol is needed for M1-class work.)
+  enters EL1 directly, and the only firmware calls are PSCI's, which release the
+  second core and stop the machine.)
+
+Beside the two, the kernel runs on two Espressif parts of a third architecture,
+Xtensa: the ESP32-S3 and the plain ESP32, 32-bit, on the flat tier (§5b.1),
+under Espressif's emulator and on the hardware.
 
 Rationale: multi-arch and 32/64-bit awareness from day one. The
 object/handle/pipe/syscall model is identical across profiles — divergence is
@@ -4465,8 +4486,12 @@ machinery). All wire and boot formats (sosimg, message headers) use fixed-width
 fields so 32- and 64-bit profiles interoperate. AddressSpace on A = PMP region
 set (+APM on the P4); on B = page-table root.
 
-`make sos-test` boots the same kernel on both profiles and on the flat build
-profile of §5b.1 — three gate runs — and any run failing is red.
+`make sos-test` runs on each of the two profiles every case that applies to it,
+and on the flat build profile of §5b.1 it boots a smoke list of those that apply
+there and builds and links the others; any run failing is red.
+`make sos-test-full` boots those others too. The two Espressif parts have a
+smoke each (§5b.1's table). A patch merges only when `sos-test` and both smokes
+are green (`.sawtracker/tests.json`).
 
 - **The kernel has no architecture in it.** `kernel/core/` names no register,
   no trap cause, no protection hardware and no board; it reaches all of it
@@ -4487,12 +4512,11 @@ profile of §5b.1 — three gate runs — and any run failing is red.
   `clock_init`'s and runs before `memory_init`, and nothing after
   `memory_init` changes the clock that RAM was brought up for; a board with
   no such RAM answers `memory_init` with nothing. `kmain` then calls
-`random_init`, which seeds the generator from the board's source before the
-loader runs (a board whose source is missing or fails prints one line and goes
-on unseeded). Everything else —
-  dispatch, rights, the loader's order of checks, the console's formatting — is
-  shared, and `kernel/core/` is shared by every kernel image, which keeps them
-  all on the same trap path.
+  `random_init`, which seeds the generator from the board's source before the
+  loader runs (a board whose source is missing or fails prints one line and goes
+  on unseeded). Everything else — dispatch, rights, the loader's order of
+  checks, the console's formatting — is shared, and `kernel/core/` is shared by
+  every kernel image, which keeps them all on the same trap path.
 - **The same root server sources build for both.** `root/src/` is unchanged
   between profiles; only its manifest's `[sos.<triple>]` section differs.
 - **Images are arch-tagged**: a wrong-profile image is a clean load error,
@@ -4539,11 +4563,12 @@ on unseeded). Everything else —
   loads the thread's zeroed state (never the previous thread's, whichever
   process it belonged to) and enables access, and a switch saves the outgoing
   thread's state and installs the incoming one's. §7 has the switch path.
-  Semihosting (`SYS_EXIT`), not PSCI, stops the machine: PSCI
-  `SYSTEM_OFF` always exits 0, and the harness asserts on exit status.
-  The kernel is built for ARMv8.0, which has no LSE atomics, so the
-  `ldxr`/`stxr` exclusives cover everything the kernel and `SpinLock` need,
-  whatever the CPU offers.
+  PSCI `SYSTEM_OFF`, over the `hvc` conduit, stops the machine, under every
+  accelerator. The emulator then exits with status 0 whatever the kernel meant,
+  so the kernel first writes the status, `SOS exit status N`, as the console's
+  last line, and the harness reads it from there. The kernel is built for
+  ARMv8.0, which has no LSE atomics, so the `ldxr`/`stxr` exclusives cover
+  everything the kernel and `SpinLock` need, whatever the CPU offers.
 - The kernel's hex output follows the target's word width.
 
 ### 5b.1 The protection tier, and the word the platform advertises
@@ -4558,14 +4583,15 @@ can ask about (`SystemOp.TierGet`, §2.8):
 | 2 — MPU | numbered protection regions replayed per switch; a peer's memory is mapped and denied | identity — the same number in every process | `Isolated` |
 | 3 — flat | nothing; every access lands | identity | `Flat` |
 
-| target | tier | in the gate? | notes |
+| target | tier | run by | notes |
 |---|---|---|---|
-| arm64 `virt` | 1 | yes — Profile B | per-process table sets, higher-half kernel, `map` places. A process's RAM rows lie in a page-granular window of the first 64 MiB of RAM, and a child is linked at `hal.USER_IMAGE_BASE`, 2 MiB into it, so a destination longer than 62 MiB is one this profile cannot grant, and `ProcessCreate` answers it `BadImage` (§2.7) |
-| riscv32 `virt` | 2 | yes — Profile A | PMP regions replayed through the one seam; each resident image linked for its own region, the living identity-tier demonstration |
-| riscv32 `virt`, flat build profile | 3 | yes — a third run | a module swap over the same board: `prot_*` no-ops, PMP opened with one TOR entry, `prot_isolated()` false. No new toolchain, and the tier-3 story's test target |
-| ESP32-C3 | 2, at the floor | no — a board smoke (`make sos-smoke-esp32c3`), not gating | 16 PMP entries exactly, 400 KB SRAM; XIP is the entry price |
-| ESP32-P4 | 2 | no — no QEMU machine yet | 32 PMP + 16 PMA, 768 KB; the first real tier-2 part |
-| ESP32-S3 (Xtensa LX7, call0) | 3, `Flat` | no — a board smoke (`make sos-smoke-esp32s3`) | the core has no privilege (PS.UM picks a vector, not a permission), so the `prot_*` seam installs nothing and `prot_isolated()` is false; the off-core WORLD0/1 controller is unused. Processes are Blade-built images at fixed link addresses, one per resident image as on riscv32, and run the gate's own programs from flash: code in place in the flash instruction window, read-only data in place in the data window, and only writable memory copied, to DRAM, where the kernel also grants the stack (§5.6). A `map` with execute succeeds and its row is recorded, but a region is at DRAM addresses, where the part fetches no instruction (§11). An interrupt line holds one of the board's nine device CPU interrupts (`DEVICE_CPU_INT_COUNT`) while it is unmasked and may lose it to another line once masked, so the limit is at most nine lines unmasked at once, never a count of lines ever bound; the Interrupt slab (`MAX_INTERRUPTS`) stays below it, so a bind meets the slab's `NoResource` first. The kernel runs on both cores, the PRO and APP CPUs (§7): every device line is routed to core 0, each core's tick is a SYSTIMER comparator of its own, and the cores signal each other through SYSTEM's software interrupts, a stop at the NMI. `hal/xtensa-esp32s3/`. The `esp32s3-r8` board is the same part with 8 MiB of octal PSRAM in its package, a facade over this HAL (`hal/xtensa-esp32s3-r8/`): its `memory_init` brings the PSRAM up at every boot, after the image's clock key's `clock_init`, at a bus divider chosen for that key's clock, maps it at 0x3D00_0000 and tests every byte before publishing it as process RAM beside the SRAM range, or stops the boot; nothing after it writes SYSTEM_SYSCLK_CONF, SYSTEM_CPU_PER_CONF or SPI_MEM_CORE_CLK_SEL. The flash windows the HAL takes are each bus's first 16 MiB, below the PSRAM's map |
+| arm64 `virt` | 1 | `make sos-test`, every case that applies — Profile B | per-process table sets, higher-half kernel, `map` places. A process's RAM rows lie in a page-granular window of the first 64 MiB of RAM, and a child is linked at `hal.USER_IMAGE_BASE`, 2 MiB into it, so a destination longer than 62 MiB is one this profile cannot grant, and `ProcessCreate` answers it `BadImage` (§2.7) |
+| riscv32 `virt` | 2 | `make sos-test`, every case that applies — Profile A | PMP regions replayed through the one seam; each resident image linked for its own region, the living identity-tier demonstration |
+| riscv32 `virt`, flat build profile | 3 | `make sos-test`, a smoke list (every case that applies, under `make sos-test-full`) | a module swap over the same board: `prot_*` no-ops, PMP opened with one TOR entry, `prot_isolated()` false. No new toolchain, and the tier-3 story's test target |
+| ESP32-C3 | 2, at the floor | `make sos-smoke-esp32c3`, not gating | 16 PMP entries exactly, 400 KB SRAM; XIP is the entry price. It has no atomic instructions, so no image builds for it (§11) and the smoke stops at its first kernel compile |
+| ESP32-P4 | 2 | nothing — no QEMU machine and no HAL | 32 PMP + 16 PMA, 768 KB; the first real tier-2 part |
+| ESP32-S3 (Xtensa LX7, call0) | 3, `Flat` | `make sos-smoke-esp32s3`, a gating smoke | the core has no privilege (PS.UM picks a vector, not a permission), so the `prot_*` seam installs nothing and `prot_isolated()` is false; the off-core WORLD0/1 controller is unused. Processes are Blade-built images at fixed link addresses, one per resident image as on riscv32, and run the gate's own programs from flash: code in place in the flash instruction window, read-only data in place in the data window, and only writable memory copied, to DRAM, where the kernel also grants the stack (§5.6). A `map` with execute succeeds and its row is recorded, but a region is at DRAM addresses, where the part fetches no instruction (§11). An interrupt line holds one of the board's nine device CPU interrupts (`DEVICE_CPU_INT_COUNT`) while it is unmasked and may lose it to another line once masked, so the limit is at most nine lines unmasked at once, never a count of lines ever bound; the Interrupt slab (`MAX_INTERRUPTS`) stays below it, so a bind meets the slab's `NoResource` first. The kernel runs on both cores, the PRO and APP CPUs (§7): every device line is routed to core 0, each core's tick is a SYSTIMER comparator of its own, and the cores signal each other through SYSTEM's software interrupts, a stop at the NMI. `hal/xtensa-esp32s3/`. The `esp32s3-r8` board is the same part with 8 MiB of octal PSRAM in its package, a facade over this HAL (`hal/xtensa-esp32s3-r8/`): its `memory_init` brings the PSRAM up at every boot, after the image's clock key's `clock_init`, at a bus divider chosen for that key's clock, maps it at 0x3D00_0000 and tests every byte before publishing it as process RAM beside the SRAM range, or stops the boot; nothing after it writes SYSTEM_SYSCLK_CONF, SYSTEM_CPU_PER_CONF or SPI_MEM_CORE_CLK_SEL. The flash windows the HAL takes are each bus's first 16 MiB, below the PSRAM's map |
+| ESP32 (Xtensa LX6, call0) | 3, `Flat` | `make sos-smoke-esp32`, a gating smoke | the S3's core half (`hal/xtensa-common/`) under a board of its own, `hal/xtensa-esp32/`: the kernel runs on the PRO CPU alone and holds the APP CPU in reset, and there is no PSRAM. Processes run from flash in place, as on the S3, with writable memory in DRAM. The mask ROM loads the RAM segments of an esptool image and enters the kernel's start, which maps the flash itself. The clock is TIMG0's counter, and the tick and every deadline are the core's CCOMPARE0 |
 
 **Two words and not three.** `Isolated` and `Flat`; MMU-vs-MPU is not
 advertised, because slot pricing and the `map` answer are already the visible
@@ -4584,13 +4610,19 @@ every check (`SystemRight.Shutdown` included). **The checks are identical on the
 syscall path**: handles, rights, generations, quotas and lifetimes are checked
 on every syscall on all three tiers, so a W^X refusal, a missing-right fault and
 a full-slab `NoResource` read the same on a machine that cannot deny a single
-load. The isolated tiers enforce both halves. The gate shows the syscall-path
-half: the object-model suite runs unchanged on all three gate runs (both
-profiles and the flat build profile), because every case reaches the kernel
-through syscalls, and the flat run excludes only the cases whose assertion is a
-hardware denial, each marked isolated-only in the runner and printed with its
-reason (for example `umode_access_fault`, `root_server_oversteps`,
-`process_isolation`, `map_unmap` and `stats_region_ro`).
+load. The isolated tiers enforce both halves. The suite shows the syscall-path
+half: the object-model cases reach the kernel through syscalls, so one case can
+run unchanged on each tier. The gate runs on riscv32 and on arm64 every case
+that applies there. On the flat build profile it boots the smoke list
+(`FLAT_SMOKE` in `tools/sos_runner.py`), which has a case through each hardware
+path, and builds, links and checks the others that apply, which
+`make sos-test-full` boots too. Two kinds of case do not apply to the flat
+profile. One is a case whose assertion is a hardware denial
+(`umode_access_fault` and `process_isolation`, for example): the runner marks it
+isolated-only and prints its name with the reason. The other is a case that
+names the profiles it is about and not this one, as the two-core cases name
+riscv32 and arm64, since this profile has one core: the runner leaves it out
+without a line.
 
 **The grant-row budget is the board's.** A tier-2 part has few enough
 protection slots that a mapping quota must be priced against them, and
@@ -4609,8 +4641,15 @@ clamped to the rows its own domain has left after its image (§2.9), so a
 ## 5c. The native floor
 
 SOS is written in Saw, and the exceptions are enumerated rather than tolerated.
-Every surviving line of C states, in the file that holds it, why it is not Saw —
-and there are only three reasons in the whole system:
+The C the tree writes, but for its tests and tools, is there for one of the five
+reasons below, with one exception (after them). Each `.c` file of the kernel's
+HALs and of the runtime says why it is C. The first four reasons are theirs; the
+first is also some processes', as a network driver's barrier instruction is, and
+the fifth is a process's alone, as are the libraries that are not the tree's at
+all (below). The HALs' assembly is the reset entries, the vectors, the trap
+entry and restore path, the FP state's save and load, and what else runs where
+compiled code cannot yet or must not; `kernel/rootimg.S` holds no code and
+places the root image's bytes in a section.
 
 1. **An instruction with no Saw spelling.** `ecall` / `svc`, `mret` / `eret`,
    the vector tables, `csrw` / `msr` / `mrs`, `dsb` / `isb` / `tlbi`, `wfi`,
@@ -4639,15 +4678,53 @@ and there are only three reasons in the whole system:
 
 3. **Code that must never run from flash.** The ESP32-S3's `mspi.c` (the
    PSRAM's command layer and the switch of the flash's cache reads) and the
-   plain ESP32's `clock.c` (the PLL keys' switch) change the flash or the
-   clock the flash runs at, so no instruction or data of theirs may be
-   fetched through the flash cache while they run, and Saw code runs in place
-   from flash. The rule that holds it, in each file's header: every function
-   is in `.text.iram`, with its literal pool in `.literal.iram`, and there is
-   no `const` data, string, jump table, `memset`/`memcpy` or division, and
-   no call out of the file but the mask ROM's. The smoke's checks hold each
-   object to it (`check_iram`, `check_esp32_clock_iram`) and the linked
-   image's symbols likewise, each with a red case.
+   plain ESP32's `clock.c` (the PLL keys' switch) change the flash or the clock
+   the flash runs at, so no instruction or data of theirs may be fetched through
+   the flash cache while they run, and Saw code runs in place from flash. The
+   S3's `sos_icache_config` (`sink.c`) is here for the same reason: it suspends
+   the caches themselves and sets their mode, so it runs from IRAM and calls
+   nothing but its helpers beside it, the windowed-call stub, which is in IRAM
+   too, and the mask ROM. The rule that holds the two whole files, in each one's
+   header: every function is in `.text.iram`, with its literal pool in
+   `.literal.iram`, and there is no `const` data, string, jump table,
+   `memset`/`memcpy` or division, and no call out of the file but the mask
+   ROM's. The smoke's checks hold each object to it (`check_iram`,
+   `check_esp32_clock_iram`) and the linked image's symbols likewise, each with
+   a red case.
+
+4. **A report that must not depend on Saw.** On the three Espressif parts a trap
+   the kernel took is reported by a `kernel_fault` that writes its line to the
+   UART itself, with nothing compiled from Saw writing it, so the fault is
+   reported even when the Saw side is what broke. It is C in the ESP32-S3's and
+   the plain ESP32's `sink.c` and assembly in the ESP32-C3's `boot.S`. What it
+   asks of Saw is outside the line: to stop the other core, and to end a console
+   claim. (arm64's report is Saw, and riscv32 `virt`'s is a store to the test
+   finisher and no line.)
+
+5. **The other side of a C library's interface.** A library written in C states
+   its interface in C headers, and the code that meets it is C where the header
+   is what has to be read or matched: the POSIX backend's `errno` values, signal
+   frames and hand-off to musl's start-up (`posix/rt/glue/cabi.c`,
+   `posix/rt/linux/`), the files that stand in for musl's own
+   (`posix/musl/sos/`), and the adapter Espressif's radio libraries call, its
+   tables and the supplicant's operating-system port among it
+   (`drivers/svc-radio-esp32s3/`).
+
+**The exception.** arm64's `sink.c` holds two things its own comments give
+another reason for: `sos_mmu_tables`, "a sequencing shim between two Saw
+builders and one assembly caller", and the two translation-control words
+`boot.S` loads before the MMU is on, one of which the shim checks against the
+Saw value it copies.
+
+**Libraries that are not the tree's.** `posix/musl` is musl and
+`posix/compiler-rt` the binary128 helpers of LLVM's compiler-rt, vendored: the
+files taken from the release, byte for byte, are under `upstream/`, held to a
+pin of digests by `tools/vendor`, and the changes are beside them, as an overlay
+or as patches. A POSIX program links both (`docs/userspace.md`), and two of the
+tree's tests link them without the backend (`posix/tests/musl-smoke` and, for
+compiler-rt alone, `posix/tests/binary128`). The radio's process links
+Espressif's archives and compiles ESP-IDF's WPA supplicant, neither of which is
+in the tree: `espressif.pin` names each file by commit and digest.
 
 The first half of reason 2 is a language gap: it closes the day Saw can name a
 linker symbol.
@@ -4731,13 +4808,14 @@ one unit.
 Drivers (userspace via Interrupt + MMIO MemoryObjects), filesystems,
 network stacks, POSIX personality, dynamic linking/loading, package/
 process management policy, time-of-day (a userspace service over the
-Timer primitive). The kernel knows objects, handles, rights, threads,
-memory words, and nothing else, but for its random generator and the sources
-it reads itself: a source that is a register or an instruction (RISC-V's
-`seed` CSR, arm64's `RNDRRS`, the ESP32-S3's `RNG_DATA_REG`) is read by the
-board's HAL, which may bring it up at boot, as the clock is; the ESP32-S3's
-boot-time bring-up opens its SAR ADC for the boot's seed only. A source that
-needs a transport is a driver that feeds the pool through `EntropyAdd`.
+Timer primitive). `docs/userspace.md` says which processes serve the ones the
+tree has. The kernel knows objects, handles, rights, threads, memory words, and
+nothing else, but for its random generator and the sources it reads itself: a
+source that is a register or an instruction (RISC-V's `seed` CSR, arm64's
+`RNDRRS`, the ESP32-S3's `RNG_DATA_REG`) is read by the board's HAL, which may
+bring it up at boot, as the clock is; the ESP32-S3's boot-time bring-up opens
+its SAR ADC for the boot's seed only. A source that needs a transport is a
+driver that feeds the pool through `EntropyAdd`.
 
 ## 7. Scheduling
 
@@ -4921,8 +4999,9 @@ arm their own.
   fault and sets nothing. A child's cap is the highest level of the map its
   launcher set, and so the most it may grant in turn; root's is 7, whatever
   its own map says, so a nibble past 7 is above every caller's. The kernel
-  reads no child's header field: a launcher never reads an image (§12), so a
-  child's request has no run-time reader.
+  reads no child's band field, root never reads an image, and the spawner reads
+  of one only what sizes its destination (§12), so a child's request has no
+  run-time reader.
 - **The section word.** Each thread may register one pair of machine
   words in its process's memory with `SECTION_WORD_OP(addr)`, made with
   `NO_HANDLE`: a depth the thread writes and a pending flag the kernel
@@ -5388,8 +5467,9 @@ arm their own.
   handle its block holds, as it ends when its `run` returns.
 - **Launching is a capability.** `process_create` requires the launch
   capability, `SystemRight.ProcessCreate`, minted at boot to the root
-  server. Ordinary processes cannot create processes in v1 — they ask the
-  launcher service over a pipe.
+  server. The stock root gives it to one process at most, the spawner its image
+  names (§12), which the image's other processes ask over a pipe
+  (`drivers/procproto`). A hand-written root gives the right as it chooses.
 - **The map is immutable from the start on.** A launcher sets it between
   the create and the start, and nothing changes it after: no remap
   syscall, no self-modification, no visibility into the map from inside
@@ -5768,11 +5848,11 @@ counters in its body's row until a create reuses the body.
   ends that process before it asks, and the end wakes the supervisor), so a
   supervisor parked on a live child is not idle-and-doomed — the child's own
   threads are runnable — and one parked on a dead child was already woken.
-- **`process.get_status()`**, gated on the wait right: one fixed-width status
-  word — kind in the high bits (`Exited | Faulted | Killed`), code in the low 16
-  bits (exit code, or a fault-cause tag; a deadlock ends no process and is not
-  one), so an exit code wider than that is read as its low 16 bits. `Killed` is
-  written only by a kill, with the code its killer passed (below).
+- **`process.get_status()`**, gated on `ProcessRight.Stats`: one fixed-width
+  status word — kind in the high bits (`Exited | Faulted | Killed`), code in the
+  low 16 bits (exit code, or a fault-cause tag; a deadlock ends no process and
+  is not one), so an exit code wider than that is read as its low 16 bits.
+  `Killed` is written only by a kill, with the code its killer passed (below).
 - **`process.death()`**, `ProcessOp.Death`, gated on `ProcessRight.Death`:
   the death record (below), the rest of how the process ended.
 - **`process.kill(code:)`**, gated on `ProcessRight.Kill` (below).
@@ -6320,9 +6400,10 @@ nothing to the console but what a stop of the machine writes.
 
 ### 10.1 The task executor
 
-Partly built (§11): the entries' declarations, the seams, the close, the
-drive in the typed wrappers and `send`'s fallback are built, and the lock
-seams, whose rules §7 gives ("The runtime's lock seams"), are not built yet.
+What this section specifies is built: the entries' declarations, the seams, the
+lock seams among them (§7, "The runtime's lock seams", gives their rules), the
+close, the drive in the typed wrappers and `send`'s fallback. What the executor
+does not reach, std's thread gate, is at the section's end.
 
 Saw's tasks run on a cooperative executor in std, which reaches the machine
 through a set of runtime seams (sawlang's `runtime/ABI.md` at the pinned
@@ -6709,9 +6790,12 @@ included, beside the build-emitted region table and its kind column (§5.6,
 - **Close** (§3): drop-is-release is the close for every existing kind;
   whether a later kind needs a close op is open. Per-kind release rights are
   not built.
-- **The namespace and its path-attached acceptor object** (§2.1), and the v1
-  bootstrap protocol convention (§12). A client finds a service by the boot
-  tag its launcher chose.
+- **The path-attached acceptor object** (§2.1), a kernel object a path would be
+  registered on, and the v1 bootstrap protocol convention (§12). The namespace
+  itself is built, in userspace: `drivers/svc-namespace` and the servers mounted
+  into it, over `drivers/nsproto`. A process reaches it by an inlet its launcher
+  gave it, and finds a service that has no path by the boot tag of the inlet it
+  was given.
 - **`Process` and `System` handles in messages** (§2.1): a sysapi module split.
 - **Virtual clocks**, and clock types beyond `Monotonic` (§2.6).
 - **Stats:** per-thread stats (§2.7).
@@ -6783,17 +6867,18 @@ included, beside the build-emitted region table and its kind column (§5.6,
   and the ESP32-S3, on two (§7).
 
 **The plan.** The standing tail, each item specified in its own section: the
-namespace and its path-attached acceptor object (§2.1), thread waitability
-(§8), the second core (§7, §9b), the vDSO
-true-mapping (§5.7), and the IOMMU driver with critical processes (§2.5).
-Sub-pools and revoke extend the memory model, which is built; §2.5 gives their
-direction and they are specified when they are designed. Per-process limits
-beyond the quota rows (a handle table sized per process, a pool per process as
-its memory limit, rights ceilings narrowed to what a program declares, and a
-stack length per process) are reserved for a later design. One driver process
-serving several devices of one type, declared and launched as one, is
-reserved. Limits an image can lower below the kernel's compiled floors are
-reserved.
+path-attached acceptor object (§2.1), thread waitability (§8), what the second
+core still lacks (§7, §9b), the vDSO true-mapping (§5.7), and the IOMMU driver
+with critical processes (§2.5). Sub-pools and revoke extend the memory model,
+which is built; §2.5 gives their direction and they are specified when they are
+designed. Of the per-process limits beyond the quota rows, a handle table at
+least as long as the process's `Handle` row (§2.7), memory allocated only from
+the pools it holds (§2.5, §12) and rights ceilings narrowed to what its program
+declares (§12) are built. A stack length per process is reserved for a later
+design: the stack the kernel grants is the HAL's length for every process of a
+board (`hal.ROOT_STACK_LEN`). One driver process serving several devices of one
+type, declared and launched as one, is reserved. Limits an image can lower below
+the kernel's compiled floors are reserved.
 
 ## 12. The root server
 
@@ -6802,7 +6887,11 @@ reserved.
   userspace; v1 collapses them into root rather than booting a service
   constellation. The design test: splitting the launcher or the name
   service into its own process later must require zero kernel changes —
-  if the boot handle set can't support that split, the set is wrong.
+  if the boot handle set can't support that split, the set is wrong. An image
+  may make both splits: its spawner (below) launches processes at run time, and
+  `drivers/svc-namespace` finds files and services by path. Root then connects
+  the servers, starts them and supervises them, and answers no request of either
+  kind (`docs/userspace.md`).
 - **Boot handle set** (minted by the kernel to root; everything else derives):
   the **System handle** (§2.8), which carries the launch capability
   `SystemRight.ProcessCreate` (§7); root's memory — the RAM pools and
@@ -6852,13 +6941,15 @@ reserved.
   process walk and the lookup by pid on `SystemRight.ProcessObserve` (§2.8).
   With a launcher creating every process, a creation right on
   the caller's own Process handle would gate nothing real, and creator-pays
-  accounting through the caller's record would attribute everything to root — so
-  attribution is assigned by policy (the quota vocabulary), not derived from who
-  called.
+  accounting through the caller's record would attribute everything to the
+  launcher — so attribution is assigned by policy (the quota vocabulary), not
+  derived from who called.
 - **Loader-above-boot.** The kernel loads exactly one image ever: root (sosimg,
-  §5.6). Every later process is loaded by root from images root obtains itself
-  (e.g. a flash MemoryObject it holds), via the launch capability and
-  `process_create`. The kernel has no second code path for process two, and
+  §5.6). Every later process is made by a holder of the launch capability,
+  through `process_create`, from an image it holds as a `Memory`: root, from the
+  image blobs its region table names, and the image's spawner, from the
+  executables its clients hand it, which a file server gave them
+  (`drivers/svc-proc`). The kernel has no second code path for process two, and
   root's process is made of the same parts: the boot door takes a record and a
   body for it, the first of each table, as the create door takes a child's
   (§2.7). **The kernel has one loader**, doing the copying (a userspace loader
@@ -6871,21 +6962,24 @@ reserved.
   launcher must be able to report what it was handed. The device windows: only
   root's image may carry them. And the realtime bands: only root's header is
   read for them (§7), so only the boot accepts a version-4 image. "No second
-  code path" is therefore kept by construction: nowhere else in the tree reads
+  code path" is therefore kept by construction: nothing else in the kernel reads
   a segment record. **Root provides the memory and supplies no numbers.**
-  `process_create(image:memory:)` takes two allocations (`Memory`
-  capabilities; a `Pool` in either place is the `BadHandle` fault),
-  segments are
-  copied to their virtual link addresses inside `memory` or used in place in
-  `image` (§5.6), whose grant rows then hold `image` as the
-  copied ones hold `memory`, so either handle may be released while the child
-  runs (§2.5), and **the stack is the
-  kernel's grant at that region's top** — root's own loader rule, applied to a
-  child. So a launcher never parses an image, never computes a load address and
-  never chooses a stack, which is what makes "root never parses" airtight. On a
-  translating tier the link address is the virtual address the kernel's mapping
-  establishes, over the frames of the `memory` region the launcher passed
-  (§5.5); on a non-translating tier the virtual and physical addresses coincide.
+  `process_create(image:memory:)` takes two allocations (`Memory` capabilities;
+  a `Pool` in either place is the `BadHandle` fault), segments are copied to
+  their virtual link addresses inside `memory` or used in place in `image`
+  (§5.6), whose grant rows then hold `image` as the copied ones hold `memory`,
+  so either handle may be released while the child runs (§2.5), and **the stack
+  is the kernel's grant at that region's top** — root's own loader rule, applied
+  to a child. So root never parses an image, never computes a load address and
+  never chooses a stack: the build sized each destination it gives root. The
+  spawner makes processes of images the build gave no destination, so it sizes
+  the destination itself, reading the image's segment table for the span it
+  covers and adding the stack's length. That reading decides the length, or that
+  the image has none, and nothing else: the create judges and places the image
+  from its own copy of the header and table (§8). On a translating tier the link
+  address is the virtual address the kernel's mapping establishes, over the
+  frames of the `memory` region the launcher passed (§5.5); on a non-translating
+  tier the virtual and physical addresses coincide.
 - **The build emits a region table; the kernel interprets nothing.** The
   stitcher appends each child image as it is and records its rows (`{base, len}`
   and the kind column) in a fixed-symbol section; the kernel mints one sealed
@@ -6934,8 +7028,11 @@ reserved.
   one image blob per child, one destination per child, then the image's rows,
   for a hand-written root in the order its description lists them, and for
   the stock root a row per device the image uses, in the order it first uses
-  each, then a row per pool. After the rows comes nothing, or the image's
-  slab block, below.
+  each. Then come a row per pool, for the stock root a row per heap its
+  processes declare, and last, in an image that states an `[archive]`, a `Ram`
+  row over the archive's bytes, which root gives, read-only, to the process
+  whose declaration has a `blob` record. After the rows comes nothing, or the
+  image's slab block, below.
 - **The stock root's plan.** For an image whose root is the stock root
   (`root/`), the builder also writes the module `imageplan`, in the types of
   `bootplan`: for each child, the tags of its image and destination rows, its
@@ -7117,7 +7214,8 @@ reserved.
 - **A child bootstraps exactly as root does.** A launcher mints a masked
   sibling of its own System handle (§3's `MINT_OP`), gives it under a tag with
   a keep mask naming the rights the child's declaration names, or its image's
-  default, at most `Debug | ProcessSelf | ClockGet | Transfer` (the launch
+  default, at most `Debug | ProcessSelf | ClockGet | Transfer | Random` but for
+  the image's console and its spawner, which are given more by name (the launch
   convention, below), and starts the child naming that tag. The sibling keeps
   `Transfer` until the give, which checks it; the give's mask decides whether
   the child does. The child then does what root does at boot: adopt the
@@ -7182,36 +7280,44 @@ reserved.
   `Post | Transfer`, a server the outlet. It starts the child with its System
   record's tag, a sibling masked with the System rights the
   record names (`rights`, by `SystemRight`'s names: `debug`, `process-self`,
-  `clock-get`, `transfer`, `random`, and `console` for the image's console,
-  below),
-  and keeps the child's Process handle. A record
-  that names none keeps the image's default, the `rights` of its image
-  description's `[system]`. When the image states none, that is all five,
-  or in an image that names a console (below) `process-self`, `clock-get`,
+  `clock-get`, `transfer`, `random`, `console` for the image's console, and the
+  spawner's seven for its spawner, both below), and keeps the child's Process
+  handle. A record that names none keeps the image's default, the `rights` of
+  its image description's `[system]`. When the image states none, that is all
+  five, or in an image that names a console (below) `process-self`, `clock-get`,
   `transfer` and `random`: there a program written with `main` prints through
   the console, so `debug` is for a process that writes through the debug print,
-  the console's driver among them, and its record names it. An empty list,
-  in either place, keeps none. Those five are the ceiling: every right an
-  image may name, so an image narrows the default and never widens it, and
-  with `console` every right a declaration may name; the image builder
-  refuses any other right by name. `console` is `SystemRight.Console`, the
-  console claim (§2.8), and the stock root gives it only to the image's
-  console, the process serving `[image] console`: the builder refuses it, by
-  name, in any other process's declaration, in an image that names no
-  console, in an image's `[system]`, and in any declaration of an image with
-  a hand-written root, which names no console. `Shutdown`, process creation,
-  `entropy-add` (§2.8) and the rest are the launcher's own to give, never a
-  declaration's or an image's, and the builder refuses `entropy-add` by name
-  in either. A child that knows its records
-  by tag drains them all at once (`sos.BootSet`) and takes each by its tag.
-  A set holds up to `BOOT_SET_CAPACITY` records (`sosabi`) inline, a few
-  words each, so each copy of one is that much stack: a program written
-  with `main` has its start-up drain the set in place into storage of the
-  runtime's, not into the start-up's frame, which stays under `main` for
-  the process's life, and `main` takes it with `sosmain.take_boot_set()`.
-  A process that declares heaps gets one pool for each, under the runtime's
-  heap tags, given with `PoolRight.Allocate | Map | Transfer | Mint |
-  Extend` and nothing else.
+  the console's driver among them, and its record names it. An empty list, in
+  either place, keeps none. Those five are the ceiling: every right an image may
+  name, so an image narrows the default and never widens it. With `console` and
+  the spawner's seven they are every right a declaration may name, and the image
+  builder refuses any other by name. `console` is `SystemRight.Console`, the
+  console claim (§2.8), and the stock root gives it only to the image's console,
+  the process serving `[image] console`: the builder refuses it, by name, in any
+  other process's declaration, in an image that names no console, in an image's
+  `[system]`, and in any declaration of an image with a hand-written root, which
+  names no console. The spawner's seven are `process-create`, `mint`,
+  `slab-donate`, `tier-get`, `stats-region-map`, `interrupt-bind` and
+  `process-observe`. The stock root gives them only to the image's **spawner**,
+  the one process `[image] spawner` names: it creates processes at run time
+  (`process-create`), gives each a System sibling it mints and narrows (`mint`),
+  and holds the rest so that a sibling can carry any of them (`drivers/svc-proc`
+  is one). The builder refuses each of the seven, by name, in any other
+  process's declaration, in an image that names no spawner, in an image's
+  `[system]`, and in any declaration of an image with a hand-written root, which
+  gives its own System handles as it chooses. So of the processes an image of
+  the stock root's lists, at most one is given the right to create processes.
+  `Shutdown` and `entropy-add` (§2.8) are the launcher's own to give, never a
+  declaration's or an image's, and the builder refuses `entropy-add` by name in
+  either. A child that knows its records by tag drains them all at once
+  (`sos.BootSet`) and takes each by its tag. A set holds up to
+  `BOOT_SET_CAPACITY` records (`sosabi`) inline, a few words each, so each copy
+  of one is that much stack: a program written with `main` has its start-up
+  drain the set in place into storage of the runtime's, not into the start-up's
+  frame, which stays under `main` for the process's life, and `main` takes it
+  with `sosmain.take_boot_set()`. A process that declares heaps gets one pool
+  for each, under the runtime's heap tags, given with
+  `PoolRight.Allocate | Map | Transfer | Mint | Extend` and nothing else.
 - **Ceilings and record rights** (userspace convention, not kernel surface).
   A declaration may carry a `[ceilings]` table: a key is a handle kind in
   kebab case (every kind but System: `process`, `thread`, `event`, `waiter`,
@@ -7230,24 +7336,25 @@ reserved.
   mints are within its declaration. A ceiling bounds what a process obtains
   from the kernel and not what it is sent: a handle that arrives in a pipe
   message carries the rights its sender gave it (§2.7). A record
-  (any kind but `system`, whose rights are System's, bounded above) may
-  carry `rights`, a list of its kind's rights (a window's are `IoMemory`'s,
-  a line's `Interrupt`'s, a serve's `PipeOutlet`'s, a client's `PipeInlet`'s
-  and a `memory` record's `Pool`'s), which are the keep mask of its give; a
+  (any kind but `system`, whose rights are System's, bounded above, and `blob`,
+  which is given with `map` alone) may carry `rights`, a list of its kind's
+  rights (a window's are `IoMemory`'s, a line's `Interrupt`'s, a serve's
+  `PipeOutlet`'s, a client's `PipeInlet`'s, a `memory` record's `Pool`'s, a
+  `mounts` record's `PipeOutlet`'s and a `mount` record's `PipeInlet`'s), which
+  are the keep mask of its give; a `mount` record must carry them, and any other
   record with none is given with its kind's ceiling when the declaration has
   `[ceilings]`, and with every right its source holds but the opt-in ones
-  otherwise. A record's rights lie within its kind's ceiling, the default
-  one when there is no `[ceilings]`. The image builder refuses, by name, an
-  unknown kind or right, a right named twice, a `system` key, a record's
-  rights outside its ceiling, an opt-in right in a record's rights that
-  `[ceilings]` does not ask for, and a table that withholds a right the
-  process's runtime spends: for a program written with
-  `main`, its Process handle's `BootHandles`, `ThreadSelf` and `Exit` and its
-  main thread's `Control`; for a process with a heap (written with `main` or
-  not), the Process handle's `BootHandles`, `Mint` and `Map`, the heap's
-  `Memory`'s `Map` and `Extend`, its `Mapping`'s `Grow` and `Base`, and its
-  pool's `Allocate`, `Map`, `Transfer`, `Mint` and `Extend`; and in an image
-  that names a console, the inlet's `Post`.
+  otherwise. A record's rights lie within its kind's ceiling, the default one
+  when there is no `[ceilings]`. The image builder refuses, by name, an unknown
+  kind or right, a right named twice, a `system` key, a record's rights outside
+  its ceiling, an opt-in right in a record's rights that `[ceilings]` does not
+  ask for, and a table that withholds a right the process's runtime spends: for
+  a program written with `main`, its Process handle's `BootHandles`,
+  `ThreadSelf` and `Exit` and its main thread's `Control`; for a process with a
+  heap (written with `main` or not), the Process handle's `BootHandles`, `Mint`
+  and `Map`, the heap's `Memory`'s `Map` and `Extend`, its `Mapping`'s `Grow`
+  and `Base`, and its pool's `Allocate`, `Map`, `Transfer`, `Mint` and `Extend`;
+  and in an image that names a console, the inlet's `Post`.
 
   An image narrows a declaration's ceilings with the `ceilings` table of a
   process's entry (`ceilings = { memory = ["map", "physical"] }`), which has
@@ -7270,6 +7377,15 @@ reserved.
   ceiling, and an unknown kind or right, a right named twice or a `system` key
   in the image's table. A record with no `rights` of its own keeps what the
   effective ceiling allows, so an image's list narrows it without a refusal.
+- **The namespace's records** (userspace convention, not kernel surface). Three
+  record kinds, each at most once in a declaration, make an image's namespace,
+  and `docs/formats.md` states their keys and refusals. A `blob` record is given
+  the image's archive, the file server's to serve, as a read-only `Memory`. A
+  `mounts` record belongs to a host, a namespace server others are mounted into:
+  it is given the serving end of one connection for each `[[mount]]` the image
+  makes on it, under consecutive tags. A `mount` record belongs to a mounted
+  server: it is given the client end of its mount's connection, never with
+  `mint`, since the connection is how its host knows it.
 - **The console record** (userspace convention, not kernel surface). The
   tags from `0xFFFF_FF00` to `0xFFFF_FFFF` are the runtime's: a launcher
   gives a record under one for the runtime to take, and the image builder
@@ -7337,6 +7453,5 @@ reserved.
   drains it and calls (`tests/uart-service` is that flow with a driver at the
   far end), and a message can carry the handles an answer consists of (§2.1).
   The convention itself is not written: a client finds a service by the boot
-  tag its launcher chose rather than by a string, and the path-attached
-  acceptor that would resolve `/dev/uart0` is the separate, later design §2.1
-  names.
+  tag its launcher chose. What finds one by a string is the namespace, by path,
+  for a process given an inlet of it (`docs/userspace.md`).

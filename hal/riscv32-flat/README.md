@@ -1,7 +1,9 @@
 # `hal/riscv32-flat` — the flat build profile of the riscv32 `virt` board
 
 SOS's tier-3 demonstration: the flat end of the memory-protection tiers. It is
-one of the profiles `make sos-test` runs.
+one of the profiles `make sos-test` runs. There it boots a smoke list
+(`FLAT_SMOKE` in `tools/sos_runner.py`) and only builds, links and checks the
+other cases that apply to it; `make sos-test-full` boots those too.
 
 This is not an architecture and not a board. It is the same riscv32 QEMU `virt`
 machine the `riscv32` profile runs, built with one module swapped: a protection
@@ -13,6 +15,8 @@ whose tier word says `Flat`.
 ```
 kernel/lib.saw      the `hal` module for this profile — the protection
                     seam, the tier word, and the boot banner. That is all.
+board.toml          the board's description, one complete file, as each board
+                    has (docs/formats.md).
 README.md           this file.
 ```
 
@@ -112,22 +116,25 @@ wrong on a path nobody tested.
 
 ## Which cases do not run here
 
-These cases are excluded by name with a reason in the runner's report — no
-silent skips. Each one's assertion is that the hardware denied something, which
-is the one thing this platform cannot do:
+Two kinds of case do not apply to this profile, and neither `make sos-test` nor
+`make sos-test-full` builds or boots them here.
 
-| case | why |
-|---|---|
-| `process_isolation` | peer isolation is what `Flat` disclaims by name |
-| `map_unmap` | `unmap`'s revocation half, the other disclaimed property |
-| `umode_access_fault` | a U-mode store into kernel `.text` must fault |
-| `root_server_oversteps` | root reaching into kernel memory must fault |
-| `stats_region_ro` | a store into the kernel's read-only counter page must fault |
+A case whose assertion is that the hardware denied something cannot pass here,
+since that is the one thing this platform cannot do. Such a case carries
+`"tier": TIER_ISOLATED` in the case table of `tools/sos_runner.py`, with its
+reason in the `tier_reason` beside it, and a run of this profile prints each one
+by name with that reason. `process_isolation` is one, and `map_unmap`, whose
+subject is `unmap`'s revocation half.
 
-Everything else runs, including every case whose refusal comes from the kernel
-rather than the hardware — `map_wx_refused` and `map_exec_gated` among them,
-whose W^X and execute-right checks are argument checks in `kernel/core` on the
-syscall path, and hold on every tier.
+A case may also name the profiles it is about, in its `arches`, and one that
+leaves `riscv32-flat` out does not run here. A run does not print it, as it does
+not on any profile a case leaves out. The two-core cases are among them: this
+profile runs one core.
+
+That a refusal comes from the kernel rather than the hardware is no reason to
+leave a case out: `map_wx_refused` and `map_exec_gated` run here, since their
+W^X and execute-right checks are argument checks in `kernel/core` on the syscall
+path, and hold on every tier.
 
 ## Adding a profile
 
