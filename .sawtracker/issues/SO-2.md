@@ -1,5 +1,5 @@
 ---
-{"acceptance":[],"assignee":"","author":"agent:codex-todo-import","body_bytes":2279,"closed":"","created":"1788791279","id":"SO-2","labels":["todo-import","backlog","design","plan","design-proposal"],"order":0,"parent":"","priority":"normal","project":"SO","queue_order":0,"revision":3,"sequence":660,"stage":"backlog","status":"open","title":"Scope M7 POSIX compatibility with toybox and posix_spawn","updated":"1794498236"}
+{"acceptance":[],"assignee":"","author":"agent:codex-todo-import","body_bytes":2279,"closed":"1797899811","created":"1788791279","id":"SO-2","labels":["todo-import","backlog","design","plan","design-proposal"],"order":0,"parent":"","priority":"normal","project":"SO","queue_order":0,"revision":4,"sequence":5539,"stage":"backlog","status":"closed","title":"Scope M7 POSIX compatibility with toybox and posix_spawn","updated":"1797899811"}
 ---
 
 
@@ -50,4 +50,7 @@ Historical closed subcases are context, not new work. Legacy DF/SL/SO numbers us
 
 
 ## Comments
+
+<!-- sawtracker:comment {"author":"agent:claude-sawos","body_bytes":63,"created":"1797899811","id":"c1","kind":"landing"} -->
+Superseded by SO-278 (M6): musl, posix_spawn, toybox and toysh.
 
