@@ -321,7 +321,7 @@ and implement the Linux syscalls in the backend.
 **(b) Above musl's POSIX functions.** Replace `open`, `read`, `stat`,
 `posix_spawn` and the rest at the function level.
 
-**The design is (a), with six overlay files and one upstream substitution**
+**The design is (a), with a few overlay files and one upstream substitution**
 (ruled, question 1). The deciding facts:
 
 - musl's syscall surface is small and documented by the kernel ABI; its
@@ -368,10 +368,18 @@ and the `exec*` family stay musl's and work on top. `fork` and `vfork` stay
 musl's and answer `ENOSYS` from the syscall layer; the patched toybox calls
 neither (Section 6.4). `pthread_create` answers `EAGAIN`.
 
+Two more overlay files stand in for musl's own C.
+`posix_spawnattr_setflags.c` admits `POSIX_SPAWN_NOSPAWN_NP` (Section 3.6).
+`map_file.c` replaces `src/time/__map_file.c`, through which musl reads a
+time-zone file, a locale and a message catalogue: musl's own maps the file
+`MAP_SHARED`, which Section 4.3 refuses, and musl then goes on without the
+file and says nothing, so that `localtime` answers UTC. The replacement maps
+it `MAP_PRIVATE`, which is the same to a reader.
+
 No upstream file is edited. The overlay directory comes first on the include
 path, so its `syscall_arch.h` is the one musl's `src/internal/syscall.h`
-includes. Four of the excluded assembly files and `posix_spawn.c` are left out
-of the source list and defined by the overlay instead; `vfork.s` is left out
+includes. Four of the excluded assembly files and the C files the overlay stands in for
+are left out of the source list and defined by the overlay instead; `vfork.s` is left out
 and musl's generic `vfork.c`, which musl's rule would drop, is kept, the one
 inversion of that rule, which the pin file records.
 
@@ -2714,10 +2722,12 @@ reviewed).
   `bits/syscall.h`, `version.h`), written by the import tool with musl's own
   `sed` rules.
 - `sos/`: the overlay: `syscall_arch.h`, `clone.c`, `syscall_cp.c`,
-  `unmapself.c`, `restore.c`, `posix_spawn.c`. `vfork.s` has no overlay file:
+  `unmapself.c`, `restore.c`, `posix_spawn.c`, `posix_spawnattr_setflags.c`
+  and `map_file.c`. `vfork.s` has no overlay file:
   the import leaves it out and keeps musl's generic `src/process/vfork.c`
   (Section 2.1). Each file says why it exists (it holds an instruction Saw
-  has no spelling for, or it reads musl's internal structures). The backend
+  has no spelling for, or it reads musl's internal structures, or it asks the backend for what the
+  backend offers). The backend
   they call is Saw.
 - `Saw.toml`: `[native] c-sources` as directory globs; `include-dirs` in
   musl's order with `sos/` first; `c-flags` musl's own (`-std=c99
