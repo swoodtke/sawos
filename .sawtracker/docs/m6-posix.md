@@ -2090,14 +2090,30 @@ without `/proc`.
   command's own words, which it does not count, as `xargs` does; a batch
   over `ARG_MAX` would be `E2BIG`.
 - Every child takes `SIGINT` by default (the table below).
+- A block in the background is listed as `( ... )`, and a wait for a job by
+  name passes over a job with no words; upstream reads through a null
+  pointer and the shell ends. `jobs` prints the whole line, and `Done` for a
+  job that ended with status 0.
+- A command's redirections are undone in the shell once the command has run
+  or its process has started. Upstream undoes them when the process is
+  reaped, so a background command's file took the shell's own output, and
+  `cmd > file | cat` never ended.
+- The shell of a `$( )` is waited for as it ends, and its status is `$?`
+  after a command that is only assignments and redirections; upstream leaves
+  a zombie and 0.
+- A script's background job that ends before the script waits for it keeps
+  its status in the job table until `wait` takes it, so a script that starts
+  jobs without end and never waits grows its table. An interactive shell
+  reports the job and lets it go, as upstream does.
 
 Upstream behaviour that a script here meets, unchanged:
 
 - toysh never sets `$!`, so `wait $!` does not work; `wait -n` waits for
   the background job.
-- A `$( )`'s re-executed shell is not waited for by the substitution. The
-  sweep after the next foreground pipeline reaps it, and that sweep can
-  take a finished background job too, after which `wait -n` answers 127.
+- `wait %1` answers "bad pid/job".
+- `for ... done &` and `while ... done | cat` are syntax errors in the
+  re-executed shell, which is sent the block's body alone. A build with
+  `fork` runs both.
 - `<( )` names `/proc/self/fd/N`, which M6 does not have, so it fails with
   `ENOENT`.
 - `[` is an applet; the image links `/bin/[` to `/bin/toybox`, as every
