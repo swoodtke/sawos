@@ -236,6 +236,14 @@ posix/             # the POSIX userspace's C and its backend, arm64 only:
                    # says how it is taken; tests/m6.sh is the script
                    # `toybox_script` runs in it, and tests/jobs.sh the one
                    # `toybox_jobs` runs),
+                   # libc-test/ (musl's own test suite: upstream/ byte for
+                   # byte, patches/ and patched/ for the tests it changes,
+                   # general/ and math/ the two programs that hold the tests,
+                   # which the archive links at every test's own path, the
+                   # `*.list` shards, `expected.toml` the tests that fail and
+                   # why, `not-run.toml` what no shard runs and why;
+                   # VENDOR.toml and upstream.sha256 are its pin, its README
+                   # says what is left out for its licence),
                    # rt/ (`sosposix`, the backend, hosted with no `sos`
                    # dependency: core/ (the process's POSIX state, the
                    # start-up that builds it from a spawn record, `finish`,
@@ -326,6 +334,7 @@ tools/             # sos_runner.py (the harness: packages, cases, QEMU, every
                    # espressif.py (the fetch of Espressif's files by
                    # `espressif.pin`, as toolchain.py is of sawlang's) +
                    # radiolink.py (the radio link's checks) +
+                   # libctest.py (libc-test's lists held to its tests) +
                    # posixsuite.py (the host side of a `suite` case: the
                    # transcript of a single-boot run held to its
                    # `expected.toml` and shard lists, with its fixtures)
@@ -337,9 +346,11 @@ tools/vendor/      # the re-import tool for vendored C, a hosted Saw package:
                    # `patch`, no fuzz; `vendor toybox pin|import|check` does
                    # so for toybox, whose one patch it holds by its digest and
                    # the files it changes, and whose headers it makes by
-                   # toybox's own scripts; `vendor zone write|check` makes a
-                   # time-zone file from a text and holds it to that text;
-                   # hosted tests in tests/
+                   # toybox's own scripts; `vendor libctest` for libc-test.
+                   # Each refuses a vendored file whose terms do not fit
+                   # Apache-2.0 (src/terms.saw); `vendor zone write|check`
+                   # makes a time-zone file from a text and holds it to that
+                   # text; hosted tests in tests/
 tools/netpeer/     # the network peer a `net` case boots beside QEMU: a hosted
                    # Saw package that answers the guest's frames over a
                    # loopback stream (ARP, ICMP echo, the scripts of
@@ -524,6 +535,13 @@ edited upstream file, patched file and header and a hunk that does not fit
 each refused by name; `--mutant vendored_toybox` runs it alone),
 `_check_zone_file` holds the seam suite's time zone to its text (`vendor zone
 check`) and a copy one bit off must be refused (`--mutant zone_file`),
+`_check_vendored_libctest` for libc-test (`vendor libctest check`, with an
+edited file of each kind and one from a directory left out for its licence),
+`_check_libctest` holds libc-test's shards, `expected.toml` and `not-run.toml`
+to the vendored tests (`tools/libctest.py`: each test is in one shard or listed
+with its reason, and a shard's list, its program's sources and its image's
+links are the same tests) and compiles its header tests; `--mutant` takes
+`vendored_musl`, `vendored_compilerrt`, `vendored_libctest` and `libctest` too,
 `_check_signal_reaches_children` holds that a TERM sent to the runner's process
 group ends the commands `_run` started (a `sleep` under a driver in a session
 of its own, watched with `pgrep`; a runner whose commands start in sessions of

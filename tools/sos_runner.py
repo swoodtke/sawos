@@ -106,6 +106,7 @@ import tomllib
 
 import buildstore
 import espressif
+import libctest
 import posixsuite
 import radiolink
 import toolchain
@@ -1623,6 +1624,19 @@ C_CHILD_PKG = os.path.join(TESTS_DIR, "c-child")
 # The musl package (`posix/musl`) under a C program: `c-hello` launches it, as
 # it does `c-child`, and reads its exit back.
 POSIX_DIR = os.path.join(REPO_ROOT, "posix")
+LIBCTEST_DIR = os.path.join(POSIX_DIR, "libc-test")
+LIBCTEST_EXPECTED = os.path.join(LIBCTEST_DIR, "expected.toml")
+# What `posix_libctest_mutant_unpatched` runs: the four tests of
+# `posix/libc-test/patches` that fail at run time without their patch (the
+# fifth, functional.tls_align, does not link), the three that the patched helper
+# `memfill.c` fills the memory for, and the two of musl's look-up of a user.
+LIBCTEST_PATCHED = ["functional.sscanf_long", "functional.vfork",
+                    "regression.fflush-exit",
+                    "regression.pthread_atfork-errno-clobber",
+                    "regression.malloc-oom", "regression.setenv-oom",
+                    "regression.pthread_create-oom",
+                    "regression.getpwnam_r-errno",
+                    "regression.getpwnam_r-crash"]
 MUSL_SMOKE_PKG = os.path.join(POSIX_DIR, "tests", "musl-smoke")
 
 # The binary128 helpers (`posix/compiler-rt`) under a C program that holds
@@ -26504,6 +26518,41 @@ TEST_CASES = [
         "expect_out": ["{banner}"],
         "expect_clean_exit": True,
     },
+    # musl's own tests, libc-test (`posix/libc-test`), in two shards: the math
+    # tests, and the functional and regression ones, which start other programs
+    # and so have toybox beside them. `expected.toml` says which fail here and
+    # why, and `not-run.toml` which are in no shard. A test that prints a line
+    # for each of its many failures is cut (`cut`).
+    #
+    # The lists' guard is a generous multiple of the slowest test's run on the
+    # emulated core (functional.sscanf_long, which reads one number of 8 MiB),
+    # and the deadline has room for one guard spent beside a boot four times
+    # the slowest.
+    {
+        "name": "posix_libctest_math",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"arm64": "posix_libctest_math_arm64.toml"},
+        "suite": {"list": os.path.join(LIBCTEST_DIR, "math.list"),
+                  "expected": LIBCTEST_EXPECTED},
+        "dialogue": [{"after": posixsuite.READY, "type": "*\n"}],
+        "timeout_s": 300,
+        "expect_out": ["{banner}"],
+        "expect_clean_exit": True,
+    },
+    {
+        "name": "posix_libctest_general",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"arm64": "posix_libctest_general_arm64.toml"},
+        "suite": {"list": os.path.join(LIBCTEST_DIR, "general.list"),
+                  "expected": LIBCTEST_EXPECTED,
+                  "cut": ["functional.wordexp"]},
+        "dialogue": [{"after": posixsuite.READY, "type": "*\n"}],
+        "timeout_s": 300,
+        "expect_out": ["{banner}"],
+        "expect_clean_exit": True,
+    },
     {
         "name": "posix_core_files",
         "arches": ["arm64"],
@@ -29306,10 +29355,24 @@ def _posix_start_mutants(cases):
              red_by=["swept: expected pass, got fail (exit=1)",
                      "the litter is still there"],
              mutate=[("package", "posix/runner", "main.c",
-                      "\t\t\tif (e->d_type == DT_DIR && depth < 8)\n",
+                      "\t\t\tif (e->d_type != DT_DIR) {\n",
                       "\t\t\tif (strlen(e->d_name) > 150)\n"
                       "\t\t\t\tcontinue;\n"
-                      "\t\t\tif (e->d_type == DT_DIR && depth < 8)\n")]),
+                      "\t\t\tif (e->d_type != DT_DIR) {\n")]),
+        # The same directory cleared to eight levels and no deeper.
+        dict(by["posix_suite"], name="posix_suite_mutant_litter_deep",
+             suite=dict(by["posix_suite"]["suite"], only=["litter", "swept"]),
+             dialogue=[{"after": posixsuite.READY,
+                        "type": posixsuite.typed_line(["litter", "swept"])}],
+             expect_red=True,
+             red_by=["litter: the guest could not remove all the test left",
+                     "swept: expected pass, got fail (exit=1)",
+                     "the litter is still there"],
+             mutate=[("package", "posix/runner", "main.c",
+                      "\t\t\tif (dirfd(d) != top) {\n",
+                      "\t\t\tif (dirfd(d) != top && *serial >= 8)\n"
+                      "\t\t\t\tcontinue;\n"
+                      "\t\t\tif (dirfd(d) != top) {\n")]),
         dict(by["posix_suite_unknown"], name="posix_suite_mutant_unknown",
              expect_red=True,
              red_by=["no UNKNOWN line for 'hangs'"],
@@ -29410,6 +29473,49 @@ def _posix_start_mutants(cases):
                       "case Socket -> ret_errno(Errno.ENOSYS),"),
                      ("package", "posix/rt", "src/linux/ret.saw",
                       "case ESPIPE -> 29,", "case ESPIPE -> 22,")]),
+        # libc-test's patched files, each in its form as upstream has it. Four
+        # tests, and three that a helper fills the memory for, fail at what the
+        # patch takes away; the last reads a table that nothing in the program
+        # defines. With them, two faults musl had, put back in its look-up of a
+        # user: an `errno` from before the call is answered as the call's, and
+        # an entry that was not found is copied. Neither is reached in an image
+        # with no `/etc/passwd`.
+        dict(by["posix_libctest_general"], name="posix_libctest_mutant_unpatched",
+             suite=dict(by["posix_libctest_general"]["suite"],
+                        only=LIBCTEST_PATCHED),
+             dialogue=[{"after": posixsuite.READY,
+                        "type": posixsuite.typed_line(LIBCTEST_PATCHED)}],
+             expect_red=True,
+             red_by=[f"{t}: expected pass, got fail (exit=1)"
+                     for t in LIBCTEST_PATCHED[:-1]]
+             + [f"{LIBCTEST_PATCHED[-1]}: expected pass, got fail "
+                "(signal=SIGSEGV)"],
+             mutate=[("package", "posix/libc-test/general", "Saw.toml",
+                      f"../patched/src/{t.replace('.', '/', 1)}.c",
+                      f"../upstream/src/{t.replace('.', '/', 1)}.c")
+                     for t in LIBCTEST_PATCHED[:4]]
+             + [("package", "posix/libc-test/common", "Saw.toml",
+                 "../patched/src/common/memfill.c",
+                 "../upstream/src/common/memfill.c"),
+                ("package", "posix/musl", "upstream/src/passwd/getpwent_a.c",
+                 "rv = ferror(f) ? errno : 0;", "rv = errno;"),
+                ("package", "posix/musl", "upstream/src/passwd/getpw_r.c",
+                 "\tif (*res) {\n\t\tmemcpy", "\tif (!rv) {\n\t\tmemcpy")]),
+        # musl built as clang builds C unasked, a multiply and an add fused.
+        dict(by["posix_libctest_math"], name="posix_libctest_mutant_contract",
+             suite=dict(by["posix_libctest_math"]["suite"], only=["math.yn"]),
+             dialogue=[{"after": posixsuite.READY,
+                        "type": posixsuite.typed_line(["math.yn"])}],
+             expect_red=True,
+             red_by=["math.yn: expected pass, got fail (exit=1)"],
+             mutate=[("package", "posix/musl", "Saw.toml",
+                      '"-frounding-math", "-ffp-contract=off",\n',
+                      '"-frounding-math",\n')]),
+        dict(by["posix_libctest_general"], name="posix_libctest_mutant_tls_align",
+             expect_red=True, expect_build_error="undefined symbol: t\n",
+             mutate=[("package", "posix/libc-test/general", "Saw.toml",
+                      "../patched/src/functional/tls_align.c",
+                      "../upstream/src/functional/tls_align.c")]),
         dict(by["posix_bad_pointer"], name="posix_bad_pointer_mutant_sigpipe",
              expect_red=True,
              red_by=["missing expected output 'SOS posixrun: fd1: posixrun: /bin/files "
@@ -34358,6 +34464,162 @@ HOSTED_MUTANTS = [
          new='        let e = self.find',
          test='removed_dir',
          why='a name is made in a directory that has no name left'),
+    dict(name='libctest-omit-untaken', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/libctest.saw',
+         old='if omitted_by(&pin.omits, name) < 0 {',
+         new='if true {',
+         test='libctest',
+         why='a directory the pin leaves out is taken'),
+    dict(name='libctest-omit-unheld', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/libctest.saw',
+         old='if at >= 0 {',
+         new='if false {',
+         test='libctest',
+         why='a file the pin leaves out passes where it is listed or found'),
+    dict(name='libctest-omit-prefix', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/libctest.saw',
+         old='name.starts_with("{path}/")',
+         new='name.starts_with(path)',
+         test='libctest',
+         why="a file whose name begins as a left-out directory's is left out"),
+    dict(name='libctest-patch-reversed', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/libctest.saw',
+         old='"-F", "0", "-N", ',
+         new='"-F", "0", ',
+         test='libctest',
+         why='a patch the wrong way round is accepted'),
+    dict(name='libctest-patch-digest-unheld', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/libctest.saw',
+         old='if not (have.get(i) ?? "").equals(want) {',
+         new='if false {',
+         test='libctest',
+         why='a patch other than the pinned one is applied'),
+    dict(name='libctest-touches-unheld', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/libctest.saw',
+         old='    let touched = try changed_files(&pin.touches, source, into)\n',
+         new='    let touched = pin.touches.copy()\n',
+         test='libctest',
+         why='a file a patch makes and the pin does not list passes'),
+    dict(name='libctest-patched-unheld', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/libctest.saw',
+         old='    try same_tree("{scratch}/patched", "{package}/patched", "the patches make")\n',
+         new='',
+         test='libctest',
+         why='a patched file edited by hand is not found'),
+    dict(name='libctest-absent-unheld', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/libctest.saw',
+         old='    same_tree("{scratch}/absent", "{package}/absent", "the import makes")\n',
+         new='    return\n',
+         test='libctest',
+         why='text in a stand-in header is not found'),
+    dict(name='terms-musl-pin', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/vendor.saw',
+         old='    try fitting_terms(&paths)\n    let hashes',
+         new='    let hashes',
+         test='terms',
+         why='`pin` of musl takes a file under the GPL'),
+    dict(name='terms-musl-import', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/vendor.saw',
+         old='    try fitting_terms(&paths)\n    try same_digests(&names',
+         new='    try same_digests(&names',
+         test='terms',
+         why='`import` of musl takes a file under the GPL'),
+    dict(name='terms-musl-check', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/vendor.saw',
+         old='    try fitting_terms(&paths)\n    try same_digests(&found',
+         new='    try same_digests(&found',
+         test='terms',
+         why='`check` of musl takes a file under the GPL'),
+    dict(name='terms-crt-pin', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/compilerrt.saw',
+         old='    try fitting_terms(&paths)\n    let hashes',
+         new='    let hashes',
+         test='terms',
+         why='`pin` of crt takes a file under the GPL'),
+    dict(name='terms-crt-import', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/compilerrt.saw',
+         old='    try fitting_terms(&paths)\n    try same_digests(&names',
+         new='    try same_digests(&names',
+         test='terms',
+         why='`import` of crt takes a file under the GPL'),
+    dict(name='terms-crt-check', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/compilerrt.saw',
+         old='    try fitting_terms(&paths)\n    try same_digests(&found',
+         new='    try same_digests(&found',
+         test='terms',
+         why='`check` of crt takes a file under the GPL'),
+    dict(name='terms-toybox-pin', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/toybox.saw',
+         old='    try fitting_terms(&paths)\n    let hashes',
+         new='    let hashes',
+         test='terms',
+         why='`pin` of toybox takes a file under the GPL'),
+    dict(name='terms-toybox-import', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/toybox.saw',
+         old='    try fitting_terms(&paths)\n    try same_digests(&names',
+         new='    try same_digests(&names',
+         test='terms',
+         why='`import` of toybox takes a file under the GPL'),
+    dict(name='terms-toybox-check', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/toybox.saw',
+         old='    try fitting_terms(&paths)\n    try same_digests(&found',
+         new='    try same_digests(&found',
+         test='terms',
+         why='`check` of toybox takes a file under the GPL'),
+    dict(name='terms-libctest-pin', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/libctest.saw',
+         old='    try fitting_terms(&paths)\n    let hashes',
+         new='    let hashes',
+         test='terms',
+         why='`pin` of libctest takes a file under the GPL'),
+    dict(name='terms-libctest-import', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/libctest.saw',
+         old='    try fitting_terms(&paths)\n    try same_digests(&names',
+         new='    try same_digests(&names',
+         test='terms',
+         why='`import` of libctest takes a file under the GPL'),
+    dict(name='terms-libctest-check', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/libctest.saw',
+         old='    try fitting_terms(&paths)\n    try same_digests(&found',
+         new='    try same_digests(&found',
+         test='terms',
+         why='`check` of libctest takes a file under the GPL'),
+    dict(name='terms-gplv', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/terms.saw',
+         old='" gplv", ',
+         new='',
+         test='terms',
+         why='a lone GPLv2 passes'),
+    dict(name='terms-fee', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/terms.saw',
+         old='" for a fee", ',
+         new='',
+         test='terms',
+         why='a limit on a fee passes'),
+    dict(name='terms-prefix', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/terms.saw',
+         old='" gpl ", ',
+         new='" gpl", ',
+         test='terms',
+         why='a word that only begins as one of the names is refused'),
+    dict(name='terms-mention', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/terms.saw',
+         old='rest = rest.replace(mention, " ")',
+         new='rest = rest',
+         test='terms',
+         why='a file that only names another licence is refused'),
+    dict(name='terms-mention-wide', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/terms.saw',
+         old='    var rest = text\n    for mention in mentions() {\n',
+         new='    var rest = text\n    for mention in mentions() {\n        if text.contains(mention) { return "" }\n',
+         test='terms',
+         why='a notice beside a passage that passes is not found'),
+    dict(name='terms-lines', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/terms.saw',
+         old='} else if not spaced {',
+         new='} else if c != 10 && not spaced {',
+         test='terms',
+         why='a notice broken between two words is not found'),
     dict(name='vendor-other-ports', package=os.path.join(REPO_ROOT, "tools", "vendor"),
          file='src/musl.saw',
          old='if has_directory(path, others.get(i) ?? "") {\n            return false\n        }',
@@ -40818,6 +41080,80 @@ def _check_vendored_toybox(blade_bin):
             "a generated header edited")
     refused("patches/spawn.patch", other_context, "does not apply",
             "a hunk whose context is not the file's")
+
+
+def _check_vendored_libctest(blade_bin):
+    """Hold the vendored libc-test to its pin: `vendor libctest check` finds
+    every file of `upstream/` as `upstream.sha256` states it, each patch as
+    `VENDOR.toml` pins it, and `patched/` and `absent/` as the import makes
+    them. Then a copy of the package with one slip must be refused, naming the
+    file: an upstream file, a patched one and a stand-in header edited, and a
+    file under each of the two directories left out for their terms.
+    """
+    import shutil
+    import tempfile
+
+    env = _environ()
+    env["SAWC"] = tc().sawc_env_value()
+    # Forced: a few seconds buys not trusting a stamp for a tool whose
+    # verdicts the whole run rests on.
+    _run([blade_bin, "build", "--force"], cwd=VENDOR_DIR, env=env)
+    vendor = os.path.join(VENDOR_DIR, ".build", "host", "vendor")
+    if not os.path.exists(vendor):
+        raise ToolError(f"blade built the vendor tool and left no {vendor}")
+    _run([vendor, "libctest", "check", LIBCTEST_DIR])
+    with tempfile.TemporaryDirectory() as tmp:
+        copy = os.path.join(tmp, "libc-test")
+        shutil.copytree(LIBCTEST_DIR, copy,
+                        ignore=shutil.ignore_patterns(".build"))
+        for rel, text in (
+                ("upstream/src/common/print.c", "not the file the pin names"),
+                ("patched/src/functional/vfork.c",
+                 "not what the patches make"),
+                ("absent/ucb/sin.h", "not what the import makes"),
+                ("upstream/src/math/crlibm/acos.h",
+                 "VENDOR.toml leaves src/math/crlibm out"),
+                ("upstream/src/math/ucb/acos.h",
+                 "VENDOR.toml leaves src/math/ucb out")):
+            path = os.path.join(copy, rel)
+            was = None
+            if os.path.exists(path):
+                with open(path) as f:
+                    was = f.read()
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "a") as f:
+                f.write("/* edited */\n")
+            proc = subprocess.run([vendor, "libctest", "check", copy],
+                                  capture_output=True, text=True,
+                                  env=_environ())
+            said = proc.stdout + proc.stderr
+            if proc.returncode == 0 or rel not in said or text not in said:
+                raise ToolError("`vendor libctest check` did not refuse an "
+                                f"edited {rel}: {proc.returncode}, {said}")
+            if was is None:
+                os.remove(path)
+            else:
+                with open(path, "w") as f:
+                    f.write(was)
+
+
+def _check_libctest(jobs):
+    """`tools/libctest.py`: every test of the vendored libc-test is in a shard
+    or says why not, a shard's list, its program's sources and its image's
+    links are the same tests, none that runs does nothing, and its header tests
+    compile; and each of those comparisons refuses what it is for."""
+    shards = [(case["suite"]["list"],
+               os.path.join(TESTS_DIR, "images", case["image_file"]["arm64"]))
+              for case in TEST_CASES
+              if case.get("suite", {}).get("expected") == LIBCTEST_EXPECTED
+              and "expect_red" not in case]
+    try:
+        libctest.check_red()
+        libctest.check(_split_sawc_clang(), POSIX_DIR,
+                       list(dict.fromkeys(shards)),
+                       os.path.join(REPO_ROOT, ".build", "libctest"), jobs)
+    except (libctest.LibctestError, posixsuite.SuiteError) as e:
+        raise ToolError(f"libc-test: {e}")
 
 
 def _differs(have, want):
@@ -54986,9 +55322,12 @@ def main():
                              "repeatable, or one comma-separated list. Each "
                              "must turn its test red (HOSTED_MUTANTS). "
                              "`layouts` and `layouts_mutant` are the "
-                             "layout check and its red case, and "
-                             "`vendored_toybox` the check of the vendored "
-                             "toybox and its refusals, `zone_file` that of "
+                             "layout check and its red case, "
+                             "`vendored_musl`, `vendored_compilerrt`, "
+                             "`vendored_toybox` and `vendored_libctest` the "
+                             "checks of the vendored packages and their "
+                             "refusals, `libctest` the check of libc-test's "
+                             "lists and header tests, `zone_file` that of "
                              "the seam suite's time zone, `build_store` "
                              "the build store's checks, and `suite_lock` "
                              "those of `tools/suite_lock.sh`. A "
@@ -55721,13 +56060,17 @@ def main():
             _link_sawlang()
             blade_bin = _build_blade(shared_build)
             checks = [n for n in wanted
-                      if n in ("layouts", "layouts_mutant", "vendored_toybox",
-                               "zone_file", "suite_parser", "suite_parser_red",
+                      if n in ("layouts", "layouts_mutant", "vendored_musl",
+                               "vendored_compilerrt", "vendored_toybox",
+                               "vendored_libctest", "libctest", "zone_file",
+                               "suite_parser", "suite_parser_red",
                                "build_store", "suite_lock")]
             if "all" in wanted:
-                checks = ["layouts", "layouts_mutant", "vendored_toybox",
-                          "zone_file", "suite_parser", "suite_parser_red",
-                          "build_store", "suite_lock"]
+                checks = ["layouts", "layouts_mutant", "vendored_musl",
+                          "vendored_compilerrt", "vendored_toybox",
+                          "vendored_libctest", "libctest", "zone_file",
+                          "suite_parser", "suite_parser_red", "build_store",
+                          "suite_lock"]
             if "suite_lock" in checks:
                 _check_suite_lock()
                 _check_suite_lock_red()
@@ -55740,10 +56083,18 @@ def main():
                 _check_layouts(blade_bin)
             if "layouts_mutant" in checks:
                 _check_layouts(blade_bin, mutant=LAYOUTS_MUTANT)
+            if "vendored_musl" in checks:
+                _check_vendored_musl(blade_bin)
+            if "vendored_compilerrt" in checks:
+                _check_vendored_compilerrt(blade_bin)
             if "vendored_toybox" in checks:
                 _check_vendored_toybox(blade_bin)
             if "zone_file" in checks:
                 _check_zone_file(blade_bin)
+            if "vendored_libctest" in checks:
+                _check_vendored_libctest(blade_bin)
+            if "libctest" in checks:
+                _check_libctest(args.jobs)
             if "build_store" in checks and _STORE is not None:
                 _check_build_sharing()
                 _check_build_store()
@@ -55798,6 +56149,8 @@ def main():
                     _check_vendored_compilerrt(blade_bin)
                     _check_vendored_toybox(blade_bin)
                     _check_zone_file(blade_bin)
+                    _check_vendored_libctest(blade_bin)
+                    _check_libctest(args.jobs)
                     _check_binary128_vectors()
                     _check_suite_parser()
                     _check_suite_parser_red()

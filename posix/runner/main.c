@@ -227,30 +227,76 @@ static const char *signal_name(int sig)
 	return 0;
 }
 
-/* Removes the directory `name` of the directory `at`, and everything under it.
- * Each name is taken from the directory that holds it, so none is too long to
- * be removed: what a test leaves takes room the tests after it need. */
-static void remove_tree(int at, const char *name, int depth)
+/* Moves the directory `name` of the directory `from` up into the directory
+ * `top`, under a name nothing there has. Answers whether it moved. */
+static int lift(int from, const char *name, int top, unsigned *serial)
 {
-	int fd = openat(at, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-	DIR *d = fd >= 0 ? fdopendir(fd) : 0;
-	struct dirent *e;
+	char lifted[32];
+	int r;
 
-	if (d) {
+	do {
+		snprintf(lifted, sizeof lifted, "lifted.%u", (*serial)++);
+		r = renameat(from, name, top, lifted);
+	} while (r != 0 && (errno == ENOTEMPTY || errno == ENOTDIR));
+	return r == 0;
+}
+
+/* Empties the directory `d` as far as it can. A file is removed. A directory
+ * of `top` is emptied and removed, and one of any other directory is lifted
+ * into `top`, where a later pass finds it. So a tree goes however deep it is
+ * and however long its names: two directories are open at most, and no path is
+ * longer than two names below `top`. Entries come and go under the listing, so
+ * it is read again until a whole pass changes nothing. */
+static void empty(DIR *d, int top, unsigned *serial)
+{
+	int changed;
+
+	do {
+		struct dirent *e;
+
+		changed = 0;
+		rewinddir(d);
 		while ((e = readdir(d)) != 0) {
+			DIR *below;
+			int fd;
+
 			if (strcmp(e->d_name, ".") == 0 ||
 			    strcmp(e->d_name, "..") == 0)
 				continue;
-			if (e->d_type == DT_DIR && depth < 8)
-				remove_tree(fd, e->d_name, depth + 1);
-			else
-				unlinkat(fd, e->d_name, 0);
+			if (e->d_type != DT_DIR) {
+				changed |= unlinkat(dirfd(d), e->d_name, 0) == 0;
+				continue;
+			}
+			if (dirfd(d) != top) {
+				changed |= lift(dirfd(d), e->d_name, top, serial);
+				continue;
+			}
+			fd = openat(top, e->d_name,
+				    O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+			below = fd >= 0 ? fdopendir(fd) : 0;
+			if (below) {
+				empty(below, top, serial);
+				closedir(below);
+			} else if (fd >= 0) {
+				close(fd);
+			}
+			changed |= unlinkat(top, e->d_name, AT_REMOVEDIR) == 0;
 		}
+	} while (changed);
+}
+
+/* Removes the directory `path` and everything under it, and answers whether it
+ * is gone: what a test leaves takes room the tests after it need. */
+static int remove_tree(const char *path)
+{
+	DIR *d = opendir(path);
+	unsigned serial = 0;
+
+	if (d) {
+		empty(d, dirfd(d), &serial);
 		closedir(d);
-	} else if (fd >= 0) {
-		close(fd);
 	}
-	unlinkat(at, name, AT_REMOVEDIR);
+	return rmdir(path) == 0 || errno == ENOENT;
 }
 
 /* The end of the line that starts at `i`, not counting its '\n' or the '\r'
@@ -393,7 +439,7 @@ static void run_test(const struct test *t)
 	flush();
 	mkdir(WORK_ROOT, 0755);
 	snprintf(dir, sizeof dir, "%s/%s", WORK_ROOT, t->name);
-	remove_tree(AT_FDCWD, dir, 0);
+	remove_tree(dir);
 	if (mkdir(dir, 0755) != 0) {
 		puts_("@posixrun RESULT ");
 		puts_(t->name);
@@ -428,7 +474,11 @@ static void run_test(const struct test *t)
 		putu((unsigned)WEXITSTATUS(st));
 	}
 	put("\n", 1);
-	remove_tree(AT_FDCWD, dir, 0);
+	if (!remove_tree(dir)) {
+		puts_("@posixrun LEFT ");
+		puts_(t->name);
+		put("\n", 1);
+	}
 	flush();
 }
 

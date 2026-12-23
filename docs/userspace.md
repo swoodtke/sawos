@@ -226,4 +226,6 @@ network drivers and `svc-net` run on the boards that have their devices.
   `posix/rt/src/core/spawn.saw`.
 - A POSIX program's package: `posix/tests/hello`; how musl is vendored and
   linked: `posix/musl/README.md`.
+- Many POSIX programs in one boot, and musl's own tests run that way:
+  `posix/runner/main.c` and `posix/libc-test/README.md`.
 - An image of your own: `templates/product/README.md`.

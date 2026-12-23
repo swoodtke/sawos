@@ -10,7 +10,8 @@
  *   spin      counts for ever and makes no trap
  *   hang      reads a pipe whose write end it holds and never writes
  *   litter    fills a directory with files whose names are as long as names
- *             can be, and exits 0 leaving them
+ *             can be, makes directories one in another below it with a file in
+ *             the last, and exits 0 leaving them
  *   swept     exits 0 only when nothing `litter` made is left
  *   leave     spawns a child of its own session that sleeps for ever, then
  *             exits 0 without waiting for it
@@ -64,7 +65,12 @@ static int forge(void)
 	return read(0, &c, 1) == 0 ? 0 : 1;
 }
 
-/* Three files of 255 bytes' names, in a directory and in one below it. */
+/* How many directories `litter` makes one in another: more than a process here,
+ * or the server that holds them, can have open at once. */
+#define NESTED 40
+
+/* Three files of 255 bytes' names, in a directory and in one below it, and a
+ * file under `NESTED` directories more. */
 static int litter(void)
 {
 	char name[256];
@@ -85,7 +91,14 @@ static int litter(void)
 			return 1;
 		close(fd);
 	}
-	puts("left three files");
+	for (i = 0; i < NESTED; i++)
+		if (mkdir("d", 0755) != 0 || chdir("d") != 0)
+			return 1;
+	i = open("last", O_CREAT | O_EXCL | O_WRONLY, 0644);
+	if (i < 0)
+		return 1;
+	close(i);
+	puts("left four files");
 	return 0;
 }
 

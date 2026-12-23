@@ -1,0 +1,156 @@
+// The guard on the terms of a vendored file: the notices it refuses, each by
+// the words that give it away and however its lines are broken, the notices and
+// the mentions it lets pass, and that every package's `pin`, `import` and
+// `check` ask it. The packages are made here, so nothing is fetched. The test
+// runs in the package's directory, two below the tree's top.
+
+import std.data.{Data}
+import vendor.commands.{dispatch}
+import vendor.failure.{VendorError}
+import vendor.terms.{unfit_phrase, words}
+import vendor.tool.{tool_stdout, write_text}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+/// The phrase the guard finds in `text`, or "".
+func phrase(text: String) -> String {
+    let bytes = try! text.to_data()
+    unfit_phrase(words(&bytes))
+}
+
+func refused(text: String, by: String, what: String) {
+    let got = phrase(text)
+    check(got.equals(by), "{what} is refused by `{by}`: `{got}`")
+}
+
+func passes(text: String, what: String) {
+    let got = phrase(text)
+    check(got.is_empty(), "{what} passes: `{got}`")
+}
+
+func test_phrases() {
+    refused("/*\n *  This program is free software; you can redistribute it and/or\n *  modify it under the terms of the GNU General\n *  Public License as published by the Free Software Foundation\n */\n",
+            "gnu general public", "the GPL's own notice, broken between its words")
+    refused("// This file is part of crlibm and is distributed under the GNU Public Licence\n",
+            "gnu public licen", "the GPL by a loose name")
+    refused("/* helper, GPLv2 */\nint f(void);\n", "gplv", "a lone GPLv2")
+    refused("// SPDX-License-Identifier: GPL-2.0-only\n", "gpl", "an SPDX line")
+    refused("// SPDX-License-Identifier: LGPL-2.1+\n", "lgpl", "an SPDX line of the LGPL")
+    refused("under the GNU Lesser General Public License", "gnu lesser", "the LGPL's name")
+    refused("the last word is gpl", "gpl", "a name that ends the file")
+    refused("// \t1.  the software may not be redistributed for a fee except as\n// \t    reasonable to cover media costs;\n",
+            "for a fee", "a limit on a fee")
+    refused("Free for non-commercial use.", "non commercial", "a limit on commercial use")
+    refused("Not licensed for\n# commercial use.", "commercial use", "the same in other words")
+
+    passes("/* origin: FreeBSD /usr/src/lib/msun/src/e_acos.c */\n/*\n * ====================================================\n * Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.\n *\n * Developed at SunSoft, a Sun Microsystems, Inc. business.\n * Permission to use, copy, modify, and distribute this\n * software is freely granted, provided that this notice\n * is preserved.\n */\n",
+           "Sun's notice in musl's math")
+    passes("Permission to use, copy, modify, and/or distribute this software for any\npurpose with or without fee is hereby granted.\n",
+           "the ISC licence")
+    passes("#define STO_ALPHA_STD_GPLOAD\t0x88\n", "a word that only begins as one of them")
+    passes("offer, and charge a fee for, acceptance of support", "the Apache licence on support")
+    passes("software that is licensed under the GPLv2 (\"Combined Software\") and if a\ncourt of competent jurisdiction determines that the License\nconflicts with the conditions of the GPLv2, you may retroactively and\nprospectively choose to deem waived such Section(s)",
+           "the LLVM exception")
+    passes("math tests use numbers under BSD and GPL licenses see src/math/ucb/*\nand src/math/crlibm/* for details\n",
+           "libc-test's own list of what is under other terms")
+    refused("math tests use numbers under BSD and GPL licenses see src/math/ucb/*\nand src/math/crlibm/* for details\nThis file is GPLv2.\n",
+            "gplv", "a notice beside a mention that passes")
+}
+
+/// What a command refused with, or "" when it succeeded.
+func said(argv: Vector<String>) -> String {
+    match dispatch(&argv) {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+}
+
+func ran(argv: Vector<String>) {
+    let _ = try! tool_stdout(&argv)
+}
+
+func put(path: String, text: String) {
+    try! write_text(path, text)
+}
+
+/// The SHA-256 of the file at `path`.
+func digest(path: String) -> String {
+    let argv: Vector<String> = ["shasum", "-a", "256", path]
+    (try! tool_stdout(&argv)).substring(0, 64)
+}
+
+/// Holds that `vendor NAME` refuses the file `file` of the release at
+/// `top/release` and of the package at `top/package` for its terms and by its
+/// name: at the pin, and, with the digest pinned by hand, at the import and at
+/// the check. The caller has written the package's pin and the release's other
+/// file, `first`.
+func refused_everywhere(name: String, top: String, first: String, file: String) {
+    let notice = "/* GPLv2 */\n"
+    let release = "{top}/release"
+    let package = "{top}/package"
+    put("{release}/{file}", notice)
+    let names: Vector<String> = [first, file]
+    var sums = StringBuilder()
+    for each in names {
+        try! sums.append("{digest("{release}/{each}")}  {each}\n")
+        ran(["sh", "-c", "mkdir -p \"$(dirname \"$1\")\" && cp \"$0\" \"$1\"", "{release}/{each}", "{package}/upstream/{each}"])
+    }
+    let pinned = said(["vendor", name, "pin", release, package])
+    check(pinned.contains(file) && pinned.contains("terms that do not fit"), "{name} pin: {pinned}")
+    put("{package}/upstream.sha256", sums.build())
+    let imported = said(["vendor", name, "import", release, package])
+    check(imported.contains("release/{file}") && imported.contains("terms that do not fit"), "{name} import: {imported}")
+    let checked = said(["vendor", name, "check", package])
+    check(checked.contains("package/upstream/{file}") && checked.contains("terms that do not fit"), "{name} check: {checked}")
+}
+
+func test_packages(top: String) {
+    ran(["rm", "-rf", top])
+    let crt = "{top}/crt"
+    put("{crt}/release/LICENSE.TXT", "terms\n")
+    put("{crt}/package/VENDOR.toml", "[release]\ntag = \"v1\"\nfiles = [\"LICENSE.TXT\", \"a.c\"]\n")
+    refused_everywhere("compilerrt", crt, "LICENSE.TXT", "a.c")
+
+    let toy = "{top}/toybox"
+    put("{toy}/release/LICENSE", "terms\n")
+    put("{toy}/package/VENDOR.toml", "[release]\nversion = \"1\"\ndirs = [\"lib\"]\nfiles = [\"LICENSE\"]\n\n[patch]\npath = \"p\"\nsha256 = \"\"\nreason = \"none\"\ntouches = []\n")
+    refused_everywhere("toybox", toy, "LICENSE", "lib/a.c")
+
+    let libc = "{top}/libctest"
+    put("{libc}/release/COPYRIGHT", "terms\n")
+    put("{libc}/package/VENDOR.toml", "[release]\ncommit = \"1\"\ndirs = [\"src\"]\nfiles = [\"COPYRIGHT\"]\n")
+    refused_everywhere("libctest", libc, "COPYRIGHT", "src/a.c")
+
+    // musl keeps two files at the package's top and names its headers by its
+    // own rules, so the release has the least of each that its commands read.
+    let musl = "{top}/musl"
+    put("{musl}/release/VERSION", "1\n")
+    put("{musl}/release/COPYRIGHT", "terms\n")
+    put("{musl}/package/VERSION", "1\n")
+    put("{musl}/package/COPYRIGHT", "terms\n")
+    put("{musl}/package/VENDOR.toml", "[release]\nversion = \"1\"\n")
+    put("{musl}/release/include/a.h", "/* GPLv2 */\n")
+    put("{musl}/package/upstream/include/a.h", "/* GPLv2 */\n")
+    let pinned = said(["vendor", "musl", "pin", "{musl}/release", "{musl}/package"])
+    check(pinned.contains("include/a.h") && pinned.contains("terms that do not fit"), "musl pin: {pinned}")
+    var sums = StringBuilder()
+    let names: Vector<String> = ["COPYRIGHT", "VERSION", "include/a.h"]
+    for each in names {
+        try! sums.append("{digest("{musl}/release/{each}")}  {each}\n")
+    }
+    put("{musl}/package/upstream.sha256", sums.build())
+    let imported = said(["vendor", "musl", "import", "{musl}/release", "{musl}/package"])
+    check(imported.contains("include/a.h") && imported.contains("terms that do not fit"), "musl import: {imported}")
+    let checked = said(["vendor", "musl", "check", "{musl}/package"])
+    check(checked.contains("include/a.h") && checked.contains("terms that do not fit"), "musl check: {checked}")
+}
+
+func main() {
+    test_phrases()
+    test_packages("../../.build/vendor-tests/terms")
+}

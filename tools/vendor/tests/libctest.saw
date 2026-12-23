@@ -1,0 +1,217 @@
+// The libc-test commands, end to end, on a release and a package made here:
+// the pin, the import with two patches, the empty headers in the place of the
+// ones left out, the check, and each way a release, a package or a patch can
+// differ from what the pin says, which the tool refuses naming the file or the
+// patch. The release is a directory made here, so nothing is fetched. The test
+// runs in the package's directory, two below the tree's top.
+
+import vendor.commands.{dispatch}
+import vendor.failure.{VendorError}
+import vendor.tool.{files_under, read_text, tool_stdout, write_text}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+/// What `vendor libctest` refused with, or "" when it succeeded.
+func vendor(command: String, paths: Vector<String>) -> String {
+    var argv: Vector<String> = ["vendor", "libctest", command]
+    for path in paths {
+        try! argv.push(path)
+    }
+    match dispatch(&argv) {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+}
+
+func ran(argv: Vector<String>) {
+    let _ = try! tool_stdout(&argv)
+}
+
+func put(path: String, text: String) {
+    try! write_text(path, text)
+}
+
+/// The SHA-256 of the file at `path`.
+func digest(path: String) -> String {
+    let argv: Vector<String> = ["shasum", "-a", "256", path]
+    (try! tool_stdout(&argv)).substring(0, 64)
+}
+
+/// A release of a licence, two tests, a math test that includes a header of
+/// each of three directories, one of them left out, and a make file.
+func make_release(dir: String) {
+    ran(["rm", "-rf", dir])
+    put("{dir}/COPYRIGHT", "terms\n")
+    put("{dir}/src/functional/a.c", "one\ntwo\nthree\nfour\nfive\nsix\nseven\n")
+    put("{dir}/src/functional/b.c", "b1\nb2\nb3\n")
+    put("{dir}/src/functional/Makefile", "all:\n")
+    put("{dir}/src/math/sin.c", "#include \"mtest.h\"\n#include \"away/sin.h\"\n#include \"kept/sin.h\"\n#include \"away/cos.h\"\n")
+    put("{dir}/src/math/kept/sin.h", "rows\n")
+    put("{dir}/src/math/away/sin.h", "rows of another\n")
+    put("{dir}/src/math/away/cos.h", "rows of another\n")
+    put("{dir}/src/math/away/tan.h", "rows nothing includes\n")
+}
+
+func patch_a() -> String {
+    "--- a/src/functional/a.c\n+++ b/src/functional/a.c\n@@ -2,5 +2,5 @@\n two\n three\n-four\n+FOUR\n five\n six\n"
+}
+
+func patch_b() -> String {
+    "--- a/src/functional/b.c\n+++ b/src/functional/b.c\n@@ -1,3 +1,3 @@\n b1\n-b2\n+B2\n b3\n"
+}
+
+/// The package's pin, with the digests of the patches as they stand.
+func write_pin(dir: String) {
+    put("{dir}/VENDOR.toml", "[release]\ncommit = \"c0\"\ndirs = [\"src/functional\", \"src/math\"]\nfiles = [\"COPYRIGHT\"]\n\n[[omit]]\npath = \"src/math/away\"\nlicence = \"GPL-2.0\"\nstand-in = true\nreason = \"the vectors of another licence\"\n\n[[omit]]\npath = \"src/functional/Makefile\"\nreason = \"the make build\"\n\n[[patch]]\npath = \"patches/a.patch\"\nsha256 = \"{digest("{dir}/patches/a.patch")}\"\nreason = \"the fourth line\"\ntouches = [\"src/functional/a.c\"]\n\n[[patch]]\npath = \"patches/b.patch\"\nsha256 = \"{digest("{dir}/patches/b.patch")}\"\nreason = \"the second line\"\ntouches = [\"src/functional/b.c\"]\n")
+}
+
+func make_package(dir: String) {
+    ran(["rm", "-rf", dir])
+    put("{dir}/patches/a.patch", patch_a())
+    put("{dir}/patches/b.patch", patch_b())
+    write_pin(dir)
+}
+
+/// Holds that `text`, what a command said, holds each of `words`.
+func says(text: String, words: Vector<String>, what: String) {
+    for word in words {
+        check(text.contains(word), "{what}: it says {word}: {text}")
+    }
+}
+
+/// Holds that the check refuses the package while its file at `path` holds
+/// `text`, saying `because` and naming the file (one of `upstream/` by its name
+/// in the release), and puts back what was there.
+func refused_file(dir: String, path: String, text: String, because: String) {
+    let at = "{dir}/{path}"
+    let was = try read_text(at) catch { "" }
+    put(at, text)
+    says(vendor("check", [dir]), [path.replace("upstream/", ""), because], "{path} as {text}")
+    if was.is_empty() {
+        ran(["rm", at])
+    } else {
+        put(at, was)
+    }
+}
+
+/// Holds that the check and the import refuse the package while its first
+/// patch is `text`, pinned, saying each of `words`, and puts the patch back.
+func refused_patch(release: String, dir: String, text: String, words: Vector<String>, what: String) {
+    put("{dir}/patches/a.patch", text)
+    write_pin(dir)
+    let checked = vendor("check", [dir])
+    let imported = vendor("import", [release, dir])
+    for word in words {
+        check(checked.contains(word), "{what}: the check says {word}: {checked}")
+        check(imported.contains(word), "{what}: the import says {word}: {imported}")
+    }
+    put("{dir}/patches/a.patch", patch_a())
+    write_pin(dir)
+}
+
+/// Holds that the check refuses the pin with `old` replaced by `new`.
+func refused_pin(dir: String, old: String, new: String, because: String) {
+    let pinned = try! read_text("{dir}/VENDOR.toml")
+    check(pinned.contains(old), "the pin has {old}")
+    put("{dir}/VENDOR.toml", pinned.replace(old, new))
+    says(vendor("check", [dir]), [because], "the pin with {new} for {old}")
+    put("{dir}/VENDOR.toml", pinned)
+}
+
+func test_import(release: String, package: String) {
+    check(vendor("pin", [release, package]).is_empty(), "the pin")
+    let digests = try! read_text("{package}/upstream.sha256")
+    check(digests.contains("  src/math/kept/sin.h\n") && not digests.contains("away") && not digests.contains("Makefile"),
+          "the pin lists what is taken and nothing left out: {digests}")
+    let imported = vendor("import", [release, package])
+    check(imported.is_empty(), "the import: {imported}")
+    let upstream = (try! files_under("{package}/upstream")).join(" ")
+    check(upstream.equals("COPYRIGHT src/functional/a.c src/functional/b.c src/math/kept/sin.h src/math/sin.c"),
+          "the files taken: {upstream}")
+    let patched = (try! files_under("{package}/patched")).join(" ")
+    check(patched.equals("src/functional/a.c src/functional/b.c"), "only the files a patch changes: {patched}")
+    check((try! read_text("{package}/patched/src/functional/a.c")).contains("FOUR"), "the first patch is applied")
+    check((try! read_text("{package}/patched/src/functional/b.c")).equals("b1\nB2\nb3\n"), "and the second")
+    check((try! read_text("{package}/upstream/src/functional/a.c")).contains("four"), "upstream keeps the release's file")
+    let absent = (try! files_under("{package}/absent")).join(" ")
+    check(absent.equals("away/cos.h away/sin.h"), "a header for each one included: {absent}")
+    check(not (try! read_text("{package}/absent/away/sin.h")).contains("rows"), "with nothing of the one left out")
+    let clean = vendor("check", [package])
+    check(clean.is_empty(), "the check agrees with the import: {clean}")
+}
+
+/// A file of a directory that is left out is refused by its name wherever it
+/// turns up: in the digests, in the package, and in the pin's own list.
+func test_left_out(release: String, package: String) {
+    let digests = try! read_text("{package}/upstream.sha256")
+    let away = "src/math/away/sin.h"
+    put("{package}/upstream.sha256", "{digests}{digest("{release}/{away}")}  {away}\n")
+    let reason = "the vectors of another licence"
+    says(vendor("import", [release, package]), ["upstream.sha256 lists {away}", reason], "the import of a pinned one")
+    says(vendor("check", [package]), ["upstream.sha256 lists {away}", reason], "the check of a pinned one")
+    put("{package}/upstream.sha256", digests)
+    refused_file(package, "upstream/{away}", "rows\n", reason)
+    refused_pin(package, "files = [\"COPYRIGHT\"", "files = [\"COPYRIGHT\", \"{away}\"", reason)
+    // A name that only begins as the directory's does is not under it.
+    put("{release}/src/math/awayward.h", "rows\n")
+    says(vendor("import", [release, package]), ["src/math/awayward.h", "upstream.sha256 does not list it"],
+         "a file beside the directory")
+    ran(["rm", "{release}/src/math/awayward.h"])
+}
+
+func test_differs(release: String, package: String) {
+    put("{release}/src/functional/b.c", "b1\nb2\nb3!\n")
+    says(vendor("import", [release, package]), ["release/src/functional/b.c", "not the file the pin names"], "a changed file")
+    put("{release}/src/functional/b.c", "b1\nb2\nb3\n")
+    ran(["rm", "{release}/COPYRIGHT"])
+    says(vendor("import", [release, package]), ["release/COPYRIGHT", "is not in the release"], "a file the release lost")
+    put("{release}/COPYRIGHT", "terms\n")
+
+    refused_file(package, "upstream/src/functional/a.c", "one\n", "not the file the pin names")
+    refused_file(package, "upstream/src/functional/c.c", "new\n", "upstream.sha256 does not list it")
+    refused_file(package, "patched/src/functional/a.c", "one\n", "is not what the patches make")
+    refused_file(package, "patched/src/functional/c.c", "new\n", "is no file the patches make")
+    refused_file(package, "absent/away/sin.h", "rows\n", "is not what the import makes")
+    refused_file(package, "absent/away/tan.h", "rows\n", "is no file the import makes")
+    refused_file(package, "patches/a.patch", "{patch_a()}\n", "is not the patch VENDOR.toml pins")
+}
+
+func test_patches(release: String, package: String) {
+    let unfit = "does not apply"
+    refused_patch(release, package, patch_a().replace(" two\n", " TWO\n"), ["patches/a.patch", unfit], "another context")
+    refused_patch(release, package, patch_a().replace("-four\n+FOUR\n", "-FOUR\n+four\n"), ["patches/a.patch", unfit],
+                  "a patch the wrong way round")
+    refused_patch(release, package, "{patch_a()}--- a/src/math/sin.c\n+++ b/src/math/sin.c\n@@ -1 +1 @@\n-#include \"mtest.h\"\n+#include \"other.h\"\n",
+                  ["patches/a.patch", unfit], "a change of a file it does not list")
+    refused_patch(release, package, "{patch_a()}--- /dev/null\n+++ b/src/functional/n.c\n@@ -0,0 +1 @@\n+new\n",
+                  ["changes src/functional/n.c", "touches does not list"], "a file it makes and does not list")
+    refused_patch(release, package, patch_a().replace("functional/a.c", "functional/b.c").replace(" two\n three\n-four\n+FOUR\n five\n six\n", " b1\n-b2\n+b2 \n b3\n").replace("@@ -2,5 +2,5 @@", "@@ -1,3 +1,3 @@"),
+                  ["patches/b.patch", unfit], "a patch that spoils the next one's context")
+    refused_pin(package, "touches = [\"src/functional/b.c\"]", "touches = [\"src/functional/b.c\", \"src/math/sin.c\"]",
+                "touches lists src/math/sin.c")
+    refused_pin(package, "touches = [\"src/functional/b.c\"]", "touches = [\"src/functional/b.c\", \"src/math/no.c\"]",
+                "which the package does not take")
+}
+
+func main() {
+    let top = "../../.build/vendor-tests/libctest"
+    ran(["rm", "-rf", top])
+    let release = "{top}/release"
+    let package = "{top}/package"
+    make_release(release)
+    make_package(package)
+    test_import(release, package)
+    test_left_out(release, package)
+    test_differs(release, package)
+    test_patches(release, package)
+    let last = vendor("import", [release, package])
+    check(last.is_empty(), "the pin put back imports again: {last}")
+    refused_pin(package, "reason = \"the make build\"\n", "", "states no reason")
+    refused_pin(package, "reason = \"the second line\"\n", "", "states no reason")
+    refused_pin(package, "[release]", "[other]", "has no [release]")
+}

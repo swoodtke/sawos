@@ -10,6 +10,7 @@ of a shard and prints a line for each step:
     @posixrun SUB NAME PASS|FAIL testcase     (a testcase the output named)
     @posixrun CUT                             (the output was cut short)
     @posixrun RESULT NAME exit=N | signal=NAME | hung | error=WHAT
+    @posixrun LEFT NAME                       (what it left is still there)
     @posixrun UNKNOWN WORD                    (a name it was typed and lacks)
     @posixrun END run=N
 
@@ -104,7 +105,7 @@ def read_list(path):
 
 
 def read_expected(path):
-    """The expected file: {(test, sub or None): (outcome, why)}."""
+    """The expected file: {(test, sub or None): Entry}."""
     with open(path, "rb") as f:
         doc = tomllib.load(f)
     if set(doc) - {"test"}:
@@ -241,6 +242,10 @@ def _line(run, line):
             problems.append("a CUT line outside a test")
         else:
             cur["cut"] = True
+    elif word == "LEFT":
+        problems.append(f"{rest}: the guest could not remove all the test left "
+                        f"in its directory, which the tests after it share "
+                        f"the room of")
     elif word == "UNKNOWN":
         run["unknown"].append(rest)
     elif word == "END":
@@ -629,6 +634,9 @@ def _fixtures():
         ("a CUT line outside a test",
          swap("@posixrun START a\n", "@posixrun CUT\n@posixrun START a\n"),
          False, names, "a CUT line outside a test"),
+        ("a test whose files the guest could not remove",
+         swap("@posixrun START b\n", "@posixrun LEFT a\n@posixrun START b\n"),
+         False, names, "a: the guest could not remove all the test left"),
         ("a typed name that is no test, as the suite says",
          swap("@posixrun END", "@posixrun UNKNOWN zz\n@posixrun END"), False,
          names, None, {"unknown": ["zz"]}),
@@ -846,6 +854,12 @@ def _no_cut_rule(suite, selected, text, timed_out):
     return judge(dict(suite, cut=[]), selected, text, timed_out)
 
 
+def _no_left_rule(suite, selected, text, timed_out):
+    """A judge that does not look for the LEFT lines."""
+    text = re.sub(r"^@posixrun LEFT .*\n", "", text, flags=re.M)
+    return judge(suite, selected, text, timed_out)
+
+
 def _no_unknown_rule(suite, selected, text, timed_out):
     """A judge that lets any UNKNOWN line pass and wants none."""
     text = re.sub(r"^@posixrun UNKNOWN .*\n", "", text, flags=re.M)
@@ -857,7 +871,7 @@ def check_judge_red(scratch):
     for broken in (_lenient, _no_end_count, _no_newly_passing, _crash_forgiven,
                    _any_failure_explained, _any_end, _error_is_failure,
                    _any_line, _no_errors_rule, _no_cut_rule,
-                   _no_unknown_rule):
+                   _no_left_rule, _no_unknown_rule):
         try:
             check_judge(scratch, broken)
         except SuiteError:
