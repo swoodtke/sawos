@@ -143,13 +143,14 @@ func top(i: Int) unsafe -> UInt {
 
 /// Words one thread stores and the other reads: a first child's pattern,
 /// a count of arrivals, a growth's round and its acknowledgement, and a
-/// remap round's two marks.
+/// remap round's three marks.
 static SCRATCH: Atomic<Int>
 static ARRIVED: Atomic<Int>
 static PUBLISHED: Atomic<Int>
 static ACKED: Atomic<Int>
 static FLAG: Atomic<Int>
 static DONE: Atomic<Int>
+static TRIED: Atomic<Int>
 
 /// The section round's and the lock round's counts.
 static B_ROUNDS: Atomic<Int>
@@ -1072,8 +1073,9 @@ func touch_rounds(base: UInt) unsafe sync -> UInt {
 
 /// `remap`: map an allocation, then unmap the row on core 0 while the
 /// sibling on core 1 maps the same allocation again, which lands at the same
-/// address once the first row has left the record. The unmap answers `Ok`,
-/// and the new row stays mapped: both threads write and read it after.
+/// address once the first row has left the record. The sibling has tried at
+/// least once, and goes on trying, when the unmap is called. The unmap answers
+/// `Ok`, and the new row stays mapped: both threads write and read it after.
 func remap(set: &var BootSet) unsafe -> Result<Int, SosStatus> {
     let pool = take_pool(&var set, TAG_POOL)
     let mem = try pool.allocate(len: try step_for(&pool))
@@ -1086,6 +1088,8 @@ func remap(set: &var BootSet) unsafe -> Result<Int, SosStatus> {
     while ARRIVED.load() == 0 {
     }
     FLAG.store(1)
+    while TRIED.load() == 0 {
+    }
     let r = answer(row.unmap())
     DONE.store(1)
     let order = try t.join()
@@ -1139,9 +1143,11 @@ func read_rounds(base: UInt) unsafe sync -> UInt {
     (first + second) as UInt
 }
 
-/// The sibling: say it runs, wait for the unmap to begin, and map the
-/// allocation until the map lands. Answers whether the unmap had answered
-/// when it did.
+/// The sibling: say it runs, wait for core 0's word, and map the allocation
+/// until the map lands at the first row's address. While the first row stands,
+/// a board whose addresses are its memory's refuses the map, and a board with
+/// pages gives it another address, from which it is unmapped again. Answers
+/// whether the unmap had answered when it landed.
 func map_again(base: UInt) sync -> UInt {
     map_rounds(base)
 }
@@ -1155,16 +1161,21 @@ func map_rounds(base: UInt) unsafe sync -> UInt {
         let again = try sosmain.context().process().map(memory: &mem[0],
                                                         access: RW) catch {
             if error == SosStatus.NoResource {
+                TRIED.store(1)
                 continue
             }
             panic("SOS coreacross: the second map was refused: {}", error)
         }
         let order = DONE.load() as UInt
+        TRIED.store(1)
         let at = try again.base() catch {
             panic("SOS coreacross: the second row's base: {}", error)
         }
         if at != base {
-            panic("SOS coreacross: the second row is at another address")
+            try again.unmap() catch {
+                panic("SOS coreacross: the early row's unmap: {}", error)
+            }
+            continue
         }
         UnsafeMemory<UInt32, Normal>(base + 4).write(0x1C1C)
         let _ = move again

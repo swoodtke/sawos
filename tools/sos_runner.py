@@ -9759,9 +9759,10 @@ TEST_CASES = [
     },
     {
         # A row unmapped on core 0 while the sibling on core 1 maps its
-        # memory again at the same address: the unmap answers `Ok`, and the
-        # new row stays mapped. Whether the map landed between the unmap's
-        # two passes is printed and not asserted.
+        # memory again and again until it lands at the same address: the unmap
+        # answers `Ok`, and the new row stays mapped. The sibling has tried
+        # once before the unmap is called. Whether the map landed between the
+        # unmap's two passes is printed and not asserted.
         "name": "core_unmap_remap",
         "arches": ["riscv32", "arm64"],
         "src": os.path.join(KERNEL_DIR, "main.saw"),
@@ -30825,6 +30826,24 @@ def _tmpfs_mutants(cases):
 TEST_CASES += _tmpfs_mutants(TEST_CASES)
 
 
+def _core_remap_mutant(cases):
+    """`core_unmap_remap` with a sibling that takes a map at another address
+    for the second row's. On a board with pages the first try, made before the
+    unmap is called, is always one."""
+    by = {c["name"]: c for c in cases}
+    return [dict(by["core_unmap_remap"], name="core_unmap_remap_mutant_early",
+                 arches=["arm64"], expect_red=True,
+                 red_by=["the second row is at another address"],
+                 mutate=[("package", "tests/corekit", "src/lib.saw",
+                          "            try again.unmap() catch {\n",
+                          '            panic("SOS coreacross: the second row '
+                          'is at another address")\n'
+                          "            try again.unmap() catch {\n")])]
+
+
+TEST_CASES += _core_remap_mutant(TEST_CASES)
+
+
 def _dczid_mutants(cases):
     """`dczid`'s check, held to a kernel with one slip (`native_mutate`, the
     HAL's `boot.S`), red when the case sees it, on the emulated core and under
@@ -42141,8 +42160,8 @@ def _check(case, arch, status, out, timed_out):
                            f"the calling function, {low:#x}..{high:#x} "
                            f"(got {out!r})")
     # A `sampler_pc_in` case holds every stall sampler line's `pc` to the
-    # address ranges of the function the process spins in and of what its
-    # loop calls, which the build read out of the process's ELF
+    # address ranges of the function the process spins in and of all it
+    # reaches, which the build read out of the process's ELF
     # (`_sampler_pc_range`).
     if case.get("sampler_range"):
         ranges = case["sampler_range"]
@@ -43125,11 +43144,9 @@ def _elf32_symbols(data, sections):
     return out
 
 
-def _elf32_function_range(path, name):
-    """The (start, end) of the sized function symbol `name` in the ELF32 at
-    `path`."""
-    with open(path, "rb") as f:
-        data = f.read()
+def _elf32_functions(data):
+    """An ELF32's sized function symbols: (name, start, end)."""
+    out = []
     sections = _elf32_sections(data)
     for _name, kind, _flags, offset, size, link, entsize in sections:
         if kind != 2:                           # SHT_SYMTAB
@@ -43138,9 +43155,21 @@ def _elf32_function_range(path, name):
         for at in range(offset, offset + size, entsize):
             st_name, value, length, info, _other, _shndx = \
                 struct.unpack_from("<IIIBBH", data, at)
-            found = data[strtab + st_name:data.index(b"\0", strtab + st_name)]
-            if found.decode() == name and info & 15 == 2 and length:
-                return value, value + length
+            if info & 15 == 2 and length:
+                name = data[strtab + st_name:data.index(b"\0",
+                                                        strtab + st_name)]
+                out.append((name.decode(), value, value + length))
+    return out
+
+
+def _elf32_function_range(path, name):
+    """The (start, end) of the sized function symbol `name` in the ELF32 at
+    `path`."""
+    with open(path, "rb") as f:
+        data = f.read()
+    for found, start, end in _elf32_functions(data):
+        if found == name:
+            return start, end
     raise ToolError(f"{path} has no sized function symbol {name}")
 
 
@@ -43169,33 +43198,135 @@ def _check_case_symbols(case, elf):
                             f"containing {text!r}: {', '.join(found)}")
 
 
-# The functions the sampler cases' spin loop calls to read its process's
-# interrupt count, as the ELF names them: the boot context, the memset of the
-# stats record and the stats syscall with its stub. (The failure paths end the
-# process and are not a place a line can come from.)
-SAMPLER_SPIN_CALLS = (
-    "saw sosmain.boot_at()",
-    "saw prologue sosmain.Context.boot_process() receiver shared",
-    "memset",
-    "sos_process_stats",
-    "sos_syscall3",
-)
+# Where a spin's call tree is not followed: the failure path, which ends the
+# process, so that no sampler line comes from it.
+SAMPLER_STOP = "__saw_fail"
+
+
+def _xtensa_calls(read, start, end, functions):
+    """The addresses among `functions` that the Xtensa code at `start`..`end`
+    calls or jumps to: by `call0`, by a `j` out of the function, or by a
+    literal that holds the address (`l32r`), which is how compiled code reaches
+    a function in flash. `read(at, n)` answers `n` bytes of the image."""
+    out, at = set(), start
+    while at < end:
+        first = read(at, 1)[0]
+        if first & 15 >= 8:                     # a two-byte instruction
+            at += 2
+            continue
+        word = int.from_bytes(read(at, 3), "little")
+        target = None
+        if first & 15 == 1:                     # l32r: words below here
+            literal = (at + 3 & ~3) + ((word >> 8) - 0x10000 << 2)
+            target = int.from_bytes(read(literal, 4), "little")
+        elif first & 0x3F in (5, 6):            # call0, j: a signed 18 bits
+            offset = (word >> 6) - (word >> 23 << 18)
+            target = ((at & ~3) + 4 + (offset << 2) if first & 0x3F == 5
+                      else at + 4 + offset)
+        if target in functions and target != start:
+            out.add(target)
+        at += 3
+    return out
+
+
+def _call_tree(read, functions, name, calls=_xtensa_calls):
+    """The names of the function `name` and of all it reaches, short of
+    `SAMPLER_STOP`. `functions` maps a start to its (name, end)."""
+    todo = [at for at, (known, _end) in functions.items() if known == name]
+    found = {}
+    while todo:
+        at = todo.pop()
+        known, end = functions[at]
+        if at in found or known == SAMPLER_STOP:
+            continue
+        found[at] = known
+        todo += calls(read, at, end, functions)
+    return found
+
+
+def _check_call_tree(calls=_xtensa_calls):
+    """Hold `_call_tree` to code of a few instructions that reaches a function
+    by each of the three ways, after an instruction of each length, and one
+    more behind the stop."""
+    image = {0x1000: "00200000",                # the literal: `by_literal`
+             0x1010: "0c00" "81fbff" "c00800" "450200" "0df0",
+             0x1040: "060700" "c50300",         # j `by_jump`; call0 the stop
+             0x1060: "0df0",
+             0x1080: "450700",                  # call0 `behind`
+             0x10A0: "0df0",
+             0x2000: "0df0"}
+    functions = {0x1010: ("spin", 0x101D), 0x1040: ("by_call", 0x1046),
+                 0x1060: ("by_jump", 0x1062), 0x1080: (SAMPLER_STOP, 0x1083),
+                 0x10A0: ("behind", 0x10A2), 0x2000: ("by_literal", 0x2002)}
+
+    def read(at, n):
+        for base, text in image.items():
+            code = bytes.fromhex(text)
+            if base <= at and at + n <= base + len(code):
+                return code[at - base:at - base + n]
+        return bytes(n)
+    found = sorted(_call_tree(read, functions, "spin", calls).values())
+    want = ["by_call", "by_jump", "by_literal", "spin"]
+    if found != want:
+        raise ToolError(f"the call tree of the check's code is {found}, "
+                        f"not {want}")
+
+
+def _check_call_tree_red():
+    """`_check_call_tree`'s red cases: a reader of the code that takes no
+    literal for a call, and one that takes every instruction for three
+    bytes."""
+    def no_literal(read, start, end, functions):
+        return {at for at in _xtensa_calls(read, start, end, functions)
+                if at != 0x2000}
+
+    def all_three(read, start, end, functions):
+        def long(at, n):
+            code = read(at, n)
+            return bytes([code[0] & 0xF7]) + code[1:] if n == 1 else code
+        return _xtensa_calls(long, start, end, functions)
+    for broken in (no_literal, all_three):
+        try:
+            _check_call_tree(broken)
+        except ToolError:
+            continue
+        raise ToolError(f"_check_call_tree passed {broken.__name__}")
 
 
 def _sampler_pc_range(case, elf):
     """The address ranges of the function a `sampler_pc_in` case spins in and
-    of each function its loop calls (`SAMPLER_SPIN_CALLS`), read from the ELF
-    of the package it names, which the image builder wrote beside the image's
-    own. The spin looks at its process's interrupt count between bursts, and
-    a tick that came due in that call is taken at the first instruction after
-    it, so the spin's whole call tree is where a line's `pc` may lie."""
-    package, function = case["sampler_pc_in"]
+    of every function it reaches, read from the ELF of the package it names,
+    which the image builder wrote beside the image's own. The spin makes calls
+    between its bursts, and a tick that came due in one is taken at the first
+    instruction after it, so the spin's whole call tree is where a line's `pc`
+    may lie. The case names one function that the tree must hold, the deepest
+    of its calls, so that a tree read short is the build's error."""
+    package, function, deepest = case["sampler_pc_in"]
     found = glob.glob(os.path.join(os.path.dirname(elf), "*", f"{package}.elf"))
     if len(found) != 1:
         raise ToolError(f"{case['name']}: expected one {package}.elf beside "
                         f"{elf}, found {found}")
-    return [_elf32_function_range(found[0], name)
-            for name in (function,) + SAMPLER_SPIN_CALLS]
+    with open(found[0], "rb") as f:
+        data = f.read()
+    phoff, = struct.unpack_from("<I", data, 28)
+    phentsize, phnum = struct.unpack_from("<HH", data, 42)
+    segments = [struct.unpack_from("<5I", data, phoff + phentsize * i)
+                for i in range(phnum)]
+
+    def read(at, n):
+        for kind, offset, vaddr, _paddr, filesz in segments:
+            if kind == 1 and vaddr <= at and at + n <= vaddr + filesz:
+                return data[offset + at - vaddr:offset + at - vaddr + n]
+        return bytes(n)
+    functions = {low: (name, high)
+                 for name, low, high in _elf32_functions(data)}
+    tree = _call_tree(read, functions, function)
+    for name in (function, deepest):
+        if name not in tree.values():
+            raise ToolError(f"{case['name']}: the calls of {function} in "
+                            f"{found[0]} do not reach {name}: "
+                            f"{sorted(tree.values())}")
+    return [(low, functions[low][1]) for low in sorted(tree)]
 
 
 def _elf_function_range(path, name):
@@ -50700,7 +50831,8 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             "src": os.path.join(KERNEL_DIR, "main.saw"),
             "image_file": {arch["name"]: "sampler_spin_s3.toml"},
             "prof": "sampler",
-            "sampler_pc_in": ("sampler-spin", "sampler_spin_here"),
+            "sampler_pc_in": ("sampler-spin", "sampler_spin_here",
+                              "sos_syscall3"),
             "symbols_present": ["kcore.sampler.WINDOW_TICKS"],
             "expect_out": ["{banner}", "SOS sampler: spin begins",
                            "SOS: sampler thread=",
@@ -50719,7 +50851,8 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             "src": os.path.join(KERNEL_DIR, "main.saw"),
             "image_file": {arch["name"]: "sampler_spin_shared_s3.toml"},
             "prof": "sampler",
-            "sampler_pc_in": ("sampler-shared", "sampler_shared_here"),
+            "sampler_pc_in": ("sampler-shared", "sampler_shared_here",
+                              "sos_syscall1"),
             "expect_out": ["{banner}", "SOS sampler: spin begins",
                            "SOS: sampler thread=",
                            " section=none ticks=",
@@ -50732,7 +50865,8 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             "src": os.path.join(KERNEL_DIR, "main.saw"),
             "image_file": {arch["name"]: "sampler_spin_section_s3.toml"},
             "prof": "sampler",
-            "sampler_pc_in": ("sampler-section", "sampler_section_here"),
+            "sampler_pc_in": ("sampler-section", "sampler_section_here",
+                              "sos_syscall3"),
             "expect_out": ["{banner}", "SOS sampler: spin begins",
                            "SOS: sampler thread=",
                            " section=held ticks=",
@@ -55685,6 +55819,8 @@ def main():
                     _check_freshness_judge()
                     _check_kernel_entries()
                     _check_kernel_entries_red()
+                    _check_call_tree()
+                    _check_call_tree_red()
                     _check_arch_regions()
                     _check_command_profile()
                     _lap("wipe and seed checks")
