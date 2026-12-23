@@ -1,0 +1,61 @@
+// The reads and polls a server's own process holds, tried again in the order
+// they came. An entry's index is its obligation's number, which the port gives
+// out lowest first, so a request that came later may lie before one that came
+// earlier, and the table says who is first by arrival alone. What is let go on
+// the way changes nothing for the others, and what the core holds for itself is
+// never offered.
+
+import nscore.{HeldKind, HeldReq, Ob, Source}
+import nscore.areas.{Incoming}
+import nscore.harness.{check}
+import nscore.held.{Held}
+import nscore.port.{AreaMeta}
+import nsproto.{AREAS, Frame}
+
+/// Holds a request of `kind` under obligation `ob`.
+func hold(held: &var Held, ob: Int, kind: HeldKind) {
+    let inc = Incoming(ob: Ob(id: ob), source: Source.Ns, frame: Frame.zeroed(0),
+                       pid: (100 + ob) as UInt32, forwarded: false,
+                       areas: [AreaMeta.none(); AREAS], carried: None)
+    check(held.hold(&HeldReq.of(kind, (100 + ob) as UInt32, &inc)).is_ok(), "{ob} is held")
+}
+
+/// The entries offered, from the first on, each let go when it is `freed`.
+func offered(held: &var Held, freed: Int) -> Vector<Int> {
+    var out = Vector<Int>()
+    var from: UInt64 = 0
+    while {
+        let i = held.next_own(from)
+        if i < 0 { break }
+        from = held.items[i].seq + 1
+        try! out.push(i)
+        if i == freed { held.free(i) }
+    }
+    move out
+}
+
+func same(got: &Vector<Int>, want: &[Int]) -> Bool {
+    if got.len() != want.len() { return false }
+    for i in 0..want.len() {
+        if got[i] != want[i] { return false }
+    }
+    true
+}
+
+func main() {
+    var held = try! Held.new(32)
+    check(held.next_own(0) < 0, "an empty table offers nothing")
+    // Neither rising nor falling, so no order of the entries is the arrivals'.
+    hold(&var held, 5, HeldKind.Read)
+    hold(&var held, 1, HeldKind.Single)
+    hold(&var held, 9, HeldKind.Poll)
+    hold(&var held, 2, HeldKind.Read)
+    hold(&var held, 0, HeldKind.Lookup)
+    hold(&var held, 7, HeldKind.Read)
+    check(same(&offered(&var held, 2), &[5, 9, 2, 7]), "in the order they came")
+    check(same(&offered(&var held, 5), &[5, 9, 7]), "without the one that was let go")
+    // Its number is given out again: the request that has it now came last.
+    hold(&var held, 2, HeldKind.Poll)
+    hold(&var held, 5, HeldKind.Read)
+    check(same(&offered(&var held, 32), &[9, 7, 2, 5]), "a number used again is a new arrival")
+}

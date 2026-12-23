@@ -8,12 +8,17 @@
 //!
 //! # The tables
 //!
-//! An obligation is kept in a table under the number the core knows it by
-//! (`Ob`) until the core answers it or forwards it. A connection the core
-//! makes for a description is a `Conn`, its server end given to the server's
-//! Waiter under `conn_key + id` and its client end kept until the reply that
-//! hands it over. A `Link` is the client end of another server's namespace
-//! connection, which a `Mount` carried to this server.
+//! Each is as long as the server's image makes it (`rows`), and allocated at
+//! the start.
+//!
+//! An obligation is kept under the number the core knows it by (`Ob`) until
+//! the core answers it or forwards it. There is a number for each request the
+//! core may hold and for the one being served, so there is always one for a
+//! request that arrives. A connection the core makes for a description is a
+//! `Conn`, its server end given to the server's Waiter under `conn_key + id`
+//! and its client end kept until the reply that hands it over; its number is
+//! the slot of the core's description. A `Link` is the client end of another
+//! server's namespace connection, which a `Mount` carried to this server.
 //!
 //! # Forwarding
 //!
@@ -31,15 +36,15 @@
 //! # Held requests
 //!
 //! A request the core holds (a lookup under a point not mounted yet) is
-//! attached to the Waiter for its claim's drop, under a key of its own that is
-//! never reused: `watch` attaches it and `by_key` finds it when the client
-//! has let go, so the core can forget it.
+//! attached to the Waiter for its claim's drop, under a key of its own past
+//! the connections', never reused: `watch` attaches it and `by_key` finds it
+//! when the client has let go, so the core can forget it.
 
 import sos.{AttachMode, MapAccess, Mapping, Memory, MemoryRight, PipeAreaInfo, PipeHandles,
             PipeInlet, PipeMsg, PipeRequest, Pool, SosStatus, Waiter, PIPE_BODY_BYTES,
-            PIPE_MSG_AREAS}
-import nscore.{Buf, AreaAccess, AreaDir, AreaEnd, AreaMeta, Chunk, Conn, Incoming, Link, Links, Ob,
-               Port, Source}
+            PIPE_MSG_AREAS, WaitResult}
+import nscore.{Buf, AreaAccess, AreaDir, AreaEnd, AreaMeta, Chunk, Conn, Incoming, Limits, Link,
+               Links, Ob, Port, Source}
 import nscore
 import nsproto
 import nsproto.{AREAS, Frame, NsErr, Reply}
@@ -47,14 +52,6 @@ import sosmain
 
 static_assert(nsproto.BODY_BYTES == PIPE_BODY_BYTES, "the wire's body is the kernel's")
 static_assert(AREAS == PIPE_MSG_AREAS, "the wire's areas are the kernel's")
-
-/// The obligations the table holds: the ones the core holds and the one being
-/// served, with some to spare.
-public static OB_SLOTS: Int = 40
-
-/// The connections the table holds: every description's, and the one a reply
-/// is carrying.
-public static CONN_SLOTS: Int = 16
 
 /// The images a server keeps: one `Memory` for each file asked for, as many
 /// files at once as this.
@@ -81,12 +78,14 @@ public struct SosPort {
     requests: Vector<PipeRequest?>,
     /// The inlet of each connection made, until its reply carries it.
     inlets: Vector<PipeInlet?>,
-    conn_used: [Bool; CONN_SLOTS],
+    conn_used: Vector<Bool>,
     /// The client end of each namespace connection forwarded over, by `Link`.
     links: Vector<PipeInlet?>,
     /// The key a held obligation's attachment answers under, by `Ob`, or 0.
-    keys: [UInt; OB_SLOTS],
-    next_key: UInt,
+    keys: Vector<UInt>,
+    /// The last key a held obligation was watched under, at first the one
+    /// before them all.
+    last_key: UInt,
     /// Which links the host holds, as `nscore.Links` decides it: one entry
     /// for each of `links` that holds an inlet.
     book: Links,
@@ -106,42 +105,39 @@ public struct SosPort {
 extension SosPort: NoCopy {}
 
 extension SosPort {
-    /// A port over `waiter`, whose connections' server ends it attaches under
-    /// `conn_key` and the next `CONN_SLOTS - 1` keys.
-    public static func new(waiter: Waiter, conn_key: UInt) -> SosPort {
-        var requests = Vector<PipeRequest?>()
-        var i = 0
-        while i < OB_SLOTS {
-            try! requests.push(None)
-            i = i + 1
+    /// A port over `waiter`, for a core of these `limits`. It attaches its
+    /// connections' server ends under `conn_key` and a key for each of the
+    /// others after it, and the requests it watches under keys past those.
+    public static func new(waiter: Waiter, conn_key: UInt,
+                           limits: &Limits) -> Result<SosPort, AllocError> {
+        var requests = try Vector<PipeRequest?>(capacity: limits.held + 1)
+        var keys = try Vector<UInt>(capacity: limits.held + 1)
+        for _i in 0..=limits.held {
+            try requests.push(None)
+            try keys.push(0)
         }
-        var inlets = Vector<PipeInlet?>()
-        i = 0
-        while i < CONN_SLOTS {
-            try! inlets.push(None)
-            i = i + 1
+        var inlets = try Vector<PipeInlet?>(capacity: limits.descs)
+        var conn_used = try Vector<Bool>(capacity: limits.descs)
+        for _i in 0..limits.descs {
+            try inlets.push(None)
+            try conn_used.push(false)
         }
-        var links = Vector<PipeInlet?>()
-        i = 0
-        while i < LINK_SLOTS {
-            try! links.push(None)
-            i = i + 1
+        var links = try Vector<PipeInlet?>(capacity: LINK_SLOTS)
+        for _i in 0..LINK_SLOTS { try links.push(None) }
+        var image_mem = try Vector<Memory?>(capacity: IMAGE_SLOTS)
+        var image_map = try Vector<Mapping?>(capacity: IMAGE_SLOTS)
+        for _i in 0..IMAGE_SLOTS {
+            try image_mem.push(None)
+            try image_map.push(None)
         }
-        var image_mem = Vector<Memory?>()
-        var image_map = Vector<Mapping?>()
-        i = 0
-        while i < IMAGE_SLOTS {
-            try! image_mem.push(None)
-            try! image_map.push(None)
-            i = i + 1
-        }
-        SosPort(waiter: move waiter, conn_key: conn_key, requests: move requests,
-                inlets: move inlets, conn_used: [false; CONN_SLOTS], links: move links,
-                keys: [0; OB_SLOTS], next_key: 0, book: Links.empty(), pool: None,
-                image_mem: move image_mem, image_map: move image_map,
-                image_file: [0; IMAGE_SLOTS], image_gen: [0; IMAGE_SLOTS],
-                image_seq: [0; IMAGE_SLOTS], image_used: [false; IMAGE_SLOTS],
-                image_next: 0)
+        return SosPort(waiter: move waiter, conn_key: conn_key, requests: move requests,
+                       inlets: move inlets, conn_used: move conn_used, links: move links,
+                       keys: move keys, last_key: conn_key + (limits.descs as UInt), book: Links.empty(),
+                       pool: None,
+                       image_mem: move image_mem, image_map: move image_map,
+                       image_file: [0; IMAGE_SLOTS], image_gen: [0; IMAGE_SLOTS],
+                       image_seq: [0; IMAGE_SLOTS], image_used: [false; IMAGE_SLOTS],
+                       image_next: 0)
     }
 
     /// Gives the port the pool its images are allocated from. Without one,
@@ -171,7 +167,7 @@ extension SosPort {
     /// Keeps `request` under a free number, or answers -1.
     func put_request(&var self, request: PipeRequest) -> Int {
         var i = 0
-        while i < OB_SLOTS {
+        while i < self.requests.len() {
             if self.requests[i].is_none() {
                 self.requests[i] = move request
                 return i
@@ -182,7 +178,7 @@ extension SosPort {
     }
 
     func live(&self, ob: Ob) -> Bool {
-        ob.id >= 0 && ob.id < OB_SLOTS && self.requests[ob.id].is_some()
+        ob.id >= 0 && ob.id < self.requests.len() && self.requests[ob.id].is_some()
     }
 
     /// Takes the obligation out: it is answered, forwarded or dropped by
@@ -193,12 +189,12 @@ extension SosPort {
         self.requests[ob.id].take()
     }
 
-    /// Attaches obligation `ob` to the Waiter for its claim's drop, under
-    /// `key_held` and a number of its own.
-    public func watch(&var self, ob: Ob, key_held: UInt) -> Result<Void, SosStatus> {
+    /// Attaches obligation `ob` to the Waiter for its claim's drop, under a key
+    /// of its own.
+    public func watch(&var self, ob: Ob) -> Result<Void, SosStatus> {
         if not self.live(ob) { return }
-        self.next_key = self.next_key + 1
-        let key = key_held + self.next_key
+        self.last_key = self.last_key + 1
+        let key = self.last_key
         try self.waiter.add(request: &self.requests[ob.id]!, key: key,
                             mode: AttachMode.OneShot)
         self.keys[ob.id] = key
@@ -209,7 +205,7 @@ extension SosPort {
     /// forwarded or dropped since.
     public func by_key(&self, key: UInt) -> Int {
         var i = 0
-        while i < OB_SLOTS {
+        while i < self.keys.len() {
             if self.keys[i] == key && self.requests[i].is_some() { return i }
             i = i + 1
         }
@@ -225,20 +221,9 @@ extension SosPort {
         }
     }
 
-    /// Drops obligation `ob`, which is unanswered: its client has let go, or
-    /// its description is gone. The watch of its claim is removed first,
-    /// since an attachment is a count of the obligation's own, and one left
-    /// on a dropped handle keeps the exchange from being abandoned: the
-    /// client's claim would never settle.
+    /// Drops obligation `ob`, unanswered, whose claim nothing watches: its
+    /// watch has fired and is spent, or could not be made.
     public func release(&var self, ob: Ob) {
-        self.unwatch(ob)
-        let _ = self.take_request(ob)
-    }
-
-    /// Drops obligation `ob` whose watch has fired: its claim was dropped, and
-    /// the one-shot attachment is spent, so there is none to remove (removing
-    /// a spent one is a fault).
-    public func release_abandoned(&var self, ob: Ob) {
         let _ = self.take_request(ob)
     }
 
@@ -258,10 +243,36 @@ extension SosPort {
 
     /// Which description connection `key` is, or -1 when it is none.
     public func conn_of(&self, key: UInt) -> Int {
-        if key >= self.conn_key && key < self.conn_key + (CONN_SLOTS as UInt) {
+        if key >= self.conn_key && key < self.conn_key + (self.conn_used.len() as UInt) {
             return (key - self.conn_key) as Int
         }
         -1
+    }
+
+    /// Whether `key` is one a held request is watched under.
+    public func is_watch(&self, key: UInt) -> Bool {
+        key > self.conn_key + (self.conn_used.len() as UInt)
+    }
+
+    /// The next delivery. One that hands over handles is refused while the
+    /// process's `Handle` row has no room for all of them: `QuotaExceeded` with
+    /// none left and `NoResource` with too few. Its message stays staged and
+    /// its connection's turn is over, so the wait is made again, after a yield:
+    /// what comes next may be the close or the death that frees one.
+    public func next(&self) -> Result<WaitResult, SosStatus> {
+        while {
+            let wake = try self.waiter.wait() catch {
+                match error {
+                    case NoResource -> {},
+                    case QuotaExceeded -> {},
+                    case _ -> { return error },
+                }
+                let me = try sosmain.context().process().thread_self() catch { continue }
+                let _ = me.yield_now()
+                continue
+            }
+            return move wake
+        }
     }
 }
 
@@ -376,19 +387,21 @@ extension SosPort: Port {
     func open_conn(&var self) -> Result<Conn, NsErr> {
         var id = -1
         var i = 0
-        while i < CONN_SLOTS && id < 0 {
+        while i < self.conn_used.len() && id < 0 {
             if not self.conn_used[i] { id = i }
             i = i + 1
         }
-        if id < 0 { return NsErr.EMFILE }
+        // The core asks its table first, so what is short here is the
+        // machine's, for everyone.
+        if id < 0 { return NsErr.ENFILE }
         let (inlet, outlet) = try sosmain.context().process().pipe_create() catch {
-            return NsErr.EMFILE
+            return NsErr.ENFILE
         }
         try self.waiter.give(outlet: move outlet, key: self.conn_key + (id as UInt),
                              mode: AttachMode.Persistent) catch {
             let (_, back) = move error
             let _ = move back
-            return NsErr.EMFILE
+            return NsErr.ENFILE
         }
         self.conn_used[id] = true
         self.inlets[id] = move inlet
@@ -396,7 +409,7 @@ extension SosPort: Port {
     }
 
     func close_conn(&var self, c: Conn) {
-        if c.id < 0 || c.id >= CONN_SLOTS || not self.conn_used[c.id] { return }
+        if c.id < 0 || c.id >= self.conn_used.len() || not self.conn_used[c.id] { return }
         self.conn_used[c.id] = false
         let _ = self.inlets[c.id].take()
         let _ = self.waiter.remove(self.conn_key + (c.id as UInt))
@@ -483,10 +496,8 @@ extension SosPort: Port {
 
 /// Copies the first `n` bytes of `from` to `at`.
 func copy_in(at: UInt, from: &Buf, n: Int) unsafe {
-    var i = 0
-    while i < n {
-        UnsafeMemory<UInt8, Normal>(at + (i as UInt)).write(from.bytes[i])
-        i = i + 1
+    borrow var into = (at as UnsafePointer<UInt8>)[0..n] {
+        nscore.copy_bytes(&var into, &from.bytes[0..n])
     }
 }
 
@@ -519,8 +530,8 @@ extension SosPort {
     /// the path's length before it trusts the skip. A message that carries an
     /// inlet is a `Mount`'s, and the inlet is handed back for the caller to
     /// keep as a link when the mount is made. `None` is a table with no room
-    /// for the obligation, which is dropped: the client's call answers
-    /// `PeerClosed`.
+    /// for the obligation, which the core's own table never leaves it: it is
+    /// dropped, and the client's call answers `PeerClosed`.
     public func admit(&var self, source: Source, m: PipeMsg,
                       request: PipeRequest) -> Admitted? {
         var msg = move m

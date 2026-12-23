@@ -1,0 +1,34 @@
+// As many files are locked at once as the table holds transfers: a lock is
+// what its transfers say, so no file waits for a lock to be free, and a file
+// whose transfer runs keeps it whatever is locked beside it.
+
+import nscore.{Conn, FileId, Limits, NsCore, Point, Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{check, send_begin, serve}
+import nscore.locks
+import nscore.notree.{NoTree}
+import nsproto.{FileKind, Request}
+
+static FILES: Int = 64
+
+func main() {
+    var none = NoTree.new()
+    var net = Net.sized(FILES + 8)
+    var core = try! NsCore.new(true, false, &Limits(descs: 2 * FILES, held: 2 * FILES))
+    for i in 0..FILES {
+        let slot = core.descs.add(Conn(id: i), 1, FileId(id: (i + 1) as UInt64), FileKind.Regular, 0,
+                                  Point.of(""))
+        let _ = send_begin(&var net, 0, slot, (100 + i) as UInt32, 0, false, 100)
+        serve(&var net, 0, &var core, &var none)
+        check(core.held.readers_running(FileId(id: (i + 1) as UInt64)) == 1, "a read of file {i} runs")
+    }
+    let w0 = core.descs.add(Conn(id: FILES), 1, FileId(id: 1), FileKind.Regular, 2, Point.of(""))
+    let w = net.call(0, Source.Desc(w0), &Request.write(4), 8, Lent.filled(4, 0x41), Lent.absent())
+    let other = core.descs.add(Conn(id: FILES + 1), 1, FileId(id: 99), FileKind.Regular, 0,
+                               Point.of(""))
+    let r = net.call(0, Source.Desc(other), &Request.read(4), 7, Lent.sink(4), Lent.absent())
+    serve(&var net, 0, &var core, &var none)
+    check(not net.answered(w), "a write waits for the read on its file")
+    check(core.held.readers_running(FileId(id: 1)) == 1, "which still holds its side")
+    check(net.answered(r), "and one more file is read at once")
+}

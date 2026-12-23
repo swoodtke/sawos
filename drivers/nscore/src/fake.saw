@@ -32,8 +32,12 @@ import nscore.port.{AreaAccess, AreaDir, AreaEnd, AreaMeta, Chunk, Conn, Link, O
 import nscore.tree.{Buf}
 import nsproto.{AREAS, AREA_BYTES, Frame, NsErr, Request}
 
-public static MAX_EXCH: Int = 40
+/// How many requests are in flight at once, unless a test asks for more.
+public static EXCHANGES: Int = 64
 public static MAX_SERVERS: Int = 4
+
+/// How many connections are open at once.
+public static MAX_CONNS: Int = 128
 public static INBOX: Int = 16
 
 /// How many images the fake keeps, and the most bytes of one: building a
@@ -124,7 +128,7 @@ public struct Exch {
 }
 
 public struct Net {
-    exch: [Exch; MAX_EXCH],
+    exch: Vector<Exch>,
     inbox: [Incoming; 64],
     head: [Int; MAX_SERVERS],
     count: [Int; MAX_SERVERS],
@@ -134,6 +138,8 @@ public struct Net {
     ended_count: Int,
     /// Server ops outside what was lent: each is a test failure.
     violations: Int,
+    /// The connections open, by number, and how many were ever made.
+    conn_used: [Bool; MAX_CONNS],
     conns_made: Int,
     conns_closed: Int,
     /// How many connections `open_conn` may still make; -1 for no limit.
@@ -154,8 +160,13 @@ public struct Net {
     image_drops: Int,
 }
 
+extension Net: NoCopy {}
+
 extension Net {
-    public static func new() -> Net {
+    public static func new() -> Net { Net.sized(EXCHANGES) }
+
+    /// A net with room for `exchanges` requests in flight.
+    public static func sized(exchanges: Int) -> Net {
         let blank_exch = Exch(used: false, pid: 0, areas: [Lent.absent(); AREAS], holder: -1,
                               answered: false, reply: Frame.zeroed(0), carried: -1,
                               carried2: -1, peer_closed: false, abandoned: false,
@@ -165,9 +176,12 @@ extension Net {
         let blank_inc = Incoming(ob: Ob(id: -1), source: Source.Ns, frame: Frame.zeroed(0),
                                  pid: 0, forwarded: false,
                                  areas: [AreaMeta.none(); AREAS], carried: None)
-        Net(exch: [blank_exch; MAX_EXCH], inbox: [blank_inc; 64], head: [0; MAX_SERVERS],
+        var exch = Vector<Exch>()
+        for _i in 0..exchanges { try! exch.push(blank_exch) }
+        Net(exch: move exch, inbox: [blank_inc; 64], head: [0; MAX_SERVERS],
             count: [0; MAX_SERVERS], dead: [false; MAX_SERVERS], ended: [0; 8],
-            ended_count: 0, violations: 0, conns_made: 0, conns_closed: 0,
+            ended_count: 0, violations: 0, conn_used: [false; MAX_CONNS], conns_made: 0,
+            conns_closed: 0,
             conn_room: -1, area_ops: 0, forwards: 0, len_queries: 0, copied: 0,
             images: [blank_img; MAX_IMAGES], image_seq: 0, image_builds: 0, image_mints: 0,
             image_drops: 0)
@@ -220,8 +234,8 @@ extension Net {
     func send(&var self, server: Int, source: Source, f: Frame, pid: UInt32, a0: Lent,
               a1: Lent, carried: Link?) -> Int {
         var e = 0
-        while e < MAX_EXCH && self.exch[e].used { e = e + 1 }
-        assert(e < MAX_EXCH, "the fake has no exchange free")
+        while e < self.exch.len() && self.exch[e].used { e = e + 1 }
+        assert(e < self.exch.len(), "the fake has no exchange free")
         self.exch[e].used = true
         self.exch[e].pid = pid
         self.exch[e].areas[0] = a0
@@ -275,7 +289,7 @@ extension Net {
     public func owed(&self, server: Int) -> Int {
         var n = 0
         var e = 0
-        while e < MAX_EXCH {
+        while e < self.exch.len() {
             if self.exch[e].used && self.exch[e].holder == server && not self.exch[e].answered {
                 n = n + 1
             }
@@ -368,7 +382,7 @@ extension Net {
         }
         self.count[server] = 0
         var e = 0
-        while e < MAX_EXCH {
+        while e < self.exch.len() {
             if self.exch[e].used && self.exch[e].holder == server && not self.exch[e].answered {
                 self.exch[e].peer_closed = true
             }
@@ -378,7 +392,7 @@ extension Net {
 
     /// The server's view of a request: whether it was answered or dropped.
     func live(&self, ob: Ob) -> Bool {
-        ob.id >= 0 && ob.id < MAX_EXCH && self.exch[ob.id].used
+        ob.id >= 0 && ob.id < self.exch.len() && self.exch[ob.id].used
     }
 
     /// Whether area ops on `ob` answer `Gone`: the claim dropped, or the
@@ -501,13 +515,22 @@ extension Net: Port {
     }
 
     func open_conn(&var self) -> Result<Conn, NsErr> {
-        if self.conn_room == 0 { return NsErr.EMFILE }
+        if self.conn_room == 0 { return NsErr.ENFILE }
+        var id = 0
+        while id < MAX_CONNS && self.conn_used[id] { id = id + 1 }
+        if id == MAX_CONNS { return NsErr.ENFILE }
         if self.conn_room > 0 { self.conn_room = self.conn_room - 1 }
+        self.conn_used[id] = true
         self.conns_made = self.conns_made + 1
-        return Conn(id: self.conns_made)
+        return Conn(id: id)
     }
 
     func close_conn(&var self, c: Conn) {
+        if c.id < 0 || c.id >= MAX_CONNS || not self.conn_used[c.id] {
+            self.violations = self.violations + 1
+            return
+        }
+        self.conn_used[c.id] = false
         self.conns_closed = self.conns_closed + 1
     }
 

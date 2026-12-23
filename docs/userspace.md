@@ -105,6 +105,21 @@ What each file server holds:
 - **devfs** has the right to draw random numbers, for `urandom`. `console` and
   `tty` are names for the first terminal, which it forwards to `ttyd`.
 
+**What one process may have of a server.** An open file takes a place in its
+server's table of descriptions, and a request the server cannot answer yet (a
+read of the terminal with no line typed, a write behind another's transfer)
+one in its table of held requests. Half of each table is kept for processes
+that have nothing in it, and of the other half a process may take a place while
+it holds fewer than are left, so one process alone stops at a quarter. An open
+past that is `EMFILE`, a held request `ENOMEM`, and an open when the whole table
+is taken `ENFILE`. The rule is `drivers/nscore/src/share.saw`.
+
+The tables are as long as the server's quota rows in the image make them:
+`pipes` for descriptions, and `attachments` for those and the held requests
+(`drivers/nsport/src/rows.saw`). A longer table needs a longer `handles` row and
+a larger `arena` too, and a server whose rows are too short to serve with says
+which one at its start and ends.
+
 ### The terminal and the console
 
 A UART driver is given its device's window and interrupt line, and knows bytes

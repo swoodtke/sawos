@@ -1,0 +1,103 @@
+// Who a request is for. What a server holds and what it opens is counted
+// against the process that asked: the one the kernel stamped on the message,
+// and for a request that was forwarded the one its forwarder names. A server
+// takes that name only on a connection nobody but its host can send on, and a
+// host always writes the name it knows itself, so a client cannot spend
+// another's share by naming it.
+
+import nscore.{Limits, Link, NsCore, Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{check, serve}
+import nscore.notree.{NoTree}
+import nscore.testfs.{TestFs}
+import nsproto.{NsErr, Request}
+
+func main() {
+    through_two_hosts()
+    a_name_nobody_vouches_for()
+    a_forged_name_on_the_way()
+    a_lookup_is_its_senders()
+}
+
+func core_of(hosted: Bool) -> NsCore {
+    try! NsCore.new(hosted, false, &Limits(descs: 16, held: 16))
+}
+
+/// `namespaced` (0), a host mounted on it (1) and a server mounted on that (2),
+/// as devfs and ttyd are.
+func through_two_hosts() {
+    var none = NoTree.new()
+    var net = Net.new()
+    var fs = TestFs.new()
+    var root = core_of(false)
+    var mid = core_of(true)
+    var leaf = core_of(true)
+    fs.add_file("/0", "x")
+    let dev = try! root.declare("/dev")
+    let term = try! mid.declare("/term")
+    net.call_mount(0, Source.Mount(dev), 40, Link(id: 1))
+    net.call_mount(1, Source.Mount(term), 41, Link(id: 2))
+    serve(&var net, 0, &var root, &var none)
+    serve(&var net, 1, &var mid, &var none)
+    let e = net.call(0, Source.Ns, &Request.open(0, 0), 9, Lent.text("/dev/term/0"), Lent.absent())
+    serve(&var net, 0, &var root, &var none)
+    serve(&var net, 1, &var mid, &var none)
+    serve(&var net, 2, &var leaf, &var fs)
+    check(net.status(e) == NsErr.Ok, "the open reaches the last server")
+    check(leaf.descs.of_client(9) == 1 && leaf.descs.count() == 1,
+          "and counts against the process that asked the first")
+}
+
+/// A message on a connection anyone holds: a carried obligation and a name.
+func a_name_nobody_vouches_for() {
+    var net = Net.new()
+    var fs = TestFs.new()
+    fs.add_file("/f", "x")
+    let req = Request.open(0, 0).for_client(9)
+    var open = core_of(false)
+    let e = net.call_forwarded(0, &req, 66, Lent.text("/f"), Lent.absent())
+    serve(&var net, 0, &var open, &var fs)
+    check(net.status(e) == NsErr.Ok && open.descs.of_client(66) == 1 && open.descs.of_client(9) == 0,
+          "a server anyone can send to counts the sender, whoever it names")
+    // And one that did not come as a forward is its sender's anywhere.
+    var hosted = core_of(true)
+    let d = net.call(1, Source.Ns, &req, 66, Lent.text("/f"), Lent.absent())
+    serve(&var net, 1, &var hosted, &var fs)
+    check(net.status(d) == NsErr.Ok && hosted.descs.of_client(66) == 1,
+          "and so does a mounted one for a request nobody forwarded")
+}
+
+/// A client that names another in a path op of its own, forwarded on.
+func a_forged_name_on_the_way() {
+    var none = NoTree.new()
+    var net = Net.new()
+    var fs = TestFs.new()
+    var root = core_of(false)
+    var leaf = core_of(true)
+    fs.add_file("/f", "x")
+    let tmp = try! root.declare("/tmp")
+    net.call_mount(0, Source.Mount(tmp), 40, Link(id: 1))
+    serve(&var net, 0, &var root, &var none)
+    let e = net.call(0, Source.Ns, &Request.open(0, 0).for_client(9), 66, Lent.text("/tmp/f"),
+                     Lent.absent())
+    serve(&var net, 0, &var root, &var none)
+    serve(&var net, 1, &var leaf, &var fs)
+    check(net.status(e) == NsErr.Ok && leaf.descs.of_client(66) == 1 && leaf.descs.of_client(9) == 0,
+          "a forwarder writes the client it knows over the one the request named")
+}
+
+/// A `Lookup` goes to the directory's own server, on a connection processes
+/// share: it is its sender's, whoever opened the directory.
+func a_lookup_is_its_senders() {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = core_of(true)
+    fs.add_file("/f", "x")
+    let e = net.call(0, Source.Ns, &Request.open(0, 0), 9, Lent.text("/"), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    let l = net.call(0, Source.Desc(net.carried(e)), &Request.lookup(0, 0), 10, Lent.text("f"),
+                     Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(net.status(l) == NsErr.Ok && core.descs.of_client(9) == 1 && core.descs.of_client(10) == 1,
+          "a lookup counts against the process that sent it")
+}

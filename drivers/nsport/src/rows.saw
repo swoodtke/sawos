@@ -1,0 +1,95 @@
+//! How long a namespace server's tables are, read from its quota rows.
+//!
+//! What a server can hold is what its image lets the kernel charge it for, so
+//! the rows are where a limit is stated and the tables follow from them:
+//!
+//!   - an open description is a connection the server makes: its `pipes`
+//!     row, less the connections of its own;
+//!   - a held request is watched, by an attachment: its `attachments` row, less
+//!     the attachments of its own and one for each description.
+//!
+//! A held request is a handle too, so the `handles` row must have room for
+//! every one of them, the request being served and a delivery in hand, beside
+//! the handles of its own. A row that leaves no room for one description, for
+//! the two requests every client is promised, or for those handles is an
+//! image's mistake that would show as a request refused much later, so the
+//! server says which row it is at its start and stops.
+
+import sos.{PIPE_MSG_HANDLES, QuotaKind, SosStatus}
+import nscore.{FIRST_HELD, Limits}
+import sosmain
+
+/// What of each row the server's own process takes, at its most.
+public struct Own {
+    /// Connections it makes for itself. A server that has no descriptions
+    /// (its tree is empty) says so with `NO_DESCS` in place of the count.
+    pipes: Int,
+    attachments: Int,
+    handles: Int,
+}
+
+/// `Own.pipes` of a server that opens nothing.
+public static NO_DESCS: Int = -1
+
+/// The handles a delivery mints: its obligation, and what its message
+/// carries.
+static DELIVERY_HANDLES: Int = 1 + PIPE_MSG_HANDLES
+
+/// Why a server's rows cannot hold what it is.
+public enum RowError {
+    /// The row is too short.
+    case Short(row: String, limit: Int, needs: Int),
+    /// The row cannot be read.
+    case Unreadable(row: String, status: SosStatus),
+}
+
+extension RowError: Printable {
+    func format(&self, into: &var StringBuilder) {
+        match self {
+            case Short(row, limit, needs) -> {
+                put(&var into, "the ")
+                put(&var into, row)
+                put(&var into, " row is ")
+                limit.format(into: &var into)
+                put(&var into, " and needs ")
+                needs.format(into: &var into)
+            },
+            case Unreadable(row, status) -> {
+                put(&var into, "the ")
+                put(&var into, row)
+                put(&var into, " row is unreadable: ")
+                status.format(into: &var into)
+            },
+        }
+    }
+}
+
+func put(into: &var StringBuilder, text: String) { try! into.append(text) }
+
+/// The length of each of this process's tables, or the row that is too short.
+public func limits(own: &Own) -> Result<Limits, RowError> {
+    var descs = 0
+    if own.pipes != NO_DESCS {
+        let pipes = try row_of(QuotaKind.Pipe, "pipes")
+        try at_least("pipes", pipes, own.pipes + 1)
+        descs = pipes - own.pipes
+    }
+    let attachments = try row_of(QuotaKind.Attachment, "attachments")
+    try at_least("attachments", attachments, own.attachments + descs + FIRST_HELD)
+    let held = attachments - own.attachments - descs
+    let handles = try row_of(QuotaKind.Handle, "handles")
+    try at_least("handles", handles, own.handles + held + 1 + DELIVERY_HANDLES)
+    return Limits(descs: descs, held: held)
+}
+
+func row_of(kind: QuotaKind, row: String) -> Result<Int, RowError> {
+    let r = try sosmain.context().process().quota_get(kind) catch {
+        return RowError.Unreadable(row, error)
+    }
+    return r.limit as Int
+}
+
+func at_least(row: String, limit: Int, needs: Int) -> Result<Void, RowError> {
+    if limit < needs { return RowError.Short(row, limit, needs) }
+    return
+}

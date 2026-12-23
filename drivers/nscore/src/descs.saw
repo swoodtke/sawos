@@ -8,16 +8,19 @@
 //! and, for a directory, its path relative to the server's root, which the
 //! covered-name check of a `Lookup` needs.
 //!
-//! The slot is the number the driver gives the core to say which description
-//! a request arrived on, and which one closed.
+//! The slot is the number of the description's connection (`Conn`), so the
+//! driver says which description a request arrived on, and which one closed,
+//! with no search. It is the port that numbers connections, from 0 and below
+//! the length of this table.
+//!
+//! A description counts against the client that opened it until it closes,
+//! whoever holds it by then.
 
 import nscore.mounts.{Point}
 import nscore.port.{Conn}
+import nscore.share.{FIRST_DESC, share}
 import nscore.tree.{FileId}
 import nsproto.{FileKind, NsErr, O_EXEC}
-
-/// How many descriptions a server keeps.
-public static MAX_DESCS: Int = 32
 
 /// `open` flags: the access mode is the low two bits, as on Linux.
 public static O_ACCMODE: UInt32 = 3
@@ -29,7 +32,8 @@ public static O_NONBLOCK: UInt32 = 0x800
 
 public struct Desc {
     used: Bool,
-    conn: Conn,
+    /// The client that opened it.
+    client: UInt32,
     file: FileId,
     kind: FileKind,
     readable: Bool,
@@ -44,74 +48,104 @@ public struct Desc {
 }
 
 public struct Descs {
-    items: [Desc; MAX_DESCS],
+    items: Vector<Desc>,
+    /// How many are open, and one past the last of them.
+    open: Int,
+    end: Int,
 }
 
-extension Descs {
-    public static func empty() -> Descs {
-        let blank = Desc(used: false, conn: Conn(id: -1), file: FileId(id: 0),
-                         kind: FileKind.Regular, readable: false, writable: false,
-                         append: false, nonblock: false, exec: false, offset: 0, dir: Point.of(""))
-        Descs(items: [blank; MAX_DESCS])
-    }
+extension Descs: NoCopy {}
 
-    /// Takes a slot for a description of `file`, opened with `flags`.
-    public func alloc(&var self, conn: Conn, file: FileId, kind: FileKind, flags: UInt32,
-                      dir: Point) -> Result<Int, NsErr> {
+extension Descs {
+    /// A table of `places`.
+    public static func new(places: Int) -> Result<Descs, AllocError> {
+        let blank = Desc(used: false, client: 0, file: FileId(id: 0), kind: FileKind.Regular,
+                         readable: false, writable: false, append: false, nonblock: false,
+                         exec: false, offset: 0, dir: Point.of(""))
+        var items = try Vector<Desc>(capacity: places)
         var i = 0
-        while i < MAX_DESCS {
-            if not self.items[i].used {
-                let acc = flags & O_ACCMODE
-                self.items[i].used = true
-                self.items[i].conn = conn
-                self.items[i].file = file
-                self.items[i].kind = kind
-                self.items[i].readable = acc != O_WRONLY
-                self.items[i].writable = acc == O_WRONLY || acc == O_RDWR
-                self.items[i].append = (flags & O_APPEND) != 0
-                self.items[i].nonblock = (flags & O_NONBLOCK) != 0
-                self.items[i].exec = (flags & O_EXEC) != 0
-                self.items[i].offset = 0
-                self.items[i].dir = dir
-                return i
-            }
+        while i < places {
+            try items.push(blank)
             i = i + 1
         }
-        return NsErr.EMFILE
+        return Descs(items: move items, open: 0, end: 0)
+    }
+
+    /// How many descriptions `client` opened that are open still.
+    public func of_client(&self, client: UInt32) -> Int {
+        var n = 0
+        var i = 0
+        while i < self.end {
+            if self.items[i].used && self.items[i].client == client { n = n + 1 }
+            i = i + 1
+        }
+        n
+    }
+
+    /// Whether the table has no place at all: a server that only forwards.
+    public func none(&self) -> Bool { self.items.len() == 0 }
+
+    /// Whether `client` may open one more: `EMFILE` when it has its share, and
+    /// `ENFILE` when the server has no room for anyone. A table with no place
+    /// is not full: what its server's tree does not hold is `ENOENT`, as it is
+    /// to a `Stat`, and an open of what it does hold is refused `ENFILE` once
+    /// it is found.
+    public func room(&self, client: UInt32) -> Result<Void, NsErr> {
+        if self.none() { return }
+        let places = self.items.len()
+        match share(places, places - self.open, self.of_client(client), FIRST_DESC) {
+            case Granted -> { return },
+            case ClientFull -> { return NsErr.EMFILE },
+            case TableFull -> { return NsErr.ENFILE },
+        }
+    }
+
+    /// Makes the description of `file` that `client` opened with `flags`, on
+    /// `conn`, whose number is its slot.
+    public func add(&var self, conn: Conn, client: UInt32, file: FileId, kind: FileKind,
+                    flags: UInt32, dir: Point) -> Int {
+        let i = conn.id
+        assert(i >= 0 && i < self.items.len() && not self.items[i].used,
+               "a description's connection is the port's, and new")
+        let acc = flags & O_ACCMODE
+        self.items[i] = Desc(used: true, client: client, file: file, kind: kind,
+                             readable: acc != O_WRONLY,
+                             writable: acc == O_WRONLY || acc == O_RDWR,
+                             append: (flags & O_APPEND) != 0,
+                             nonblock: (flags & O_NONBLOCK) != 0,
+                             exec: (flags & O_EXEC) != 0, offset: 0, dir: dir)
+        self.open = self.open + 1
+        if i >= self.end { self.end = i + 1 }
+        i
+    }
+
+    /// Lets the description in `slot` go.
+    public func free(&var self, slot: Int) {
+        if not self.live(slot) { return }
+        self.items[slot].used = false
+        self.open = self.open - 1
+        while self.end > 0 && not self.items[self.end - 1].used { self.end = self.end - 1 }
     }
 
     /// The slot of the description whose connection is `conn`, or -1.
     public func slot_of(&self, conn: Conn) -> Int {
-        var i = 0
-        while i < MAX_DESCS {
-            if self.items[i].used && self.items[i].conn == conn { return i }
-            i = i + 1
-        }
-        -1
+        if self.live(conn.id) { conn.id } else { -1 }
     }
 
     public func live(&self, slot: Int) -> Bool {
-        slot >= 0 && slot < MAX_DESCS && self.items[slot].used
+        slot >= 0 && slot < self.end && self.items[slot].used
     }
 
-    /// How many descriptions name `file`.
-    public func of_file(&self, file: FileId) -> Int {
-        var n = 0
+    /// Whether a description names `file`.
+    public func holds(&self, file: FileId) -> Bool {
         var i = 0
-        while i < MAX_DESCS {
-            if self.items[i].used && self.items[i].file == file { n = n + 1 }
+        while i < self.end {
+            if self.items[i].used && self.items[i].file == file { return true }
             i = i + 1
         }
-        n
+        false
     }
 
-    public func count(&self) -> Int {
-        var n = 0
-        var i = 0
-        while i < MAX_DESCS {
-            if self.items[i].used { n = n + 1 }
-            i = i + 1
-        }
-        n
-    }
+    /// How many descriptions are open.
+    public func count(&self) -> Int { self.open }
 }

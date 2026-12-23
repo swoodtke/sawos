@@ -414,11 +414,32 @@ func run(store: &var Store) -> UInt {
     serve(&var shell, &var store)
 }
 
+/// The next delivery. One that hands over handles is refused while the
+/// process's `Handle` row has no room for all of them: `QuotaExceeded` with none
+/// left and `NoResource` with too few. Its message stays staged and its
+/// connection's turn is over, so the wait is made again, after a yield, since
+/// what comes next may be what frees one.
+func next(waiter: &Waiter) -> Result<WaitResult, SosStatus> {
+    while {
+        let wake = try waiter.wait() catch {
+            match error {
+                case NoResource -> {},
+                case QuotaExceeded -> {},
+                case _ -> { return error },
+            }
+            let me = try sosmain.context().process().thread_self() catch { continue }
+            let _ = me.yield_now()
+            continue
+        }
+        return move wake
+    }
+}
+
 /// Every delivery, until the service has no client left and no pipe is open.
 func serve(s: &var Shell, store: &var Store) -> UInt {
     var service_gone = false
     while {
-        let wake = try s.port.waiter.wait() catch { return failed("wait", &error) }
+        let wake = try next(&s.port.waiter) catch { return failed("wait", &error) }
         let key = wake.key
         if key == KEY_SERVICE {
             if kind_of(&wake) == KIND_GONE {

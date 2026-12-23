@@ -1,0 +1,212 @@
+//! The requests a server holds for later, in one table.
+//!
+//! Whatever a server holds, it holds as an obligation it has not answered: a
+//! lookup under a point not mounted yet, a mounted server's second `Covers`, a
+//! request waiting for its file's lock, a transfer's `Begin`, a piece that
+//! waits with it, a terminal's read or poll. So there is one table, and an
+//! entry's index is its obligation's number (`Ob`): what is held for a
+//! request is found without a search, and no table inside the server can fill
+//! before the one the share rule watches.
+//!
+//! The table has one entry more than its places, because a port that has every
+//! place's obligation still takes the request being served, whose number may
+//! be any of them.
+//!
+//! An entry holds a whole message, and reading a field of `items[i]` copies the
+//! entry first. So a walk borrows each entry and reads it in place: what one
+//! client holds is walked for every request of every other.
+
+import nscore.areas.{Incoming, Source}
+import nscore.port.{AreaMeta, Ob}
+import nscore.share.{FIRST_HELD, Share, share}
+import nscore.tree.{FileId}
+import nsproto.{AREAS, Frame, NsErr}
+
+/// Why a request is held.
+public enum HeldKind {
+    /// A path op under a point not mounted yet. Its frame is the one it is
+    /// forwarded as.
+    case Lookup,
+    /// A mounted server's `Covers`, answered with the next name.
+    case Covers,
+    /// A request queued on its file's lock.
+    case Single,
+    /// A transfer's `Begin`, queued on its file's lock or, once `admitted`,
+    /// holding a side of it.
+    case Begin,
+    /// A piece that waits with its transfer.
+    case Piece,
+    /// A read or a poll the server's own process answers when it can.
+    case Read,
+    case Poll,
+}
+
+@synthesize
+extension HeldKind: Equatable {}
+
+public struct HeldReq {
+    used: Bool,
+    kind: HeldKind,
+    /// The client it is held for.
+    client: UInt32,
+    /// Arrival order.
+    seq: UInt64,
+    /// The description it arrived on, or -1.
+    desc: Int,
+    /// The mount a `Lookup` or a `Covers` waits on, or the transfer a
+    /// `Piece` belongs to.
+    on: Int,
+    /// What a `Single` or a `Begin` waits for: a side of `file`'s lock.
+    file: FileId,
+    exclusive: Bool,
+    /// A transfer's total, a `Covers`'s room, a read's bytes or a poll's
+    /// events.
+    amount: UInt64,
+    /// A read whose timer runs.
+    timed: Bool,
+    inc: Incoming,
+    /// A transfer: whether it holds its side, whether the client named its
+    /// start, its token, its range (fixed when it was admitted; until then
+    /// `start` is the client's) and what was moved.
+    admitted: Bool,
+    explicit: Bool,
+    token: UInt8,
+    start: UInt64,
+    len: UInt64,
+    placed: UInt64,
+}
+
+extension HeldReq {
+    /// A request of `client`'s, held for `kind`; the rest is the caller's to
+    /// fill in.
+    public static func of(kind: HeldKind, client: UInt32, inc: &Incoming) -> HeldReq {
+        HeldReq(used: true, kind: kind, client: client, seq: 0, desc: -1, on: -1,
+                file: FileId(id: 0), exclusive: false, amount: 0, timed: false, inc: inc,
+                admitted: false, explicit: false, token: 0, start: 0, len: 0, placed: 0)
+    }
+}
+
+public struct Held {
+    items: Vector<HeldReq>,
+    /// How many are held, and one past the last of them.
+    count: Int,
+    end: Int,
+    next_seq: UInt64,
+}
+
+extension Held: NoCopy {}
+
+extension Held {
+    /// A table of `places`.
+    public static func new(places: Int) -> Result<Held, AllocError> {
+        let inc = Incoming(ob: Ob(id: -1), source: Source.Ns, frame: Frame.zeroed(0), pid: 0,
+                           forwarded: false, areas: [AreaMeta.none(); AREAS], carried: None)
+        var blank = HeldReq.of(HeldKind.Single, 0, &inc)
+        blank.used = false
+        var items = try Vector<HeldReq>(capacity: places + 1)
+        var i = 0
+        while i <= places {
+            try items.push(blank)
+            i = i + 1
+        }
+        return Held(items: move items, count: 0, end: 0, next_seq: 0)
+    }
+
+    public func places(&self) -> Int { self.items.len() - 1 }
+
+    /// How many requests are held for `client`.
+    public func of_client(&self, client: UInt32) -> Int {
+        var n = 0
+        var i = 0
+        while i < self.end {
+            borrow let h = self.items[i] {
+                if h.used && h.client == client { n = n + 1 }
+            }
+            i = i + 1
+        }
+        n
+    }
+
+    /// Holds `r`, or refuses it when its client has its share: `ENOMEM`, and
+    /// nothing is kept.
+    public func hold(&var self, r: &HeldReq) -> Result<Void, NsErr> {
+        let i = r.inc.ob.id
+        assert(i >= 0 && i < self.items.len() && not self.used(i),
+               "a held request is the port's obligation, held once")
+        let places = self.places()
+        let asked = share(places, places - self.count, self.of_client(r.client), FIRST_HELD)
+        if asked != Share.Granted { return NsErr.ENOMEM }
+        self.items[i] = r
+        self.items[i].used = true
+        self.items[i].seq = self.next_seq
+        self.next_seq = self.next_seq + 1
+        self.count = self.count + 1
+        if i >= self.end { self.end = i + 1 }
+        return
+    }
+
+    /// Lets entry `i` go: its request is about to be answered, forwarded or
+    /// run, or its client is gone.
+    public func free(&var self, i: Int) {
+        if not self.used(i) { return }
+        self.items[i].used = false
+        self.count = self.count - 1
+        while self.end > 0 && not self.used(self.end - 1) { self.end = self.end - 1 }
+    }
+
+    /// Whether the request `ob` is held.
+    public func has(&self, ob: Ob) -> Bool {
+        ob.id >= 0 && ob.id < self.end && self.used(ob.id)
+    }
+
+    func used(&self, i: Int) -> Bool {
+        borrow let h = self.items[i] { h.used }
+    }
+
+    /// Whether entry `i` is held for `kind`.
+    public func is(&self, i: Int, kind: HeldKind) -> Bool {
+        borrow let h = self.items[i] { h.used && h.kind == kind }
+    }
+
+    /// Whether entry `i` is held for description `slot`.
+    public func of_desc(&self, i: Int, slot: Int) -> Bool {
+        borrow let h = self.items[i] { h.used && h.desc == slot }
+    }
+
+    /// The earliest request of `kind` that waits on `on`, or -1.
+    public func first_on(&self, kind: HeldKind, on: Int) -> Int {
+        var at = -1
+        var first: UInt64 = 0
+        var i = 0
+        while i < self.end {
+            borrow let h = self.items[i] {
+                if h.used && h.kind == kind && h.on == on && (at < 0 || h.seq < first) {
+                    at = i
+                    first = h.seq
+                }
+            }
+            i = i + 1
+        }
+        at
+    }
+
+    /// The earliest read or poll the server's own process holds that came at
+    /// `seq` or after it, or -1: how a process tries each again, in the order
+    /// they came, whatever is let go on the way.
+    public func next_own(&self, seq: UInt64) -> Int {
+        var at = -1
+        var first: UInt64 = 0
+        var i = 0
+        while i < self.end {
+            borrow let h = self.items[i] {
+                let own = h.used && (h.kind == HeldKind.Read || h.kind == HeldKind.Poll)
+                if own && h.seq >= seq && (at < 0 || h.seq < first) {
+                    at = i
+                    first = h.seq
+                }
+            }
+            i = i + 1
+        }
+        at
+    }
+}

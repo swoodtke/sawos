@@ -35,6 +35,24 @@
 //! namespace connection is refused, so a client that holds one cannot cover
 //! names. A server's `Lookup` of a covered name answers `EXDEV`.
 //!
+//! # What a server holds, and for whom
+//!
+//! Everything held for later is in one table (`held`) and every open
+//! description in another (`descs`), as long as the server's image makes
+//! them (`Limits`), and `share` says what a client may have of each. The
+//! client of a request is the process the kernel stamped on it, and of a
+//! forwarded one the process its forwarder names, which a server believes only
+//! when nobody but its host can send on its namespace connection (`hosted`).
+//!
+//! # Refusals come first
+//!
+//! An `Open` or a `Lookup` asks, in this order, for a place among the
+//! descriptions, for what the path names (`NsTree.find_open`, which changes
+//! nothing), for a connection, and only then has the tree make or empty the
+//! file, which cannot fail. So one that is refused left the tree as it was. A
+//! request that must wait asks for a place among the held ones before
+//! anything is kept for it.
+//!
 //! # Failure
 //!
 //! A copy that answers `AreaEnd.Gone` drops the request: the core stops, sets
@@ -58,9 +76,9 @@
 //!
 //! # A request, held and run
 //!
-//! A request the lock admits runs at once and releases its side when it has
-//! answered. One it does not admit is kept with its claim, in the file's
-//! queue, and runs when the lock admits it from the head of the queue
+//! A request the lock admits runs at once and has answered before anything
+//! else is looked at. One it does not admit is held with its claim, queued on
+//! its file, and runs when the lock admits it from the head of the queue
 //! (`drain`). Running a request is the same either way: its range is fixed
 //! when it starts, from the description's offset, an explicit offset, or the
 //! file's end for a write on an `O_APPEND` description, and the description's
@@ -81,34 +99,31 @@
 //!
 //! A transfer releases its side and its key at its last piece, at a piece
 //! that answers short, and when its client abandons it (`abandoned`); the
-//! bytes a dying writer placed stay.
+//! bytes a dying writer placed stay. What that admits is run by a loop and
+//! never from inside the transfer that ended, so the stack a server needs does
+//! not grow with the number of transfers queued on one file.
+//!
+//! An op that has a path or a request's bytes in its frame is never inlined
+//! (`@inline(never)`): the stack is then what the deepest op takes, and not
+//! what all of them do together.
 
 import nscore.aliases.{Aliases}
 import nscore.areas.{Fail, Incoming, Source, gather, lent_bytes, path_lent, read_path, scatter}
 import nscore.descs.{Descs, O_APPEND, O_NONBLOCK, O_TRUNC}
-import nscore.locks.{Locks, MAX_HELD_IO, MAX_PIECES, MAX_QUEUE, MAX_XFERS, QKind}
+import nscore.held.{Held, HeldKind, HeldReq}
+import nscore.locks
 import nscore.mounts.{Covered, MAX_MOUNTS, MountMatch, MountState, Mounts, POINT_MAX, Point}
 import nscore.path.{Path}
-import nscore.port.{AreaAccess, AreaDir, AreaMeta, Chunk, Ob, Port}
-import nscore.tree.{Buf, FileId, Found, NsTree}
-import nsproto.{AREAS, AREA_BYTES, DirRead, FileKind, Frame, MAX_INLINE_DATA, MAX_REPLY_INLINE,
+import nscore.port.{AreaAccess, AreaDir, Chunk, Conn, Ob, Port}
+import nscore.share.{Limits}
+import nscore.tree.{Buf, FileId, NsTree, Opening}
+import nsproto.{AREA_BYTES, DirRead, FileKind, MAX_INLINE_DATA, MAX_REPLY_INLINE,
                 NAME_MAX, NsErr, NsOp, OpClass, OpenedFile, PATH_MAX, PIECE_BYTES, Reply, Request}
 
-/// How many lookups are held, across every point not yet mounted.
-public static MAX_PATH_HELD: Int = 16
-
-/// A path op held under a point that is not mounted yet: the frame it will be
-/// forwarded as.
-public struct PathHold {
-    used: Bool,
-    mount: Int,
-    ob: Ob,
-    frame: Frame,
-    /// Arrival order.
-    seq: UInt64,
-}
-
 public struct NsCore {
+    /// Whether nobody but this server's host can send on its namespace
+    /// connection, so that the client a request there names is the client's.
+    hosted: Bool,
     /// Whether this server has a tree a mount covers: a `Mount` of a point
     /// that is not a directory of it is refused.
     tree_mounts: Bool,
@@ -117,27 +132,36 @@ public struct NsCore {
     /// The names of the tree that are another path.
     aliases: Aliases,
     descs: Descs,
-    locks: Locks,
-    holds: [PathHold; MAX_PATH_HELD],
-    hold_seq: UInt64,
+    held: Held,
     /// Requests dropped because a client's lend was over.
     dropped: Int,
     /// Requests refused with a status.
     refused: Int,
 }
 
+extension NsCore: NoCopy {}
+
 extension NsCore {
-    public static func new(tree_mounts: Bool) -> NsCore {
-        let blank_req = Request(op: NsOp.Fstat)
-        let blank_inc = Incoming(ob: Ob(id: -1), source: Source.Ns, frame: Frame.zeroed(0),
-                                 pid: 0, forwarded: false,
-                                 areas: [AreaMeta.none(); AREAS], carried: None)
-        NsCore(tree_mounts: tree_mounts, mounts: Mounts.empty(),
-               covered: Covered.empty(), aliases: Aliases.empty(), descs: Descs.empty(),
-               locks: Locks.empty(blank_inc, blank_req),
-               holds: [PathHold(used: false, mount: 0, ob: Ob(id: -1),
-                                frame: Frame.zeroed(0), seq: 0); MAX_PATH_HELD],
-               hold_seq: 0, dropped: 0, refused: 0)
+    /// A core whose tables are as long as `limits` says. The port it serves
+    /// through numbers a request from 0 up to `limits.held`, one number more
+    /// than are held, and a connection below `limits.descs`.
+    public static func new(hosted: Bool, tree_mounts: Bool,
+                           limits: &Limits) -> Result<NsCore, AllocError> {
+        let descs = try Descs.new(limits.descs)
+        let held = try Held.new(limits.held)
+        return NsCore(hosted: hosted, tree_mounts: tree_mounts, mounts: Mounts.empty(),
+                      covered: Covered.empty(), aliases: Aliases.empty(), descs: move descs,
+                      held: move held, dropped: 0, refused: 0)
+    }
+
+    /// Who `inc` is for: the process its forwarder names, where only this
+    /// server's host can have sent it, and otherwise the process the kernel
+    /// stamped on the message.
+    func client_of(&self, inc: &Incoming, req: &Request) -> UInt32 {
+        if self.hosted && inc.forwarded && inc.source == Source.Ns && req.names_client() {
+            return req.client
+        }
+        inc.pid
     }
 
     /// Declares a mount point of this server's table and answers its index,
@@ -222,6 +246,7 @@ extension NsCore {
     /// path `Stat` takes the shared side of the file's lock, an `Open` with
     /// `O_TRUNC` the exclusive side, and one the lock does not admit is held
     /// and runs again from here when it is.
+    @inline(never)
     func path_request<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T,
                                          inc: &Incoming, req: &Request, admitted: Bool) {
         // A rewritten path carries no skip: there is nothing it counts.
@@ -309,22 +334,29 @@ extension NsCore {
     func path_tail<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T,
                                       inc: &Incoming, req: &Request, a: &Path, b: &Path,
                                       admitted: Bool) {
+        let client = self.client_of(&inc, &req)
         let truncating = req.op == NsOp.Open && ((req.a as UInt32) & O_TRUNC) != 0
+        if req.op == NsOp.Open {
+            try self.descs.room(client) catch {
+                self.refuse(&var port, inc.ob, error)
+                return
+            }
+        }
         if not admitted && (truncating || req.op == NsOp.Stat) {
             if let there = tree.file_at(&a) {
-                if there.kind == FileKind.Regular {
-                    self.path_locked(&var port, &var tree, &inc, &req, &a, &b, there.file,
-                                     truncating)
+                if there.kind == FileKind.Regular &&
+                   not self.held.admit_arrival(there.file, truncating) {
+                    self.queue(&var port, &inc, client, -1, there.file, truncating)
                     return
                 }
             }
         }
         if req.op == NsOp.Open {
-            let f = try tree.open(&a, req.a as UInt32, req.b as UInt32) catch {
+            let o = try tree.find_open(&a, req.a as UInt32) catch {
                 self.refuse(&var port, inc.ob, error)
                 return
             }
-            self.finish_open(&var port, &var tree, &inc, &f, req.a as UInt32, &a)
+            self.finish_open(&var port, &var tree, &inc, client, &o, &req, &a, &a)
             return
         }
         let reply = try tree.path_op(&req, &a, &b) catch {
@@ -342,78 +374,52 @@ extension NsCore {
         }
     }
 
-    /// Runs a path op that takes a side of `file`'s lock, or holds it in the
-    /// file's queue.
-    func path_locked<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T,
-                                        inc: &Incoming, req: &Request, a: &Path,
-                                        b: &Path, file: FileId, exclusive: Bool) {
-        let g = self.locks.gate(file)
-        if g < 0 {
-            self.refuse(&var port, inc.ob, NsErr.EAGAIN)
-            return
-        }
-        if self.locks.admit_arrival(g, exclusive) {
-            self.locks.enter(g, exclusive)
-            self.path_tail(&var port, &var tree, &inc, &req, &a, &b, true)
-            self.locks.leave(g, exclusive)
-            self.drain(&var port, &var tree, file)
-            return
-        }
-        let h = self.locks.take_held()
-        if h < 0 {
-            self.refuse(&var port, inc.ob, NsErr.EAGAIN)
-            return
-        }
-        self.locks.held[h].desc = -1
-        self.locks.held[h].file = file
-        self.locks.held[h].inc = inc
-        self.locks.held[h].req = req
-        if not self.locks.push(file, exclusive, QKind.Single, h) {
-            self.locks.held[h].used = false
-            self.refuse(&var port, inc.ob, NsErr.EAGAIN)
-        }
+    /// Holds a request whose side of `file`'s lock is not free, in the file's
+    /// queue. `desc` is the description it arrived on, or -1.
+    func queue<P: Port>(&var self, port: &var P, inc: &Incoming, client: UInt32, desc: Int,
+                        file: FileId, exclusive: Bool) {
+        var h = HeldReq.of(HeldKind.Single, client, &inc)
+        h.desc = desc
+        h.file = file
+        h.exclusive = exclusive
+        try self.held.hold(&h) catch { self.refuse(&var port, inc.ob, error) }
     }
 
-    /// Makes the description for what an `Open` or `Lookup` found, and
-    /// answers with its connection.
+    /// Opens what an `Open` or a `Lookup` of `client`'s found, with a place
+    /// among the descriptions already granted: makes the connection, then has
+    /// the tree make or empty the file, and answers with the connection.
+    /// `path` is the one `o` was found by, and `full` the file's own. A server
+    /// that has no descriptions refuses here.
     func finish_open<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T,
-                                         inc: &Incoming, f: &Found, flags: UInt32,
-                                         path: &Path) {
+                                         inc: &Incoming, client: UInt32, o: &Opening,
+                                         req: &Request, path: &Path, full: &Path) {
+        if self.descs.none() {
+            self.refuse(&var port, inc.ob, NsErr.ENFILE)
+            return
+        }
         var dir = Point.of("")
-        if f.kind == FileKind.Directory {
-            if path.len > POINT_MAX {
-                self.not_opened(&var port, &var tree, f.file)
+        if o.found.kind == FileKind.Directory {
+            if full.len > POINT_MAX {
                 self.refuse(&var port, inc.ob, NsErr.ENAMETOOLONG)
                 return
             }
-            dir = Point.of_path(&path)
+            dir = Point.of_path(&full)
         }
         let conn = try port.open_conn() catch {
-            self.not_opened(&var port, &var tree, f.file)
             self.refuse(&var port, inc.ob, error)
             return
         }
-        let _slot = try self.descs.alloc(conn, f.file, f.kind, flags, dir) catch {
-            port.close_conn(conn)
-            self.not_opened(&var port, &var tree, f.file)
-            self.refuse(&var port, inc.ob, error)
-            return
-        }
+        let flags = req.a as UInt32
+        let f = tree.open(&o, &path, flags, req.b as UInt32)
+        self.descs.add(conn, client, f.file, f.kind, flags, dir)
         let r = Reply.opened(&OpenedFile(kind: f.kind, size: f.size))
         port.reply_with(inc.ob, &r, conn)
-    }
-
-    /// The tree opened `file` for a description that was never made: when no
-    /// other description holds it, the tree is told it is released, as it is
-    /// at the last close.
-    func not_opened<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T, file: FileId) {
-        self.release_file(&var port, &var tree, file)
     }
 
     /// `file` has no description left: the tree learns it, and a file that is
     /// gone loses its image.
     func release_file<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T, file: FileId) {
-        if self.descs.of_file(file) != 0 { return }
+        if self.descs.holds(file) { return }
         tree.released(file)
         self.drop_freed(&var port, &var tree)
         if tree.gone(file) { port.image_drop(file.id) }
@@ -440,6 +446,9 @@ extension NsCore {
             }
             next = req.with_inline(&bytes, n)
         }
+        // The kernel stamps the next message with this process.
+        let client = self.client_of(&inc, &req)
+        next = next.for_client(client)
         let state = self.mounts.items[m.index].state
         match state {
             case Mounted -> {
@@ -453,20 +462,10 @@ extension NsCore {
                 }
             },
             case Declared -> {
-                var i = 0
-                while i < MAX_PATH_HELD {
-                    if not self.holds[i].used {
-                        self.holds[i].used = true
-                        self.holds[i].mount = m.index
-                        self.holds[i].ob = inc.ob
-                        self.holds[i].frame = next.encode()
-                        self.holds[i].seq = self.hold_seq
-                        self.hold_seq = self.hold_seq + 1
-                        return
-                    }
-                    i = i + 1
-                }
-                self.refuse(&var port, inc.ob, NsErr.EAGAIN)
+                var h = HeldReq.of(HeldKind.Lookup, client, &inc)
+                h.on = m.index
+                h.inc.frame = next.encode()
+                try self.held.hold(&h) catch { self.refuse(&var port, inc.ob, error) }
             },
             case Dead -> self.refuse(&var port, inc.ob, NsErr.ENXIO),
         }
@@ -514,20 +513,13 @@ extension NsCore {
     func release_holds<P: Port>(&var self, port: &var P, point: Int) {
         let link = self.mounts.items[point].link
         while {
-            // Oldest first, by arrival number: a freed slot is taken by a
-            // later request.
-            var at = -1
-            var i = 0
-            while i < MAX_PATH_HELD {
-                if self.holds[i].used && self.holds[i].mount == point {
-                    if at < 0 || self.holds[i].seq < self.holds[at].seq { at = i }
-                }
-                i = i + 1
-            }
+            // Oldest first, by arrival number: an entry's index says nothing
+            // of when it came.
+            let at = self.held.first_on(HeldKind.Lookup, point)
             if at < 0 { return }
-            self.holds[at].used = false
-            let ob = self.holds[at].ob
-            let f = self.holds[at].frame
+            let ob = self.held.items[at].inc.ob
+            let f = self.held.items[at].inc.frame
+            self.held.free(at)
             try port.forward(ob, link, &f) catch {
                 self.mounts.items[point].state = MountState.Dead
                 self.refuse(&var port, ob, NsErr.ENXIO)
@@ -541,12 +533,13 @@ extension NsCore {
         let p = self.mounts.items[point].point
         var i = 0
         while i < MAX_MOUNTS {
-            if i != point && self.mounts.items[i].used && self.mounts.items[i].covers_ob >= 0 {
+            let at = self.held.first_on(HeldKind.Covers, i)
+            if i != point && at >= 0 {
                 let above = self.mounts.items[i].point
                 if p.below(&above) && p.len > above.len {
-                    let ob = Ob(id: self.mounts.items[i].covers_ob)
-                    let room = self.mounts.items[i].covers_room
-                    self.mounts.items[i].covers_ob = -1
+                    let ob = self.held.items[at].inc.ob
+                    let room = self.held.items[at].amount as Int
+                    self.held.free(at)
                     self.answer_cover(&var port, ob, room, above, p)
                 }
             }
@@ -556,6 +549,7 @@ extension NsCore {
 
     /// Answers a held `Covers` with one name: `p` relative to `above`, if it
     /// fits the area the request lent.
+    @inline(never)
     func answer_cover<P: Port>(&var self, port: &var P, ob: Ob, room: Int, above: Point,
                                p: Point) {
         var chunk = Chunk.empty()
@@ -571,6 +565,7 @@ extension NsCore {
         port.reply(ob, &Reply.count(n as UInt64))
     }
 
+    @inline(never)
     func covers_request<P: Port>(&var self, port: &var P, inc: &Incoming, point: Int) {
         // The room the request lent for its names, asked of a forwarded one.
         var room = 0
@@ -583,11 +578,13 @@ extension NsCore {
             room = inc.areas[0].len
         }
         if self.mounts.items[point].covers_sent {
-            if self.mounts.items[point].covers_ob >= 0 {
+            if self.held.first_on(HeldKind.Covers, point) >= 0 {
                 self.refuse(&var port, inc.ob, NsErr.EBUSY)
             } else {
-                self.mounts.items[point].covers_ob = inc.ob.id
-                self.mounts.items[point].covers_room = room
+                var h = HeldReq.of(HeldKind.Covers, inc.pid, &inc)
+                h.on = point
+                h.amount = room as UInt64
+                try self.held.hold(&h) catch { self.refuse(&var port, inc.ob, error) }
             }
             return
         }
@@ -636,17 +633,12 @@ extension NsCore {
     public func mount_gone<P: Port>(&var self, port: &var P, point: Int) {
         if point < 0 || point >= MAX_MOUNTS || not self.mounts.items[point].used { return }
         self.mounts.items[point].state = MountState.Dead
-        var i = 0
-        while i < MAX_PATH_HELD {
-            if self.holds[i].used && self.holds[i].mount == point {
-                self.holds[i].used = false
-                self.refuse(&var port, self.holds[i].ob, NsErr.ENXIO)
-            }
-            i = i + 1
-        }
-        if self.mounts.items[point].covers_ob >= 0 {
-            let ob = Ob(id: self.mounts.items[point].covers_ob)
-            self.mounts.items[point].covers_ob = -1
+        while {
+            var at = self.held.first_on(HeldKind.Lookup, point)
+            if at < 0 { at = self.held.first_on(HeldKind.Covers, point) }
+            if at < 0 { return }
+            let ob = self.held.items[at].inc.ob
+            self.held.free(at)
             self.refuse(&var port, ob, NsErr.ENXIO)
         }
     }
@@ -751,7 +743,7 @@ extension NsCore {
             },
             case _ -> {
                 let file = self.descs.items[slot].file
-                let running = self.locks.writer_running(file)
+                let running = self.held.writer_running(file)
                 let f = try tree.other(&req, file, running) catch {
                     self.refuse(&var port, inc.ob, error)
                     return
@@ -768,6 +760,7 @@ extension NsCore {
     /// of the file's lock and is never held: with a write running the tree
     /// answers `ETXTBSY`, and otherwise nothing is writing, so the bytes read
     /// here are the file's as of this request.
+    @inline(never)
     func do_image<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T,
                                      inc: &Incoming, slot: Int) {
         let d = self.descs.items[slot]
@@ -783,7 +776,7 @@ extension NsCore {
             self.refuse(&var port, inc.ob, NsErr.EINVAL)
             return
         }
-        let running = self.locks.writer_running(d.file)
+        let running = self.held.writer_running(d.file)
         let id = try tree.image(d.file, running) catch {
             self.refuse(&var port, inc.ob, error)
             return
@@ -828,6 +821,7 @@ extension NsCore {
     /// `O_TRUNC` lookup of a file that is there takes the exclusive side, as
     /// the path `Open` does, and one the lock does not admit is held and runs
     /// again from here when it is.
+    @inline(never)
     func do_lookup<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T,
                                       inc: &Incoming, req: &Request, slot: Int,
                                       admitted: Bool) {
@@ -838,6 +832,10 @@ extension NsCore {
         }
         if inc.areas[0].access != AreaAccess.Read {
             self.refuse(&var port, inc.ob, NsErr.EINVAL)
+            return
+        }
+        try self.descs.room(inc.pid) catch {
+            self.refuse(&var port, inc.ob, error)
             return
         }
         let n = inc.areas[0].len
@@ -880,49 +878,17 @@ extension NsCore {
         }
         if not admitted && ((req.a as UInt32) & O_TRUNC) != 0 {
             if let there = tree.file_at(&target) {
-                if there.kind == FileKind.Regular {
-                    self.lookup_locked(&var port, &var tree, &inc, &req, slot, there.file)
+                if there.kind == FileKind.Regular && not self.held.admit_arrival(there.file, true) {
+                    self.queue(&var port, &inc, inc.pid, slot, there.file, true)
                     return
                 }
             }
         }
-        let found = try tree.lookup(d.file, &name, req.a as UInt32, req.b as UInt32) catch {
+        let o = try tree.find_lookup(d.file, &name, req.a as UInt32) catch {
             self.refuse(&var port, inc.ob, error)
             return
         }
-        self.finish_open(&var port, &var tree, &inc, &found, req.a as UInt32, &target)
-    }
-
-    /// Runs an `O_TRUNC` lookup of `file` on the exclusive side of its lock,
-    /// or holds it in the file's queue.
-    func lookup_locked<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T,
-                                          inc: &Incoming, req: &Request, slot: Int,
-                                          file: FileId) {
-        let g = self.locks.gate(file)
-        if g < 0 {
-            self.refuse(&var port, inc.ob, NsErr.EAGAIN)
-            return
-        }
-        if self.locks.admit_arrival(g, true) {
-            self.locks.enter(g, true)
-            self.do_lookup(&var port, &var tree, &inc, &req, slot, true)
-            self.locks.leave(g, true)
-            self.drain(&var port, &var tree, file)
-            return
-        }
-        let h = self.locks.take_held()
-        if h < 0 {
-            self.refuse(&var port, inc.ob, NsErr.EAGAIN)
-            return
-        }
-        self.locks.held[h].desc = slot
-        self.locks.held[h].file = file
-        self.locks.held[h].inc = inc
-        self.locks.held[h].req = req
-        if not self.locks.push(file, true, QKind.Single, h) {
-            self.locks.held[h].used = false
-            self.refuse(&var port, inc.ob, NsErr.EAGAIN)
-        }
+        self.finish_open(&var port, &var tree, &inc, inc.pid, &o, &req, &name, &target)
     }
 
     // A request that takes one side of the lock.
@@ -959,35 +925,11 @@ extension NsCore {
             },
             case _ -> {},
         }
-        if d.kind != FileKind.Regular {
-            self.exec_single(&var port, &var tree, &inc, &req, slot)
+        if d.kind == FileKind.Regular && not self.held.admit_arrival(d.file, exclusive) {
+            self.queue(&var port, &inc, inc.pid, slot, d.file, exclusive)
             return
         }
-        let g = self.locks.gate(d.file)
-        if g < 0 {
-            self.refuse(&var port, inc.ob, NsErr.EAGAIN)
-            return
-        }
-        if self.locks.admit_arrival(g, exclusive) {
-            self.locks.enter(g, exclusive)
-            self.exec_single(&var port, &var tree, &inc, &req, slot)
-            self.locks.leave(g, exclusive)
-            self.drain(&var port, &var tree, d.file)
-            return
-        }
-        let h = self.locks.take_held()
-        if h < 0 {
-            self.refuse(&var port, inc.ob, NsErr.EAGAIN)
-            return
-        }
-        self.locks.held[h].desc = slot
-        self.locks.held[h].file = d.file
-        self.locks.held[h].inc = inc
-        self.locks.held[h].req = req
-        if not self.locks.push(d.file, exclusive, QKind.Single, h) {
-            self.locks.held[h].used = false
-            self.refuse(&var port, inc.ob, NsErr.EAGAIN)
-        }
+        self.exec_single(&var port, &var tree, &inc, &req, slot)
     }
 
     /// Runs one admitted single request and answers it.
@@ -1015,6 +957,7 @@ extension NsCore {
         }
     }
 
+    @inline(never)
     func exec_read<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T,
                                       inc: &Incoming, req: &Request, slot: Int) {
         let d = self.descs.items[slot]
@@ -1084,6 +1027,7 @@ extension NsCore {
         return len
     }
 
+    @inline(never)
     func exec_write<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T,
                                        inc: &Incoming, req: &Request, slot: Int) {
         let d = self.descs.items[slot]
@@ -1140,6 +1084,7 @@ extension NsCore {
 
     // Readdir.
 
+    @inline(never)
     func do_readdir<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T,
                                        inc: &Incoming, req: &Request, slot: Int) {
         let d = self.descs.items[slot]
@@ -1183,93 +1128,68 @@ extension NsCore {
             self.refuse(&var port, inc.ob, NsErr.EINVAL)
             return
         }
-        if self.locks.find_xfer(slot, inc.pid, req.token) >= 0 {
+        if self.held.find_xfer(slot, inc.pid, req.token) >= 0 {
             self.refuse(&var port, inc.ob, NsErr.EINVAL)
             return
         }
-        let x = self.locks.take_xfer()
-        if x < 0 {
-            self.refuse(&var port, inc.ob, NsErr.EAGAIN)
+        var h = HeldReq.of(HeldKind.Begin, inc.pid, &inc)
+        h.desc = slot
+        h.file = d.file
+        h.exclusive = write
+        h.token = req.token
+        h.amount = req.a
+        h.explicit = req.explicit_offset()
+        h.start = req.b
+        // Asked before it is in the queue itself.
+        let now = self.held.admit_arrival(d.file, write)
+        try self.held.hold(&h) catch {
+            self.refuse(&var port, inc.ob, error)
             return
         }
-        self.locks.xfers[x].desc = slot
-        self.locks.xfers[x].file = d.file
-        self.locks.xfers[x].pid = inc.pid
-        self.locks.xfers[x].token = req.token
-        self.locks.xfers[x].write = write
-        self.locks.xfers[x].total = req.a
-        self.locks.xfers[x].explicit = req.explicit_offset()
-        self.locks.xfers[x].begin_start = req.b
-        self.locks.xfers[x].ob = inc.ob
-        self.locks.xfers[x].admitted = false
-        self.locks.xfers[x].placed = 0
-        let g = self.locks.gate(d.file)
-        if g < 0 {
-            self.locks.xfers[x].used = false
-            self.refuse(&var port, inc.ob, NsErr.EAGAIN)
-            return
-        }
-        if self.locks.admit_arrival(g, write) {
-            let _started = self.admit_xfer(&var port, &var tree, g, x)
-            return
-        }
-        if not self.locks.push(d.file, write, QKind.Begin, x) {
-            self.locks.xfers[x].used = false
-            self.refuse(&var port, inc.ob, NsErr.EAGAIN)
-        }
+        if now { self.admit_xfer(&var port, &var tree, inc.ob.id) }
     }
 
-    /// Admits transfer `x` to gate `g`: takes its side, fixes its range, and
-    /// runs the pieces that arrived while it was queued.
-    func admit_xfer<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T, g: Int,
-                                       x: Int) -> Bool {
-        let write = self.locks.xfers[x].write
-        let d = self.descs.items[self.locks.xfers[x].desc]
+    /// Admits transfer `x`: it holds its side from here on, its range is fixed,
+    /// and the pieces that arrived while it was queued run. It may end with
+    /// them, which leaves its file's queue to the caller.
+    func admit_xfer<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T, x: Int) {
+        let t = self.held.items[x]
+        let d = self.descs.items[t.desc]
         let size = tree.size(d.file)
-        let total = self.locks.xfers[x].total
         var start = d.offset
-        if self.locks.xfers[x].explicit {
-            start = self.locks.xfers[x].begin_start
-        } else if write && d.append {
+        if t.explicit {
+            start = t.start
+        } else if t.exclusive && d.append {
             start = size
         }
         if start > OFFSET_LIMIT {
             // A range that starts past what an offset may be: the transfer
             // never begins.
-            let ob = self.locks.xfers[x].ob
-            self.locks.xfers[x].used = false
-            self.refuse(&var port, ob, NsErr.EFBIG)
-            return false
+            self.held.free(x)
+            self.refuse(&var port, t.inc.ob, NsErr.EFBIG)
+            return
         }
-        self.locks.enter(g, write)
-        self.locks.xfers[x].admitted = true
-        var len = total
-        if not write {
-            if size <= start { len = 0 } else { len = min64(total, size - start) }
+        var len = t.amount
+        if not t.exclusive {
+            if size <= start { len = 0 } else { len = min64(t.amount, size - start) }
         }
-        self.locks.xfers[x].start = start
-        self.locks.xfers[x].len = len
-        if not self.locks.xfers[x].explicit {
-            self.descs.items[self.locks.xfers[x].desc].offset = start + len
-        }
+        self.held.items[x].admitted = true
+        self.held.items[x].start = start
+        self.held.items[x].len = len
+        if not t.explicit { self.descs.items[t.desc].offset = start + len }
         // The pieces that waited with it, in the order they came.
+        var going = true
         while {
-            var at = -1
-            var i = 0
-            while i < MAX_PIECES {
-                if self.locks.pieces[i].used && self.locks.pieces[i].xfer == x {
-                    if at < 0 || self.locks.pieces[i].seq < self.locks.pieces[at].seq {
-                        at = i
-                    }
-                }
-                i = i + 1
+            let at = self.held.first_on(HeldKind.Piece, x)
+            if at < 0 { return }
+            let inc = self.held.items[at].inc
+            self.held.free(at)
+            let req = try checked_request(&inc) catch {
+                self.refuse(&var port, inc.ob, error)
+                continue
             }
-            if at < 0 { return true }
-            self.locks.pieces[at].used = false
-            let inc = self.locks.pieces[at].inc
-            let req = self.locks.pieces[at].req
-            if self.locks.xfers[x].used {
-                self.run_piece(&var port, &var tree, &inc, &req, x)
+            if going {
+                going = self.run_piece(&var port, &var tree, &inc, &req, x)
             } else {
                 // The transfer ended with an earlier piece.
                 self.refuse(&var port, inc.ob, NsErr.EINVAL)
@@ -1280,128 +1200,117 @@ extension NsCore {
     /// A `Read` or `Write` that carries a token: a piece of a transfer.
     func piece<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T, inc: &Incoming,
                                   req: &Request, slot: Int) {
-        let x = self.locks.find_xfer(slot, inc.pid, req.token)
+        let x = self.held.find_xfer(slot, inc.pid, req.token)
         if x < 0 {
             self.refuse(&var port, inc.ob, NsErr.EINVAL)
             return
         }
-        let write = req.op == NsOp.Write
-        if self.locks.xfers[x].write != write {
+        if self.held.items[x].exclusive != (req.op == NsOp.Write) {
             self.refuse(&var port, inc.ob, NsErr.EINVAL)
             return
         }
-        if self.locks.xfers[x].admitted {
-            self.run_piece(&var port, &var tree, &inc, &req, x)
+        if self.held.items[x].admitted {
+            let file = self.held.items[x].file
+            if not self.run_piece(&var port, &var tree, &inc, &req, x) {
+                self.drain(&var port, &var tree, file)
+            }
             return
         }
-        let p = self.locks.take_piece()
-        if p < 0 {
-            self.refuse(&var port, inc.ob, NsErr.EAGAIN)
-            return
-        }
-        self.locks.pieces[p].xfer = x
-        self.locks.pieces[p].inc = inc
-        self.locks.pieces[p].req = req
+        var h = HeldReq.of(HeldKind.Piece, inc.pid, &inc)
+        h.on = x
+        try self.held.hold(&h) catch { self.refuse(&var port, inc.ob, error) }
     }
 
-    /// Runs a piece of an admitted transfer and answers it; the transfer ends
-    /// at its last piece or at a short one.
+    /// Runs a piece of an admitted transfer and answers it, and answers whether
+    /// the transfer goes on: it ends at its last piece or at a short one.
+    @inline(never)
     func run_piece<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T, inc: &Incoming,
-                                      req: &Request, x: Int) {
-        let slot = self.locks.xfers[x].desc
-        let d = self.descs.items[slot]
+                                      req: &Request, x: Int) -> Bool {
+        let t = self.held.items[x]
+        let d = self.descs.items[t.desc]
         let want = req.a as Int
-        let placed = self.locks.xfers[x].placed
+        let placed = t.placed
         var buf = Buf.empty()
         var n = 0
-        if self.locks.xfers[x].write {
-            if placed + (want as UInt64) > self.locks.xfers[x].total {
+        if t.exclusive {
+            if placed + (want as UInt64) > t.amount {
                 self.refuse(&var port, inc.ob, NsErr.EINVAL)
-                return
+                return true
             }
             let len = try self.take_bytes(&var port, &inc, &req, &var buf) catch {
                 self.fail(&var port, inc.ob, error)
-                return
+                return true
             }
-            n = try tree.write(d.file, self.locks.xfers[x].start + placed, len, &buf) catch {
+            n = try tree.write(d.file, t.start + placed, len, &buf) catch {
                 self.refuse(&var port, inc.ob, error)
-                self.end_xfer(&var port, &var tree, x)
-                return
+                self.end_xfer(&var port, x)
+                return false
             }
         } else {
             // The range was fixed when the transfer was admitted.
-            let start = self.locks.xfers[x].start + placed
-            let left = self.locks.xfers[x].len - min64(placed, self.locks.xfers[x].len)
+            let start = t.start + placed
+            let left = t.len - min64(placed, t.len)
             let lent = lent_bytes(&inc.areas, AreaAccess.Write)
             if want > lent {
                 self.refuse(&var port, inc.ob, NsErr.EINVAL)
-                return
+                return true
             }
             n = want
             if left < (want as UInt64) { n = left as Int }
             n = tree.read(d.file, start, n, &var buf)
             try scatter(&var port, inc.ob, &inc.areas, n, &buf) catch {
                 self.drop(&var port, inc.ob)
-                return
+                return true
             }
         }
-        self.locks.xfers[x].placed = placed + (n as UInt64)
+        let moved = placed + (n as UInt64)
+        self.held.items[x].placed = moved
         port.reply(inc.ob, &Reply.count(n as UInt64))
-        if n < want || self.locks.xfers[x].placed >= self.locks.xfers[x].total {
-            self.end_xfer(&var port, &var tree, x)
+        if n < want || moved >= t.amount {
+            self.end_xfer(&var port, x)
+            return false
         }
+        true
     }
 
-    /// Ends transfer `x`: answers `Begin` with the count moved, releases its
-    /// side and its key, and admits what was queued behind it.
-    func end_xfer<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T, x: Int) {
-        let file = self.locks.xfers[x].file
-        let slot = self.locks.xfers[x].desc
-        if self.locks.xfers[x].write && not self.locks.xfers[x].explicit {
-            // An offset that moved by the whole total moves back to what was
-            // placed.
-            self.descs.items[slot].offset = (
-                self.locks.xfers[x].start + self.locks.xfers[x].placed)
-        }
-        let ob = self.locks.xfers[x].ob
-        let placed = self.locks.xfers[x].placed
-        let write = self.locks.xfers[x].write
-        let g = self.locks.gate(file)
-        self.locks.xfers[x].used = false
-        if g >= 0 { self.locks.leave(g, write) }
-        port.reply(ob, &Reply.count(placed))
-        self.drain(&var port, &var tree, file)
+    /// Ends transfer `x`: releases its side and its key, and answers `Begin`
+    /// with the count moved. What was queued behind it is the caller's to
+    /// admit (`drain`).
+    func end_xfer<P: Port>(&var self, port: &var P, x: Int) {
+        let t = self.held.items[x]
+        self.held.free(x)
+        self.put_back(&t)
+        port.reply(t.inc.ob, &Reply.count(t.placed))
+    }
+
+    /// The offset a write transfer moved by its whole total moves back to what
+    /// was placed.
+    func put_back(&var self, t: &HeldReq) {
+        if t.exclusive && not t.explicit { self.descs.items[t.desc].offset = t.start + t.placed }
     }
 
     /// Admits from the head of `file`'s queue while its side is free.
     func drain<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T, file: FileId) {
         while {
-            let q = self.locks.head(file)
-            if q < 0 { return }
-            let g = self.locks.gate(file)
-            if g < 0 { return }
-            let exclusive = self.locks.queue[q].exclusive
-            if not self.locks.admit_head(g, exclusive) { return }
-            let kind = self.locks.queue[q].kind
-            let idx = self.locks.queue[q].idx
-            self.locks.queue[q].used = false
-            if kind == QKind.Begin {
-                let started = self.admit_xfer(&var port, &var tree, g, idx)
-                if started && exclusive { return }
+            let h = self.held.head(file)
+            if h < 0 || not self.held.side_free(file, self.held.items[h].exclusive) { return }
+            if self.held.items[h].kind == HeldKind.Begin {
+                self.admit_xfer(&var port, &var tree, h)
+                continue
+            }
+            let inc = self.held.items[h].inc
+            let slot = self.held.items[h].desc
+            self.held.free(h)
+            let req = try checked_request(&inc) catch {
+                self.refuse(&var port, inc.ob, error)
+                continue
+            }
+            if slot < 0 {
+                self.path_request(&var port, &var tree, &inc, &req, true)
+            } else if req.op == NsOp.Lookup {
+                self.do_lookup(&var port, &var tree, &inc, &req, slot, true)
             } else {
-                let inc = self.locks.held[idx].inc
-                let req = self.locks.held[idx].req
-                let slot = self.locks.held[idx].desc
-                self.locks.held[idx].used = false
-                self.locks.enter(g, exclusive)
-                if slot < 0 {
-                    self.path_request(&var port, &var tree, &inc, &req, true)
-                } else if req.op == NsOp.Lookup {
-                    self.do_lookup(&var port, &var tree, &inc, &req, slot, true)
-                } else {
-                    self.exec_single(&var port, &var tree, &inc, &req, slot)
-                }
-                self.locks.leave(g, exclusive)
+                self.exec_single(&var port, &var tree, &inc, &req, slot)
             }
         }
     }
@@ -1412,119 +1321,35 @@ extension NsCore {
     /// A held request is forgotten, and a transfer is ended and releases its
     /// side.
     public func abandoned<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T, ob: Ob) {
-        var i = 0
-        while i < MAX_PATH_HELD {
-            if self.holds[i].used && self.holds[i].ob == ob { self.holds[i].used = false }
-            i = i + 1
-        }
-        var h = 0
-        while h < MAX_HELD_IO {
-            if self.locks.held[h].used && self.locks.held[h].inc.ob == ob {
-                let file = self.locks.held[h].file
-                self.locks.held[h].used = false
-                self.unqueue(QKind.Single, h)
-                // What was queued behind it may be admitted now.
-                self.drain(&var port, &var tree, file)
-            }
-            h = h + 1
-        }
-        var p = 0
-        while p < MAX_PIECES {
-            if self.locks.pieces[p].used && self.locks.pieces[p].inc.ob == ob {
-                self.locks.pieces[p].used = false
-            }
-            p = p + 1
-        }
-        var m = 0
-        while m < MAX_MOUNTS {
-            if self.mounts.items[m].used && self.mounts.items[m].covers_ob == ob.id {
-                self.mounts.items[m].covers_ob = -1
-            }
-            m = m + 1
-        }
-        var x = 0
-        while x < MAX_XFERS {
-            if self.locks.xfers[x].used && self.locks.xfers[x].ob == ob {
-                self.abandon_xfer(&var port, &var tree, x)
-            }
-            x = x + 1
+        if not self.held.has(ob) { return }
+        let t = self.held.items[ob.id]
+        self.let_go(&var port, ob.id)
+        // What was queued behind it may be admitted now.
+        if t.kind == HeldKind.Single || t.kind == HeldKind.Begin {
+            self.drain(&var port, &var tree, t.file)
         }
     }
 
-    /// Whether the core keeps request `ob` to answer later: a lookup held under
-    /// a point not mounted yet, the mount's held `Covers`, a request queued on
-    /// a file's lock, or a transfer's `Begin`. A driver watches such a request
-    /// for its claim's drop and reports it to `abandoned`.
-    public func is_held(&self, ob: Ob) -> Bool {
-        var i = 0
-        while i < MAX_PATH_HELD {
-            if self.holds[i].used && self.holds[i].ob == ob { return true }
-            i = i + 1
-        }
-        var m = 0
-        while m < MAX_MOUNTS {
-            if self.mounts.items[m].used && self.mounts.items[m].covers_ob == ob.id {
-                return true
-            }
-            m = m + 1
-        }
-        var h = 0
-        while h < MAX_HELD_IO {
-            if self.locks.held[h].used && self.locks.held[h].inc.ob == ob { return true }
-            h = h + 1
-        }
-        var p = 0
-        while p < MAX_PIECES {
-            if self.locks.pieces[p].used && self.locks.pieces[p].inc.ob == ob { return true }
-            p = p + 1
-        }
-        var x = 0
-        while x < MAX_XFERS {
-            if self.locks.xfers[x].used && self.locks.xfers[x].ob == ob { return true }
-            x = x + 1
-        }
-        false
-    }
+    /// Whether the core keeps request `ob` to answer later, in its table of
+    /// held requests. A driver watches such a request for its claim's drop and
+    /// reports it to `abandoned`.
+    public func is_held(&self, ob: Ob) -> Bool { self.held.has(ob) }
 
-    /// Takes the queue entry of a held request out.
-    func unqueue(&var self, kind: QKind, idx: Int) {
-        var q = 0
-        while q < MAX_QUEUE {
-            if self.locks.queue[q].used && self.locks.queue[q].kind == kind &&
-               self.locks.queue[q].idx == idx {
-                self.locks.queue[q].used = false
-            }
-            q = q + 1
+    /// Forgets held request `i`, which is the caller's to answer or to let go.
+    /// A transfer releases its side and its key, and the pieces that waited
+    /// with it name no transfer any more, `EINVAL`.
+    func let_go<P: Port>(&var self, port: &var P, i: Int) {
+        let t = self.held.items[i]
+        self.held.free(i)
+        if t.kind != HeldKind.Begin { return }
+        if t.admitted { self.put_back(&t) }
+        while {
+            let at = self.held.first_on(HeldKind.Piece, i)
+            if at < 0 { return }
+            let piece = self.held.items[at].inc.ob
+            self.held.free(at)
+            self.refuse(&var port, piece, NsErr.EINVAL)
         }
-    }
-
-    /// A transfer whose client is gone: its side and key are released, and
-    /// the pieces that waited with it name no transfer any more, `EINVAL`. Its
-    /// `Begin` is the caller's to let go.
-    func abandon_xfer<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T, x: Int) {
-        let file = self.locks.xfers[x].file
-        let write = self.locks.xfers[x].write
-        let slot = self.locks.xfers[x].desc
-        if self.locks.xfers[x].admitted {
-            let g = self.locks.gate(file)
-            if g >= 0 { self.locks.leave(g, write) }
-            if write && not self.locks.xfers[x].explicit {
-                self.descs.items[slot].offset = (
-                    self.locks.xfers[x].start + self.locks.xfers[x].placed)
-            }
-        } else {
-            self.unqueue(QKind.Begin, x)
-        }
-        var p = 0
-        while p < MAX_PIECES {
-            if self.locks.pieces[p].used && self.locks.pieces[p].xfer == x {
-                self.locks.pieces[p].used = false
-                self.refuse(&var port, self.locks.pieces[p].inc.ob, NsErr.EINVAL)
-            }
-            p = p + 1
-        }
-        self.locks.xfers[x].used = false
-        self.drain(&var port, &var tree, file)
     }
 
     /// The last inlet of description `slot` is gone: its transfers end, its
@@ -1533,29 +1358,19 @@ extension NsCore {
     public func desc_closed<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T,
                                                 slot: Int) {
         if not self.descs.live(slot) { return }
-        var x = 0
-        while x < MAX_XFERS {
-            if self.locks.xfers[x].used && self.locks.xfers[x].desc == slot {
-                self.drop(&var port, self.locks.xfers[x].ob)
-                self.abandon_xfer(&var port, &var tree, x)
+        var i = 0
+        while i < self.held.end {
+            if self.held.of_desc(i, slot) {
+                let t = self.held.items[i]
+                self.drop(&var port, t.inc.ob)
+                self.let_go(&var port, i)
+                self.drain(&var port, &var tree, t.file)
             }
-            x = x + 1
-        }
-        var h = 0
-        while h < MAX_HELD_IO {
-            if self.locks.held[h].used && self.locks.held[h].desc == slot {
-                let held_file = self.locks.held[h].file
-                self.locks.held[h].used = false
-                self.drop(&var port, self.locks.held[h].inc.ob)
-                self.unqueue(QKind.Single, h)
-                self.drain(&var port, &var tree, held_file)
-            }
-            h = h + 1
+            i = i + 1
         }
         let file = self.descs.items[slot].file
-        let conn = self.descs.items[slot].conn
-        self.descs.items[slot].used = false
-        port.close_conn(conn)
+        self.descs.free(slot)
+        port.close_conn(Conn(id: slot))
         self.release_file(&var port, &var tree, file)
     }
 }

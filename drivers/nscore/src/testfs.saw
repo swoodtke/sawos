@@ -9,7 +9,7 @@
 
 import nscore.mounts.{Point}
 import nscore.path.{Path}
-import nscore.tree.{Buf, DirChunk, FileId, Found, ImageId, NsTree}
+import nscore.tree.{Buf, DirChunk, FileId, Found, ImageId, NsTree, Opening}
 import nsproto.{FileKind, Frame, NsErr, NsOp, NsStat, NsStatfs, Reply, Request}
 
 public static MAX_NODES: Int = 6
@@ -34,6 +34,11 @@ public struct TestFs {
     last_b: Path,
     path_ops: Int,
     writes: Int,
+    /// The lowest and the highest stack address a write has run at.
+    low: UInt,
+    high: UInt,
+    /// Descriptions opened on a file.
+    opens: Int,
     released: Int,
     last_released: UInt64,
     /// The last generation given out.
@@ -48,7 +53,8 @@ extension TestFs {
         let blank = Node(used: false, path: Point.of(""), kind: FileKind.Regular, size: 0,
                          mode: 0x1A4, gen: 0, gone: false, data: [0; NODE_BYTES])
         TestFs(nodes: [blank; MAX_NODES], last_op: NsOp.Stat, last_a: Path.root(),
-               last_b: Path.root(), path_ops: 0, writes: 0, released: 0, last_released: 0, gens: 0)
+               last_b: Path.root(), path_ops: 0, writes: 0, low: UInt.max, high: 0,
+               opens: 0, released: 0, last_released: 0, gens: 0)
     }
 
     /// Adds a regular file holding `text`; its `FileId` is the answer.
@@ -99,6 +105,23 @@ extension TestFs {
         }
         assert(false, "the test tree is full")
         FileId(id: 0)
+    }
+
+    /// A free node, or -1.
+    func free_node(&self) -> Int {
+        var i = 0
+        while i < MAX_NODES {
+            if not self.nodes[i].used { return i }
+            i = i + 1
+        }
+        -1
+    }
+
+    /// The path of the name `name` in the directory `dir`.
+    func child_of(&self, dir: FileId, name: &Path) -> Path {
+        var p = Path.root()
+        if dir.id != 0 { p = Path.of_point(self.nodes[dir.id as Int - 1].path) }
+        Point.of_path(&p).child_path(&name)
     }
 
     /// The node at `path`, or -1.
@@ -158,30 +181,40 @@ extension TestFs: NsTree {
         self.found(i)
     }
 
-    func open(&var self, path: &Path, flags: UInt32, mode: UInt32) -> Result<Found, NsErr> {
+    func find_open(&self, path: &Path, flags: UInt32) -> Result<Opening, NsErr> {
         if path.is_root() {
-            return Found(file: FileId(id: 0), kind: FileKind.Directory, size: 0)
+            return Opening.of(Found(file: FileId(id: 0), kind: FileKind.Directory, size: 0))
         }
-        var i = self.find(&path)
-        if i < 0 {
-            if (flags & O_CREAT) == 0 { return NsErr.ENOENT }
-            let id = self.add_point(Point.of_path(&path), FileKind.Regular)
-            i = id.id as Int - 1
+        let i = self.find(&path)
+        if i >= 0 { return Opening.of(self.found(i)) }
+        if (flags & O_CREAT) == 0 { return NsErr.ENOENT }
+        let free = self.free_node()
+        if free < 0 { return NsErr.ENOSPC }
+        let made = Found(file: FileId(id: (free + 1) as UInt64), kind: FileKind.Regular, size: 0)
+        return Opening(found: made, creates: true, dir: FileId(id: 0), at: 0, len: 0, entry: free)
+    }
+
+    func find_lookup(&self, dir: FileId, name: &Path, flags: UInt32) -> Result<Opening, NsErr> {
+        var o = try self.find_open(&self.child_of(dir, &name), flags)
+        o.dir = dir
+        return o
+    }
+
+    func open(&var self, o: &Opening, path: &Path, flags: UInt32, mode: UInt32) -> Found {
+        if o.found.file.id == 0 { return o.found }
+        let i = o.found.file.id as Int - 1
+        if o.creates {
+            var full = path
+            if o.dir.id != 0 { full = self.child_of(o.dir, &path) }
+            let _ = self.add_point(Point.of_path(&full), FileKind.Regular)
             self.nodes[i].mode = mode
         }
         if (flags & O_TRUNC) != 0 {
             self.nodes[i].size = 0
             self.bump(i)
         }
-        return self.found(i)
-    }
-
-    func lookup(&var self, dir: FileId, name: &Path, flags: UInt32,
-                mode: UInt32) -> Result<Found, NsErr> {
-        var p = Path.root()
-        if dir.id != 0 { p = Path.of_point(self.nodes[dir.id as Int - 1].path) }
-        let child = Point.of_path(&p).child_path(&name)
-        return self.open(&child, flags, mode)
+        self.opens = self.opens + 1
+        self.found(i)
     }
 
     func path_op(&var self, req: &Request, a: &Path, b: &Path) -> Result<Frame, NsErr> {
@@ -228,6 +261,9 @@ extension TestFs: NsTree {
                from: &Buf) -> Result<Int, NsErr> {
         let i = file.id as Int - 1
         self.writes = self.writes + 1
+        let here = stack_here()
+        if here < self.low { self.low = here }
+        if here > self.high { self.high = here }
         if offset > (NODE_BYTES as UInt64) { return NsErr.ENOSPC }
         let at = offset as Int
         var n = len
@@ -365,4 +401,10 @@ extension TestFs {
                atime_sec: 0, atime_nsec: 0, mtime_sec: 0, mtime_nsec: 0, ctime_sec: 0,
                ctime_nsec: 0)
     }
+}
+
+/// An address in the frame of whoever calls it.
+func stack_here() unsafe -> UInt {
+    let mark: UInt = 0
+    ((&mark) as UnsafeConstPointer<UInt>) as UInt
 }

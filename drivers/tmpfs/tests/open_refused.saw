@@ -1,0 +1,212 @@
+// An `Open` and a `Lookup` that are refused, at each step in turn: their
+// client's share of the descriptions, the table with no room for anyone, what
+// the path names, the room to make a file, a place among the held requests for
+// one that must wait, and the connection. After each, the tree is what it was:
+// no file made, none emptied, no name, block, generation or description
+// taken, so a second try with `O_EXCL` still makes the file.
+
+import nscore.areas.{Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{check, send_begin, serve}
+import nscore.port.{Conn}
+import nscore.serve.{NsCore}
+import nscore.share.{Limits}
+import nscore.tree.{FileId}
+import nsproto.{NsErr, Request}
+import tmpfs.harness.{open_status, status_of, write_at}
+import tmpfs.tree.{MAX_INODES, TmpTree}
+
+static O_WRONLY: UInt32 = 1
+static O_RDWR: UInt32 = 2
+static O_CREAT: UInt32 = 0x40
+static O_EXCL: UInt32 = 0x80
+static O_TRUNC: UInt32 = 0x200
+
+/// The client every request but the crowd's is from: `tmpfs.harness`'s.
+static ME: UInt32 = 7
+
+/// The two ways in: `Open` of `/d/NAME`, and `Lookup` of `NAME` on `/d`.
+static WAYS: Int = 2
+
+/// What a refusal must leave alone.
+struct Before {
+    inodes: Int,
+    names: Int,
+    blocks: Int,
+    gens: UInt64,
+    descs: Int,
+    conns: Int,
+    held: Int,
+    kept: UInt64,
+}
+
+struct Rig {
+    net: Net,
+    core: NsCore,
+    /// The description of `/d` a `Lookup` goes to.
+    dir: Int,
+}
+
+extension Rig: NoCopy {}
+
+func main() {
+    for way in 0..WAYS {
+        the_share(way)
+        the_table(way)
+        the_path(way)
+        no_room_to_make(way)
+        no_place_to_wait(way)
+        the_connection(way)
+    }
+}
+
+/// A tree with `/d/kept`, 5000 bytes, over a core of these lengths.
+func rig(tree: &var TmpTree, descs: Int, held: Int) -> Rig {
+    var r = Rig(net: Net.new(),
+                core: try! NsCore.new(true, false, &Limits(descs: descs, held: held)), dir: -1)
+    check(status_of(&var r.net, &var r.core, &var tree, &Request.mkdir(0x1ED), "/d") == NsErr.Ok,
+          "a directory")
+    let (_, w) = open_status(&var r.net, &var r.core, &var tree, "/d/kept", O_CREAT | O_RDWR)
+    let _ = write_at(&var r.net, &var r.core, &var tree, w, 0, 4096, 0x41)
+    let _ = write_at(&var r.net, &var r.core, &var tree, w, 4096, 904, 0x41)
+    r.core.desc_closed(&var r.net, &var tree, w)
+    let (_, dir) = open_status(&var r.net, &var r.core, &var tree, "/d", 0)
+    r.dir = dir
+    move r
+}
+
+func now(r: &Rig, tree: &TmpTree) -> Before {
+    Before(inodes: tree.inodes_free(), names: tree.names_free(), blocks: tree.blocks_free(),
+           gens: tree.gens, descs: r.core.descs.count(),
+           conns: r.net.conns_made - r.net.conns_closed, held: r.core.held.count,
+           kept: tree.gen_of(FileId(id: 2)))
+}
+
+/// Client `pid` asks for `name` in `/d`: its exchange, served.
+func ask(r: &var Rig, tree: &var TmpTree, way: Int, pid: UInt32, name: String,
+         flags: UInt32) -> Int {
+    var e = -1
+    if way == 0 {
+        e = r.net.call(0, Source.Ns, &Request.open(flags, 0x1A4), pid, Lent.text("/d/{name}"),
+                       Lent.absent())
+    } else {
+        e = r.net.call(0, Source.Desc(r.dir), &Request.lookup(flags, 0x1A4), pid, Lent.text(name),
+                       Lent.absent())
+    }
+    serve(&var r.net, 0, &var r.core, &var tree)
+    e
+}
+
+/// Holds that `name` with `flags` is refused `want` and changes nothing.
+func refused(r: &var Rig, tree: &var TmpTree, way: Int, name: String, flags: UInt32, want: NsErr,
+             what: String) {
+    let b = now(&r, &tree)
+    let e = ask(&var r, &var tree, way, ME, name, flags)
+    check(r.net.answered(e), "way {way}, {what}: answered")
+    let got = r.net.status(e)
+    check(got == want, "way {way}, {what}: refused {want as UInt8}, not {got as UInt8}")
+    r.net.release(e)
+    let a = now(&r, &tree)
+    check(a.inodes == b.inodes && a.names == b.names, "way {way}, {what}: no file or name is made")
+    check(a.blocks == b.blocks && a.gens == b.gens && a.kept == b.kept,
+          "way {way}, {what}: no file is emptied")
+    check(a.descs == b.descs && a.conns == b.conns, "way {way}, {what}: nothing is opened")
+    check(a.held == b.held, "way {way}, {what}: and nothing is held")
+}
+
+/// The three opens that change the tree, each refused `want`: a file made, one
+/// emptied, and one of both.
+func each_refused(r: &var Rig, tree: &var TmpTree, way: Int, want: NsErr, what: String) {
+    refused(&var r, &var tree, way, "new", O_CREAT | O_RDWR, want, what)
+    refused(&var r, &var tree, way, "kept", O_TRUNC | O_WRONLY, want, what)
+    refused(&var r, &var tree, way, "other", O_CREAT | O_TRUNC | O_WRONLY, want, what)
+}
+
+/// And afterwards a file is made where the refused open said it would be.
+func then_made(r: &var Rig, tree: &var TmpTree, way: Int, what: String) {
+    let e = ask(&var r, &var tree, way, ME, "new", O_CREAT | O_EXCL | O_RDWR)
+    check(r.net.status(e) == NsErr.Ok, "way {way}, {what}: a second try with O_EXCL makes the file")
+}
+
+func the_share(way: Int) {
+    var tree = TmpTree.new()
+    var r = rig(&var tree, 8, 8)
+    // This client opened `/d`; it takes what else it may.
+    while {
+        let e = ask(&var r, &var tree, way, ME, "kept", 0)
+        let said = r.net.status(e)
+        r.net.release(e)
+        if said != NsErr.Ok { break }
+    }
+    each_refused(&var r, &var tree, way, NsErr.EMFILE, "a client at its share")
+    var slot = 0
+    while not r.core.descs.live(slot) || slot == r.dir { slot = slot + 1 }
+    r.core.desc_closed(&var r.net, &var tree, slot)
+    then_made(&var r, &var tree, way, "once it closes one")
+}
+
+func the_table(way: Int) {
+    var tree = TmpTree.new()
+    var r = rig(&var tree, 4, 8)
+    for c in 1..4 {
+        let e = ask(&var r, &var tree, way, (100 + c) as UInt32, "kept", 0)
+        check(r.net.status(e) == NsErr.Ok, "one description each")
+    }
+    each_refused(&var r, &var tree, way, NsErr.ENFILE, "a table with no room")
+}
+
+func the_path(way: Int) {
+    var tree = TmpTree.new()
+    var r = rig(&var tree, 16, 8)
+    let made = ask(&var r, &var tree, way, 9, "sub", O_CREAT | O_RDWR)
+    check(r.net.status(made) == NsErr.Ok, "a second file")
+    refused(&var r, &var tree, way, "kept", O_CREAT | O_EXCL | O_TRUNC | O_RDWR, NsErr.EEXIST,
+            "a name that is there")
+    refused(&var r, &var tree, way, "gone", O_TRUNC | O_RDWR, NsErr.ENOENT, "a name that is not")
+    refused(&var r, &var tree, way, "kept", 0x4000, NsErr.ENOTDIR, "a file asked for as a directory")
+    then_made(&var r, &var tree, way, "after a path refused")
+}
+
+func no_room_to_make(way: Int) {
+    var tree = TmpTree.new()
+    var r = rig(&var tree, 16, 8)
+    var i = 0
+    while tree.inodes_free() > 0 {
+        check(status_of(&var r.net, &var r.core, &var tree, &Request.mkdir(0x1ED), "/m{i}") == NsErr.Ok,
+              "a directory takes an inode")
+        i = i + 1
+    }
+    check(i < MAX_INODES, "the tree is full")
+    refused(&var r, &var tree, way, "new", O_CREAT | O_RDWR, NsErr.ENOSPC, "no inode to make it with")
+}
+
+/// An `O_TRUNC` open of a file a transfer writes must wait, and its client has
+/// its share of what is held.
+func no_place_to_wait(way: Int) {
+    var tree = TmpTree.new()
+    var r = rig(&var tree, 16, 8)
+    let e = ask(&var r, &var tree, way, 9, "kept", O_RDWR)
+    let w = r.core.descs.slot_of(Conn(id: r.net.carried(e)))
+    let _ = send_begin(&var r.net, 0, w, 9, 0, true, 16_384)
+    serve(&var r.net, 0, &var r.core, &var tree)
+    while {
+        let q = r.net.call(0, Source.Desc(w), &Request.write_at(4, 0), ME, Lent.filled(4, 0x42),
+                           Lent.absent())
+        serve(&var r.net, 0, &var r.core, &var tree)
+        if r.net.answered(q) {
+            r.net.release(q)
+            break
+        }
+    }
+    refused(&var r, &var tree, way, "kept", O_TRUNC | O_WRONLY, NsErr.ENOMEM,
+            "a client at its share of what is held")
+}
+
+func the_connection(way: Int) {
+    var tree = TmpTree.new()
+    var r = rig(&var tree, 16, 8)
+    r.net.conn_room = 0
+    each_refused(&var r, &var tree, way, NsErr.ENFILE, "no connection to be had")
+    r.net.conn_room = -1
+    then_made(&var r, &var tree, way, "once there is one")
+}

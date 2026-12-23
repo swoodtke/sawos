@@ -1,0 +1,46 @@
+// A table's worth of write transfers queued on one file, each with its one
+// piece waiting: when the transfer ahead of them ends, every one runs in the
+// order it came, from a loop. A server that ran each from inside the one before
+// it would need a stack as deep as the queue, and a client chooses how long
+// that is. So the tree notes where on the stack each write ran, and all of them
+// lie within `DEPTH`, a small part of what so many nested would take.
+
+import nscore.{Limits, NsCore}
+import nscore.fake.{Net}
+import nscore.harness.{check, open_at, send_begin, send_write_piece, serve}
+import nscore.testfs.{TestFs}
+
+static TRANSFERS: Int = 100
+static DEPTH: UInt = 32_768
+/// Transfers of one client: the two it is always given.
+static HELD: Int = 2 * TRANSFERS * 2
+
+func main() {
+    var net = Net.sized(2 * TRANSFERS + 8)
+    var fs = TestFs.new()
+    var core = try! NsCore.new(true, false, &Limits(descs: 8, held: HELD))
+    let f = fs.add_filled("/f", 8192, 0x52)
+    let w = open_at(&var net, 0, &var core, &var fs, 1, "/f", 1)
+    let first = send_begin(&var net, 0, w, 1, 0, true, 8192)
+    serve(&var net, 0, &var core, &var fs)
+    var begins = Vector<Int>()
+    for i in 0..TRANSFERS {
+        let pid = (100 + i) as UInt32
+        let b = send_begin(&var net, 0, w, pid, 0, true, 1)
+        let _ = send_write_piece(&var net, 0, w, pid, 0, 1, ((i % 200) + 1) as UInt8)
+        serve(&var net, 0, &var core, &var fs)
+        check(not net.answered(b), "transfer {i} waits")
+        try! begins.push(b)
+    }
+    let _ = send_write_piece(&var net, 0, w, 1, 0, 8192, 0x41)
+    serve(&var net, 0, &var core, &var fs)
+    check(net.answered(first), "the transfer they waited for ended")
+    for i in 0..TRANSFERS { check(net.answered(begins[i]), "and transfer {i} after it") }
+    check(core.held.count == 0, "nothing is left held")
+    check(fs.writes == TRANSFERS + 1, "one write each")
+    check(fs.high - fs.low < DEPTH, "and all from the same depth of the stack")
+    // Each byte landed after the one before it, on the shared offset.
+    for i in 0..TRANSFERS {
+        check(fs.byte(f, 8192 + i) == ((i % 200) + 1) as UInt8, "in the order they came")
+    }
+}

@@ -1,0 +1,129 @@
+// The rule that shares a table, by itself: what it answers at each edge, and,
+// over tables of three lengths and more clients than half of the shortest,
+// what clients get that come one after another, that come together, and that
+// come and go. In none of them is a client refused that holds less than it is
+// promised, while there are at most half as many clients as places for each
+// place promised.
+
+import nscore.{FIRST_DESC, FIRST_HELD, Share, share}
+import nscore.harness.{check}
+
+static CLIENTS: Int = 64
+
+/// The lengths each scenario runs at, the shortest first.
+static LENGTHS: [Int; 3] = [128, 256, 512]
+
+func main() {
+    edges()
+    one_after_another()
+    together()
+    coming_and_going()
+}
+
+func edges() {
+    check(share(128, 128, 0, 1) == Share.Granted, "a first place")
+    check(share(128, 1, 0, 1) == Share.Granted, "a first place is granted down to the last")
+    check(share(128, 0, 0, 1) == Share.TableFull, "and none is when none is left")
+    check(share(128, 0, 5, 1) == Share.TableFull, "whoever asks")
+    check(share(128, 64, 1, 1) == Share.ClientFull, "half the table is for first places")
+    check(share(128, 65, 1, 1) == Share.ClientFull, "a second is not granted for the last of the other")
+    check(share(128, 66, 1, 1) == Share.Granted, "but while more is left of it than the client holds")
+    check(share(256, 3, 1, 2) == Share.Granted, "a second place that is promised is a first one")
+    check(share(256, 3, 2, 2) == Share.ClientFull, "and a third is not")
+    check(share(7, 7, 0, 1) == Share.Granted && share(7, 6, 1, 1) == Share.Granted &&
+          share(7, 5, 2, 1) == Share.ClientFull, "a table of seven gives one client two")
+}
+
+/// What each client holds of a table.
+struct Sim {
+    places: Int,
+    promised: Int,
+    held: [Int; 64],
+}
+
+extension Sim {
+    static func new(places: Int, promised: Int) -> Sim {
+        Sim(places: places, promised: promised, held: [0; 64])
+    }
+
+    func left(&self) -> Int {
+        var n = self.places
+        for c in 0..CLIENTS { n = n - self.held[c] }
+        n
+    }
+
+    /// Client `c` asks for one more: whether it got it. One that holds less
+    /// than it is promised must.
+    func take(&var self, c: Int) -> Bool {
+        let got = share(self.places, self.left(), self.held[c], self.promised)
+        check(self.held[c] >= self.promised || got == Share.Granted,
+              "a client that holds less than it is promised is never refused")
+        if got != Share.Granted { return false }
+        self.held[c] = self.held[c] + 1
+        true
+    }
+}
+
+/// Each client takes all it can before the next comes.
+func one_after_another() {
+    for l in 0..LENGTHS.len() {
+        let places = LENGTHS[l]
+        var s = Sim.new(places, FIRST_DESC)
+        for c in 0..CLIENTS {
+            while s.take(c) {}
+        }
+        check(s.held[0] == places / 4, "one client alone stops at a quarter of {places}")
+        check(s.held[1] == places / 8 && s.held[2] == places / 16,
+              "and each after it at half of what the last one had")
+        for c in 0..CLIENTS { check(s.held[c] >= 1, "and each of the {CLIENTS} has one") }
+    }
+    for l in 1..LENGTHS.len() {
+        let places = LENGTHS[l]
+        var s = Sim.new(places, FIRST_HELD)
+        for c in 0..CLIENTS {
+            while s.take(c) {}
+        }
+        for c in 0..CLIENTS { check(s.held[c] >= 2, "two each, where two are promised") }
+    }
+}
+
+/// The clients take one at a time, in turn.
+func together() {
+    for l in 0..LENGTHS.len() {
+        let places = LENGTHS[l]
+        var s = Sim.new(places, FIRST_DESC)
+        var more = true
+        while more {
+            more = false
+            for c in 0..CLIENTS {
+                if s.take(c) { more = true }
+            }
+        }
+        for c in 0..CLIENTS {
+            check(s.held[c] >= 1 && s.held[c] <= places / 4, "each has its first, and none past a quarter")
+        }
+        check(s.left() >= places / 2 - CLIENTS, "half is left but for first places")
+    }
+}
+
+/// Clients take, let go and end in an order drawn from a fixed seed; one that
+/// ends is replaced by one that holds nothing.
+func coming_and_going() {
+    for promised in 1..=2 {
+        for l in promised - 1..LENGTHS.len() {
+            let places = LENGTHS[l]
+            var s = Sim.new(places, promised)
+            var draw: UInt64 = 0x9E37_79B9
+            for _step in 0..20_000 {
+                draw = draw &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+                let r = (draw >> 33) as Int
+                let c = r % CLIENTS
+                match (r / CLIENTS) % 8 {
+                    case 0 -> { s.held[c] = 0 },
+                    case 1 -> { if s.held[c] > 0 { s.held[c] = s.held[c] - 1 } },
+                    case _ -> { let _ = s.take(c) },
+                }
+            }
+        }
+    }
+}

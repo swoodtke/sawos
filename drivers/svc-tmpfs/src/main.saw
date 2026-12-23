@@ -25,7 +25,7 @@
 import sos.{AttachMode, Clock, PipeInlet, WaitResult}
 import nscore.{Conn, NsCore, Source}
 import nsport
-import nsport.{SosPort}
+import nsport.{Own, SosPort}
 import nsproto.{NsErr}
 import sosmain
 import tmpfs.{TmpTree, EMPTY}
@@ -35,10 +35,13 @@ static TAG_IMAGES: UInt = 3
 
 static KEY_NS: UInt = 1
 static KEY_COVERS: UInt = 3
-/// The port's description connections.
+/// The port's own keys, the last of the process's: its description
+/// connections', and past them one for each held request it watches.
 static KEY_CONN: UInt = 32
-/// A held request's claim is watched under a key from here up.
-static KEY_HELD: UInt = 1024
+
+/// What of its rows the process itself takes, at its most, as `process.toml`
+/// lists it.
+static OWN: Own = Own(pipes: 1, attachments: 2, handles: 25)
 
 static EXIT_OK: UInt = 0
 static EXIT_FAILED: UInt = 1
@@ -85,7 +88,7 @@ extension Shell {
                 guard let adm = self.port.admit(Source.Ns, move m, move r) else { return }
                 self.stamp(&var tree)
                 self.core.request(&var self.port, &var tree, &adm.inc)
-                nsport.watch_held(&var self.port, &var self.core, &var tree, adm.inc.ob, KEY_HELD)
+                nsport.watch_held(&var self.port, &var self.core, &var tree, adm.inc.ob)
             },
             case _ -> {},
         }
@@ -106,7 +109,7 @@ extension Shell {
                 guard let adm = self.port.admit(Source.Desc(slot), move m, move r) else { return }
                 self.stamp(&var tree)
                 self.core.request(&var self.port, &var tree, &adm.inc)
-                nsport.watch_held(&var self.port, &var self.core, &var tree, adm.inc.ob, KEY_HELD)
+                nsport.watch_held(&var self.port, &var self.core, &var tree, adm.inc.ob)
             },
             case _ -> {},
         }
@@ -117,10 +120,12 @@ extension Shell {
 // Start
 // =============================================================================
 
-/// The serving thread's stack: a request's buffers are copies of its areas,
-/// and a held one is a copy of its message; the main thread only starts the
-/// worker and joins it.
-static WORK_STACK_WORDS: Int = 65_536
+/// The serving thread's stack. The deepest op is a path op, whose two paths and
+/// the buffers they are read through are on it, over the frame that starts the
+/// process; no call here nests by what clients send. The tables are on the
+/// heap, and the main thread only starts the worker and joins it.
+static WORK_STACK_BYTES: Int = 0x2_0000
+static WORK_STACK_WORDS: Int = WORK_STACK_BYTES / sizeof<UInt>()
 unsafe static var WORK_STACK: [UInt; WORK_STACK_WORDS] = [0; WORK_STACK_WORDS]
 
 /// The files, in the process's own memory.
@@ -170,8 +175,14 @@ func run(tree: &var TmpTree) -> UInt {
     let clock = try sosmain.context().system().clock_get() catch {
         return failed("the clock", &error)
     }
-    var shell = Shell(port: SosPort.new(move waiter, KEY_CONN), core: NsCore.new(true),
-                      clock: move clock)
+    let limits = try nsport.limits(&OWN) catch { return failed("its rows", &error) }
+    let port = try SosPort.new(move waiter, KEY_CONN, &limits) catch {
+        return failed("the port's tables", &error)
+    }
+    let core = try NsCore.new(true, true, &limits) catch {
+        return failed("the core's tables", &error)
+    }
+    var shell = Shell(port: move port, core: move core, clock: move clock)
     shell.port.set_pool(move pool)
     let (ns_inlet, ns_outlet) = try sosmain.context().process().pipe_create() catch {
         return failed("the namespace connection", &error)
@@ -195,7 +206,7 @@ func run(tree: &var TmpTree) -> UInt {
 /// Every delivery.
 func serve(s: &var Shell, tree: &var TmpTree, handle: &PipeInlet) -> UInt {
     while {
-        let wake = try s.port.waiter.wait() catch { return failed("wait", &error) }
+        let wake = try s.port.next() catch { return failed("wait", &error) }
         let key = wake.key
         let kind = kind_of(&wake)
         if key == KEY_NS {
@@ -217,7 +228,7 @@ func serve(s: &var Shell, tree: &var TmpTree, handle: &PipeInlet) -> UInt {
                 },
                 case _ -> {},
             }
-        } else if key >= KEY_HELD {
+        } else if s.port.is_watch(key) {
             nsport.abandoned(&var s.port, &var s.core, &var tree, key)
         } else {
             let c = s.port.conn_of(key)

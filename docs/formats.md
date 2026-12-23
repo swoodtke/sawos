@@ -69,8 +69,8 @@ defaults = { uartpins = "config/pins.saw" }
 - `format` -- integer, required. Always `1`.
 - `arena` -- size, optional. Default: the image's `[image] arena`, else
   4 KiB. The bytes of the process's built-in heap, which is linked into its
-  image. Set it when the program allocates more than the default before any
-  `[heap.*]` pool exists.
+  image; an image's own `[[process]] arena` replaces it. Set it when the
+  program allocates more than the default before any `[heap.*]` pool exists.
 - `ram` -- string, optional, only `"fast"`. Default: any process range of the
   board. Set it for a program that must run from fast memory.
 - `boot` -- array of `[[boot]]` tables, required. The records the launcher
@@ -561,6 +561,10 @@ peripheral's clock. Exactly one of `set`, `clear` and `write` is given.
   `use = "process"`, whose bytes the runtime's atomics work on.
 - `quota` -- table, optional. The process's own quota. See
   `[[process]] quota`.
+- `arena` -- size, optional. Default: the declaration's `arena`. The bytes of
+  the process's built-in heap in this image. Set it with `quota` for a server
+  that makes its tables as long as its rows, as the namespace servers do
+  (`drivers/nsport/src/rows.saw`): a longer row needs a larger heap.
 - `clients` -- table of record name to `PROCESS.RECORD`, optional. Binds each
   client record of the declaration to the serve record of another process.
 - `pools` -- table of record name to pool name, optional. Binds each memory

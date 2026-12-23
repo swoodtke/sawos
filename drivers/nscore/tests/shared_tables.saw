@@ -1,0 +1,268 @@
+// The share rule at each of the core's tables, through requests: the open
+// descriptions, the requests held behind a file's lock (a transfer, its
+// pieces and single requests), and the lookups held under a mount that has not
+// come. In each, clients that come one after another, each taking all it can,
+// leave every later one its first places; a client is refused by what it
+// holds and not by who came first; and when they go (they close, they let go
+// of their claims, they are answered, or their mount fails) the table is as
+// empty as it began.
+
+import nscore.{Conn, HeldKind, Limits, Link, NsCore, Ob, Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{check, send_begin, send_write_piece, serve}
+import nscore.notree.{NoTree}
+import nscore.testfs.{TestFs}
+import nsproto.{NsErr, Request}
+
+static CLIENTS: Int = 64
+
+func main() {
+    descriptions()
+    a_full_table()
+    no_table()
+    behind_a_lock()
+    transfers_and_pieces()
+    under_a_mount()
+}
+
+/// A core whose tables are of these lengths.
+func core_of(descs: Int, held: Int) -> NsCore {
+    try! NsCore.new(true, false, &Limits(descs: descs, held: held))
+}
+
+/// Client `c` opens `/f`: the description's slot, or the refusal.
+func open(net: &var Net, core: &var NsCore, fs: &var TestFs, c: Int) -> Result<Int, NsErr> {
+    let e = net.call(0, Source.Ns, &Request.open(0, 0), (100 + c) as UInt32, Lent.text("/f"),
+                     Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    let said = net.status(e)
+    let conn = net.carried(e)
+    net.release(e)
+    if said != NsErr.Ok { return said }
+    return core.descs.slot_of(Conn(id: conn))
+}
+
+func descriptions() {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = core_of(128, 8)
+    fs.add_file("/f", "x")
+    // The first three take all they can, and then everyone comes.
+    var got: [Int; 3] = [0; 3]
+    for c in 0..3 {
+        while {
+            let slot = try open(&var net, &var core, &var fs, c) catch {
+                check(error == NsErr.EMFILE, "a client that has its share is told EMFILE")
+                break
+            }
+            check(core.descs.items[slot].client == (100 + c) as UInt32, "counted against its opener")
+            got[c] = got[c] + 1
+        }
+    }
+    check(got[0] == 32 && got[1] == 16 && got[2] == 8, "a quarter, and then half each time")
+    for c in 3..CLIENTS {
+        check(open(&var net, &var core, &var fs, c).is_ok(), "client {c} can open its first file")
+    }
+    // One that closes a file may open another, and no more than before.
+    var closed = 0
+    for slot in 0..128 {
+        if closed < 1 && core.descs.live(slot) && core.descs.items[slot].client == 100 {
+            core.desc_closed(&var net, &var fs, slot)
+            closed = closed + 1
+        }
+    }
+    check(core.descs.of_client(100) == 31, "a description closed is not counted")
+    check(open(&var net, &var core, &var fs, 0).is_err(), "nor is its place anyone's by right")
+    // Everyone goes.
+    for slot in 0..128 { core.desc_closed(&var net, &var fs, slot) }
+    check(core.descs.count() == 0 && core.descs.of_client(100) == 0, "every place is back")
+    check(net.conns_made == net.conns_closed && net.violations == 0, "and every connection")
+    check(open(&var net, &var core, &var fs, 0).is_ok(), "and the first client begins again")
+}
+
+/// A table shorter than its clients can be full for one that holds nothing.
+func a_full_table() {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = core_of(4, 8)
+    fs.add_file("/f", "x")
+    for c in 0..4 { check(open(&var net, &var core, &var fs, c).is_ok(), "one each") }
+    let made = net.conns_made
+    match open(&var net, &var core, &var fs, 4) {
+        case Ok(_) -> check(false, "a fifth description of four"),
+        case Err(e) -> check(e == NsErr.ENFILE, "the server is full for everyone: ENFILE"),
+    }
+    check(net.conns_made == made, "and no connection is made to find it out")
+}
+
+/// A server with no descriptions, as one that only forwards is, answers an open
+/// by what its tree holds: `ENOENT` for a path that names nothing, as a `Stat`
+/// of it does, and `ENFILE` for a file it could only open, which is not made,
+/// emptied or connected to.
+func no_table() {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = core_of(0, 8)
+    let f = fs.add_file("/f", "x")
+    check(status_at(&var net, &var core, &var fs, &Request.open(0, 0), "/none") == NsErr.ENOENT,
+          "an open of nothing is ENOENT")
+    check(status_at(&var net, &var core, &var fs, &Request.stat(0), "/none") == NsErr.ENOENT,
+          "as its Stat is")
+    check(status_at(&var net, &var core, &var fs, &Request.open(0x202, 0), "/f") == NsErr.ENFILE,
+          "an open of a file is ENFILE")
+    check(status_at(&var net, &var core, &var fs, &Request.open(0x42, 0), "/new") == NsErr.ENFILE,
+          "and so is one that would make a file")
+    check(status_at(&var net, &var core, &var fs, &Request.stat(0), "/new") == NsErr.ENOENT,
+          "which was not made")
+    check(fs.size(f) == 1 && fs.opens == 0 && net.conns_made == 0, "and nothing is changed")
+}
+
+/// The answer to a path op at `path`.
+func status_at(net: &var Net, core: &var NsCore, fs: &var TestFs, req: &Request,
+               path: String) -> NsErr {
+    let e = net.call(0, Source.Ns, &req, 100, Lent.text(path), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(net.answered(e), "it is answered")
+    let said = net.status(e)
+    net.release(e)
+    said
+}
+
+/// Single requests held behind one write transfer that does not go on.
+func behind_a_lock() {
+    var net = Net.sized(320)
+    var fs = TestFs.new()
+    var core = try! NsCore.new(true, false, &Limits(descs: 128, held: 256))
+    fs.add_filled("/f", 16_384, 0x52)
+    let w = try! writable(&var net, &var core, &var fs, 90)
+    let begin = send_begin(&var net, 0, w, 90, 0, true, 16_384)
+    serve(&var net, 0, &var core, &var fs)
+    var claims = Vector<Int>()
+    var first = 0
+    while {
+        let e = read_on(&var net, &var core, &var fs, w, 0)
+        if net.answered(e) {
+            check(net.status(e) == NsErr.ENOMEM, "a request there is no share for is ENOMEM")
+            net.release(e)
+            break
+        }
+        try! claims.push(e)
+        first = first + 1
+    }
+    check(first == 64, "one client holds a quarter")
+    for c in 1..CLIENTS {
+        for k in 0..2 {
+            let e = read_on(&var net, &var core, &var fs, w, c)
+            check(not net.answered(e), "client {c} is held its request {k}, whatever the first holds")
+            try! claims.push(e)
+        }
+    }
+    // The first client ends: each of its claims is dropped.
+    for i in 0..first {
+        net.drop_claim(claims[i])
+        core.abandoned(&var net, &var fs, Ob(id: claims[i]))
+        check(not core.is_held(Ob(id: claims[i])), "a claim dropped is a place let go")
+    }
+    check(core.held.of_client(100) == 0, "a client that ended holds nothing")
+    check(core.held.count == 1 + 2 * (CLIENTS - 1), "and the others what they held")
+    // The transfer ends, and everything behind it is answered.
+    for _p in 0..2 {
+        let _ = send_write_piece(&var net, 0, w, 90, 0, 8192, 0x41)
+        serve(&var net, 0, &var core, &var fs)
+    }
+    check(net.answered(begin), "the transfer ended")
+    for i in first..claims.len() { check(net.answered(claims[i]), "a held read is answered") }
+    check(core.held.count == 0 && core.held.end == 0, "and the table is empty")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func writable(net: &var Net, core: &var NsCore, fs: &var TestFs, pid: UInt32) -> Result<Int, NsErr> {
+    let e = net.call(0, Source.Ns, &Request.open(2, 0), pid, Lent.text("/f"), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    if net.status(e) != NsErr.Ok { return net.status(e) }
+    return core.descs.slot_of(Conn(id: net.carried(e)))
+}
+
+/// A `pread` of four bytes by client `c` on description `slot`.
+func read_on(net: &var Net, core: &var NsCore, fs: &var TestFs, slot: Int, c: Int) -> Int {
+    let e = net.call(0, Source.Desc(slot), &Request.read_at(4, 0), (100 + c) as UInt32,
+                     Lent.sink(4), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    e
+}
+
+/// A `Begin` that waits and the piece behind it are the two a client is always
+/// given, however many transfers another client has queued.
+func transfers_and_pieces() {
+    var net = Net.sized(320)
+    var fs = TestFs.new()
+    var core = core_of(8, 256)
+    fs.add_filled("/f", 8192, 0x52)
+    let w = try! writable(&var net, &var core, &var fs, 90)
+    let _ = send_begin(&var net, 0, w, 90, 0, true, 16_384)
+    serve(&var net, 0, &var core, &var fs)
+    // The greedy client: a transfer and its piece, again and again.
+    var token = 0
+    var held = 0
+    while {
+        let b = send_begin(&var net, 0, w, 100, token as UInt8, true, 4)
+        serve(&var net, 0, &var core, &var fs)
+        if net.answered(b) { break }
+        held = held + 1
+        let p = send_write_piece(&var net, 0, w, 100, token as UInt8, 4, 0x43)
+        serve(&var net, 0, &var core, &var fs)
+        if net.answered(p) { break }
+        held = held + 1
+        token = token + 1
+    }
+    check(held == 64, "it stops at a quarter, transfers and pieces together")
+    for c in 1..CLIENTS {
+        let pid = (100 + c) as UInt32
+        let b = send_begin(&var net, 0, w, pid, 0, true, 4)
+        let p = send_write_piece(&var net, 0, w, pid, 0, 4, 0x42)
+        serve(&var net, 0, &var core, &var fs)
+        check(not net.answered(b) && not net.answered(p), "client {c} has its transfer and its piece")
+    }
+    // The description closes, and all of it is let go.
+    core.desc_closed(&var net, &var fs, w)
+    check(core.held.count == 0 && net.owed(0) == 0, "nothing is held, and nothing owed")
+    check(net.violations == 0, "no obligation was answered twice")
+}
+
+/// Lookups held for a mount, whose client is the one a forwarder names.
+func under_a_mount() {
+    var none = NoTree.new()
+    for way in 0..2 {
+        var net = Net.sized(320)
+        var core = try! NsCore.new(true, false, &Limits(descs: 0, held: 256))
+        let tmp = try! core.declare("/tmp")
+        var held = 0
+        while holds(&var net, &var core, &var none, 0) { held = held + 1 }
+        check(held == 64, "one client's lookups stop at a quarter, whoever forwards them")
+        for c in 1..CLIENTS {
+            let one = holds(&var net, &var core, &var none, c)
+            let two = holds(&var net, &var core, &var none, c)
+            check(one && two, "client {c} has two")
+        }
+        check(core.held.is(0, HeldKind.Lookup) && core.held.items[0].client == 100,
+              "a lookup is its client's and not its forwarder's")
+        if way == 0 {
+            core.mount_gone(&var net, tmp)
+        } else {
+            // A far server that takes what it is sent as it comes.
+            let _ = net.call_mount(0, Source.Mount(tmp), 40, Link(id: 1))
+            net.dead[1] = true
+            serve(&var net, 0, &var core, &var none)
+        }
+        check(core.held.count == 0, "and the table is empty once the mount came, or will not")
+    }
+}
+
+/// Whether a `Stat` under `/tmp` that a forwarder, pid 7, sends for client `c`
+/// is held.
+func holds(net: &var Net, core: &var NsCore, none: &var NoTree, c: Int) -> Bool {
+    let req = Request.stat(0).for_client((100 + c) as UInt32)
+    let e = net.call_forwarded(0, &req, 7, Lent.text("/tmp/a"), Lent.absent())
+    serve(&var net, 0, &var core, &var none)
+    not net.answered(e)
+}

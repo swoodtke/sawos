@@ -1,0 +1,169 @@
+//! What the `hog_*` cases' two programs do to tmpfs through `namespaced`: take
+//! every description, or every held request, that one client may have, and say
+//! how many that was.
+//!
+//! No step waits on a clock. A request is known to be held, and not merely on
+//! its way, once a later request on the same connection has been answered: a
+//! connection's messages are taken in the order they were posted.
+
+import sos.{PipeInlet, PipeMsg, PipeReply, SosStatus, PIPE_BODY_BYTES}
+import nsproto
+import nsproto.{Frame, Request}
+import sosmain
+
+static_assert(nsproto.BODY_BYTES == PIPE_BODY_BYTES, "the wire's body is the kernel's")
+
+/// The two cases: every description, or every held request.
+public static MODE_OPEN: Int = 0
+public static MODE_HELD: Int = 1
+
+public static OK: Int = 0
+public static ENOMEM: Int = 12
+public static EMFILE: Int = 24
+/// What a call that never got an answer reports.
+public static NO_ANSWER: Int = 255
+
+public static O_RDWR: UInt32 = 2
+public static O_CREAT: UInt32 = 0x40
+
+/// The requests a connection's ring holds, one of them kept for the call that
+/// comes after the posts (`PIPE_INFLIGHT`).
+static POSTS: Int = 15
+
+static PATH_BYTES: Int = 64
+unsafe static var PATH: [UInt8; PATH_BYTES] = [0; PATH_BYTES]
+
+public static DATA_BYTES: Int = 20_480
+unsafe static var DATA: [UInt8; DATA_BYTES] = [0; DATA_BYTES]
+
+/// An open's status, and its connection.
+public struct Opened {
+    status: Int,
+    conn: PipeInlet?,
+}
+
+extension Opened: NoCopy {}
+
+public func open(ns: &PipeInlet, path: String, flags: UInt32) unsafe -> Opened {
+    for i in 0..path.len() { PATH[i] = path.byte_at(i) }
+    let f = Request.open(flags, 0x1A4).encode()
+    var msg = try ns.send_reading(&f.bytes, f.len, &PATH[0..path.len()]) catch {
+        return Opened(status: NO_ANSWER, conn: None)
+    }
+    var conn: PipeInlet? = None
+    if let h = msg.handles[0].take() {
+        match h {
+            case Inlet(i) -> { conn = move i },
+            case _ -> {},
+        }
+    }
+    Opened(status: msg.bytes[0] as Int, conn: move conn)
+}
+
+public func status_of(r: &Result<PipeMsg, SosStatus>) -> Int {
+    match r {
+        case Ok(msg) -> msg.bytes[0] as Int,
+        case Err(_) -> NO_ANSWER,
+    }
+}
+
+public func yield_now() {
+    let me = try sosmain.context().process().thread_self() catch { return }
+    let _ = me.yield_now()
+}
+
+/// Opens `/f` onto `files` until it is refused or there are `most`: the
+/// refusal's status, or 0.
+public func open_more(ns: &PipeInlet, files: &var Vector<PipeInlet>, most: Int) -> Int {
+    while files.len() < most {
+        var o = open(&ns, "/f", O_RDWR | O_CREAT)
+        guard let conn = o.conn.take() else { return o.status }
+        try! files.push(move conn)
+    }
+    OK
+}
+
+/// What a client took of the held requests: the claims it has, how many of them
+/// are held, and the status of those that were refused.
+public struct Taken {
+    claims: Vector<PipeReply>,
+    held: Int,
+    refused: Int,
+    status: Int,
+}
+
+extension Taken: NoCopy {}
+
+/// Holds all it can on `files`, which are all one file: a write transfer that
+/// begins and does not go on, and then reads behind it, as many as the
+/// connections' rings take.
+public func hold_all(files: &Vector<PipeInlet>) -> Taken {
+    var t = Taken(claims: Vector<PipeReply>(), held: 0, refused: 0, status: OK)
+    let begin = Request.begin(true, 1 << 20, 0).encode()
+    let read = Request.read_at(4, 0).encode()
+    let flags = Request.set_flags(0).encode()
+    for i in 0..files.len() {
+        for k in 0..POSTS {
+            var f = read
+            if i == 0 && k == 0 { f = begin }
+            let c = try files[i].post(&f.bytes, f.len) catch { break }
+            try! t.claims.push(move c)
+        }
+        // Answered once every post before it was taken.
+        let _ = files[i].send(&flags.bytes, flags.len)
+    }
+    for i in 0..t.claims.len() {
+        let answered = try t.claims[i].ready() catch { true }
+        if not answered { t.held = t.held + 1 } else { t.refused = t.refused + 1 }
+    }
+    // What the refused were told, off the last of them.
+    while t.claims.len() > t.held {
+        guard let c = t.claims.pop() else { break }
+        let answered = try c.ready() catch { true }
+        if not answered { break }
+        t.status = status_of(&(move c).resolve())
+    }
+    move t
+}
+
+/// A write of `total` bytes to `conn` as a transfer, and the same read back:
+/// whether every byte came back.
+public func transfer(conn: &PipeInlet, total: Int) unsafe -> Bool {
+    for i in 0..total { DATA[i] = (i % 251) as UInt8 }
+    if move_all(&conn, total, true) != total { return false }
+    for i in 0..total { DATA[i] = 0 }
+    if move_all(&conn, total, false) != total { return false }
+    for i in 0..total {
+        if DATA[i] != ((i % 251) as UInt8) { return false }
+    }
+    true
+}
+
+/// Moves `total` bytes from the file's start, as a `Begin` and pieces: what the
+/// `Begin` counted, or -1.
+func move_all(conn: &PipeInlet, total: Int, write: Bool) unsafe -> Int {
+    let begin = Request.begin_at(write, total as UInt64, 0, 0).encode()
+    let claim = try conn.post(&begin.bytes, begin.len) catch { return -1 }
+    var at = 0
+    while at < total {
+        var n = total - at
+        if n > 4096 { n = 4096 }
+        var said = NO_ANSWER
+        if write {
+            let f = Request.write_piece(n as UInt32, 0).encode()
+            said = status_of(&conn.send_reading(&f.bytes, f.len, &DATA[at..at + n]))
+        } else {
+            let f = Request.read_piece(n as UInt32, 0).encode()
+            said = status_of(&conn.send_writing(&f.bytes, f.len, &var DATA[at..at + n]))
+        }
+        if said != OK { return -1 }
+        at = at + n
+    }
+    match (move claim).resolve() {
+        case Ok(msg) -> {
+            if msg.bytes[0] != 0 { return -1 }
+            Frame(len: msg.len, bytes: msg.bytes).word(8) as Int
+        },
+        case Err(_) -> -1,
+    }
+}

@@ -5,7 +5,7 @@
 
 import nscore.{Conn, NsCore, Path, Source}
 import nscore.fake.{Lent, Net}
-import nscore.harness.{check, open_at, serve}
+import nscore.harness.{check, open_at, serve, test_core}
 import nscore.testfs.{TestFs}
 import nsproto.{FileKind, Frame, MAX_INLINE_DATA, NsErr, Reply, Request}
 
@@ -29,14 +29,14 @@ func main() {
 func open_and_close() {
     var net = Net.new()
     var fs = TestFs.new()
-    var core = NsCore.new(false)
+    var core = test_core(false)
     let f = fs.add_file("/hello", "hello world")
     let e = net.call(0, Source.Ns, &Request.open(0, 0), 9, Lent.text("/hello"), Lent.absent())
     serve(&var net, 0, &var core, &var fs)
     check(st(&net, e) == NsErr.Ok, "an Open of a file")
     let opened = try! Reply.opened_of(&net.reply(e))
     check(opened.kind == FileKind.Regular && opened.size == 11, "its kind and size")
-    check(net.carried(e) > 0 && net.conns_made == 1, "a connection made, its inlet carried")
+    check(net.carried(e) >= 0 && net.conns_made == 1, "a connection made, its inlet carried")
     let slot = core.descs.slot_of(Conn(id: net.carried(e)))
     check(slot >= 0 && core.descs.count() == 1, "one description")
 
@@ -62,32 +62,18 @@ func open_and_close() {
                       Lent.absent())
     serve(&var net, 0, &var core, &var fs)
     check(st(&net, e3) == NsErr.Ok && fs.find(&Path.of("/new")) >= 0, "O_CREAT")
-    // A connection that cannot be made, and a table that is full.
+    // A connection that cannot be made.
     net.conn_room = 0
     let e4 = net.call(0, Source.Ns, &Request.open(0, 0), 9, Lent.text("/hello"), Lent.absent())
     serve(&var net, 0, &var core, &var fs)
-    check(st(&net, e4) == NsErr.EMFILE && core.descs.count() == 1, "no connection: EMFILE")
-    net.conn_room = -1
-    var k = 0
-    while k < 40 && core.descs.count() < 32 {
-        let q = net.call(0, Source.Ns, &Request.open(0, 0), 9, Lent.text("/hello"),
-                         Lent.absent())
-        serve(&var net, 0, &var core, &var fs)
-        net.release(q)
-        k = k + 1
-    }
-    let closed = net.conns_closed
-    let e5 = net.call(0, Source.Ns, &Request.open(0, 0), 9, Lent.text("/hello"), Lent.absent())
-    serve(&var net, 0, &var core, &var fs)
-    check(st(&net, e5) == NsErr.EMFILE, "a full description table: EMFILE")
-    check(net.conns_closed == closed + 1, "the connection made for it was given back")
+    check(st(&net, e4) == NsErr.ENFILE && core.descs.count() == 1, "no connection: ENFILE")
     check(net.violations == 0, "no area op outside what was lent")
 }
 
 func reads() {
     var net = Net.new()
     var fs = TestFs.new()
-    var core = NsCore.new(false)
+    var core = test_core(false)
     fs.add_file("/hello", "hello world")
     let d = open_at(&var net, 0, &var core, &var fs, 9, "/hello", 0)
 
@@ -124,7 +110,7 @@ func reads() {
     // Two areas: a read of 6000 bytes into 4096 and 2048.
     var big = TestFs.new()
     big.add_filled("/big", 9000, 0x5A)
-    var bcore = NsCore.new(false)
+    var bcore = test_core(false)
     let bd = open_at(&var net, 1, &var bcore, &var big, 9, "/big", 0)
     let b1 = net.call(1, Source.Desc(bd), &Request.read(6000), 9, Lent.sink(4096), Lent.sink(2048))
     serve(&var net, 1, &var bcore, &var big)
@@ -152,7 +138,7 @@ func reads() {
 func writes() {
     var net = Net.new()
     var fs = TestFs.new()
-    var core = NsCore.new(false)
+    var core = test_core(false)
     let f = fs.add_file("/f", "0123456789")
     let w = open_at(&var net, 0, &var core, &var fs, 9, "/f", 2)
 
@@ -180,7 +166,7 @@ func writes() {
     // Two areas: 5000 bytes, from two areas, whole.
     var big = TestFs.new()
     let bf = big.add_file("/big", "")
-    var bcore = NsCore.new(false)
+    var bcore = test_core(false)
     let bw = open_at(&var net, 1, &var bcore, &var big, 9, "/big", 1)
     let b1 = net.call(1, Source.Desc(bw), &Request.write(6000), 9, Lent.counting(4096, 0),
                       Lent.counting(2048, 7))
@@ -212,7 +198,7 @@ func writes() {
     // O_APPEND: the write goes to the end whatever the offset.
     var afs = TestFs.new()
     let af = afs.add_file("/log", "AAAA")
-    var acore = NsCore.new(false)
+    var acore = test_core(false)
     let a = open_at(&var net, 2, &var acore, &var afs, 9, "/log", 0x401)
     let _a1 = net.call(2, Source.Desc(a), &Request.write(2), 9, Lent.text("bb"), Lent.absent())
     let _a2 = net.call(2, Source.Desc(a), &Request.write(2), 9, Lent.text("cc"), Lent.absent())
@@ -233,7 +219,7 @@ func writes() {
 func seek_stat_truncate() {
     var net = Net.new()
     var fs = TestFs.new()
-    var core = NsCore.new(false)
+    var core = test_core(false)
     let f = fs.add_file("/hello", "hello world")
     let d = open_at(&var net, 0, &var core, &var fs, 9, "/hello", 2)
 
@@ -277,7 +263,7 @@ func seek_stat_truncate() {
 func readdir() {
     var net = Net.new()
     var fs = TestFs.new()
-    var core = NsCore.new(false)
+    var core = test_core(false)
     fs.add_file("/a", "")
     fs.add_dir("/d")
     fs.add_file("/b", "")
@@ -312,7 +298,7 @@ func readdir() {
 func refusals() {
     var net = Net.new()
     var fs = TestFs.new()
-    var core = NsCore.new(false)
+    var core = test_core(false)
     fs.add_file("/f", "data")
     fs.add_dir("/dir")
     let ro = open_at(&var net, 0, &var core, &var fs, 9, "/f", 0)

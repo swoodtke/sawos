@@ -27,11 +27,11 @@
 // The process ends, exit 0, when the namespace connection has no client end
 // left and every mount handle's far end is gone.
 
-import sos.{AttachMode, PIPE_MSG_HANDLES, SosStatus, WaitResult}
+import sos.{AttachMode, WaitResult}
 import nscore.{MAX_MOUNTS, NsCore, Source}
 import nscore.notree.{NoTree}
 import nsport
-import nsport.{SosPort}
+import nsport.{NO_DESCS, Own, SosPort}
 import sosmain
 import mountconfig
 
@@ -40,35 +40,16 @@ static TAG_NS: UInt = 2
 static KEY_NS: UInt = 1
 /// Mount `i`'s handle is attached under `KEY_MOUNT + i`.
 static KEY_MOUNT: UInt = 8
-/// The port's description connections, none of which a namespace server with
-/// no tree of its own makes.
+/// The port's own keys, the last of the process's: its description
+/// connections', and past them one for each held request it watches.
 static KEY_CONN: UInt = 32
-/// A held request's claim is watched under a key from here up.
-static KEY_HELD: UInt = 1024
+
+/// What of its rows the process itself takes, at its most, as `process.toml`
+/// lists it.
+static OWN: Own = Own(pipes: NO_DESCS, attachments: 9, handles: 15)
 
 static EXIT_OK: UInt = 0
 static EXIT_FAILED: UInt = 1
-
-/// The handles the process may hold, `process.toml`'s `handles`. A wait that
-/// answers `NoResource` or `QuotaExceeded` has found its table full, so the
-/// loop's own count is held below it: the port keeps at most `OB_SLOTS`
-/// obligations and `LINK_SLOTS` links, and one more delivery mints its
-/// obligation and the handles it carries before the table says no; the rest is
-/// the process's own (its Process, two Threads, the Waiter) with some to spare.
-/// A wait that fails so is retried all the same, after a yield.
-static HANDLE_QUOTA: Int = 64
-static_assert(nsport.OB_SLOTS + 1 + PIPE_MSG_HANDLES + nsport.LINK_SLOTS + 8 <= HANDLE_QUOTA,
-              "the port's tables fit the handle quota with a delivery in hand")
-
-/// Whether a wait that failed with `why` is to be waited again: the table was
-/// full and the message stays staged.
-func temporary(why: &SosStatus) -> Bool {
-    match why {
-        case NoResource -> true,
-        case QuotaExceeded -> true,
-        case _ -> false,
-    }
-}
 
 struct Shell {
     port: SosPort,
@@ -107,8 +88,7 @@ extension Shell {
                 // An inlet a client sent is not a mount: it is released with
                 // the message, and the core refuses the op.
                 self.core.request(&var self.port, &var self.tree, &adm.inc)
-                nsport.watch_held(&var self.port, &var self.core, &var self.tree, adm.inc.ob,
-                                  KEY_HELD)
+                nsport.watch_held(&var self.port, &var self.core, &var self.tree, adm.inc.ob)
             },
             case _ -> {},
         }
@@ -125,9 +105,12 @@ extension Shell {
 // Start
 // =============================================================================
 
-/// The serving thread's stack: building the core holds copies of it in the
-/// frames that return it; the main thread only starts the worker and joins it.
-static WORK_STACK_WORDS: Int = 65_536
+/// The serving thread's stack. The deepest op is a path op, whose two paths and
+/// the buffers they are read through are on it, over the frame that starts the
+/// process; no call here nests by what clients send. The tables are on the
+/// heap, and the main thread only starts the worker and joins it.
+static WORK_STACK_BYTES: Int = 0x2_0000
+static WORK_STACK_WORDS: Int = WORK_STACK_BYTES / sizeof<UInt>()
 unsafe static var WORK_STACK: [UInt; WORK_STACK_WORDS] = [0; WORK_STACK_WORDS]
 
 func work_stack_top() unsafe -> UInt {
@@ -169,8 +152,16 @@ func run() -> UInt {
     let waiter = try sosmain.context().process().waiter_create() catch {
         return failed("the Waiter", &error)
     }
-    var shell = Shell(port: SosPort.new(move waiter, KEY_CONN), core: NsCore.new(false),
-                      tree: NoTree.new(), mounts_alive: 0)
+    let limits = try nsport.limits(&OWN) catch { return failed("its rows", &error) }
+    let port = try SosPort.new(move waiter, KEY_CONN, &limits) catch {
+        return failed("the port's tables", &error)
+    }
+    // Anyone may send on its connection, so it takes no one's word for whom a
+    // request is for.
+    let core = try NsCore.new(false, false, &limits) catch {
+        return failed("the core's tables", &error)
+    }
+    var shell = Shell(port: move port, core: move core, tree: NoTree.new(), mounts_alive: 0)
     var i = 0
     while i < mountconfig.MOUNTS {
         // Mount `i` is the core's point `i`: the points are declared in the
@@ -200,16 +191,7 @@ func run() -> UInt {
 func serve(s: &var Shell) -> UInt {
     var ns_gone = false
     while {
-        let wake = try s.port.waiter.wait() catch {
-            // A delivery that hands over handles finds the table full, and the
-            // message stays staged. See `HANDLE_QUOTA`.
-            if temporary(&error) {
-                let me = try sosmain.context().process().thread_self() catch { continue }
-                let _ = me.yield_now()
-                continue
-            }
-            return failed("wait", &error)
-        }
+        let wake = try s.port.next() catch { return failed("wait", &error) }
         let key = wake.key
         let kind = kind_of(&wake)
         if key == KEY_NS {
@@ -229,12 +211,12 @@ func serve(s: &var Shell) -> UInt {
                 match what {
                     case Message(m, r) -> {
                         nsport.mount_request(&var s.port, &var s.core, &var s.tree, i, move m,
-                                             move r, KEY_HELD)
+                                             move r)
                     },
                     case _ -> {},
                 }
             }
-        } else if key >= KEY_HELD {
+        } else if s.port.is_watch(key) {
             nsport.abandoned(&var s.port, &var s.core, &var s.tree, key)
         }
         if ns_gone && s.mounts_alive == 0 { break }

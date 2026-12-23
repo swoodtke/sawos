@@ -5,8 +5,9 @@
 //! in slot `k - 1`. A directory entry is a slot of its own table, found by
 //! the id of its directory and its name.
 
+import nscore.copy.{copy_bytes}
 import nscore.path.{Path}
-import nscore.tree.{Buf, DirChunk, FileId, Found, ImageId, NsTree}
+import nscore.tree.{Buf, DirChunk, FileId, Found, ImageId, NsTree, Opening}
 import nsproto.{FileKind, Frame, NAME_MAX, NsErr, NsOp, NsStat, NsStatfs, Reply,
                 Request}
 
@@ -102,6 +103,11 @@ public static EMPTY: TmpTree = TmpTree(
     now_sec: 0,
     now_nsec: 0, root_mode: 0x1ED, root_mtime_sec: 0, root_mtime_nsec: 0, root_ctime_sec: 0,
     root_ctime_nsec: 0)
+
+/// Zeroes `into`.
+func zero(into: &var [UInt8]) {
+    for i in 0..into.len() { into[i] = 0 }
+}
 
 extension TmpTree {
     /// An empty tree.
@@ -269,23 +275,30 @@ extension TmpTree {
 
     // Making and freeing.
 
-    /// A new inode of `kind` and `mode`, named `n` bytes of `p` from `from` in
-    /// `dir`: its id.
-    func create(&var self, dir: Int, p: &Path, from: Int, n: Int, kind: FileKind,
-                mode: UInt32) -> Result<Int, NsErr> {
-        var slot = -1
+    /// A free inode, or -1.
+    func free_inode_slot(&self) -> Int {
         var i = 0
-        while i < MAX_INODES && slot < 0 {
-            if not self.inodes[i].used { slot = i }
+        while i < MAX_INODES {
+            if not self.inodes[i].used { return i }
             i = i + 1
         }
-        var entry = -1
+        -1
+    }
+
+    /// A free directory entry, or -1.
+    func free_entry(&self) -> Int {
         var e = 0
-        while e < MAX_DIRENTS && entry < 0 {
-            if not self.dirents[e].used { entry = e }
+        while e < MAX_DIRENTS {
+            if not self.dirents[e].used { return e }
             e = e + 1
         }
-        if slot < 0 || entry < 0 { return NsErr.ENOSPC }
+        -1
+    }
+
+    /// Makes the inode in `slot`, of `kind` and `mode`, named by `entry`: `n`
+    /// bytes of `p` from `from` in `dir`. Both are free. Its id.
+    func create(&var self, slot: Int, entry: Int, dir: Int, p: &Path, from: Int, n: Int,
+                kind: FileKind, mode: UInt32) -> Int {
         self.inodes[slot].used = true
         self.inodes[slot].kind = kind
         self.inodes[slot].mode = mode & PERM_MASK
@@ -302,7 +315,7 @@ extension TmpTree {
         self.bump(slot + 1)
         self.name_entry(entry, dir, slot + 1, &p, from, n)
         self.stamp(dir, false, true, true)
-        return slot + 1
+        slot + 1
     }
 
     func name_entry(&var self, e: Int, dir: Int, ino: Int, p: &Path, from: Int, n: Int) {
@@ -356,11 +369,8 @@ extension TmpTree {
             if not self.block_used[b] {
                 self.block_used[b] = true
                 self.blocks_used = self.blocks_used + 1
-                var j = 0
-                while j < BLOCK_BYTES {
-                    self.store[b * BLOCK_BYTES + j] = 0
-                    j = j + 1
-                }
+                let at = b * BLOCK_BYTES
+                zero(&var self.store[at..at + BLOCK_BYTES])
                 return b
             }
             b = b + 1
@@ -379,11 +389,8 @@ extension TmpTree {
             if tail != 0 {
                 let b = self.inodes[id - 1].map[len / BLOCK_BYTES] as Int
                 if b != 0 {
-                    var j = tail
-                    while j < BLOCK_BYTES {
-                        self.store[(b - 1) * BLOCK_BYTES + j] = 0
-                        j = j + 1
-                    }
+                    let at = (b - 1) * BLOCK_BYTES
+                    zero(&var self.store[at + tail..at + BLOCK_BYTES])
                 }
             }
         }
@@ -400,32 +407,32 @@ extension TmpTree {
               size: self.inodes[id - 1].size as UInt64)
     }
 
-    /// Opens entry `n` bytes of `p` from `from` of directory `dir`, creating
-    /// it as `flags` say.
-    func open_in(&var self, dir: Int, p: &Path, from: Int, n: Int, flags: UInt32,
-                 mode: UInt32) -> Result<Found, NsErr> {
+    /// What an open of the entry named `n` bytes of `p` from `from` in
+    /// directory `dir` opens, or why it does not. Nothing changes.
+    func find_in(&self, dir: Int, p: &Path, from: Int, n: Int,
+                 flags: UInt32) -> Result<Opening, NsErr> {
         // Nothing is found or made in a directory that has no name left.
         if not self.linked(dir) { return NsErr.ENOENT }
         let e = self.find(dir, &p, from, n)
-        var id = 0
         if e < 0 {
             if (flags & O_CREAT) == 0 { return NsErr.ENOENT }
-            id = try self.create(dir, &p, from, n, FileKind.Regular, mode) catch { return error }
-        } else {
-            if (flags & O_CREAT) != 0 && (flags & O_EXCL) != 0 { return NsErr.EEXIST }
-            id = self.dirents[e].ino
-            let dirlike = self.is_dir(id)
-            if dirlike && ((flags & O_ACCMODE) != 0 || (flags & O_CREAT) != 0 ||
-                           (flags & O_TRUNC) != 0) {
-                return NsErr.EISDIR
-            }
-            if (flags & O_DIRECTORY) != 0 && not dirlike { return NsErr.ENOTDIR }
-            if (flags & O_TRUNC) != 0 && not dirlike {
-                self.resize(id, 0)
-            }
+            let slot = self.free_inode_slot()
+            let entry = self.free_entry()
+            if slot < 0 || entry < 0 { return NsErr.ENOSPC }
+            let made = Found(file: FileId(id: (slot + 1) as UInt64), kind: FileKind.Regular,
+                             size: 0)
+            return Opening(found: made, creates: true, dir: FileId(id: dir as UInt64), at: from,
+                           len: n, entry: entry)
         }
-        if id != 0 { self.inodes[id - 1].opens = self.inodes[id - 1].opens + 1 }
-        return self.found(id)
+        if (flags & O_CREAT) != 0 && (flags & O_EXCL) != 0 { return NsErr.EEXIST }
+        let id = self.dirents[e].ino
+        let dirlike = self.is_dir(id)
+        if dirlike && ((flags & O_ACCMODE) != 0 || (flags & O_CREAT) != 0 ||
+                       (flags & O_TRUNC) != 0) {
+            return NsErr.EISDIR
+        }
+        if (flags & O_DIRECTORY) != 0 && not dirlike { return NsErr.ENOTDIR }
+        return Opening.of(self.found(id))
     }
 
     // The stat record.
@@ -466,9 +473,10 @@ extension TmpTree {
         let dir = try self.parent_of(&a) catch { return error }
         let s = a.component(a.count() - 1)
         if self.find(dir, &a, s.start, s.len) >= 0 { return NsErr.EEXIST }
-        let _ = try self.create(dir, &a, s.start, s.len, FileKind.Directory, mode) catch {
-            return error
-        }
+        let slot = self.free_inode_slot()
+        let entry = self.free_entry()
+        if slot < 0 || entry < 0 { return NsErr.ENOSPC }
+        self.create(slot, entry, dir, &a, s.start, s.len, FileKind.Directory, mode)
         return
     }
 
@@ -552,12 +560,7 @@ extension TmpTree {
         let dir = try self.parent_of(&b) catch { return error }
         let s = b.component(b.count() - 1)
         if self.find(dir, &b, s.start, s.len) >= 0 { return NsErr.EEXIST }
-        var entry = -1
-        var e = 0
-        while e < MAX_DIRENTS && entry < 0 {
-            if not self.dirents[e].used { entry = e }
-            e = e + 1
-        }
+        let entry = self.free_entry()
         if entry < 0 { return NsErr.ENOSPC }
         self.name_entry(entry, dir, id, &b, s.start, s.len)
         self.inodes[id - 1].nlink = self.inodes[id - 1].nlink + 1
@@ -623,24 +626,36 @@ extension TmpTree: NsTree {
         self.found(id)
     }
 
-    func open(&var self, path: &Path, flags: UInt32, mode: UInt32) -> Result<Found, NsErr> {
+    func find_open(&self, path: &Path, flags: UInt32) -> Result<Opening, NsErr> {
         if path.is_root() {
             if (flags & O_ACCMODE) != 0 || (flags & O_CREAT) != 0 || (flags & O_TRUNC) != 0 {
                 return NsErr.EISDIR
             }
-            return self.found(0)
+            return Opening.of(self.found(0))
         }
         let dir = try self.parent_of(&path) catch { return error }
         let s = path.component(path.count() - 1)
-        return self.open_in(dir, &path, s.start, s.len, flags, mode)
+        return self.find_in(dir, &path, s.start, s.len, flags)
     }
 
-    func lookup(&var self, dir: FileId, name: &Path, flags: UInt32,
-                mode: UInt32) -> Result<Found, NsErr> {
+    func find_lookup(&self, dir: FileId, name: &Path, flags: UInt32) -> Result<Opening, NsErr> {
         let d = dir.id as Int
         if not self.is_dir(d) { return NsErr.ENOTDIR }
         // The name is one component: `/name`.
-        return self.open_in(d, &name, 1, name.len - 1, flags, mode)
+        return self.find_in(d, &name, 1, name.len - 1, flags)
+    }
+
+    func open(&var self, o: &Opening, path: &Path, flags: UInt32, mode: UInt32) -> Found {
+        let id = o.found.file.id as Int
+        if id == 0 { return o.found }
+        if o.creates {
+            self.create(id - 1, o.entry, o.dir.id as Int, &path, o.at, o.len, FileKind.Regular,
+                        mode)
+        } else if (flags & O_TRUNC) != 0 {
+            self.resize(id, 0)
+        }
+        self.inodes[id - 1].opens = self.inodes[id - 1].opens + 1
+        self.found(id)
     }
 
     func path_op(&var self, req: &Request, a: &Path, b: &Path) -> Result<Frame, NsErr> {
@@ -702,14 +717,11 @@ extension TmpTree: NsTree {
             var chunk = BLOCK_BYTES - off
             if chunk > n - done { chunk = n - done }
             let b = self.inodes[i].map[pos / BLOCK_BYTES] as Int
-            var j = 0
-            while j < chunk {
-                if b == 0 {
-                    into.bytes[done + j] = 0
-                } else {
-                    into.bytes[done + j] = self.store[(b - 1) * BLOCK_BYTES + off + j]
-                }
-                j = j + 1
+            if b == 0 {
+                zero(&var into.bytes[done..done + chunk])
+            } else {
+                let from = (b - 1) * BLOCK_BYTES + off
+                copy_bytes(&var into.bytes[done..done + chunk], &self.store[from..from + chunk])
             }
             done = done + chunk
         }
@@ -745,11 +757,8 @@ extension TmpTree: NsTree {
             if not full {
                 var chunk = BLOCK_BYTES - off
                 if chunk > n - done { chunk = n - done }
-                var j = 0
-                while j < chunk {
-                    self.store[(b - 1) * BLOCK_BYTES + off + j] = from.bytes[done + j]
-                    j = j + 1
-                }
+                let to = (b - 1) * BLOCK_BYTES + off
+                copy_bytes(&var self.store[to..to + chunk], &from.bytes[done..done + chunk])
                 done = done + chunk
             }
         }

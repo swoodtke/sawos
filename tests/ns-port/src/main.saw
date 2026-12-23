@@ -12,6 +12,14 @@
 //!     answers `PeerClosed`, since the kernel released the obligation the
 //!     post carried.
 //!
+//! A port has a number for every request the core may hold and one more, so a
+//! request that finds the core's table full is still taken, and can be told so.
+//!
+//! A delivery that hands over handles is refused while the process has too few
+//! left, and `next` waits again: with every handle spent and then with one left
+//! of the two a message needs, the message staged first keeps nobody from the
+//! close behind it, and is delivered once there is room.
+//!
 //! The image ops of the port, in the same process: an image built into the pool
 //! the image gives it, answered by a sibling a client maps and reads, kept for
 //! its generation, dropped, and refused for want of a pool. A client that asks
@@ -20,21 +28,36 @@
 //!
 //! A step that does not come out as expected is a `FAILED` line and exit 1.
 
-import sos.{MapAccess, Memory, MemoryRight, PipeInlet, PipeOutlet, PipeReply, Pool}
-import nscore.{Buf, Link, Ob, Source}
+import sos.{AttachMode, MapAccess, Memory, MemoryRight, PipeHandles, PipeInlet, PipeOutlet,
+            PipeReply, Pool}
+import nscore.{Buf, Limits, Link, Ob, Source}
 import nsport
-import nsport.{SosPort}
+import nsport.{Own, SosPort}
 import nsproto
 import nsproto.{NsErr, Reply, Request}
 import sosmain
 
 static TAG_IMAGES: UInt = 2
 
+/// How many requests the core of this port would hold.
+static HELD: Int = 2
+
+/// The keys of the connections `unsafe_full` gives the port's Waiter, below
+/// the port's own.
+static KEY_CARRIER: UInt = 1
+static KEY_FIRST: UInt = 2
+static KEY_SECOND: UInt = 3
+static CONN_KEY: UInt = 32
+
+/// The process's `Handle` row, as `process.toml` has it.
+static HANDLES: Int = 96
+
 static EXIT_OK: Int = 0
 static EXIT_FAILED: Int = 1
 
 static EAGAIN: UInt8 = 11
 static EIO: UInt8 = 5
+static ENOMEM: UInt8 = 12
 
 unsafe static var FAILS: Int = 0
 
@@ -73,7 +96,12 @@ func main() -> Int {
         print("SOS nsport: FAILED: the Waiter")
         return EXIT_FAILED
     }
-    var port = SosPort.new(move waiter, 32)
+    unsafe_rows()
+    // No description.
+    var port = try SosPort.new(move waiter, CONN_KEY, &Limits(descs: 0, held: HELD)) catch {
+        print("SOS nsport: FAILED: the port's tables")
+        return EXIT_FAILED
+    }
     let (client, served) = try sosmain.context().process().pipe_create() catch {
         print("SOS nsport: FAILED: the clients' connection")
         return EXIT_FAILED
@@ -98,6 +126,8 @@ func main() -> Int {
         return EXIT_FAILED
     }
     unsafe_images(&client, &served, &var port, move pool)
+    unsafe_numbers(&client, &served, &var port)
+    unsafe_full(&var port)
     unsafe_run(&client, &served, &poster, move far_out, &var port)
     unsafe_write_refused(&client, &served, &var port)
     if unsafe_fails() == 0 { return EXIT_OK }
@@ -105,6 +135,115 @@ func main() -> Int {
 }
 
 func unsafe_fails() unsafe -> Int { FAILS }
+
+/// The tables' lengths off this process's own rows, `process.toml`'s: 8
+/// connections, 20 attachments and 96 handles.
+func unsafe_rows() {
+    var ok = false
+    match nsport.limits(&Own(pipes: 1, attachments: 3, handles: 80)) {
+        case Ok(l) -> { ok = l.descs == 7 && l.held == 10 },
+        case Err(_) -> {},
+    }
+    say(ok, "rows with room are the tables' lengths")
+    var named = false
+    match nsport.limits(&Own(pipes: 8, attachments: 3, handles: 80)) {
+        case Ok(_) -> {},
+        case Err(why) -> { named = why.to_string().equals("the pipes row is 8 and needs 9") },
+    }
+    say(named, "a pipes row with room for no description is refused by name")
+}
+
+/// What a call the port answers `ENOMEM` is told, or 255 for one it has no
+/// number for.
+func refused_call(client: &PipeInlet, served: &PipeOutlet, port: &var SosPort) -> Int {
+    let (claim, ob) = try call(&client, &served, &var port) catch { return 255 }
+    port.reply(ob, &Reply.status(NsErr.ENOMEM))
+    status_of(move claim)
+}
+
+/// A sibling of `inlet`, or none when the process has no handle left.
+func sibling(inlet: &PipeInlet) -> PipeInlet? {
+    let one = try inlet.mint() catch { return None }
+    return move one
+}
+
+/// As many requests in hand as the core holds, and the one that finds it full.
+func unsafe_numbers(client: &PipeInlet, served: &PipeOutlet, port: &var SosPort) {
+    var claims = Vector<PipeReply>()
+    var obs = Vector<Ob>()
+    for _i in 0..HELD {
+        let (claim, ob) = try call(&client, &served, &var port) catch { break }
+        try! claims.push(move claim)
+        try! obs.push(ob)
+    }
+    say(obs.len() == HELD, "the port takes every request the core may hold")
+    say(refused_call(&client, &served, &var port) == (ENOMEM as Int),
+        "and the one past them, to be told ENOMEM")
+    for i in 0..obs.len() { port.reply(obs[i], &Reply.status(NsErr.Ok)) }
+}
+
+/// The key of the next delivery and whether it was a peer's close: 0 for a
+/// wait that ended in a refusal.
+func next_key(port: &SosPort) -> (UInt, Bool) {
+    let wake = try port.next() catch { return (0, false) }
+    match wake.what {
+        case Readable(state) -> match state {
+            case PeerGone -> (wake.key, true),
+            case Msg -> (wake.key, false),
+        },
+        case _ -> (wake.key, false),
+    }
+}
+
+func unsafe_full(port: &var SosPort) {
+    let (carrier, carrier_out) = try sosmain.context().process().pipe_create() catch {
+        say(false, "a connection to carry a handle")
+        return
+    }
+    let (first, first_out) = try sosmain.context().process().pipe_create() catch {
+        say(false, "a connection to close")
+        return
+    }
+    let (second, second_out) = try sosmain.context().process().pipe_create() catch {
+        say(false, "another to close")
+        return
+    }
+    var given = port.waiter.give(outlet: move carrier_out, key: KEY_CARRIER,
+                                 mode: AttachMode.Persistent).is_ok()
+    given = port.waiter.give(outlet: move first_out, key: KEY_FIRST,
+                             mode: AttachMode.Persistent).is_ok() && given
+    given = port.waiter.give(outlet: move second_out, key: KEY_SECOND,
+                             mode: AttachMode.Persistent).is_ok() && given
+    say(given, "three connections are the Waiter's")
+
+    // The message is ready first: it carries a handle, so it needs two.
+    var handles = PipeHandles.none()
+    if let cargo = sibling(&carrier) { handles.put(0, inlet: move cargo) }
+    let f = Request.stat(0).encode()
+    let claim = try carrier.post_with(&f.bytes, f.len, &var handles) catch {
+        say(false, "a message that carries a handle")
+        return
+    }
+    let _ = move first
+    var spent = Vector<PipeInlet>()
+    try! spent.reserve(HANDLES)
+    while let one = sibling(&carrier) { try! spent.push(move one) }
+    let (key1, gone1) = next_key(&port)
+    say(key1 == KEY_FIRST && gone1, "with no handle left, the close behind a message is delivered")
+    let _ = port.waiter.remove(KEY_FIRST)
+
+    // Its own end was a handle, and is the one left.
+    let _ = move second
+    let (key2, gone2) = next_key(&port)
+    say(key2 == KEY_SECOND && gone2, "and with one left of the two it needs")
+    let _ = port.waiter.remove(KEY_SECOND)
+
+    spent.clear()
+    let (key3, gone3) = next_key(&port)
+    say(key3 == KEY_CARRIER && not gone3, "and with room the message is delivered")
+    let _ = port.waiter.remove(KEY_CARRIER)
+    let _ = move claim
+}
 
 func unsafe_run(client: &PipeInlet, served: &PipeOutlet, poster: &PipeInlet,
                 far: PipeOutlet, port: &var SosPort) {

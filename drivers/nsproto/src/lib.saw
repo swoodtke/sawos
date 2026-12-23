@@ -7,12 +7,14 @@
 //!
 //! ```text
 //! head   0  op
-//!        1  flags: FLAG_OFFSET, FLAG_TOKEN, FLAG_INLINE, FLAG_WRITE
+//!        1  flags: FLAG_OFFSET, FLAG_TOKEN, FLAG_INLINE, FLAG_WRITE,
+//!           FLAG_CLIENT
 //!        2  token: the transfer a piece or a `Begin` names
 //!        3  inline_len: the inline bytes (FLAG_INLINE)
 //!        4  skip u32: the bytes of the path the chain has consumed
 //! words  8  a u64     16  b u64     24  c u64     32  d u64
-//! inline at 40 for a path op, at 24 for any other op
+//! client 40 u32, a path op's alone: whom it was forwarded for (FLAG_CLIENT)
+//! inline at 44 for a path op, at 24 for any other op
 //! ```
 //!
 //! # Path ops
@@ -21,6 +23,11 @@
 //! server's root riding as area 0 (a second path as area 1) of the request,
 //! read from byte `skip` on. A forwarder that rewrites a path instead sends it
 //! inline (`FLAG_INLINE`), and `skip` is then 0.
+//!
+//! A forwarder names the client it took the request from (`client`,
+//! `FLAG_CLIENT`), since the kernel stamps the message with the forwarder's
+//! own pid. Anyone can write the word: a server believes it only on a
+//! connection that nobody but its host can send on.
 //!
 //! ```text
 //! op        words                              answers
@@ -108,8 +115,12 @@ public static NAME_MAX: Int = 255
 /// The head's bytes, and where the words begin.
 public static HEAD_BYTES: Int = 8
 
-/// Where inline bytes sit: after a path op's words, and after any other op's.
-public static INLINE_PATH_AT: Int = 40
+/// Where a path op's `client` sits, after its words.
+public static CLIENT_AT: Int = 40
+
+/// Where inline bytes sit: after a path op's `client`, and after any other
+/// op's words.
+public static INLINE_PATH_AT: Int = CLIENT_AT + 4
 public static INLINE_DATA_AT: Int = 24
 
 /// The most inline bytes of a path op and of any other.
@@ -132,7 +143,8 @@ public static FLAG_OFFSET: UInt8 = 1
 public static FLAG_TOKEN: UInt8 = 2
 public static FLAG_INLINE: UInt8 = 4
 public static FLAG_WRITE: UInt8 = 8
-static FLAG_KNOWN: UInt8 = 15
+public static FLAG_CLIENT: UInt8 = 16
+static FLAG_KNOWN: UInt8 = 31
 
 /// The op byte. Raw-backed because it crosses a wire: each value is stated.
 public enum NsOp: UInt8 {
@@ -412,6 +424,8 @@ public struct Request {
     b: UInt64,
     c: UInt64,
     d: UInt64,
+    /// The pid a path op was forwarded for, when it names one.
+    client: UInt32,
     inline_len: Int,
     inline: [UInt8; MAX_INLINE_DATA],
 }
@@ -423,7 +437,7 @@ extension Request {
     /// A request of `op` with every word zero.
     public init(op: NsOp) -> Request {
         Request(op: op, flags: 0, token: 0, skip: 0, a: 0, b: 0, c: 0, d: 0,
-                inline_len: 0, inline: [0; MAX_INLINE_DATA])
+                client: 0, inline_len: 0, inline: [0; MAX_INLINE_DATA])
     }
 
     public static func open(flags: UInt32, mode: UInt32) -> Request {
@@ -617,6 +631,7 @@ extension Request {
         r.b = self.b
         r.c = self.c
         r.d = self.d
+        r.client = self.client
         r.inline_len = self.inline_len
         r.inline = self.inline
         r
@@ -630,6 +645,17 @@ extension Request {
         r.inline = bytes
         r
     }
+
+    /// The request as forwarded for client `pid`, whoever it named before.
+    public func for_client(&self, pid: UInt32) -> Request {
+        var r = self.skipping(self.skip)
+        r.flags = r.flags | FLAG_CLIENT
+        r.client = pid
+        r
+    }
+
+    /// The client a forwarder says the request is for, if it says one.
+    public func names_client(&self) -> Bool { (self.flags & FLAG_CLIENT) != 0 }
 
     public func explicit_offset(&self) -> Bool { (self.flags & FLAG_OFFSET) != 0 }
 
@@ -653,6 +679,10 @@ extension Request {
         if w > 1 { f.put_word(16, self.b) }
         if w > 2 { f.put_word(24, self.c) }
         if w > 3 { f.put_word(32, self.d) }
+        if self.names_client() {
+            f.put_u32(CLIENT_AT, self.client)
+            len = CLIENT_AT + 4
+        }
         if self.is_inline() {
             let at = self.op.inline_at()
             // Bytes past the body are not written: the head still counts them,
@@ -688,6 +718,12 @@ extension Request {
         if w > 1 { r.b = f.word(16) }
         if w > 2 { r.c = f.word(24) }
         if w > 3 { r.d = f.word(32) }
+        if (flags & FLAG_CLIENT) != 0 {
+            // Only a path op is forwarded.
+            if op.class() != OpClass.Path { return WireError.Flags(flags) }
+            if f.len < ((CLIENT_AT + 4) as UInt) { return WireError.Length(f.len) }
+            r.client = f.u32(CLIENT_AT)
+        }
         let n = f.bytes[3] as Int
         if (flags & FLAG_INLINE) != 0 {
             let at = op.inline_at()

@@ -2,8 +2,8 @@
 // built and decoded back, each malformed message refused by name, and each
 // reply's layout round-tripped.
 
-import nsproto.{AREAS, AREA_BYTES, BODY_BYTES, DirRead, FLAG_INLINE, FLAG_OFFSET,
-                FLAG_TOKEN, FLAG_WRITE, FileKind, Frame, INLINE_DATA_AT, INLINE_PATH_AT,
+import nsproto.{AREAS, AREA_BYTES, BODY_BYTES, CLIENT_AT, DirRead, FLAG_CLIENT,
+                FLAG_INLINE, FLAG_OFFSET, FLAG_TOKEN, FLAG_WRITE, FileKind, Frame, INLINE_DATA_AT, INLINE_PATH_AT,
                 MAX_INLINE_DATA, MAX_REPLY_INLINE, NsErr, NsOp, NsStat, NsStatfs,
                 OpClass, OpenedFile, Reply, Request, WireError}
 
@@ -33,7 +33,8 @@ func refused(f: Frame, want: WireError) -> Bool {
 func main() {
     check(BODY_BYTES == 128 && AREAS == 2 && AREA_BYTES == 4096,
           "the body and the areas are the kernel's")
-    check(FLAG_OFFSET == 1 && FLAG_TOKEN == 2 && FLAG_INLINE == 4 && FLAG_WRITE == 8,
+    check(FLAG_OFFSET == 1 && FLAG_TOKEN == 2 && FLAG_INLINE == 4 && FLAG_WRITE == 8 &&
+          FLAG_CLIENT == 16,
           "the flag bits")
 
     // The op bytes, one by one.
@@ -107,9 +108,10 @@ func main() {
     path[0] = 0x2F
     path[1] = 0x78
     let inl = Request.stat(0).with_inline(&path, 2).encode()
-    check(inl.len == 42 && inl.bytes[1] == 4 && inl.bytes[3] == 2 &&
+    check(inl.len == 46 && inl.bytes[1] == 4 && inl.bytes[3] == 2 &&
           inl.bytes[INLINE_PATH_AT] == 0x2F && inl.bytes[INLINE_PATH_AT + 1] == 0x78,
-          "a path op's inline bytes sit at 40")
+          "a path op's inline bytes sit at 44")
+    named_client(&path)
     let wi = Request.write(2).with_inline(&path, 2).encode()
     check(wi.len == 26 && wi.bytes[INLINE_DATA_AT] == 0x2F, "other ops' inline bytes sit at 24")
 
@@ -152,8 +154,8 @@ func main() {
     check(WireError.UnknownOp(99).status() == NsErr.ENOSYS &&
           WireError.NoHead.status() == NsErr.EINVAL, "an unknown op is ENOSYS, the rest EINVAL")
     bad.bytes[0] = 19
-    bad.bytes[1] = 16
-    check(refused(bad, WireError.Flags(16)), "a flag bit the protocol lacks")
+    bad.bytes[1] = 32
+    check(refused(bad, WireError.Flags(32)), "a flag bit the protocol lacks")
     bad.bytes[1] = 0
     check(refused(bad, WireError.Length(8)), "a Begin with no words")
     var short = Request.begin(true, 1, 0).encode()
@@ -168,7 +170,7 @@ func main() {
     var cut = Request.write(1).with_inline(&path, 4).encode()
     cut.len = 26
     check(refused(cut, WireError.Length(26)), "inline bytes the message does not hold")
-    let cutp = Request.stat(0).with_inline(&path, 89).encode()
+    let cutp = Request.stat(0).with_inline(&path, 85).encode()
     check(refused(cutp, WireError.Length(cutp.len)), "a path op's inline bytes end at 128")
 
     // The replies.
@@ -225,6 +227,29 @@ func main() {
     check((try! Reply.readdir_of(&df)) == dr, "readdir reads back")
 }
 
+/// The client a forwarder names: at 40, in a path op alone, whatever the op's
+/// own words, and beside an inline path.
+func named_client(path: &[UInt8; MAX_INLINE_DATA]) {
+    let f = Request.stat(0).for_client(0x0102_0304).encode()
+    check(CLIENT_AT == 40 && f.len == 44 && f.bytes[1] == 16 && f.bytes[40] == 4 &&
+          f.bytes[43] == 1, "a path op's client sits at 40")
+    let r = try! Request.decode(&f)
+    check(r.names_client() && r.client == 0x0102_0304, "and reads back")
+    check(roundtrip(Request.utimens(1, 2, 3, 4).for_client(7)) &&
+          roundtrip(Request.open(0, 0).with_inline(&path, 84).for_client(7)),
+          "with four words, and with an inline path that fills the body")
+    check(Request.stat(0).for_client(7).for_client(9).client == 9,
+          "a forwarder names its own client over one the request named")
+    check(not Request.stat(0).names_client(), "a request names none until it is forwarded")
+    var cut = f
+    cut.len = 43
+    check(refused(cut, WireError.Length(43)), "a client the message does not hold")
+    var desc = Request.fstat().encode()
+    desc.bytes[1] = FLAG_CLIENT
+    desc.len = 44
+    check(refused(desc, WireError.Flags(FLAG_CLIENT)), "a client on an op nothing forwards")
+}
+
 func inl_request(path: [UInt8; MAX_INLINE_DATA]) -> Request {
-    Request.stat(0).with_inline(&path, 88)
+    Request.stat(0).with_inline(&path, 84)
 }

@@ -1,0 +1,53 @@
+// hog: a client that takes all it can of tmpfs and lets go of none of it.
+//
+// It opens `/f` until it is refused, or, in the other mode, opens it a
+// number of times and posts requests on every description until no more are
+// held. It holds what it got to one client's share (`hogscript`), says it,
+// tells the program beside it on the `go` connection, and waits there; and
+// when that one answers it ends, with everything in hand, which is the
+// server's to clear up.
+
+import sos.{PipeInlet}
+import hogkit.{EMFILE, ENOMEM, MODE_OPEN, OK, hold_all, open_more}
+import hogscript
+import nsproto.{Request}
+import sosmain
+
+static TAG_NS: UInt = 2
+static TAG_GO: UInt = 3
+
+func failed(what: String, n: Int) -> Int {
+    print("SOS hog: FAILED: {}: {}", what, n)
+    1
+}
+
+func main() -> Int {
+    var set = sosmain.take_boot_set()
+    guard var ns_rec = set.take(TAG_NS) else { return failed("no namespace", 0) }
+    guard let ns = ns_rec.take_inlet() else { return failed("no namespace", 0) }
+    guard var go_rec = set.take(TAG_GO) else { return failed("no go connection", 0) }
+    guard let go = go_rec.take_inlet() else { return failed("no go connection", 0) }
+    var files = Vector<PipeInlet>()
+    if hogscript.mode() == MODE_OPEN {
+        let said = open_more(&ns, &var files, hogscript.files())
+        if said != EMFILE { return failed("an open past its share answers", said) }
+        if files.len() != hogscript.alone() { return failed("it opened", files.len()) }
+        print("SOS hog: one client opens its share of the files and is told EMFILE: {}", files.len())
+        return wait_and_end(&go)
+    }
+    let said = open_more(&ns, &var files, hogscript.files())
+    if said != OK { return failed("its files", said) }
+    let t = hold_all(&files)
+    if t.status != ENOMEM { return failed("a request past its share answers", t.status) }
+    if t.held != hogscript.alone() { return failed("it is held", t.held) }
+    print("SOS hog: one client is held its share of the requests and is told ENOMEM: {}", t.held)
+    wait_and_end(&go)
+}
+
+/// Tells the program beside it, and ends once that one has answered.
+func wait_and_end(go: &PipeInlet) -> Int {
+    let f = Request.fstat().encode()
+    let _ = try go.send(&f.bytes, f.len) catch { return failed("the program beside it is gone", 0) }
+    print("SOS hog: it ends with all of it in hand")
+    0
+}

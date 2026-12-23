@@ -1,0 +1,119 @@
+// hog-neighbour: a program that works in tmpfs beside one that holds all it
+// can (`tests/hog`).
+//
+// It waits for the other to say it has all it can, and then makes a file and
+// moves more through it than one request carries. When requests are what the
+// other holds, it also reads the file the other has locked: the read is held,
+// and not refused. It answers the other, which ends, and then takes as much as
+// a client alone may, which is what the other had: every place the server gave
+// it is back.
+
+import sos.{AttachMode, PipeInlet, PipeOutlet, PipeReply, PipeRequest}
+import hogkit.{DATA_BYTES, EMFILE, MODE_HELD, MODE_OPEN, O_CREAT, O_RDWR, OK, hold_all, open,
+               open_more, status_of, transfer, yield_now}
+import hogscript
+import nsproto.{NsErr, Reply, Request}
+import sosmain
+
+static TAG_NS: UInt = 2
+static TAG_GO: UInt = 3
+
+func failed(what: String, n: Int) -> Int {
+    print("SOS neighbour: FAILED: {}: {}", what, n)
+    1
+}
+
+/// Waits for the one message on `go`: the obligation the other is parked on.
+func wait_for(go: PipeOutlet) -> PipeRequest? {
+    let waiter = try sosmain.context().process().waiter_create() catch { return None }
+    try waiter.give(outlet: move go, key: 1, mode: AttachMode.Persistent) catch {
+        let (_, back) = move error
+        let _ = move back
+        return None
+    }
+    let wake = try waiter.wait() catch { return None }
+    let (_, what) = (move wake).open()
+    match what {
+        case Message(m, r) -> {
+            let _ = move m
+            return move r
+        },
+        case _ -> { return None },
+    }
+}
+
+func main() -> Int {
+    var set = sosmain.take_boot_set()
+    guard var ns_rec = set.take(TAG_NS) else { return failed("no namespace", 0) }
+    guard let ns = ns_rec.take_inlet() else { return failed("no namespace", 0) }
+    guard var go_rec = set.take(TAG_GO) else { return failed("no go connection", 0) }
+    guard let go = go_rec.take_outlet() else { return failed("no go connection", 0) }
+    guard let told = wait_for(move go) else { return failed("the greedy client is gone", 0) }
+
+    var mine = open(&ns, "/n", O_RDWR | O_CREAT)
+    if mine.conn.is_none() { return failed("its first file is refused", mine.status) }
+    if not transfer(&mine.conn!, DATA_BYTES) { return failed("its transfer", 0) }
+    print("SOS neighbour: a program beside it opens a file, writes {} bytes and reads them back",
+          DATA_BYTES)
+    var files = Vector<PipeInlet>()
+    var behind: PipeReply? = None
+    if hogscript.mode() == MODE_HELD {
+        let said = open_more(&ns, &var files, 1)
+        if said != OK { return failed("the locked file does not open", said) }
+        let read = Request.read_at(4, 0).encode()
+        let claim = try files[0].post(&read.bytes, read.len) catch { return failed("its read", 0) }
+        // Answered once the read before it was taken.
+        let flags = Request.set_flags(0).encode()
+        let _ = files[0].send(&flags.bytes, flags.len)
+        if try claim.ready() catch { true } {
+            return failed("its read of the locked file is answered", status_of(&(move claim).resolve()))
+        }
+        behind = move claim
+        print("SOS neighbour: and its read of the locked file is held, not refused")
+    }
+    let ok = Reply.status(NsErr.Ok)
+    let _ = (move told).reply(&ok.bytes, ok.len)
+
+    let _ = mine.conn.take()
+    if let claim = behind.take() {
+        let said = status_of(&(move claim).resolve())
+        if said != OK { return failed("the read behind the client that ended", said) }
+        print("SOS neighbour: it is answered when the client that locked the file ends")
+    }
+    if hogscript.mode() == MODE_OPEN { take_files(&ns, &var files) } else {
+        take_requests(&ns, &var files)
+    }
+}
+
+/// The other's descriptions are closed one by one, so an open refused meanwhile
+/// is tried again; and then one more is refused.
+func take_files(ns: &PipeInlet, files: &var Vector<PipeInlet>) -> Int {
+    while files.len() < hogscript.alone() {
+        let said = open_more(&ns, &var files, hogscript.alone())
+        if said != OK && said != EMFILE { return failed("an open once the other ended", said) }
+        if said != OK { yield_now() }
+    }
+    let said = open_more(&ns, &var files, hogscript.alone() + 1)
+    if said != EMFILE { return failed("an open past its share answers", said) }
+    print("SOS neighbour: once that one has ended it can open as many: {}", files.len())
+    0
+}
+
+/// The same for the requests: the other's are let go one by one.
+func take_requests(ns: &PipeInlet, files: &var Vector<PipeInlet>) -> Int {
+    while {
+        let said = open_more(&ns, &var files, hogscript.files())
+        if said == OK { break }
+        if said != EMFILE { return failed("its files", said) }
+        yield_now()
+    }
+    while {
+        let t = hold_all(&files)
+        if t.held > hogscript.alone() { return failed("it is held", t.held) }
+        if t.held == hogscript.alone() {
+            print("SOS neighbour: once that one has ended it is held as many: {}", t.held)
+            return 0
+        }
+        yield_now()
+    }
+}

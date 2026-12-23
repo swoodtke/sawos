@@ -152,9 +152,14 @@ drivers/           # userspace device drivers and the protocol packages their
                    # mount handle's) and nscore/ the namespace servers' hosted
                    # core: path reading from the forwarded offset and the
                    # canonical check, the mount table, forwarding, covered
-                   # names, held lookups, the descriptions, the area copies and
-                   # each file's readers-writer lock with its transfers, over
-                   # a `Port` trait and an `NsTree` trait, with a fake
+                   # names, the descriptions, the area copies, and one table of
+                   # everything held for later (lookups, transfers, reads),
+                   # indexed by obligation, from which each file's
+                   # readers-writer lock is read; `share` is the rule both
+                   # tables are shared by: half of a table is kept for clients
+                   # that hold nothing, and a client takes a place while it
+                   # holds fewer than are left; all over a `Port` trait and an
+                   # `NsTree` trait, with a fake
                    # transport that models areas and both outcomes of a bad
                    # one; pipeserve/ is the pipe service's hosted core (the
                    # rings, the ends, the held reads, writes and polls, copy
@@ -172,8 +177,11 @@ drivers/           # userspace device drivers and the protocol packages their
                    # line only once the reply has landed;
                    # nsport/ is a namespace server's access to the kernel
                    # (`nscore`'s `Port` over `sos`, the admission of a
-                   # delivered message, a host's mount handles and a mounted
-                   # server's `Mount` and `Covers`), and svc-namespace/ the
+                   # delivered message, a host's mount handles, a mounted
+                   # server's `Mount` and `Covers`, and `rows`, the lengths of a
+                   # server's tables from its quota rows, which stops a server
+                   # whose row is too short and names the row), and
+                   # svc-namespace/ the
                    # root namespace server `namespaced` on it, hosting the
                    # image's mounts; imagefs/ is the image file server's
                    # hosted core (the index of the archive's `cpio` newc
@@ -322,7 +330,10 @@ templates/product/ # the product template `tools/product.py new` copies: a
 tests/             # kernel entries, test packages, hand-assembled payloads
                    # (posix-run/ and posix-driver/ run a POSIX program of an
                    # image's archive through `procd` and print its lines and
-                   # its status word, for the `posix_files` family);
+                   # its status word, for the `posix_files` family; hog/ is a
+                   # client that takes every place a file server gives it,
+                   # hog-neighbour/ the program beside it that must still be
+                   # served, and hogkit/ what the two share);
                    # images/ holds hand-written image descriptions (TOML,
                    # docs/formats.md); product/ the gate's
                    # product fixture; xtensa-esp32/probe/ the plain ESP32's

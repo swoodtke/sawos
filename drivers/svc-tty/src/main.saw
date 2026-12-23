@@ -14,8 +14,10 @@
 // of a device from the tree at once, and a terminal's reads wait for a line.
 // Every other op on it (`Fstat`, `SetFlags`) and every path op is the core's.
 //
-// A read the line discipline cannot answer is held, with its obligation, and
-// tried again after each byte typed and each tick of the timer a `VTIME` read
+// A read the line discipline cannot answer is held, with its obligation, in
+// the core's one table of held requests, where a client has the share it has of
+// any server's table (`ENOMEM` past it). It is tried again, in the order the
+// reads came, after each byte typed and each tick of the timer a `VTIME` read
 // asks for. A line is consumed only after the reply has landed
 // (`ttycore.answer_read`), so a reader that broke its memory or let go of its
 // claim while the read was held leaves the line for the next reader. A reader
@@ -53,10 +55,10 @@
 // is gone, or when the driver is.
 
 import sos.{AttachMode, PipeInlet, ReplyDelivery, SosStatus, Timer, WaitResult}
-import nscore.{AreaAccess, AreaMeta, Buf, Conn, Incoming, NsCore, Ob, Source, checked_request,
+import nscore.{AreaAccess, Buf, Conn, HeldKind, HeldReq, Incoming, NsCore, Source, checked_request,
                gather, lent_bytes}
 import nsport
-import nsport.{SosPort}
+import nsport.{Own, SosPort}
 import nsproto
 import nsproto.{FileKind, MAX_REPLY_INLINE, NsErr, Reply, Request}
 import procproto.{ProcBody, ProcRequest}
@@ -74,10 +76,13 @@ static TAG_PROC: UInt = 4
 static KEY_NS: UInt = 1
 static KEY_UART: UInt = 2
 static KEY_TIMER: UInt = 3
-/// The port's description connections.
+/// The port's own keys, the last of the process's: its description
+/// connections', and past them one for each held request it watches.
 static KEY_CONN: UInt = 32
-/// A held request's claim is watched under a key from here up.
-static KEY_HELD: UInt = 1024
+
+/// What of its rows the process itself takes, at its most, as `process.toml`
+/// lists it.
+static OWN: Own = Own(pipes: 1, attachments: 3, handles: 16)
 
 static EXIT_OK: UInt = 0
 static EXIT_FAILED: UInt = 1
@@ -85,9 +90,6 @@ static EXIT_FAILED: UInt = 1
 /// The input ring and the line being edited, and the output ring.
 static LINE_BYTES: Int = 1024
 static OUT_BYTES: Int = 256
-
-/// How many reads and polls wait at once.
-static HELD_MAX: Int = 8
 
 /// The group `^C` goes to until `TIOCSPGRP` says another.
 static FOREGROUND: Int = 1
@@ -160,32 +162,6 @@ extension Wire {
 }
 
 // =============================================================================
-// Reads that wait
-// =============================================================================
-
-/// A read or a poll held until the terminal can answer it.
-struct Held {
-    used: Bool,
-    inc: Incoming,
-    slot: Int,
-    /// A read's size, or a poll's events.
-    want: UInt64,
-    poll: Bool,
-    /// A timer is running for the read.
-    timed: Bool,
-}
-
-func blank_inc() -> Incoming {
-    Incoming(ob: Ob(id: -1), source: Source.Ns,
-             frame: nsproto.Frame(len: 0, bytes: [0; nsproto.BODY_BYTES]), pid: 0,
-             forwarded: false, areas: [AreaMeta.none(), AreaMeta.none()], carried: None)
-}
-
-func blank_held() -> Held {
-    Held(used: false, inc: blank_inc(), slot: -1, want: 0, poll: false, timed: false)
-}
-
-// =============================================================================
 // The terminal
 // =============================================================================
 
@@ -196,7 +172,6 @@ struct Term {
     wire: Wire,
     proc: PipeInlet,
     timer: Timer,
-    held: [Held; HELD_MAX],
     group: Int,
     rows: UInt16,
     cols: UInt16,
@@ -245,32 +220,24 @@ extension Term {
 
     // Reads and polls.
 
-    func hold(&var self, inc: &Incoming, slot: Int, want: UInt64, poll: Bool, timed: Bool) -> Bool {
-        var i = 0
-        while i < HELD_MAX {
-            if not self.held[i].used {
-                self.held[i] = Held(used: true, inc: inc, slot: slot, want: want, poll: poll,
-                                    timed: timed)
-                if timed {
-                    let ticks = (self.tty.termios.cc[VTIME] as UInt64) * TENTH_NS
-                    try self.timer.arm(after_ns: ticks) catch {
-                        print("SOS ttyd: the Timer: {}", error)
-                    }
-                }
-                return true
+    /// Holds a read or a poll until the terminal can answer it, or refuses it
+    /// when its client has its share of what is held. `amount` is a read's size
+    /// or a poll's events, and `timed` says a timer runs for the read.
+    func hold(&var self, inc: &Incoming, slot: Int, kind: HeldKind, amount: UInt64, timed: Bool) {
+        var h = HeldReq.of(kind, inc.pid, &inc)
+        h.desc = slot
+        h.amount = amount
+        h.timed = timed
+        try self.core.held.hold(&h) catch {
+            self.port.reply(inc.ob, &Reply.status(error))
+            return
+        }
+        if timed {
+            let ticks = (self.tty.termios.cc[VTIME] as UInt64) * TENTH_NS
+            try self.timer.arm(after_ns: ticks) catch {
+                print("SOS ttyd: the Timer: {}", error)
             }
-            i = i + 1
         }
-        false
-    }
-
-    func held_at(&self, ob: Ob) -> Int {
-        var i = 0
-        while i < HELD_MAX {
-            if self.held[i].used && self.held[i].inc.ob == ob { return i }
-            i = i + 1
-        }
-        -1
     }
 
     /// Answers a read now. `expired` says the read's timer ran out.
@@ -316,12 +283,14 @@ extension Term {
     }
 
     /// Holds a read that cannot answer, or refuses it `EAGAIN` when its
-    /// description does not block or the table is full.
+    /// description does not block.
     func wait_or_refuse(&var self, inc: &Incoming, slot: Int, want: UInt64, timed: Bool,
                         nonblock: Bool) {
-        if nonblock || not self.hold(&inc, slot, want, false, timed) {
+        if nonblock {
             self.port.reply(inc.ob, &Reply.status(NsErr.EAGAIN))
+            return
         }
+        self.hold(&inc, slot, HeldKind.Read, want, timed)
     }
 
     func serve_poll(&var self, inc: &Incoming, req: &Request, slot: Int) {
@@ -331,37 +300,35 @@ extension Term {
             self.port.reply(inc.ob, &Reply.count(ready))
             return
         }
-        if not self.hold(&inc, slot, req.a, true, false) {
-            self.port.reply(inc.ob, &Reply.status(NsErr.EAGAIN))
-        }
+        self.hold(&inc, slot, HeldKind.Poll, req.a, false)
     }
 
-    /// Tries every held request again, oldest slot first: after a byte typed,
-    /// a change of settings or a timer's tick.
+    /// Tries every held read and poll again, in the order they came: after a
+    /// byte typed, a change of settings or a timer's tick.
     func retry(&var self, expired: Bool) {
-        var i = 0
-        while i < HELD_MAX {
-            if self.held[i].used {
-                let h = self.held[i]
-                if h.poll {
-                    let ready = self.ready_events(h.want)
-                    if ready != 0 {
-                        self.held[i].used = false
-                        self.port.reply(h.inc.ob, &Reply.count(ready))
-                    }
-                } else {
-                    var ready = false
-                    match self.tty.poll_read(h.want as Int) {
-                        case Ready(_) -> { ready = true },
-                        case _ -> { ready = expired && h.timed },
-                    }
-                    if ready {
-                        self.held[i].used = false
-                        self.answer_read(&h.inc, h.want as Int, expired && h.timed)
-                    }
+        var from: UInt64 = 0
+        while {
+            let i = self.core.held.next_own(from)
+            if i < 0 { return }
+            let h = self.core.held.items[i]
+            from = h.seq + 1
+            if h.kind == HeldKind.Poll {
+                let ready = self.ready_events(h.amount)
+                if ready != 0 {
+                    self.core.held.free(i)
+                    self.port.reply(h.inc.ob, &Reply.count(ready))
+                }
+            } else {
+                var ready = expired && h.timed
+                match self.tty.poll_read(h.amount as Int) {
+                    case Ready(_) -> { ready = true },
+                    case _ -> {},
+                }
+                if ready {
+                    self.core.held.free(i)
+                    self.answer_read(&h.inc, h.amount as Int, expired && h.timed)
                 }
             }
-            i = i + 1
         }
     }
 
@@ -528,7 +495,7 @@ extension Term {
                 guard let adm = self.port.admit(Source.Ns, move m, move r) else { return }
                 var tree = TermTree.new()
                 self.core.request(&var self.port, &var tree, &adm.inc)
-                nsport.watch_held(&var self.port, &var self.core, &var tree, adm.inc.ob, KEY_HELD)
+                nsport.watch_held(&var self.port, &var self.core, &var tree, adm.inc.ob)
             },
             case _ -> {},
         }
@@ -554,13 +521,6 @@ extension Term {
             case Poll -> self.serve_poll(&inc, &req, slot),
             case _ -> { return false },
         }
-        let at = self.held_at(inc.ob)
-        if at >= 0 {
-            try self.port.watch(inc.ob, KEY_HELD) catch {
-                self.held[at].used = false
-                self.port.release(inc.ob)
-            }
-        }
         true
     }
 
@@ -570,7 +530,6 @@ extension Term {
         let slot = self.core.descs.slot_of(Conn(id: c))
         var tree = TermTree.new()
         if kind_of(&wake) == KIND_GONE {
-            self.forget_slot(slot)
             self.core.desc_closed(&var self.port, &var tree, slot)
             return
         }
@@ -579,40 +538,13 @@ extension Term {
         match what {
             case Message(m, r) -> {
                 guard let adm = self.port.admit(Source.Desc(slot), move m, move r) else { return }
-                if self.terminal_op(&adm.inc, slot) { return }
-                self.core.request(&var self.port, &var tree, &adm.inc)
-                nsport.watch_held(&var self.port, &var self.core, &var tree, adm.inc.ob, KEY_HELD)
+                if not self.terminal_op(&adm.inc, slot) {
+                    self.core.request(&var self.port, &var tree, &adm.inc)
+                }
+                nsport.watch_held(&var self.port, &var self.core, &var tree, adm.inc.ob)
             },
             case _ -> {},
         }
-    }
-
-    /// The reads and polls of description `slot` are given up: its last
-    /// client is gone.
-    func forget_slot(&var self, slot: Int) {
-        var i = 0
-        while i < HELD_MAX {
-            if self.held[i].used && self.held[i].slot == slot {
-                self.held[i].used = false
-                self.port.release(self.held[i].inc.ob)
-            }
-            i = i + 1
-        }
-    }
-
-    /// The claim behind the held request attached under `key` was dropped.
-    func abandoned(&var self, key: UInt) {
-        let at = self.port.by_key(key)
-        if at >= 0 {
-            let i = self.held_at(Ob(id: at))
-            if i >= 0 {
-                self.held[i].used = false
-                self.port.release_abandoned(Ob(id: at))
-                return
-            }
-        }
-        var tree = TermTree.new()
-        nsport.abandoned(&var self.port, &var self.core, &var tree, key)
     }
 
     /// Posts the `Read` the driver holds until a byte arrives.
@@ -651,9 +583,12 @@ extension Term {
 // Start
 // =============================================================================
 
-/// The serving thread's stack: the discipline's rings and a request's buffers
-/// are frames; the main thread only starts the worker and joins it.
-static WORK_STACK_WORDS: Int = 65_536
+/// The serving thread's stack. The deepest op is a path op, whose two paths and
+/// the buffers they are read through are on it, over the frame that starts the
+/// process; no call here nests by what clients send. The tables are on the
+/// heap, and the main thread only starts the worker and joins it.
+static WORK_STACK_BYTES: Int = 0x2_0000
+static WORK_STACK_WORDS: Int = WORK_STACK_BYTES / sizeof<UInt>()
 unsafe static var WORK_STACK: [UInt; WORK_STACK_WORDS] = [0; WORK_STACK_WORDS]
 
 func work_stack_top() unsafe -> UInt {
@@ -706,11 +641,16 @@ func run() -> UInt {
     try waiter.add(timer: &timer, key: KEY_TIMER) catch {
         return failed("the Timer's attach", &error)
     }
-    var term = Term(port: SosPort.new(move waiter, KEY_CONN), core: NsCore.new(false),
-                    tty: Tty<LINE_BYTES, OUT_BYTES>.new(),
+    let limits = try nsport.limits(&OWN) catch { return failed("its rows", &error) }
+    let port = try SosPort.new(move waiter, KEY_CONN, &limits) catch {
+        return failed("the port's tables", &error)
+    }
+    let core = try NsCore.new(true, false, &limits) catch {
+        return failed("the core's tables", &error)
+    }
+    var term = Term(port: move port, core: move core, tty: Tty<LINE_BYTES, OUT_BYTES>.new(),
                     wire: Wire(uart: uart(move driver), bytes: [0; 127], len: 0, gone: false),
-                    proc: move procd, timer: move timer,
-                    held: [blank_held(); HELD_MAX], group: FOREGROUND, rows: 24, cols: 80)
+                    proc: move procd, timer: move timer, group: FOREGROUND, rows: 24, cols: 80)
     let (ns_inlet, ns_outlet) = try sosmain.context().process().pipe_create() catch {
         return failed("the namespace connection", &error)
     }
@@ -729,7 +669,7 @@ func run() -> UInt {
 /// Every delivery.
 func serve(t: &var Term) -> UInt {
     while {
-        let wake = try t.port.waiter.wait() catch { return failed("wait", &error) }
+        let wake = try t.port.next() catch { return failed("wait", &error) }
         let key = wake.key
         let kind = kind_of(&wake)
         if key == KEY_NS {
@@ -753,8 +693,9 @@ func serve(t: &var Term) -> UInt {
             }
         } else if key == KEY_TIMER {
             t.retry(true)
-        } else if key >= KEY_HELD {
-            t.abandoned(key)
+        } else if t.port.is_watch(key) {
+            var tree = TermTree.new()
+            nsport.abandoned(&var t.port, &var t.core, &var tree, key)
         } else {
             let c = t.port.conn_of(key)
             if c >= 0 { t.conn(c, move wake) }

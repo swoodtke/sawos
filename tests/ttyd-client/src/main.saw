@@ -25,7 +25,7 @@
 //! A line it reads is said as `ttyc: line N is TEXT`.
 
 import sos.{AttachMode, BootSet, MapAccess, PipeAreas, PipeHandles, PipeInlet, PipeOutlet,
-            PipeReply, SosStatus}
+            PipeReply}
 import nsproto
 import nsproto.{Frame, Reply, Request}
 import procproto.{SignalMessage, TAG_NAMESPACE, TAG_PROC, TAG_RECORD, TAG_SIGNALS, WNOHANG,
@@ -221,8 +221,10 @@ func run_intr(ns: &PipeInlet, proc: &PipeInlet, input: &PipeInlet?, term: &PipeI
 }
 
 static NO_ANSWER: Int = 255
+static EIO: Int = 5
 static EBADF: Int = 9
 static EAGAIN: Int = 11
+static ENOMEM: Int = 12
 static EINVAL: Int = 22
 static ENOTTY: Int = 25
 
@@ -391,11 +393,39 @@ func mode_refuse(ns: &PipeInlet) -> Int {
           "a read that would wait on a non-blocking description is EAGAIN")
     check(&term, ask(&term, &Request.write(100).with_inline(&one, 3).encode()) == EINVAL,
           "a write whose length is not its bytes is EINVAL")
+    check(&term, refused_past_share(&term) > 0,
+          "a read past the share of what is held is answered ENOMEM")
     EXIT_OK
 }
 
-/// More reads than the terminal holds at once.
-static GIVEN_UP: Int = 9
+/// The exchanges a connection's ring holds (`PIPE_INFLIGHT`).
+static RING: Int = 16
+
+/// Posts as many reads on `term` as its ring takes with a place left for a
+/// call, more than one client is held: how many were answered `ENOMEM`, or -1
+/// for another answer. The call after them is answered once each has been held
+/// or refused, since a connection's messages are taken in order.
+func refused_past_share(term: &PipeInlet?) -> Int {
+    let f = Request.read(1).encode()
+    var claims = Vector<PipeReply>()
+    for _i in 0..RING - 1 {
+        let c = try term!.post(&f.bytes, f.len) catch { break }
+        try! claims.push(move c)
+    }
+    let _ = call(&term, &Request.set_flags(O_RDWR).encode())
+    var refused = 0
+    while let c = claims.pop() {
+        let answered = try c.ready() catch { true }
+        if answered {
+            if settle(move c) != ENOMEM { return -1 }
+            refused = refused + 1
+        }
+    }
+    refused
+}
+
+/// More reads than one client's share of what the terminal holds.
+static GIVEN_UP: Int = 20
 
 /// A read posted and given up is forgotten: its place is another read's, and
 /// the line goes to the next one.
@@ -431,8 +461,8 @@ func mode_abandon(ns: &PipeInlet) -> Int {
         i = i + 1
     }
     tell(&term, sb.build())
-    // The closed description's read ends with the obligation dropped: its
-    // claim settles as `PeerClosed`.
+    // The closed description's read is answered, though nothing was typed
+    // for it.
     var turns = 0
     var settled = false
     while turns < POLLS && not settled {
@@ -445,11 +475,11 @@ func mode_abandon(ns: &PipeInlet) -> Int {
     if settled {
         let o = move orphan
         match (move o).resolve() {
-            case Err(why) -> { closed = why == SosStatus.PeerClosed },
-            case Ok(_) -> {},
+            case Ok(got) -> { closed = got.bytes[0] as Int == EIO },
+            case Err(_) -> {},
         }
     }
-    check(&term, closed, "the read of the closed description ended with PeerClosed")
+    check(&term, closed, "the read of the closed description is answered EIO")
     EXIT_OK
 }
 

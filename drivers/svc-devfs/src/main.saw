@@ -34,10 +34,10 @@
 // The process ends, exit 0, when the host's end of its namespace connection
 // is gone.
 
-import sos.{AttachMode, PIPE_MSG_HANDLES, PipeInlet, SosStatus, WaitResult}
+import sos.{AttachMode, PipeInlet, WaitResult}
 import nscore.{Conn, MAX_MOUNTS, NsCore, Source}
 import nsport
-import nsport.{SosPort}
+import nsport.{Own, SosPort}
 import nsproto.{NsErr}
 import sosmain
 import mountconfig
@@ -49,33 +49,19 @@ static KEY_NS: UInt = 1
 static KEY_COVERS: UInt = 3
 /// Mount `i`'s handle is attached under `KEY_MOUNT + i`.
 static KEY_MOUNT: UInt = 8
-/// The port's description connections.
+/// The port's own keys, the last of the process's: its description
+/// connections', and past them one for each held request it watches.
 static KEY_CONN: UInt = 32
-/// A held request's claim is watched under a key from here up.
-static KEY_HELD: UInt = 1024
+
+/// What of its rows the process itself takes, at its most, as `process.toml`
+/// lists it.
+static OWN: Own = Own(pipes: 1, attachments: 11, handles: 20)
 
 static EXIT_OK: UInt = 0
 static EXIT_FAILED: UInt = 1
 
 /// What the aliases are of: the first terminal of what is mounted at `/term`.
 func terminal() -> String { "/term/0" }
-
-/// The handles the process may hold, `process.toml`'s `handles`. A wait that
-/// answers `NoResource` or `QuotaExceeded` has found its table full, so the
-/// loop's own count is held below it, and such a wait is retried after a
-/// yield: the message stays staged.
-static HANDLE_QUOTA: Int = 96
-static_assert(nsport.OB_SLOTS + 1 + PIPE_MSG_HANDLES + nsport.LINK_SLOTS + 16 <= HANDLE_QUOTA,
-              "the port's tables fit the handle quota with a delivery in hand")
-
-/// Whether a wait that failed with `why` is to be waited again.
-func temporary(why: &SosStatus) -> Bool {
-    match why {
-        case NoResource -> true,
-        case QuotaExceeded -> true,
-        case _ -> false,
-    }
-}
 
 struct Shell {
     port: SosPort,
@@ -109,8 +95,7 @@ extension Shell {
             case Message(m, r) -> {
                 guard let adm = self.port.admit(Source.Ns, move m, move r) else { return }
                 self.core.request(&var self.port, &var self.tree, &adm.inc)
-                nsport.watch_held(&var self.port, &var self.core, &var self.tree, adm.inc.ob,
-                                  KEY_HELD)
+                nsport.watch_held(&var self.port, &var self.core, &var self.tree, adm.inc.ob)
             },
             case _ -> {},
         }
@@ -130,8 +115,7 @@ extension Shell {
             case Message(m, r) -> {
                 guard let adm = self.port.admit(Source.Desc(slot), move m, move r) else { return }
                 self.core.request(&var self.port, &var self.tree, &adm.inc)
-                nsport.watch_held(&var self.port, &var self.core, &var self.tree, adm.inc.ob,
-                                  KEY_HELD)
+                nsport.watch_held(&var self.port, &var self.core, &var self.tree, adm.inc.ob)
             },
             case _ -> {},
         }
@@ -142,9 +126,12 @@ extension Shell {
 // Start
 // =============================================================================
 
-/// The serving thread's stack: the core is built in frames that return it; the
-/// main thread only starts the worker and joins it.
-static WORK_STACK_WORDS: Int = 65_536
+/// The serving thread's stack. The deepest op is a path op, whose two paths and
+/// the buffers they are read through are on it, over the frame that starts the
+/// process; no call here nests by what clients send. The tables are on the
+/// heap, and the main thread only starts the worker and joins it.
+static WORK_STACK_BYTES: Int = 0x2_0000
+static WORK_STACK_WORDS: Int = WORK_STACK_BYTES / sizeof<UInt>()
 unsafe static var WORK_STACK: [UInt; WORK_STACK_WORDS] = [0; WORK_STACK_WORDS]
 
 func work_stack_top() unsafe -> UInt {
@@ -197,7 +184,14 @@ func run() -> UInt {
     try seed_waiter.add(timer: &seed_timer, key: 1) catch {
         return failed("the Timer's attach", &error)
     }
-    var shell = Shell(port: SosPort.new(move waiter, KEY_CONN), core: NsCore.new(true),
+    let limits = try nsport.limits(&OWN) catch { return failed("its rows", &error) }
+    let port = try SosPort.new(move waiter, KEY_CONN, &limits) catch {
+        return failed("the port's tables", &error)
+    }
+    let core = try NsCore.new(true, true, &limits) catch {
+        return failed("the core's tables", &error)
+    }
+    var shell = Shell(port: move port, core: move core,
                       tree: DevTree.new(move seed_waiter, move seed_timer))
     try shell.core.declare_alias("/console", terminal()) catch {
         return failed("the console alias", &(error as UInt8))
@@ -243,16 +237,7 @@ func run() -> UInt {
 /// Every delivery, until the host's end of the namespace connection is gone.
 func serve(s: &var Shell, handle: &PipeInlet) -> UInt {
     while {
-        let wake = try s.port.waiter.wait() catch {
-            // A delivery that hands over handles finds the table full, and the
-            // message stays staged. See `HANDLE_QUOTA`.
-            if temporary(&error) {
-                let me = try sosmain.context().process().thread_self() catch { continue }
-                let _ = me.yield_now()
-                continue
-            }
-            return failed("wait", &error)
-        }
+        let wake = try s.port.next() catch { return failed("wait", &error) }
         let key = wake.key
         let kind = kind_of(&wake)
         if key == KEY_NS {
@@ -284,12 +269,12 @@ func serve(s: &var Shell, handle: &PipeInlet) -> UInt {
                 match what {
                     case Message(m, r) -> {
                         nsport.mount_request(&var s.port, &var s.core, &var s.tree, i, move m,
-                                             move r, KEY_HELD)
+                                             move r)
                     },
                     case _ -> {},
                 }
             }
-        } else if key >= KEY_HELD {
+        } else if s.port.is_watch(key) {
             nsport.abandoned(&var s.port, &var s.core, &var s.tree, key)
         } else {
             let c = s.port.conn_of(key)

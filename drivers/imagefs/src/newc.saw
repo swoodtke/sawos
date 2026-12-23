@@ -42,6 +42,8 @@ public enum IndexError {
     case TooMany,
     /// An entry whose containing directory is not an entry of the archive.
     case NoParent,
+    /// No memory for the index.
+    case NoMemory,
 }
 
 @synthesize
@@ -55,6 +57,7 @@ extension IndexError {
             case BadField -> "an entry's header or name is malformed",
             case TooMany -> "the archive has more entries than the index holds",
             case NoParent -> "an entry's directory is not in the archive",
+            case NoMemory -> "there is no memory for the index",
         }
     }
 }
@@ -77,9 +80,11 @@ public struct Entry {
 }
 
 public struct Index {
-    entries: [Entry; MAX_ENTRIES],
+    entries: Vector<Entry>,
     count: Int,
 }
+
+extension Index: NoCopy {}
 
 func hex_digit(c: UInt8) -> Int {
     if c >= 0x30 && c <= 0x39 { return (c - 0x30) as Int }
@@ -93,9 +98,8 @@ func align4(n: Int) -> Int { (n + 3) / 4 * 4 }
 extension Index {
     /// The index of the archive in `b`.
     public static func build<B: Bytes>(b: &B) -> Result<Index, IndexError> {
-        let blank = Entry(name_at: 0, name_len: 0, base_at: 0, parent: -1,
-                          kind: FileKind.Regular, mode: 0, nlink: 0, size: 0, data_at: 0, id: -1)
-        var ix = Index(entries: [blank; MAX_ENTRIES], count: 0)
+        let room = try Vector<Entry>(capacity: MAX_ENTRIES) catch { return IndexError.NoMemory }
+        var ix = Index(entries: move room, count: 0)
         let total = b.len()
         var at = 0
         var done = false
@@ -132,7 +136,7 @@ extension Index {
                 done = true
             } else {
                 if ix.count == MAX_ENTRIES { return IndexError.TooMany }
-                try ix.add(&b, ix.count, name_at, name_len, f[1] as UInt32, f[4] as UInt32, size,
+                try ix.add(&b, name_at, name_len, f[1] as UInt32, f[4] as UInt32, size,
                            data_at)
                 ix.count = ix.count + 1
                 at = align4(data_at + size)
@@ -140,10 +144,10 @@ extension Index {
         }
         try ix.link_groups()
         try ix.find_parents(&b)
-        return ix
+        return move ix
     }
 
-    func add<B: Bytes>(&var self, b: &B, n: Int, name_at: Int, name_len: Int, mode: UInt32,
+    func add<B: Bytes>(&var self, b: &B, name_at: Int, name_len: Int, mode: UInt32,
                        nlink: UInt32, size: Int, data_at: Int) -> Result<Void, IndexError> {
         // The name is a canonical relative path, short enough for a mount
         // point's and a description's directory.
@@ -166,9 +170,9 @@ extension Index {
         } else if (mode & S_IFMT) != S_IFREG {
             return IndexError.BadField
         }
-        self.entries[n] = Entry(name_at: name_at, name_len: name_len, base_at: base, parent: -1,
-                                kind: kind, mode: mode, nlink: nlink, size: size,
-                                data_at: data_at, id: -1)
+        let e = Entry(name_at: name_at, name_len: name_len, base_at: base, parent: -1, kind: kind,
+                      mode: mode, nlink: nlink, size: size, data_at: data_at, id: -1)
+        try self.entries.push(e) catch { return IndexError.NoMemory }
         return
     }
 

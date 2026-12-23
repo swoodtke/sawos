@@ -11,301 +11,112 @@
 //! released the head of the queue is admitted: a write alone, or every read
 //! up to the next queued write.
 //!
-//! `Locks` holds the state and the decisions and does no I/O: the gates (the
-//! running counts of each file), the queue, the transfers, and the requests
-//! held in them. `NsCore` runs a request once `Locks` has admitted it.
+//! A lock has no state of its own. A request of one message is answered before
+//! the next is looked at, so what holds a side between two requests is an
+//! admitted transfer, and what is queued a request that waits for one: both
+//! are entries of the held table, and a file's lock is what they say. `NsCore`
+//! runs a request once the lock has admitted it.
 
-import nscore.areas.{Incoming}
-import nscore.port.{Ob}
+import nscore.held.{Held, HeldKind, HeldReq}
 import nscore.tree.{FileId}
-import nsproto.{Request}
 
-public static MAX_GATES: Int = 16
-public static MAX_XFERS: Int = 16
-public static MAX_QUEUE: Int = 32
-public static MAX_HELD_IO: Int = 32
-public static MAX_PIECES: Int = 16
-
-public struct Gate {
-    used: Bool,
-    file: FileId,
-    readers: Int,
-    writer: Bool,
-}
-
-public enum QKind {
-    /// A single request, held in `held`.
-    case Single,
-    /// A `Begin`, whose transfer is in `xfers`.
-    case Begin,
-}
-
-@synthesize
-extension QKind: Equatable {}
-
-public struct QEnt {
-    used: Bool,
-    file: FileId,
-    exclusive: Bool,
-    seq: UInt64,
-    kind: QKind,
-    idx: Int,
-}
-
-/// A transfer longer than one request: `Begin`, then pieces. Its key is the
-/// pid the kernel stamped on `Begin` and the token the client chose.
-public struct Xfer {
-    used: Bool,
-    desc: Int,
-    file: FileId,
-    pid: UInt32,
-    token: UInt8,
-    write: Bool,
-    total: UInt64,
-    explicit: Bool,
-    begin_start: UInt64,
-    /// `Begin`'s obligation, answered at the transfer's end.
-    ob: Ob,
-    admitted: Bool,
-    /// The range, fixed when the transfer was admitted.
-    start: UInt64,
-    len: UInt64,
-    placed: UInt64,
-}
-
-public struct HeldSingle {
-    used: Bool,
-    /// The description it arrived on, or -1 for a path op.
-    desc: Int,
-    file: FileId,
-    inc: Incoming,
-    req: Request,
-}
-
-public struct HeldPiece {
-    used: Bool,
-    xfer: Int,
-    /// Arrival order.
-    seq: UInt64,
-    inc: Incoming,
-    req: Request,
-}
-
-public struct Locks {
-    gates: [Gate; MAX_GATES],
-    queue: [QEnt; MAX_QUEUE],
-    xfers: [Xfer; MAX_XFERS],
-    held: [HeldSingle; MAX_HELD_IO],
-    pieces: [HeldPiece; MAX_PIECES],
-    next_seq: UInt64,
-}
-
-extension Locks {
-    public static func empty(blank_inc: Incoming, blank_req: Request) -> Locks {
-        let file = FileId(id: 0)
-        let ob = Ob(id: -1)
-        Locks(gates: [Gate(used: false, file: file, readers: 0, writer: false); MAX_GATES],
-              queue: [QEnt(used: false, file: file, exclusive: false, seq: 0,
-                           kind: QKind.Single, idx: 0); MAX_QUEUE],
-              xfers: [Xfer(used: false, desc: 0, file: file, pid: 0, token: 0, write: false,
-                           total: 0, explicit: false, begin_start: 0, ob: ob,
-                           admitted: false, start: 0, len: 0, placed: 0); MAX_XFERS],
-              held: [HeldSingle(used: false, desc: 0, file: file, inc: blank_inc,
-                                req: blank_req); MAX_HELD_IO],
-              pieces: [HeldPiece(used: false, xfer: 0, seq: 0, inc: blank_inc,
-                                 req: blank_req); MAX_PIECES],
-              next_seq: 0)
+extension HeldReq {
+    /// Whether it waits for a side of a lock.
+    func waits(&self) -> Bool {
+        self.used && (self.kind == HeldKind.Single ||
+                      (self.kind == HeldKind.Begin && not self.admitted))
     }
 
-    /// The gate of `file`, made when it has none, or -1 when every gate is in
-    /// use: a busy gate is never taken over.
-    public func gate(&var self, file: FileId) -> Int {
-        var i = 0
-        var free = -1
-        while i < MAX_GATES {
-            if self.gates[i].used && self.gates[i].file == file { return i }
-            if free < 0 && (not self.gates[i].used || self.idle(i)) { free = i }
-            i = i + 1
-        }
-        if free < 0 { return -1 }
-        self.gates[free].used = true
-        self.gates[free].file = file
-        self.gates[free].readers = 0
-        self.gates[free].writer = false
-        free
-    }
+    /// Whether it is a transfer that holds a side of a lock.
+    func runs(&self) -> Bool { self.used && self.kind == HeldKind.Begin && self.admitted }
+}
 
-    /// Whether gate `i` holds nothing and nothing is queued on its file.
-    func idle(&self, i: Int) -> Bool {
-        if self.gates[i].readers > 0 || self.gates[i].writer { return false }
-        not self.queued(self.gates[i].file)
-    }
-
+extension Held {
     /// Whether a request is queued on `file`.
-    public func queued(&self, file: FileId) -> Bool {
-        var i = 0
-        while i < MAX_QUEUE {
-            if self.queue[i].used && self.queue[i].file == file { return true }
-            i = i + 1
-        }
-        false
-    }
+    public func queued(&self, file: FileId) -> Bool { self.head(file) >= 0 }
 
     public func writer_running(&self, file: FileId) -> Bool {
+        var found = false
         var i = 0
-        while i < MAX_GATES {
-            if self.gates[i].used && self.gates[i].file == file { return self.gates[i].writer }
+        while i < self.end && not found {
+            borrow let h = self.items[i] {
+                found = h.runs() && h.exclusive && h.file == file
+            }
             i = i + 1
         }
-        false
+        found
     }
 
     public func readers_running(&self, file: FileId) -> Int {
+        var n = 0
         var i = 0
-        while i < MAX_GATES {
-            if self.gates[i].used && self.gates[i].file == file { return self.gates[i].readers }
+        while i < self.end {
+            borrow let h = self.items[i] {
+                if h.runs() && not h.exclusive && h.file == file { n = n + 1 }
+            }
             i = i + 1
         }
-        0
+        n
     }
 
-    /// Whether a request for `side` could run now: the side is free.
-    func side_free(&self, g: Int, exclusive: Bool) -> Bool {
+    /// Whether a request for a side of `file`'s lock could run now: the side
+    /// is free. It is all the head of the queue is asked.
+    public func side_free(&self, file: FileId, exclusive: Bool) -> Bool {
         if exclusive {
-            return not self.gates[g].writer && self.gates[g].readers == 0
+            return not self.writer_running(file) && self.readers_running(file) == 0
         }
-        not self.gates[g].writer
+        not self.writer_running(file)
     }
 
     /// Whether a request that has just arrived is admitted at once: its side
     /// is free and nothing is queued ahead of it.
-    public func admit_arrival(&self, g: Int, exclusive: Bool) -> Bool {
-        if self.queued(self.gates[g].file) { return false }
-        self.side_free(g, exclusive)
+    public func admit_arrival(&self, file: FileId, exclusive: Bool) -> Bool {
+        if self.queued(file) { return false }
+        self.side_free(file, exclusive)
     }
 
-    /// Whether the head of the queue is admitted now.
-    public func admit_head(&self, g: Int, exclusive: Bool) -> Bool {
-        self.side_free(g, exclusive)
-    }
-
-    public func enter(&var self, g: Int, exclusive: Bool) {
-        if exclusive {
-            self.gates[g].writer = true
-        } else {
-            self.gates[g].readers = self.gates[g].readers + 1
-        }
-    }
-
-    public func leave(&var self, g: Int, exclusive: Bool) {
-        if exclusive {
-            self.gates[g].writer = false
-        } else if self.gates[g].readers > 0 {
-            self.gates[g].readers = self.gates[g].readers - 1
-        }
-    }
-
-    /// Queues an entry on `file`; false when the queue is full.
-    public func push(&var self, file: FileId, exclusive: Bool, kind: QKind, idx: Int) -> Bool {
-        var i = 0
-        while i < MAX_QUEUE {
-            if not self.queue[i].used {
-                self.queue[i].used = true
-                self.queue[i].file = file
-                self.queue[i].exclusive = exclusive
-                self.queue[i].seq = self.next_seq
-                self.queue[i].kind = kind
-                self.queue[i].idx = idx
-                self.next_seq = self.next_seq + 1
-                return true
-            }
-            i = i + 1
-        }
-        false
-    }
-
-    /// The earliest entry queued on `file`, or -1.
+    /// The earliest request queued on `file`, or -1.
     public func head(&self, file: FileId) -> Int {
         var at = -1
+        var first: UInt64 = 0
         var i = 0
-        while i < MAX_QUEUE {
-            if self.queue[i].used && self.queue[i].file == file {
-                if at < 0 || self.queue[i].seq < self.queue[at].seq { at = i }
+        while i < self.end {
+            borrow let h = self.items[i] {
+                if h.waits() && h.file == file && (at < 0 || h.seq < first) {
+                    at = i
+                    first = h.seq
+                }
             }
             i = i + 1
         }
         at
     }
 
-    // The pools.
-
-    public func take_held(&var self) -> Int {
-        var i = 0
-        while i < MAX_HELD_IO {
-            if not self.held[i].used {
-                self.held[i].used = true
-                return i
-            }
-            i = i + 1
-        }
-        -1
-    }
-
-    public func take_piece(&var self) -> Int {
-        var i = 0
-        while i < MAX_PIECES {
-            if not self.pieces[i].used {
-                self.pieces[i].used = true
-                self.pieces[i].seq = self.next_seq
-                self.next_seq = self.next_seq + 1
-                return i
-            }
-            i = i + 1
-        }
-        -1
-    }
-
-    public func take_xfer(&var self) -> Int {
-        var i = 0
-        while i < MAX_XFERS {
-            if not self.xfers[i].used {
-                self.xfers[i].used = true
-                return i
-            }
-            i = i + 1
-        }
-        -1
-    }
-
-    /// The transfer of `desc` with this key, or -1: open or queued.
+    /// The transfer of `desc` with this key, or -1: open or queued. A key is
+    /// the pid the kernel stamped on `Begin` and the token the client chose.
     public func find_xfer(&self, desc: Int, pid: UInt32, token: UInt8) -> Int {
+        var at = -1
         var i = 0
-        while i < MAX_XFERS {
-            let x = self.xfers[i]
-            if x.used && x.desc == desc && x.pid == pid && x.token == token { return i }
-            i = i + 1
-        }
-        -1
-    }
-
-    /// The first admitted transfer of `desc`, whoever's: what a piece is
-    /// matched to when it names no key.
-    public func open_xfer(&self, desc: Int) -> Int {
-        var i = 0
-        while i < MAX_XFERS {
-            if self.xfers[i].used && self.xfers[i].desc == desc && self.xfers[i].admitted {
-                return i
+        while i < self.end && at < 0 {
+            borrow let h = self.items[i] {
+                if h.used && h.kind == HeldKind.Begin && h.desc == desc &&
+                   h.inc.pid == pid && h.token == token {
+                    at = i
+                }
             }
             i = i + 1
         }
-        -1
+        at
     }
 
+    /// How many transfers are open or queued on `desc`.
     public func xfers_of(&self, desc: Int) -> Int {
         var n = 0
         var i = 0
-        while i < MAX_XFERS {
-            if self.xfers[i].used && self.xfers[i].desc == desc { n = n + 1 }
+        while i < self.end {
+            borrow let h = self.items[i] {
+                if h.used && h.kind == HeldKind.Begin && h.desc == desc { n = n + 1 }
+            }
             i = i + 1
         }
         n
