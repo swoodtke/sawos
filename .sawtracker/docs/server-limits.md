@@ -576,9 +576,12 @@ and a wait scans, is replaced by this:
 > - *A parked thread.* When a level rises, or an attachment is made on an
 >   object already ready, the attachment joins, or keeps its place if it is on
 >   the list, and in either case the first ready attachment on the list goes
->   to one parked thread, if there is one. So a second message on a connection
->   whose first is not yet taken wakes a second thread, and so does another
->   thread's attach of something ready. A Timer that another thread's wait
+>   to one parked thread, and further ones to further threads, until the one
+>   whose level rose has been delivered or no thread is parked. So a level
+>   that rises always reaches a thread while one is parked, whatever stays
+>   ready ahead of it. A second message on a connection whose first is not
+>   yet taken wakes a second thread, and so does another thread's attach of
+>   something ready. A Timer that another thread's wait
 >   finds due is a level that rises there, and wakes a parked thread as its
 >   interrupt would. Joining after a delivery or a refusal wakes nobody.
 > - *A refused delivery* (§2.9) answers the wait with its status and spends
@@ -594,7 +597,9 @@ and a wait scans, is replaced by this:
 
 What a program may rely on today it still may: a signal before anyone waits
 is not lost, a level still raised is delivered again, attaching something
-ready reports it at once, and one level wakes one thread.
+ready reports it at once, and a level that rises is given to one thread. (What
+stays ready ahead of it may wake others on the way: approved by the owner on
+Dec 23, after SO-367's review.)
 
 For the unit that builds it:
 
