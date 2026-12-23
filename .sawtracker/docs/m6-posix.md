@@ -2393,6 +2393,10 @@ park with `Woken`. With a signal to deliver:
   start.
 - **A `PARK_OP` sleep** answers `EINTR` with the time left, after the
   handlers.
+- **`poll`** is neither: it posts a request to each server and parks on a
+  Waiter. That Waiter ends, and every claim with it, before the first handler
+  runs. Then `poll` answers `EINTR`, whether or not the handlers have
+  `SA_RESTART`.
 
 Nothing waits for data here: a signal that finds none ends the wait at once.
 
