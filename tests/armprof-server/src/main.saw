@@ -2,15 +2,44 @@
 //! wait, a take and a reply per request and nothing else; it ends when its
 //! last client is gone. A round trip is the client's call and the server's
 //! take, reply and next wait.
+//!
+//! Before the first request, and again when the client asks for the idle
+//! connections (`ASK_IDLE`), it times what a server does to its Waiter beside
+//! them, `OPS` of each between two readings of the clock, and prints
+//! nanoseconds for each one, which under the emulator's instruction counting
+//! are instructions:
+//!
+//!   open    the attach of a connection
+//!   close   the remove of one, always the one attached longest
+//!   watch   the attach of a request it holds
+//!   answer  the reply that ends the watch
+//!
+//!   SOS armprof: server idle=N open=A close=R watch=W answer=X
+//!
+//! The clock's own reading is taken off each. While the client's calls are
+//! timed it holds no handle for the idle connections: their outlets are given
+//! to its Waiter and their inlets to another, so what a call costs beside them
+//! is the attachments' doing and not the handle table's.
 
-import sos.{System, BootSet, SosStatus, PIPE_BODY_BYTES}
-import armprofkit.{REPLY_LEN, KEY_OUTLET}
+import sos.{BootSet, Clock, PipeInlet, PipeOutlet, PipeReply, Process, SosStatus,
+            System, Waiter, PIPE_BODY_BYTES}
+import armprofkit.{ASK_IDLE, IDLE_CONNECTIONS, REPLY_LEN, KEY_OUTLET}
 
 /// The tag its declaration gives its connection (`process.toml`).
 static TAG_SERVE: UInt = 2
 
 static EXIT_OK: UInt = 0
 static EXIT_FAILED: UInt = 1
+
+/// How many of each step are timed.
+static OPS: Int = 64
+
+/// Idle connection `i` is attached under `KEY_IDLE + i`, and a watched request
+/// under `KEY_WATCH`.
+static KEY_IDLE: UInt = 0x100
+static KEY_WATCH: UInt = 2
+
+static BODY: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
 
 @export("_start")
 func _start(boot_handle: UInt) {
@@ -20,56 +49,117 @@ func _start(boot_handle: UInt) {
         let _ = system.shutdown(EXIT_FAILED)
         return
     }
-    var set = try BootSet(process: &proc) catch {
-        print("SOS armprof: server failed at boot set")
+    try run(&system, &proc) catch {
+        print("SOS armprof: server failed: {}", error)
         let _ = proc.exit(EXIT_FAILED)
         return
-    }
-    guard var record = set.take(TAG_SERVE) else {
-        print("SOS armprof: server failed at serve")
-        let _ = proc.exit(EXIT_FAILED)
-        return
-    }
-    guard let outlet = record.take_outlet() else {
-        print("SOS armprof: server failed at outlet")
-        let _ = proc.exit(EXIT_FAILED)
-        return
-    }
-    let waiter = try proc.waiter_create() catch {
-        print("SOS armprof: server failed at waiter")
-        let _ = proc.exit(EXIT_FAILED)
-        return
-    }
-    try waiter.add(outlet: &outlet, key: KEY_OUTLET) catch {
-        print("SOS armprof: server failed at add")
-        let _ = proc.exit(EXIT_FAILED)
-        return
-    }
-    let body: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
-    while {
-        let ready = try waiter.wait() catch {
-            print("SOS armprof: server failed at wait")
-            let _ = proc.exit(EXIT_FAILED)
-            return
-        }
-        let _ = move ready
-        let (msg, request) = try outlet.take() catch {
-            if error == SosStatus.PeerClosed {
-                break
-            }
-            if error == SosStatus.WouldBlock {
-                continue
-            }
-            print("SOS armprof: server failed at take")
-            let _ = proc.exit(EXIT_FAILED)
-            return
-        }
-        let _ = move msg
-        try (move request).reply(body: &body, len: REPLY_LEN) catch {
-            print("SOS armprof: server failed at reply")
-            let _ = proc.exit(EXIT_FAILED)
-            return
-        }
     }
     let _ = proc.exit(EXIT_OK)
+}
+
+func run(system: &System, proc: &Process) -> Result<Void, SosStatus> {
+    let clock = try system.clock_get()
+    var set = try BootSet(process: &proc)
+    guard var record = set.take(TAG_SERVE) else { return SosStatus.BadImage }
+    guard let outlet = record.take_outlet() else { return SosStatus.BadImage }
+    let waiter = try proc.waiter_create()
+    let inlets = try proc.waiter_create()
+    try waiter.add(outlet: &outlet, key: KEY_OUTLET)
+    try open_idle(&proc, &clock, &waiter, &inlets, 0)
+    while {
+        let ready = try waiter.wait()
+        let _ = move ready
+        let (msg, request) = try outlet.take() catch {
+            if error == SosStatus.PeerClosed { return }
+            if error == SosStatus.WouldBlock { continue }
+            return error
+        }
+        let asked = msg.bytes[0] == ASK_IDLE
+        let _ = move msg
+        if asked {
+            try open_idle(&proc, &clock, &waiter, &inlets, IDLE_CONNECTIONS)
+        }
+        try (move request).reply(body: &BODY, len: REPLY_LEN)
+    }
+}
+
+/// Opens `count` idle connections and a spare one, times the steps beside them,
+/// and lets go of every handle they brought. The spare one ends with this.
+func open_idle(proc: &Process, clock: &Clock, waiter: &Waiter, inlets: &Waiter,
+               count: Int) -> Result<Void, SosStatus> {
+    var outlets = Vector<PipeOutlet>()
+    var ends = Vector<PipeInlet>()
+    var i = 0
+    while i <= count {
+        let (inlet, outlet) = try proc.pipe_create()
+        try waiter.add(outlet: &outlet, key: KEY_IDLE + (i as UInt))
+        try! outlets.push(move outlet)
+        try! ends.push(move inlet)
+        i = i + 1
+    }
+
+    var clock_ns: UInt64 = 0
+    var open: UInt64 = 0
+    var close: UInt64 = 0
+    var n = 0
+    while n < OPS {
+        // The connections are attached in turn, so number `n` of them has been
+        // attached longest.
+        let oldest = n % outlets.len()
+        let t0 = try clock.now()
+        let t1 = try clock.now()
+        try waiter.remove(KEY_IDLE + (oldest as UInt))
+        let t2 = try clock.now()
+        try waiter.add(outlet: &outlets[oldest], key: KEY_IDLE + (oldest as UInt))
+        let t3 = try clock.now()
+        clock_ns = clock_ns + (t1 - t0)
+        close = close + (t2 - t1)
+        open = open + (t3 - t2)
+        n = n + 1
+    }
+
+    // The spare connection's own requests, held and answered.
+    let asks = ends.len() - 1
+    try waiter.remove(KEY_IDLE + (asks as UInt))
+    var watch: UInt64 = 0
+    var answer: UInt64 = 0
+    n = 0
+    while n < OPS {
+        let claim = try ends[asks].post(body: &BODY, len: 0)
+        let (msg, request) = try outlets[asks].take()
+        let _ = move msg
+        let t0 = try clock.now()
+        try waiter.add(request: &request, key: KEY_WATCH)
+        let t1 = try clock.now()
+        try (move request).reply(body: &BODY, len: 0)
+        let t2 = try clock.now()
+        let _ = move claim
+        watch = watch + (t1 - t0)
+        answer = answer + (t2 - t1)
+        n = n + 1
+    }
+    let ops = OPS as UInt64
+    let own = clock_ns / ops
+    print("SOS armprof: server idle={} open={} close={} watch={} answer={}", count,
+          open / ops - own, close / ops - own, watch / ops - own, answer / ops - own)
+
+    let _ = outlets.pop()
+    let _ = ends.pop()
+    while let outlet = outlets.pop() {
+        let key = KEY_IDLE + (outlets.len() as UInt)
+        try waiter.remove(key)
+        try waiter.give(outlet: move outlet, key: key) catch {
+            let (why, back) = move error
+            let _ = move back
+            return why
+        }
+    }
+    while let inlet = ends.pop() {
+        try inlets.give(inlet: move inlet, key: ends.len() as UInt) catch {
+            let (why, back) = move error
+            let _ = move back
+            return why
+        }
+    }
+    return
 }

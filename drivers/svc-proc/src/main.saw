@@ -20,19 +20,24 @@
 //
 // The last three are one-shot: the attachment ends with its delivery, and a
 // `remove` of its key after that is a fault. So the loop records a delivery
-// before it reads any death, since reading one takes what is left of the
+// before it acts on it, since reading a death takes what is left of the
 // process, and of the waits it settles, off the Waiter.
+//
+// The Waiter gives turns: between two deliveries from one connection, whatever
+// else is ready is delivered once. So a client that never pauses keeps no
+// other client waiting, and no death: each is read in its turn. A death is read
+// ahead of its turn in one place, a spawn that finds the table of processes
+// full (`message`), where one not yet read is the difference between a child
+// and `EAGAIN`.
 //
 // A slot and a ticket are taken again once they are free, and everything
 // attached under one is off the Waiter by then: `take_death` empties a slot,
 // `answer` and `drop_request` free a ticket. The tables are therefore as long
 // as the most that was alive at once.
 //
-// The watch for room is the newest attachment there is, which the Waiter
-// delivers first, and yet starves nothing: it is made again only when its
-// delivery posted something and the ring filled again, and what is due to a
-// process is at most a fence and one post for each signal number, which only a
-// request or a death adds to.
+// The watch for room is made again only when its delivery posted something and
+// the ring filled again, and what is due to a process is at most a fence and
+// one post for each signal number, which only a request or a death adds to.
 //
 // # When a bound is met
 //
@@ -107,7 +112,6 @@ import procproto.{AREA_LEN_MAX, Areas, BlockBuilder, BlockError, BlockInfo, Proc
 import procserve
 import procserve.{ChildSpec, CopyError, DeathRecord, Handle, Host, Procd, Served}
 import procserve.host.{HandleKind}
-import procserve.turns.{Turns, pass}
 import sosmain
 import procdlog.{per_death}
 import firstprograms.{COUNT, args, envs}
@@ -1027,7 +1031,6 @@ func memory_handle(id: Int, rights: UInt32) -> Handle {
 
 struct Shell {
     core: Procd<KernelHost>,
-    turns: Turns,
 }
 
 extension Shell: NoCopy {}
@@ -1069,6 +1072,10 @@ extension Shell {
             case Ok(req) -> { op = req.op() },
             case Err(_) -> {},
         }
+        // A death not yet read holds its place in the table, so a spawn that
+        // finds the table full reads every one there is before it is refused.
+        // This may close `conn` itself, which the core answers for.
+        if op == ProcOp.SpawnGo && self.core.procs_counted() >= PROCS_MAX { self.reap() }
         let ticket = self.core.host.put_request(move r, op, conn)
         var served = Served.Now(Reply.refused(Errno.EINVAL))
         match decoded {
@@ -1091,43 +1098,14 @@ extension Shell {
         }
     }
 
-    /// Reads every process that has ended and whose death is not yet read.
-    /// The loop does this before it serves anything, so a death is taken ahead
-    /// of the next request however the Waiter orders its deliveries.
+    /// Reads every process that has ended and whose death is not yet read,
+    /// ahead of the Waiter's delivery of it.
     func reap(&var self) {
         let ended = self.core.host.ended_kids()
         var i = 0
         while i < ended.len() {
             self.died(ended[i])
             i = i + 1
-        }
-    }
-
-    /// A pass over the connections: each one other than `skip` that has a
-    /// message has one served, in turn from `skip`. The Waiter delivers the
-    /// newest ready attachment first, so a connection that is always ready and
-    /// newer than the rest would be served for ever and nothing older ever
-    /// read; the loop makes this pass whenever one connection wins twice in a
-    /// row.
-    func round(&var self, skip: Int) {
-        let visits = pass(skip, self.core.host.outlets.len())
-        var k = 0
-        while k < visits.len() {
-            let c = visits[k]
-            k = k + 1
-            if c < self.core.host.outlets.len() && self.core.is_open(c) {
-                match self.core.host.take_from(c) {
-                    case Ok(pair) -> {
-                        let (m, r) = move pair
-                        self.message(c, move m, move r)
-                    },
-                    case Err(why) -> {
-                        if temporary(&why) {
-                            self.core.host.note("the take of a connection's message", why)
-                        }
-                    },
-                }
-            }
         }
     }
 
@@ -1572,8 +1550,7 @@ func run() unsafe -> UInt {
         return failed("the Waiter", &error)
     }
     var shell = Shell(core: Procd<KernelHost>.new(KernelHost.new(move waiter, move pool,
-                                                                  move piped, offset)),
-                       turns: Turns.new())
+                                                                  move piped, offset)))
     let conn = shell.core.connect_external()
     if not handles_at_rest(1) { return EXIT_FAILED }
     var pending: PipeOutlet? = move external
@@ -1617,26 +1594,18 @@ func serve(s: &var Shell, external: Int, launching: Int, pending: &var PipeOutle
             return failed("wait", &error)
         }
         let key = wake.key
-        // A one-shot attachment ended with this delivery, so it is recorded
-        // before the deaths are read. A wait whose claim was let go is dropped
-        // then too, so a child that ended meanwhile is left to the next one.
         if key >= KEY_CLAIM {
             s.claim_gone((key - KEY_CLAIM) as Int)
-        } else if key >= KEY_PROC {
-            s.core.host.delivered(key)
-        }
-        s.reap()
-        if key >= KEY_CLAIM {
-            // Its wait is dropped above.
         } else if key >= KEY_ROOM {
+            s.core.host.delivered(key)
             s.room((key - KEY_ROOM) as Int)
         } else if key >= KEY_PROC {
+            s.core.host.delivered(key)
             s.died(s.core.host.kpid_at((key - KEY_PROC) as Int))
         } else if key >= KEY_CONN {
             let conn = (key - KEY_CONN) as Int
             var gone = kind_of(&wake) == KIND_GONE
             if not gone {
-                if s.turns.won(conn) { s.round(conn) }
                 if s.core.is_open(conn) {
                     match s.core.host.take_from(conn) {
                         case Ok(pair) -> {

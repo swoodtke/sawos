@@ -882,15 +882,48 @@ a reply delivery carries, which is why there is one type and not two — and
   waitable is ownership, and it is structural — an object is attached to at
   most one Waiter, whichever handle names it, so a delivered value has exactly
   one recipient by construction and no multi-watcher caveat exists.
-- **Level-triggered is an absence.** Nothing records that a waiter has been
-  told, so `Wait` scans the attachment set, and three properties fall out of
-  that one decision rather than being coded separately: a signal before
-  anyone waits is not lost, an event still ready wakes the next waiter, and
-  attaching an already-ready handle reports immediately. An attachment is its
-  own object — (waiter, kind, target, key) — rather than a field of the
-  waitable, because a Waiter's set has to be one list: a wait scans it once
-  and a `remove` walks it once, so per-kind lists would make both a matrix
-  over kinds.
+- **A ready attachment waits its turn.** A Waiter delivers its ready
+  attachments in the order they became ready: it keeps them in a queue, an
+  attachment in it at most once. So of the attachments that stay ready, each is
+  delivered once before any is delivered again, and a client that never pauses
+  delays each other by one delivery a round and no more.
+  - *Joining.* An attachment joins at the end when its object's level rises,
+    when it is made on an object already ready, when it is still ready after a
+    delivery of it, and when a delivery of it was refused. One already in the
+    queue keeps its place.
+  - *A wait* first brings each of the Waiter's Timers up to the clock (§2.6),
+    and one that is due joins at the end like any other: it is never delivered
+    ahead of what was there. The wait then takes the first attachment. One
+    that is no longer ready leaves the queue undelivered, and the next is
+    taken. With none left the thread parks.
+  - *A parked thread.* When a level rises, or an attachment is made on an
+    object already ready, the first ready attachment in the queue goes to one
+    parked thread, if there is one, and further ones to further threads, until
+    the one whose level rose has been delivered or no thread is parked. So what
+    rises reaches a thread that is parked for it, whatever was ready before it.
+    That is so whether the attachment joined or was in the queue already, so a
+    second message on a connection whose first nobody has taken wakes a second
+    thread. A Timer that another thread's wait finds due is a level that rises
+    there, and goes to a parked thread as at its interrupt. A refused delivery
+    counts as one here. Joining after a delivery or a refusal wakes nobody.
+  - *A refused delivery* (below, and §2.9) answers the wait with its status and
+    spends nothing. The attachment goes to the end, so the next wait is offered
+    what follows it, and is offered it again when its turn comes round.
+  - *Leaving.* Whatever ends an attachment takes it out of the queue: a
+    `remove`, a one-shot's delivery, an op that consumes its object, the
+    Waiter's last release and its owner's death.
+
+  The queue says whose turn it is and never whether an object is ready, which
+  is the object's own state: nothing records that a waiter has been told. So a
+  signal before anyone waits is not lost, a level still raised is delivered
+  again, and attaching something ready reports it at once. A level that rises is
+  given to one thread, and wakes no other but for what was ready ahead of it.
+  The order of two Timers that one wait finds due is not specified.
+
+  An attachment is its own object — (waiter, kind, target, key) — rather than a
+  field of the waitable, so that a Waiter's queue is one queue and not a matrix
+  over kinds. A wait costs the same however many attachments are idle, but
+  for the Waiter's Timers, each of which it looks at.
 - **The Waiter itself can go, and a parked thread is told.** When a Waiter is
   destroyed — its last reference drops, or its owner dies (§2.10) — every
   thread on its blocked list is woken with `SosStatus.Revoked`. Three things
@@ -1053,7 +1086,7 @@ a reply delivery carries, which is why there is one type and not two — and
   of which has state that could become ready.
 
   A Timer's answer to "am I ready" is given as of the wait (§2.6): the wait
-  brings it up to the clock first.
+  brings every Timer attached to its Waiter up to the clock first.
 
   What stays per-kind is five questions — who is watching me, set who is
   watching me, am I ready, what does a record say, and a record was
@@ -1139,7 +1172,7 @@ a reply delivery carries, which is why there is one type and not two — and
   default** with explicit `remove(key)` (by key, never by the waitable's
   handle); an object is attached to **at most one Waiter**, whichever handle
   names it, but **multiple threads/tasks may wait on the same Waiter** (a
-  ready handle wakes one waiter — the shared readiness-queue shape). Attaching
+  ready handle goes to one waiter — the shared readiness-queue shape). Attaching
   an object that is already attached faults the caller (`BadState`), through
   any holder's handle: the rule binds every holder of the object, so holders
   must agree which of them attaches it, and a giver that attaches an object
@@ -1251,7 +1284,9 @@ a reply delivery carries, which is why there is one type and not two — and
   consumed or detached, the message stays staged with its readable level still
   raised, and the waiter is woken with the status and no record — the shape
   revocation established (a wake that hands nothing over is still a wake). The
-  server frees a slot and waits again.
+  refused connection has had its turn, so the server's next wait is given what
+  is ready behind it, which may be the close or the death that frees a slot,
+  and the message again when its turn comes round.
 - **A second door answers with the same record.** `PipeRequestOp.ReplyWait`
   (§2.1) discharges a request and then parks on a Waiter exactly as
   `WaiterOp.Wait` does, resuming with exactly this record into exactly this
@@ -2133,8 +2168,8 @@ its wait word instead (below, §7). Ops `Arm`/`Disarm`; rights `TimerRight.Arm`
   refused.
 - **A Timer is ready once its expiry has passed, as of its interrupt or of a
   wait or an attach that looked.** A wait (`Waiter.Wait`, and the wait leg of
-  `ReplyWait`) reads the clock once and brings every Timer it looks at up to
-  that reading before it asks whether the Timer is ready: a Timer whose
+  `ReplyWait`) reads the clock once and brings every Timer attached to its
+  Waiter up to that reading before it asks what is ready: a Timer whose
   deadline has passed counts every period passed as of the wait, by the same
   division the interrupt uses, and a one-shot counts one and disarms. So the
   count a wait reports for a Timer it finds ready is as of the wait and does
@@ -2142,17 +2177,19 @@ its wait word instead (below, §7). Ops `Arm`/`Disarm`; rights `TimerRight.Arm`
   wait without waiting for its interrupt to be taken. An attach looks the same
   way at the Timer it attaches, before the level-triggered check that can hand
   a thread already parked on the Waiter its record (§2.2), so the count in
-  that record is as of the attach. Those are the calls that hand a process a
-  Timer's count; the third way a count is delivered is the interrupt itself
-  waking a parked thread, as of its own reading. A period is counted once,
-  whichever saw it first: the look moves the deadline past the reading (or
-  disarms the one-shot), and the hardware is programmed again for what is
-  still owed, so it is not left waiting on a deadline a look has counted while
-  nothing else is due. The kernel runs with interrupts masked, so the look and
-  the interrupt never interleave, and the look is one slot's arithmetic per
-  Timer and one pass over the schedule when it counts a fire, with no
-  preemption point. Nothing else about waits changes: only a Timer is looked
-  at against the clock.
+  that record is as of the attach. A thread already parked is also given a
+  Timer that another thread's wait finds due, as of that wait, and one whose
+  interrupt is taken, as of the interrupt's own reading. A Timer that was
+  waiting its turn (§2.2) when a parked thread is given it carries the count of
+  the last of these to look; what has passed since is counted at the next. A
+  period is counted once, whichever saw it first: the look moves the deadline
+  past the reading (or disarms the one-shot), and the hardware is programmed
+  again for what is still owed, so it is not left waiting on a deadline a look
+  has counted while nothing else is due. The kernel runs with interrupts masked,
+  so the look and the interrupt never interleave, and the look is one slot's
+  arithmetic per Timer and one pass over the schedule when it counts a fire,
+  with no preemption point. Nothing else about waits changes: only a Timer is
+  looked at against the clock.
 - **There is no ack**: unlike §9's Interrupt there is no mask to release, so
   the wait that reports the fires is what consumes them.
 - Arming an armed timer replaces its schedule and clears the count, including
@@ -6254,7 +6291,10 @@ through a pipe protocol (§2.1) and hold no device authority at all.
 - **The interrupt is one arm of a `wait`, beside the messages.** A service
   driver attaches its Interrupt and its `PipeOutlet` to one Waiter, so a
   device event and a client request arrive through the same door and are told
-  apart by the record's tag. §2.2's aggregator needs nothing added for it.
+  apart by the record's tag. §2.2's aggregator needs nothing added for it. The
+  interrupt waits its turn there like any attachment, so it is delivered after
+  at most one request from each connection the driver serves, however busy
+  its clients are.
 - **A read the device cannot answer yet is a held obligation** rather than a
   poll, a queue of its own, or a kernel notion of blocking I/O. §2.1's
   one-shot is the driver's only per-request state, and dropping one is how a

@@ -1398,6 +1398,12 @@ WAITER_OUTLIVE_PKG = os.path.join(TESTS_DIR, "waiter-outlive")
 TEARDOWN_DETACH_PKG = os.path.join(TESTS_DIR, "teardown-detach")
 FREE_CASCADE_PKG = os.path.join(TESTS_DIR, "free-cascade")
 WAITER_PARKED_PKG = os.path.join(TESTS_DIR, "waiter-parked")
+# The Waiter's ready list: a root whose rounds each hold one of its rules, with
+# a child that ends with its own Waiter's list full; and a driver whose
+# interrupt waits its turn beside two clients on the other core.
+WAITER_TURNS_PKG = os.path.join(TESTS_DIR, "waiter-turns")
+CHILD_TURNS_PKG = os.path.join(TESTS_DIR, "child-turns")
+DRIVER_IRQ_TURN_PKG = os.path.join(TESTS_DIR, "driver-irq-turn")
 # A dying process's Timer is invalidated before its close-all frees the Waiter
 # it is attached to.
 TEARDOWN_TIMER_FIRST_PKG = os.path.join(TESTS_DIR, "teardown-timer-first")
@@ -7097,7 +7103,9 @@ _CONSOLE_PRINT_CASES = _console_print_cases(
 # `tests/armprof-server`, `tests/armprof-syscall`). Both cases boot on arm64
 # alone and hold each program's lines by their shape, the figures free: they
 # are printed for a reader, and a program that stops early prints the step
-# that failed in their place. The emulator counts instructions
+# that failed in their place. `armprof_ipc` measures a call, and in the server
+# the attach and the remove of a connection and the watch and the answer of a
+# held request, alone and then beside 256 connections nothing is sent on. The emulator counts instructions
 # (`-icount shift=0`), so the figures a program prints are instructions per
 # call; under a hardware accelerator (`-accel hvf -cpu host`, a command
 # written by hand, which `-icount` excludes) they are time.
@@ -7112,7 +7120,13 @@ _ARMPROF_CASES = [
         "expect_regex": [r"SOS armprof: ipc calls=\d+ batches=\d+\n"
                          r"SOS armprof: ipc cold ps/trip=\d+\n"
                          r"SOS armprof: ipc ps/trip min=\d+ med=\d+ "
-                         r"max=\d+\n"],
+                         r"max=\d+\n",
+                         r"SOS armprof: server idle=0 open=\d+ close=\d+ "
+                         r"watch=\d+ answer=\d+\n",
+                         r"SOS armprof: server idle=256 open=\d+ close=\d+ "
+                         r"watch=\d+ answer=\d+\n"
+                         r"SOS armprof: ipc beside idle=256 ps/trip min=\d+ "
+                         r"med=\d+ max=\d+\n"],
         "expect_clean_exit": True,
     },
     {
@@ -7400,13 +7414,14 @@ _CONSOLE_WATCHDOG_CASES = _console_watchdog_cases(
             "refused={one}\n"
             "SOS: process teardown ",
             # What fits of root's lines, in order, and then the count of those
-            # that did not: the ended lines of `p4` and `p3` and the two
-            # lines of `p2`, each of the length the image fixes.
+            # that did not: the ended lines of `p6` and `p7` and the two
+            # lines of `p8`, each of the length the image fixes. Root hears of
+            # the ends in the order they came.
             _CONSOLE_STALLED_LINE + "\n"
             + "".join(_long_panic_lines(name) for name in
-                      ("p1", "p8", "p7", "p6", "p5"))
-            + _LONG_PANIC_TEARDOWN.format(name="p4")
-            + _LONG_PANIC_TEARDOWN.format(name="p3")
+                      ("p1", "p2", "p3", "p4", "p5"))
+            + _LONG_PANIC_TEARDOWN.format(name="p6")
+            + _LONG_PANIC_TEARDOWN.format(name="p7")
             + "root: 4 lines dropped\n"
             f"root: console ended status={_CONSOLE_STALLED_STATUS}"],
         "expect_clean_exit": True,
@@ -15477,9 +15492,9 @@ TEST_CASES = [
     dict(_ATTACH_CASES["attach_quota_lent"],
          name="attach_quota_lent_mutant_holder",
          mutate=[("dispatch.saw",
-                  "owns: (flags & WAITER_ADD_CONSUMING) != 0, charged: p,",
-                  "owns: (flags & WAITER_ADD_CONSUMING) != 0,\n"
-                  "        charged: ProcessIndex(waiters().at(w).process),"),
+                  "        owed: false, charged: p,\n",
+                  "        owed: false,\n"
+                  "        charged: ProcessIndex(waiters().at(w).process),\n"),
                  ("dispatch.saw",
                   "    quota_charge(p, QuotaKind.Attachment)\n",
                   "    quota_charge(ProcessIndex(waiters().at(w).process),\n"
@@ -19238,9 +19253,9 @@ TEST_CASES = [
                        _stock_system("plain",
                                      held=("Debug", "ProcessSelf", "ClockGet")),
                        "root: narrow ended status=65536",
-                       "root: plain ended status=65536",
-                       "root: mute ended status=65536"],
-        "expect_tail": "root: mute ended status=65536",
+                       "root: mute ended status=65536",
+                       "root: plain ended status=65536"],
+        "expect_tail": "root: plain ended status=65536",
         "expect_clean_exit": True,
     },
 
@@ -19766,10 +19781,10 @@ TEST_CASES = [
                        "SOS pipes: rights of record 2 PipeOutlet: 256",
                        "SOS pipes: rights of record 3 PipeInlet: 256",
                        "root: first ended status=65536",
-                       "root: pipes ended status=65536",
+                       "root: carve ended status=65536",
                        "root: last ended status=65536",
-                       "root: carve ended status=65536"],
-        "expect_tail": "root: carve ended status=65536",
+                       "root: pipes ended status=65536"],
+        "expect_tail": "root: pipes ended status=65536",
         "expect_clean_exit": True,
     },
 
@@ -19801,7 +19816,7 @@ TEST_CASES = [
         "image_file": {"riscv32": "stock_carves.toml"},
         "expect_out": ["{banner}",
                        *["SOS alarm: record 2 word 0 = 0"] * 7,
-                       *[f"root: a{i} ended status=65536" for i in (0, 6, 5, 4, 3, 2, 1)]],
+                       *[f"root: a{i} ended status=65536" for i in range(7)]],
         "expect_clean_exit": True,
     },
     # An eighth: nine IoMemory objects in a slab of eight, which the builder
@@ -19849,7 +19864,7 @@ TEST_CASES = [
         "image_file": {"riscv32": "stock_pipes.toml"},
         "expect_out": ["{banner}",
                        *["SOS default-server: no client is left"] * 4,
-                       *[f"root: s{i} ended status=65536" for i in (0, 3, 2, 1)]],
+                       *[f"root: s{i} ended status=65536" for i in range(4)]],
         "expect_clean_exit": True,
     },
     {
@@ -19866,12 +19881,12 @@ TEST_CASES = [
     # bookkeeping for it in the arena the builder sizes from it
     # (`sosimage.plan.root_arena`), which is past the user scripts' default
     # on both words. Every child is given its records, starts, says so and
-    # exits; root reports each end, in the order its Waiter answers them, and
-    # stops the machine with 0.
+    # exits; root reports each end, in the order they came, and stops the
+    # machine with 0.
     _stock_stop("stock_root_heap", _heap_plan(),
                 ["SOS bye: exiting"] * _HEAP_CHILDREN
                 + [f"root: c{i} ended status=65541"
-                   for i in (0, *range(_HEAP_CHILDREN - 1, 0, -1))],
+                   for i in range(_HEAP_CHILDREN)],
                 0, arches=["riscv32", "arm64"],
                 children=[CHILD_BYE_PKG] * _HEAP_CHILDREN, device=True,
                 limits={"slabs": {"processes": 1 + _HEAP_CHILDREN,
@@ -19889,7 +19904,7 @@ TEST_CASES = [
         "expect_out": ["{banner}",
                        *["SOS many: exiting"] * 6,
                        *[f"root: m{i} ended status=65541"
-                         for i in (0, 5, 4, 3, 2, 1)]],
+                         for i in range(6)]],
         "expect_clean_exit": True,
     },
     # Root lets go of the rows it still holds before it waits: the console's
@@ -19994,14 +20009,13 @@ TEST_CASES = [
                                    destination=3)]},
                 "root: server ended status=65541", 5,
                 children=[CHILD_BYE_PKG, CHILD_SPIN_PKG]),
-    # Both ends are there at root's first wait, the program's first
-    # (`tests/child-bye`, 5) and then the server's, and the wait answers the
-    # row attached last, the server's: root reads the server's end first, and
-    # the status is the program's.
+    # Both ends are there at root's first wait, the server's first and then
+    # the program's (`tests/child-bye`, 5), each run to its end at its start.
+    # Root reads them in that order, and the status is the program's.
     _stock_stop("stock_server_ended_after",
-                {"children": [dict(_STOCK_START, shutdown=True,
-                                   bands=_ABOVE_ROOT, destination=2),
-                              dict(_VITAL_SERVER, image=1, destination=3)]},
+                {"children": [dict(_VITAL_SERVER, image=1, destination=3),
+                              dict(_STOCK_START, shutdown=True,
+                                   bands=_ABOVE_ROOT, destination=2)]},
                 ["SOS bye: exiting",
                  "root: server ended status=65536\n"
                  "root: first ended status=65541"], 5,
@@ -27937,7 +27951,7 @@ def _timer_cleared_mutants(cases):
     - `timer_cleared_mutant_arm`: the same for `Arm`.
     """
     base = {c["name"]: c for c in cases}["timer_cleared"]
-    look = ("    catch_up_timer(slot, now)\n"
+    look = ("    let _ = catch_up_timer(slot, now)\n"
             "    let cleared = timers().at(slot).fires\n")
     return [
         dict(base, name="timer_cleared_mutant_disarm", expect_red=True,
@@ -28712,9 +28726,11 @@ def _unstopped_cases(cases):
              red_by=["QEMU hung", "the first program is yet to be launched"],
              mutate=[(*ttyd, "try self.proc.post(&body.bytes, n)",
                       "try self.proc.send(&body.bytes, n)")]),
+        # The gate server ends when the launch is let go, so the first program
+        # never prints the line the last step waits for.
         dict(launch, name="ttyd_launch_mutant_watched", expect_red=True,
-             dialogue=[],
-             red_by=["root: devfs ended status=131077"],
+             dialogue=launch["dialogue"][:2],
+             red_by=["root: gate ended status=131077"],
              mutate=[("package", "drivers/nsport", "src/port.saw",
                       "        self.unwatch(ob)\n"
                       "        guard let request = self.take_request(ob) "
@@ -30556,26 +30572,31 @@ def _procd_budget():
 TEST_CASES += _procd_budget()
 
 
+# The slip that takes the turns out of the Waiter's ready list: an attachment
+# still ready after its delivery stays at the front of it.
+KEEPS_ITS_PLACE = (
+    "waitables.saw",
+    "    drop_turn(a)\n    if waitable_ready(kind, target) {\n",
+    "    if waitable_ready(kind, target) {\n        return\n    }\n"
+    "    drop_turn(a)\n    if waitable_ready(kind, target) {\n")
+
+
 def _procd_fair():
     """`procd_fair`: no source of work starves another. `procd`'s first
-    program, pid 1, hangs; the client's connection is attached after it, so
-    the Waiter delivers that connection first. The client stages a SIGKILL to
-    pid 1 and questions about it behind it, all before `procd` runs, on the
-    core they share. `procd` is the init, so it stops when it has read pid 1's
-    end: a loop that reads it before each request stops with questions
-    unanswered, and one that serves the connection until it is empty answers
-    them all.
+    program, pid 1, hangs. The client stages a SIGKILL to pid 1 and questions
+    about it behind it, all before `procd` runs, on the core they share.
+    `procd` is the init, so it stops when it has read pid 1's end. The Waiter
+    delivers that end after at most one of the questions, so `procd` stops
+    with questions unanswered; one that served the connection until it is empty
+    would answer them all.
 
     The image gives `procd` no `procdlog`, and the case holds its ELF to have
     no `report_end`, the function of the per-death line.
 
     - `procd_log_quiet_red`: the same hold over an image that does give
       `procdlog`, which must refuse by the symbol.
-    - `procd_fair_mutant_sweep`: the read of the ended processes takes the
-      ones still running for ended, so `procd` stops as the init before it
-      has served the SIGKILL.
-    - `procd_fair_mutant_check`: the loop does not read the ended processes
-      before a request.
+    - `procd_fair_mutant_turns`: a kernel whose Waiter leaves what is still
+      ready where it was, so the connection is served until it is empty.
     """
     case = {
         "name": "procd_fair",
@@ -30592,21 +30613,231 @@ def _procd_fair():
         "expect_clean_exit": True,
     }
     case["process_symbols_absent"] = [("procd", "report_end")]
-    check = ("package", "drivers/svc-proc", "src/main.saw", "        s.reap()\n", "")
     return [
         case,
-        dict(case, name="procd_fair_mutant_sweep", expect_red=True,
-             red_by=["FAILED"],
-             mutate=[("package", "drivers/svc-proc", "src/main.saw",
-                      "if (death.status >> STATUS_KIND_SHIFT) != 0 {",
-                      "if (death.status >> STATUS_KIND_SHIFT) == 0 {")]),
-        dict(case, name="procd_fair_mutant_check", expect_red=True,
+        dict(case, name="procd_fair_mutant_turns", expect_red=True,
              red_by=["FAILED: procd answered every staged question"],
-             mutate=[check]),
+             mutate=[KEEPS_ITS_PLACE]),
     ]
 
 
 TEST_CASES += _procd_fair()
+
+
+def _waiter_turns():
+    """The Waiter's ready list (spec 2.2): what is ready is delivered in the
+    order it became so, and what stays ready goes behind the rest.
+
+    - `waiter_turns`: `tests/waiter-turns`, whose header says what each round
+      holds. A line per round, so a rule that goes shows at its own.
+    - `waiter_lists`: `tests/waiter_lists.saw`, a harness kernel that drives
+      the lists at random and holds each to a model after every step.
+    - `driver_irq_turn`: `tests/driver-irq-turn`, an interrupt beside two
+      clients on core 1 that never pause.
+
+    The mutants, each a kernel with one rule dropped, on one architecture:
+
+    - `_kept`: what is still ready after a delivery keeps its place.
+    - `_gone`: it does not join again.
+    - `_late`: attaching something ready does not queue it.
+    - `_stale`: what is no longer ready is delivered.
+    - `_second`: only a level that joins the list wakes a thread.
+    - `_once`: a level that rises wakes one thread, whatever that is given.
+    - `_newest`: a parked thread is given what joined last.
+    - `_unwoken`: attaching something ready wakes nobody.
+    - `_timer_ahead`: a Timer found due is delivered ahead of the list.
+    - `_timer_kept`: a Timer a wait finds due wakes nobody.
+    - `_timer_once`: it wakes one thread, whatever that is given.
+    - `_refused` and `_refused_reply`: a refused delivery keeps its place.
+    - `_refused_gone`: a refused delivery leaves the list.
+    - `waiter_lists_mutant_ends`: an attachment's end leaves it on the list.
+    - `waiter_lists_mutant_twice`: an attachment on the list joins again.
+    - `waiter_lists_mutant_apart`: a Waiter being taken apart takes one.
+    - `waiter_lists_mutant_owed`: a wake that is owed is not made.
+    - `waiter_lists_mutant_unpaid`: one that was made is still owed.
+    - `waiter_lists_mutant_bucket`: an attachment's end leaves it in its key's
+      bucket.
+    """
+    def slip(name, base, red_by, *rows):
+        return dict(base, name=name, arches=["riscv32"], expect_red=True,
+                    red_by=[red_by], mutate=list(rows))
+
+    turns = {
+        "name": "waiter_turns",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": WAITER_TURNS_PKG,
+        "children": [CHILD_TURNS_PKG],
+        "arches": ["riscv32", "arm64"],
+        "expect_out": [
+            "{banner}",
+            "SOS turns: given 123123123\n",
+            "SOS turns: borrowed 123123123\n",
+            "SOS turns: late 213213213\n",
+            "SOS turns: stale 2 then 21\n",
+            "SOS turns: threads 1 and 1\n",
+            "SOS turns: first 1 and 1 then 5\n",
+            "SOS turns: added 6\n",
+            "SOS turns: three 1 1 then 5\n",
+            "SOS turns: room 2 2 then 5\n",
+            "SOS turns: joined 1 1 then 5\n",
+            "SOS turns: timer 3 messages, no two fires between them\n",
+            "SOS turns: other 200 fires\n",
+            "SOS turns: beside 1 and 2 then 3\n",
+            "SOS turns: refused request, the end behind it, the request\n",
+            "SOS turns: refused reply, the Event behind it, the reply\n",
+            "SOS turns: refused parked, the request\n",
+            "SOS turns: ends: remove, resolve, reply, one-shot, release, "
+            "death\n",
+            "SOS turns: done\n"],
+        "expect_absent": ["FAILED"],
+        "expect_clean_exit": True,
+    }
+    lists = {
+        "name": "waiter_lists",
+        "src": os.path.join(TESTS_DIR, "waiter_lists.saw"),
+        "arches": ["riscv32", "arm64"],
+        "expect_out": [
+            "SOS lists: on ",
+            "SOS lists: every list held to the model after each step\n",
+            "SOS lists: full\n",
+            "SOS lists: taken apart\n"],
+        "expect_absent": ["FAILED"],
+        "expect_clean_exit": True,
+    }
+    irq = {
+        "name": "driver_irq_turn",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": DRIVER_IRQ_TURN_PKG,
+        "arches": ["riscv32", "arm64"],
+        "device": True,
+        "expect_out": [
+            "{banner}",
+            "SOS irqturn: 32 interrupts, none behind more than one request of "
+            "each client\n"],
+        "expect_absent": ["FAILED"],
+        "expect_clean_exit": True,
+    }
+    refusal = ("        end_turn(waiter, a, WaitableKind.PipeOutlet, c)\n"
+               "        return mint_refusal(p)\n")
+    return [
+        turns, lists, irq,
+        slip("waiter_turns_mutant_kept", turns, "SOS turns: given 111222333",
+             KEEPS_ITS_PLACE),
+        slip("waiter_turns_mutant_gone", turns, "SOS: deadlock",
+             ("waitables.saw", "    drop_turn(a)\n"
+              "    if waitable_ready(kind, target) {\n",
+              "    drop_turn(a)\n    if false {\n")),
+        slip("waiter_turns_mutant_late", turns, "SOS: deadlock",
+             ("dispatch.saw", "        level_rose(w, a)\n"
+              "        wake_owed(w)\n", "        wake_owed(w)\n")),
+        slip("waiter_turns_mutant_stale", turns, "SOS turns: stale 4",
+             ("waitables.saw", "        if waitable_ready(kind, target) {\n"
+              "            return a\n",
+              "        if true {\n            return a\n")),
+        slip("waiter_turns_mutant_second", turns,
+             "FAILED: threads: a second message wakes a second thread",
+             ("refs.saw", "    level_rose(waiter, attachment)\n",
+              "    if attachments().at(attachment).queued { return }\n"
+              "    level_rose(waiter, attachment)\n")),
+        slip("waiter_turns_mutant_once", turns,
+             "FAILED: three: what rises reaches a thread that is parked for it",
+             ("refs.saw", "    while wakes_owed(w) {\n",
+              "    if wakes_owed(w) {\n")),
+        slip("waiter_turns_mutant_newest", turns, "SOS turns: first 5",
+             ("refs.saw", "    let a = waiter_ready_attachment(w)\n",
+              "    let a = if waiter_ready_attachment(w) == NO_ATTACHMENT {\n"
+              "        NO_ATTACHMENT\n"
+              "    } else {\n"
+              "        linked(waiters().at(w).turn_last)\n"
+              "    }\n")),
+        slip("waiter_turns_mutant_unwoken", turns,
+             "FAILED: added: attaching something ready wakes the thread parked",
+             ("dispatch.saw", "        level_rose(w, a)\n"
+              "        wake_owed(w)\n", "        level_rose(w, a)\n")),
+        slip("waiter_turns_mutant_timer_ahead", turns, "FAILED: timer: a Timer",
+             ("waitables.saw", "    var first = waiters().at(w).turn_first\n",
+              "    var timed = waiters().at(w).timers\n"
+              "    while timed != 0 {\n"
+              "        let t = linked(timed)\n"
+              "        if waitable_ready(WaitableKind.Timer, attachments().at(t).target) {\n"
+              "            return t\n"
+              "        }\n"
+              "        timed = attachments().at(t).link\n"
+              "    }\n"
+              "    var first = waiters().at(w).turn_first\n")),
+        slip("waiter_turns_mutant_timer_kept", turns,
+             "FAILED: other: a wait keeps a Timer",
+             ("refs.saw", "    if ask_timers(w) {\n",
+              "    if ask_timers(w) && false {\n")),
+        slip("waiter_turns_mutant_timer_once", turns,
+             "FAILED: beside: a Timer found due goes ahead of no thread parked",
+             ("refs.saw", "    if ask_timers(w) {\n        wake_owed(w)\n",
+              "    if ask_timers(w) {\n        wake_one_waiter(w)\n")),
+        slip("waiter_turns_mutant_refused", turns,
+             "FAILED: refused: the end behind the message is delivered",
+             ("refs.saw", refusal, "        return mint_refusal(p)\n")),
+        slip("waiter_turns_mutant_refused_reply", turns,
+             "FAILED: refused: the Event behind the reply is delivered",
+             ("refs.saw", "            end_turn(waiter, a, kind, target)\n"
+              "            return mint_refusal(p)\n",
+              "            return mint_refusal(p)\n")),
+        # `end_turn` queues it again only while what it is told of is ready,
+        # which the obligation of a staged message is not.
+        slip("waiter_turns_mutant_refused_gone", turns, "SOS: deadlock",
+             ("refs.saw", refusal,
+              "        end_turn(waiter, a, WaitableKind.PipeRequest, x)\n"
+              "        return mint_refusal(p)\n")),
+        slip("waiter_lists_mutant_ends", lists,
+             "SOS lists: FAILED: a list is wrong",
+             ("waitables.saw", "    drop_turn(a)\n    unchain_attachment(a)\n",
+              "    unchain_attachment(a)\n")),
+        slip("waiter_lists_mutant_twice", lists, "SOS lists: FAILED: ",
+             ("waitables.saw", "    if attachments().at(a).queued {\n",
+              "    if false {\n")),
+        slip("waiter_lists_mutant_apart", lists,
+             "SOS lists: FAILED: an attachment joined a Waiter that is taken "
+             "apart",
+             ("waitables.saw", "            case Live -> {},\n"
+              "            case _ -> { return },\n        }\n"
+              "        let last = waiter.turn_last\n",
+              "            case _ -> {},\n        }\n"
+              "        let last = waiter.turn_last\n")),
+        slip("waiter_lists_mutant_owed", lists,
+             "SOS lists: FAILED: a level that rose with threads parked",
+             ("waitables.saw", "        waiter.blocked != 0 && waiter.owed != 0\n",
+              "        waiter.blocked != 0 && waiter.owed > 1\n")),
+        slip("waiter_lists_mutant_unpaid", lists, "SOS lists: FAILED: ",
+             ("waitables.saw", "            waiter.owed = waiter.owed - 1\n",
+              "            let _ = owed\n")),
+        slip("waiter_lists_mutant_bucket", lists, "SOS lists: FAILED: ",
+             ("waitables.saw", "    drop_turn(a)\n    unchain_attachment(a)\n",
+              "    drop_turn(a)\n")),
+        slip("driver_irq_turn_mutant_kept", irq,
+             "FAILED: a connection is served twice while the interrupt waits",
+             KEEPS_ITS_PLACE),
+    ]
+
+
+TEST_CASES += _waiter_turns()
+
+
+def _handle_bound_mutants(cases):
+    """The index a handle table remembers, below which no entry is free, held
+    by a case that sees which entry a mint takes:
+
+    - `handle_remint_mutant_bound`: a release below it does not move it back,
+      so the next mint passes the entry released.
+    """
+    base = {c["name"]: c for c in cases}["handle_remint"]
+    return [
+        dict(base, name="handle_remint_mutant_bound", arches=["riscv32"],
+             expect_red=True, red_by=["SOS remint: differs=1 reused=0"],
+             mutate=[("objects.saw", "        if index < body.free_from {\n",
+                      "        if false {\n")]),
+    ]
+
+
+TEST_CASES += _handle_bound_mutants(TEST_CASES)
 
 
 def _procd_first():
@@ -30691,13 +30922,12 @@ def _procd_life(cases):
 
     - `procd_letgo`: a third process holds the claim of a `Wait`, and one
       SIGKILL ends it and the child waited for, both in one turn of `procd`'s
-      loop, so its next wait delivers a claim let go while the child's death
-      is unread. `procd` serves on, and the next `Wait` answers the child.
-    - `procd_unheard`: as `procd_letgo`, and the one SIGKILL also ends a
-      process begun after the `Wait` was held. Its death is the newest
-      attachment, so it is the next delivery, and `procd` reads every death
-      and answers the `Wait` with the child before it hears that the claim is
-      let go. The reply does not land, and the next `Wait` answers the child.
+      loop, so a wait delivers a claim let go while the child's death is
+      unread. `procd` serves on, and the next `Wait` answers the child.
+    - `procd_unheard`: as `procd_letgo` with the child the older, so that the
+      SIGKILL ends it first. Its death is delivered first, and `procd` answers
+      the `Wait` with the child before it hears that the claim is let go. The
+      reply does not land, and the next `Wait` answers the child.
     - `procd_orphanwait`: a process ends with a `Wait` held whose claim another
       process has: the obligation goes with the process, so the claim is
       told and does not wait for ever.
@@ -30716,12 +30946,17 @@ def _procd_life(cases):
       of a Memory or a Pool, no right of a spawner, and no `Kill`, its own
       Process handle's included.
 
-    And two images of their own:
+    - `procd_full`: run from the client directly, in a build whose table
+      holds two processes, which run at `procd`'s own level, so that a request
+      and an end can both be waiting when it runs. A spawn finds it full while the end of a child is
+      queued behind the spawn's own connection: `procd` reads that end, which
+      makes the room, and the new process takes the slot it leaves, with
+      nothing of the old one attached under it.
+
+    And an image of its own:
 
     - `procd_churn`: a first program spawns and reaps more children than the
       tables of `procd`'s arena have rows for.
-    - `procd_slot`: a new process takes the slot of one whose death `procd` has
-      read and the Waiter not yet delivered.
 
     `procd_stop_post` is a build whose post of a signal answers
     `QuotaExceeded`, which the budget does not allow: `procd` stops and says
@@ -30730,17 +30965,17 @@ def _procd_life(cases):
 
     The mutants, each of one rule:
 
-    - `procd_letgo_mutant_late`: a claim's delivery is acted on after the
-      deaths are read, so its wait is answered first and the key it is then
-      taken off under is gone.
+    - `procd_letgo_mutant_unread`: a claim's delivery is not acted on, so its
+      wait is answered by the child's end, and the key it is then taken off
+      under is gone.
     - `procd_unheard_mutant_unasked`: a reply that did not land is taken for
       one that did.
     - `procd_orphanwait_mutant_kept`: a connection's requests outlive it.
     - `procd_ring_mutant_unwatched`: the host does not watch a full ring.
     - `procd_ring_mutant_unread`: the loop does not act on the room.
     - `procd_ringexec_mutant_unwatched`: as the first, for the fence.
-    - `procd_ringkill_mutant_delivered`: the delivery of room is not recorded
-      before the deaths are read.
+    - `procd_ring_mutant_delivered`: the delivery of room is not recorded, so
+      its key is taken off once more after the attachment ended.
     - `procd_ringclosed_mutant_kept` and `procd_stop_post_mutant_unsaid`: the
       inlet of a pipe nobody takes from is kept, and the post's refusal is not
       recorded. Either way the watch for room is ready each time it is made,
@@ -30749,9 +30984,13 @@ def _procd_life(cases):
       `procd` goes on and the rest of the flood never comes.
     - `procd_ceilings_mutant_wide`: a child is not narrowed.
     - `procd_churn_mutant_rows`: a slot is not taken again.
-    - `procd_slot_mutant_attached`: a death read ahead of its delivery stays
+    - `procd_full_mutant_unread`: a spawn that finds the table full does not
+      read the ended processes.
+    - `procd_full_mutant_running`: the read of the ended processes takes the
+      ones still running for ended.
+    - `procd_full_mutant_attached`: a death read ahead of its delivery stays
       attached.
-    - `procd_slot_mutant_delivered`: a death's delivery is not recorded.
+    - `procd_full_mutant_delivered`: a death's delivery is not recorded.
     """
     fd = "SOS procdclient: fd1: "
     by = {c["name"]: c for c in cases}
@@ -30792,12 +31031,9 @@ def _procd_life(cases):
             "parent: the keeper is reaped"]),
         scenario("unheard", [
             "child: kept",
-            "parent: a newer child is spawned while the Wait is held",
-            "parent: the newer child joins the keeper's group",
-            "parent: one SIGKILL ends the keeper, the child and the newer child",
+            "parent: one SIGKILL ends the child and then the claim's keeper",
             "parent: a status answered to a claim let go is the next Wait's",
-            "parent: the keeper is reaped",
-            "parent: the newer child is reaped"]),
+            "parent: the keeper is reaped"]),
         scenario("orphanwait", [
             "parent: the child that posted the Wait ended",
             "parent: a Wait whose process has ended is dropped, and its claim says so",
@@ -30833,10 +31069,23 @@ def _procd_life(cases):
         # ended for each child.
         dict(image("procd_churn", ["SOS procd: first program /bin/parent: pid 1"],
                    "root: procd ended status=65536"), timeout_s=300),
-        image("procd_slot", [
-            "SOS procd: first program /bin/child: pid 2",
-            "SOS procdslot: a slot is taken again as its process's end is read"],
-              "root: client ended status=65536"),
+        dict(by["procd_wait"], name="procd_full",
+             expect_out=["{banner}",
+                         fd + "parent: a spawn is begun with the table full",
+                         fd + "parent: the child ended and is reaped",
+                         fd + "parent: an end not yet read makes room for the "
+                         "spawn",
+                         fd + "parent: the new child is killed",
+                         fd + "parent: and reaped",
+                         "root: client ended status=65536"],
+             expect_absent=["FAILED", "stopped"],
+             mutate=[("package", "tests/procd-client", "src/main.saw",
+                      '    try! argv.push("driver")\n', '    try! argv.push("full")\n'),
+                     ("package", "drivers/procproto", "src/wire.saw",
+                      "public static PROCS_MAX: Int = 64\n",
+                      "public static PROCS_MAX: Int = 2\n"),
+                     edit("static CHILD_BANDS: UInt32 = 0x1111_1100\n",
+                          "static CHILD_BANDS: UInt32 = 0x3333_3210\n")]),
         dict(by["procd_wait"], name="procd_stop_post",
              expect_out=["{banner}",
                          "SOS procd: stopped: the post of a signal answered "
@@ -30881,11 +31130,9 @@ def _procd_life(cases):
              "            }\n")]
     endless = "SOS procd: room is delivered without end"
     return made + [
-        mutant("procd_letgo", "late", "SOS: process fault: object in the wrong state",
+        mutant("procd_letgo", "unread", "SOS: process fault: object in the wrong state",
                edit("            s.claim_gone((key - KEY_CLAIM) as Int)\n",
-                    "            let _ = key\n"),
-               edit("            // Its wait is dropped above.\n",
-                    "            s.claim_gone((key - KEY_CLAIM) as Int)\n")),
+                    "            let _ = key\n")),
         mutant("procd_unheard", "unasked",
                "a status answered to a claim let go is the next Wait's",
                edit("            case Err(_) -> false,\n", "            case Err(_) -> true,\n")),
@@ -30898,7 +31145,7 @@ def _procd_life(cases):
                edit("            s.room((key - KEY_ROOM) as Int)\n", "            let _ = key\n")),
         mutant("procd_ringexec", "unwatched",
                "FAILED: child: the fence never came after the ring's signals", unwatched),
-        mutant("procd_ringkill", "delivered", "SOS: process fault: object in the wrong state",
+        mutant("procd_ring", "delivered", "SOS: process fault: object in the wrong state",
                edit("            if slot < self.kids.len() { self.kids[slot].room_watched = false }\n",
                     "            let _ = slot\n")),
         mutant("procd_ringclosed", "kept", endless,
@@ -30911,10 +31158,16 @@ def _procd_life(cases):
                edit("        try self.narrow(&child) catch { return errno_of(&error) }\n", "")),
         mutant("procd_churn", "rows", "SOS: process fault: the program panicked",
                edit("            if self.kids[i].process.is_none() { return i }\n", "")),
-        mutant("procd_slot", "attached",
+        mutant("procd_full", "unread",
+               "FAILED: parent: an end not yet read makes room for the spawn",
+               edit(" { self.reap() }\n", " {}\n")),
+        mutant("procd_full", "running", "FAILED: parent: ",
+               edit("if (death.status >> STATUS_KIND_SHIFT) != 0 {",
+                    "if (death.status >> STATUS_KIND_SHIFT) == 0 {")),
+        mutant("procd_full", "attached",
                "SOS: process fault: an attachment already uses that key",
                edit("        self.unwatch_death(idx)\n", "")),
-        mutant("procd_slot", "delivered", "SOS: process fault: object in the wrong state",
+        mutant("procd_full", "delivered", "SOS: process fault: object in the wrong state",
                edit("            if slot < self.kids.len() { self.kids[slot].death_watched = false }\n",
                     "            let _ = slot\n")),
     ]
@@ -36734,18 +36987,6 @@ HOSTED_MUTANTS = [
          new='self.covered.has(&target) ||',
          test='aliases',
          why="a Lookup of an alias's name is not EXDEV"),
-    dict(name='procserve-turns-no-pass', package=os.path.join(DRIVERS_DIR, 'procserve'),
-         file='src/turns.saw',
-         old='let again = conn == self.last',
-         new='let again = false',
-         test='turns',
-         why='a connection that wins every delivery is never made to share'),
-    dict(name='procserve-turns-skips-one', package=os.path.join(DRIVERS_DIR, 'procserve'),
-         file='src/turns.saw',
-         old='        step = step + 1\n    }\n    move out',
-         new='        step = step + 2\n    }\n    move out',
-         test='turns',
-         why='a pass skips every other connection'),
     dict(name='ttycore-icrnl', package=os.path.join(DRIVERS_DIR, 'ttycore'),
          file='src/tty.saw',
          old='if (self.termios.iflag & ICRNL) != 0 && b == CR {',

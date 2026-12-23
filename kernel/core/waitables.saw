@@ -55,7 +55,7 @@ import kcore.objects.{
 }
 import kcore.threads.{NEED_RESCHED, threads, ThreadState}
 import kcore.span.{HeldSpan, NO_HELD_SPAN}
-import kcore.time.{catch_up_timer, saturating_add, timers}
+import kcore.time.{count_fires, reprogram_timer, saturating_add, timers}
 // Process is a waitable kind, so the per-kind matrix below reads the process
 // slot. `process` must not import this module.
 import kcore.pslot.{process_records}
@@ -229,11 +229,16 @@ public(package) func interrupt_names(slot: InterruptIndex) -> UInt16 {
 /// One attachment: a Waiter, a waitable, and the key that names the pair.
 ///
 /// It is a third object rather than fields on the waitable, so that a Waiter's
-/// set is one list: a wait scans it once and a `Remove` walks it once, instead
-/// of a matrix over kinds.
+/// lists are lists of one thing instead of a matrix over kinds.
 ///
 /// Each waitable keeps a single `attachment` field, which answers the only
 /// question the signal side asks: who, if anyone, is watching me.
+///
+/// A live attachment is on three lists: its Waiter's `attached`, or `timers`
+/// when it watches a Timer; its key's bucket in the attachment book; and, while
+/// `queued`, its Waiter's ready list. Each link is a slot plus one, 0 for
+/// none, in 32 bits on every target, since a slot is below
+/// `MAX_SLAB_CAPACITY`.
 public(package) struct Attachment {
     state: SlotState,
     /// Which table `target` indexes.
@@ -261,13 +266,28 @@ public(package) struct Attachment {
     /// `oneshot` says what happens to the attachment at delivery; this says who
     /// owns the object while it lives.
     owns: Bool,
+    /// On its Waiter's ready list. Only `queue_turn` sets it and only
+    /// `drop_turn` clears it, so an attachment is on the list at most once.
+    queued: Bool,
+    /// Its level rose, and no thread has been offered it since: what a parked
+    /// thread must be woken for. Only while `queued`. `level_rose` sets it and
+    /// `drop_turn` clears it, and `WaiterSlot.owed` counts it.
+    owed: Bool,
     /// The process its `QuotaKind.Attachment` row was charged to: the one that
     /// made the `Add`, whoever holds the Waiter, or `NO_PROCESS` once that
     /// process's teardown has disowned it (spec §2.9). The free credits it
     /// (`free_attachment`).
     charged: ProcessIndex,
-    /// Next attachment on that waiter's list (slot + 1).
-    link: Int,
+    /// The next and the previous attachment on that Waiter's `attached` or
+    /// `timers`. In a free slot `link` is the next free one.
+    link: Int32,
+    prev: Int32,
+    /// The next and the previous attachment on that Waiter's ready list, while
+    /// `queued`.
+    turn: Int32,
+    turn_prev: Int32,
+    /// The next attachment in its key's bucket.
+    chain: Int32,
 }
 
 // Each table wraps a `Slab<T, N>`: the array is extent 0 and `MAX_<KIND>` is
@@ -407,8 +427,10 @@ extension AttachmentTable {
 unsafe static var ATTACHMENTS: AttachmentTable = AttachmentTable(slab: Slab<Attachment, MAX_ATTACHMENTS>(
     inline: [Attachment(state: SlotState.Free, kind: WaitableKind.Event,
                         target: 0, waiter: 0, key: 0, oneshot: false,
-                        owns: false, charged: ProcessIndex(0),
-                        link: 0); MAX_ATTACHMENTS],
+                        owns: false, queued: false, owed: false,
+                        charged: ProcessIndex(0),
+                        link: 0, prev: 0, turn: 0, turn_prev: 0,
+                        chain: 0); MAX_ATTACHMENTS],
     ext_base: [0; MAX_SLAB_EXTENTS],
     ext_slots: [0; MAX_SLAB_EXTENTS],
     ext_side: [0; MAX_SLAB_EXTENTS],
@@ -420,6 +442,40 @@ unsafe static var ATTACHMENTS: AttachmentTable = AttachmentTable(slab: Slab<Atta
 public(package) func attachments() unsafe sync borrows(sync, ATTACHMENTS) -> &var AttachmentTable {
     lend ATTACHMENTS
 }
+
+/// How many buckets the attachments of the machine are kept in by key: a power
+/// of two, since `key_bucket` answers with the top `KEY_BUCKET_BITS` bits of
+/// a product.
+static KEY_BUCKET_BITS: UInt = 6
+static KEY_BUCKETS: Int = 1 << 6
+
+/// The multiplier of `key_bucket`: 2 to the 32 over the golden ratio, made
+/// odd. Keys a fixed step apart, as an attacher that counts gives, fall in
+/// different buckets until the buckets are full.
+static KEY_SPREAD: UInt32 = 0x9E37_79B1
+
+/// What finds an attachment slot without a walk of the slab: the freed slots,
+/// a list through `Attachment.link`; the first slot never used, past which
+/// every slot is free; and the live attachments by key, `KEY_BUCKETS` lists
+/// through `Attachment.chain`. All zero is the empty slab.
+struct AttachmentBook {
+    free: Int32,
+    fresh: Int32,
+    keys: [Int32; KEY_BUCKETS],
+}
+
+unsafe static var ATTACHMENT_BOOK: AttachmentBook = AttachmentBook(
+    free: 0, fresh: 0, keys: [0; KEY_BUCKETS])
+
+/// The attachment book, lent whole: the one function that names it.
+func attachment_book() unsafe sync borrows(sync, ATTACHMENT_BOOK) -> &var AttachmentBook {
+    lend ATTACHMENT_BOOK
+}
+
+/// The link that names slot `a`, and the slot a link that is not 0 names. A
+/// slot is below `MAX_SLAB_CAPACITY`, so the narrowing drops nothing.
+func link_to(a: AttachmentIndex) -> Int32 { Int32.from(truncating: a + 1) }
+public(package) func linked(link: Int32) -> AttachmentIndex { AttachmentIndex((link as Int) - 1) }
 
 /// Take a free event slot, or `NO_EVENT` when the slab is empty.
 public(package) func alloc_event() -> EventIndex {
@@ -462,29 +518,39 @@ public(package) func alloc_interrupt() -> InterruptIndex {
     NO_INTERRUPT
 }
 
-/// Take a free attachment slot, or `NO_ATTACHMENT` when the slab is empty.
+/// Take a free attachment slot, or `NO_ATTACHMENT` when the slab is empty: the
+/// slot freed last, or with none freed the first never used.
+///
+/// The slot has left the free list, so the caller must make the attachment
+/// (`link_attachment`), or the slot is lost.
 public(package) func alloc_attachment() -> AttachmentIndex {
-    var i = AttachmentIndex(0)
-    while i < attachments().capacity() {
-        match attachments().at(i).state {
-            case Free -> { return i },
-            case Live -> {},
-        }
-        i = AttachmentIndex(i + 1)
+    let head = attachment_book().free
+    if head != 0 {
+        let a = linked(head)
+        let next = attachments().at(a).link
+        attachment_book().free = next
+        return a
     }
-    NO_ATTACHMENT
+    let fresh = AttachmentIndex(attachment_book().fresh as Int)
+    if fresh >= attachments().capacity() {
+        return NO_ATTACHMENT
+    }
+    attachment_book().fresh = link_to(fresh)
+    fresh
 }
 
 // -----------------------------------------------------------------------------
 // Events and Waiters (spec §2.2, §2.4)
 // -----------------------------------------------------------------------------
 //
-// Level-triggered readiness is an absence, not a mechanism (§2.2). The kernel
-// records nowhere that a waiter has been told about a ready event, so every
-// look at the attachment set gives the same answer until somebody takes the
-// word. That is what makes a signal landing before anyone waits safe: the word
-// is still non-zero when the wait arrives. An edge-triggered design would need
-// a "reported" flag per attachment and would lose exactly that.
+// Readiness is level-triggered (§2.2) and is the object's own state
+// (`waitable_ready`): nothing records that a waiter has been told about a ready
+// event. What a Waiter keeps is whose turn it is, a list of its attachments
+// that became ready. Every producer of a level tells it (`refs.notify_ready`),
+// so whatever is ready is on the list, and the list may also hold what was
+// ready and is no longer, which a wait drops when it reaches it. That is what
+// makes a signal landing before anyone waits safe: the attachment is on the
+// list, and the word is still non-zero, when the wait arrives.
 //
 // The take has two doors and both consume. `Receive` is the non-blocking poll
 // and a `Waiter.wait` is the blocking one; each hands the accumulated word to a
@@ -493,12 +559,13 @@ public(package) func alloc_attachment() -> AttachmentIndex {
 // duplicate from a real second signal. A signal that lands after the take
 // re-arms readiness with its own bits alone.
 //
-// A signal is a distribution, not a broadcast. `Signal` wakes at most one
-// parked thread (§2.2: "a ready handle wakes one waiter"), and that thread's
-// record carries the word, so with several threads parked on one Waiter one
-// signal feeds exactly one of them. The recipient is unique by construction: a
-// waitable has at most one attachment (§2.2), so a signal reaches one Waiter,
-// which hands it to one thread.
+// A signal is a distribution, not a broadcast. The word goes to one thread, in
+// the record of its delivery, so with several threads parked on one Waiter one
+// signal feeds exactly one of them. A `Signal` wakes that one, and before it
+// one more for each attachment that was ready and ahead of the Event
+// (`refs.wake_owed`), each with a record of its own. The recipient is unique by
+// construction: a waitable has at most one attachment (§2.2), so a signal
+// reaches one Waiter, which hands it to one thread.
 
 /// §2.4's accumulation, both modes.
 ///
@@ -535,8 +602,9 @@ public(package) func accumulate(slot: EventIndex, bits: UInt) {
 // dead), so they are small functions in one place. Adding a waitable kind fails
 // every one of them to compile, which a `_` arm anywhere here would defeat.
 //
-// Everything else about waiting (the list walk, the key lookup, the wake, the
-// copy-out) is kind-blind and appears exactly once below.
+// Everything else about waiting (the ready list, the key lookup, the wake, the
+// copy-out) is kind-blind and appears exactly once below, but for the Timers,
+// which a wait asks about the clock (`ask_timers`).
 
 /// Which attachment names this waitable (slot + 1), or 0.
 public(package) func waitable_attachment(kind: WaitableKind, slot: Int) -> Int {
@@ -847,42 +915,175 @@ public(package) struct WaitAnswer {
     body_src: UInt,
 }
 
-/// The first attachment of `w` whose waitable is ready, or `NO_ATTACHMENT`.
-///
-/// A scan, which is the level-triggered semantics implemented rather than
-/// maintained: there is no ready queue to keep in step with the objects, so a
-/// waitable that goes back to not-ready cannot leave a stale entry behind. It
-/// is O(attachments) and runs with interrupts masked, so its length is
-/// interrupt latency.
+// -----------------------------------------------------------------------------
+// The ready list (spec §2.2)
+// -----------------------------------------------------------------------------
+//
+// A Waiter's ready attachments in the order they are delivered. An attachment
+// joins at the end where a level rises and at an `Add` of something ready
+// (`level_rose`), and after a delivery of it that left it ready or that was
+// refused (`end_turn`); one already on the list keeps its place. It leaves
+// where a wait finds it no longer ready, at its delivery (`end_turn`), and with
+// its slot (`free_attachment`), whatever ended it.
+//
+// A level that rose is owed to a parked thread until one has been offered it
+// (`Attachment.owed`), and joining after a delivery owes nobody. So between two
+// traps no thread is parked on a Waiter that owes a wake: a thread parks only
+// where a wait has emptied the list, and what rises after that wakes until
+// nothing is owed or nobody is parked (`refs.wake_owed`).
+//
+// The first ready attachment stays at the head while it is delivered, so a
+// wake that finds no thread to give it to has taken it from nobody.
+//
+// The walks of the list are bounded by what was queued and is no longer ready,
+// each of which leaves the list as it is passed.
+
+/// The first attachment on `w`'s ready list that is still ready, or
+/// `NO_ATTACHMENT`. Those before it, which went back to not ready since they
+/// joined, leave the list. The one answered stays at the head.
 public(package) func waiter_ready_attachment(w: WaiterIndex) -> AttachmentIndex {
-    // A Timer is brought up to the clock before it is asked (`catch_up_timer`),
-    // so a wait reports a count as of the wait. The clock is read once, at the
-    // first Timer the scan reaches, and every Timer after it is judged against
-    // that reading.
-    var now: UInt64 = 0
-    var read = false
-    var cur = waiters().at(w).attached
-    while cur != 0 {
-        let a = AttachmentIndex(cur - 1)
+    var first = waiters().at(w).turn_first
+    while first != 0 {
+        let a = linked(first)
         let (kind, target) = borrow var attachment = attachments().at(a) {
             (attachment.kind, attachment.target)
-        }
-        match kind {
-            case Timer -> {
-                if not read {
-                    now = hal.timer_now_ns()
-                    read = true
-                }
-                catch_up_timer(TimerIndex(target), now)
-            },
-            case _ -> {},
         }
         if waitable_ready(kind, target) {
             return a
         }
-        cur = attachments().at(a).link
+        drop_turn(a)
+        first = waiters().at(w).turn_first
     }
     NO_ATTACHMENT
+}
+
+/// Put `a`, an attachment of `w`, at the end of `w`'s ready list. One that is
+/// on it keeps its place, and a Waiter that is not live takes none: it is being
+/// taken apart, or has been.
+func queue_turn(w: WaiterIndex, a: AttachmentIndex) {
+    if attachments().at(a).queued {
+        return
+    }
+    let last = borrow var waiter = waiters().at(w) {
+        match waiter.state {
+            case Live -> {},
+            case _ -> { return },
+        }
+        let last = waiter.turn_last
+        waiter.turn_last = link_to(a)
+        if last == 0 {
+            waiter.turn_first = link_to(a)
+        }
+        last
+    }
+    borrow var attachment = attachments().at(a) {
+        attachment.queued = true
+        attachment.turn = 0
+        attachment.turn_prev = last
+    }
+    if last != 0 {
+        attachments().at(linked(last)).turn = link_to(a)
+    }
+}
+
+/// `a`'s level rose, or it was made on something ready: it takes a turn
+/// (`queue_turn`), and `w` owes a parked thread a wake for it. The caller wakes
+/// (`refs.wake_owed`). A Waiter that takes no turn owes nothing.
+public(package) func level_rose(w: WaiterIndex, a: AttachmentIndex) {
+    queue_turn(w, a)
+    borrow var attachment = attachments().at(a) {
+        if attachment.owed || not attachment.queued {
+            return
+        }
+        attachment.owed = true
+    }
+    borrow var waiter = waiters().at(w) {
+        waiter.owed = waiter.owed + 1
+    }
+}
+
+/// Whether a thread parked on `w` is owed a wake: one is parked, and a level
+/// rose that no thread has been offered.
+public(package) func wakes_owed(w: WaiterIndex) -> Bool {
+    borrow var waiter = waiters().at(w) {
+        waiter.blocked != 0 && waiter.owed != 0
+    }
+}
+
+/// Take `a` off its Waiter's ready list, when it is on it. What was owed for it
+/// is not owed any more: a thread is being offered it, or its level fell, or it
+/// has ended.
+func drop_turn(a: AttachmentIndex) {
+    let (w, next, prev, owed) = borrow var attachment = attachments().at(a) {
+        if not attachment.queued {
+            return
+        }
+        let owed = attachment.owed
+        attachment.queued = false
+        attachment.owed = false
+        (WaiterIndex(attachment.waiter), attachment.turn, attachment.turn_prev,
+         owed)
+    }
+    if prev != 0 {
+        attachments().at(linked(prev)).turn = next
+    }
+    if next != 0 {
+        attachments().at(linked(next)).turn_prev = prev
+    }
+    borrow var waiter = waiters().at(w) {
+        if prev == 0 {
+            waiter.turn_first = next
+        }
+        if next == 0 {
+            waiter.turn_last = prev
+        }
+        if owed {
+            waiter.owed = waiter.owed - 1
+        }
+    }
+}
+
+/// `a`, an attachment of `w` watching `target`, has had its turn: a delivery of
+/// it was made, or was refused. It leaves its place, and joins again at the end
+/// when it is still ready, as after a refusal it always is.
+public(package) func end_turn(w: WaiterIndex, a: AttachmentIndex,
+                              kind: WaitableKind, target: Int) {
+    drop_turn(a)
+    if waitable_ready(kind, target) {
+        queue_turn(w, a)
+    }
+}
+
+/// Bring `w`'s Timers up to the clock, so that a wait reports a count as of the
+/// wait. One that counted a fire is a level that rose here instead of at its
+/// interrupt, which will not come for it (`level_rose`). Answers whether any
+/// did, for the caller to wake for (`refs.look_at_timers`).
+///
+/// The clock is read once, for the first Timer, and every Timer is judged
+/// against that reading. The hardware is programmed again once, after the last.
+/// The walk is of the Waiter's Timers alone.
+public(package) func ask_timers(w: WaiterIndex) -> Bool {
+    var cur = waiters().at(w).timers
+    if cur == 0 {
+        return false
+    }
+    let now = hal.timer_now_ns()
+    var fired = false
+    while cur != 0 {
+        let a = linked(cur)
+        let (target, next) = borrow var attachment = attachments().at(a) {
+            (attachment.target, attachment.link)
+        }
+        if count_fires(TimerIndex(target), now) {
+            level_rose(w, a)
+            fired = true
+        }
+        cur = next
+    }
+    if fired {
+        reprogram_timer()
+    }
+    fired
 }
 
 /// Take every thread of process `p` off every Waiter's blocked list, leaving
@@ -1097,20 +1298,174 @@ public(package) func call_room_waiter(c: PipeIndex) -> ThreadIndex {
 ///
 /// The key is the attachment's name, so the set is a table keyed by it rather
 /// than a bag: `Remove` names an attachment this way, and `Add` uses the same
-/// walk to refuse a duplicate. Both rest on keys being unique per Waiter.
+/// look to refuse a duplicate. Both rest on keys being unique per Waiter. The
+/// look is of the attachments that share the key's bucket, whichever Waiter
+/// each is on.
 public(package) func attached_by_key(w: WaiterIndex,
                                      key: UInt) -> AttachmentIndex {
-    var cur = waiters().at(w).attached
+    var cur = attachment_book().keys[key_bucket(w, key)]
     while cur != 0 {
-        let a = AttachmentIndex(cur - 1)
+        let a = linked(cur)
         borrow var attachment = attachments().at(a) {
-            if attachment.key == key {
+            if attachment.key == key && attachment.waiter == w {
                 return a
             }
-            cur = attachment.link
+            cur = attachment.chain
         }
     }
     NO_ATTACHMENT
+}
+
+/// The bucket of the attachment on `w` under `key`: the top bits of the low
+/// word of a product, which every bit of a 32-bit key reaches. A wider key is
+/// folded first. The Waiter is in it, above the small numbers keys often are,
+/// so that Waiters that each count their keys from 0 use different buckets.
+func key_bucket(w: WaiterIndex, key: UInt) -> Int {
+    let named = key ^ ((w as UInt) << 8)
+    let folded = (UInt32.from(truncating: named)
+                  ^ UInt32.from(truncating: (named as UInt64) >> 32))
+    ((folded &* KEY_SPREAD) >> ((32 as UInt32) - (KEY_BUCKET_BITS as UInt32))) as Int
+}
+
+/// Put attachment `a`, whose fields are written, on `w`'s list of its kind, a
+/// Timer's on `timers` and any other's on `attached`, and in its key's bucket.
+///
+/// `a` must be a new attachment on `w`, on no list yet, or the lists would
+/// loop.
+public(package) func link_attachment(w: WaiterIndex, a: AttachmentIndex) {
+    let (kind, key) = borrow var attachment = attachments().at(a) {
+        (attachment.kind, attachment.key)
+    }
+    let head = borrow var waiter = waiters().at(w) {
+        match kind {
+            case Timer -> {
+                let head = waiter.timers
+                waiter.timers = link_to(a)
+                head
+            },
+            case _ -> {
+                let head = waiter.attached
+                waiter.attached = link_to(a)
+                head
+            },
+        }
+    }
+    if head != 0 {
+        attachments().at(linked(head)).prev = link_to(a)
+    }
+    let b = key_bucket(w, key)
+    let chain = attachment_book().keys[b]
+    attachment_book().keys[b] = link_to(a)
+    borrow var attachment = attachments().at(a) {
+        attachment.link = head
+        attachment.prev = 0
+        attachment.chain = chain
+    }
+}
+
+/// Take attachment `a` off the one of `w`'s lists it is on.
+func unlink_attachment(w: WaiterIndex, a: AttachmentIndex) {
+    let (kind, next, prev) = borrow var attachment = attachments().at(a) {
+        (attachment.kind, attachment.link, attachment.prev)
+    }
+    if next != 0 {
+        attachments().at(linked(next)).prev = prev
+    }
+    if prev != 0 {
+        attachments().at(linked(prev)).link = next
+        return
+    }
+    borrow var waiter = waiters().at(w) {
+        match kind {
+            case Timer -> { waiter.timers = next },
+            case _ -> { waiter.attached = next },
+        }
+    }
+}
+
+/// Take attachment `a` out of its key's bucket.
+func unchain_attachment(a: AttachmentIndex) {
+    let (w, key, next) = borrow var attachment = attachments().at(a) {
+        (WaiterIndex(attachment.waiter), attachment.key, attachment.chain)
+    }
+    let b = key_bucket(w, key)
+    var cur = attachment_book().keys[b]
+    if cur == link_to(a) {
+        attachment_book().keys[b] = next
+        return
+    }
+    while cur != 0 {
+        borrow var attachment = attachments().at(linked(cur)) {
+            if attachment.chain == link_to(a) {
+                attachment.chain = next
+                return
+            }
+            cur = attachment.chain
+        }
+    }
+}
+
+/// How many attachments the book's buckets hold, each in the bucket of its own
+/// key, and how many slots its free list and the slots never used come to. A
+/// bucket or a free list that is no list of the slab answers -1. For a harness
+/// kernel's check (`probe.lists_probe_check`).
+public(package) func attachment_book_counts() -> (Int, Int) {
+    let cap = attachments().capacity()
+    var keyed: Int = 0
+    var b: Int = 0
+    while b < KEY_BUCKETS {
+        var cur = attachment_book().keys[b]
+        while cur != 0 {
+            let (w, key, next) = borrow var attachment = attachments().at(linked(cur)) {
+                (WaiterIndex(attachment.waiter), attachment.key, attachment.chain)
+            }
+            if keyed == cap || key_bucket(w, key) != b {
+                return (-1, -1)
+            }
+            keyed = keyed + 1
+            cur = next
+        }
+        b = b + 1
+    }
+    var free = cap - (attachment_book().fresh as Int)
+    var cur = attachment_book().free
+    while cur != 0 {
+        if free == cap {
+            return (keyed, -1)
+        }
+        free = free + 1
+        cur = attachments().at(linked(cur)).link
+    }
+    (keyed, free)
+}
+
+/// Take every attachment off `w`, which is being taken apart: its state is no
+/// longer `Live`, so nothing joins its ready list from here. Answers the link
+/// of the first; the rest follow through `Attachment.link`, and the caller
+/// frees each (`free_attachment`) and drops the reference it held.
+///
+/// The Waiter's slot names no attachment once this returns, so a release the
+/// caller makes that frees the Waiter itself finds its lists empty, and the
+/// caller's frees write nothing to the slot.
+public(package) func take_attachments(w: WaiterIndex) -> Int32 {
+    while waiters().at(w).turn_first != 0 {
+        drop_turn(linked(waiters().at(w).turn_first))
+    }
+    let (timers, attached) = borrow var waiter = waiters().at(w) {
+        let heads = (waiter.timers, waiter.attached)
+        waiter.timers = 0
+        waiter.attached = 0
+        heads
+    }
+    if timers == 0 {
+        return attached
+    }
+    var last = linked(timers)
+    while attachments().at(last).link != 0 {
+        last = linked(attachments().at(last).link)
+    }
+    attachments().at(last).link = attached
+    timers
 }
 
 /// Return attachment `a`'s slot to the slab, and its charge to the process
@@ -1118,17 +1473,24 @@ public(package) func attached_by_key(w: WaiterIndex,
 /// fields have been read: `detach_attachment` (a `Remove`, a delivery that
 /// ends it, an op that consumes its target), which unlinks it from its
 /// Waiter's list and clears the waitable's back pointer first, and a Waiter's
-/// free cascade and its invalidation, which have taken the list's head and
-/// clear the back pointer after. So each attachment is credited once, at the
-/// one place its slot is freed. A disowned attachment credits nobody
+/// free cascade and its invalidation, which have taken the whole list
+/// (`take_attachments`) and clear the back pointer after. So this is the one
+/// place an attachment leaves the ready list and its key's bucket for good, and
+/// the one place it is credited. A disowned attachment credits nobody
 /// (`credit_shared`).
 public(package) func free_attachment(a: AttachmentIndex) {
+    drop_turn(a)
+    unchain_attachment(a)
     let charged = attachments().at(a).charged
+    let free = attachment_book().free
+    attachment_book().free = link_to(a)
     attachments().at(a) = Attachment(state: SlotState.Free,
                                      kind: WaitableKind.Event, target: 0,
                                      waiter: 0, key: 0, oneshot: false,
-                                     owns: false, charged: ProcessIndex(0),
-                                     link: 0)
+                                     owns: false, queued: false, owed: false,
+                                     charged: ProcessIndex(0),
+                                     link: free, prev: 0, turn: 0, turn_prev: 0,
+                                     chain: 0)
     credit_shared(charged, QuotaKind.Attachment)
 }
 
@@ -1157,27 +1519,12 @@ public(package) func disown_attachments(p: ProcessIndex) {
 /// that it is on that list.
 public(package) func detach_attachment(w: WaiterIndex,
                                        a: AttachmentIndex) {
-    var prev: Int = 0
-    var cur = waiters().at(w).attached
-    while cur != 0 {
-        let slot = AttachmentIndex(cur - 1)
-        let next = attachments().at(slot).link
-        if slot == a {
-            if prev == 0 {
-                waiters().at(w).attached = next
-            } else {
-                attachments().at(AttachmentIndex(prev - 1)).link = next
-            }
-            let (kind, target) = borrow var attachment = attachments().at(a) {
-                (attachment.kind, attachment.target)
-            }
-            set_waitable_attachment(kind, target, 0)
-            free_attachment(a)
-            return
-        }
-        prev = cur
-        cur = next
+    unlink_attachment(w, a)
+    let (kind, target) = borrow var attachment = attachments().at(a) {
+        (attachment.kind, attachment.target)
     }
+    set_waitable_attachment(kind, target, 0)
+    free_attachment(a)
 }
 
 /// The Interrupt bound to `line`, or `NO_INTERRUPT`.

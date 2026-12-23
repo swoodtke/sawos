@@ -112,6 +112,8 @@ import kcore.waitables.{
     attachments,
     events,
     free_attachment,
+    linked,
+    take_attachments,
     interrupts,
     set_waitable_attachment,
     unblock_process,
@@ -922,9 +924,11 @@ func invalidate_thread(t: ThreadIndex, p: ProcessIndex) {
 /// waitable's `attachment` field never names a freed row and a release of an
 /// Interrupt reads the drop as the attachment going (`interrupt_names`).
 ///
-/// The slot is `Invalid` before the walk begins and the list head is cleared,
-/// both for the walk's own cascade. A release can deliver, and with every
-/// blocked list of `p`'s Waiters empty the delivery finds nobody. And a release
+/// The slot is `Invalid` before the walk begins and its lists are taken whole
+/// (`take_attachments`), both for the walk's own cascade. A release can raise a
+/// level another row of the list watches: an invalid Waiter queues nothing, and
+/// with every blocked list of `p`'s Waiters empty the wake finds nobody. And a
+/// release
 /// can free this very Waiter, when a message the cascade drops held its last
 /// handle: its free then walks an empty list and credits nothing, and this
 /// function writes nothing to the slot afterwards.
@@ -936,14 +940,10 @@ func invalidate_thread(t: ThreadIndex, p: ProcessIndex) {
 func invalidate_waiter(w: WaiterIndex, p: ProcessIndex, is_caller: Bool,
                        counts: &var TeardownCounts) {
     quota_credit(p, QuotaKind.Waiter)
-    var cur = borrow var waiter = waiters().at(w) {
-        waiter.state = WaiterState.Invalid
-        let head = waiter.attached
-        waiter.attached = 0
-        head
-    }
+    waiters().at(w).state = WaiterState.Invalid
+    var cur = take_attachments(w)
     while cur != 0 {
-        let a = AttachmentIndex(cur - 1)
+        let a = linked(cur)
         let (next, watched, watched_slot) = borrow var att = attachments().at(a) {
             (att.link, att.kind, att.target)
         }
@@ -1292,10 +1292,9 @@ func teardown_process(p: ProcessIndex, kind: ProcessStatusKind, code: UInt,
     // of a waitable another row of the same Waiter watches, and the
     // notification reaches `wake_one_waiter` for it. With a thread still
     // parked, that delivery would run while the invalidation is taking the
-    // list apart: a one-shot row's `detach_attachment` would walk from a head
-    // the invalidation has cleared, miss its row and drop its reference, and
-    // the walk would drop it again. With every list empty, such a wake finds
-    // nobody and delivers nothing.
+    // list apart and could detach a one-shot row the walk has yet to reach,
+    // which the walk would then free and drop again. With every list empty,
+    // such a wake finds nobody and delivers nothing.
     var wr = WaiterIndex(0)
     while wr < waiters().capacity() {
         let mine = borrow var waiter = waiters().at(wr) {

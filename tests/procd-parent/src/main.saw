@@ -38,13 +38,17 @@
 //!   - `fairdriver`: runs `fair` as a program of its own, which is the pid
 //!     the poller watches for;
 //!   - `letgo`: another process holds the claim of this one's `Wait`, and
-//!     one SIGKILL ends it and the child waited for, so the claim is let go
-//!     and the child ended before `procd` looks again: the child's end is
-//!     still there for the next `Wait`;
-//!   - `unheard`: as `letgo`, and the same SIGKILL ends a process begun after
-//!     the `Wait` was held, whose end `procd` hears of first: it answers the
+//!     one SIGKILL ends it and then the child waited for, so the claim is let
+//!     go and the child ended before `procd` looks again, and it hears of the
+//!     claim first: the child's end is still there for the next `Wait`;
+//!   - `unheard`: as `letgo`, with the child the older of the two, so that it
+//!     is ended first and `procd` hears of its end first: it answers the
 //!     `Wait` before it knows the claim is let go, and the child's end is
 //!     still there for the next `Wait`;
+//!   - `full`: for a build whose table holds this process and one child, at
+//!     `procd`'s level: with a `Wait` held on the child, the last step of another spawn is staged and
+//!     the child ends behind it. `procd` serves the spawn first and finds the
+//!     table full, and the end it has yet to be told of makes the room;
 //!   - `orphanwait`: a child gives this process the claim of a `Wait` it posted
 //!     and ends: the claim is answered by nobody, and says so;
 //!   - `ring`: a child is sent more signals than its signal pipe holds before
@@ -576,27 +580,26 @@ func flood(proc: &PipeInlet, pid: Int) -> Bool {
     true
 }
 
-/// Spawns a child that waits for ever, in the group `group` leads: its pid.
-func join_newer(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?, group: Int) -> Int {
-    let (errno, pid, _) = start(&ns, &proc, "hang", "", false)
-    procdkit.check(&fd, errno == 0, "parent: a newer child is spawned while the Wait is held")
-    let joined = procdkit.ask(&proc, &ProcRequest.SetPgid(pid, group), ProcOp.SetPgid).errno
-    procdkit.check(&fd, joined == 0, "parent: the newer child joins the keeper's group")
-    pid
+/// Spawns a child that waits for ever: its pid.
+func hang(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) -> Int {
+    let (errno, child, _) = start(&ns, &proc, "hang", "", false)
+    procdkit.check(&fd, errno == 0, "parent: the child to wait for is spawned")
+    child
 }
 
 /// Another process holds the claim of this one's `Wait` on a child, and one
-/// SIGKILL ends both. With `newer` it ends a third process too, spawned once
-/// the `Wait` is held: its death is then the newest attachment of `procd`'s
-/// Waiter, which delivers it ahead of the claim let go.
+/// SIGKILL ends both. `procd` ends a group in the order of its table, the older
+/// first, and hears of what each end made ready in that order: with `early` the
+/// child is the older, and its end comes ahead of the claim let go.
 @inline(never)
-func kept_claim(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?, newer: Bool) {
+func kept_claim(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?, early: Bool) {
+    var child = 0
+    if early { child = hang(&ns, &proc, &fd) }
     // The keeper leads a group, and the child waited for joins it, so that
     // one SIGKILL ends both and not this process.
     let (keeper, sink, request) = start_held(&ns, &proc, &fd, "keep", FLAG_SETPGROUP)
     if keeper == 0 { return }
-    let (errno, child, _) = start(&ns, &proc, "hang", "", false)
-    procdkit.check(&fd, errno == 0, "parent: the child to wait for is spawned")
+    if not early { child = hang(&ns, &proc, &fd) }
     let joined = procdkit.ask(&proc, &ProcRequest.SetPgid(child, keeper), ProcOp.SetPgid).errno
     procdkit.check(&fd, joined == 0, "parent: the child joins the keeper's group")
     let claim = try procdkit.post_wait(&proc, child) catch {
@@ -605,26 +608,54 @@ func kept_claim(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?, newer: Bool) 
     }
     procdkit.answer_line_with(move request, "child: ready", move claim)
     let _ = procdkit.serve_up(&sink!.waiter, "child: kept", &fd)
-    var third = 0
     var killed = "parent: one SIGKILL ends the claim's keeper and the child"
     var left = "parent: a Wait let go as the child ended left its end to the next Wait"
-    if newer {
-        third = join_newer(&ns, &proc, &fd, keeper)
-        killed = "parent: one SIGKILL ends the keeper, the child and the newer child"
+    if early {
+        killed = "parent: one SIGKILL ends the child and then the claim's keeper"
         left = "parent: a status answered to a claim let go is the next Wait's"
     }
-    // `procd` ends them all while it serves this one request: its next wait
-    // finds the claim let go and the child ended.
+    // `procd` ends them both while it serves this one request: its next waits
+    // find the claim let go and the child ended.
     procdkit.check(&fd, procdkit.kill(&proc, -keeper, SIGKILL) == 0, killed)
     let ended = procdkit.wait(&proc, child, 0)
     procdkit.check(&fd, ended.errno == 0 && ended.id == child && ended.status == status_signaled(9),
                    left)
     let kept = procdkit.wait(&proc, keeper, 0)
     procdkit.check(&fd, kept.errno == 0 && kept.id == keeper, "parent: the keeper is reaped")
-    if newer {
-        let last = procdkit.wait(&proc, third, 0)
-        procdkit.check(&fd, last.errno == 0 && last.id == third, "parent: the newer child is reaped")
+}
+
+/// The spawn whose `SpawnGo` finds the table full while a death is unread, in a
+/// build that runs these processes at `procd`'s own level. The child is let go
+/// before the `SpawnGo` is staged and runs only once this process waits, so it
+/// ends after `procd` was given the connection and before `procd` runs: the end
+/// joins behind the connection.
+func full_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
+    let (child, sink, request) = start_held(&ns, &proc, &fd, "exit", 0)
+    if child == 0 { return }
+    let waited = try procdkit.post_wait(&proc, child) catch {
+        procdkit.check(&fd, false, "parent: a Wait is posted")
+        return
     }
+    var argv = Vector<String>()
+    try! argv.push(child_path())
+    try! argv.push("hang")
+    let begun = procdkit.begin(&ns, &proc, &argv, 0, 0, false, 0)
+    procdkit.check(&fd, begun == 0, "parent: a spawn is begun with the table full")
+    procdkit.answer_line(move request, "child: exiting")
+    let go = try procdkit.post_go(&proc) catch {
+        procdkit.check(&fd, false, "parent: the SpawnGo is posted")
+        return
+    }
+    let ended = procdkit.resolve_wait(move waited)
+    procdkit.check(&fd, ended.errno == 0 && ended.id == child, "parent: the child ended and is reaped")
+    let (errno, pid) = procdkit.resolve_go(move go)
+    procdkit.check(&fd, errno == 0, "parent: an end not yet read makes room for the spawn")
+    // The new process is in the slot the end left, and is reached through it.
+    procdkit.check(&fd, procdkit.kill(&proc, pid, SIGKILL) == 0, "parent: the new child is killed")
+    let last = procdkit.wait(&proc, pid, 0)
+    procdkit.check(&fd, last.errno == 0 && last.id == pid && last.status == status_signaled(9),
+                   "parent: and reaped")
+    let _ = move sink
 }
 
 func orphanwait_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
@@ -875,6 +906,8 @@ func main() unsafe -> Int {
         kept_claim(&ns, &proc, &fd, false)
     } else if scenario.equals("unheard") {
         kept_claim(&ns, &proc, &fd, true)
+    } else if scenario.equals("full") {
+        full_scenario(&ns, &proc, &fd)
     } else if scenario.equals("orphanwait") {
         orphanwait_scenario(&ns, &proc, &fd)
     } else if scenario.equals("ring") {

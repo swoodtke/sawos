@@ -85,6 +85,7 @@ import sosabi.{EventMode, FaultReason, NO_HANDLE, CALL_NOT_STAGED, ObjType,
                pipe_msg_body_offset, pipe_reply_rights, pipe_request_rights,
                rights_allow_transfer, wait_meta_end_bytes, wait_prefix_bytes}
 import kcore.limits.{AttachmentIndex, BodyIndex, EventIndex, ExchangeIndex,
+                     NO_ATTACHMENT,
                      InterruptIndex, IoMemoryIndex, MappingIndex, MemoryIndex, NO_EXCHANGE,
                      NO_PROCESS, NO_THREAD, PIPE_INFLIGHT, PipeIndex,
                      ProcessIndex, ThreadIndex, TimerIndex, WaiterIndex}
@@ -154,7 +155,14 @@ import kcore.waitables.{
     events,
     interrupts,
     unblock_thread,
+    ask_timers,
+    end_turn,
     free_attachment,
+    linked,
+    level_rose,
+    take_attachments,
+    wakes_owed,
+    waiter_ready_attachment,
     interrupt_names,
     set_waitable_attachment,
     waitable_answer,
@@ -779,24 +787,36 @@ public(package) func free_object(kind: ObjType, slot: Int) {
             // can raise the level of a waitable another row of this list still
             // watches (a claim dropping to zero tells its obligation), and that
             // notification reaches `wake_one_waiter` for this Waiter. With a
-            // thread still parked, the delivery would run mid-walk, and a
-            // one-shot row's `detach_attachment` would walk a list whose head
-            // the cascade has already freed, miss its row and drop its
-            // reference, which the cascade would then drop a second time. With
-            // the list empty, the wake finds nobody and nothing is delivered.
+            // thread still parked, the delivery would run mid-walk and could
+            // detach a one-shot row the cascade has yet to reach, which the
+            // cascade would then free and drop a second time. With the list
+            // empty, the wake finds nobody and nothing is delivered.
             let waiter = WaiterIndex(slot)
             revoke_blocked(waiter)
+
+            // An invalid Waiter's lists are already empty and its charge came
+            // back at the invalidation, so only a live one is credited. A live
+            // one is `Invalid` for the length of the cascade: it is being taken
+            // apart, so a level the cascade raises queues nothing on it.
+            let (owner, refund) = borrow var w = waiters().at(waiter) {
+                let was_live = match w.state {
+                    case Live -> true,
+                    case _ -> false,
+                }
+                w.state = WaiterState.Invalid
+                (ProcessIndex(w.process), was_live)
+            }
 
             // The one cascade. A Waiter's attachments are references it holds,
             // so its death frees each, crediting the process that made it
             // (`free_attachment`), and releases its reference, which may take a
             // waitable to zero, which frees and credits through this function.
-            // The list is walked whole rather than through
+            // The list is taken whole and walked rather than through
             // `detach_attachment`, because there is no list left to unlink
             // from.
-            var cur = waiters().at(waiter).attached
+            var cur = take_attachments(waiter)
             while cur != 0 {
-                let a = AttachmentIndex(cur - 1)
+                let a = linked(cur)
                 let (next, watched, target) = borrow var att = attachments().at(a) {
                     (att.link, att.kind, att.target)
                 }
@@ -806,20 +826,15 @@ public(package) func free_object(kind: ObjType, slot: Int) {
                 cur = next
             }
 
-            // An invalid Waiter's lists are already empty and its charge came
-            // back at the invalidation, so only a live one is credited.
-            let (owner, refund) = borrow var w = waiters().at(waiter) {
-                (ProcessIndex(w.process), match w.state {
-                    case Live -> true,
-                    case _ -> false,
-                })
-            }
             // A reused slot starts with an empty blocked list, so the next
             // Waiter in this slot cannot inherit any thread. The wake above is
             // what makes the list honestly empty.
             waiters().at(waiter) = WaiterSlot(state: WaiterState.Free,
                                               process: 0, attached: 0,
-                                              blocked: 0, refs: 0, keep_refs: 0)
+                                              timers: 0, turn_first: 0,
+                                              turn_last: 0,
+                                              blocked: 0, refs: 0, keep_refs: 0,
+                                              owed: 0)
             if refund {
                 credit_shared(owner, QuotaKind.Waiter)
             }
@@ -1145,9 +1160,11 @@ public(package) func unref_waitable(kind: WaitableKind, slot: Int) {
 // attachment lifetimes that ride on it
 // =============================================================================
 //
-// Three funnels, one act. `notify_ready` is the only place a ready waitable
-// reaches its Waiter, `wake_one_waiter` hands the answer to at most one parked
-// thread, and `deliver_attachment` is where the answer is read, the readiness
+// Three funnels, one act. `notify_ready` is the only place a level that rises
+// reaches its Waiter, putting the attachment on the Waiter's ready list;
+// `wake_owed` wakes parked threads for it, each by `wake_one_waiter`, which
+// hands the first of that list to one parked thread;
+// and `deliver_attachment` is where the answer is read, the readiness
 // spent and the attachment released if the delivery ended it, all in one step
 // so no kind is drained on one path and not the other.
 
@@ -1833,14 +1850,20 @@ func reply_carries_handles(kind: WaitableKind, answer: &WaitAnswer) -> Bool {
 /// `attachments().at(a)` is read up front: afterwards the slot is `Free` and
 /// belongs to whoever allocates next.
 ///
+/// An attachment the delivery did not end has had its turn: `end_turn` puts it
+/// behind everything its Waiter has queued if it is still ready, and takes it
+/// off the ready list if it is not. That wakes nobody, since the level it
+/// reports is one a thread has just been told of.
+///
 /// It can refuse. A delivery carrying handles must mint them into the waiting
 /// process's table, and a full table is a condition, not a bug, so this answers
 /// a `SosStatus`. On anything but `Ok` nothing happened: no record was copied,
 /// no readiness spent, no attachment detached, and the message is still staged
-/// with its level raised. The caller writes the status where it would have
-/// written `Ok`, and a waiter that frees a slot and waits again gets the same
-/// message. This has `revoke_blocked`'s shape: a delivered wake with a
-/// distinguishable status and no record.
+/// with its level raised. The attachment has had its turn all the same, so the
+/// next wait is offered what is ready behind it, which may be what frees a
+/// slot, and the same message when its turn comes round. The caller writes the
+/// status where it would have written `Ok`. This has `revoke_blocked`'s shape:
+/// a delivered wake with a distinguishable status and no record.
 public(package) func deliver_attachment(p: ProcessIndex, b: BodyIndex,
                                         t: ThreadIndex,
                                         dst: &KernelSpan,
@@ -1875,6 +1898,7 @@ public(package) func deliver_attachment(p: ProcessIndex, b: BodyIndex,
         // the refs are the kernel's own, so what the reply carries is what the
         // claimant will be handed.
         if not table_room(p, staged_count(x)) {
+            end_turn(waiter, a, kind, target)
             return mint_refusal(p)
         }
         let moved = mint_staged(x, p)
@@ -1893,6 +1917,8 @@ public(package) func deliver_attachment(p: ProcessIndex, b: BodyIndex,
     if ends {
         detach_attachment(waiter, a)
         unref_waitable(kind, target)
+    } else {
+        end_turn(waiter, a, kind, target)
     }
     SosStatus.Ok
 }
@@ -1937,8 +1963,9 @@ func mark_interrupt_latency(kind: WaitableKind, target: Int, t: ThreadIndex) {
 /// The refusal is atomic and the only way this can fail. The obligation and
 /// every live staged handle are one batch: `table_room` asks about all of them
 /// before any exists, so a full table leaves the message staged, the readable
-/// level raised and the exchange in `Staged`. The server frees a slot, waits
-/// again and is handed the same message.
+/// level raised and the exchange in `Staged`, and the connection's turn over.
+/// The server frees a slot, waits again and is handed the same message once
+/// what became ready before it has been delivered.
 ///
 /// The staged message leaves the list and stays in the ring, as with a `Take`:
 /// the exchange is `Taken`, its slot is held by the obligation just minted, and
@@ -1955,6 +1982,7 @@ func deliver_take(p: ProcessIndex, b: BodyIndex, dst: &KernelSpan, key: UInt,
         return SosStatus.NoResource
     }
     if not table_room(p, staged_count(x) + 1) {
+        end_turn(waiter, a, WaitableKind.PipeOutlet, c)
         return mint_refusal(p)
     }
     let request = mint_capped(p, ObjType.PipeRequest, pipe_request_rights(), x)
@@ -2008,11 +2036,19 @@ func deliver_take(p: ProcessIndex, b: BodyIndex, dst: &KernelSpan, key: UInt,
     if ends {
         detach_attachment(waiter, a)
         unref_waitable(WaitableKind.PipeOutlet, c)
+    } else {
+        end_turn(waiter, a, WaitableKind.PipeOutlet, c)
     }
     SosStatus.Ok
 }
 
-/// Hand attachment `a` to one thread parked on `w`, if any is (§2.2).
+/// Hand the first ready attachment on `w`'s list to one thread parked on `w`,
+/// if any is (§2.2).
+///
+/// What the thread is given is what has waited longest, which need not be what
+/// the wake is for: a delivery that left something ready while threads stayed
+/// parked queued it without a wake. So a level that rises may need more than
+/// one of these, and only `wake_owed` calls it.
 ///
 /// The record goes into the woken thread's own buffer and its status into its
 /// frame, both here and nowhere else (as `exit_thread` does for a joiner): a
@@ -2039,9 +2075,16 @@ func deliver_take(p: ProcessIndex, b: BodyIndex, dst: &KernelSpan, key: UInt,
 ///
 /// The thread leaves the blocked list before the delivery, so cascades from the
 /// delivery (which can free objects and whole connections) cannot reach a walk
-/// this function has already finished.
-public(package) func wake_one_waiter(w: WaiterIndex,
-                                     a: AttachmentIndex) {
+/// this function has already finished. The attachment leaves the ready list in
+/// the delivery alone, so one that no thread lived to take keeps its place.
+public(package) func wake_one_waiter(w: WaiterIndex) {
+    if waiters().at(w).blocked == 0 {
+        return
+    }
+    let a = waiter_ready_attachment(w)
+    if a == NO_ATTACHMENT {
+        return
+    }
     while waiters().at(w).blocked != 0 {
         let slot = ThreadIndex(waiters().at(w).blocked - 1)
         let (p, dst) = borrow var thread = threads().at(slot) {
@@ -2074,16 +2117,56 @@ public(package) func wake_one_waiter(w: WaiterIndex,
     }
 }
 
-/// A waitable just became ready: tell its Waiter, if it has one.
+/// Wake parked threads of `w`, each with the first ready attachment, until
+/// every level that rose has been offered to one or nobody is parked: a level
+/// that rises reaches a thread that is parked for it, whatever was ready before
+/// it.
+///
+/// It names no attachment. What it waits to be delivered is marked on the
+/// attachment itself (`Attachment.owed`), and the mark goes with the turn, so a
+/// delivery inside the loop may end any attachment, that one included, and one
+/// made by a cascade (a one-shot's release can raise a level of this Waiter's
+/// and come here again) counts for this loop too: neither wakes a thread twice
+/// for one level.
+///
+/// It ends. An owed attachment is on the ready list, so `wake_one_waiter` finds
+/// one that is ready and takes at least one thread off the blocked list, a
+/// doomed one included; or finds none, which emptied the list and left nothing
+/// owed. No thread parks meanwhile, since only the running one could.
+public(package) func wake_owed(w: WaiterIndex) {
+    while wakes_owed(w) {
+        wake_one_waiter(w)
+    }
+}
+
+/// A look at the Timers of `w`, which a wait makes before it asks what is
+/// ready (`ask_timers`). Each Timer found due is a level that rose here, so it
+/// goes to a parked thread as at its interrupt, and only then does the calling
+/// thread look for itself.
+///
+/// The wakes come after the whole look, because a delivery can detach the
+/// attachment a walk of the Timers stands on.
+public(package) func look_at_timers(w: WaiterIndex) {
+    if ask_timers(w) {
+        wake_owed(w)
+    }
+}
+
+/// A waitable's level just rose: tell its Waiter, if it has one. The attachment
+/// joins the Waiter's ready list, or keeps its place there, and parked threads
+/// are given the first of the list until one has been given this
+/// (`wake_owed`).
 ///
 /// The one place readiness turns into a wake, reached from every producer: an
 /// Event's `Signal`, an Interrupt's line firing, a Timer's expiry, a process
 /// ending and a pipe's levels. None of them knows anything about waiters
-/// beyond the attachment field.
+/// beyond the attachment field. A wait looks at the ready list alone, so a
+/// producer that raised a level and did not come here would leave it unseen.
+/// The one level that rises without it is a Timer's at a wait's look
+/// (`look_at_timers`).
 ///
-/// The caller must have made the waitable ready, or the Waiter is woken with
-/// a record for a level that is not raised, and the delivery spends what it
-/// carried.
+/// It is called for a level that was already up too, a second message on a
+/// connection whose first nobody has taken, and then wakes a second thread.
 public(package) func notify_ready(kind: WaitableKind, slot: Int) {
     let a = waitable_attachment(kind, slot)
     if a == 0 {
@@ -2091,7 +2174,8 @@ public(package) func notify_ready(kind: WaitableKind, slot: Int) {
     }
     let attachment = AttachmentIndex(a - 1)
     let waiter = WaiterIndex(attachments().at(attachment).waiter)
-    wake_one_waiter(waiter, attachment)
+    level_rose(waiter, attachment)
+    wake_owed(waiter)
 }
 
 /// `notify_ready` for a caller that has not established readiness: ask first.

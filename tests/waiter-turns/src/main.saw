@@ -1,0 +1,722 @@
+// The Waiter's ready list (spec §2.2): what is ready is delivered in the order
+// it became so, each attachment once before any is delivered again. Root holds
+// both ends of everything, on one core with no tick, so every order below is
+// one its own calls make.
+//
+//   given      three connections with three messages each, given to the Waiter
+//   borrowed   the same through borrowing attaches and a take
+//   late       the same with the messages staged before the outlets are given,
+//              so each attachment joins at its `Add`
+//   stale      a message another thread takes and a word another call receives
+//              before their turns: neither is delivered. A connection that is
+//              ready again by its turn has kept its place
+//   threads    two threads parked, two messages on one connection: both wake
+//   first      a thread parked while something is ready is given that at the
+//              next level that rises, and not the newcomer
+//   added      an Event already signalled is attached while a thread is parked
+//   three      three threads parked, a message nobody takes and a signal: the
+//              connection, still ready, is given to one more thread, and the
+//              signal reaches the third
+//   room       the same with an inlet that has room attached while three are
+//              parked, and then a signal
+//   joined     the same with the Event attached when it is already signalled
+//   timer      a Timer always due beside a connection's messages is delivered
+//              at most once between two of them
+//   other      a Timer that the main thread's wait finds due goes to the
+//              thread parked already
+// beside     the same with two connections ahead of the Timer that stay ready:
+//              each goes to a parked thread, and the wait is given the Timer
+//   refused    a delivery the full handle table refuses, of a request and of a
+//              reply that carries a handle: the next wait is given what is
+//              behind it, a process's end or an Event, and the refused message
+//              comes once there is room. A parked thread's refusal is the same
+//   ends       each way an attachment ends while it is on the list, between
+//              two that stay: those two are delivered, and nothing else
+//
+// Keys are digits and an order is printed as the number they make.
+
+import sos.{AttachMode, BootSet, Event, Memory, PipeHandles, PipeInlet,
+            PipeOutlet, PipeReply, PipeRequest, Process, SosStatus, SystemRight,
+            Thread, Waiter, PIPE_BODY_BYTES}
+import sosmain
+
+static TAG_IMAGE: UInt = 0
+static TAG_RAM: UInt = 1
+
+/// The child's records (`tests/child-turns`).
+static TAG_BOOT: UInt = 31
+static TAG_EVENT: UInt = 41
+
+static CHILD_SYSTEM: UInt32 = (SystemRight.Debug | SystemRight.ProcessSelf
+                               | SystemRight.Transfer)
+
+/// The key of what ends in `ends`, and of the last thing delivered there.
+static KEY_ENDS: UInt = 9
+static KEY_LAST: UInt = 3
+
+/// The messages staged on each connection of the first three rounds.
+static MESSAGES: Int = 3
+
+/// How many waits `timer` makes at most, and how many rounds `other`.
+static TIMER_WAITS: Int = 64
+static OTHER_ROUNDS: Int = 200
+
+static BODY: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+
+// =============================================================================
+// Stacks and what the threads share with the main thread
+// =============================================================================
+
+static STACK_WORDS: Int = 1024
+static STACKS: Int = 5
+unsafe static var STACK: [UInt; STACK_WORDS * STACKS] = (
+    [0; STACK_WORDS * STACKS])
+
+func top(i: Int) unsafe -> UInt {
+    let base = ((&var STACK) as UnsafePointer<UInt>) as UInt
+    base + ((i + 1) * STACK_WORDS) as UInt * (sizeof<UInt>() as UInt)
+}
+
+/// The Waiter the threads park on and the Event a thread answers through, by
+/// address.
+unsafe static var WAITER_AT: UInt = 0
+unsafe static var ANSWER_AT: UInt = 0
+
+/// What each parker was given: its key, or `REFUSED`; 0 until it is.
+static GIVEN: [Atomic<Int>; STACKS]
+static REFUSED: Int = 99
+
+func fail(what: String) -> SosStatus {
+    print("SOS turns: FAILED: {}", what)
+    SosStatus.BadImage
+}
+
+/// Waits once on `WAITER_AT` and leaves the key it was given in `GIVEN[slot]`.
+func parker(slot: UInt) unsafe sync -> UInt {
+    borrow let held = (WAITER_AT as UnsafePointer<Waiter>)[0..1] {
+        let wake = try held[0].wait() catch {
+            GIVEN[slot as Int].store(REFUSED)
+            return 1
+        }
+        GIVEN[slot as Int].store(wake.key as Int)
+    }
+    0
+}
+
+/// `count` parkers on `waiter`, parked: at one level with no tick, a yield returns
+/// once both have run until they blocked.
+func park(waiter: &Waiter, count: Int) unsafe -> Result<Void, SosStatus> {
+    WAITER_AT = ((&waiter) as UnsafePointer<Waiter>) as UInt
+    var i = 0
+    while i < count {
+        GIVEN[i].store(0)
+        let t = try sosmain.context().process().thread_create(
+            run: parker, arg: i as UInt, stack_top: top(i))
+        try t.start()
+        i = i + 1
+    }
+    try settle()
+    return
+}
+
+/// The main thread's own handle, by address: `settle` is called with the handle
+/// table full, so it cannot mint one.
+unsafe static var ME_AT: UInt = 0
+
+/// Lets every other thread run until it blocks or ends.
+func settle() unsafe -> Result<Void, SosStatus> {
+    borrow let me = (ME_AT as UnsafePointer<Thread>)[0..1] {
+        try me[0].yield_now()
+    }
+    return
+}
+
+// =============================================================================
+// The steps the rounds share
+// =============================================================================
+
+/// Stages `n` empty messages on `inlet` and lets each claim go.
+func stage(inlet: &PipeInlet, n: Int) -> Result<Void, SosStatus> {
+    var i = 0
+    while i < n {
+        let claim = try inlet.post(body: &BODY, len: 0)
+        let _ = move claim
+        i = i + 1
+    }
+    return
+}
+
+/// Takes the next message of `outlet` and lets its obligation go.
+func take(outlet: &PipeOutlet) -> Result<Void, SosStatus> {
+    let (msg, request) = try outlet.take()
+    let _ = move msg
+    let _ = move request
+    return
+}
+
+/// The key the next wait is given.
+func next(waiter: &Waiter) -> Result<Int, SosStatus> {
+    let wake = try waiter.wait()
+    let key = wake.key as Int
+    let _ = move wake
+    return key
+}
+
+/// `n` waits, as the number their keys make.
+func order(waiter: &Waiter, n: Int) -> Result<Int, SosStatus> {
+    var seen = 0
+    var i = 0
+    while i < n {
+        seen = seen * 10 + try next(&waiter)
+        i = i + 1
+    }
+    return seen
+}
+
+func give(waiter: &Waiter, outlet: PipeOutlet, key: UInt) -> Result<Void, SosStatus> {
+    try waiter.give(outlet: move outlet, key: key) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    return
+}
+
+// =============================================================================
+// The rounds
+// =============================================================================
+
+func given(proc: &Process) -> Result<Void, SosStatus> {
+    let waiter = try proc.waiter_create()
+    let (in1, out1) = try proc.pipe_create()
+    let (in2, out2) = try proc.pipe_create()
+    let (in3, out3) = try proc.pipe_create()
+    try give(&waiter, move out1, 1)
+    try give(&waiter, move out2, 2)
+    try give(&waiter, move out3, 3)
+    try stage(&in1, MESSAGES)
+    try stage(&in2, MESSAGES)
+    try stage(&in3, MESSAGES)
+    print("SOS turns: given {}", try order(&waiter, 3 * MESSAGES))
+    return
+}
+
+func borrowed(proc: &Process) -> Result<Void, SosStatus> {
+    let waiter = try proc.waiter_create()
+    let (in1, out1) = try proc.pipe_create()
+    let (in2, out2) = try proc.pipe_create()
+    let (in3, out3) = try proc.pipe_create()
+    try waiter.add(outlet: &out1, key: 1)
+    try waiter.add(outlet: &out2, key: 2)
+    try waiter.add(outlet: &out3, key: 3)
+    try stage(&in1, MESSAGES)
+    try stage(&in2, MESSAGES)
+    try stage(&in3, MESSAGES)
+    var seen = 0
+    var i = 0
+    while i < 3 * MESSAGES {
+        let key = try next(&waiter)
+        if key == 1 {
+            try take(&out1)
+        } else if key == 2 {
+            try take(&out2)
+        } else {
+            try take(&out3)
+        }
+        seen = seen * 10 + key
+        i = i + 1
+    }
+    print("SOS turns: borrowed {}", seen)
+    return
+}
+
+func late(proc: &Process) -> Result<Void, SosStatus> {
+    let waiter = try proc.waiter_create()
+    let (in1, out1) = try proc.pipe_create()
+    let (in2, out2) = try proc.pipe_create()
+    let (in3, out3) = try proc.pipe_create()
+    try stage(&in1, MESSAGES)
+    try stage(&in2, MESSAGES)
+    try stage(&in3, MESSAGES)
+    try give(&waiter, move out2, 2)
+    try give(&waiter, move out1, 1)
+    try give(&waiter, move out3, 3)
+    print("SOS turns: late {}", try order(&waiter, 3 * MESSAGES))
+    return
+}
+
+/// The outlet the other thread takes from, by address.
+unsafe static var OUTLET_AT: UInt = 0
+
+func taker(_arg: UInt) unsafe sync -> UInt {
+    borrow let held = (OUTLET_AT as UnsafePointer<PipeOutlet>)[0..1] {
+        try take(&held[0]) catch { return 1 }
+    }
+    0
+}
+
+func stale(proc: &Process) unsafe -> Result<Void, SosStatus> {
+    let waiter = try proc.waiter_create()
+    let (in1, out1) = try proc.pipe_create()
+    let (in2, out2) = try proc.pipe_create()
+    let event = try proc.event_create()
+    try waiter.add(outlet: &out1, key: 1)
+    try waiter.add(outlet: &out2, key: 2)
+    try waiter.add(event: &event, key: 4)
+    try event.signal(bits: 1)
+    try stage(&in1, 1)
+    try stage(&in2, 1)
+    if try event.receive() != 1 { return fail("stale: the word is received") }
+    OUTLET_AT = ((&out1) as UnsafePointer<PipeOutlet>) as UInt
+    let thread = try proc.thread_create(run: taker, arg: 0, stack_top: top(0))
+    try thread.start()
+    if try thread.join() != 0 { return fail("stale: the other thread takes the message") }
+    let gone = try next(&waiter)
+    try take(&out2)
+    // The second connection was still ready when its message was reported, so
+    // it is on the list, and the first joins behind it. Emptied and staged
+    // again before its turn, the second is where it was.
+    try stage(&in1, 1)
+    try stage(&in2, 1)
+    try take(&out2)
+    try stage(&in2, 1)
+    print("SOS turns: stale {} then {}", gone, try order(&waiter, 2))
+    return
+}
+
+func threads(proc: &Process) unsafe -> Result<Void, SosStatus> {
+    let waiter = try proc.waiter_create()
+    let (inlet, outlet) = try proc.pipe_create()
+    try waiter.add(outlet: &outlet, key: 1)
+    try park(&waiter, 2)
+    try stage(&inlet, 1)
+    try stage(&inlet, 1)
+    try settle()
+    print("SOS turns: threads {} and {}", GIVEN[0].load(), GIVEN[1].load())
+    if GIVEN[0].load() == 0 || GIVEN[1].load() == 0 {
+        return fail("threads: a second message wakes a second thread")
+    }
+    return
+}
+
+func first(proc: &Process) unsafe -> Result<Void, SosStatus> {
+    let waiter = try proc.waiter_create()
+    let (inlet, outlet) = try proc.pipe_create()
+    let event = try proc.event_create()
+    try waiter.add(outlet: &outlet, key: 1)
+    try waiter.add(event: &event, key: 5)
+    try park(&waiter, 2)
+    // The message wakes one, and its connection stays ready, since nobody has
+    // taken it. So the Event joins behind the connection.
+    try stage(&inlet, 1)
+    try event.signal(bits: 1)
+    try settle()
+    let a = GIVEN[0].load()
+    let b = GIVEN[1].load()
+    print("SOS turns: first {} and {} then {}", a, b, try next(&waiter))
+    return
+}
+
+func added(proc: &Process) unsafe -> Result<Void, SosStatus> {
+    let waiter = try proc.waiter_create()
+    let event = try proc.event_create()
+    try event.signal(bits: 1)
+    try park(&waiter, 1)
+    if GIVEN[0].load() != 0 { return fail("added: the thread is parked") }
+    try waiter.add(event: &event, key: 6)
+    try settle()
+    if GIVEN[0].load() == 0 {
+        return fail("added: attaching something ready wakes the thread parked")
+    }
+    print("SOS turns: added {}", GIVEN[0].load())
+    return
+}
+
+/// What three parkers were given, once none is left parked: the thread that
+/// parked last is woken first.
+func all_three(round: String) -> Result<Void, SosStatus> {
+    let a = GIVEN[0].load()
+    let b = GIVEN[1].load()
+    let c = GIVEN[2].load()
+    if a == 0 || b == 0 || c == 0 {
+        print("SOS turns: {}: given {} {} {}", round, c, b, a)
+        return fail("three: what rises reaches a thread that is parked for it")
+    }
+    print("SOS turns: {} {} {} then {}", round, c, b, a)
+    return
+}
+
+func three(proc: &Process) unsafe -> Result<Void, SosStatus> {
+    let waiter = try proc.waiter_create()
+    let (inlet, outlet) = try proc.pipe_create()
+    let event = try proc.event_create()
+    try waiter.add(outlet: &outlet, key: 1)
+    try waiter.add(event: &event, key: 5)
+    try park(&waiter, 3)
+    try stage(&inlet, 1)
+    try event.signal(bits: 1)
+    try settle()
+    try all_three("three")
+    return
+}
+
+func room(proc: &Process) unsafe -> Result<Void, SosStatus> {
+    let waiter = try proc.waiter_create()
+    let (inlet, _outlet) = try proc.pipe_create()
+    let event = try proc.event_create()
+    try waiter.add(event: &event, key: 5)
+    try park(&waiter, 3)
+    try waiter.add(inlet: &inlet, key: 2)
+    try event.signal(bits: 1)
+    try settle()
+    try all_three("room")
+    return
+}
+
+func joined(proc: &Process) unsafe -> Result<Void, SosStatus> {
+    let waiter = try proc.waiter_create()
+    let (inlet, outlet) = try proc.pipe_create()
+    let event = try proc.event_create()
+    try event.signal(bits: 1)
+    try waiter.add(outlet: &outlet, key: 1)
+    try park(&waiter, 3)
+    try stage(&inlet, 1)
+    try waiter.add(event: &event, key: 5)
+    try settle()
+    try all_three("joined")
+    return
+}
+
+func timer(proc: &Process) -> Result<Void, SosStatus> {
+    let clock = try sosmain.context().system().clock_get()
+    let waiter = try proc.waiter_create()
+    let (inlet, outlet) = try proc.pipe_create()
+    let interval = try clock.timer_create()
+    try give(&waiter, move outlet, 1)
+    try waiter.add(timer: &interval, key: 2)
+    try interval.arm(after_ns: 0, interval_ns: 1)
+    try stage(&inlet, MESSAGES)
+    var messages = 0
+    var fires = 0
+    var waits = 0
+    while messages < MESSAGES {
+        waits = waits + 1
+        if waits > TIMER_WAITS { return fail("timer: the messages are never delivered") }
+        if try next(&waiter) == 1 {
+            messages = messages + 1
+            fires = 0
+        } else {
+            fires = fires + 1
+            if fires > 1 { return fail("timer: a Timer always due passes a message twice") }
+        }
+    }
+    print("SOS turns: timer {} messages, no two fires between them", messages)
+    return
+}
+
+/// Waits on `WAITER_AT` for the Timer (key 2), and answers each by the Event at
+/// `ANSWER_AT`, until it is given anything else.
+func timed(_arg: UInt) unsafe sync -> UInt {
+    var given: UInt = 0
+    borrow let held = (WAITER_AT as UnsafePointer<Waiter>)[0..1] {
+        borrow let answer = (ANSWER_AT as UnsafePointer<Event>)[0..1] {
+            while {
+                let wake = try held[0].wait() catch { return 0 }
+                if wake.key != 2 { break }
+                given = given + 1
+                try answer[0].signal(bits: 1) catch { return 0 }
+            }
+        }
+    }
+    given
+}
+
+/// Each round arms the Timer for now and waits at once. The kernel programs its
+/// hardware no sooner than a fixed lead ahead, so it is the wait that finds the
+/// Timer due and not the interrupt, but for a round whose host stalled between
+/// the two calls, in which the interrupt gives it to the same thread.
+func other(proc: &Process) unsafe -> Result<Void, SosStatus> {
+    let clock = try sosmain.context().system().clock_get()
+    let waiter = try proc.waiter_create()
+    let once = try clock.timer_create()
+    let answer = try proc.event_create()
+    let stop = try proc.event_create()
+    try waiter.add(timer: &once, key: 2)
+    try waiter.add(event: &answer, key: 1)
+    try waiter.add(event: &stop, key: 7)
+    WAITER_AT = ((&waiter) as UnsafePointer<Waiter>) as UInt
+    ANSWER_AT = ((&answer) as UnsafePointer<Event>) as UInt
+    let thread = try proc.thread_create(run: timed, arg: 0, stack_top: top(0))
+    try thread.start()
+    try settle()
+    var i = 0
+    while i < OTHER_ROUNDS {
+        try once.arm(after_ns: 0)
+        if try next(&waiter) != 1 {
+            return fail("other: a wait keeps a Timer it finds due from the thread parked")
+        }
+        // The thread is parked again: it blocks before this one runs.
+        i = i + 1
+    }
+    try stop.signal(bits: 1)
+    print("SOS turns: other {} fires", try thread.join())
+    return
+}
+
+/// Five threads parked and a message on each of two connections: the first
+/// wakes one, and the second two, since the first connection is still ready
+/// ahead of it. Two are parked still, with both connections ready, when this
+/// thread's wait finds the Timer due.
+func beside(proc: &Process) unsafe -> Result<Void, SosStatus> {
+    let clock = try sosmain.context().system().clock_get()
+    let waiter = try proc.waiter_create()
+    let (in1, out1) = try proc.pipe_create()
+    let (in2, out2) = try proc.pipe_create()
+    let once = try clock.timer_create()
+    try waiter.add(outlet: &out1, key: 1)
+    try waiter.add(outlet: &out2, key: 2)
+    try waiter.add(timer: &once, key: 3)
+    try park(&waiter, STACKS)
+    try stage(&in1, 1)
+    try stage(&in2, 1)
+    try once.arm(after_ns: 0)
+    let mine = try next(&waiter)
+    try settle()
+    var i = 0
+    while i < STACKS {
+        if GIVEN[i].load() == 0 || mine != 3 {
+            return fail("beside: a Timer found due goes ahead of no thread parked")
+        }
+        i = i + 1
+    }
+    print("SOS turns: beside {} and {} then {}", GIVEN[1].load(), GIVEN[0].load(), mine)
+    return
+}
+
+/// Fills this process's handle table with siblings of `event`.
+func fill(event: &Event, held: &var Vector<Event>) {
+    while {
+        let sibling = try event.mint() catch { return }
+        try! held.push(move sibling)
+    }
+}
+
+/// The key the next wait is given, or `REFUSED` when it is refused for want of a
+/// handle row.
+func next_or_refused(waiter: &Waiter) -> Result<Int, SosStatus> {
+    let wake = try waiter.wait() catch {
+        return match error {
+            case NoResource -> Result<Int, SosStatus>.Ok(REFUSED),
+            case QuotaExceeded -> Result<Int, SosStatus>.Ok(REFUSED),
+            case _ -> Result<Int, SosStatus>.Err(error),
+        }
+    }
+    let key = wake.key as Int
+    let _ = move wake
+    return key
+}
+
+/// A child that ends at once, started: `tests/child-turns`.
+func started(img: &Memory, ram: &Memory, event: Event) -> Result<Process, SosStatus> {
+    let child = try sosmain.context().system().process_create(image: &img, memory: &ram)
+    try child.give(event: move event, tag: TAG_EVENT) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    let boot = try sosmain.context().system().mint(rights: CHILD_SYSTEM)
+    try child.give(system: move boot, tag: TAG_BOOT) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    try child.start(boot_tag: TAG_BOOT)
+    return move child
+}
+
+func refused(proc: &Process, img: &Memory, ram: &Memory) unsafe -> Result<Void, SosStatus> {
+    let waiter = try proc.waiter_create()
+    let (inlet, outlet) = try proc.pipe_create()
+    let filler = try proc.event_create()
+    var held = Vector<Event>()
+    try give(&waiter, move outlet, 1)
+    try stage(&inlet, 1)
+    let child = try started(&img, &ram, try proc.event_create())
+    try waiter.add(process: &child, key: 2, mode: AttachMode.OneShot)
+    // The child runs and ends in this yield.
+    try settle()
+    fill(&filler, &var held)
+    if try next_or_refused(&waiter) != REFUSED { return fail("refused: a full table refuses the message") }
+    if try next_or_refused(&waiter) != 2 { return fail("refused: the end behind the message is delivered") }
+    if try next_or_refused(&waiter) != REFUSED { return fail("refused: the message has its turn again") }
+    let _ = held.pop()
+    if try next(&waiter) != 1 { return fail("refused: the message is delivered once there is room") }
+    print("SOS turns: refused request, the end behind it, the request")
+
+    // A reply that carries a handle, watched through its claim, and an Event
+    // behind it.
+    held.clear()
+    let (asks, serves) = try proc.pipe_create()
+    let behind = try proc.event_create()
+    try waiter.add(event: &behind, key: 4)
+    let claim = try asks.post(body: &BODY, len: 0)
+    try waiter.give(reply: move claim, key: 3) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    let (msg, request) = try serves.take()
+    let _ = move msg
+    var carried = PipeHandles.none()
+    carried.put(at: 0, event: try filler.mint())
+    try (move request).reply_with(body: &BODY, len: 0, handles: &var carried)
+    try behind.signal(bits: 1)
+    fill(&filler, &var held)
+    if try next_or_refused(&waiter) != REFUSED { return fail("refused: a full table refuses the reply") }
+    if try next_or_refused(&waiter) != 4 { return fail("refused: the Event behind the reply is delivered") }
+    let _ = held.pop()
+    if try next(&waiter) != 3 { return fail("refused: the reply is delivered once there is room") }
+    print("SOS turns: refused reply, the Event behind it, the reply")
+
+    // A thread parked when the delivery is refused: it is told so, and the
+    // message is still the Waiter's to deliver. One row is free for the
+    // claim, and none is left for the obligation.
+    held.clear()
+    try park(&waiter, 1)
+    fill(&filler, &var held)
+    let _ = held.pop()
+    let watched = try inlet.post(body: &BODY, len: 0)
+    try settle()
+    if GIVEN[0].load() != REFUSED { return fail("refused: the thread parked is told of the refusal") }
+    let _ = move watched
+    if try next(&waiter) != 1 { return fail("refused: the message a thread was refused is delivered") }
+    print("SOS turns: refused parked, the request")
+    return
+}
+
+/// What follows an attachment's end: the two that were queued before and after
+/// it, then one that is signalled now, and nothing between.
+func around(waiter: &Waiter, last: &Event, how: String) -> Result<Void, SosStatus> {
+    let two = try order(&waiter, 2)
+    try last.signal(bits: 1)
+    let then = try next(&waiter)
+    if two != 12 || then != KEY_LAST as Int {
+        print("SOS turns: ends: {}: {} then {}", how, two, then)
+        return fail("ends: an attachment that ended is off the list")
+    }
+    return
+}
+
+func ends(proc: &Process, img: &Memory, ram: &Memory) unsafe -> Result<Void, SosStatus> {
+    let waiter = try proc.waiter_create()
+    let before = try proc.event_create()
+    let after = try proc.event_create()
+    let last = try proc.event_create()
+    let ended = try proc.event_create()
+    let (inlet, outlet) = try proc.pipe_create()
+    try waiter.add(event: &before, key: 1)
+    try waiter.add(event: &after, key: 2)
+    try waiter.add(event: &last, key: KEY_LAST)
+
+    try waiter.add(event: &ended, key: KEY_ENDS)
+    try before.signal(bits: 1)
+    try ended.signal(bits: 1)
+    try after.signal(bits: 1)
+    try waiter.remove(KEY_ENDS)
+    try around(&waiter, &last, "a remove")
+
+    // A reply that is here, and the op that resolves its claim.
+    let claim = try inlet.post(body: &BODY, len: 0)
+    try waiter.add(reply: &claim, key: KEY_ENDS)
+    let (msg, request) = try outlet.take()
+    let _ = move msg
+    try before.signal(bits: 1)
+    try (move request).reply(body: &BODY, len: 0)
+    try after.signal(bits: 1)
+    let answer = try (move claim).resolve()
+    let _ = move answer
+    try around(&waiter, &last, "a resolve")
+
+    // A claim let go, and the op that answers its obligation.
+    let dropped = try inlet.post(body: &BODY, len: 0)
+    let (msg2, owed) = try outlet.take()
+    let _ = move msg2
+    try waiter.add(request: &owed, key: KEY_ENDS)
+    try before.signal(bits: 1)
+    let _ = move dropped
+    try after.signal(bits: 1)
+    try (move owed).reply(body: &BODY, len: 0) catch {}
+    try around(&waiter, &last, "a reply")
+
+    // A one-shot attachment's delivery, after which its Event is ready again
+    // and delivered to nobody. `ended` is signalled still, from the first.
+    try before.signal(bits: 1)
+    try waiter.add(event: &ended, key: KEY_ENDS, mode: AttachMode.OneShot)
+    if try order(&waiter, 2) != 19 { return fail("ends: a one-shot has its turn") }
+    try ended.signal(bits: 1)
+    try before.signal(bits: 1)
+    try after.signal(bits: 1)
+    try around(&waiter, &last, "a one-shot's delivery")
+
+    // The last release of a Waiter that has all three queued. Each Event is
+    // free to be attached again, and joins in the order it is.
+    let own = try proc.waiter_create()
+    let x = try proc.event_create()
+    let y = try proc.event_create()
+    try own.add(event: &x, key: 5)
+    try own.add(event: &ended, key: 6)
+    try own.add(event: &y, key: 7)
+    try x.signal(bits: 1)
+    try y.signal(bits: 1)
+    let _ = move own
+    try before.signal(bits: 1)
+    try waiter.add(event: &y, key: 5, mode: AttachMode.OneShot)
+    try waiter.add(event: &x, key: 6, mode: AttachMode.OneShot)
+    try waiter.add(event: &ended, key: 7, mode: AttachMode.OneShot)
+    try after.signal(bits: 1)
+    if try order(&waiter, 5) != 15672 { return fail("ends: a released Waiter's Events are attached again") }
+
+    // The same of a Waiter whose owner dies: the child attaches this Event,
+    // signalled, among its own, and ends without a wait.
+    try ended.signal(bits: 1)
+    let child = try started(&img, &ram, try ended.mint())
+    let watch = try proc.waiter_create()
+    try watch.add(process: &child, key: 1)
+    let _ = try next(&watch)
+    try before.signal(bits: 1)
+    try waiter.add(event: &ended, key: KEY_ENDS, mode: AttachMode.OneShot)
+    if try order(&waiter, 2) != 19 { return fail("ends: a dead owner's Event is attached again") }
+    try before.signal(bits: 1)
+    try after.signal(bits: 1)
+    try around(&waiter, &last, "an owner's death")
+    print("SOS turns: ends: remove, resolve, reply, one-shot, release, death")
+    return
+}
+
+func main() unsafe -> Result<Void, SosStatus> {
+    let proc = try sosmain.context().system().process_self()
+    let me = try proc.thread_self()
+    ME_AT = ((&me) as UnsafePointer<Thread>) as UInt
+    var set = sosmain.take_boot_set()
+    guard var img_rec = set.take(TAG_IMAGE) else { return fail("no image") }
+    guard let img = img_rec.take_memory() else { return fail("no image") }
+    guard var ram_rec = set.take(TAG_RAM) else { return fail("no memory") }
+    guard let ram = ram_rec.take_memory() else { return fail("no memory") }
+    try given(&proc)
+    try borrowed(&proc)
+    try late(&proc)
+    try stale(&proc)
+    try threads(&proc)
+    try first(&proc)
+    try added(&proc)
+    try three(&proc)
+    try room(&proc)
+    try joined(&proc)
+    try timer(&proc)
+    try other(&proc)
+    try beside(&proc)
+    try refused(&proc, &img, &ram)
+    try ends(&proc, &img, &ram)
+    print("SOS turns: done")
+    return
+}

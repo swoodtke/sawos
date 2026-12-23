@@ -1,0 +1,299 @@
+// The lists attachments are kept in, driven at random and checked whole.
+//
+// The case runs in the kernel, before any process exists, on the functions an
+// attach, a level that rises, a delivery, a remove and a teardown run
+// (`kcore.probe`'s second half). Each step does one of those to one of two
+// Waiters, and does the same to a model: which slots are attached, and each
+// Waiter's queue as an array. After each step every list is walked
+// (`lists_probe_check`), each Waiter's first ready attachment is the model's,
+// and each attachment is found under its key and no other is.
+//
+// Some levels rise with threads parked. Each is given the first of the queue
+// while the kernel says one is owed a wake, which must be for as long as the
+// model says so, and at the end what rose has been given to a thread or none is
+// left. Some deliveries spend the level and some leave it raised.
+//
+//   steps    the steps made, with every kind of step among them
+//   full     the slab filled, refused, and emptied
+//   apart    a Waiter taken apart with levels rising all the while: nothing
+//            joins its list, and every attachment of it is freed
+//
+// The steps come from a generator with a fixed seed, so every run is the same.
+
+import kcore.{console}
+import kcore.probe.{LISTS_PROBE_WAITERS, lists_probe_add, lists_probe_capacity,
+    lists_probe_check, lists_probe_delivered, lists_probe_end, lists_probe_find,
+    lists_probe_first, lists_probe_level, lists_probe_park,
+    lists_probe_revive,
+    lists_probe_start, lists_probe_take_apart, lists_probe_wakes}
+import hal
+
+static STEPS: Int = 20_000
+
+/// The most attachments the model holds, at or over the slab's length.
+static MOST: Int = 64
+
+/// The most threads parked at a level that rises.
+static PARKED: Int = 4
+
+/// The model: each slot's Waiter (-1 when it is free), key and level, whether
+/// it rose with no thread given it since, and each Waiter's queue with its
+/// length.
+unsafe static var ON: [Int; MOST] = [-1; MOST]
+unsafe static var KEY: [UInt; MOST] = [0; MOST]
+unsafe static var UP: [Bool; MOST] = [false; MOST]
+unsafe static var ROSE: [Bool; MOST] = [false; MOST]
+unsafe static var QUEUE: [Int; MOST * LISTS_PROBE_WAITERS] = (
+    [0; MOST * LISTS_PROBE_WAITERS])
+unsafe static var LEN: [Int; LISTS_PROBE_WAITERS] = [0; LISTS_PROBE_WAITERS]
+
+unsafe static var SEED: UInt32 = 0x2545_F491
+
+/// The next number below `n`, from a xorshift generator.
+func roll(n: Int) unsafe -> Int {
+    var x = SEED
+    x = x ^ (x << 13)
+    x = x ^ (x >> 17)
+    x = x ^ (x << 5)
+    SEED = x
+    ((x >> 1) as Int) % n
+}
+
+func queued_at(w: Int, a: Int) unsafe -> Int {
+    var i = 0
+    while i < LEN[w] {
+        if QUEUE[w * MOST + i] == a { return i }
+        i = i + 1
+    }
+    -1
+}
+
+func model_push(w: Int, a: Int) unsafe {
+    if queued_at(w, a) >= 0 { return }
+    QUEUE[w * MOST + LEN[w]] = a
+    LEN[w] = LEN[w] + 1
+}
+
+func model_drop(w: Int, a: Int) unsafe {
+    ROSE[a] = false
+    var i = queued_at(w, a)
+    if i < 0 { return }
+    while i + 1 < LEN[w] {
+        QUEUE[w * MOST + i] = QUEUE[w * MOST + i + 1]
+        i = i + 1
+    }
+    LEN[w] = LEN[w] - 1
+}
+
+/// The model's first ready attachment of `w`, dropping those before it.
+func model_first(w: Int) unsafe -> Int {
+    while LEN[w] != 0 {
+        let a = QUEUE[w * MOST]
+        if UP[a] { return a }
+        model_drop(w, a)
+    }
+    -1
+}
+
+/// Whether something on `w`'s queue rose and has been given to nobody.
+func model_owes(w: Int) unsafe -> Bool {
+    var i = 0
+    while i < LEN[w] {
+        if ROSE[QUEUE[w * MOST + i]] { return true }
+        i = i + 1
+    }
+    false
+}
+
+/// `a`'s level rises, in the kernel's lists and the model.
+func rise(w: Int, a: Int) unsafe {
+    UP[a] = true
+    model_push(w, a)
+    ROSE[a] = true
+    lists_probe_level(a, true)
+}
+
+/// A delivery of `a`, which leaves its level raised or spends it.
+func deliver(w: Int, a: Int, spent: Bool) unsafe {
+    if spent {
+        lists_probe_level(a, false)
+        UP[a] = false
+    }
+    lists_probe_delivered(a)
+    model_drop(w, a)
+    if not spent { model_push(w, a) }
+}
+
+/// `a`'s level rises with `parked` threads parked on `w`: whether each was
+/// given what the model gives it, for as long as the model wakes one.
+func rise_parked(w: Int, a: Int, parked: Int) unsafe -> Bool {
+    var left = parked
+    var given = false
+    lists_probe_park(w, left)
+    rise(w, a)
+    while lists_probe_wakes(w) {
+        if left == 0 || not model_owes(w) { return false }
+        let first = lists_probe_first(w)
+        if first != model_first(w) { return false }
+        if first < 0 {
+            // What was owed is no longer ready: the look emptied the queue, and
+            // with it goes what was owed.
+            if lists_probe_wakes(w) { return false }
+            break
+        }
+        if first == a { given = true }
+        deliver(w, first, roll(2) == 0)
+        left = left - 1
+        lists_probe_park(w, left)
+    }
+    lists_probe_park(w, 0)
+    given || left == 0
+}
+
+/// An attached slot at random, or -1 when a few tries find none.
+func pick(cap: Int) unsafe -> Int {
+    var tries = 0
+    while tries < 8 {
+        let a = roll(cap)
+        if ON[a] >= 0 { return a }
+        tries = tries + 1
+    }
+    -1
+}
+
+/// One step, on the kernel's lists and on the model. Answers which kind it was.
+func step(cap: Int) unsafe -> Int {
+    let what = roll(8)
+    if what < 2 {
+        let w = roll(LISTS_PROBE_WAITERS)
+        // Few keys, some of them past 32 bits' reach of each other, so that
+        // buckets are shared.
+        let key = (roll(cap * 4) as UInt) << 7
+        if lists_probe_find(w, key) >= 0 { return 7 }
+        let a = lists_probe_add(w, key, roll(4) == 0)
+        if a < 0 { return 7 }
+        ON[a] = w
+        KEY[a] = key
+        UP[a] = false
+        return 0
+    }
+    let a = pick(cap)
+    if a < 0 { return 7 }
+    let w = ON[a]
+    if what < 4 {
+        rise(w, a)
+        return 1
+    }
+    if what == 4 {
+        if not rise_parked(w, a, 1 + roll(PARKED)) { return -2 }
+        return 5
+    }
+    if what == 5 {
+        lists_probe_level(a, false)
+        UP[a] = false
+        return 2
+    }
+    if what == 6 {
+        let first = lists_probe_first(w)
+        if first != model_first(w) { return -1 }
+        if first < 0 { return 7 }
+        deliver(w, first, roll(2) == 0)
+        return 3
+    }
+    lists_probe_end(a)
+    model_drop(w, a)
+    ON[a] = -1
+    4
+}
+
+/// Whether each attachment is found under its key.
+func keys_hold(cap: Int) unsafe -> Bool {
+    var a = 0
+    while a < cap {
+        if ON[a] >= 0 && lists_probe_find(ON[a], KEY[a]) != a { return false }
+        a = a + 1
+    }
+    true
+}
+
+func stop(what: String, at: UInt) unsafe -> Never {
+    let uart = console()
+    uart.write_str("SOS lists: FAILED: ")
+    uart.write_str(what)
+    uart.write_str(" ")
+    uart.write_hex(at)
+    uart.write_str("\n")
+    hal.exit_fail(1)
+    while {}
+}
+
+@export("kmain")
+func kmain() unsafe {
+    let uart = console()
+    uart.write_str("SOS lists: on ")
+    uart.write_str(hal.arch_name())
+    uart.write_str("\n")
+    let cap = lists_probe_capacity()
+    if cap > MOST { stop("the model is shorter than the slab", cap as UInt) }
+    lists_probe_start()
+
+    var kinds: [Int; 8] = [0; 8]
+    var i = 0
+    while i < STEPS {
+        let kind = step(cap)
+        if kind == -1 { stop("the first ready attachment is not the model's", i as UInt) }
+        if kind == -2 { stop("a level that rose with threads parked", i as UInt) }
+        kinds[kind] = kinds[kind] + 1
+        let wrong = lists_probe_check()
+        if wrong != 0 { stop("a list is wrong", wrong) }
+        if not keys_hold(cap) { stop("a key finds another attachment", i as UInt) }
+        i = i + 1
+    }
+    i = 0
+    while i < 6 {
+        if kinds[i] == 0 { stop("a kind of step was never made", i as UInt) }
+        i = i + 1
+    }
+    uart.write_str("SOS lists: every list held to the model after each step\n")
+
+    // Fill the slab: each key is new, being past what the steps used.
+    var key: UInt = 0x4000_0000
+    while {
+        let a = lists_probe_add(0, key, false)
+        if a < 0 { break }
+        if ON[a] >= 0 { stop("a live slot was handed out", a as UInt) }
+        ON[a] = 0
+        KEY[a] = key
+        UP[a] = true
+        lists_probe_level(a, true)
+        key = key + 1
+    }
+    var a = 0
+    while a < cap {
+        if ON[a] < 0 { stop("a full slab has a free slot", a as UInt) }
+        a = a + 1
+    }
+    if lists_probe_check() != 0 { stop("a full slab's lists", lists_probe_check()) }
+    uart.write_str("SOS lists: full\n")
+
+    var w = 0
+    while w < LISTS_PROBE_WAITERS {
+        var held = 0
+        a = 0
+        while a < cap {
+            if ON[a] == w {
+                held = held + 1
+                ON[a] = -1
+            }
+            a = a + 1
+        }
+        let freed = lists_probe_take_apart(w)
+        if freed < 0 { stop("an attachment joined a Waiter that is taken apart", w as UInt) }
+        if freed != held { stop("a Waiter taken apart keeps an attachment", w as UInt) }
+        if lists_probe_check() != 0 { stop("the lists after a Waiter's end", lists_probe_check()) }
+        lists_probe_revive(w)
+        w = w + 1
+    }
+    uart.write_str("SOS lists: taken apart\n")
+    hal.exit_pass()
+}

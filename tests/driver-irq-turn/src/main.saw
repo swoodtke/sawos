@@ -1,0 +1,171 @@
+// A driver's interrupt takes its turn beside clients that never pause (spec
+// §2.2, §9).
+//
+// The process is a driver on core 0, with its Interrupt attached first and the
+// connections of two clients after it, and the clients are two threads on core
+// 1 that stage a message whenever their ring has room, and never wait. Each
+// connection is therefore ready at every wait the driver makes.
+//
+// The line is the console UART's transmitter-empty source (`tests/latency-line`),
+// raised here by the driver itself. Each round:
+//
+//   1  waits until both rings hold `BACKLOG` messages, more than the case
+//      allows before the interrupt, so an order that serves a connection for as
+//      long as it is ready is seen whatever core 1 does;
+//   2  raises the line and spins until the kernel's count of the interrupts
+//      this process took has risen: the fire is claimed, and its attachment is
+//      on the ready list behind the two connections;
+//   3  waits, and counts the messages delivered before the interrupt, which are
+//      at most one from each connection.
+//
+//   SOS irqturn: 32 interrupts, none behind more than one request of each client
+//
+// Nothing waits on the clock, and no tick is armed: on one core the clients
+// would never run and the case would time out.
+
+import sos.{BootSet, Interrupt, PipeInlet, PipeOutlet, Process, SosStatus,
+            Waiter, PIPE_BODY_BYTES}
+import sosmain
+
+static TAG_WINDOW: UInt = 0
+
+static KEY_IRQ: UInt = 1
+/// Client `c`'s connection is under `KEY_CLIENT + c`.
+static KEY_CLIENT: UInt = 2
+static CLIENTS: Int = 2
+
+static ROUNDS: Int = 32
+/// The messages each ring holds before a round raises the line.
+static BACKLOG: Int = 4
+
+static BODY: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+
+// The console UART's line and its transmitter-empty source, answered by the
+// target's own C file (`tests/latency-line`).
+extern "C" {
+    func latency_line() -> UInt
+    func latency_source_on()
+    func latency_source_off()
+}
+
+static STACK_WORDS: Int = 1024
+unsafe static var STACK: [UInt; STACK_WORDS * CLIENTS] = (
+    [0; STACK_WORDS * CLIENTS])
+
+func top(i: Int) unsafe -> UInt {
+    let base = ((&var STACK) as UnsafePointer<UInt>) as UInt
+    base + ((i + 1) * STACK_WORDS) as UInt * (sizeof<UInt>() as UInt)
+}
+
+/// Each client's inlet, by address, and how many messages it has staged.
+unsafe static var INLET_AT: [UInt; CLIENTS] = [0; CLIENTS]
+static STAGED: [Atomic<Int>; CLIENTS]
+static STOP: Atomic<Int>
+
+/// A client: a message whenever there is room for one, each claim let go. It
+/// yields after each try, since the two clients share a core with no tick.
+func client(c: UInt) unsafe sync -> UInt {
+    let me = try sosmain.context().process().thread_self() catch { return 1 }
+    borrow let held = (INLET_AT[c as Int] as UnsafePointer<PipeInlet>)[0..1] {
+        while STOP.load() == 0 {
+            match held[0].post(body: &BODY, len: 0) {
+                case Ok(claim) -> {
+                    let _ = move claim
+                    STAGED[c as Int].store(STAGED[c as Int].load() + 1)
+                },
+                case Err(why) -> {
+                    if why != SosStatus.WouldBlock { return 1 }
+                },
+            }
+            try me.yield_now() catch { return 1 }
+        }
+    }
+    0
+}
+
+func fail(what: String) -> SosStatus {
+    print("SOS irqturn: FAILED: {}", what)
+    SosStatus.BadImage
+}
+
+/// Raises the line and waits until this process has taken the interrupt.
+func raise(proc: &Process) unsafe -> Result<Void, SosStatus> {
+    let before = try proc.stats()
+    latency_source_on()
+    var now = try proc.stats()
+    while now.interrupts == before.interrupts {
+        now = try proc.stats()
+    }
+    latency_source_off()
+    return
+}
+
+/// The messages delivered before the interrupt is, from each client; each is
+/// counted in `taken` too.
+func serve_until_irq(waiter: &Waiter, irq: &Interrupt,
+                     taken: &var [Int; CLIENTS]) -> Result<(Int, Int), SosStatus> {
+    var ahead: [Int; CLIENTS] = [0; CLIENTS]
+    while {
+        let wake = try waiter.wait()
+        let key = wake.key
+        // A message's obligation goes with the record: a client reads no answer.
+        let _ = move wake
+        if key == KEY_IRQ {
+            try irq.ack()
+            return (ahead[0], ahead[1])
+        }
+        let c = (key - KEY_CLIENT) as Int
+        ahead[c] = ahead[c] + 1
+        taken[c] = taken[c] + 1
+        if ahead[c] > 1 {
+            return fail("a connection is served twice while the interrupt waits")
+        }
+    }
+}
+
+func main() unsafe -> Result<Void, SosStatus> {
+    var set = sosmain.take_boot_set()
+    guard var record = set.take(TAG_WINDOW) else { return fail("no window") }
+    guard let window = record.take_iomemory() else { return fail("no window") }
+    let proc = try sosmain.context().system().process_self()
+    let _mapping = try proc.map(iomemory: &window)
+    let irq = try sosmain.context().system().interrupt_bind(line: latency_line())
+    let waiter = try proc.waiter_create()
+    try waiter.add(interrupt: &irq, key: KEY_IRQ)
+
+    let (in0, out0) = try proc.pipe_create()
+    let (in1, out1) = try proc.pipe_create()
+    INLET_AT[0] = ((&in0) as UnsafePointer<PipeInlet>) as UInt
+    INLET_AT[1] = ((&in1) as UnsafePointer<PipeInlet>) as UInt
+    try give(&waiter, move out0, KEY_CLIENT)
+    try give(&waiter, move out1, KEY_CLIENT + 1)
+    let a = try proc.thread_create(run: client, arg: 0, stack_top: top(0))
+    let b = try proc.thread_create(run: client, arg: 1, stack_top: top(1))
+    try a.start(core: 1)
+    try b.start(core: 1)
+
+    var taken: [Int; CLIENTS] = [0; CLIENTS]
+    var round = 0
+    while round < ROUNDS {
+        while (STAGED[0].load() - taken[0] < BACKLOG
+               || STAGED[1].load() - taken[1] < BACKLOG) {
+        }
+        try raise(&proc)
+        let (_x, _y) = try serve_until_irq(&waiter, &irq, &var taken)
+        round = round + 1
+    }
+    STOP.store(1)
+    if try a.join() != 0 || try b.join() != 0 { return fail("a client stopped early") }
+    print("SOS irqturn: {} interrupts, none behind more than one request of each client",
+          round)
+    return
+}
+
+func give(waiter: &Waiter, outlet: PipeOutlet, key: UInt) -> Result<Void, SosStatus> {
+    try waiter.give(outlet: move outlet, key: key) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    return
+}

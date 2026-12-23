@@ -312,12 +312,13 @@ import kcore.stackdepth.{report_stack_peak}
 import kcore.stats.{stats_bump_at, stats_row_at, stats_clear, stats_name, stats_read,
                     stats_pin_raise, stats_pin_lower, stats_region_phys, stats_region_len}
 import kcore.refs.{PipeMsgPrefix, PipeTakePrefix, areas_refusal, deliver_attachment, end_park,
+                   look_at_timers,
                    lent_areas, no_lent, stage_areas,
                    end_carried_lends, hold_staged, is_outlet_of, mint_staged, move_entry, msg_prefix,
                    notify_claim,
                    notify_ready, parked_claim, ref_object, ref_waitable, release_carried,
                    signal_event,
-                   unref_object, unref_waitable, wake_one_waiter}
+                   unref_object, unref_waitable, wake_owed}
 import kcore.threads.{
     Entry,
     thread_on,
@@ -373,6 +374,8 @@ import kcore.waitables.{
     block_on_call_room,
     block_on_wait,
     detach_attachment,
+    link_attachment,
+    level_rose,
     events,
     interrupt_by_line,
     interrupts,
@@ -2326,8 +2329,9 @@ func waiter_create(p: ProcessIndex, owner: ProcessIndex) -> SyscallResult {
         return op_status(mint_refusal(p))
     }
     waiters().at(slot) = WaiterSlot(state: WaiterState.Live, process: owner,
-                                    attached: 0, blocked: 0, refs: 1,
-                                    keep_refs: 0)
+                                    attached: 0, timers: 0, turn_first: 0,
+                                    turn_last: 0, blocked: 0, refs: 1,
+                                    keep_refs: 0, owed: 0)
     quota_charge(owner, QuotaKind.Waiter)
     // The creating entry was bound before the slot was live, so it is counted
     // here when the creator is the owner and the entry can attach.
@@ -3744,10 +3748,11 @@ func waiter_add(p: ProcessIndex, w: WaiterIndex, handle: UInt, key: UInt,
     attachments().at(a) = Attachment(
         state: SlotState.Live, kind: target.kind, target: target.slot,
         waiter: w, key: key, oneshot: (flags & WAITER_ADD_ONESHOT) != 0,
-        owns: (flags & WAITER_ADD_CONSUMING) != 0, charged: p,
-        link: waiters().at(w).attached)
+        owns: (flags & WAITER_ADD_CONSUMING) != 0, queued: false,
+        owed: false, charged: p,
+        link: 0, prev: 0, turn: 0, turn_prev: 0, chain: 0)
     quota_charge(p, QuotaKind.Attachment)
-    waiters().at(w).attached = a + 1
+    link_attachment(w, a)
     set_waitable_attachment(target.kind, target.slot, a + 1)
     // An attachment is a reference to the waitable, which keeps an Event alive
     // past its last handle: a Waiter is watching it, and something being
@@ -3767,10 +3772,11 @@ func waiter_add(p: ProcessIndex, w: WaiterIndex, handle: UInt, key: UInt,
     }
 
     // Level-triggered at the attach (§2.2). A waitable that is already ready
-    // when it joins the set is ready now, and a thread parked on this Waiter
-    // has to learn about it; otherwise "signal, then attach, then wait" would
-    // lose the notification. It covers an Interrupt that fired before anyone
-    // attached, the ordering a driver hits at bring-up.
+    // when it joins the set takes its turn now: nothing will raise its level
+    // again to put it on the ready list, so otherwise "signal, then attach,
+    // then wait" would lose the notification, and a thread parked on this
+    // Waiter has to learn about it. It covers an Interrupt that fired before
+    // anyone attached, the ordering a driver hits at bring-up.
     //
     // It runs after the consuming release, and the order matters: a reply
     // delivered here detaches and drops the attachment's reference, and only if
@@ -3779,17 +3785,18 @@ func waiter_add(p: ProcessIndex, w: WaiterIndex, handle: UInt, key: UInt,
     // settled-but-for-one-entry ring slot held by a handle the very next line
     // destroys.
     //
-    // A Timer is brought up to the clock first, as a wait's scan does: the
+    // A Timer is brought up to the clock first, as a wait's look does: the
     // record this hands a parked thread carries the Timer's count, and that
     // count is as of this attach, not as of the last interrupt serviced.
     match target.kind {
         case Timer -> {
-            catch_up_timer(TimerIndex(target.slot), hal.timer_now_ns())
+            let _ = catch_up_timer(TimerIndex(target.slot), hal.timer_now_ns())
         },
         case _ -> {},
     }
     if waitable_ready(target.kind, target.slot) {
-        wake_one_waiter(w, a)
+        level_rose(w, a)
+        wake_owed(w)
     }
     op_ok()
 }
@@ -3874,9 +3881,12 @@ func waiter_remove(p: ProcessIndex, w: WaiterIndex, key: UInt) -> SyscallResult 
 /// running process is a better diagnostic than faulting it out of some later
 /// thread's wake.
 ///
-/// The scan comes first (the level-triggered guarantee): a signal that arrived
-/// before this call is still in the word, so the wait returns immediately. Only
-/// an empty set parks, and the park reads the caller's wait word (spec §2.2,
+/// The look comes first (the level-triggered guarantee): a signal that arrived
+/// before this call put its attachment on the ready list and is still in the
+/// word, so the wait returns immediately. The Waiter's Timers are asked about
+/// the clock before it, and one that is due may go to a thread parked here
+/// already (`look_at_timers`). Only a list with nothing ready parks, and the
+/// park reads the caller's wait word (spec §2.2,
 /// §7): it can answer `Woken` or `TimedOut` instead, at once or by ending
 /// early (`end_park`), with no record written.
 func waiter_wait(e: &Entry, p: ProcessIndex, w: WaiterIndex, dst: UserAddr,
@@ -3897,13 +3907,14 @@ func waiter_wait(e: &Entry, p: ProcessIndex, w: WaiterIndex, dst: UserAddr,
         return op_status(SosStatus.Revoked)
     }
 
+    look_at_timers(w)
     let ready = waiter_ready_attachment(w)
     if ready != NO_ATTACHMENT {
         // A delivery can refuse: it mints the obligation and every handle the
         // message carried, so a table with no room answers the table-full
         // status and delivers nothing. The message stays staged and its level
         // stays raised, so a caller that frees a slot and waits again is handed
-        // the same message.
+        // the same message in its turn.
         return op_status(deliver_attachment(p, b, e.thread, &out, ready))
     }
     if e.thread == NO_THREAD {
@@ -6678,13 +6689,14 @@ func pipe_reply_wait(e: &Entry, p: ProcessIndex, word: UInt, x: ExchangeIndex,
 
     // `waiter_wait`'s tail. An invalid Waiter answers `Revoked` with the value
     // register at zero, `ReplyWaitLeg.Wait`: the reply was written, and it is
-    // the wait that cannot be served. Then the scan, because by the
+    // the wait that cannot be served. Then the look, because by the
     // level-triggered guarantee a readiness that arrived before this call
     // (including one this very reply just raised on a claim of another
-    // connection) is still there, and only an empty set parks.
+    // connection) is still there, and only a list with nothing ready parks.
     if waiter_invalid(w) {
         return op_status(SosStatus.Revoked)
     }
+    look_at_timers(w)
     let ready = waiter_ready_attachment(w)
     if ready != NO_ATTACHMENT {
         // A delivery can refuse: a message carrying handles needs room in this

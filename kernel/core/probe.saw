@@ -1,26 +1,41 @@
-//! A kernel-mode view of one Timer's wait path, for the harness kernel that
-//! runs before any process exists.
+//! A kernel-mode view of one Timer's wait path, and of the lists attachments
+//! are kept in, for the harness kernels that run before any process exists.
 //!
 //! Nothing in the shipping kernel imports this module, so it adds nothing to
-//! an image that does not name it. It builds one Timer attached to one Waiter
-//! in slot zero of each table, and answers what a wait would find: it calls
-//! `waiter_ready_attachment` and `waitable_answer`, the two a wait runs, and
-//! never a copy of them. The harness runs in the kernel, where no interrupt is
-//! taken, so a deadline can pass with its interrupt unserviced by
-//! construction; `timer_probe_interrupt` then runs the interrupt by hand, as
-//! the trap path would, and `timer_probe_programmed` reads what the kernel
-//! remembers programming the hardware for.
+//! an image that does not name it. The Timer's half builds one Timer attached
+//! to one Waiter in slot zero of each table, and answers what a wait would
+//! find: it calls `ask_timers`, `waiter_ready_attachment` and
+//! `waitable_answer`, which a wait runs, and never a copy of them. The harness
+//! runs in the kernel, where no interrupt is taken, so a deadline can pass with
+//! its interrupt unserviced by construction; `timer_probe_interrupt` then runs
+//! the interrupt by hand, as the trap path would, and `timer_probe_programmed`
+//! reads what the kernel remembers programming the hardware for.
 
+import sosabi.{EventMode}
 import kcore.irq.{on_timer_interrupt}
-import kcore.limits.{AttachmentIndex, NO_ATTACHMENT, NO_PROCESS, TimerIndex,
-                     WaiterIndex}
+import kcore.limits.{AttachmentIndex, EventIndex, NO_ATTACHMENT, NO_PROCESS,
+                     TimerIndex, WaiterIndex}
 import kcore.objects.{SlotState, WaiterSlot, WaiterState, waiters}
 import kcore.time.{PROGRAMMED_NS, TimerSlot, TimerState, disarm_timer,
     rearm_timer, reprogram_timer, timers}
 import kcore.waitables.{
     Attachment,
+    EventSlot,
     WaitableKind,
+    alloc_attachment,
+    ask_timers,
+    attached_by_key,
+    attachment_book_counts,
     attachments,
+    detach_attachment,
+    end_turn,
+    events,
+    free_attachment,
+    link_attachment,
+    linked,
+    level_rose,
+    take_attachments,
+    wakes_owed,
     waitable_answer,
     waitable_consume,
     waiter_ready_attachment,
@@ -40,12 +55,14 @@ public func timer_probe_attach() {
         deadline_ns: 0, interval_ns: 0, fires: 0, attachment: SLOT + 1,
         refs: 1)
     waiters().at(WaiterIndex(SLOT)) = WaiterSlot(
-        state: WaiterState.Live, process: 0, attached: SLOT + 1, blocked: 0,
-        refs: 1, keep_refs: 0)
+        state: WaiterState.Live, process: 0, attached: 0, timers: 0,
+        turn_first: 0, turn_last: 0, blocked: 0, refs: 1, keep_refs: 0,
+        owed: 0)
     attachments().at(AttachmentIndex(SLOT)) = Attachment(
         state: SlotState.Live, kind: WaitableKind.Timer, target: SLOT,
-        waiter: SLOT, key: 7, oneshot: false, owns: false,
-        charged: NO_PROCESS, link: 0)
+        waiter: SLOT, key: 7, oneshot: false, owns: false, queued: false,
+        owed: false, charged: NO_PROCESS, link: 0, prev: 0, turn: 0, turn_prev: 0, chain: 0)
+    link_attachment(WaiterIndex(SLOT), AttachmentIndex(SLOT))
 }
 
 /// A schedule written to the Timer and the hardware reprogrammed for it,
@@ -90,6 +107,7 @@ public func timer_probe_armed() -> Bool {
 /// A wait's look: zero when the Waiter has nothing ready, otherwise the count
 /// the record would carry. Nothing is spent.
 public func timer_probe_wait() -> UInt {
+    let _ = ask_timers(WaiterIndex(SLOT))
     if waiter_ready_attachment(WaiterIndex(SLOT)) == NO_ATTACHMENT {
         return 0
     }
@@ -111,4 +129,258 @@ public func timer_probe_programmed() unsafe -> UInt64 {
 /// The timer interrupt, run by hand.
 public func timer_probe_interrupt() {
     on_timer_interrupt(0)
+}
+
+// =============================================================================
+// The attachments' lists
+// =============================================================================
+//
+// What the harness kernel of `tests/waiter_lists.saw` drives and reads: the
+// functions a wait, an attach and a teardown run (`kcore.waitables`), over
+// Waiters and attachments made here, and one check of every list at once. The
+// attachments watch the Events of slots 0 and 1, and a Timer's the Timers of
+// slots 0 and 1; slot 0 is never ready and slot 1 always is, so an attachment
+// is made ready or not by which it watches. Nothing is delivered and nobody is
+// parked: a Waiter's `blocked` is a number the harness writes, which
+// `wakes_owed` reads as somebody or nobody.
+
+/// How many Waiters `lists_probe_start` makes.
+public static LISTS_PROBE_WAITERS: Int = 2
+
+/// How many attachments the slab holds.
+public func lists_probe_capacity() -> Int { attachments().capacity() }
+
+/// Make the Waiters, and an Event and a Timer that are not ready and one of
+/// each that is.
+public func lists_probe_start() {
+    var i: Int = 0
+    while i < 2 {
+        events().at(EventIndex(i)) = EventSlot(
+            state: SlotState.Live, process: NO_PROCESS, mode: EventMode.Or,
+            word: i as UInt, attachment: 0, refs: 1)
+        timers().at(TimerIndex(i)) = TimerSlot(
+            state: TimerState.Live, process: NO_PROCESS, clock: 0, armed: false,
+            deadline_ns: 0, interval_ns: 0, fires: i as UInt, attachment: 0,
+            refs: 1)
+        i = i + 1
+    }
+    var w: Int = 0
+    while w < LISTS_PROBE_WAITERS {
+        waiters().at(WaiterIndex(w)) = WaiterSlot(
+            state: WaiterState.Live, process: NO_PROCESS, attached: 0,
+            timers: 0, turn_first: 0, turn_last: 0, blocked: 0, refs: 1,
+            keep_refs: 0, owed: 0)
+        w = w + 1
+    }
+}
+
+/// An attachment on Waiter `w` under `key`, of a Timer or an Event, not ready.
+/// Answers its slot, or -1 when the slab is full.
+public func lists_probe_add(w: Int, key: UInt, timer: Bool) -> Int {
+    let a = alloc_attachment()
+    if a == NO_ATTACHMENT {
+        return -1
+    }
+    let kind = if timer { WaitableKind.Timer } else { WaitableKind.Event }
+    attachments().at(a) = Attachment(
+        state: SlotState.Live, kind: kind, target: 0, waiter: w, key: key,
+        oneshot: false, owns: false, queued: false, owed: false,
+        charged: NO_PROCESS,
+        link: 0, prev: 0, turn: 0, turn_prev: 0, chain: 0)
+    link_attachment(WaiterIndex(w), a)
+    a
+}
+
+/// Make attachment `a` ready or not, and queue it, as a level that rises does,
+/// when it is.
+public func lists_probe_level(a: Int, ready: Bool) {
+    let i = AttachmentIndex(a)
+    attachments().at(i).target = if ready { 1 } else { 0 }
+    if ready {
+        level_rose(WaiterIndex(attachments().at(i).waiter), i)
+    }
+}
+
+/// The attachment on `w` a wait would deliver, or -1.
+public func lists_probe_first(w: Int) -> Int {
+    waiter_ready_attachment(WaiterIndex(w))
+}
+
+/// Say that `count` threads are parked on `w`.
+public func lists_probe_park(w: Int, count: Int) {
+    waiters().at(WaiterIndex(w)).blocked = count
+}
+
+/// Whether the kernel would wake another thread parked on `w`.
+public func lists_probe_wakes(w: Int) -> Bool { wakes_owed(WaiterIndex(w)) }
+
+/// What a delivery of `a` that does not end it does to the list.
+public func lists_probe_delivered(a: Int) {
+    let i = AttachmentIndex(a)
+    let (w, kind, target) = borrow var att = attachments().at(i) {
+        (WaiterIndex(att.waiter), att.kind, att.target)
+    }
+    end_turn(w, i, kind, target)
+}
+
+/// End attachment `a`, as a `Remove` does.
+public func lists_probe_end(a: Int) {
+    detach_attachment(WaiterIndex(attachments().at(AttachmentIndex(a)).waiter),
+                      AttachmentIndex(a))
+}
+
+/// The attachment on `w` under `key`, or -1.
+public func lists_probe_find(w: Int, key: UInt) -> Int {
+    attached_by_key(WaiterIndex(w), key)
+}
+
+/// Take Waiter `w` apart as its owner's death does, raising the level of every
+/// attachment not yet freed after each free, as a release in the walk may.
+/// Answers how many it freed.
+public func lists_probe_take_apart(w: Int) -> Int {
+    waiters().at(WaiterIndex(w)).state = WaiterState.Invalid
+    var cur = take_attachments(WaiterIndex(w))
+    var freed: Int = 0
+    while cur != 0 {
+        let a = linked(cur)
+        cur = attachments().at(a).link
+        free_attachment(a)
+        freed = freed + 1
+        var rest = cur
+        while rest != 0 {
+            let b = linked(rest)
+            level_rose(WaiterIndex(w), b)
+            rest = attachments().at(b).link
+        }
+        borrow var waiter = waiters().at(WaiterIndex(w)) {
+            if waiter.turn_first != 0 || waiter.turn_last != 0 || waiter.owed != 0 {
+                return -1
+            }
+        }
+    }
+    freed
+}
+
+/// Make an invalid Waiter `w` live again, with nothing attached.
+public func lists_probe_revive(w: Int) {
+    waiters().at(WaiterIndex(w)).state = WaiterState.Live
+}
+
+/// Which list is wrong, or 0 when all of them hold: 1 a Waiter's `attached`, 2
+/// its `timers`, 3 its ready list, 4 a bucket, 5 the free slots, 6 an
+/// attachment that is on no list it should be on, 7 what a Waiter owes: its
+/// count is of its attachments that say so, each on its ready list.
+///
+/// Each list is walked whole and held to what its members say of themselves:
+/// every one is live, names this Waiter, and links back to the one before it.
+/// Every walk stops at the slab's length, so a list that loops is wrong and
+/// not endless.
+public func lists_probe_check() -> UInt {
+    let cap = attachments().capacity()
+    var live: Int = 0
+    var queued: Int = 0
+    var i: Int = 0
+    while i < cap {
+        borrow var att = attachments().at(AttachmentIndex(i)) {
+            match att.state {
+                case Live -> { live = live + 1 },
+                case Free -> {},
+            }
+            if att.queued { queued = queued + 1 }
+        }
+        i = i + 1
+    }
+    var listed: Int = 0
+    var turns: Int = 0
+    var w: Int = 0
+    while w < LISTS_PROBE_WAITERS {
+        let (attached, timed, first, last) = borrow var waiter = waiters().at(WaiterIndex(w)) {
+            (waiter.attached, waiter.timers, waiter.turn_first, waiter.turn_last)
+        }
+        let plain = walk_attached(w, attached, false, cap)
+        if plain < 0 { return 1 }
+        let timer = walk_attached(w, timed, true, cap)
+        if timer < 0 { return 2 }
+        listed = listed + plain + timer
+        let ready = walk_turns(w, first, last, cap)
+        if ready < 0 { return 3 }
+        turns = turns + ready
+        if owed_on(w, cap) != waiters().at(WaiterIndex(w)).owed as Int { return 7 }
+        w = w + 1
+    }
+    if turns != queued { return 3 }
+    let (keyed, free) = attachment_book_counts()
+    if keyed != live { return 4 }
+    if free != cap - live { return 5 }
+    if listed != live { return 6 }
+    0
+}
+
+/// How many attachments of `w` are owed a thread, or -1 when one of them is not
+/// on the ready list.
+func owed_on(w: Int, cap: Int) -> Int {
+    var n: Int = 0
+    var i: Int = 0
+    while i < cap {
+        borrow var att = attachments().at(AttachmentIndex(i)) {
+            if att.owed {
+                if not att.queued { return -1 }
+                if att.waiter == w { n = n + 1 }
+            }
+        }
+        i = i + 1
+    }
+    n
+}
+
+/// The length of the list `head` begins, of Timers' attachments or of the rest,
+/// or -1 when it is no list of `w`'s.
+func walk_attached(w: Int, head: Int32, timed: Bool, cap: Int) -> Int {
+    var n: Int = 0
+    var prev: Int32 = 0
+    var cur = head
+    while cur != 0 {
+        if n == cap { return -1 }
+        borrow var att = attachments().at(linked(cur)) {
+            let of_timer = match att.kind {
+                case Timer -> true,
+                case _ -> false,
+            }
+            let held = match att.state {
+                case Live -> true,
+                case Free -> false,
+            }
+            if not held || att.waiter != w || att.prev != prev || of_timer != timed {
+                return -1
+            }
+            prev = cur
+            cur = att.link
+        }
+        n = n + 1
+    }
+    n
+}
+
+/// The length of the ready list `first` to `last`, or -1 when it is not `w`'s.
+func walk_turns(w: Int, first: Int32, last: Int32, cap: Int) -> Int {
+    var n: Int = 0
+    var prev: Int32 = 0
+    var cur = first
+    while cur != 0 {
+        if n == cap { return -1 }
+        borrow var att = attachments().at(linked(cur)) {
+            let held = match att.state {
+                case Live -> true,
+                case Free -> false,
+            }
+            if not held || att.waiter != w || att.turn_prev != prev || not att.queued {
+                return -1
+            }
+            prev = cur
+            cur = att.turn
+        }
+        n = n + 1
+    }
+    if prev != last { return -1 }
+    n
 }

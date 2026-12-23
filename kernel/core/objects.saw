@@ -508,7 +508,9 @@ public(package) func lookup_handle(p: ProcessIndex, h: UInt) -> HandleEntry {
 ///
 /// The lowest free index wins, so a released slot is the one the next mint
 /// reuses. The word carries the slot's surviving generation, so the reuse is
-/// visible in the word and the old word is stale rather than aliasing.
+/// visible in the word and the old word is stale rather than aliasing. The walk
+/// starts at the body's `free_from`, below which no entry is free, so the
+/// handles a process keeps cost its later mints nothing.
 ///
 /// The handle row is charged here, policy before the table: a process at its
 /// handle budget is refused before the table is walked, matching the check
@@ -522,7 +524,7 @@ public(package) func mint_handle(p: ProcessIndex, kind: ObjType, rights: UInt32,
         return NO_HANDLE
     }
     let b = body_of(p)
-    var h = HandleIndex(0)
+    var h = processes().at(b).free_from
     // The word of the entry the body's own part bound, if it did: the count a
     // Waiter keeps is updated after the window closes, since it can stop the
     // machine.
@@ -536,6 +538,7 @@ public(package) func mint_handle(p: ProcessIndex, kind: ObjType, rights: UInt32,
                                                   rights: rights,
                                                   target: target,
                                                   gen: entry.gen)
+                    body.free_from = HandleIndex(h + 1)
                     quota_charge(p, QuotaKind.Handle)
                     bound_word = handle_word(h, entry.gen)
                     break
@@ -561,6 +564,7 @@ public(package) func mint_handle(p: ProcessIndex, kind: ObjType, rights: UInt32,
             case Unbound -> {
                 set_entry(b, h, HandleEntry(obj_type: kind, rights: rights,
                                             target: target, gen: entry.gen))
+                processes().at(b).free_from = HandleIndex(h + 1)
                 quota_charge(p, QuotaKind.Handle)
                 match kind {
                     case Waiter -> { waiter_entry_kept(p, rights, target, true) },
@@ -648,9 +652,10 @@ public(package) func table_room(p: ProcessIndex, n: Int) -> Bool {
     let b = body_of(p)
     let len = table_len(b)
     var free: Int = 0
-    var h = HandleIndex(0)
-    // The count stops at `n`: a table with `n` free slots is answered at the
-    // `n`th, not after a walk of every entry.
+    var h = processes().at(b).free_from
+    // The count begins at the first entry that can be free, as the mints do,
+    // and stops at `n`: a table with `n` free slots is answered at the `n`th,
+    // not after a walk of every entry.
     while h < len {
         match entry_at(b, h).obj_type {
             case Unbound -> {
@@ -695,6 +700,11 @@ public(package) func unbind_handle(p: ProcessIndex, index: HandleIndex) {
     let next = (entry.gen + 1) % HANDLE_GENERATION_MODULUS
     set_entry(b, index, HandleEntry(obj_type: ObjType.Unbound, rights: 0,
                                     target: 0, gen: next))
+    borrow var body = processes().at(b) {
+        if index < body.free_from {
+            body.free_from = index
+        }
+    }
     // Credited at the one place a binding is destroyed, so the entry count and
     // the quota count are the same fact.
     quota_credit(p, QuotaKind.Handle)
@@ -2741,21 +2751,28 @@ public(package) enum WaiterState: UInt8 {
 
 /// One Waiter (spec §2.2): the generic wait aggregator.
 ///
-/// Two lists and nothing else. `attached` is the subscription set (§2.2 has no
-/// one-shot mode at the Waiter level; one-shot is a property of the attachment,
+/// `attached` and `timers` are the subscription set (§2.2 has no one-shot mode
+/// at the Waiter level; one-shot is a property of the attachment,
 /// `Attachment.oneshot`, and a kind whose delivery consumes ends its attachment
-/// at delivery too). `blocked` is the threads parked in `Wait`, which §2.2
-/// allows to be several. Readiness is not a third list: it is derived by
-/// scanning `attached` for something ready, which is the level-triggered
-/// semantics implemented rather than maintained beside it.
+/// at delivery too), the Timers apart because a wait asks each of them about
+/// the clock. The ready list, `turn_first` to `turn_last`, is the attachments
+/// of either that became ready, in the order they are delivered
+/// (`kcore.waitables`' ready-list banner). `blocked` is the threads parked in
+/// `Wait`, which §2.2 allows to be several.
 public(package) struct WaiterSlot {
     state: WaiterState,
     /// The process that created this Waiter and is charged for it, or
     /// `NO_PROCESS` once it is invalid. Test for that before using it as an
     /// index.
     process: Int,
-    /// Head of the attachment list (attachment slot + 1).
-    attached: Int,
+    /// Head of the list of attachments that watch anything but a Timer, and of
+    /// those that watch one (each an attachment slot + 1).
+    attached: Int32,
+    timers: Int32,
+    /// The first and the last of the ready list (each an attachment slot + 1),
+    /// both 0 when it is empty.
+    turn_first: Int32,
+    turn_last: Int32,
     /// Head of the list of threads parked in `Wait` (thread slot + 1).
     ///
     /// When this Waiter's last reference goes, or its owner dies, every thread
@@ -2774,6 +2791,10 @@ public(package) struct WaiterSlot {
     /// attachment from it. Kept by `mint_handle` and `unbind_handle`, where
     /// every entry is bound and unbound.
     keep_refs: UInt16,
+    /// How many attachments of the ready list are `Attachment.owed`: their
+    /// level rose, and no thread has been offered it since. While it is not
+    /// zero no thread stays parked (`kcore.waitables`' `wakes_owed`).
+    owed: Int32,
 }
 
 /// The Waiter table: the slab, reached only by a `WaiterIndex`,
@@ -2810,7 +2831,9 @@ extension WaiterTable {
 
 unsafe static var WAITERS: WaiterTable = WaiterTable(slab: Slab<WaiterSlot, MAX_WAITERS>(
     inline: [WaiterSlot(state: WaiterState.Free, process: 0, attached: 0,
-                        blocked: 0, refs: 0, keep_refs: 0); MAX_WAITERS],
+                        timers: 0, turn_first: 0, turn_last: 0,
+                        blocked: 0, refs: 0, keep_refs: 0,
+                        owed: 0); MAX_WAITERS],
     ext_base: [0; MAX_SLAB_EXTENTS],
     ext_slots: [0; MAX_SLAB_EXTENTS],
     ext_side: [0; MAX_SLAB_EXTENTS],
@@ -3199,7 +3222,7 @@ public(package) func alloc_exchange(c: PipeIndex) -> ExchangeIndex {
 /// Readiness must reserve nothing, because a level that took a slot to answer
 /// would hand it to whoever asked instead of to whoever posts. The same bounded
 /// walk with no side effect is §2.2's level-triggering implemented rather than
-/// maintained, as in `waiter_ready_attachment`.
+/// maintained: the level is read off the ring, not kept beside it.
 public(package) func pipe_has_room(c: PipeIndex) -> Bool {
     var i: Int = 0
     while i < PIPE_INFLIGHT {
