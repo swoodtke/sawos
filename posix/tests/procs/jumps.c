@@ -15,6 +15,17 @@
  *                   the pipe's server has had it, and jumps
  *   jump-poll       a `poll`, which holds nothing of the kernel's as the
  *                   handler runs
+ *   jump-again      a jump out of a `read`, after which a signal's handler runs
+ *                   at the end of a call as before
+ *   jump-status     a `waitpid` that is answered as the signal comes: the status
+ *                   is in the program's memory when the handler jumps
+ *   jump-readv, jump-writev, jump-polls, jump-dir, jump-spawn
+ *                   more jumps than the backend's heap would hold if each left
+ *                   what the call works with there, and then the call again
+ *   jump-refused    no jump: a program that does nothing but make a call that is
+ *                   refused, or that has nothing to do, still runs a handler
+ *   jump-sleep      a sleep that a signal ends: the time left is written before
+ *                   the handler runs, whether it takes long or jumps
  *   jump-storm      no jump: a `read` that a restarting timer ends again and
  *                   again, the data coming late, is made again each time and
  *                   gets each byte once
@@ -33,8 +44,13 @@
 #include <spawn.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 extern char **environ;
@@ -46,6 +62,12 @@ int jumps_main(const char *mode);
 long handles_now(void);
 void count_requests(void);
 long requests_made(void);
+
+/* Also there: at the next signal that ends a call already with its server, the
+ * byte `go` is written, and nothing more happens until the end of the child
+ * `kid` has been given to the wait. `met` counts the times. */
+void meet_at_wake(long go, long done, long kid);
+long met(void);
 
 #define ROUNDS 6
 #define SMALL 256
@@ -320,7 +342,269 @@ static void answered(void)
 	check(held == ROUNDS, "a byte written in the handler that jumps is the next read's");
 }
 
+static volatile sig_atomic_t raised;
+
+static void on_raised(int sig)
+{
+	(void)sig;
+	raised++;
+}
+
+static void again(void)
+{
+	volatile int round, held = 0;
+
+	pipe(fds);
+	install(on_jump, 0);
+	signal(SIGUSR1, on_raised);
+	for (round = 0; round < ROUNDS; round++) {
+		if (sigsetjmp(back, 1) == 0) {
+			timer(3000);
+			held_read(fds[0], SMALL);
+		}
+		quiet();
+		raise(SIGUSR1);
+		held += raised == round + 1;
+	}
+	check(held == ROUNDS, "after a jump out of a read a raised signal's handler runs at once");
+}
+
+static void statuses(void)
+{
+	char *av[3] = { "/bin/procs", "sig-late-ender", 0 };
+	posix_spawn_file_actions_t fa;
+	static volatile int ended;
+	volatile int round, held = 0;
+	long before;
+	pid_t kid;
+	int st;
+
+	pipe(fds);
+	install(on_jump, 0);
+	posix_spawn_file_actions_init(&fa);
+	posix_spawn_file_actions_adddup2(&fa, fds[0], 0);
+	for (round = 0; round < ROUNDS; round++) {
+		posix_spawn(&kid, av[0], &fa, 0, av, environ);
+		ended = -1;
+		before = met();
+		meet_at_wake(fds[1], 0, kid);
+		/* A signal before the wait is with its server ends it with nothing
+		 * asked. */
+		while (met() == before) {
+			if (sigsetjmp(back, 1) == 0) {
+				timer(2000);
+				in_call = 1;
+				for (;;)
+					waitpid(kid, (int *)&ended, 0);
+			}
+			quiet();
+		}
+		held += WIFEXITED(ended) && WEXITSTATUS(ended) == 9 && waitpid(kid, &st, 0) == -1 && errno == ECHILD;
+	}
+	check(held == ROUNDS, "a wait that was answered and jumped out of has left the status");
+}
+
+enum call { READV, WRITEV, POLLS, DIR_READ, SPAWN };
+
+#define VECTORS 1000
+#define NAMES 9
+#define ACTIONS 40
+
+static struct iovec vectors[VECTORS];
+static char cells[VECTORS];
+static struct pollfd polls[60];
+static int dir_fd;
+static posix_spawn_file_actions_t closes;
+
+static void prepare(enum call call)
+{
+	char name[120];
+	size_t i;
+
+	pipe(fds);
+	for (i = 0; i < VECTORS; i++)
+		vectors[i] = (struct iovec){ cells + i, 1 };
+	for (i = 0; i < sizeof polls / sizeof polls[0]; i++)
+		polls[i] = (struct pollfd){ i ? -1 : fds[0], POLLIN, 0 };
+	if (call == WRITEV)
+		fcntl(fds[1], F_SETFL, O_NONBLOCK);
+	if (call == DIR_READ) {
+		mkdir("/tmp/names", 0755);
+		for (i = 0; i < NAMES; i++) {
+			snprintf(name, sizeof name, "/tmp/names/%0100d", (int)i);
+			close(open(name, O_CREAT | O_WRONLY, 0644));
+		}
+		dir_fd = open("/tmp/names", O_RDONLY | O_DIRECTORY);
+	}
+	posix_spawn_file_actions_init(&closes);
+	for (i = 0; i < ACTIONS; i++)
+		posix_spawn_file_actions_addclose(&closes, 50);
+}
+
+/* One call, and whether it did what it does when nothing is wrong. */
+static int called(enum call call)
+{
+	static char listing[8192];
+	char *av[2] = { "/bin/none", 0 };
+	ssize_t n;
+	pid_t kid;
+
+	switch (call) {
+	case READV:
+		return readv(fds[0], vectors, VECTORS) == -1 && errno == EINTR;
+	case WRITEV:
+		n = writev(fds[1], vectors, VECTORS);
+		return n > 0 || (n == -1 && errno == EAGAIN);
+	case POLLS:
+		return poll(polls, sizeof polls / sizeof polls[0], -1) == -1 && errno == EINTR;
+	case DIR_READ:
+		lseek(dir_fd, 0, SEEK_SET);
+		return syscall(SYS_getdents64, dir_fd, listing, sizeof listing) > 0;
+	default:
+		return posix_spawn(&kid, av[0], &closes, 0, av, environ) == ENOENT;
+	}
+}
+
+/* The call with something to do. */
+static int works(enum call call)
+{
+	char *av[4] = { "/bin/procs", "child-exit", "3", 0 };
+	char drain[VECTORS];
+	ssize_t n, got;
+	pid_t kid;
+	int st;
+
+	switch (call) {
+	case READV:
+		/* A pipe's `readv` may answer fewer bytes than there are. */
+		write(fds[1], "abcde", 5);
+		for (n = 0; n < 5 && (got = readv(fds[0], vectors + n, VECTORS - n)) > 0; n += got)
+			;
+		return n == 5 && !memcmp(cells, "abcde", 5);
+	case WRITEV:
+		while (read(fds[0], drain, sizeof drain) == sizeof drain && poll(polls, 1, 0) == 1)
+			;
+		return writev(fds[1], vectors, VECTORS) == VECTORS;
+	case POLLS:
+		write(fds[1], "a", 1);
+		return poll(polls, sizeof polls / sizeof polls[0], -1) == 1 && polls[0].revents == POLLIN;
+	case DIR_READ:
+		return called(call);
+	default:
+		return posix_spawn(&kid, av[0], &closes, 0, av, environ) == 0 && waitpid(kid, &st, 0) == kid
+			&& WIFEXITED(st) && WEXITSTATUS(st) == 3;
+	}
+}
+
+static void many_jumps(enum call call, int times)
+{
+	volatile int jumps = 0, failed = 0;
+
+	prepare(call);
+	install(on_jump, 0);
+	while (jumps < times && !failed) {
+		if (sigsetjmp(back, 1) == 0) {
+			timer(200);
+			in_call = 1;
+			while (called(call))
+				;
+			failed = 1;
+		} else {
+			jumps++;
+		}
+		quiet();
+	}
+	if (failed) {
+		char line[100];
+
+		snprintf(line, sizeof line, "jumps: after %d jumps: %s\n", (int)jumps, strerror(errno));
+		write(1, line, strlen(line));
+	}
+	check(!failed, "the call was jumped out of again and again");
+	check(works(call), "and works");
+}
+
+static void on_run(int sig)
+{
+	(void)sig;
+	fires++;
+}
+
+/* Nothing but the call is made until the handler has run. */
+static void refused(void)
+{
+	static const struct timespec none = { 0, 0 };
+	char c;
+
+	install(on_run, 0);
+	timer(1000);
+	for (fires = 0; !fires;)
+		mremap(cells, 4096, 8192, 0);
+	check(1, "a handler runs at the end of an mremap");
+	for (fires = 0; !fires;)
+		read(0, &c, (size_t)-1);
+	check(1, "of a read whose count is refused");
+	for (fires = 0; !fires;)
+		nanosleep(&none, 0);
+	check(1, "and of a sleep of nothing");
+	timer(0);
+}
+
 static volatile sig_atomic_t stay;
+
+#define SLEEP_NS 400000000LL
+#define HANDLER_NS 60000000LL
+
+static struct timespec left;
+static volatile long long signal_at;
+
+static long long now_ns(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return t.tv_sec * 1000000000LL + t.tv_nsec;
+}
+
+static void on_sleep(int sig)
+{
+	(void)sig;
+	if (!in_call)
+		return;
+	in_call = 0;
+	signal_at = now_ns();
+	if (!stay)
+		siglongjmp(back, 1);
+	while (now_ns() - signal_at < HANDLER_NS)
+		;
+}
+
+/* What was left as the handler began is the least the sleep may say: it was
+ * worked out before then, and a slow host only makes it more. */
+static void slept(void)
+{
+	const struct timespec whole = { 0, SLEEP_NS };
+	volatile int round, written = 0, enough = 0;
+	volatile long long from;
+
+	install(on_sleep, 0);
+	for (round = 0; round < ROUNDS; round++) {
+		stay = round & 1;
+		left.tv_sec = -1;
+		left.tv_nsec = 0;
+		if (sigsetjmp(back, 1) == 0) {
+			timer(10000);
+			from = now_ns();
+			in_call = 1;
+			nanosleep(&whole, &left);
+		}
+		quiet();
+		written += left.tv_sec == 0;
+		enough += left.tv_sec * 1000000000LL + left.tv_nsec >= SLEEP_NS - (signal_at - from);
+	}
+	check(written == ROUNDS, "a sleep a signal ends has written the time left as the handler runs");
+	check(enough == ROUNDS, "and the handler's time is not slept");
+}
 static volatile long held_in_handler;
 
 static void on_poll(int sig)
@@ -427,6 +711,24 @@ int jumps_main(const char *mode)
 		answered();
 	else if (strcmp(mode, "jump-poll") == 0)
 		polled();
+	else if (strcmp(mode, "jump-again") == 0)
+		again();
+	else if (strcmp(mode, "jump-status") == 0)
+		statuses();
+	else if (strcmp(mode, "jump-readv") == 0)
+		many_jumps(READV, 20);
+	else if (strcmp(mode, "jump-writev") == 0)
+		many_jumps(WRITEV, 20);
+	else if (strcmp(mode, "jump-polls") == 0)
+		many_jumps(POLLS, 200);
+	else if (strcmp(mode, "jump-dir") == 0)
+		many_jumps(DIR_READ, 200);
+	else if (strcmp(mode, "jump-spawn") == 0)
+		many_jumps(SPAWN, 100);
+	else if (strcmp(mode, "jump-refused") == 0)
+		refused();
+	else if (strcmp(mode, "jump-sleep") == 0)
+		slept();
 	else if (strcmp(mode, "jump-storm") == 0)
 		stormed();
 	else

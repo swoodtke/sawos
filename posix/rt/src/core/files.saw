@@ -30,7 +30,7 @@
 import nsproto.{AREA_BYTES, AREAS, DirRead, FileKind, Frame, NAME_MAX, NsErr, NsStat, PIECE_BYTES, Reply,
                 Request}
 import procproto.{FdKind}
-import sosposix.cabi.views.{CBytes, CBytesMut, Fd, Path}
+import sosposix.cabi.views.{CBytes, CBytesMut, Fd, IoVecs, Path}
 import sosposix.core.errno.{Errno}
 import sosposix.core.io.{NAMESPACE, NO_ADOPT, begin_transfer, clear_lends, end_transfer,
                          is_transfer, lend_read, lend_write, moved, partial, piece_req, transact, transact_in}
@@ -299,29 +299,18 @@ func read_loop(entry: FdEntry, buf: CBytesMut, regular: Bool, transfer: Bool, ex
     return done
 }
 
-/// The bytes of all the buffers.
-func total_of(bufs: &Vector<CBytesMut>) -> Int {
-    var total = 0
-    var i = 0
-    while i < bufs.len() {
-        total = total + bufs[i].len
-        i = i + 1
-    }
-    total
-}
-
 /// Read into the buffers `bufs` in order from `fd`, as `read` does one: a
 /// request fills up to `AREAS` ranges of at most `AREA_BYTES`.
-public func read_vec(fd: Fd, bufs: &Vector<CBytesMut>) -> Result<Int, Errno> {
+public func read_vec(fd: Fd, bufs: &IoVecs) -> Result<Int, Errno> {
     finish(read_vec_checked(fd, &bufs))
 }
 
-func read_vec_checked(fd: Fd, bufs: &Vector<CBytesMut>) -> Result<Int, Errno> {
+func read_vec_checked(fd: Fd, bufs: &IoVecs) -> Result<Int, Errno> {
     let entry = try open_entry(fd)
     if entry.kind == (FdKind.Directory as UInt8) {
         return Errno.EISDIR
     }
-    let total = total_of(&bufs)
+    let total = bufs.total
     if total == 0 {
         return 0
     }
@@ -335,7 +324,7 @@ func read_vec_checked(fd: Fd, bufs: &Vector<CBytesMut>) -> Result<Int, Errno> {
 
 /// The requests of a read into the buffers, each a piece of the open transfer
 /// when `transfer`.
-func read_pieces(conn: Int, bufs: &Vector<CBytesMut>, regular: Bool,
+func read_pieces(conn: Int, bufs: &IoVecs, regular: Bool,
                  transfer: Bool) -> Result<Int, Errno> {
     var done = 0
     var vector = 0
@@ -345,8 +334,11 @@ func read_pieces(conn: Int, bufs: &Vector<CBytesMut>, regular: Bool,
         var slot = 0
         var asked = 0
         while slot < AREAS && vector < bufs.len() {
-            let left = bufs[vector].len - offset
-            if left == 0 {
+            let one = try bufs.get(vector) catch {
+                return partial(done, error)
+            }
+            let left = one.len - offset
+            if left <= 0 {
                 vector = vector + 1
                 offset = 0
                 continue
@@ -355,7 +347,7 @@ func read_pieces(conn: Int, bufs: &Vector<CBytesMut>, regular: Bool,
             if span > AREA_BYTES {
                 span = AREA_BYTES
             }
-            lend_write(slot, bufs[vector].addr + UInt.from(truncating: offset), span)
+            lend_write(slot, one.at(offset), span)
             slot = slot + 1
             asked = asked + span
             offset = offset + span

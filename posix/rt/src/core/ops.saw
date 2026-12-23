@@ -1,13 +1,17 @@
 //! The core's operations, as far as they are written, and the epilogue every
 //! one of them returns through.
 //!
-//! An operation answers `Result<T, Errno>` and ends in `finish`. A front end
-//! converts its arguments, calls one operation and converts the answer; it
-//! never runs anything of the process's POSIX behaviour in its own epilogue.
+//! An operation answers `Result<T, Errno>` and ends in `finish`, which runs the
+//! handlers of the signals that are pending. A front end converts its
+//! arguments, calls one operation and converts the answer, and it does so inside
+//! `in_call`: a handler may jump, and then nothing after the operation happens,
+//! so handlers wait until the answer is in the program's memory and the front
+//! end holds nothing. Every way out of a front end is a way out of `in_call`, a
+//! refusal it makes before it calls an operation among them.
 
 import sosposix.core.errno.{Errno}
 import sosposix.core.port.{port}
-import sosposix.core.sigstate.{sweep, take_handled}
+import sosposix.core.sigstate.{deliver_within, enter_call, leave_call, sweep, take_handled}
 import sosposix.core.state.{pid}
 
 /// The bits of an exit status that reach the parent: `exit(258)` is 2.
@@ -15,11 +19,28 @@ import sosposix.core.state.{pid}
 /// process's own never collides with one a signal made.
 public static EXIT_MASK: UInt = 0xFF
 
+/// Make a front end's call, `body`, from its arguments to its answer, and then
+/// deliver what is pending, once. Every entry of a front end is one of these.
+/// Inside it `finish` delivers nothing, and handlers that run in the middle of
+/// an operation that may be made again run outside it (`woken`). A call made
+/// inside another is part of it.
+///
+/// What `body` holds across a request that a wake can end is lost when a handler
+/// jumps, so it is nothing of the heap, no lock and nothing half made at a
+/// server.
+public func in_call<T>(body: () sync -> T) unsafe -> T {
+    let outermost = enter_call()
+    let answer = body()
+    leave_call(outermost)
+    answer
+}
+
 /// The epilogue of every core operation: what runs before an operation
 /// returns, and then the answer. It runs the handler of every caught signal
 /// that is pending and not blocked, and the default action of any other
 /// signal that is (`sigstate.sweep`), which is one atomic load when nothing
-/// is pending. A call that a wake ended runs them through `woken` first.
+/// is pending; in a front end's call it leaves them to the call's end. A call
+/// that is made again after its handlers runs them through `woken` first.
 public func finish<T>(result: Result<T, Errno>) unsafe -> Result<T, Errno> {
     sweep()
     result
@@ -47,7 +68,7 @@ extension Woke: Equatable {}
 public func woken() -> Woke {
     // Handlers that ran before this wake are not its.
     let _ = take_handled()
-    sweep()
+    deliver_within()
     let seen = take_handled()
     if seen.ran == 0 {
         return Woke.Spurious

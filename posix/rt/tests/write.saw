@@ -11,7 +11,7 @@ import nsproto.{Frame, NsErr, Reply, Request}
 import pipeserve.core.{PipeCore}
 import pipeserve.harness.{check, count_of, counting_is, make_pipe, send_read, serve, Ends}
 import pipeserve.ring.{Store}
-import sosposix.cabi.views.{CBytes, Fd}
+import sosposix.cabi.views.{CBytes, Fd, IoVecs, iovecs}
 import sosposix.core.errno.{Errno}
 import sosposix.core.io.{CALL_FAILED, CALL_OK, CALL_PEER_CLOSED, IoCall, write, write_vec}
 import sosposix.core.port.{Port, install}
@@ -46,6 +46,19 @@ unsafe static var OVER_AT: Int = -1
 unsafe static var OVER: Frame = Frame(len: 0, bytes: [0; 128])
 /// The only fd the test has open: a call on any other is as a closed fd's.
 static OPEN_FD: Int = 3
+
+/// The vectors of `list`, at most eight, as an `iovec` array has them.
+unsafe static var IOV: [Int; 16] = [0; 16]
+
+func iov(list: &Vector<CBytes>) unsafe -> IoVecs {
+    var i = 0
+    while i < list.len() {
+        IOV[2 * i] = Int.from(truncating: list[i].addr)
+        IOV[2 * i + 1] = list[i].len
+        i = i + 1
+    }
+    try! iovecs(Int.from(truncating: ((&var IOV[0]) as UnsafePointer<Int>) as UInt), list.len())
+}
 
 func fake_exit(_code: UInt) sync {}
 
@@ -410,7 +423,7 @@ func gathered() unsafe {
     try! bufs.push(view(&c, 0, 1024))
     try! bufs.push(view(&a, 0, 1024))
     try! bufs.push(view(&b, 0, 1024))
-    check(count_of_result(write_vec(Fd(number: 3), &bufs)) == 3072, "3 KiB of three vectors")
+    check(count_of_result(write_vec(Fd(number: 3), &iov(&bufs))) == 3072, "3 KiB of three vectors")
     check(SEEN_N == 1 && lent_as(0, 3072, 3072, 0), "one request of one area")
     var want = Vector<UInt8>()
     append(&var want, &c, 0, 1024)
@@ -432,7 +445,7 @@ func lent_in_pieces() unsafe {
     var bufs = Vector<CBytes>()
     try! bufs.push(view(&small, 0, 1024))
     try! bufs.push(view(&big, 0, 6144))
-    check(count_of_result(write_vec(Fd(number: 3), &bufs)) == 7168, "7 KiB of two vectors")
+    check(count_of_result(write_vec(Fd(number: 3), &iov(&bufs))) == 7168, "7 KiB of two vectors")
     check(SEEN_N == 2, "two requests")
     check(lent_as(0, 5120, 1024, 4096), "the small vector, then the big one's first piece")
     check(lent_as(1, 2048, 2048, 0), "then its second")
@@ -456,7 +469,7 @@ func boundary() unsafe {
     var exact = Vector<CBytes>()
     try! exact.push(view(&a, 0, 2048))
     try! exact.push(view(&b, 0, 2048))
-    check(count_of_result(write_vec(Fd(number: 3), &exact)) == 4096, "PIPE_BUF bytes")
+    check(count_of_result(write_vec(Fd(number: 3), &iov(&exact))) == 4096, "PIPE_BUF bytes")
     check(SEEN_N == 1 && lent_as(0, 4096, 4096, 0), "gathered into one area")
     var want = Vector<UInt8>()
     append(&var want, &a, 0, 2048)
@@ -467,7 +480,7 @@ func boundary() unsafe {
     var over = Vector<CBytes>()
     try! over.push(view(&a, 0, 2048))
     try! over.push(view(&b, 0, 2049))
-    check(count_of_result(write_vec(Fd(number: 3), &over)) == 4097, "PIPE_BUF + 1 bytes")
+    check(count_of_result(write_vec(Fd(number: 3), &iov(&over))) == 4097, "PIPE_BUF + 1 bytes")
     check(SEEN_N == 1 && lent_as(0, 4097, 2048, 2049), "lent as two areas")
     var want2 = Vector<UInt8>()
     append(&var want2, &a, 0, 2048)
@@ -503,14 +516,14 @@ func counts() {
     check(failed(write(Fd(number: 3), view(&data, 0, 200)), Errno.EIO), "only the top bit")
     restart()
     answer_count(0, 6145)
-    check(failed(write_vec(Fd(number: 3), &two), Errno.EIO), "pieces, one past")
+    check(failed(write_vec(Fd(number: 3), &iov(&two)), Errno.EIO), "pieces, one past")
     restart()
     answer_count(0, 0xFFFF_FFFF_FFFF_FFFF)
-    check(failed(write_vec(Fd(number: 3), &two), Errno.EIO), "pieces, top bit")
+    check(failed(write_vec(Fd(number: 3), &iov(&two)), Errno.EIO), "pieces, top bit")
     restart()
     // The count asked is fine.
     answer_count(0, 6144)
-    check(count_of_result(write_vec(Fd(number: 3), &two)) == 12_288, "the count asked")
+    check(count_of_result(write_vec(Fd(number: 3), &iov(&two))) == 12_288, "the count asked")
     check(net.violations == 0, "no area op outside what was lent")
 }
 
@@ -550,18 +563,18 @@ func after_progress_pieces() unsafe {
     try! two.push(view(&data, 0, 6144))
     restart()
     answer_count(0, 100)
-    check(count_of_result(write_vec(Fd(number: 3), &two)) == 100, "a short first piece request")
+    check(count_of_result(write_vec(Fd(number: 3), &iov(&two))) == 100, "a short first piece request")
     check(SEEN_N == 1, "ends the loop")
     restart()
     answer_count(1, 7)
-    check(count_of_result(write_vec(Fd(number: 3), &two)) == 6151, "a short second")
+    check(count_of_result(write_vec(Fd(number: 3), &iov(&two))) == 6151, "a short second")
     check(SEEN_N == 2, "ends it there")
     restart()
     answer_status(1, NsErr.EPIPE)
-    check(count_of_result(write_vec(Fd(number: 3), &two)) == 6144, "a failed second")
+    check(count_of_result(write_vec(Fd(number: 3), &iov(&two))) == 6144, "a failed second")
     restart()
     answer_status(0, NsErr.EPIPE)
-    check(failed(write_vec(Fd(number: 3), &two), Errno.EPIPE), "a failed first")
+    check(failed(write_vec(Fd(number: 3), &iov(&two)), Errno.EPIPE), "a failed first")
     check(net.violations == 0, "no area op outside what was lent")
     check(ends.read >= 0, "the pipe is whole")
 }
@@ -612,7 +625,7 @@ func errors() unsafe {
     check(failed(write(Fd(number: 100_000), view(&data, 0, 10)), Errno.EBADF), "an fd past the table")
     check(SEEN_N == 0, "none sent a request")
     let none = Vector<CBytes>()
-    check(failed(write_vec(Fd(number: 9), &none), Errno.EBADF), "writev of an fd not open")
+    check(failed(write_vec(Fd(number: 9), &iov(&none)), Errno.EBADF), "writev of an fd not open")
 
     FORCE = CALL_PEER_CLOSED
     check(failed(write(Fd(number: 3), view(&data, 0, 10)), Errno.EIO), "a server that is gone")
@@ -626,7 +639,7 @@ func errors() unsafe {
     check(failed(write(Fd(number: 3), view(&data, 0, 100)), Errno.EPIPE), "no reader, by area")
     var one = Vector<CBytes>()
     try! one.push(view(&data, 0, 100))
-    check(failed(write_vec(Fd(number: 3), &one), Errno.EPIPE), "no reader, by writev")
+    check(failed(write_vec(Fd(number: 3), &iov(&one)), Errno.EPIPE), "no reader, by writev")
 }
 
 /// A boot set that has an inlet under every tag.

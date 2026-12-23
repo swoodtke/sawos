@@ -3,7 +3,7 @@
 import nsproto.{FileKind}
 import procproto.{FD_ROOM}
 import procproto.{ARG_MAX}
-import sosposix.cabi.views.{CBytes, bytes, bytes_mut, cstrings, fd, iovecs, iovecs_mut, path}
+import sosposix.cabi.views.{CBytes, bytes, bytes_mut, cstrings, fd, iovecs, path}
 import sosposix.core.errno.{Errno}
 import sosposix.core.files.{Stat, open_at, read, read_at, read_dir, read_vec, seek, set_status_flags,
                             stat_at, stat_fd, write_at}
@@ -21,7 +21,8 @@ import sosposix.core.ops.{exit, thread_id, random_fill}
 import sosposix.core.pipes.{make_pipe}
 import sosposix.core.procs.{kill, wait}
 import sosposix.core.sigops.{tkill}
-import sosposix.core.poll.{PollItem, poll}
+import sosposix.core.sigstate.{enter_call, leave_call}
+import sosposix.core.poll.{poll}
 import sosposix.core.spawn.{exec}
 import sosposix.core.start.{AUX_BYTES}
 import sosposix.core.table.{close, dup, dup_from, dup_to, fd_cloexec, set_fd_cloexec, status_flags}
@@ -39,6 +40,7 @@ import sosposix.linux.numbers.{AT_EACCESS, AT_EMPTY_PATH, AT_NO_AUTOMOUNT, AT_RE
                                PIPE_FLAGS, POLLFD_BYTES, RUSAGE_BYTES, SLEEP_SEC_LIMIT, clock_of, dir_of, id_of, ioctl_shape,
                                mode_of, only, open_flags_of, owner_of, protection_of, resource_of,
                                status_flags_of, status_word, whence_of}
+import sosposix.linux.pollfds.{PollFds}
 import sosposix.linux.ret.{ret, ret_void, ret_errno}
 import sosposix.linux.signals.{clock_nanosleep, getitimer, rt_sigaction, rt_sigprocmask, setitimer}
 import sosposix.linux.spawn as _
@@ -142,10 +144,19 @@ public static ARMS: [LinuxSyscall; 90] = [LinuxSyscall.SetTidAddress,
 /// its six argument words. It converts the words, calls one core operation and
 /// converts the answer: the value, or a negated errno by Linux's numbers, as
 /// the kernel ABI musl was written against does. A number with no arm is
-/// `-ENOSYS`.
+/// `-ENOSYS`. A handler of a signal that is pending runs at its end, whichever
+/// way it answers.
 @export("__sos_syscall")
 public func sos_syscall(n: Int, a: Int, b: Int, c: Int, d: Int, e: Int,
                         f: Int) -> Int {
+    // `ops.in_call`, written out: every call of a program passes here.
+    let outermost = enter_call()
+    let answer = decode(n, a, b, c, d, e, f)
+    leave_call(outermost)
+    answer
+}
+
+func decode(n: Int, a: Int, b: Int, c: Int, d: Int, e: Int, f: Int) -> Int {
     guard let call = LinuxSyscall.from(raw: n) else {
         return ret_errno(Errno.ENOSYS)
     }
@@ -162,7 +173,7 @@ public func sos_syscall(n: Int, a: Int, b: Int, c: Int, d: Int, e: Int,
             ret(write_vec(fd(a), &bufs))
         },
         case Readv -> {
-            let bufs = try iovecs_mut(b, c) catch { return ret_errno(error) }
+            let bufs = try iovecs(b, c) catch { return ret_errno(error) }
             ret(read_vec(fd(a), &bufs))
         },
         case Getuid -> ret(getuid()),
@@ -427,14 +438,13 @@ func pipe2(fds_at: Int, flags_word: Int) -> Int {
 }
 
 /// `ppoll(fds, nfds, timeout, sigmask, sigsetsize)`: the `pollfd`s read, the
-/// core's poll, the `revents` written back. No `timeout` waits without limit.
+/// core's poll, which stores each `revents`. No `timeout` waits without limit.
 /// A signal mask would have to be applied for the wait alone, which the core
 /// does not do: `ENOSYS`.
 func ppoll(fds_at: Int, count: Int, timeout_at: Int, mask_at: Int, _mask_size: Int) -> Int {
     if mask_at != 0 { return ret_errno(Errno.ENOSYS) }
     if count < 0 || count > FD_ROOM { return ret_errno(Errno.EINVAL) }
     let fds = try bytes_mut(fds_at, count * POLLFD_BYTES) catch { return ret_errno(error) }
-    let fds_in = CBytes(addr: fds.addr, len: fds.len)
     var timeout = 0 - 1
     if timeout_at != 0 {
         let pair = try bytes(timeout_at, TIMESPEC.size) catch { return ret_errno(error) }
@@ -447,24 +457,8 @@ func ppoll(fds_at: Int, count: Int, timeout_at: Int, mask_at: Int, _mask_size: I
             timeout = Int.from(truncating: when.sec) * 1_000_000_000 + Int.from(truncating: when.nsec)
         }
     }
-    var items = Vector<PollItem>()
-    var i = 0
-    while i < count {
-        let at = i * POLLFD_BYTES
-        let number = Int32.from(truncating: fds_in.load(at, 4)) as Int
-        let events = UInt32.from(truncating: fds_in.load(at + 4, 2))
-        try items.push(PollItem(fd: number, events: events, revents: 0)) catch {
-            return ret_errno(Errno.ENOMEM)
-        }
-        i = i + 1
-    }
-    let ready = try poll(&var items, timeout) catch { return ret_errno(error) }
-    i = 0
-    while i < count {
-        fds.store(i * POLLFD_BYTES + 6, 2, UInt64.from(truncating: items[i].revents))
-        i = i + 1
-    }
-    ready
+    var items = PollFds(fds: fds, count: count)
+    ret(poll(&var items, timeout))
 }
 
 /// `getrlimit(resource, rlim)`.

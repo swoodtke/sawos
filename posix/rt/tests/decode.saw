@@ -7,6 +7,8 @@
 import procproto.{BlockBuilder, RECORD_HEADER_BYTES, RecordHeader, write_header}
 import sosposix.core.errno.{Errno, ERRNO_COUNT}
 import sosposix.core.port.{Port, install}
+import sosposix.core.sigops.{sigaction}
+import sosposix.core.sigstate.{SigAction, SigFlags, SigInfo, SigKind, SigSet, arrive_from, begin}
 import sosposix.core.start.{Boot, BootKind, adopt, measure}
 import sosposix.core.state.{reset}
 import sosposix.linux.decode.{ARMS, sos_syscall}
@@ -280,6 +282,26 @@ func call_of(r: Row) -> Int {
     sos_syscall(r.call as Int, r.a, r.b, r.c, r.d, 0, 0)
 }
 
+/// The runs of the handler of a signal no row names.
+unsafe static var RUNS: Int = 0
+static USR2: Int = 12
+
+func writer(_handler: UInt, _flags: UInt, mask: UInt64, _info: UnsafePointer<SigInfo>) unsafe sync -> UInt64 {
+    RUNS = RUNS + 1
+    mask
+}
+
+/// Leave that signal pending, caught and not blocked, as the signal thread
+/// does while the program computes.
+func pend() unsafe {
+    let w: FuncPointer<(UInt, UInt, UInt64, UnsafePointer<SigInfo>) unsafe sync -> UInt64> = writer
+    begin(0, 0, 0)
+    let _ = try! sigaction(USR2, SigAction(kind: SigKind.Caught, handler: 0x1234, flags: SigFlags.none(),
+                                           mask: SigSet.empty(), writer: w.address()))
+    RUNS = 0
+    let _ = arrive_from(USR2, 5)
+}
+
 func arms() unsafe {
     var i = 0
     while let r = row(i) {
@@ -290,8 +312,18 @@ func arms() unsafe {
         if r.call == LinuxSyscall.Readlinkat {
             fill(r.a)
         }
+        begin(0, 0, 0)
         check(call_of(r) == r.answer, "an arm answers what its row says")
         check(EXITED == r.exited, "and ends the process as its row says")
+        // Again with a signal pending, whose handler runs at the call's end
+        // whatever the call answers: a wait is `EINTR` for one.
+        SCRATCH = [0; 4200]
+        if r.call == LinuxSyscall.Readlinkat {
+            fill(r.a)
+        }
+        pend()
+        let _ = call_of(r)
+        check(RUNS == 1, "a pending signal's handler runs at an arm's end")
         i = i + 1
     }
 }
@@ -305,16 +337,18 @@ func the_rest() unsafe {
             found = found + 1
             if not named(call) {
                 EXITED = -1
+                pend()
                 let answer = sos_syscall(n, 1, 2, 3, 4, 5, 6)
                 check(answer == ENOSYS, "a call with no arm is -ENOSYS")
-                check(EXITED == -1, "and does nothing")
+                check(EXITED == -1 && RUNS == 1, "and does nothing but run a pending signal's handler")
             }
         }
         n = n + 1
     }
     check(found > 200, "the table was walked")
     // A number no call has.
-    check(sos_syscall(471, 0, 0, 0, 0, 0, 0) == ENOSYS, "no call 471")
+    pend()
+    check(sos_syscall(471, 0, 0, 0, 0, 0, 0) == ENOSYS && RUNS == 1, "no call 471")
     check(sos_syscall(100_000, 0, 0, 0, 0, 0, 0) == ENOSYS, "no call 100000")
     check(sos_syscall(-1, 0, 0, 0, 0, 0, 0) == ENOSYS, "no call -1")
 }

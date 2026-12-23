@@ -46,7 +46,7 @@
 import nsproto.{AREAS, AREA_BYTES, BODY_BYTES, MAX_INLINE_DATA, PIECE_BYTES, Frame, NsErr, Reply,
                 Request}
 import procproto.{FdKind}
-import sosposix.cabi.views.{CBytes, Fd}
+import sosposix.cabi.views.{CBytes, Fd, IoVecs}
 import sosposix.core.errno.{Errno}
 import sosposix.core.ops.{Woke, finish, woken}
 import sosposix.core.port.{port}
@@ -234,14 +234,22 @@ public(package) func lend_read(slot: Int, addr: UInt, len: Int) unsafe {
 /// handler runs, because a handler need not come back: it may leave by a jump,
 /// and a request still with the server would be answered later, into memory the
 /// program has by then for something else. An answer that has come is the
-/// call's, and the operation's `finish` runs the handlers once the program's
-/// memory holds it. With none, nothing was used up: the handlers run
+/// call's, and the handlers run at the call's end, once the program's memory
+/// holds it. With none, nothing was used up: the handlers run
 /// (`woken`), and the call is `EINTR`, or is made again when each of them was
 /// installed with `SA_RESTART`. A wake with nothing to deliver is not the
 /// call's end, and the claim is waited on again.
+///
+/// A signal that is there to deliver before the wait is one a wake need not come
+/// for: an operation before this one in the same front end's call may have used
+/// the wake up. It ends the wait before anything is asked.
 public func call_on(conn: Int, wakeable: Bool) unsafe -> Result<Int, Errno> {
     CALL.wakeable = wakeable
-    var status = port().call(conn, call_at())
+    var status = if wakeable && deliverable() {
+        CALL_WOKEN_UNSENT
+    } else {
+        port().call(conn, call_at())
+    }
     while status == CALL_WOKEN || status == CALL_WOKEN_UNSENT {
         let staged = status == CALL_WOKEN
         if not deliverable() {
@@ -465,20 +473,9 @@ func write_loop(fd: Int, buf: CBytes, transfer: Bool) unsafe -> Result<Int, Errn
     return done
 }
 
-/// The bytes of all the vectors.
-func total_of(bufs: &Vector<CBytes>) -> Int {
-    var total = 0
-    var i = 0
-    while i < bufs.len() {
-        total = total + bufs[i].len
-        i = i + 1
-    }
-    total
-}
-
 /// Write the vectors to fd `fd`, `AREAS` pieces of at most `AREA_BYTES` a
 /// request, each a piece of the open transfer when `transfer`.
-func write_pieces(fd: Int, bufs: &Vector<CBytes>, transfer: Bool) -> Result<Int, Errno> {
+func write_pieces(fd: Int, bufs: &IoVecs, transfer: Bool) -> Result<Int, Errno> {
     var done = 0
     var vector = 0
     var offset = 0
@@ -487,8 +484,11 @@ func write_pieces(fd: Int, bufs: &Vector<CBytes>, transfer: Bool) -> Result<Int,
         var slot = 0
         var asked = 0
         while slot < AREAS && vector < bufs.len() {
-            let left = bufs[vector].len - offset
-            if left == 0 {
+            let one = try bufs.get(vector) catch {
+                return partial(done, error)
+            }
+            let left = one.len - offset
+            if left <= 0 {
                 vector = vector + 1
                 offset = 0
                 continue
@@ -497,7 +497,7 @@ func write_pieces(fd: Int, bufs: &Vector<CBytes>, transfer: Bool) -> Result<Int,
             if piece > AREA_BYTES {
                 piece = AREA_BYTES
             }
-            lend_read(slot, bufs[vector].at(offset), piece)
+            lend_read(slot, one.at(offset), piece)
             slot = slot + 1
             asked = asked + piece
             offset = offset + piece
@@ -565,13 +565,13 @@ func write_checked(fd: Fd, buf: CBytes) -> Result<Int, Errno> {
 }
 
 /// Write the vectors `bufs` to `fd` in order, as `write` does one.
-public func write_vec(fd: Fd, bufs: &Vector<CBytes>) -> Result<Int, Errno> {
+public func write_vec(fd: Fd, bufs: &IoVecs) -> Result<Int, Errno> {
     finish(sigpipe(write_vec_checked(fd, &bufs)))
 }
 
-func write_vec_checked(fd: Fd, bufs: &Vector<CBytes>) -> Result<Int, Errno> {
+func write_vec_checked(fd: Fd, bufs: &IoVecs) -> Result<Int, Errno> {
     let number = try open_fd(fd)
-    let total = total_of(&bufs)
+    let total = bufs.total
     if total == 0 {
         return 0
     }
@@ -579,8 +579,12 @@ func write_vec_checked(fd: Fd, bufs: &Vector<CBytes>) -> Result<Int, Errno> {
         var at = 0
         var i = 0
         while i < bufs.len() {
-            bufs[i].copy_to(0, bufs[i].len, gather_at() + UInt.from(truncating: at))
-            at = at + bufs[i].len
+            let one = try bufs.get(i)
+            if one.len > total - at {
+                return Errno.EFAULT
+            }
+            one.copy_to(0, one.len, gather_at() + UInt.from(truncating: at))
+            at = at + one.len
             i = i + 1
         }
         return write_loop(number, CBytes(addr: gather_at(), len: total), false)

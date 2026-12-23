@@ -210,6 +210,10 @@ static SENDERS: [Atomic<Int>; 64]
 unsafe static var HANDLED: Int = 0
 unsafe static var UNRESTARTED: Int = 0
 
+/// Whether the main thread is inside a front end's call (`ops.in_call`), whose
+/// end delivers what is pending: nothing before it does.
+unsafe static var IN_CALL: Bool = false
+
 /// Each signal's action, written and read by the main thread alone.
 unsafe static var ACTIONS: [SigAction; 64] = [DEFAULT_ACTION; 64]
 
@@ -263,6 +267,7 @@ public func begin(blocked: UInt64, ignored: UInt64, pending: UInt64) unsafe {
     }
     BLOCKED.store(blocked & ~UNBLOCKABLE)
     PENDING.store(pending)
+    IN_CALL = false
     HANDLED = 0
     UNRESTARTED = 0
 }
@@ -396,8 +401,9 @@ public func lower_store(blocked: UInt64) -> UInt64 {
 
 /// A lowering's step 2: read the pending set again and deliver what the blocked
 /// set leaves unblocked. It runs the handlers of the caught signals, so the
-/// main thread alone calls it.
-public func lower_deliver() {
+/// main thread alone calls it. Inside a front end's call the call's end reads
+/// the set again, after the store all the same.
+public func lower_deliver() unsafe {
     sweep()
 }
 
@@ -420,10 +426,20 @@ public func lower(blocked: UInt64) -> UInt64 {
     lower_via(blocked, &var gate)
 }
 
-/// Whether a signal is pending that the blocked set leaves unblocked: whether
-/// `sweep` would find one to deliver.
+/// Whether a signal is pending and not blocked whose delivery runs a handler or
+/// ends the process: what ends a wait. One whose delivery would drop it does
+/// not.
 public func deliverable() -> Bool {
-    (PENDING.load() & ~BLOCKED.load()) != 0
+    var ready = PENDING.load() & ~BLOCKED.load()
+    while ready != 0 {
+        let signal = lowest(ready)
+        let kind = kind_of(signal)
+        if kind == SigKind.Caught || (kind == SigKind.Default && not default_ignored(signal)) {
+            return true
+        }
+        ready = ready & ~bit_of(signal)
+    }
+    false
 }
 
 func lowest(bits: UInt64) -> Int {
@@ -434,10 +450,48 @@ func lowest(bits: UInt64) -> Int {
     signal
 }
 
+/// Deliver every signal that is pending and not blocked, unless the main thread
+/// is inside a front end's call: the call's results are not in the program's
+/// memory yet, and its end delivers. The main thread alone calls it.
+public func sweep() unsafe {
+    if not IN_CALL && PENDING.load() != 0 {
+        deliver_pending()
+    }
+}
+
+/// Enter a front end's call, and answer whether it is the outermost.
+public func enter_call() unsafe -> Bool {
+    let outermost = not IN_CALL
+    IN_CALL = true
+    outermost
+}
+
+/// Leave the call `enter_call` answered `outermost` for, and deliver what is
+/// pending at the end of the outermost.
+public func leave_call(outermost: Bool) unsafe {
+    if outermost {
+        IN_CALL = false
+        if PENDING.load() != 0 {
+            deliver_pending()
+        }
+    }
+}
+
+/// Deliver what is pending in the middle of a call, which has no request with a
+/// server and nothing that a jump would lose. A handler may never come back, and
+/// the calls it makes are its own, so it runs as if no call were being made. One
+/// that returns finds the call as it was.
+public func deliver_within() unsafe {
+    let was = IN_CALL
+    IN_CALL = false
+    deliver_pending()
+    IN_CALL = was
+}
+
 /// Deliver every signal that is pending and not blocked: each is taken, and
 /// then dropped, ends the process, or runs its handler, by its disposition.
-/// The main thread alone runs it. Nothing pending is one atomic load.
-public func sweep() {
+/// Nothing pending is one atomic load.
+func deliver_pending() {
     while {
         let pending = PENDING.load()
         if pending == 0 {

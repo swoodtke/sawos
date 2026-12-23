@@ -2,7 +2,7 @@
 //!
 //! A pointer and a length is a `CBytes` (bytes the core reads) or a
 //! `CBytesMut` (bytes it writes), a NUL-terminated string is a `Path`, an
-//! `iovec` array is a list of views and a C `int` is an `Fd`. Every front end
+//! `iovec` array is an `IoVecs` and a C `int` is an `Fd`. Every front end
 //! builds its arguments here, and no front end reads C memory by other means.
 //!
 //! A view does not ask whether its memory is the process's. A buffer it does
@@ -199,46 +199,58 @@ public func cstrings(addr: Int, limit: Int) unsafe -> Result<CStrings, Errno> {
     return CStrings(addr: base, count: i, cost: cost)
 }
 
-/// The `count` vectors of the `iovec` array at `addr`, as views. A count
-/// below 0 or above `IOV_MAX`, a negative length, or lengths that sum past
-/// the largest `Int` are `EINVAL`.
-public func iovecs(addr: Int, count: Int) unsafe -> Result<Vector<CBytes>, Errno> {
+/// The vectors of an `iovec` array, kept where the caller has them: the array's
+/// address, how many it holds and the bytes they name in all. The view holds no
+/// copy of a vector, so its size is the same however long the array is, and a
+/// call that a signal's handler jumps out of has left nothing of it behind.
+public struct IoVecs {
+    addr: UInt,
+    count: Int,
+    total: Int,
+}
+
+extension IoVecs {
+    /// The number of vectors.
+    public func len(&self) -> Int {
+        self.count
+    }
+
+    /// Vector `i`, read from the caller's memory now. The array is the
+    /// caller's, and a read into it changes it, so a vector longer than all of
+    /// them were at the scan that made the view is `EFAULT`, as one that runs
+    /// past the top of the address space is. `i` must be below `len()`.
+    public func get(&self, i: Int) unsafe -> Result<CBytes, Errno> {
+        let words = self.addr as UnsafePointer<Int>
+        let len = words[2 * i + 1]
+        if len < 0 || len > self.total {
+            return Errno.EFAULT
+        }
+        return bytes(words[2 * i], len)
+    }
+}
+
+/// The `count` vectors of the `iovec` array at `addr`. A count below 0 or above
+/// `IOV_MAX`, a negative length, or lengths that sum past the largest `Int` are
+/// `EINVAL`, and a vector that runs past the top of the address space is
+/// `EFAULT`.
+public func iovecs(addr: Int, count: Int) unsafe -> Result<IoVecs, Errno> {
     if count < 0 || count > IOV_MAX {
         return Errno.EINVAL
     }
-    var out = Vector<CBytes>()
-    let words = UInt.from(truncating: addr) as UnsafePointer<Int>
+    let at = UInt.from(truncating: addr)
+    let words = at as UnsafePointer<Int>
     var total = 0
     var i = 0
     while i < count {
-        let base = words[2 * i]
         let len = words[2 * i + 1]
         if len < 0 || len > Int.max - total {
             return Errno.EINVAL
         }
         total = total + len
-        let view = try bytes(base, len)
-        try out.push(view) catch {
-            return Errno.ENOMEM
-        }
+        let _ = try bytes(words[2 * i], len)
         i = i + 1
     }
-    return move out
-}
-
-/// The `count` vectors of the `iovec` array at `addr`, as views to write
-/// into, held to `iovecs`' rules.
-public func iovecs_mut(addr: Int, count: Int) -> Result<Vector<CBytesMut>, Errno> {
-    let views = try iovecs(addr, count)
-    var out = Vector<CBytesMut>()
-    var i = 0
-    while i < views.len() {
-        try out.push(CBytesMut(addr: views[i].addr, len: views[i].len)) catch {
-            return Errno.ENOMEM
-        }
-        i = i + 1
-    }
-    return move out
+    return IoVecs(addr: at, count: count, total: total)
 }
 
 extension CBytesMut {

@@ -9,7 +9,7 @@ import procproto.{BlockView, Errno as ProcErrno, FLAG_EXEC, FLAG_NOSPAWN,
                   FLAG_SETPGROUP, FLAG_SETSID, FdKind, ProcBody, ProcOp, ProcRequest,
                   RECORD_EXEC, RECORD_HEADER_BYTES, RECORD_NOSPAWN, RecordHeader,
                   Reply as ProcReply, SPAWN_PIECE, POINTER_BYTES, BlockBuilder, write_header}
-import sosposix.cabi.views.{CBytes, CBytesMut, CStrings, Fd, Path, cstrings}
+import sosposix.cabi.views.{CBytes, CBytesMut, CStrings, Fd, IoVecs, Path, cstrings, iovecs}
 import sosposix.core.errno.{Errno}
 import sosposix.core.io.{CALL_ABSENT, CALL_FAILED, CALL_OK, CARRY_BEGIN, CARRY_FDS, CARRY_KEEP_IMAGE,
                          CARRY_NONE, IoCall, NAMESPACE, NO_ADOPT, PROC}
@@ -29,6 +29,19 @@ import sosposix.core.table.{Access, Mode, OpenFlags, set_fd_cloexec}
 import sosposix.linux.decode.{sos_syscall}
 import sosposix.linux.spawn.{sos_posix_spawn}
 import sosposix.linux.syscall.{LinuxSyscall}
+
+/// The vectors of `list`, at most eight, as an `iovec` array has them.
+unsafe static var IOV: [Int; 16] = [0; 16]
+
+func iov(list: &Vector<CBytes>) unsafe -> IoVecs {
+    var i = 0
+    while i < list.len() {
+        IOV[2 * i] = Int.from(truncating: list[i].addr)
+        IOV[2 * i + 1] = list[i].len
+        i = i + 1
+    }
+    try! iovecs(Int.from(truncating: ((&var IOV[0]) as UnsafePointer<Int>) as UInt), list.len())
+}
 
 func check(ok: Bool, what: String) {
     if not ok {
@@ -1860,12 +1873,12 @@ func wakeable_calls() unsafe {
           "a read of a regular file is plain")
     let _ = read(Fd(number: 5), view)
     check(FILE_COUNT == 2 && FILE_WAKEABLE[1], "a read of a pipe is wakeable")
-    var vec = Vector<CBytesMut>()
-    try! vec.push(view)
-    let _ = read_vec(Fd(number: 4), &vec)
+    var vec = Vector<CBytes>()
+    try! vec.push(CBytes(addr: view.addr, len: view.len))
+    let _ = read_vec(Fd(number: 4), &iov(&vec))
     check(FILE_COUNT == 3 && FILE_OPS[2] == (NsOp.Read as Int) && not FILE_WAKEABLE[2],
           "a readv of a regular file is plain")
-    let _ = read_vec(Fd(number: 5), &vec)
+    let _ = read_vec(Fd(number: 5), &iov(&vec))
     check(FILE_COUNT == 4 && FILE_WAKEABLE[3], "a readv of a pipe is wakeable")
     let _ = write_at(Fd(number: 5), CBytes(addr: view.addr, len: 4), 0)
     check(FILE_COUNT == 5 && FILE_OPS[4] == (NsOp.Write as Int) && not FILE_WAKEABLE[4], "a write is plain")

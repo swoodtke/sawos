@@ -19,10 +19,15 @@ import sosposix.core.io.{CALL_FAILED, CALL_OK, CALL_PEER_CLOSED, CALL_PENDING, C
                          RESOLVE_WAKEABLE, call_on}
 import sosposix.core.pipes.{make_pipe}
 import sosposix.core.procs.{Waited, kill, wait}
-import sosposix.core.poll.{POLLIN, PollItem, poll}
+import sosposix.core.poll.{POLLIN, PollItem, PollItems, poll}
+import sosposix.core.ops.{in_call}
 import sosposix.core.port.{Port, install, port}
 import sosposix.core.sigops.{sigaction}
 import sosposix.core.start.{Boot, BootKind, adopt, measure}
+import sosposix.linux.decode.{sos_syscall}
+import sosposix.linux.signals.{set_frame_writer}
+import sosposix.linux.spawn.{sos_posix_spawn}
+import sosposix.linux.syscall.{LinuxSyscall}
 import sosposix.core.sigstate.{FLAG_RESTART, SigAction, SigFlags, SigInfo, SigKind, SigSet, arrive_from, begin}
 
 static USR1: Int = 10
@@ -82,6 +87,9 @@ unsafe static var LANDS: Lands = Lands.Never
 unsafe static var LANDED: Bool = false
 unsafe static var ANSWER: [UInt8; BODY_BYTES] = [0; BODY_BYTES]
 unsafe static var ANSWER_LEN: UInt = 0
+/// The request, counted from 0, that is answered `ANSWER` at once with a signal
+/// beside it, 0 for none.
+unsafe static var LANDS_AT_CALL: Int = 0
 /// The server let its obligation go, so the first claim is never answered.
 unsafe static var SERVER_GONE: Bool = false
 /// The answers let go unread, how many claims were let go by an ask, and
@@ -93,8 +101,16 @@ unsafe static var WITH_SERVER: Bool = false
 
 /// What the test's handler does when it runs: 0 nothing, 1 a plain call, 2 a
 /// transfer (a post and its resolve), 3 a wakeable call that is woken once, and 4
-/// a namespace exchange.
+/// a namespace exchange, and 5 a front end's call with another signal pending.
 unsafe static var HANDLER_DOES: Int = 0
+
+/// Memory a front end writes a call's result to, and what the handler that ran
+/// last found there.
+unsafe static var RESULT: [UInt8; 160] = [0; 160]
+unsafe static var SAW: UInt8 = 0
+
+/// How many handlers had run when the call of a handler that does 5 returned.
+unsafe static var WITHIN: Int = 0
 
 func fake_exit(_code: UInt) sync {}
 
@@ -144,6 +160,13 @@ func fake_call(conn: Int, call: UInt) unsafe sync -> Int {
         WITH_SERVER = false
         record[0].reply = ANSWER
         record[0].reply_len = ANSWER_LEN
+        return CALL_OK
+    }
+    if LANDS_AT_CALL == CALLS - 1 && LANDS_AT_CALL > 0 {
+        // This request is answered at once, and a signal comes with it.
+        record[0].reply = ANSWER
+        record[0].reply_len = ANSWER_LEN
+        let _ = arrive_from(USR2, 5)
         return CALL_OK
     }
     if answer == CALL_WOKEN {
@@ -256,6 +279,7 @@ func fake_chunk_free(_base: UInt) sync -> Int {
 /// The frame writer of the test's handlers: it counts its runs.
 func writer(_handler: UInt, _flags: UInt, mask: UInt64, _info: UnsafePointer<SigInfo>) unsafe sync -> UInt64 {
     RUNS = RUNS + 1
+    SAW = RESULT[0]
     if KEPT != 0 {
         OUT = OUT + 1
     }
@@ -271,6 +295,10 @@ func writer(_handler: UInt, _flags: UInt, mask: UInt64, _info: UnsafePointer<Sig
         let _ = wait(8, 0)
     } else if does == 4 {
         let _ = make_pipe(false, false)
+    } else if does == 5 {
+        let _ = arrive_from(USR2, 5)
+        let _ = sos_syscall(LinuxSyscall.Getpid as Int, 0, 0, 0, 0, 0, 0)
+        WITHIN = RUNS
     }
     mask
 }
@@ -301,6 +329,9 @@ func fresh(first_flags: UInt32, second_flags: UInt32) unsafe {
     DROPS = 0
     LAST_RESOLVE_WAIT = -1
     RUNS = 0
+    RESULT = [0xFF; 160]
+    SAW = 0
+    WITHIN = 0
     MADE = [0; 8]
     MADE_WAKEABLE = [false; 8]
     MADE_LEN = [0; 8]
@@ -313,6 +344,7 @@ func fresh(first_flags: UInt32, second_flags: UInt32) unsafe {
     FOUNDS = 0
     HANDLER_DOES = 0
     LANDS = Lands.Never
+    LANDS_AT_CALL = 0
     LANDED = false
     ANSWER = [0; BODY_BYTES]
     ANSWER_LEN = 0
@@ -454,8 +486,8 @@ func plain_call() unsafe {
 /// A `poll` a handler ends is `EINTR` whatever the handler's flags; one a
 /// latched wake ended is made again.
 func polled() unsafe {
-    var items = Vector<PollItem>()
-    try! items.push(PollItem(fd: 0 - 1, events: POLLIN, revents: 0))
+    var items = PollItems(items: Vector<PollItem>())
+    try! items.items.push(PollItem(fd: 0 - 1, events: POLLIN, revents: 0))
 
     fresh(FLAG_RESTART, FLAG_RESTART)
     POLL_ANSWERS[0] = CALL_WOKEN
@@ -476,6 +508,37 @@ func polled() unsafe {
     POLL_ANSWERS[2] = CALL_OK
     check(status_of(poll(&var items, 0 - 1)) == 0 && POLLS == 3,
           "and a second wake in a row is made again too")
+}
+
+/// A wait asks for a signal before it parks: one that came earlier in the same
+/// front end's call may have had its wake used up. One whose delivery would only
+/// drop it ends nothing.
+func before_the_wait() unsafe {
+    var items = PollItems(items: Vector<PollItem>())
+    try! items.items.push(PollItem(fd: 0 - 1, events: POLLIN, revents: 0))
+    fresh(0, 0)
+    POLL_ANSWERS[0] = CALL_WOKEN
+    RAISE_FIRST = USR1
+    let (first, second, third) = in_call({ [&var items] in
+        let first = error_of(poll(&var items, 0 - 1))
+        let second = error_of(poll(&var items, 0 - 1))
+        let runs = RUNS
+        let third = error_of(call_on(3, true))
+        (first, second, if runs == 0 { third } else { 0 - 2 })
+    })
+    let eintr = Errno.EINTR as Int
+    check(first == eintr && second == eintr && POLLS == 1, "a second poll of a call finds the signal and does not park")
+    check(third == eintr && CALLS == 0 && RUNS == 1, "nor does a wakeable request")
+
+    // SIGCHLD, whose default is to be ignored.
+    fresh(0, 0)
+    begin(0, 0, 1 << 16)
+    POLL_ANSWERS[0] = CALL_WOKEN
+    check(status_of(poll(&var items, 0 - 1)) == 0 && POLLS == 2, "a signal that would be dropped ends no poll")
+    begin(0, 0, 1 << 16)
+    CALL_ANSWERS[0] = CALL_WOKEN
+    check(status_of(call_on(3, true)) == CALL_OK && CALLS == 1 && RESOLVES == 1 && LET_GO == 0,
+          "nor a request")
 }
 
 /// A handler that ran before the wake is not the wake's: a latched wake after
@@ -701,6 +764,96 @@ func answer_kept() unsafe {
     check(pipe_read() == 0 - (Errno.EIO as Int) && LET_GO == 0, "a read whose server went is EIO")
 }
 
+func result_at() unsafe -> Int {
+    Int.from(truncating: ((&var RESULT[0]) as UnsafePointer<UInt8>) as UInt)
+}
+
+/// musl's `wait4` of any child, its status word to go to `RESULT`.
+func wait4() unsafe -> Int {
+    sos_syscall(LinuxSyscall.Wait4 as Int, 0 - 1, result_at(), 0, 0, 0, 0)
+}
+
+/// Another front end's: the same operation, and the result put away its own way.
+func native_wait() unsafe -> Int {
+    in_call({
+        match wait(0 - 1, 0) {
+            case Ok(waited) -> {
+                RESULT[0] = UInt8.from(truncating: waited.status)
+                waited.pid
+            },
+            case Err(e) -> 0 - (e as Int),
+        }
+    })
+}
+
+/// A front end's call: what is pending is delivered once its result is in the
+/// program's memory, at its end and once, whichever front end and whichever way
+/// out.
+func front_ends() unsafe {
+    fresh(0, 0)
+    ended_child(Lands.AtWake)
+    check(wait4() == 42 && RUNS == 1, "a wait4 answered as a signal comes answers, and the handler runs")
+    check(SAW == 9 && RESULT[0] == 9, "with the status in the program's memory by then")
+    fresh(0, 0)
+    ended_child(Lands.AtWake)
+    check(native_wait() == 42 && RUNS == 1 && SAW == 9, "at the same point for another front end")
+
+    // Nothing in the middle delivers, and an operation outside does at its end.
+    fresh(0, 0)
+    let inside = in_call({
+        let _ = arrive_from(USR1, 5)
+        let _ = kill(42, 0)
+        let _ = in_call({ kill(42, 0) })
+        RUNS
+    })
+    check(inside == 0 && RUNS == 1, "the operations of a call deliver nothing, and its end does")
+    let _ = arrive_from(USR1, 5)
+    let _ = kill(42, 0)
+    check(RUNS == 2, "an operation that is no front end's delivers at its return")
+
+    // A signal the call itself unblocks finds the old set written.
+    fresh(0, 0)
+    begin(1 << 9, 0, 0)
+    install_handler(USR1, 0)
+    let _ = arrive_from(USR1, 5)
+    RESULT[8] = 0
+    RESULT[9] = 2
+    var k = 10
+    while k < 16 {
+        RESULT[k] = 0
+        k = k + 1
+    }
+    check(sos_syscall(LinuxSyscall.RtSigprocmask as Int, 1, result_at() + 8, result_at(), 8, 0, 0) == 0,
+          "an unblock of a pending signal")
+    check(RUNS == 1 && SAW == 0 && RESULT[1] == 2, "runs its handler with the old set written")
+
+    // A refusal before any operation, by musl's `posix_spawn` too: the block of
+    // attributes is all ones, a count of actions below 0 among them.
+    fresh(0, 0)
+    let _ = arrive_from(USR1, 5)
+    let path_at = result_at() + 150
+    RESULT[150] = 0x70
+    RESULT[151] = 0
+    check(sos_posix_spawn(path_at, path_at, 0, result_at(), 0, 0) < 0 && RUNS == 1, "a spawn refused at once")
+}
+
+/// The handler of a wake in the middle of a call runs outside it: it may jump
+/// and never come back, so the calls it makes deliver at their own end, and once
+/// it returns the call it interrupted is whole again.
+func outside_the_call() unsafe {
+    fresh(FLAG_RESTART, FLAG_RESTART)
+    CALL_ANSWERS[0] = CALL_WOKEN
+    RAISE_FIRST = USR1
+    HANDLER_DOES = 5
+    let reply = proc_reply(42, 9)
+    ANSWER = reply.0
+    ANSWER_LEN = reply.1
+    LANDS_AT_CALL = 1
+    check(wait4() == 42, "a wait4 whose handler makes calls is made again and answered")
+    check(WITHIN == 2, "a signal that came in the handler ran its handler at the end of the handler's own call")
+    check(RUNS == 3 && SAW == 9, "and one that came with the answer once the status was written")
+}
+
 func error_of_wait(r: Result<Waited, Errno>) -> Int {
     match r {
         case Ok(_) -> -1,
@@ -724,4 +877,7 @@ func main() {
     handlers_calls()
     earlier_handler()
     handler_exchange_is_plain()
+    front_ends()
+    outside_the_call()
+    before_the_wait()
 }

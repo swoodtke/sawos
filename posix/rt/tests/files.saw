@@ -15,7 +15,7 @@ import nscore.testfs.{TestFs}
 import nscore.tree.{FileId}
 import nsproto.{DirRead, FLAG_OFFSET, FLAG_TOKEN, FLAG_WRITE, FileKind, Frame, NsErr, NsOp, NsStat, Reply,
                 Request}
-import sosposix.cabi.views.{CBytes, CBytesMut, Fd, Path}
+import sosposix.cabi.views.{CBytes, CBytesMut, Fd, IoVecs, Path, iovecs}
 import sosposix.core.errno.{Errno}
 import sosposix.core.files.{DIR_ANSWER_MAX, DirEntry, Whence, open_at, read, read_at, read_dir,
                             read_vec, seek, set_status_flags, stat_at, stat_fd, stat_of, write_at}
@@ -32,6 +32,19 @@ import sosposix.core.state.{DIR_SLOTS, fd_entry, reset}
 import sosposix.core.table.{Access, Mode, OpenFlags, close, dup, dup_from, dup_to, fd_cloexec,
                             set_fd_cloexec, status_flags}
 import procproto.{FD_ROOM, FdKind}
+
+/// The vectors of `list`, at most eight, as an `iovec` array has them.
+unsafe static var IOV: [Int; 16] = [0; 16]
+
+func iov(list: &Vector<CBytes>) unsafe -> IoVecs {
+    var i = 0
+    while i < list.len() {
+        IOV[2 * i] = Int.from(truncating: list[i].addr)
+        IOV[2 * i + 1] = list[i].len
+        i = i + 1
+    }
+    try! iovecs(Int.from(truncating: ((&var IOV[0]) as UnsafePointer<Int>) as UInt), list.len())
+}
 
 func check(ok: Bool, what: String) {
     if not ok {
@@ -1102,12 +1115,12 @@ func vectors() unsafe {
     SEEN_N = 1
 
     // Three vectors of 22100 bytes: a Begin, and pieces of two areas.
-    var bufs = Vector<CBytesMut>()
-    try! bufs.push(CBytesMut(addr: data_at(), len: 100))
-    try! bufs.push(CBytesMut(addr: data_at() + 100, len: 9000))
-    try! bufs.push(CBytesMut(addr: data_at() + 9100, len: 13_000))
+    var bufs = Vector<CBytes>()
+    try! bufs.push(CBytes(addr: data_at(), len: 100))
+    try! bufs.push(CBytes(addr: data_at() + 100, len: 9000))
+    try! bufs.push(CBytes(addr: data_at() + 9100, len: 13_000))
     clear_data(40_000)
-    check(count_of(read_vec(Fd(number: fd), &bufs)) == 22_100, "a readv of 22100 bytes")
+    check(count_of(read_vec(Fd(number: fd), &iov(&bufs))) == 22_100, "a readv of 22100 bytes")
     check(SEEN_N == 6 && is_begin(1, false, 22_100), "is a Begin")
     check(is_piece(2, NsOp.Read, 4196) && SEEN[2].a0 == 100 && SEEN[2].a1 == 4096,
           "and a piece of the first vector and 4 KiB of the next")
@@ -1119,42 +1132,42 @@ func vectors() unsafe {
     check(CLAIM_E == -1 && DROPPED_N == 0, "and the claim is resolved")
 
     // A readv of 8192 bytes or less is one plain request.
-    var small = Vector<CBytesMut>()
-    try! small.push(CBytesMut(addr: data_at(), len: 100))
-    try! small.push(CBytesMut(addr: data_at() + 100, len: 100))
+    var small = Vector<CBytes>()
+    try! small.push(CBytes(addr: data_at(), len: 100))
+    try! small.push(CBytes(addr: data_at() + 100, len: 100))
     let at = SEEN_N
-    check(count_of(read_vec(Fd(number: fd), &small)) == 200, "a readv of 200 bytes")
+    check(count_of(read_vec(Fd(number: fd), &iov(&small))) == 200, "a readv of 200 bytes")
     check(SEEN_N == at + 1 && SEEN[at].op == NsOp.Read && SEEN[at].a0 == 100 && SEEN[at].a1 == 100
           && (SEEN[at].flags & FLAG_TOKEN) == 0, "is one request with an area for each")
 
     // The end of the file ends the transfer, and its claim is still resolved.
     check(count_of(seek(Fd(number: fd), 28_000, Whence.Set)) == 28_000, "seek near the end")
-    var tail = Vector<CBytesMut>()
-    try! tail.push(CBytesMut(addr: data_at(), len: 5000))
-    try! tail.push(CBytesMut(addr: data_at() + 5000, len: 5000))
+    var tail = Vector<CBytes>()
+    try! tail.push(CBytes(addr: data_at(), len: 5000))
+    try! tail.push(CBytes(addr: data_at() + 5000, len: 5000))
     let end_at = SEEN_N
-    check(count_of(read_vec(Fd(number: fd), &tail)) == 2000, "a readv across the end of the file")
+    check(count_of(read_vec(Fd(number: fd), &iov(&tail))) == 2000, "a readv across the end of the file")
     check(SEEN_N == end_at + 2 && is_begin(end_at, false, 10_000),
           "is a Begin and the piece that came up short")
     check(CLAIM_E == -1 && DROPPED_N == 0, "whose claim is resolved")
 
     // Nothing to read, a directory, a closed fd, a device.
-    let none = Vector<CBytesMut>()
+    let none = Vector<CBytes>()
     let idle = SEEN_N
-    check(count_of(read_vec(Fd(number: fd), &none)) == 0 && SEEN_N == idle, "no vectors send nothing")
+    check(count_of(read_vec(Fd(number: fd), &iov(&none))) == 0 && SEEN_N == idle, "no vectors send nothing")
     let _ = fs.add_dir("/d")
     let d = try! open_at(Dir.Cwd, cstr(0, "/d"), flags(Access.ReadOnly), Mode(bits: 0))
     let before_dir = SEEN_N
-    check(fails(read_vec(Fd(number: d), &small), Errno.EISDIR), "a readv of a directory is EISDIR")
+    check(fails(read_vec(Fd(number: d), &iov(&small)), Errno.EISDIR), "a readv of a directory is EISDIR")
     check(SEEN_N == before_dir, "and nothing is sent")
-    check(fails(read_vec(Fd(number: 40), &small), Errno.EBADF), "of a closed fd EBADF")
+    check(fails(read_vec(Fd(number: 40), &iov(&small)), Errno.EBADF), "of a closed fd EBADF")
     let dev = fs.add_node("/dev", FileKind.CharDevice)
     fs.nodes[dev.id as Int - 1].size = 20_000
     let g = try! open_at(Dir.Cwd, cstr(0, "/dev"), flags(Access.ReadOnly), Mode(bits: 0))
-    var big = Vector<CBytesMut>()
-    try! big.push(CBytesMut(addr: data_at(), len: 20_000))
+    var big = Vector<CBytes>()
+    try! big.push(CBytes(addr: data_at(), len: 20_000))
     let at_dev = SEEN_N
-    check(count_of(read_vec(Fd(number: g), &big)) == 8192, "a device's readv answers its first request")
+    check(count_of(read_vec(Fd(number: g), &iov(&big))) == 8192, "a device's readv answers its first request")
     check(SEEN_N == at_dev + 1, "and sends one")
 
     // A writev of three vectors, 22000 bytes.
@@ -1164,7 +1177,7 @@ func vectors() unsafe {
     try! chunks.push(CBytes(addr: data_at() + 5000, len: 10_000))
     try! chunks.push(CBytes(addr: data_at() + 15_000, len: 7000))
     let wbefore = SEEN_N
-    check(count_of(write_vec(Fd(number: w), &chunks)) == 22_000, "a writev of 22000 bytes")
+    check(count_of(write_vec(Fd(number: w), &iov(&chunks))) == 22_000, "a writev of 22000 bytes")
     check(SEEN_N == wbefore + 5 && is_begin(wbefore, true, 22_000), "is a Begin")
     check(is_piece(wbefore + 1, NsOp.Write, 5000) && is_piece(wbefore + 2, NsOp.Write, 8192)
           && is_piece(wbefore + 3, NsOp.Write, 5904) && is_piece(wbefore + 4, NsOp.Write, 2904),
