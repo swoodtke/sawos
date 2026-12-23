@@ -562,9 +562,11 @@ whatever underlies `__syscall(SYS_read, ...)` must be what a Saw
    - before any operation returns, `finish` runs the handlers of every
      caught signal that is pending and unblocked (Section 3.8), one atomic
      load when none is;
-   - an operation whose park ended with `Woken` (Section 3.8) runs the
-     handlers first, then resolves the same claim again when every handler
-     it ran was installed with `SA_RESTART`, and answers `EINTR` otherwise.
+   - an operation whose park ended with `Woken` (Section 3.8) ends its
+     request before any handler runs: it takes the answer if one has come,
+     and lets the claim go otherwise. Then the handlers run. With no answer
+     taken, it makes the request again when every handler it ran was
+     installed with `SA_RESTART`, and answers `EINTR` otherwise.
 
    Nothing POSIX-visible happens in `__sos_syscall`'s epilogue or a native
    export's: each converts, calls one core operation and converts the
@@ -650,7 +652,7 @@ where this list says plainly that none can:
   - `posix_core_procs` (U16) spawns a child and waits for it through core
     operations, and holds that a blocked core `read` of a pipe interrupted
     by a signal the child sends answers `EINTR` with the handler run, and
-    that with `SA_RESTART` the same read resumes and answers the bytes
+    that with `SA_RESTART` the read is made again and answers the bytes
     written after the handler. Red case: `posix_core_procs_mutant_woken`,
     the core built with `finish`'s `Woken` step taken out (the operation
     answers `EINTR` at once, running no handler and resolving nothing
@@ -1347,9 +1349,10 @@ hold of the kernel lock.
 call holds until the exchange ends: a blocking `Call` returns only then (the
 kernel holds its reply buffer as a `HeldSpan`, `ThreadSlot.wait_buf`, and
 asks it for its current form at the reply), and a call ended by a signal
-(Section 3.8) either resolves the same claim again, the lend still standing,
-or drops it, after which the server's next copy answers `PeerClosed` and the
-buffer is the caller's again. The backend never gives a claim away, so its
+(Section 3.8) takes its answer or drops its claim before a handler runs, after
+which the server's next copy answers `PeerClosed` and the buffer is the
+caller's again. So no lend stands while a handler runs, and a handler that
+leaves by a jump leaves none behind. The backend never gives a claim away, so its
 lends end only by the reply or the drop.
 
 **Bad memory ends the client; M6 has no `EFAULT`.** A pointer handed to
@@ -1361,9 +1364,10 @@ judges it:
   out of its row) ends the process there with `BadBuffer`, and no request is
   made. A path the process does not own ends it earlier, at the C boundary's
   scan for the NUL (a memory fault).
-- **Later**: memory the process breaks while a request is out (a handler
-  that unmaps the buffer of a restarted read, Section 3.8) ends the process
-  with `BadBuffer` when a server's copy finds it gone. The server's op
+- **Later**: memory the process breaks while a request is out ends the
+  process with `BadBuffer` when a server's copy finds it gone. No handler
+  runs while one is out (Section 3.8), so in M6 only a mistake of the
+  backend's own does that. The server's op
   answers `NoArea`, and so does every later op on that process's requests
   until its end is made.
 
@@ -2376,17 +2380,36 @@ points. Blocking operations (a terminal or pipe `read`, `wait`, `nanosleep`,
 `pause`, `poll`) set the main thread's wait word wakeable around their park,
 which the kernel already offers on every park (§7; the kernel holds the word
 as a `HeldSpan`, `ThreadSlot.wait_word`). The signal thread's wake ends the
-park with `Woken`, and `finish` runs the handlers, then:
+park with `Woken`. With a signal to deliver:
 
-- for a wakeable `Call`, which hands back its claim, resolves the same claim
-  again when every handler it ran has `SA_RESTART` (the request was already
-  staged, so nothing is sent twice, and its areas are still lent), or stops
-  waiting: it takes the answer if one has come and answers `EINTR` if none
-  has, letting the claim go, both in one trap (`Resolve` asked to give up,
-  spec §2.1), since a call that fails with `EINTR` has consumed nothing. The
-  server then sees the abandoned level and cancels the held read, or its
-  reply does not land and it puts back what it took;
-- for a `PARK_OP` sleep, answers `EINTR` with the time left.
+- **A wakeable `Call`,** which hands back its claim, is over before the first
+  handler runs. The core stops waiting: it takes the answer if one has come
+  and lets the claim go if none has, both in one trap (`Resolve` asked to give
+  up, spec §2.1). The server then sees the abandoned level and cancels the
+  held read, or its reply does not land and it puts back what it took. Then
+  `finish` runs the handlers. An answer that was taken is the call's result.
+  With none taken, the call has consumed nothing: it answers `EINTR`, or, when
+  every handler that ran has `SA_RESTART`, makes the request again from the
+  start.
+- **A `PARK_OP` sleep** answers `EINTR` with the time left, after the
+  handlers.
+
+Nothing waits for data here: a signal that finds none ends the wait at once.
+
+**No request is out while a handler runs,** since a handler need not come back.
+It may leave by `siglongjmp` or `longjmp`, to anywhere, nested or not, with the
+mask saved or not, and the core is not told. A request left out would be
+answered later, into memory the program has by then for something else, and
+what it was answered with, bytes or a child's status, would be lost to the
+next call. What a server has when a handler runs stays the server's, and the
+next call gets it. What had been answered by then is in the program's memory,
+as the call was asked to put it there, and a handler that jumps loses the
+return value alone.
+
+A request made again takes its place behind those that came meanwhile, and one
+that signals interrupt faster than its server can answer is made again each
+time. A server with an answer ready gives it at the request, so a restarted
+call ends once its data is there.
 
 The core builds a `SigInfo` and calls the frame writer that came with the
 handler's `SigAction` (Section 3.1, rule 5). The Linux front end's writer
@@ -2396,8 +2419,8 @@ handler through the glue's call through a pointer, and hands back the
 `SigSet`; `finish` applies it. Writes and the spawn's calls stay plain,
 non-wakeable calls in M6, so neither is cut short by a signal.
 
-A handler may break memory a restarted call has lent (it can `munmap` the
-read's buffer): the server's copy then ends the process with `BadBuffer`,
+A handler may break memory that a restarted call names (it can `munmap` the
+read's buffer): the request made again then ends the process with `BadBuffer`,
 which its parent reads as `SIGSEGV` (Section 3.4).
 
 **What M6 does not do:** run a handler asynchronously in a thread that is
@@ -3252,7 +3275,7 @@ boot of their own run through the single-boot runner (Sections 6.7 and
 | `posix_ipc_costs` | the process's exact syscall counts for each row of Section 3.10's table that has no signal traffic in its window, from `ProcessOp.Stats` before and after; the spawn row's child is held alive (blocked on a pipe the case holds) until after the second read, so no `SIGCHLD` is posted inside the window; the `waitpid` and `^C` rows, whose windows hold a post the signal thread takes on either core, are printed and not asserted (Section 3.10) |
 | `posix_core` | a Saw program under musl's start-up, launched by the test spawner, that calls the core's operations directly and names no syscall number: it writes through `core.write`, installs a handler through `core.sigaction` with a frame writer of its own, and a signal it raises itself runs the handler once at `core.raise_self`'s return, one raised while blocked runs once at the `core.sigmask` that unblocks it, an ignored one and a default-ignored one run nothing, and a default-terminate one raised last ends the program with `0x100 \| sig` (Section 3.1); `posix_core_mutant_finish` must fail |
 | `posix_core_files` | `posix_core`'s shape over the files: opens, reads, writes, stats, lists, renames and pipes through core operations alone, on `/tmp` and the archive (Section 3.1) |
-| `posix_core_procs` | `posix_core`'s shape over processes and wakes: spawns a child and waits for it through core operations; a blocked core `read` of a pipe interrupted by a `SIGUSR1` the child sends answers `EINTR` with the handler run once, and with `SA_RESTART` the same read resumes and answers the bytes the child writes after (Section 3.1); `posix_core_procs_mutant_woken` must fail |
+| `posix_core_procs` | `posix_core`'s shape over processes and wakes: spawns a child and waits for it through core operations; a blocked core `read` of a pipe interrupted by a `SIGUSR1` the child sends answers `EINTR` with the handler run once, and with `SA_RESTART` the read is made again and answers the bytes the child writes after (Section 3.1); `posix_core_procs_mutant_woken` must fail |
 | `posix_split` | the runner check of Section 3.1 over `posix/rt/src/`, the glue's objects and musl's defined symbols, with its six mutant trees refused by file and name |
 | `posix_native_read` | the native `read` fixture beside musl's `fread` on one fd, its call counter at exactly the program's own `read` calls (Section 3.1); `_mutant_table`, `_mutant_noexport` and `_mutant_wholemusl` must fail |
 | `toybox_script` | `sh /etc/m6.sh`: the commands of the transcript below, non-interactive, output asserted line for line, plus the spawn patch's paths and the shell's features without fork: `( ... )` and `$( ... )` (the re-exec of `/bin/toybox`, with a variable set before it read inside); `sh -c 'exit 4' & wait -n; echo $?` printing 4, before any `$( )`; `{ echo a; echo b; } \| cat` (a compound command in a non-last segment, a subshell) printing `a` and `b`; a here-doc (`cat <<EOF`, kept by toysh in an unlinked `/tmp` file); a missing command (127); a script without `#!` run through `sh --`; a file without its execute bit run through `find -exec` (126); `xargs` running a command with `/dev/null` as its stdin, and splitting a long input into more than one command with none refused; process substitution (`cat <(echo x)`) failing with `ENOENT`, as M6 cuts it (Section 6.4) |
@@ -3327,8 +3350,9 @@ servers. It covers:
   (the core's request dropped, its state whole), `PeerClosed` from a server
   that died (`EIO`, as the errors of Section 3.1 say), a pipe's last writer
   gone (end of file) and its last reader gone (`EPIPE`, `piped`'s answer), `Woken`
-  with and without `SA_RESTART` (`EINTR`, or the same claim resolved again
-  with its areas still lent and nothing sent twice), and short answers at
+  with and without `SA_RESTART` (`EINTR`, or the request made again), each
+  with the claim let go before the handler runs, an answer that came with the
+  wake, a handler that jumps out, and short answers at
   the 4 KiB and 8 KiB boundaries, which a regular file's `read` loops past
   and a pipe's `read` returns;
 - the fd table under `dup`, `dup3`, `fcntl` (`F_DUPFD`, `F_DUPFD_CLOEXEC`,
