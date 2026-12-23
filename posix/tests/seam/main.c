@@ -167,6 +167,9 @@ static const struct {
 	{ "dirent_seek", dirent_seek },
 	{ "dirent_serial", dirent_serial },
 	{ "dirent_kinds", dirent_kinds },
+	{ "names_files", names_files },
+	{ "names_cwd", names_cwd },
+	{ "names_args", names_args },
 	{ "malloc_grow", malloc_grow },
 	{ "malloc_zero", malloc_zero },
 	{ "malloc_exhaust", malloc_exhaust },
@@ -222,6 +225,10 @@ int main(int argc, char **argv)
 	}
 	if (strcmp(mode, "child-descriptors") == 0) {
 		child_descriptors(argc, argv);
+		return failure_count ? 1 : 0;
+	}
+	if (strcmp(mode, "child-names") == 0) {
+		child_names(argc, argv);
 		return failure_count ? 1 : 0;
 	}
 	for (i = 0; i < sizeof tests / sizeof tests[0]; i++) {

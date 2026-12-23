@@ -19,7 +19,8 @@
 //! # Directories
 //!
 //! A server answers `Readdir` in its own packed form (the kind, the name's
-//! length and the name) and the core hands the entries on as `DirEntry`s. The
+//! length and the name) and the core hands the entries on as `DirEntry`s. A
+//! name is bytes, any but `/` and NUL, and nothing here takes it for text. The
 //! core keeps each directory's cookie, so `seek` to 0 rewinds one. A request
 //! asks for an eighth of what the caller has room for, the most a packed entry
 //! grows by in a `linux_dirent64`-sized record, and never more than 8 KiB of
@@ -83,8 +84,12 @@ public struct DirEntry {
     ino: UInt64,
     /// The position of the entry after this one.
     off: UInt64,
-    name: String,
+    /// The name's bytes, which need not be UTF-8: no `String` holds every name.
+    name: Vector<UInt8>,
 }
+
+@synthesize
+extension DirEntry: ExplicitCopy {}
 
 /// The most bytes of the caller's room one `read_dir` answers.
 public static DIR_ANSWER_MAX: Int = 8192
@@ -561,7 +566,8 @@ func dir_request(conn: Int, cookie: UInt64, want: Int) -> Result<DirRead, Errno>
 }
 
 /// The entries the `len` bytes of the wire buffer hold, numbered from
-/// `pos` + 1.
+/// `pos` + 1. Each has a copy of its name, since a signal handler that runs
+/// before the caller has read them may read a directory into the same buffer.
 func dir_entries(len: Int, pos: UInt64) unsafe -> Result<Vector<DirEntry>, Errno> {
     let wire = work_at(DIR_WIRE_AT) as UnsafePointer<UInt8>
     var out = Vector<DirEntry>()
@@ -576,16 +582,12 @@ func dir_entries(len: Int, pos: UInt64) unsafe -> Result<Vector<DirEntry>, Errno
         if kind == None || size == 0 || at + 2 + size > len {
             return Errno.EIO
         }
-        var name = StringBuilder()
-        var i = 0
-        while i < size {
-            try name.append(Byte(wire[at + 2 + i])) catch {
-                return Errno.ENOMEM
-            }
-            i = i + 1
+        var name = Vector<UInt8>()
+        try name.append(&wire[(at + 2)..(at + 2 + size)]) catch {
+            return Errno.ENOMEM
         }
         n = n + 1
-        try out.push(DirEntry(kind: kind!, ino: n, off: n, name: name.build())) catch {
+        try out.push(DirEntry(kind: kind!, ino: n, off: n, name: move name)) catch {
             return Errno.ENOMEM
         }
         at = at + 2 + size

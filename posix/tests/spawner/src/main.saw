@@ -16,8 +16,8 @@
 // A sink answers `nsproto`'s `Write` (the bytes inline in the request, or read
 // from each area the request lends, within the lengths its meta gives) with
 // the count written, and any other op with `EINVAL`. Each line written is
-// printed as `SOS fdN: LINE`, a partial line held until its newline or the
-// program's death.
+// printed as `SOS fdN: LINE`, its bytes as the program wrote them, a partial
+// line held until its newline or the program's death.
 //
 // It starts the program under `TAG_SYSTEM`, serves the sinks until the program
 // dies and prints its death:
@@ -139,7 +139,7 @@ func launch(system: &System, proc: &Process, image: &Memory, dest: &Memory, pool
         let (inlet, outlet) = try proc.pipe_create()
         try give_inlet(&child, move inlet, fd_tag(numbers[i]))
         try give_outlet(&waiter, move outlet, KEY_SINK + (numbers[i] as UInt))
-        try! sinks.push(Sink(fd: numbers[i], line: StringBuilder()))
+        try! sinks.push(Sink(fd: numbers[i], line: Vector<UInt8>()))
         i = i + 1
     }
 
@@ -163,7 +163,7 @@ func launch(system: &System, proc: &Process, image: &Memory, dest: &Memory, pool
         var s = 0
         while s < sinks.len() {
             if KEY_SINK + (sinks[s].fd as UInt) == key {
-                sink_delivery(&var sinks[s], &waiter, move wake)
+                sink_delivery(&system, &var sinks[s], &waiter, move wake)
                 break
             }
             s = s + 1
@@ -172,7 +172,7 @@ func launch(system: &System, proc: &Process, image: &Memory, dest: &Memory, pool
     let death = try child.death()
     var s = 0
     while s < sinks.len() {
-        sinks[s].flush()
+        sinks[s].flush(&system)
         s = s + 1
     }
     show(&death)
@@ -186,31 +186,36 @@ func launch(system: &System, proc: &Process, image: &Memory, dest: &Memory, pool
 /// One fd's sink: the fd's number and the line being written.
 struct Sink {
     fd: Int
-    line: StringBuilder
+    line: Vector<UInt8>
 }
 
 extension Sink: NoCopy {}
 
 extension Sink {
-    /// Print the line held, if any.
-    func flush(&var self) {
+    /// Print the line held, if any. Its bytes are the program's and need not be
+    /// text, so they go to the console as they are.
+    func flush(&var self, system: &System) {
         if self.line.len() > 0 {
-            print("SOS fd{}: {}", self.fd, self.line.build())
+            print("SOS fd{}: ", self.fd, terminator: "")
+            for b in self.line {
+                let _ = system.debug_print_byte(b)
+            }
+            print("")
             self.line.clear()
         }
     }
 
     /// Take `n` bytes of `SINK_BUF` as written: each newline ends a line.
-    func feed(&var self, n: Int) unsafe {
+    func feed(&var self, system: &System, n: Int) unsafe {
         var i = 0
         while i < n {
             let b = SINK_BUF[i]
             if b == 0x0A {
-                self.flush()
+                self.flush(&system)
                 i = i + 1
                 continue
             }
-            try! self.line.append(Byte(b))
+            try! self.line.push(b)
             i = i + 1
         }
     }
@@ -238,7 +243,7 @@ func kind_of(r: &WaitResult) -> Int {
 
 /// A delivery on a sink's connection: a request, or the program's last inlet
 /// gone, which ends the attachment.
-func sink_delivery(sink: &var Sink, waiter: &Waiter, wake: WaitResult) {
+func sink_delivery(system: &System, sink: &var Sink, waiter: &Waiter, wake: WaitResult) {
     if kind_of(&wake) == KIND_GONE {
         let _ = waiter.remove(KEY_SINK + (sink.fd as UInt))
         return
@@ -246,7 +251,7 @@ func sink_delivery(sink: &var Sink, waiter: &Waiter, wake: WaitResult) {
     let w = move wake
     let (_, what) = (move w).open()
     match what {
-        case Message(m, r) -> sink_request(&var sink, move m, move r),
+        case Message(m, r) -> sink_request(&system, &var sink, move m, move r),
         case _ -> {},
     }
 }
@@ -259,7 +264,7 @@ func answer(request: PipeRequest, f: &Frame) {
 
 /// Serve one request: a `Write` is printed and counted, anything else is
 /// `EINVAL`.
-func sink_request(sink: &var Sink, m: PipeMsg, r: PipeRequest) unsafe {
+func sink_request(system: &System, sink: &var Sink, m: PipeMsg, r: PipeRequest) unsafe {
     let msg = move m
     let frame = Frame(len: msg.len, bytes: msg.bytes)
     var lent = [0, 0]
@@ -315,7 +320,7 @@ func sink_request(sink: &var Sink, m: PipeMsg, r: PipeRequest) unsafe {
             return
         }
     }
-    sink.feed(n)
+    sink.feed(&system, n)
     answer(move request, &Reply.count(n as UInt64))
 }
 

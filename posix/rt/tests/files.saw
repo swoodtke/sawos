@@ -17,8 +17,8 @@ import nsproto.{DirRead, FLAG_OFFSET, FLAG_TOKEN, FLAG_WRITE, FileKind, Frame, N
                 Request}
 import sosposix.cabi.views.{CBytes, CBytesMut, Fd, Path}
 import sosposix.core.errno.{Errno}
-import sosposix.core.files.{DIR_ANSWER_MAX, Whence, open_at, read, read_at, read_dir, read_vec, seek,
-                            set_status_flags, stat_at, stat_fd, stat_of, write_at}
+import sosposix.core.files.{DIR_ANSWER_MAX, DirEntry, Whence, open_at, read, read_at, read_dir,
+                            read_vec, seek, set_status_flags, stat_at, stat_fd, stat_of, write_at}
 import sosposix.core.info.{TimeSpec}
 import sosposix.core.io.{CALL_FAILED, CALL_OK, CALL_PEER_CLOSED, CALL_PENDING, IoCall, NAMESPACE,
                          RESOLVE_OR_DROP,
@@ -38,6 +38,17 @@ func check(ok: Bool, what: String) {
         print("failed: {what}")
     }
     assert(ok, what)
+}
+
+/// Whether the entry's name is the bytes of `text`.
+func is_named(entry: &DirEntry, text: String) -> Bool {
+    if entry.name.len() != text.len() { return false }
+    var i = 0
+    while i < text.len() {
+        if entry.name[i] != text.byte_at(i) { return false }
+        i = i + 1
+    }
+    true
 }
 
 unsafe static var NET_AT: UInt = 0
@@ -511,6 +522,7 @@ func main() {
     seeking()
     stats()
     directories()
+    raw_names()
     lookups()
     names()
     working_directory()
@@ -1296,11 +1308,11 @@ func directories() unsafe {
     // Room for a request of 4 bytes: two entries need 3 and 4.
     let first = try! read_dir(Fd(number: fd), 32, 19)
     check(SEEN[start].op == NsOp.Readdir && LAST.b == 4, "an eighth of the room is asked")
-    check(first.len() == 1 && first[0].name == "a" && first[0].kind == FileKind.Regular,
+    check(first.len() == 1 && is_named(&first[0], "a") && first[0].kind == FileKind.Regular,
           "the entries that fit the answer")
     check(first[0].ino == 1 && first[0].off == 1, "numbered from 1")
     let second = try! read_dir(Fd(number: fd), 80, 19)
-    check(second.len() == 2 && second[0].name == "bb" && second[1].name == "ccc"
+    check(second.len() == 2 && is_named(&second[0], "bb") && is_named(&second[1], "ccc")
           && second[1].kind == FileKind.Directory, "the next call goes on from the cookie")
     check(second[1].ino == 3 && second[1].off == 3, "numbering goes on")
 
@@ -1309,13 +1321,13 @@ func directories() unsafe {
     check(SEEN_N == asked, "and nothing is sent")
     let everything = try! read_dir(Fd(number: fd), 100_000, 19)
     check(LAST.op == NsOp.Readdir && LAST.b == 1024, "the room is clamped: 8 KiB, an eighth of it")
-    check(everything.len() == 2 && everything[0].name == "dddd" && everything[1].name == "eeeee",
+    check(everything.len() == 2 && is_named(&everything[0], "dddd") && is_named(&everything[1], "eeeee"),
           "the rest")
     check((try! read_dir(Fd(number: fd), 100_000, 19)).len() == 0, "none at the end")
 
     check(count_of(seek(Fd(number: fd), 0, Whence.Set)) == 0, "rewinddir is a seek to 0")
     let again = try! read_dir(Fd(number: fd), 100_000, 19)
-    check(again.len() == 5 && again[0].name == "a" && again[0].ino == 1, "it starts again")
+    check(again.len() == 5 && is_named(&again[0], "a") && again[0].ino == 1, "it starts again")
     check(fails(seek(Fd(number: fd), 10, Whence.Set), Errno.EINVAL), "any other seek is EINVAL")
     check(fails(seek(Fd(number: fd), 0, Whence.End), Errno.EINVAL), "from the end too")
 
@@ -1324,6 +1336,31 @@ func directories() unsafe {
     check(fails(read_dir(Fd(number: 9), 100, 19), Errno.EBADF), "a closed fd is EBADF")
     check(DIR_ANSWER_MAX == 8192, "an answer is at most 8 KiB")
     check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// Names that are not UTF-8, a byte that begins no character and the first
+/// byte of one that never ends, are listed as the bytes they are.
+func raw_names() unsafe {
+    var net = Net.new()
+    var core = NsCore.new(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let fd = try! open_at(Dir.Cwd, cstr(0, "/"), flags(Access.ReadOnly), Mode(bits: 0))
+    let packed: [UInt8; 8] = [1, 3, 0x61, 0xFF, 0x62, 1, 1, 0xC3]
+    var i = 0
+    while i < 8 {
+        STAMP[i] = packed[i]
+        i = i + 1
+    }
+    STAMP_N = 8
+    OVER = Reply.readdir(&DirRead(count: 8, next: 2))
+    OVER_AT = SEEN_N
+    let got = try! read_dir(Fd(number: fd), 8192, 19)
+    OVER_AT = -1
+    check(got.len() == 2, "both are listed")
+    check(got[0].name.len() == 3 && got[0].name[0] == 0x61 && got[0].name[1] == 0xFF
+          && got[0].name[2] == 0x62, "a, 0xFF and b")
+    check(got[1].name.len() == 1 && got[1].name[0] == 0xC3, "0xC3 alone")
 }
 
 /// A name longer than an eighth of the room, and what a short room does.
@@ -1346,12 +1383,12 @@ func long_names() unsafe {
     // The room is 2048, as musl's directory buffer is: 256 bytes are asked,
     // which the 255-byte name's 257 do not fit, and the server says so.
     let one = try! read_dir(Fd(number: fd), 2048, 19)
-    check(one.len() == 1 && one[0].name == big, "the 255-byte name is listed")
+    check(one.len() == 1 && is_named(&one[0], big), "the 255-byte name is listed")
     check(SEEN_N == start + 2 && SEEN[start].a0 == 256 && SEEN[start + 1].a0 == 257,
           "asked again for the longest entry there is")
     check(SEEN[start].op == NsOp.Readdir && SEEN[start + 1].op == NsOp.Readdir, "both Readdirs")
     let two = try! read_dir(Fd(number: fd), 2048, 19)
-    check(two.len() == 1 && two[0].name == "z" && two[0].ino == 2, "and the entry after it")
+    check(two.len() == 1 && is_named(&two[0], "z") && two[0].ino == 2, "and the entry after it")
     check((try! read_dir(Fd(number: fd), 2048, 19)).len() == 0, "then the end")
 
     // A room that holds no record of the name is EINVAL, never an empty
@@ -1364,7 +1401,7 @@ func long_names() unsafe {
     check(fails(read_dir(Fd(number: fd), 200, 19), Errno.EINVAL), "a room under the record is EINVAL")
     OVER_AT = -1
     let after = try! read_dir(Fd(number: fd), 2048, 19)
-    check(after.len() == 1 && after[0].name == big, "and the directory is where it was")
+    check(after.len() == 1 && is_named(&after[0], big), "and the directory is where it was")
     check(net.violations == 0, "no area op outside what was lent")
 }
 
@@ -1390,11 +1427,11 @@ func partial_rooms() unsafe {
     // 130 bytes of room: 16 are asked and the 102 of the name are refused;
     // 257 are asked and the answer holds all three, of which one record fits.
     let alone = try! read_dir(Fd(number: fd), 130, 19)
-    check(alone.len() == 1 && alone[0].name == mid, "a room of one record lists the long name")
+    check(alone.len() == 1 && is_named(&alone[0], mid), "a room of one record lists the long name")
     check(SEEN_N == before + 3 && SEEN[before + 2].a0 == 102 && LAST.a == 0,
           "and the entries are asked for again, alone, from the cookie they came with")
     let rest = try! read_dir(Fd(number: fd), 130, 19)
-    check(rest.len() == 2 && rest[0].name == "a" && rest[1].name == "b" && rest[1].ino == 3,
+    check(rest.len() == 2 && is_named(&rest[0], "a") && is_named(&rest[1], "b") && rest[1].ino == 3,
           "the entries that did not fit come next")
     check(net.violations == 0, "no area op outside what was lent")
 }
@@ -1666,7 +1703,7 @@ func hostile_answers() unsafe {
     // A well-formed stamped answer is read; each malformed one is EIO.
     stamp(3, 1, 1, 0x61)
     let good = try! read_dir(Fd(number: fd), 8192, 19)
-    check(good.len() == 1 && good[0].name == "a", "an entry stamped in the answer is read")
+    check(good.len() == 1 && is_named(&good[0], "a"), "an entry stamped in the answer is read")
     stamp(2, 1, 1, 0x61)
     check(fails(read_dir(Fd(number: fd), 8192, 19), Errno.EIO), "an entry of two bytes is EIO")
     stamp(3, 1, 0, 0x61)
@@ -1759,7 +1796,7 @@ func fresh_connections() {
     check(close(Fd(number: first)).is_ok(), "closed")
     let again = try! open_at(Dir.Cwd, cstr(0, "/"), dirf, Mode(bits: 0))
     let list = try! read_dir(Fd(number: again), 4096, 19)
-    check(list.len() == 3 && list[0].name == "a" && list[0].ino == 1 && list[2].ino == 3,
+    check(list.len() == 3 && is_named(&list[0], "a") && list[0].ino == 1 && list[2].ino == 3,
           "opened again it lists every entry, numbered from 1")
 }
 
@@ -1906,12 +1943,12 @@ func room_edges() {
     let _ = fs.add_file("/a", "")
     let fd = try! open_at(Dir.Cwd, cstr(0, "/"), flags(Access.ReadOnly), Mode(bits: 0))
     let both = try! read_dir(Fd(number: fd), 144, 19)
-    check(both.len() == 2 && both[0].name == mid && both[1].name == "a", "a room of two records' sum lists both")
+    check(both.len() == 2 && is_named(&both[0], mid) && is_named(&both[1], "a"), "a room of two records' sum lists both")
     check(count_of(seek(Fd(number: fd), 0, Whence.Set)) == 0, "rewind")
     let one = try! read_dir(Fd(number: fd), 143, 19)
-    check(one.len() == 1 && one[0].name == mid, "a byte less lists the first")
+    check(one.len() == 1 && is_named(&one[0], mid), "a byte less lists the first")
     let rest = try! read_dir(Fd(number: fd), 143, 19)
-    check(rest.len() == 1 && rest[0].name == "a", "and the other comes next")
+    check(rest.len() == 1 && is_named(&rest[0], "a"), "and the other comes next")
 }
 
 /// The directory changes between the request and the one that asks again: the
@@ -1940,10 +1977,10 @@ func changed(add: Bool) unsafe {
     let got = try! read_dir(Fd(number: fd), 130, 19)
     check(SEEN_N == HOOK_AT + 1, "the second ask was made")
     if add {
-        check(got.len() == 3 && got[0].name == "xyz" && got[1].name == "a" && got[2].name == "b",
+        check(got.len() == 3 && is_named(&got[0], "xyz") && is_named(&got[1], "a") && is_named(&got[2], "b"),
               "a name made in between is listed with the rest")
     } else {
-        check(got.len() == 2 && got[0].name == "a" && got[1].name == "b",
+        check(got.len() == 2 && is_named(&got[0], "a") && is_named(&got[1], "b"),
               "an entry removed in between is not listed, and the rest are")
     }
     check((try! read_dir(Fd(number: fd), 130, 19)).len() == 0, "and the directory goes on from them")
@@ -1983,7 +2020,7 @@ func refused_reask() unsafe {
     let got = try! read_dir(Fd(number: fd), 200, 19)
     check(SEEN_N == HOOK_AT + 2, "the refused ask is made again")
     check(SEEN[HOOK_AT + 1].a0 == 257, "for the longest entry there is")
-    check(got.len() == 1 && got[0].name == tall, "and the entry that is first now is listed")
+    check(got.len() == 1 && is_named(&got[0], tall), "and the entry that is first now is listed")
 }
 
 /// A name of `n` bytes.
@@ -2019,7 +2056,7 @@ func reask_case(second: Int, hooks: Int) unsafe -> Int {
     match read_dir(Fd(number: fd), 130, 19) {
         case Ok(list) -> {
             listed = list.len()
-            last_is_a = list[list.len() - 1].name == "a"
+            last_is_a = is_named(&list[list.len() - 1], "a")
         },
         case Err(e) -> { errno = e as Int },
     }

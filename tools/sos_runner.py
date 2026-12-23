@@ -5184,6 +5184,41 @@ NOT_MADE_AGAIN = (
     "        status = port().call(conn, call_at())\n    }\n",
     "        CALL.wakeable = false\n        return Errno.EINTR\n    }\n")
 
+
+def _checked_text(path, before, length, byte, refusal):
+    """The edits of `path`, a file of `posix/rt`'s core, that hold `length`
+    bytes to be text ahead of the line `before`: a checked conversion to a
+    `String`, which answers `refusal` when they are not UTF-8. `byte` is the
+    byte at `checked_at`."""
+    pad = before[:len(before) - len(before.lstrip())]
+    lines = ("var checked = Data()",
+             "var checked_at = 0",
+             f"while checked_at < {length} {{",
+             f"    try! checked.push({byte})",
+             "    checked_at = checked_at + 1",
+             "}",
+             f"let _ = try checked.to_string() catch {{ return {refusal} }}")
+    errno = "import sosposix.core.errno.{Errno}\n"
+    return [("package", "posix/rt", path, errno,
+             "import std.data.{Data}\n" + errno),
+            ("package", "posix/rt", path, before,
+             "".join(f"{pad}{line}\n" for line in lines) + before)]
+
+
+# A listed name, a path's component and a spawn's string that must be UTF-8.
+NAMES_AS_TEXT = [
+    *_checked_text("src/core/files.saw", "        var name = Vector<UInt8>()\n",
+                   "size", "wire[at + 2 + checked_at]", "Errno.EIO"),
+    *_checked_text("src/core/ns.saw",
+                   "            if n > NAME_MAX || "
+                   "len + 1 + n > PATH_MAX - 1 {\n",
+                   "n", "r[i + checked_at]", "Errno.EINVAL"),
+    *_checked_text("src/core/spawn.saw",
+                   "    if BLOCK.text_put + text.len + 1 > BLOCK.text {\n",
+                   "text.len",
+                   "(text.addr as UnsafePointer<UInt8>)[checked_at]",
+                   "Errno.EINVAL")]
+
 # The lines `posix_signal_answers` prints.
 POSIX_SIGNAL_ANSWERS_OUT = [
     'SOS posixrun: fd1: signals: a child that never ends is spawned\n',
@@ -29552,8 +29587,9 @@ def _posix_start_mutants(cases):
         # drawn; SETSIGDEF dropped; a handler not told who sent its signal;
         # musl's own `__map_file`, which leaves a zone file unread and every
         # time UTC; a socket's refusal that says there are no sockets at all,
-        # which musl does not take for a name service that is not there; and
-        # ESPIPE answered as another number.
+        # which musl does not take for a name service that is not there; ESPIPE
+        # answered as another number; and a listed name, a path's component and
+        # a spawn's string that must be UTF-8.
         dict(by["posix_seam"], name="posix_seam_mutant_rules",
              expect_red=True,
              red_by=["stdio_seek: expected pass, got fail (exit=1)",
@@ -29568,7 +29604,14 @@ def _posix_start_mutants(cases):
                      "1768478400 is 2026-01-15 12:00:00 UTC +0000, dst 0, "
                      "not 2026-01-15 08:30:00 NEW -0330",
                      "passwd_missing: expected pass, got fail (exit=1)",
-                     "errno_failures: expected pass, got fail (exit=1)"],
+                     "errno_failures: expected pass, got fail (exit=1)",
+                     "names_files: expected pass, got fail (exit=1)",
+                     "made, the listing ends: I/O error",
+                     "61ff62 by its path: Invalid argument",
+                     "names_cwd: expected pass, got fail (exit=1)",
+                     "mkdir(raw_dir, 0755) == 0: Invalid argument",
+                     "names_args: expected pass, got fail (exit=1)",
+                     "the spawn of /bin/seam: Invalid argument"],
              mutate=[("package", "posix/rt", "src/core/files.saw",
                       "case Cur -> { origin = 1 },",
                       "case Cur -> { origin = 0 },"),
@@ -29594,7 +29637,8 @@ def _posix_start_mutants(cases):
                       "case Socket -> ret_errno(Errno.EAFNOSUPPORT),",
                       "case Socket -> ret_errno(Errno.ENOSYS),"),
                      ("package", "posix/rt", "src/linux/ret.saw",
-                      "case ESPIPE -> 29,", "case ESPIPE -> 22,")]),
+                      "case ESPIPE -> 29,", "case ESPIPE -> 22,"),
+                     *NAMES_AS_TEXT]),
         # libc-test's patched files, each in its form as upstream has it. Four
         # tests, and three that a helper fills the memory for, fail at what the
         # patch takes away; the last reads a table that nothing in the program
@@ -37291,6 +37335,18 @@ HOSTED_MUTANTS = [
          new='        if used + record > limit + 1 {',
          test='files',
          why='a record one byte past the room is listed'),
+    dict(name='posix-readdir-name-ascii', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/files.saw',
+         old='        n = n + 1\n        try out.push(DirEntry(',
+         new='        for byte in name {\n            if byte > 0x7F {\n                return Errno.EIO\n            }\n        }\n        n = n + 1\n        try out.push(DirEntry(',
+         test='files',
+         why='a listed name must be ASCII'),
+    dict(name='posix-dirent-name-ascii', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/cabi/views.saw',
+         old='            q[offset + i] = text[i]\n',
+         new='            q[offset + i] = text[i] & 0x7F\n',
+         test='layouts',
+         why="a record's name is written as seven-bit characters"),
     dict(name='posix-readdir-reask-eio', package=os.path.join(POSIX_DIR, "rt"),
          file='src/core/files.saw',
          old='        answer = try ask_dir(entry.conn, cookie, fit.packed)\n        out = try dir_entries(answer.count as Int, pos)\n',
