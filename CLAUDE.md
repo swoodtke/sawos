@@ -275,12 +275,14 @@ posix/             # the POSIX userspace's C and its backend, arm64 only:
                    # (C programs of its cases: musl-smoke, binary128 with the
                    # vectors `tools/binary128_vectors.py` writes, start,
                    # hello, answers, malloc, ttyposix (the terminal's ioctls
-                   # and a line typed, as `procd`'s first program), files (the
+                   # and a line typed, as `procd`'s first program, and `^C` at a
+                   # read that waits for a key), files (the
                    # files through musl, run
                    # by `procd`), procs (processes through musl: spawn, wait,
                    # kill, the file actions and what a child inherits, which
                    # spawns itself in its `child-` modes, and in signals.c
-                   # the signals: `sig-` modes), nativeread (a
+                   # the signals: `sig-` modes, and in jumps.c handlers that
+                   # jump out of a call: `jump-` modes), nativeread (a
                    # native `read` in Saw, linked
                    # ahead of musl's archive, beside `fread` on one fd);
                    # layouts.c, the layout check's C;

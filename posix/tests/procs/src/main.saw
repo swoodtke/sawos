@@ -1,6 +1,141 @@
 //! The Saw of the procs program: the imports that compile the backend into the
-//! image. `posixport` holds the image's `_start`, and `sosposix.linux.decode`
-//! the Linux front end's `__sos_syscall`.
+//! image, and a kernel side of the program's own over the backend's.
+//! `posixport` holds the image's `_start`, and `sosposix.linux.decode` the Linux
+//! front end's `__sos_syscall`.
+//!
+//! The kernel side makes every call as the one under it does. It counts the
+//! calls a wake could end (`requests_made`), and where the program asks
+//! (`meet_at_wake`) it makes a moment that no program could time: a wake has
+//! ended the call, its request is with the server, and the answer comes before
+//! the backend asks for it.
 
+import nsproto.{BODY_BYTES, MAX_INLINE_DATA, Request}
 import posixport as _
+import posixport.{handles_held}
+import procproto.{ProcBody, ProcRequest}
+import sosposix.cabi.views.{fd}
+import sosposix.core.io.{CALL_OK, CALL_WOKEN, CARRY_NONE, IoCall, Lend, NO_ADOPT, PROC}
+import sosposix.core.port.{Port, install, port}
+import sosposix.core.sigstate.{deliverable}
+import sosposix.core.state.{fd_entry}
 import sosposix.linux.decode as _
+
+/// The calls a wake could end that were made since `count_requests`, and the
+/// kernel side's call that the counting one makes.
+unsafe static var MADE: Int = 0
+unsafe static var MAKE: FuncPointer<(Int, UInt) sync -> Int>? = None
+
+/// What the next signal that ends a call already with its server has the kernel
+/// side do: write a byte to `MEET_GO`, and then wait for a byte of `MEET_DONE`,
+/// or for the child `MEET_KID` to be gone when that is not 0. `MEET_GO` is below
+/// 0 when nothing is asked, and `MET` counts the times it was done.
+unsafe static var MEET_GO: Int = -1
+unsafe static var MEET_DONE: Int = 0
+unsafe static var MEET_KID: Int = 0
+unsafe static var MET: Int = 0
+
+/// The record of the kernel side's own calls: the backend's holds the call that
+/// the wake ended.
+unsafe static var ASK: IoCall = IoCall(
+    body: [0; BODY_BYTES], body_len: 0, areas: [Lend(addr: 0, len: 0, write: false); 2],
+    reply: [0; BODY_BYTES], reply_len: 0, adopt: NO_ADOPT, adopt2: NO_ADOPT,
+    carry: CARRY_NONE, carry_conns: [NO_ADOPT; 4], carry_count: 0, wakeable: false)
+
+/// The handles the process holds.
+@export("handles_now")
+func handles_now() -> Int {
+    handles_held()
+}
+
+/// Begin to count the wakeable calls, by a kernel side that counts each and
+/// makes it.
+@export("count_requests")
+func count_requests() unsafe {
+    if MAKE != None {
+        return
+    }
+    var counting = port()
+    MAKE = counting.call
+    counting.call = counted_call
+    install(counting)
+}
+
+@export("requests_made")
+func requests_made() unsafe -> Int {
+    MADE
+}
+
+/// Have the next signal that ends a call already with its server wait for the
+/// call's answer to have come: tell the child by fd `go`, and wait for its byte
+/// on fd `done`, or for the end of the child `kid` to be given out when `kid` is
+/// not 0.
+@export("meet_at_wake")
+func meet_at_wake(go: Int, done: Int, kid: Int) unsafe {
+    count_requests()
+    MEET_GO = go
+    MEET_DONE = done
+    MEET_KID = kid
+}
+
+@export("met")
+func met() unsafe -> Int {
+    MET
+}
+
+/// The status byte the reply to the request in `ASK` begins with.
+func ask(conn: Int) unsafe -> UInt8 {
+    guard let make = MAKE else {
+        panic("procs: a call is counted before the count began")
+    }
+    let status = make(conn, ((&var ASK) as UnsafePointer<IoCall>) as UInt)
+    if status != CALL_OK {
+        panic("procs: a call of the program's kernel side answered {}", status)
+    }
+    ASK.reply[0]
+}
+
+/// Send `req` to the description of fd `number`.
+func ask_fd(number: Int, req: &Request) unsafe -> UInt8 {
+    let frame = req.encode()
+    ASK.body = frame.bytes
+    ASK.body_len = frame.len
+    ask(fd_entry(fd(number).number).conn)
+}
+
+/// Tell the child, and wait until what it did has been answered. The server
+/// answers a call that waits for it before it answers the one made here.
+func meet() unsafe {
+    var go: [UInt8; MAX_INLINE_DATA] = [0; MAX_INLINE_DATA]
+    go[0] = 0x67
+    let _ = ask_fd(MEET_GO, &Request.write(1).with_inline(&go, 1))
+    if MEET_KID == 0 {
+        let _ = ask_fd(MEET_DONE, &Request.read(1))
+    } else {
+        // A child that has ended is there for `kill` until a wait has it.
+        while {
+            var body = ProcBody.empty()
+            ASK.body_len = ProcRequest.Kill(MEET_KID, 0).encode(&var body)
+            ASK.body = body.bytes
+            if ask(PROC) != 0 {
+                break
+            }
+        }
+    }
+    MEET_GO = -1
+    MET = MET + 1
+}
+
+func counted_call(conn: Int, call: UInt) unsafe sync -> Int {
+    guard let make = MAKE else {
+        panic("procs: a call is counted before the count began")
+    }
+    let wakeable = (call as UnsafePointer<IoCall>)[0].wakeable
+    if wakeable {
+        MADE = MADE + 1
+    }
+    let status = make(conn, call)
+    if wakeable && status == CALL_WOKEN && MEET_GO >= 0 && deliverable() {
+        meet()
+    }
+    status
+}

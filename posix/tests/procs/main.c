@@ -19,6 +19,7 @@
  *                opened
  *   bad-spawn-*  a spawn whose pointer is not the process's, which ends it
  *   sig-*        the backend's signals, in signals.c
+ *   jump-*       handlers that jump out of a call, in jumps.c
  *
  * Each line is "procs: WHAT", or "procs: FAILED WHAT" when the check did not
  * hold, and the program exits 55 only when every one held.
@@ -41,6 +42,7 @@
 extern char **environ;
 
 /* The signal modes, in signals.c. */
+int jumps_main(const char *mode);
 int signals_main(const char *mode, int argc, char **argv);
 
 static int failures;
@@ -700,6 +702,8 @@ int main(int argc, char **argv)
 	}
 	if (strncmp(mode, "sig-", 4) == 0)
 		return signals_main(mode, argc, argv);
+	if (strncmp(mode, "jump-", 5) == 0)
+		return jumps_main(mode);
 	if (strcmp(mode, "child-exit") == 0)
 		return argc > 2 ? atoi(argv[2]) : 0;
 	if (strcmp(mode, "child-wait") == 0)

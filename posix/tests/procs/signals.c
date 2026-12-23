@@ -15,8 +15,10 @@
  *   sig-norestart    the read goes on and gets what the handler wrote, without
  *                    it the read is `EINTR`
  *   sig-answer-wait, a handler without `SA_RESTART` that does what the call it
- *   sig-answer-read  ended waits for, a child's end or a pipe's byte, and goes
- *                    on until the server has answered: the call answers it
+ *   sig-answer-read  ended waits for, a child's end or a pipe's byte: the call
+ *                    is `EINTR` and the next one gets it
+ *   sig-late-wait,   an answer that comes when a signal has ended the call and
+ *   sig-late-read    no handler has run: it is the call's
  *   sig-after-wait,  the same with the program doing it after the call: the
  *   sig-after-read   call is `EINTR` and the next one gets it
  *   sig-restart-wait a handler with `SA_RESTART` that ends the child waited for
@@ -418,10 +420,8 @@ static void restarting(int restart)
 static pid_t kid;
 static volatile sig_atomic_t in_call;
 
-/* End the child and wait until the process server has given its status to the
- * wait that is held for it: a child that has ended is still there for `kill`
- * until its status is taken. A handler that runs before the call is made does
- * nothing, and the arming is made again. */
+/* End the child. A handler that runs before the call is made does nothing, and
+ * the arming is made again. */
 static void on_alarm_end(int sig)
 {
 	(void)sig;
@@ -429,13 +429,11 @@ static void on_alarm_end(int sig)
 	if (!in_call)
 		return;
 	kill(kid, SIGKILL);
-	while (kill(kid, 0) == 0)
-		;
 }
 
-/* Write the byte and wait until the pipe's server has given it to the read that
- * is held for it: the server is done with one request before it takes the
- * next, which the poll is. */
+/* Write the byte and wait until the pipe's server has had it, which would give
+ * it to a read that is still held: the server is done with one request before
+ * it takes the next, which the poll is. */
 static void on_alarm_fill(int sig)
 {
 	struct pollfd p = { pipe_fds[1], POLLOUT, 0 };
@@ -472,15 +470,15 @@ static void answering_wait(int flags, int after)
 	h = hits;
 	in_call = 0;
 	check(armed, "a timer is armed");
-	if (after) {
+	if (after || !flags) {
 		check(n == -1 && err == EINTR && h == 1, "a wait the handler ended is EINTR");
-		kill(kid, SIGKILL);
+		if (after)
+			kill(kid, SIGKILL);
 		n = waitpid(kid, &st, 0);
 		check(n == kid && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL, "and the next wait gets the child's status");
 	} else {
 		check(n == kid && h == 1 && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL,
-		      flags ? "a wait restarted after the handler ended the child gets its status"
-			    : "a wait the handler ended, and answered, gets the child's status");
+		      "a wait restarted after the handler ended the child gets its status");
 	}
 	check(waitpid(kid, &st, 0) == -1 && errno == ECHILD, "which is given once");
 }
@@ -502,16 +500,119 @@ static void answering_read(int after)
 	h = hits;
 	in_call = 0;
 	check(armed, "a timer is armed");
-	if (after) {
-		check(n == -1 && err == EINTR && h == 1, "a read the handler ended is EINTR");
+	check(n == -1 && err == EINTR && h == 1, "a read the handler ended is EINTR");
+	if (after)
 		write(pipe_fds[1], "x", 1);
-		n = read(pipe_fds[0], &c, 1);
-		check(n == 1 && c == 'x', "and the next read gets the byte");
-	} else {
-		check(n == 1 && c == 'x' && h == 1, "a read the handler ended, and answered, gets the byte");
-	}
+	n = read(pipe_fds[0], &c, 1);
+	check(n == 1 && c == 'x', "and the next read gets the byte");
 	fcntl(pipe_fds[0], F_SETFL, O_NONBLOCK);
 	check(read(pipe_fds[0], &c, 1) == -1 && errno == EAGAIN, "which is given once");
+}
+
+/* In src/main.saw: at the next wake that ends a call whose request is with its
+ * server, the byte `go` is written and nothing more happens until the child has
+ * said it is done (fd `done`), or, for a `kid`, until its end has been given to
+ * the wait. `met` counts the times. */
+void meet_at_wake(long go, long done, long kid);
+long met(void);
+
+#define LATE_ROUNDS 4
+
+/* The other side of the late modes. Told to go (fd 0), it does what its parent's
+ * call waits for: it writes the byte (fd 1) and says so (fd 2), or ends. */
+static void late_child(int writes)
+{
+	char c;
+
+	while (read(0, &c, 1) == 1) {
+		if (!writes)
+			_exit(9);
+		write(1, "x", 1);
+		write(2, "d", 1);
+	}
+	_exit(1);
+}
+
+static void spawn_late(char *mode, int *go, int *data, int *done)
+{
+	char *av[3] = { self, mode, 0 };
+	posix_spawn_file_actions_t fa;
+
+	posix_spawn_file_actions_init(&fa);
+	posix_spawn_file_actions_adddup2(&fa, go[0], 0);
+	posix_spawn_file_actions_adddup2(&fa, data[1], 1);
+	posix_spawn_file_actions_adddup2(&fa, done[1], 2);
+	posix_spawn(&kid, self, &fa, 0, av, environ);
+	posix_spawn_file_actions_destroy(&fa);
+}
+
+static void cloexec_pipe(int *p)
+{
+	pipe2(p, O_CLOEXEC);
+}
+
+static void every(long usec)
+{
+	setitimer(ITIMER_REAL, &(struct itimerval){ .it_value.tv_usec = usec, .it_interval.tv_usec = usec }, 0);
+}
+
+/* A signal has ended the read, and the byte comes before a handler runs: it is
+ * the read's. A signal that comes before the read is with the server ends it
+ * with nothing asked, and it is made again. */
+static void late_read(void)
+{
+	int go[2], done[2], round, once = 0;
+	long before;
+	char c;
+	ssize_t n;
+
+	cloexec_pipe(go);
+	cloexec_pipe(pipe_fds);
+	cloexec_pipe(done);
+	install(SIGALRM, on_signal, 0);
+	spawn_late("sig-late-writer", go, pipe_fds, done);
+	for (round = 0; round < LATE_ROUNDS; round++) {
+		before = met();
+		meet_at_wake(go[1], done[0], 0);
+		reset();
+		every(2000);
+		c = 0;
+		do
+			n = read(pipe_fds[0], &c, 1);
+		while (n == -1 && errno == EINTR && met() == before);
+		every(0);
+		fcntl(pipe_fds[0], F_SETFL, O_NONBLOCK);
+		once += n == 1 && c == 'x' && met() == before + 1 && hits > 0 && read(pipe_fds[0], &c, 1) == -1;
+		fcntl(pipe_fds[0], F_SETFL, 0);
+	}
+	check(once == LATE_ROUNDS, "a byte that comes with a signal is the read's it ended");
+}
+
+static void late_wait(void)
+{
+	int go[2], done[2], round, once = 0, st;
+	long before;
+	pid_t n;
+
+	cloexec_pipe(go);
+	cloexec_pipe(pipe_fds);
+	cloexec_pipe(done);
+	install(SIGALRM, on_signal, 0);
+	for (round = 0; round < LATE_ROUNDS; round++) {
+		spawn_late("sig-late-ender", go, pipe_fds, done);
+		before = met();
+		meet_at_wake(go[1], 0, kid);
+		reset();
+		every(2000);
+		st = 0;
+		do
+			n = waitpid(kid, &st, 0);
+		while (n == -1 && errno == EINTR && met() == before);
+		every(0);
+		once += n == kid && WIFEXITED(st) && WEXITSTATUS(st) == 9 && met() == before + 1 && hits > 0
+			&& waitpid(kid, &st, 0) == -1;
+	}
+	check(once == LATE_ROUNDS, "a child's end that comes with a signal is the wait's it ended");
 }
 
 static void alarms(void)
@@ -781,6 +882,8 @@ int signals_main(const char *mode, int argc, char **argv)
 	if (strcmp(mode, "sig-idle-child") == 0)
 		for (;;)
 			pause();
+	if (strcmp(mode, "sig-late-writer") == 0 || strcmp(mode, "sig-late-ender") == 0)
+		late_child(strcmp(mode, "sig-late-writer") == 0);
 	if (strcmp(mode, "sig-abort") == 0)
 		aborting();
 	else if (strcmp(mode, "sig-term") == 0)
@@ -821,6 +924,10 @@ int signals_main(const char *mode, int argc, char **argv)
 			answering_wait(0, 1);
 		else if (strcmp(mode, "sig-after-read") == 0)
 			answering_read(1);
+		else if (strcmp(mode, "sig-late-wait") == 0)
+			late_wait();
+		else if (strcmp(mode, "sig-late-read") == 0)
+			late_read();
 		else if (strcmp(mode, "sig-restart-wait") == 0)
 			answering_wait(SA_RESTART, 0);
 		else if (strcmp(mode, "sig-alarm") == 0)

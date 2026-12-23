@@ -34,7 +34,8 @@
 //! server answers at the transfer's end with the count moved. The server holds
 //! the file against every other request from `Begin`'s admission to that end.
 //! The core makes one transfer at a time, so its token is 0 and its one claim
-//! is kept by the kernel side.
+//! is kept by the kernel side. A piece is a plain call, which no wake ends, so
+//! no handler runs while a transfer is open, and none can jump out of one.
 //!
 //! A loop that ends with a count may have ended on a failed request after some
 //! bytes moved, which leaves the transfer open and its claim unanswered, or on
@@ -49,7 +50,7 @@ import sosposix.cabi.views.{CBytes, Fd}
 import sosposix.core.errno.{Errno}
 import sosposix.core.ops.{Woke, finish, woken}
 import sosposix.core.port.{port}
-import sosposix.core.sigstate.{arrive_from}
+import sosposix.core.sigstate.{arrive_from, deliverable}
 import sosposix.core.state.{fd_entry, pid}
 
 /// The most bytes a write is atomic for on a pipe, and so the most a `writev`
@@ -80,11 +81,6 @@ public static CALL_WOKEN_UNSENT: Int = 6
 public static RESOLVE_OR_DROP: Int = 0
 public static RESOLVE_WAIT: Int = 1
 public static RESOLVE_WAKEABLE: Int = 2
-/// Put the kept claim aside, so that a call the handlers make has the keeping
-/// to itself, and take it back once they have run. They nest as the handlers
-/// do.
-public static RESOLVE_STASH: Int = 3
-public static RESOLVE_UNSTASH: Int = 4
 
 /// One lent range: `len` bytes at `addr`, for the server to write when
 /// `write`, to read otherwise. A length of 0 is a slot not lent.
@@ -232,62 +228,52 @@ public(package) func lend_read(slot: Int, addr: UInt, len: Int) unsafe {
 }
 
 /// Make the call `CALL` describes on connection `conn`, which a wake may end
-/// when `wakeable`. A wake runs the handlers of the signals that arrived
-/// (`woken`) and then the call goes on: from its claim when the request was
-/// staged, so nothing is sent twice and the lent areas stay lent, or again when
-/// it was not. It ends instead when a handler ran that was not installed with
-/// `SA_RESTART`: with its answer, if that came meanwhile, or `EINTR`
-/// (`stop_waiting`). A wake no handler answers is nothing. Answers the status
-/// of the call that ended.
+/// when `wakeable`. Answers the status of the call that ended.
+///
+/// A wake with a signal to deliver ends the request before the signal's
+/// handler runs, because a handler need not come back: it may leave by a jump,
+/// and a request still with the server would be answered later, into memory the
+/// program has by then for something else. An answer that has come is the
+/// call's, and the operation's `finish` runs the handlers once the program's
+/// memory holds it. With none, nothing was used up: the handlers run
+/// (`woken`), and the call is `EINTR`, or is made again when each of them was
+/// installed with `SA_RESTART`. A wake with nothing to deliver is not the
+/// call's end, and the claim is waited on again.
 public func call_on(conn: Int, wakeable: Bool) unsafe -> Result<Int, Errno> {
     CALL.wakeable = wakeable
     var status = port().call(conn, call_at())
     while status == CALL_WOKEN || status == CALL_WOKEN_UNSENT {
         let staged = status == CALL_WOKEN
-        // The handlers make core calls of their own, which rewrite the record
-        // and take the one kept claim. The call they interrupted has both back
-        // when they are done.
-        let interrupted = CALL
-        if staged && port().resolve(call_at(), RESOLVE_STASH) != CALL_OK {
-            // There is no room to put the claim aside, and the handlers
-            // would take it: the call ends before they run.
-            return stop_waiting(Errno.ENOMEM)
+        if not deliverable() {
+            // A signal that arrives from here on latches a wake, which ends
+            // the next park at once.
+            status = if staged {
+                port().resolve(call_at(), RESOLVE_WAKEABLE)
+            } else {
+                port().call(conn, call_at())
+            }
+            continue
         }
-        let outcome = woken()
         if staged {
-            let _ = port().resolve(call_at(), RESOLVE_UNSTASH)
+            // One step of the kernel side: an answer lands before it and is
+            // taken, or is refused and stays with the server.
+            let ended = port().resolve(call_at(), RESOLVE_OR_DROP)
+            if ended != CALL_PENDING {
+                status = ended
+                break
+            }
         }
+        // The handlers make core calls of their own, which rewrite the record.
+        let interrupted = CALL
+        let outcome = woken()
         CALL = interrupted
         if outcome == Woke.Interrupt {
-            if staged {
-                return stop_waiting(Errno.EINTR)
-            }
             CALL.wakeable = false
             return Errno.EINTR
         }
-        if staged {
-            status = port().resolve(call_at(), RESOLVE_WAKEABLE)
-        } else {
-            status = port().call(conn, call_at())
-        }
+        status = port().call(conn, call_at())
     }
     CALL.wakeable = false
-    return status
-}
-
-/// End the staged call `CALL` describes without waiting for it. An answer that
-/// is there is the call's, as if nothing had ended it: the server has given up
-/// what it holds for the caller (a child's status, a pipe's bytes), and a call
-/// that fails must have consumed nothing. With none the claim is let go, which
-/// tells the server its client no longer waits, and the call fails with `why`.
-/// The look and the drop are one step of the kernel side, so no answer lands
-/// between them.
-func stop_waiting(why: Errno) unsafe -> Result<Int, Errno> {
-    CALL.wakeable = false
-    let status = port().resolve(call_at(), RESOLVE_OR_DROP)
-    if status == CALL_PENDING {
-        return why
-    }
     return status
 }
 

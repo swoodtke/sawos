@@ -5170,25 +5170,35 @@ GIVE_UP_ARM = (
     "            op_status(SosStatus.WouldBlock)\n"
     "        },\n")
 
-# The backend's end of a call a handler cut short, and one that lets the claim
-# go without asking for its answer.
+# The backend's end of a request whose call a signal cuts short, one that lets
+# the claim go without asking for its answer, and one that keeps the claim while
+# the handlers run.
 DROP_UNASKED = (
-    "    let status = port().resolve(call_at(), RESOLVE_OR_DROP)\n",
-    "    port().drop_claim()\n    let status = CALL_PENDING\n")
+    "            let ended = port().resolve(call_at(), RESOLVE_OR_DROP)\n",
+    "            port().drop_claim()\n            let ended = CALL_PENDING\n")
+KEEP_CLAIM = (DROP_UNASKED[0], "            let ended = CALL_PENDING\n")
+
+# The end of the backend's `call_on` loop, where a call whose handlers all have
+# `SA_RESTART` is made again, and one that says it was cut short.
+NOT_MADE_AGAIN = (
+    "        status = port().call(conn, call_at())\n    }\n",
+    "        CALL.wakeable = false\n        return Errno.EINTR\n    }\n")
 
 # The lines `posix_signal_answers` prints.
 POSIX_SIGNAL_ANSWERS_OUT = [
     'SOS posixrun: fd1: signals: a child that never ends is spawned\n',
     'SOS posixrun: fd1: signals: a SIGALRM handler is installed\n',
     'SOS posixrun: fd1: signals: a timer is armed\n',
-    "SOS posixrun: fd1: signals: a wait the handler ended, and answered, gets the child's status\n",
+    'SOS posixrun: fd1: signals: a wait the handler ended is EINTR\n',
+    "SOS posixrun: fd1: signals: and the next wait gets the child's status\n",
     'SOS posixrun: fd1: signals: which is given once\n',
     'SOS posixrun: fd1: signals: every check held\n',
     'SOS posixrun: fd1: posixrun: /bin/procs sig-answer-wait status 14080\n',
     'SOS posixrun: fd1: signals: a pipe\n',
     'SOS posixrun: fd1: signals: a SIGALRM handler is installed\n',
     'SOS posixrun: fd1: signals: a timer is armed\n',
-    'SOS posixrun: fd1: signals: a read the handler ended, and answered, gets the byte\n',
+    'SOS posixrun: fd1: signals: a read the handler ended is EINTR\n',
+    'SOS posixrun: fd1: signals: and the next read gets the byte\n',
     'SOS posixrun: fd1: signals: which is given once\n',
     'SOS posixrun: fd1: signals: every check held\n',
     'SOS posixrun: fd1: posixrun: /bin/procs sig-answer-read status 14080\n',
@@ -5215,6 +5225,45 @@ POSIX_SIGNAL_ANSWERS_OUT = [
     'SOS posixrun: fd1: signals: which is given once\n',
     'SOS posixrun: fd1: signals: every check held\n',
     'SOS posixrun: fd1: posixrun: /bin/procs sig-restart-wait status 14080\n',
+    "SOS posixrun: fd1: signals: a child's end that comes with a signal is the wait's it ended\n",
+    'SOS posixrun: fd1: signals: every check held\n',
+    'SOS posixrun: fd1: posixrun: /bin/procs sig-late-wait status 14080\n',
+    "SOS posixrun: fd1: signals: a byte that comes with a signal is the read's it ended\n",
+    'SOS posixrun: fd1: signals: every check held\n',
+    'SOS posixrun: fd1: posixrun: /bin/procs sig-late-read status 14080\n',
+]
+
+# The lines `posix_signal_jumps` prints. How many handlers ran in a storm and
+# how many requests were made again are printed after what is here.
+POSIX_SIGNAL_JUMPS_OUT = [
+    'SOS posixrun: fd1: jumps: a read a handler jumped out of keeps nothing\n',
+    'SOS posixrun: fd1: posixrun: /bin/procs jump-read status 14080\n',
+    'SOS posixrun: fd1: jumps: a read a handler jumped out of keeps nothing\n',
+    'SOS posixrun: fd1: posixrun: /bin/procs jump-read-big status 14080\n',
+    'SOS posixrun: fd1: jumps: a jump with no mask saved leaves the signal blocked\n',
+    'SOS posixrun: fd1: jumps: a read it left keeps nothing\n',
+    'SOS posixrun: fd1: posixrun: /bin/procs jump-plain status 14080\n',
+    "SOS posixrun: fd1: jumps: the end of a child is the next wait's\n",
+    'SOS posixrun: fd1: posixrun: /bin/procs jump-wait status 14080\n',
+    'SOS posixrun: fd1: jumps: a read in a handler, jumped out of, keeps nothing\n',
+    'SOS posixrun: fd1: jumps: and the read it interrupted goes on\n',
+    'SOS posixrun: fd1: jumps: a jump out of two reads leaves neither\n',
+    'SOS posixrun: fd1: posixrun: /bin/procs jump-nested status 14080\n',
+    "SOS posixrun: fd1: jumps: a byte written in the handler that jumps is the next read's\n",
+    'SOS posixrun: fd1: posixrun: /bin/procs jump-answered status 14080\n',
+    'SOS posixrun: fd1: jumps: a poll has let its requests go as a handler runs\n',
+    'SOS posixrun: fd1: jumps: and is EINTR although the handler restarts calls\n',
+    'SOS posixrun: fd1: posixrun: /bin/procs jump-poll status 14080\n',
+    'SOS posixrun: fd1: jumps: a storm of a period of 1 us: ',
+    'SOS posixrun: fd1: jumps: no read of the storm is EAGAIN\n',
+    'SOS posixrun: fd1: jumps: a read restarted by a storm gets each byte once, in order\n',
+    'SOS posixrun: fd1: jumps: a storm of a period of 20 us: ',
+    'SOS posixrun: fd1: jumps: no read of the storm is EAGAIN\n',
+    'SOS posixrun: fd1: jumps: a read restarted by a storm gets each byte once, in order\n',
+    'SOS posixrun: fd1: jumps: a storm of a period of 1000 us: ',
+    'SOS posixrun: fd1: jumps: no read of the storm is EAGAIN\n',
+    'SOS posixrun: fd1: jumps: a read restarted by a storm gets each byte once, in order\n',
+    'SOS posixrun: fd1: posixrun: /bin/procs jump-storm status 14080\n',
 ]
 
 # The lines `posix_signal_storm` prints.
@@ -26675,17 +26724,29 @@ TEST_CASES = [
         "expect_absent": ["FAILED"],
         "expect_clean_exit": True,
     },
-    # A `waitpid` and a pipe's `read` that a handler without `SA_RESTART` ends
-    # once the server has answered them: the answer is the call's. Beside them,
-    # the same with the program acting after the `EINTR`, and a wait that is
-    # restarted. The handler goes on until the server has answered, so the order
-    # is made and not timed.
+    # A `waitpid` and a pipe's `read` that a handler without `SA_RESTART` ends:
+    # what the call waited for comes as the handler runs, or after, and is the
+    # next call's. Beside them a wait that is restarted, and an answer that comes
+    # when the signal has ended the call and no handler has run, which is the
+    # call's: the program's own kernel side holds the call there until it has.
     {
         "name": "posix_signal_answers",
         "arches": ["arm64"],
         "src": os.path.join(KERNEL_DIR, "main.saw"),
         "image_file": {"arm64": "posix_signal_answers_arm64.toml"},
         "expect_out": ["{banner}", *POSIX_SIGNAL_ANSWERS_OUT],
+        "expect_absent": ["FAILED"],
+        "expect_clean_exit": True,
+    },
+    # Handlers that jump out of a blocked call: the memory the call named is the
+    # program's own again and what it waited for is the next call's. Beside them
+    # a read that a restarting timer ends again and again.
+    {
+        "name": "posix_signal_jumps",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"arm64": "posix_signal_jumps_arm64.toml"},
+        "expect_out": ["{banner}", *POSIX_SIGNAL_JUMPS_OUT],
         "expect_absent": ["FAILED"],
         "expect_clean_exit": True,
     },
@@ -26938,13 +26999,21 @@ TEST_CASES = [
     },
     # A POSIX program through musl as `procd`'s first program, with the
     # terminal as fds 0, 1 and 2: `isatty`, `tcgetattr` and `tcsetattr` round
-    # trip, `TIOCGWINSZ` answers, and a typed line is read through musl.
+    # trip, `TIOCGWINSZ` answers, a typed line is read through musl, and `^C`
+    # at a read that waits for a key ends it at once, with no key lost.
     {
         "name": "posix_tty",
         "arches": ["arm64"],
         "src": os.path.join(KERNEL_DIR, "main.saw"),
         "image_file": {"arm64": "posix_tty_arm64.toml"},
-        "dialogue": [{"after": 'ttyp: ready', "type": 'hello\n'}],
+        # A `^C` and the key with it are typed at once.
+        "stdin_at_once": True,
+        "dialogue": [{"after": 'ttyp: ready', "type": 'hello\n'},
+                     *3 * [{"after": 'ttyp: $ waits for a key', "type": '\x03'},
+                           {"after": 'ttyp: waits for the next key',
+                            "type": 'a'}],
+                     {"after": 'ttyp: $ waits for ^C and a key',
+                      "type": '\x03k'}],
         "expect_out": ["{banner}",
                        'ttyp: isatty of fd 0 is 1',
                        'ttyp: and of fds 1 and 2',
@@ -26954,6 +27023,12 @@ TEST_CASES = [
                        'ttyp: TIOCGWINSZ is 24 by 80',
                        'ttyp: ready',
                        'ttyp: a typed line is read through musl',
+                       'ttyp: ^C gives a prompt again',
+                       "ttyp: a key typed after is not in the first read's "
+                       "memory",
+                       "ttyp: and is the next read's",
+                       'ttyp: a key typed with ^C is there',
+                       'ttyp: and each held in the child',
                        "root: procd ended status=65536"],
         "expect_absent": ["FAILED", "no terminal"],
         "expect_clean_exit": True,
@@ -27049,6 +27124,12 @@ TEST_CASES = [
     # `sigprobe` is no toybox command: toybox sets every signal to default
     # before it runs a command (`toy_exec_which`), so a command of it cannot
     # tell the shell's ignore from the default. `^C` then ends it.
+    #
+    # Then `^C` at a shell that waits for a key, a second one, since `^C` is
+    # never the first process's. It takes the line typed so far away and no key
+    # typed after it, though both are typed at once: with the signal ignored,
+    # which ends no read, and with a trap, whose handler ends the shell's read.
+    # The shell itself prints no new prompt for one: it reads on.
     {
         "name": "toybox_sigint",
         "arches": ["arm64"],
@@ -27057,17 +27138,28 @@ TEST_CASES = [
         "stdin_at_once": True,
         "dialogue": [
             {"after": "$ ", "type": "/usr/bin/sigprobe\n"},
-            {"after": "sigprobe: ", "type": "\x03\n"},
+            {"after": "sigprobe: ", "type": "\x03"},
             {"after": "$ ", "type": "echo st $?\n"},
-            {"after": "$ ", "type": "exit 3\n"},
+            {"after": "st 130\r\n$ ", "type": "sh\n"},
+            {"after": "sh\r\n$ ", "type": "echo gone\x03echo zero\n"},
+            {"after": "\nzero\r\n$ ", "type": "trap 'echo trapped' INT\n"},
+            {"after": "INT\r\n$ ", "type": "\x03"},
+            # The trap runs before `one` is printed or after, and the shell
+            # waits at a prompt again once `then` is. The line that prints it
+            # is typed ahead of the prompt, so its echo does not spell it.
+            {"after": "^C", "type": "echo one\n"},
+            {"after": "\none\r\n", "type": "echo th''en\n"},
+            {"after": "then\r\n$ ", "type": "echo gone\x03echo two\n"},
+            {"after": "\ntwo\r\n", "type": "exit\nexit 3\n"},
         ],
-        # The newline after `^C` ends a program that went on reading, and is an
-        # empty command for the shell otherwise, so which prompts the echoes
-        # fall between is not fixed: the lines that tell the two apart are.
         "expect_out": ["{banner}", "$ /usr/bin/sigprobe\r\n",
                        "sigprobe: default\r\n", "st 130\r\n",
+                       "\nzero\r\n", "\none\r\n", "\ntwo\r\n",
                        "root: procd ended status=66304\n"],
-        "expect_absent": ["FAILED"],
+        # The trap runs once for each of its two `^C`s, before or after what the
+        # line typed then prints.
+        "expect_groups": [["trapped\r\n", "trapped\r\n"]],
+        "expect_absent": ["FAILED", "gone\r\n"],
         "expect_clean_exit": False,
         "expect_status": EXIT_ROOT_STOPPED,
     },
@@ -28300,7 +28392,7 @@ def _ns_mutants(cases):
                       "        if self.group != 1 { target = -self.group }",
                       "        target = -self.group - 1")]),
         dict(by["posix_tty"], name="posix_tty_mutant_tcsets",
-             expect_red=True,
+             expect_red=True, dialogue=by["posix_tty"]["dialogue"][:1],
              red_by=["ttyp: FAILED tcsetattr takes the change and tcgetattr reads it back"],
              mutate=[("package", "posix/rt", "src/linux/numbers.saw",
                       "return IoctlShape(input: TERMIOS.size, output: 0)",
@@ -28331,6 +28423,10 @@ def _ns_mutants(cases):
         # typed after it does, with status 0).
         dict(by["toybox_sigint"], name="toybox_sigint_mutant_setsigdef",
              expect_red=True,
+             dialogue=[{"after": "$ ", "type": "/usr/bin/sigprobe\n"},
+                       {"after": "sigprobe: ", "type": "\x03\n"},
+                       {"after": "$ ", "type": "echo st $?\n"},
+                       {"after": "$ ", "type": "exit 3\n"}],
              red_by=["missing expected output 'sigprobe: default\\r\\n'"],
              mutate=[("package", "posix/toybox", "patched/toys/pending/sh.c",
                       "    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF);\n",
@@ -29017,8 +29113,14 @@ def _posix_start_mutants(cases):
     - `posix_spawn_wait_mutant_status`: a wait that answers a status word of 0.
     - `posix_core_procs_mutant_woken`: a wake whose handler is restartable that
       ends the call all the same, `EINTR`.
-    - `posix_signal_answers_mutant_wait` and `_read`: a call a handler ended that
+    - `posix_signal_answers_mutant_wait` and `_read`: a call a signal ends that
       lets its claim go without asking for the answer.
+    - `posix_signal_jumps_mutant_kept` and `posix_tty_mutant_kept`: a call whose
+      claim is kept while the handlers run.
+    - `posix_signal_jumps_mutant_again`: a call that is not made again after
+      handlers that all have `SA_RESTART`.
+    - `posix_signal_jumps_mutant_poll`: a poll that keeps its Waiter, and so its
+      requests, while the handlers run.
     - `posix_signals_mutant_restart`: `SA_RESTART` not carried to the core.
     - `posix_signals_mutant_sender`: a handler's frame that holds no sender.
     - `posix_signals_mutant_uc_in` and `_uc_out`: a handler's ucontext that holds
@@ -29628,19 +29730,46 @@ def _posix_start_mutants(cases):
              expect_red=True,
              red_by=["missing expected output \"SOS posixrun: fd1: signals: the interval timer's time left and interval were carried\\n\""],
              mutate=[('package', 'posix/rt', 'src/core/timers.saw', '    (left, INTERVAL_NS)', '    (0, 0)')]),
-        # A call a handler ended lets its claim go and asks nothing: the wait's
-        # child and the read's byte are gone. The read's row is judged by the
-        # read's line alone, since the wait's comes first.
+        # A call a signal ends lets its claim go and asks nothing: the child's
+        # end and the byte that came with the signal are gone. The read's row
+        # is judged by the read's line alone, since the wait's comes first.
         dict(by['posix_signal_answers'], name='posix_signal_answers_mutant_wait',
              expect_red=True,
-             red_by=["a wait the handler ended, and answered, gets the child's status"],
+             red_by=["a child's end that comes with a signal is the wait's it ended"],
              mutate=[('package', 'posix/rt', 'src/core/io.saw', *DROP_UNASKED)]),
         dict(by['posix_signal_answers'], name='posix_signal_answers_mutant_read',
              expect_red=True,
-             expect_out=["{banner}", 'SOS posixrun: fd1: signals: a read the handler ended, and answered, gets the byte\n'],
+             expect_out=["{banner}", "SOS posixrun: fd1: signals: a byte that comes with a signal is the read's it ended\n"],
              expect_absent=[],
-             red_by=['a read the handler ended, and answered, gets the byte'],
+             red_by=["a byte that comes with a signal is the read's it ended"],
              mutate=[('package', 'posix/rt', 'src/core/io.saw', *DROP_UNASKED)]),
+        # A claim kept while the handlers run: the late answer is written over
+        # the variables of the function called after the jump.
+        dict(by['posix_signal_jumps'], name='posix_signal_jumps_mutant_kept',
+             expect_red=True,
+             red_by=['jumps: 256 bytes changed'],
+             mutate=[('package', 'posix/rt', 'src/core/io.saw', *KEEP_CLAIM)]),
+        dict(by['posix_signal_jumps'], name='posix_signal_jumps_mutant_again',
+             expect_red=True,
+             expect_out=["{banner}", 'SOS posixrun: fd1: jumps: a read restarted by a storm gets each byte once, in order\n'],
+             expect_absent=[],
+             red_by=['a read restarted by a storm gets each byte once, in order'],
+             mutate=[('package', 'posix/rt', 'src/core/io.saw', *NOT_MADE_AGAIN)]),
+        # A poll whose Waiter, and the claims given to it, outlive its wait.
+        dict(by['posix_signal_jumps'], name='posix_signal_jumps_mutant_poll',
+             expect_red=True,
+             red_by=['a poll has let its requests go as a handler runs'],
+             mutate=[('package', 'posix/port', 'src/lib.saw',
+                      '    claim: PipeReply?\n', '    claim: PipeReply?\n    polled: Waiter?\n'),
+                     ('package', 'posix/port', 'src/lib.saw',
+                      'claim: None, image: None,', 'claim: None, polled: None, image: None,'),
+                     ('package', 'posix/port', 'src/lib.saw',
+                      '                    if error == SosStatus.Woken {\n                        return CALL_WOKEN\n',
+                      '                    if error == SosStatus.Woken {\n                        self.polled = move waiter\n                        return CALL_WOKEN\n')]),
+        dict(by['posix_tty'], name='posix_tty_mutant_kept',
+             expect_red=True,
+             red_by=["ttyp: FAILED a key typed after is not in the first read's memory"],
+             mutate=[('package', 'posix/rt', 'src/core/io.saw', *KEEP_CLAIM)]),
         dict(by['posix_signal_storm'], name='posix_signal_storm_mutant_sweep',
              expect_red=True,
              red_by=["missing expected output 'SOS posixrun: fd1: signals: no handler ran while its signal was blocked\\n'"],
@@ -37191,19 +37320,13 @@ HOSTED_MUTANTS = [
          old=DROP_UNASKED[0],
          new=DROP_UNASKED[1],
          test='woken',
-         why='a call a handler ended loses the answer already there'),
+         why='a call a signal ends loses the answer already there'),
     dict(name='posix-woken-server-gone', package=os.path.join(POSIX_DIR, "rt"),
          file='src/core/io.saw',
-         old='    if status == CALL_PENDING {\n        return why\n    }\n    return status\n',
-         new='    if status != CALL_OK {\n        return why\n    }\n    return status\n',
+         old='            if ended != CALL_PENDING {\n',
+         new='            if ended == CALL_OK {\n',
          test='woken',
          why='a call whose server went is answered as one cut short'),
-    dict(name='posix-stash-unasked', package=os.path.join(POSIX_DIR, "rt"),
-         file='src/core/io.saw',
-         old='            return stop_waiting(Errno.ENOMEM)\n',
-         new='            port().drop_claim()\n            CALL.wakeable = false\n            return Errno.ENOMEM\n',
-         test='woken',
-         why='a call with no room to put its claim aside loses the answer already there'),
     dict(name='posix-transfer-pending-branch', package=os.path.join(POSIX_DIR, "rt"),
          file='src/core/io.saw',
          old='        if status == CALL_PENDING {\n            return error\n        }\n',
@@ -38398,18 +38521,6 @@ HOSTED_MUTANTS = [
          new='',
          test='woken',
          why="a call a handler's own call interrupted is sent again as the handler's"),
-    dict(name='posix-call-stash-claim', package=os.path.join(POSIX_DIR, "rt"),
-         file='src/core/io.saw',
-         old='        if staged && port().resolve(call_at(), RESOLVE_STASH) != CALL_OK {',
-         new='        if false {',
-         test='woken',
-         why="a handler's claim replaces the interrupted call's"),
-    dict(name='posix-call-unstash-claim', package=os.path.join(POSIX_DIR, "rt"),
-         file='src/core/io.saw',
-         old='            let _ = port().resolve(call_at(), RESOLVE_UNSTASH)\n',
-         new='',
-         test='woken',
-         why='the interrupted call finds no claim once the handlers are done'),
     dict(name='posix-sleep-limit', package=os.path.join(POSIX_DIR, "rt"),
          file='src/linux/signals.saw',
          old='    if sec < SLEEP_SEC_LIMIT {',
@@ -38764,12 +38875,6 @@ HOSTED_MUTANTS = [
          new='        case ClockNanosleep -> clock_nanosleep(a, 0, c, d),',
          test='linuxsig',
          why='the decoder passes clock_nanosleep no flags'),
-    dict(name='posix-stash-answer', package=os.path.join(POSIX_DIR, "rt"),
-         file='src/core/io.saw',
-         old='        if staged && port().resolve(call_at(), RESOLVE_STASH) != CALL_OK {\n            // There is no room to put the claim aside, and the handlers\n            // would take it: the call ends before they run.\n            return stop_waiting(Errno.ENOMEM)\n        }\n',
-         new='        if staged {\n            let _ = port().resolve(call_at(), RESOLVE_STASH)\n        }\n',
-         test='woken',
-         why='a claim with no room to be put aside is taken by the handlers'),
     dict(name='posix-proc-absent', package=os.path.join(POSIX_DIR, "rt"),
          file='src/core/procs.saw',
          old='    if status == CALL_ABSENT {\n        return Errno.ENOSYS',
@@ -38802,16 +38907,34 @@ HOSTED_MUTANTS = [
          why='a wake whose handler is not restartable goes on'),
     dict(name='posix-woken-unsent', package=os.path.join(POSIX_DIR, "rt"),
          file='src/core/io.saw',
-         old='        if staged {\n            status = port().resolve(call_at(), RESOLVE_WAKEABLE)',
-         new='        if true {\n            status = port().resolve(call_at(), RESOLVE_WAKEABLE)',
+         old='            status = if staged {\n',
+         new='            status = if true {\n',
          test='woken',
          why='a wake before the request was staged resolves a claim there is none of'),
     dict(name='posix-woken-claim', package=os.path.join(POSIX_DIR, "rt"),
          file='src/core/io.saw',
-         old='            if staged {\n                return stop_waiting(Errno.EINTR)\n            }\n',
-         new='',
+         old=KEEP_CLAIM[0],
+         new=KEEP_CLAIM[1],
          test='woken',
-         why='a call a handler ended leaves its claim with the server'),
+         why='a request is with the server as a handler runs'),
+    dict(name='posix-woken-again', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/io.saw',
+         old=NOT_MADE_AGAIN[0],
+         new=NOT_MADE_AGAIN[1],
+         test='woken',
+         why='a call whose handlers have SA_RESTART is not made again'),
+    dict(name='posix-woken-spurious', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/io.saw',
+         old='        if not deliverable() {\n',
+         new='        if false {\n',
+         test='woken',
+         why='a wake with no signal to deliver ends the request'),
+    dict(name='posix-deliverable-blocked', package=os.path.join(POSIX_DIR, "rt"),
+         file='src/core/sigstate.saw',
+         old='    (PENDING.load() & ~BLOCKED.load()) != 0\n',
+         new='    PENDING.load() != 0\n',
+         test='woken',
+         why='a blocked signal ends the request of a call'),
     dict(name='posix-poll-restart', package=os.path.join(POSIX_DIR, "rt"),
          file='src/core/poll.saw',
          old='        if woken() != Woke.Spurious {',
