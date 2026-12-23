@@ -3603,11 +3603,17 @@ every line of a test's output:
 error number) or `error=wait`. The host judges an `error=` as a failure
 (owner ruling, Dec 21).
 
-Two more lines say what would otherwise go unseen. `@posixrun CUT` follows
+Three more lines say what would otherwise go unseen. `@posixrun CUT` follows
 the output of a test that printed more than the runner keeps, and the host
 accepts it only for a test the suite's case names. `@posixrun UNKNOWN word`
 answers a typed word that is neither `*` nor a test of the shard, and the
-host counts it as a failure.
+host counts it as a failure. `@posixrun LEFT NAME` follows a test whose files
+the runner could not all remove, which take room from the tests after it, and
+the host counts it as a failure too.
+
+An entry of `expected.toml` is met only by a test that ends as the entry's
+`end` says (`exit=N` or `signal=NAME`) and prints a line that holds its `line`
+(`""` for a test that prints nothing). An `error=` meets no entry.
 
 A test that reports parts of itself (toybox's `runtest.sh` prints
 `PASS: name` and `FAIL: name` per testcase) has those lines lifted by the
