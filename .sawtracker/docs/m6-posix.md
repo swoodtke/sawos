@@ -568,9 +568,30 @@ whatever underlies `__syscall(SYS_read, ...)` must be what a Saw
      taken, it makes the request again when every handler it ran was
      installed with `SA_RESTART`, and answers `EINTR` otherwise.
 
-   Nothing POSIX-visible happens in `__sos_syscall`'s epilogue or a native
-   export's: each converts, calls one core operation and converts the
-   answer.
+   **A call is over once its results are in the program's memory,** and the
+   handlers of what is pending run then and not before. A front end has work
+   after its operation returns: it writes a status, a struct or a listing in
+   its own layout, and frees what it held for that. A handler that jumps would
+   end the call before it, and what the core had been given, a child's status
+   among them, would be in nobody's memory. So a front end makes its call inside
+   one bracket of the core's:
+   - inside it, `finish` delivers nothing. The bracket's end does, after the
+     front end has written its results and freed its memory, once, by the same
+     step;
+   - every way out of a front end passes the bracket's end: a refusal it makes
+     before it calls an operation and an answer that is a constant among them;
+   - the bracket is the core's, one for `__sos_syscall`, `__sos_posix_spawn` and
+     every native export, so that all of them deliver at the same point. An
+     operation called with no bracket open, as a Saw program calls it, delivers
+     at its own return;
+   - no bracket is open while handlers run. One that a wake runs in the middle
+     of a call (above) may jump and never come back, and the calls it makes are
+     calls of their own. A handler that returns finds the bracket as it was;
+   - so what a front end holds across a call that a wake can end is nothing that
+     a jump would lose: no memory of the heap, and no lock.
+
+   Nothing else that POSIX can see happens in a front end's epilogue: each
+   converts, calls one core operation and converts the answer.
 5. **Structs are Saw types in the core**: `Stat`, `DirEntry`, `TimeSpec`,
    `SigSet`, `SigAction`, `SigInfo`, `Termios`, `WinSize`, `UtsName`,
    `RLimit`, and the spawn's `SpawnAction` and `SpawnAttrs`. Each front end
@@ -2372,9 +2393,9 @@ only those reach; toysh calls none. They are served for programs beyond
 toybox, and held by `posix_alarm`.
 
 **Handlers run at the core's boundaries.** A caught signal's handler runs
-when the main thread next leaves a core operation, through the core's one
-epilogue, `finish` (Section 3.1, rule 4), whichever front end called it: on
-return from any operation, or when a blocked one is interrupted. A musl
+when the main thread next leaves a call, once the call's results are in the
+program's memory (Section 3.1, rule 4), whichever front end made it, or when a
+blocked one is interrupted. A musl
 function and a native export therefore see the same handlers run at the same
 points. Blocking operations (a terminal or pipe `read`, `wait`, `nanosleep`,
 `pause`, `poll`) set the main thread's wait word wakeable around their park,
