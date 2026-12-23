@@ -14,13 +14,14 @@
 //! name, wherever it is listed or found.
 
 import toml.{TomlDoc, TomlTable}
-import vendor.compilerrt.{strings}
 import vendor.failure.{VendorError}
 import vendor.musl.{contains}
+import vendor.patches.{Patches, check_patches, copy_files, ensure_empty, make_patched,
+                       read_patches, same_tree, strings}
 import vendor.pin.{digests_text, read_digests}
 import vendor.terms.{fitting_terms}
 import vendor.tool.{files_under, is_directory, read_text, sha256_of, tool_stdout, write_text}
-import vendor.toybox.{absolute, changed_files, check_touches, copy_files, is_file, same_tree}
+import vendor.toybox.{is_file}
 import vendor.vendor.{same_digests, same_files}
 
 /// One thing the pin leaves out.
@@ -33,12 +34,6 @@ struct Omit {
     stand_in: Bool
 }
 
-/// One patch: its path from the package's top, and its SHA-256.
-struct Patch {
-    path: String
-    sha: String
-}
-
 /// What `VENDOR.toml` says that the tool acts on.
 public struct LibcPin {
     commit: String
@@ -47,9 +42,7 @@ public struct LibcPin {
     dirs: Vector<String>
     files: Vector<String>
     private omits: Vector<Omit>
-    /// The patches, in the order they apply, and every file they change.
-    private patches: Vector<Patch>
-    touches: Vector<String>
+    patches: Patches
 }
 
 extension LibcPin: NoCopy {}
@@ -67,10 +60,9 @@ public func read_libc_pin(path: String) -> Result<LibcPin, VendorError> {
             let dirs = try strings(&release, "dirs", path)
             let files = try strings(&release, "files", path)
             let omits = try read_omits(&root, path)
-            var touches = Vector<String>()
-            let patches = try read_patches(&root, path, &var touches)
+            let patches = try read_patches(&root, path, false)
             return LibcPin(commit: commit, dirs: move dirs, files: move files, omits: move omits,
-                           patches: move patches, touches: move touches)
+                           patches: move patches)
         } else {
             return VendorError(message: "{path} has no [release]")
         }
@@ -96,38 +88,6 @@ func read_omits(root: &TomlTable, file: String) -> Result<Vector<Omit>, VendorEr
                 try! out.push(Omit(path: path, reason: reason, stand_in: stand_in ?? false))
             } else {
                 return VendorError(message: "{file}: `omit` is an array of tables: write each as [[omit]]")
-            }
-            i = i + 1
-        }
-    }
-    return move out
-}
-
-/// The `[[patch]]` entries of the pin at `file`, with the files each changes
-/// added to `touches`.
-func read_patches(root: &TomlTable, file: String, touches: &var Vector<String>) -> Result<Vector<Patch>, VendorError> {
-    var out = Vector<Patch>()
-    if let list = root.array("patch") {
-        var i = 0
-        while i < list.len() {
-            if let entry = list.table(i) {
-                let path = try entry.string("path") catch {
-                    return VendorError(message: "{file}: patch {i}: {error}")
-                }
-                let sha = try entry.string("sha256") catch {
-                    return VendorError(message: "{file}: patch {i} ({path}): {error}")
-                }
-                let _ = try entry.string("reason") catch {
-                    return VendorError(message: "{file}: patch {i} ({path}) states no reason: {error}")
-                }
-                for name in try strings(&entry, "touches", file) {
-                    if not contains(&touches, name) {
-                        try! touches.push(name)
-                    }
-                }
-                try! out.push(Patch(path: path, sha: sha))
-            } else {
-                return VendorError(message: "{file}: `patch` is an array of tables: write each as [[patch]]")
             }
             i = i + 1
         }
@@ -227,48 +187,6 @@ public func pin_libctest(release: String, package: String) -> Result<Void, Vendo
     return
 }
 
-/// Holds each patch to its digest.
-func check_patches(package: String, pin: &LibcPin) -> Result<Void, VendorError> {
-    var paths = Vector<String>()
-    for patch in pin.patches {
-        try! paths.push("{package}/{patch.path}")
-    }
-    let have = try sha256_of(&paths)
-    var i = 0
-    while i < pin.patches.len() {
-        let want = pin.patches[i].sha
-        if not (have.get(i) ?? "").equals(want) {
-            return VendorError(message: "{paths.get(i) ?? ""} is not the patch VENDOR.toml pins: its SHA-256 is {have.get(i) ?? ""}, VENDOR.toml has {want}")
-        }
-        i = i + 1
-    }
-    return
-}
-
-/// Makes `into` the patched files: each file the pin says a patch changes,
-/// from `source`, then each patch in order with no fuzz, refused by its name
-/// when a hunk does not fit, when its change is there already (`-N`) or when
-/// it is for a file the pin does not list. The files that then differ must be
-/// all the pin lists.
-func make_patched(source: String, names: &Vector<String>, package: String, pin: &LibcPin, into: String) -> Result<Void, VendorError> {
-    for name in pin.touches {
-        if not contains(&names, name) {
-            return VendorError(message: "VENDOR.toml's touches lists {name}, which the package does not take")
-        }
-    }
-    try copy_files(&pin.touches, source, into)
-    let here = try absolute(package)
-    for patch in pin.patches {
-        let argv: Vector<String> = ["patch", "-p1", "-F", "0", "-N", "-t", "--no-backup-if-mismatch", "-s", "-d", into,
-                                   "-i", "{here}/{patch.path}"]
-        let _ = try tool_stdout(&argv) catch {
-            return VendorError(message: "{patch.path} does not apply to the files it patches: {error.message}")
-        }
-    }
-    let touched = try changed_files(&pin.touches, source, into)
-    check_touches("{package}/patches", &pin.touches, &touched)
-}
-
 /// What stands in for a header that is left out: nothing of the header, and
 /// where to read why it is not there.
 func stand_in_text() -> String {
@@ -306,17 +224,10 @@ func make_absent(source: String, names: &Vector<String>, pin: &LibcPin, into: St
     return
 }
 
-/// Makes the directory `path`, empty.
-func ensure_empty(path: String) -> Result<Void, VendorError> {
-    let argv: Vector<String> = ["sh", "-c", "rm -rf \"$0\" && mkdir -p \"$0\"", path]
-    let _ = try tool_stdout(&argv)
-    return
-}
-
 /// Makes in `scratch` what the import writes from the files `names` of
 /// `source`: `patched/` and `absent/`.
 func make_trees(source: String, names: &Vector<String>, package: String, pin: &LibcPin, scratch: String) -> Result<Void, VendorError> {
-    try make_patched(source, &names, package, &pin, "{scratch}/patched")
+    try make_patched(source, &names, package, &pin.patches, "{scratch}/patched")
     make_absent(source, &names, &pin, "{scratch}/absent")
 }
 
@@ -332,7 +243,7 @@ public func import_libctest(release: String, package: String) -> Result<Void, Ve
     let paths = under(release, &names)
     try fitting_terms(&paths)
     try same_digests(&names, &paths, &pinned)
-    try check_patches(package, &pin)
+    try check_patches(package, &pin.patches)
 
     let made: Vector<String> = ["mktemp", "-d"]
     let scratch = (try tool_stdout(&made)).trim()
@@ -340,7 +251,7 @@ public func import_libctest(release: String, package: String) -> Result<Void, Ve
     let remove: Vector<String> = ["rm", "-rf", scratch]
     let _ = try tool_stdout(&remove)
     try result
-    print("imported {names.len()} files of libc-test {pin.commit}, with {pin.patches.len()} patches")
+    print("imported {names.len()} files of libc-test {pin.commit}, with {pin.patches.list.len()} patches")
     return
 }
 
@@ -371,7 +282,7 @@ public func check_libctest(package: String) -> Result<Void, VendorError> {
     try same_digests(&found, &paths, &pinned)
     let listed = try taken_names("{package}/upstream", &pin)
     try same_files(&listed, &pinned, "VENDOR.toml")
-    try check_patches(package, &pin)
+    try check_patches(package, &pin.patches)
 
     let made: Vector<String> = ["mktemp", "-d"]
     let scratch = (try tool_stdout(&made)).trim()
@@ -379,7 +290,7 @@ public func check_libctest(package: String) -> Result<Void, VendorError> {
     let remove: Vector<String> = ["rm", "-rf", scratch]
     let _ = try tool_stdout(&remove)
     try result
-    print("libc-test {pin.commit}: {found.len()} files as pinned, {pin.patches.len()} patches, patched/ and absent/ as the import makes them")
+    print("libc-test {pin.commit}: {found.len()} files as pinned, {pin.patches.list.len()} patches, patched/ and absent/ as the import makes them")
     return
 }
 

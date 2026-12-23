@@ -10,6 +10,11 @@ aarch64. `VENDOR.toml` is the pin; `tools/vendor` holds the tree to it.
   is not here (musl's rule), and neither is a file the overlay stands in for
   (`VENDOR.toml` says each, with its reason). `upstream.sha256` has the SHA-256
   of every file taken, `COPYRIGHT` and `VERSION` included.
+- `patches/` and `patched/`: changes upstream made after the release, each a
+  memory fault or a wrong match mended in a file the build compiles, and those
+  files with the changes made, and no other. `VENDOR.toml` says of each where it
+  is from, whether musl has merged it and what it mends. `upstream/` keeps the
+  release's file, and the build compiles the one in `patched/`.
 - `generated/`: the headers musl's build writes (`bits/alltypes.h`,
   `bits/syscall.h`, `version.h`), written by `tools/vendor` by musl's own rules.
 - `sos/`: the overlay. `syscall_arch.h` makes musl's `__syscall0` to
@@ -24,8 +29,8 @@ aarch64. `VENDOR.toml` is the pin; `tools/vendor` holds the tree to it.
   `posix_spawnattr_setflags.c` also admits `POSIX_SPAWN_NOSPAWN_NP` (declared in
   `sos_spawn.h`, which a program that spawns with it includes through the
   `sos` directory). Each says what it does.
-- `Saw.toml`: the sources, by directory. The block between the `vendor:` marker
-  lines is the tool's.
+- `Saw.toml`: the sources, by directory, and by name in a directory where a
+  patch changes one. The block between the `vendor:` marker lines is the tool's.
 - `src/lib.saw`: the Saw file a package has to have, empty.
 
 A program that links musl defines `__sos_syscall` and `_start`, and takes the
@@ -61,11 +66,15 @@ unpacked directory:
     vendor musl import musl-1.2.6 posix/musl posix/rt/src/linux/syscall.saw
 
 `import` holds the release to `upstream.sha256` (its version, each file and each
-digest) before it writes anything, and replaces `upstream/` whole. For a new
-release, change `[release]` in `VENDOR.toml` and run `vendor musl pin` on the
-unpacked tree first, which writes `upstream.sha256`; review the diff.
+digest) and the patches to theirs before it writes anything, and replaces
+`upstream/` and `patched/` whole. For a new release, change `[release]` in
+`VENDOR.toml`, take out each patch whose change the release has, and run
+`vendor musl pin` on the unpacked tree first, which writes `upstream.sha256`;
+review the diff.
 
 `vendor musl check posix/musl posix/rt/src/linux/syscall.saw` holds the
-vendored tree to the pin and every written file to what the import would write;
-the runner runs it, and refuses an edited file by name. The table of Linux
+vendored tree and the patches to the pin, `patched/` to what the patches make,
+every written file to what the import would write, and `Saw.toml` to one compile
+of each source: one that is compiled twice or not at all is refused by its name.
+The runner runs it, and refuses an edited file by name. The table of Linux
 system call numbers (`posix/rt/src/linux/syscall.saw`) is one of those files.

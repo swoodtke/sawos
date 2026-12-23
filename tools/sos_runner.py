@@ -1637,6 +1637,10 @@ LIBCTEST_PATCHED = ["functional.sscanf_long", "functional.vfork",
                     "regression.pthread_create-oom",
                     "regression.getpwnam_r-errno",
                     "regression.getpwnam_r-crash"]
+# The test of each of the two patches musl's `regexec` has, in the order of the
+# cases that take one out (`posix_libctest_mutant_regexec_*`).
+LIBCTEST_REGEXEC = ["regression.regex-backref-oob",
+                    "regression.regexec-backref"]
 MUSL_SMOKE_PKG = os.path.join(POSIX_DIR, "tests", "musl-smoke")
 
 # The binary128 helpers (`posix/compiler-rt`) under a C program that holds
@@ -29501,6 +29505,33 @@ def _posix_start_mutants(cases):
                  "rv = ferror(f) ? errno : 0;", "rv = errno;"),
                 ("package", "posix/musl", "upstream/src/passwd/getpw_r.c",
                  "\tif (*res) {\n\t\tmemcpy", "\tif (!rv) {\n\t\tmemcpy")]),
+        # musl's `regexec` with one of its two patches taken out, each red by the
+        # test of what that patch mends.
+        *[dict(by["posix_libctest_general"], name=f"posix_libctest_mutant_{key}",
+               suite=dict(by["posix_libctest_general"]["suite"],
+                          only=LIBCTEST_REGEXEC),
+               dialogue=[{"after": posixsuite.READY,
+                          "type": posixsuite.typed_line(LIBCTEST_REGEXEC)}],
+               expect_red=True,
+               red_by=[f"{test}: expected pass, got fail (exit=1)"],
+               mutate=[("package", "posix/musl",
+                        "patched/src/regex/regexec.c", *edit)
+                       for edit in edits])
+          for key, test, edits in (
+              ("regexec_multibyte", LIBCTEST_REGEXEC[0],
+               [("      pos_add_next = str_byte - (const char*)string - pos;"
+                 "\t\t      \\\n", ""),
+                ("  pos = pos_start;\n"
+                 "  pos_add_next = str_byte - (const char*)string - pos;\n",
+                 "  pos = pos_start;\n"),
+                ("(const char*)string + so, str_byte - pos_add_next,",
+                 "(const char*)string + so, str_byte - 1,"),
+                ("str_byte += bt_len - pos_add_next;",
+                 "str_byte += bt_len - 1;"),
+                ("\t      pos += bt_len - pos_add_next;",
+                 "\t      pos += bt_len - 1;")]),
+              ("regexec_repetition", LIBCTEST_REGEXEC[1],
+               [("if (next_c_start == L'\\0')", "if (next_c == L'\\0')")]))],
         # musl built as clang builds C unasked, a multiply and an add fused.
         dict(by["posix_libctest_math"], name="posix_libctest_mutant_contract",
              suite=dict(by["posix_libctest_math"]["suite"], only=["math.yn"]),
@@ -34261,31 +34292,31 @@ HOSTED_MUTANTS = [
          test='toybox',
          why='a patch other than the pinned one is applied'),
     dict(name='toybox-touches-unlisted', package=os.path.join(REPO_ROOT, "tools", "vendor"),
-         file='src/toybox.saw',
+         file='src/patches.saw',
          old='if not contains(&listed, name) {',
          new='if false {',
          test='toybox',
          why='a file the patch changes and the pin does not list passes'),
     dict(name='toybox-touches-unchanged', package=os.path.join(REPO_ROOT, "tools", "vendor"),
-         file='src/toybox.saw',
+         file='src/patches.saw',
          old='if not contains(&touched, name) {',
          new='if false {',
          test='toybox',
          why='a file the pin lists and the patch does not change passes'),
     dict(name='toybox-patched-unheld', package=os.path.join(REPO_ROOT, "tools", "vendor"),
-         file='src/toybox.saw',
+         file='src/patches.saw',
          old='if not (want_sums.get(i) ?? "").equals(have_sums.get(i) ?? "") {',
          new='if false {',
          test='toybox',
          why='a patched file edited by hand is not found'),
     dict(name='toybox-patched-extra', package=os.path.join(REPO_ROOT, "tools", "vendor"),
-         file='src/toybox.saw',
+         file='src/patches.saw',
          old='if not contains(&wanted, name) {',
          new='if false {',
          test='toybox',
          why='a file the patch does not make is allowed in patched/'),
     dict(name='toybox-patched-missing', package=os.path.join(REPO_ROOT, "tools", "vendor"),
-         file='src/toybox.saw',
+         file='src/patches.saw',
          old='if not contains(&found, name) {',
          new='if false {',
          test='toybox',
@@ -34483,21 +34514,21 @@ HOSTED_MUTANTS = [
          test='libctest',
          why="a file whose name begins as a left-out directory's is left out"),
     dict(name='libctest-patch-reversed', package=os.path.join(REPO_ROOT, "tools", "vendor"),
-         file='src/libctest.saw',
+         file='src/patches.saw',
          old='"-F", "0", "-N", ',
          new='"-F", "0", ',
          test='libctest',
          why='a patch the wrong way round is accepted'),
     dict(name='libctest-patch-digest-unheld', package=os.path.join(REPO_ROOT, "tools", "vendor"),
-         file='src/libctest.saw',
+         file='src/patches.saw',
          old='if not (have.get(i) ?? "").equals(want) {',
          new='if false {',
          test='libctest',
          why='a patch other than the pinned one is applied'),
     dict(name='libctest-touches-unheld', package=os.path.join(REPO_ROOT, "tools", "vendor"),
-         file='src/libctest.saw',
-         old='    let touched = try changed_files(&pin.touches, source, into)\n',
-         new='    let touched = pin.touches.copy()\n',
+         file='src/patches.saw',
+         old='    let touched = try changed_files(&patches.touches, source, into)\n',
+         new='    let touched = patches.touches.copy()\n',
          test='libctest',
          why='a file a patch makes and the pin does not list passes'),
     dict(name='libctest-patched-unheld', package=os.path.join(REPO_ROOT, "tools", "vendor"),
@@ -34668,6 +34699,72 @@ HOSTED_MUTANTS = [
          new='if false {\n        return VendorError(message: "{release} is',
          test='reimport',
          why='a release of another version is imported'),
+    dict(name='musl-patch-digest-unheld', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/vendor.saw',
+         old='    try check_patches(package, &patches)\n',
+         new='',
+         test='muslpatches',
+         why='a patch edited by hand is not found'),
+    dict(name='musl-patch-terms-unheld', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/vendor.saw',
+         old='    let paths = patch_paths(package, &patches)\n    fitting_terms(&paths)\n',
+         new='    return\n',
+         test='muslpatches',
+         why='a patch under the GPL is taken'),
+    dict(name='musl-patch-sourceless', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/patches.saw',
+         old='                if sourced {\n',
+         new='                if false {\n',
+         test='muslpatches',
+         why='a patch that does not say where it is from is taken'),
+    dict(name='musl-patched-unheld', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/vendor.saw',
+         old='    try check_patched(package, &found, &pin.patches)\n',
+         new='',
+         test='muslpatches',
+         why='a patched file edited by hand is not found'),
+    dict(name='musl-patched-stray', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/vendor.saw',
+         old='if patches.list.len() == 0 && not is_directory("{package}/patched") {',
+         new='if patches.list.len() == 0 {',
+         test='muslpatches',
+         why='a patched/ that no patch makes is allowed'),
+    dict(name='musl-patched-left', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/vendor.saw',
+         old='"{package}/upstream", "{package}/patched", "{package}/COPYRIGHT"',
+         new='"{package}/upstream", "{package}/COPYRIGHT"',
+         test='muslpatches',
+         why='an import leaves a patched file no patch makes'),
+    dict(name='musl-patched-globbed', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/musl.saw',
+         old='} else if contains(&named, glob) {',
+         new='} else if false {',
+         test='subset',
+         why='a patched source is compiled a second time, as the release has it'),
+    dict(name='musl-source-lost', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/musl.saw',
+         old='} else if plain == 0 {',
+         new='} else if false {',
+         test='subset',
+         why='a source that a list by name loses is not found'),
+    dict(name='musl-source-twice', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/musl.saw',
+         old='} else if plain > 1 {',
+         new='} else if false {',
+         test='muslpatches',
+         why='a source listed twice is not found'),
+    dict(name='musl-source-unpatched', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/musl.saw',
+         old='            if plain > 0 {\n',
+         new='            if false {\n',
+         test='muslpatches',
+         why='a patched source compiled as the release has it is not told so'),
+    dict(name='musl-patched-unlisted', package=os.path.join(REPO_ROOT, "tools", "vendor"),
+         file='src/musl.saw',
+         old='            if changed != 1 {\n',
+         new='            if false {\n',
+         test='muslpatches',
+         why='a patched source that nothing compiles is not found'),
     dict(name='syscall-number', package=os.path.join(POSIX_DIR, "rt"),
          file='src/linux/syscall.saw',
          old='case Read = 63,',
@@ -40891,11 +40988,13 @@ LINUX_SYSCALL_FILE = os.path.join(POSIX_DIR, "rt", "src", "linux", "syscall.saw"
 
 def _check_vendored_musl(blade_bin):
     """Hold the vendored musl to its pin: `vendor musl check` finds every taken
-    file as `upstream.sha256` states it, and every generated file, the source
+    file as `upstream.sha256` states it, each patch as `VENDOR.toml` pins it,
+    `patched/` as the patches make it, and every generated file, the source
     lists of `Saw.toml` and the table of Linux system call numbers as the
-    import would write them. Then a copy of the package with one vendored
-    header changed must be refused, naming the file: a check that passed it
-    would hold nothing.
+    import would write them. Then a copy of the package with one slip must be
+    refused, naming the file: a vendored header, a patch and a patched file
+    edited, a patched file that no patch makes, and a source gone from the
+    lists. A check that passed one would hold nothing.
     """
     import shutil
     import tempfile
@@ -40909,20 +41008,49 @@ def _check_vendored_musl(blade_bin):
     if not os.path.exists(vendor):
         raise ToolError(f"blade built the vendor tool and left no {vendor}")
     _run([vendor, "musl", "check", MUSL_DIR, LINUX_SYSCALL_FILE])
-    victim = os.path.join("upstream", "include", "stdio.h")
+
+    def edited(text):
+        return text + "/* edited */\n"
+
+    listed = '    "upstream/src/regex/glob.c",\n'
     with tempfile.TemporaryDirectory() as tmp:
         copy = os.path.join(tmp, "musl")
-        shutil.copytree(MUSL_DIR, copy)
-        with open(os.path.join(copy, victim), "a") as f:
-            f.write("/* edited */\n")
-        proc = subprocess.run(
-            [vendor, "musl", "check", copy, LINUX_SYSCALL_FILE],
-            capture_output=True, text=True, env=_environ())
-    said = proc.stdout + proc.stderr
-    if proc.returncode == 0 or victim not in said or \
-            "not the file the pin names" not in said:
-        raise ToolError("`vendor musl check` did not refuse a vendored file "
-                        f"that was edited ({victim}): {proc.returncode}, {said}")
+        shutil.copytree(MUSL_DIR, copy,
+                        ignore=shutil.ignore_patterns(".build"))
+        for rel, change, names, text in (
+                ("upstream/include/stdio.h", edited, None,
+                 "not the file the pin names"),
+                ("patches/0001-regexec-multibyte.patch", edited, None,
+                 "is not the patch VENDOR.toml pins"),
+                ("patched/src/regex/regexec.c", edited, None,
+                 "is not what the patches make"),
+                ("patched/src/regex/glob.c", edited, None,
+                 "is no file the patches make"),
+                ("Saw.toml", lambda body: body.replace(listed, ""),
+                 "upstream/src/regex/glob.c", "Saw.toml compiles no")):
+            path = os.path.join(copy, rel)
+            was = None
+            if os.path.exists(path):
+                with open(path) as f:
+                    was = f.read()
+            now = change(was or "")
+            if now == was:
+                raise ToolError(f"the red case of {rel} changes nothing")
+            with open(path, "w") as f:
+                f.write(now)
+            proc = subprocess.run(
+                [vendor, "musl", "check", copy, LINUX_SYSCALL_FILE],
+                capture_output=True, text=True, env=_environ())
+            said = proc.stdout + proc.stderr
+            if proc.returncode == 0 or (names or rel) not in said or \
+                    text not in said:
+                raise ToolError("`vendor musl check` did not refuse an edited "
+                                f"{rel}: {proc.returncode}, {said}")
+            if was is None:
+                os.remove(path)
+            else:
+                with open(path, "w") as f:
+                    f.write(was)
 
 
 COMPILERRT_DIR = os.path.join(POSIX_DIR, "compiler-rt")

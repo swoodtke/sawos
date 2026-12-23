@@ -1,0 +1,188 @@
+// The musl commands on a package whose pin has patches, end to end, on a
+// release and a package made here: `patched/` holds the files the patches
+// change and no other, the manifest compiles those in place of the release's,
+// and each way the patches, `patched/`, the pin or the manifest can differ from
+// one another is refused naming the file. The test runs in the package's
+// directory, two below the tree's top.
+
+import vendor.commands.{dispatch}
+import vendor.failure.{VendorError}
+import vendor.tool.{files_under, read_text, tool_stdout, write_text}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+/// What `vendor musl` refused with, or "" when it succeeded.
+func vendor(command: String, paths: Vector<String>) -> String {
+    var argv: Vector<String> = ["vendor", "musl", command]
+    for path in paths {
+        try! argv.push(path)
+    }
+    match dispatch(&argv) {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+}
+
+func ran(argv: Vector<String>) {
+    let _ = try! tool_stdout(&argv)
+}
+
+func put(path: String, text: String) {
+    try! write_text(path, text)
+}
+
+/// The SHA-256 of the file at `path`.
+func digest(path: String) -> String {
+    let argv: Vector<String> = ["shasum", "-a", "256", path]
+    (try! tool_stdout(&argv)).substring(0, 64)
+}
+
+/// A release with two directories of sources, one of them with a header.
+func make_release(dir: String) {
+    ran(["rm", "-rf", dir])
+    put("{dir}/COPYRIGHT", "terms\n")
+    put("{dir}/VERSION", "9.9.9\n")
+    put("{dir}/include/alltypes.h.in", "TYPEDEF int pid_t;\n")
+    put("{dir}/arch/aarch64/bits/alltypes.h.in", "#define _Reg long\n")
+    put("{dir}/arch/aarch64/bits/syscall.h.in", "#define __NR_read 63\n")
+    put("{dir}/src/regex/exec.c", "one\ntwo\nthree\nfour\n")
+    put("{dir}/src/regex/comp.c", "c1\nc2\nc3\n")
+    put("{dir}/src/regex/impl.h", "h1\nh2\nh3\n")
+    put("{dir}/src/string/strlen.c", "int strlen_;\n")
+}
+
+func patch_exec() -> String {
+    "--- a/src/regex/exec.c\n+++ b/src/regex/exec.c\n@@ -1,4 +1,4 @@\n one\n-two\n+TWO\n three\n four\n"
+}
+
+/// The second patch, which changes what the first one made and a header.
+func patch_both() -> String {
+    "--- a/src/regex/exec.c\n+++ b/src/regex/exec.c\n@@ -1,4 +1,4 @@\n one\n TWO\n-three\n+THREE\n four\n--- a/src/regex/impl.h\n+++ b/src/regex/impl.h\n@@ -1,3 +1,3 @@\n h1\n-h2\n+H2\n h3\n"
+}
+
+/// The package's pin, with the digests of the patches as they stand.
+func write_pin(dir: String) {
+    put("{dir}/VENDOR.toml", "[release]\nversion = \"9.9.9\"\n\n[[patch]]\npath = \"patches/a.patch\"\nsha256 = \"{digest("{dir}/patches/a.patch")}\"\nsource = \"a list\"\nreason = \"the second line\"\ntouches = [\"src/regex/exec.c\"]\n\n[[patch]]\npath = \"patches/b.patch\"\nsha256 = \"{digest("{dir}/patches/b.patch")}\"\nsource = \"a commit\"\nreason = \"the third\"\ntouches = [\"src/regex/exec.c\", \"src/regex/impl.h\"]\n")
+}
+
+func make_package(dir: String) {
+    ran(["rm", "-rf", dir])
+    put("{dir}/patches/a.patch", patch_exec())
+    put("{dir}/patches/b.patch", patch_both())
+    write_pin(dir)
+    put("{dir}/Saw.toml", "c-sources = [\n    \"sos/clone.c\",\n    # vendor: begin\n    # vendor: end\n]\n")
+}
+
+/// Holds that `text`, what a command said, holds each of `words`.
+func says(text: String, words: Vector<String>, what: String) {
+    for word in words {
+        check(text.contains(word), "{what}: it says {word}: {text}")
+    }
+}
+
+/// Holds that the check refuses the package while its file at `path` holds
+/// `text`, saying each of `words`, and puts back what was there.
+func refused(dir: String, path: String, text: String, words: Vector<String>) {
+    let at = "{dir}/{path}"
+    let was = try read_text(at) catch { "" }
+    put(at, text)
+    says(vendor("check", [dir]), move words, "{path} as {text}")
+    if was.is_empty() {
+        ran(["rm", at])
+    } else {
+        put(at, was)
+    }
+}
+
+/// Holds that the check refuses the package while `old` is `new` in its file
+/// at `path`, saying each of `words`.
+func refused_edit(dir: String, path: String, old: String, new: String, words: Vector<String>) {
+    let text = try! read_text("{dir}/{path}")
+    check(text.contains(old), "{path} has {old}")
+    refused(dir, path, text.replace(old, new), move words)
+}
+
+func test_import(release: String, package: String) {
+    let pinned = vendor("pin", [release, package])
+    check(pinned.is_empty(), "the pin: {pinned}")
+    let imported = vendor("import", [release, package])
+    check(imported.is_empty(), "the import: {imported}")
+    let patched = (try! files_under("{package}/patched")).join(" ")
+    check(patched.equals("src/regex/exec.c src/regex/impl.h"), "only the files a patch changes: {patched}")
+    check((try! read_text("{package}/patched/src/regex/exec.c")).equals("one\nTWO\nTHREE\nfour\n"), "both patches, in order")
+    check((try! read_text("{package}/upstream/src/regex/exec.c")).equals("one\ntwo\nthree\nfour\n"), "upstream keeps the release's file")
+    // The directory a patch changes a source of is listed by name, and the
+    // others by their globs.
+    let manifest = try! read_text("{package}/Saw.toml")
+    check(manifest.contains("    # vendor: begin\n    \"patched/src/regex/exec.c\",\n    \"upstream/src/regex/comp.c\",\n    \"upstream/src/string/*.c\",\n    # vendor: end\n"),
+          "the lists: {manifest}")
+    let clean = vendor("check", [package])
+    check(clean.is_empty(), "the check agrees with the import: {clean}")
+    put("{package}/patched/src/stale.c", "stale\n")
+    check(vendor("import", [release, package]).is_empty(), "a second import")
+    let again = vendor("check", [package])
+    check(again.is_empty(), "leaves nothing of the first: {again}")
+}
+
+func test_files(package: String) {
+    refused(package, "patches/a.patch", "{patch_exec()}\n", ["patches/a.patch", "is not the patch VENDOR.toml pins"])
+    refused(package, "patched/src/regex/exec.c", "one\nTWO\nthree\nfour\n",
+            ["patched/src/regex/exec.c", "is not what the patches make"])
+    refused(package, "patched/src/regex/comp.c", "c1\nc2\nc3\n",
+            ["patched/src/regex/comp.c", "is no file the patches make"])
+    refused(package, "upstream/src/regex/exec.c", "one\nTWO\nTHREE\nfour\n",
+            ["upstream/src/regex/exec.c", "not the file the pin names"])
+}
+
+func test_manifest(package: String) {
+    let by_name = "    \"upstream/src/regex/comp.c\",\n"
+    refused_edit(package, "Saw.toml", by_name, "", ["compiles no upstream/src/regex/comp.c"])
+    refused_edit(package, "Saw.toml", "    \"sos/clone.c\",\n", "    \"sos/clone.c\",\n{by_name}",
+                 ["upstream/src/regex/comp.c 2 times"])
+    refused_edit(package, "Saw.toml", "\"patched/src/regex/exec.c\"", "\"upstream/src/regex/exec.c\"",
+                 ["compiles upstream/src/regex/exec.c", "which a patch changes"])
+    refused_edit(package, "Saw.toml", by_name, "    \"upstream/src/regex/*.c\",\n",
+                 ["compiles upstream/src/regex/exec.c", "which a patch changes"])
+    refused_edit(package, "Saw.toml", "    \"patched/src/regex/exec.c\",\n", "",
+                 ["patched/src/regex/exec.c 0 times"])
+}
+
+func test_pin(release: String, package: String) {
+    refused_edit(package, "VENDOR.toml", "source = \"a list\"\n", "", ["patches/a.patch", "states no source"])
+    refused_edit(package, "VENDOR.toml", "reason = \"the third\"\n", "", ["patches/b.patch", "states no reason"])
+    // A pin with no patch, and a `patched/` that is still there.
+    let pin = try! read_text("{package}/VENDOR.toml")
+    put("{package}/VENDOR.toml", "[release]\nversion = \"9.9.9\"\n")
+    says(vendor("check", [package]), ["patched/src/regex/exec.c", "is no file the patches make"], "patched/ with no patch")
+    check(vendor("import", [release, package]).is_empty(), "the import with no patch")
+    let none = vendor("check", [package])
+    check(none.is_empty(), "takes patched/ away: {none}")
+    // A patch that does not fit leaves the package as it was.
+    put("{package}/VENDOR.toml", pin)
+    put("{package}/patches/a.patch", patch_exec().replace(" one\n", " ONE\n"))
+    write_pin(package)
+    says(vendor("import", [release, package]), ["patches/a.patch", "does not apply"], "another context")
+    check((try! read_text("{package}/upstream/src/regex/exec.c")).contains("two"), "and upstream/ is still there")
+    // A patch whose text says it is under other terms.
+    put("{package}/patches/a.patch", "This change is under the GPL.\n{patch_exec()}")
+    write_pin(package)
+    says(vendor("import", [release, package]), ["patches/a.patch", "terms that do not fit"], "a patch under the GPL")
+}
+
+func main() {
+    let top = "../../.build/vendor-tests/muslpatches"
+    ran(["rm", "-rf", top])
+    let release = "{top}/release"
+    let package = "{top}/package"
+    make_release(release)
+    make_package(package)
+    test_import(release, package)
+    test_files(package)
+    test_manifest(package)
+    test_pin(release, package)
+}

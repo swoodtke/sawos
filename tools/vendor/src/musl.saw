@@ -268,39 +268,121 @@ public func block_end() -> String {
     "    # vendor: end"
 }
 
-/// The glob of each directory of `kept` that holds a kind of source, as
-/// `Saw.toml` says it from the package's directory: one per directory and
-/// extension (`.c`, `.s`, `.S`), in byte order.
-public func source_globs(kept: &Vector<String>) -> Vector<String> {
-    var globs = Vector<String>()
+/// The glob of the sources of `path`'s kind in its directory (`src/DIR/*.c`),
+/// or "" for a file that is no source.
+func glob_of(path: String) -> String {
+    let slash = path.last_index_of(47) ?? -1
+    let dot = path.last_index_of(46) ?? -1
+    if slash < 0 || dot < slash {
+        return ""
+    }
+    let ext = path.substring(dot, path.len())
+    if not (ext.equals(".c") || ext.equals(".s") || ext.equals(".S")) {
+        return ""
+    }
+    "{path.substring(0, slash)}/*{ext}"
+}
+
+/// The sources of `kept` as `Saw.toml` says them from the package's directory,
+/// in byte order: one glob for each directory and extension (`.c`, `.s`, `.S`).
+/// A glob cannot leave a file out, so where one would take a file that
+/// `patched` names, the files of that kind in that directory are listed each by
+/// its name, the patched ones from `patched/`.
+public func source_lists(kept: &Vector<String>, patched: &Vector<String>) -> Vector<String> {
+    var named = Vector<String>()
     var i = 0
+    while i < patched.len() {
+        try! named.push(glob_of(patched.get(i) ?? ""))
+        i = i + 1
+    }
+    var out = Vector<String>()
+    i = 0
     while i < kept.len() {
         let path = kept.get(i) ?? ""
         i = i + 1
-        let slash = path.last_index_of(47) ?? -1
-        let dot = path.last_index_of(46) ?? -1
-        if slash < 0 || dot < slash {
+        let glob = glob_of(path)
+        if glob.is_empty() {
             continue
         }
-        let ext = path.substring(dot, path.len())
-        if not (ext.equals(".c") || ext.equals(".s") || ext.equals(".S")) {
-            continue
+        let entry = if contains(&patched, path) {
+            "patched/{path}"
+        } else if contains(&named, glob) {
+            "upstream/{path}"
+        } else {
+            "upstream/{glob}"
         }
-        let glob = "upstream/{path.substring(0, slash)}/*{ext}"
-        if not contains(&globs, glob) {
-            try! globs.push(glob)
+        if not contains(&out, entry) {
+            try! out.push(entry)
         }
     }
-    globs.sort()
-    return move globs
+    out.sort()
+    return move out
 }
 
-/// The block's lines: one quoted glob each, indented as the list is.
-public func block_lines(globs: &Vector<String>) -> Vector<String> {
+/// How many of `entries`, paths and globs as `Saw.toml` has them, take the
+/// source `path` of the tree `top`.
+func taken_by(entries: &Vector<String>, top: String, path: String) -> Int {
+    let name = "{top}/{path}"
+    let glob = "{top}/{glob_of(path)}"
+    var n = 0
+    var i = 0
+    while i < entries.len() {
+        let entry = entries.get(i) ?? ""
+        i = i + 1
+        if entry.equals(name) || entry.equals(glob) {
+            n = n + 1
+        }
+    }
+    n
+}
+
+/// Holds the sources `manifest` lists to the package's: each source of `kept`
+/// is compiled once, from `patched/` when `patched` names it and from
+/// `upstream/` when not. It reads the manifest as it stands and does not ask
+/// what the import would write, so it also finds a source that the import's own
+/// lists lose.
+public func compiled_once(manifest: String, kept: &Vector<String>, patched: &Vector<String>) -> Result<Void, VendorError> {
+    var entries = Vector<String>()
+    let lines = lines_of(manifest)
+    var i = 0
+    while i < lines.len() {
+        let line = (lines.get(i) ?? "").trim()
+        i = i + 1
+        if line.starts_with("\"") && line.ends_with("\",") {
+            try! entries.push(line.substring(1, line.len() - 2))
+        }
+    }
+    i = 0
+    while i < kept.len() {
+        let path = kept.get(i) ?? ""
+        i = i + 1
+        if glob_of(path).is_empty() {
+            continue
+        }
+        let plain = taken_by(&entries, "upstream", path)
+        let changed = taken_by(&entries, "patched", path)
+        if contains(&patched, path) {
+            if plain > 0 {
+                return VendorError(message: "Saw.toml compiles upstream/{path}, which a patch changes: list patched/{path} in its place")
+            }
+            if changed != 1 {
+                return VendorError(message: "Saw.toml lists patched/{path} {changed} times: the build compiles each source once")
+            }
+        } else if plain == 0 {
+            return VendorError(message: "Saw.toml compiles no upstream/{path}: list it, or leave it out by an [[omit]] of VENDOR.toml")
+        } else if plain > 1 {
+            return VendorError(message: "Saw.toml lists upstream/{path} {plain} times: the build compiles each source once")
+        }
+    }
+    return
+}
+
+/// The block's lines: one quoted path or glob each, indented as the list is.
+public func block_lines(entries: &Vector<String>) -> Vector<String> {
     var out = Vector<String>()
     var i = 0
-    while i < globs.len() {
-        try! out.push("    \"{globs.get(i) ?? ""}\",")
+    while i < entries.len() {
+        try! out.push("    \"{entries.get(i) ?? ""}\",")
         i = i + 1
     }
     return move out

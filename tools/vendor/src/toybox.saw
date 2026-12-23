@@ -21,12 +21,12 @@
 //! `[generate]` in its pin writes and holds no headers.
 
 import toml.{TomlDoc}
-import vendor.compilerrt.{strings}
 import vendor.failure.{VendorError}
 import vendor.musl.{contains}
+import vendor.patches.{absolute, changed_files, check_touches, copy_files, same_tree, strings}
 import vendor.pin.{Digests, digests_text, read_digests}
 import vendor.terms.{fitting_terms}
-import vendor.tool.{copy_file, files_under, is_directory, read_file, read_text, sha256_of,
+import vendor.tool.{files_under, is_directory, read_file, read_text, sha256_of,
                     tool_stdout, write_text}
 import vendor.vendor.{same_digests, same_files}
 
@@ -175,24 +175,6 @@ public func lies_under(dirs: &Vector<String>, name: String) -> Bool {
     false
 }
 
-/// The absolute path of the directory `dir`, which the patch's name is made
-/// absolute against: `patch` runs in the tree it patches.
-public func absolute(dir: String) -> Result<String, VendorError> {
-    let where_is: Vector<String> = ["sh", "-c", "cd \"$0\" && pwd", dir]
-    return (try tool_stdout(&where_is)).trim()
-}
-
-/// Copies the files `names` of the tree `from` to the same names under `to`.
-public func copy_files(names: &Vector<String>, from: String, to: String) -> Result<Void, VendorError> {
-    var i = 0
-    while i < names.len() {
-        let name = names.get(i) ?? ""
-        try copy_file("{from}/{name}", "{to}/{name}")
-        i = i + 1
-    }
-    return
-}
-
 /// Makes `into` the patched tree: each of the files `names` of `source`, the
 /// release's, that `omit` does not leave out, then the patch applied with no
 /// fuzz, and no offset beyond `patch`'s own line shift, refused by its name if
@@ -220,71 +202,6 @@ func make_patched(source: String, names: &Vector<String>, package: String, pin: 
     check_touches("{package}/{pin.patch}", &pin.touches, &touched)
 }
 
-/// The files in which the tree `into` differs from the files `kept` of
-/// `source`, in byte order: each that only one of them has, and each whose
-/// bytes are not the same. It compares the trees and does not read the patch,
-/// since `patch` takes the name of a file from headers of several forms.
-public func changed_files(kept: &Vector<String>, source: String, into: String) -> Result<Vector<String>, VendorError> {
-    let present = try files_under(into)
-    var out = Vector<String>()
-    var both = Vector<String>()
-    var before = Vector<String>()
-    var after = Vector<String>()
-    var i = 0
-    while i < kept.len() {
-        let name = kept.get(i) ?? ""
-        i = i + 1
-        if contains(&present, name) {
-            try! both.push(name)
-            try! before.push("{source}/{name}")
-            try! after.push("{into}/{name}")
-        } else {
-            try! out.push(name)
-        }
-    }
-    i = 0
-    while i < present.len() {
-        let name = present.get(i) ?? ""
-        i = i + 1
-        if not contains(&kept, name) {
-            try! out.push(name)
-        }
-    }
-    let was = try sha256_of(&before)
-    let now = try sha256_of(&after)
-    i = 0
-    while i < both.len() {
-        if not (was.get(i) ?? "").equals(now.get(i) ?? "") {
-            try! out.push(both.get(i) ?? "")
-        }
-        i = i + 1
-    }
-    out.sort()
-    return move out
-}
-
-/// Holds `touched`, the files the patch at `path` changed, to `listed`, the
-/// ones the pin's `touches` lists, both ways.
-public func check_touches(path: String, listed: &Vector<String>, touched: &Vector<String>) -> Result<Void, VendorError> {
-    var i = 0
-    while i < touched.len() {
-        let name = touched.get(i) ?? ""
-        i = i + 1
-        if not contains(&listed, name) {
-            return VendorError(message: "{path} changes {name}, which VENDOR.toml's touches does not list")
-        }
-    }
-    i = 0
-    while i < listed.len() {
-        let name = listed.get(i) ?? ""
-        i = i + 1
-        if not contains(&touched, name) {
-            return VendorError(message: "VENDOR.toml's touches lists {name}, which {path} does not change")
-        }
-    }
-    return
-}
-
 /// Holds the patch to its digest: the patch that is pinned is the one used.
 func check_patch(package: String, pin: &ToyPin) -> Result<Void, VendorError> {
     let path = "{package}/{pin.patch}"
@@ -292,50 +209,6 @@ func check_patch(package: String, pin: &ToyPin) -> Result<Void, VendorError> {
     let have = ((try sha256_of(&paths)).get(0)) ?? ""
     if not have.equals(pin.patch_sha) {
         return VendorError(message: "{path} is not the patch VENDOR.toml pins: its SHA-256 is {have}, VENDOR.toml has {pin.patch_sha}")
-    }
-    return
-}
-
-/// Holds the files of `have` to those of `want`: the same names, and for each
-/// the same bytes. `maker` says what made `want`, with its verb ("the patch
-/// makes"): a file only `want` has is missing, one only `have` has is no file
-/// that `maker` names, and one that differs is not what it makes.
-public func same_tree(want: String, have: String, maker: String) -> Result<Void, VendorError> {
-    let wanted = try files_under(want)
-    let found = try files_under(have)
-    var i = 0
-    while i < wanted.len() {
-        let name = wanted.get(i) ?? ""
-        i = i + 1
-        if not contains(&found, name) {
-            return VendorError(message: "{have}/{name} is missing: {maker} it")
-        }
-    }
-    i = 0
-    while i < found.len() {
-        let name = found.get(i) ?? ""
-        i = i + 1
-        if not contains(&wanted, name) {
-            return VendorError(message: "{have}/{name} is no file {maker}")
-        }
-    }
-    // The two lists are the same names in byte order, so the digests line up.
-    var want_paths = Vector<String>()
-    var have_paths = Vector<String>()
-    i = 0
-    while i < wanted.len() {
-        try! want_paths.push("{want}/{wanted.get(i) ?? ""}")
-        try! have_paths.push("{have}/{found.get(i) ?? ""}")
-        i = i + 1
-    }
-    let want_sums = try sha256_of(&want_paths)
-    let have_sums = try sha256_of(&have_paths)
-    i = 0
-    while i < wanted.len() {
-        if not (want_sums.get(i) ?? "").equals(have_sums.get(i) ?? "") {
-            return VendorError(message: "{have}/{wanted.get(i) ?? ""} is not what {maker} of it: re-run the import, and do not edit the file")
-        }
-        i = i + 1
     }
     return
 }

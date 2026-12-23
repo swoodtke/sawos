@@ -217,9 +217,11 @@ rt/main/           # `sosmain`: the `_start` of a program written with `main`
                    # depending on it and importing it
 posix/             # the POSIX userspace's C and its backend, arm64 only:
                    # musl/ (musl vendored as a Blade package: upstream/ the
-                   # release's subset byte for byte, generated/, the overlay
-                   # sos/; VENDOR.toml and upstream.sha256 are its pin, its
-                   # README says how it is taken and linked), compiler-rt/
+                   # release's subset byte for byte, patches/ upstream's own
+                   # later changes and patched/ the files they change,
+                   # generated/, the overlay sos/; VENDOR.toml and
+                   # upstream.sha256 are its pin, its README says how it is
+                   # taken and linked), compiler-rt/
                    # (the 24 binary128 helpers aarch64's `long double` needs,
                    # from compiler-rt's builtins: upstream/ byte for byte,
                    # patches/ that make each round by FPCR and raise IEEE's
@@ -522,9 +524,12 @@ that make the same kernel edits may share one compiled kernel, by naming it in
 also compiles `tests/wipe_volatile.saw` to IR (`_check_wipe_volatile`) and fails
 unless `sosrt.wipe.wipe` holds `store volatile`, which no test of a buffer's
 value can tell from a plain store. It also runs `vendor musl check`
-(`_check_vendored_musl`), which holds the vendored musl to its pin and each
-generated file to what the import writes, and a copy with one vendored file
-edited must be refused by name. `_check_vendored_compilerrt` does the same
+(`_check_vendored_musl`), which holds the vendored musl and its patches to
+their pin, `patched/` to what the patches make, each generated file to what the
+import writes and the manifest to one compile of each source; a copy with an
+edited upstream file, patch or patched file, a patched file no patch makes, or
+a source gone from the lists must be refused by name.
+`_check_vendored_compilerrt` does the same
 for compiler-rt (`vendor compilerrt check`: upstream/ to its digests, builtins/
 to what the patches make, with an edited upstream file, an edited patched file
 and a patch whose context is not the file's each refused by name),
