@@ -45,10 +45,10 @@ unchanged `src/` builds for every profile.
 QEMU, ld.lld and clang are host prerequisites, not Blade-managed; the harness
 probes for them up front and fails with an install hint.
 
-The sawlang side (the compiler, Blade, and the `imgformat`/`toml`/`semver`
-packages) is not a host prerequisite and no path to it is computed here: it
-comes from `tools/toolchain.py`, the one place allowed to locate a sawlang
-artifact.
+The sawlang side (the compiler, Blade, and the
+`imgformat`/`toml`/`semver`/`sha256` packages) is not a host prerequisite and
+no path to it is computed here: it comes from `tools/toolchain.py`, the one
+place allowed to locate a sawlang artifact.
 
 `--arch <name>` runs one architecture, for development; the gate runs all.
 `--arch arm64-hvf` is the arm64 board under the host's hardware accelerator,
@@ -119,9 +119,9 @@ DRIVERS_DIR = os.path.join(REPO_ROOT, "drivers")
 HAL_DIR = os.path.join(REPO_ROOT, "hal")
 
 # The sawlang side comes from the resolver, not from `REPO_ROOT`: the compiler,
-# Blade, and the `imgformat`/`toml`/`semver` packages live in the language
-# repository, so each is a `tools/toolchain.py` call and none is a path computed
-# here. SOS's own sources are computed off `REPO_ROOT`.
+# Blade, and the `imgformat`/`toml`/`semver`/`sha256` packages live in the
+# language repository, so each is a `tools/toolchain.py` call and none is a
+# path computed here. SOS's own sources are computed off `REPO_ROOT`.
 _TOOLCHAIN = None
 
 
@@ -3093,12 +3093,13 @@ def _case_builds(cases):
             elif inputs:
                 input_env = case.get("input_env")
                 if case.get("sawc_cache"):
-                    # The compiler's cache of this build is the case's own,
-                    # emptied first, for `_wifi_leaks` to read.
-                    cache = _wifi_cache_dir(case)
-                    shutil.rmtree(cache, ignore_errors=True)
-                    os.makedirs(cache)
-                    input_env = {**(input_env or {}), "SAWC_CACHE_DIR": cache}
+                    # The compiler's cache of this build and Blade's store of
+                    # objects are the case's own, emptied first, for
+                    # `_wifi_leaks` to read.
+                    input_env = {**(input_env or {}),
+                                 **_wifi_caches(_wifi_cache_dir(case))}
+                if case.get("caches_on"):
+                    input_env = {**(input_env or {}), CACHES_ON: "1"}
                 builds[f"child{i}-{case['name']}"] = (None, inputs, input_env)
     return builds
 
@@ -3301,8 +3302,60 @@ _BUILD_DIRS = {}
 
 
 def _wifi_cache_dir(case):
-    """The compiler cache a case that states `sawc_cache` builds with."""
+    """The directory of the compiler's cache and Blade's store of objects that
+    a case which states `sawc_cache` builds with."""
     return os.path.join(REPO_ROOT, ".build", "wifi-sawc-cache", case["name"])
+
+
+def _wifi_caches(directory):
+    """Make `directory` an empty compiler cache and an empty Blade store, and
+    return the variables of a build that uses them. Blade's store is asked
+    for: the builder is to turn it off for a build that holds credentials,
+    whatever the environment says."""
+    shutil.rmtree(directory, ignore_errors=True)
+    caches = {"SAWC_CACHE_DIR": os.path.join(directory, "sawc"),
+              "BLADE_CACHE_DIR": os.path.join(directory, "blade")}
+    for path in caches.values():
+        os.makedirs(path)
+    return {**caches, buildstore.BLADE_STORE_ENV: "on"}
+
+
+def _cached_secret(directory, secrets):
+    """Which of the two `_wifi_caches` made in `directory` holds one of
+    `secrets`, as a sentence, or None."""
+    for part, what in (("blade", "Blade's store of objects"),
+                       ("sawc", "the compiler's cache")):
+        for d, _s, fs in os.walk(os.path.join(directory, part)):
+            for f in fs:
+                path = os.path.join(d, f)
+                with open(path, "rb") as fh:
+                    data = fh.read()
+                if any(secret.encode() in data for secret in secrets):
+                    return (f"{what} holds a secret, in "
+                            f"{os.path.relpath(path, REPO_ROOT)}")
+    return None
+
+
+# The variable of `input_env` that has `_build_process` take back the
+# builder's `off` for the object caches (`_caches_on_profile`), for the case
+# that shows what they would then keep.
+CACHES_ON = "SOS_TEST_CACHES_ON"
+
+
+def _caches_on_profile(profile, out, name):
+    """The profile `profile` with a Blade that is started without the two
+    variables that turn the object caches off, written into `out` for the
+    process `name`; returns its path."""
+    with open(profile) as f:
+        described = json.load(f)
+    stub = os.path.join(out, f"{name}-caches-on")
+    with open(stub, "w") as f:
+        f.write("#!/bin/sh\nexec env -u BLADE_OBJECT_CACHE "
+                f"-u SAWC_OBJECT_CACHE '{described['blade']}' \"$@\"\n")
+    os.chmod(stub, 0o755)
+    path = f"{stub}.json"
+    _write_json(path, {**described, "blade": stub})
+    return path
 
 
 def _wifi_leaks(case):
@@ -3312,27 +3365,23 @@ def _wifi_leaks(case):
     The builder may write a secret to one file, the module of the input
     `wifi_module` names, in the process's build directory (`write_wifi_input`),
     readable by its owner alone; the build's products (Blade's own directory
-    and the image) hold it of necessity. The compiler's caches, which are
-    outside the build directory, may not: a case that states `sawc_cache`
-    builds with a cache of its own, which must hold no secret. Nothing else it printed or wrote
-    may: its standard output, its standard error, and every other file it
-    wrote for the process (`ROLE.process.json`, the script `ROLE.ld`, the
-    module directories' other files). With `wifi_module` the module must be
+    and the image) hold it of necessity. The compiler's caches and Blade's
+    store of objects, which are outside the build directory, may not: a case
+    that states `sawc_cache` builds with ones of its own, which must hold no
+    secret. Nothing else it printed or wrote may: its standard output, its
+    standard error, and every other file it wrote for the process
+    (`ROLE.process.json`, the script `ROLE.ld`, the module directories' other
+    files). With `wifi_module` the module must be
     there, hold the first secret and be 0600.
     """
     secrets = case.get("secrets", ())
     module = case.get("wifi_module")
     if case.get("sawc_cache"):
-        # sawc caches what it compiles outside the build directory, where the
+        # Both keep what they compile outside the build directory, where the
         # secret would stay for every later build of the machine.
-        for d, _s, fs in os.walk(_wifi_cache_dir(case)):
-            for f in fs:
-                path = os.path.join(d, f)
-                with open(path, "rb") as fh:
-                    data = fh.read()
-                if any(secret.encode() in data for secret in secrets):
-                    return (f"the compiler's cache holds a secret, in "
-                            f"{os.path.relpath(path, REPO_ROOT)}")
+        held = _cached_secret(_wifi_cache_dir(case), secrets)
+        if held:
+            return held
     for pkg, role in _case_processes(case):
         said = _BUILDER_SAID.get((pkg, role))
         if said is None:
@@ -3377,15 +3426,21 @@ def _wifi_leaks(case):
 def _builder_said_wrong(case):
     """Why what the builder printed for `case`'s processes is not what the
     case expects (`expect_builder_says`, lines that must be among them), or
-    what it may not hold (`secrets`, `wifi_module`; `_wifi_leaks`); None when
-    it is."""
+    what it may not hold (`secrets`, `wifi_module`; `_wifi_leaks`), or, with
+    `expect_leak`, that the leak this text names was not found; None when it
+    is."""
     said = [_BUILDER_SAID.get(process) for process in _case_processes(case)]
     printed = "".join(s[0] for s in said if s)
     for line in case.get("expect_builder_says", ()):
         if line not in printed.splitlines():
             return f"the builder did not print {line!r}; it printed {printed!r}"
     if case.get("secrets") or case.get("wifi_module"):
-        return _wifi_leaks(case)
+        leaked = _wifi_leaks(case)
+        want = case.get("expect_leak")
+        if want is None:
+            return leaked
+        if want not in (leaked or ""):
+            return f"the leak rules must find that {want}, and found {leaked}"
     return None
 
 
@@ -3588,6 +3643,8 @@ def _build_process(packager, profile, arch, pkg, role, env, plan=None,
     _write_json(path, description)
     if input_env:
         env = {**_apart(env), **input_env}
+        if env.pop(CACHES_ON, None):
+            profile = _caches_on_profile(profile, out, name)
     # Modules an earlier build wrote for this name are not this build's.
     shutil.rmtree(os.path.join(out, f"{name}.inputs"), ignore_errors=True)
     said = _run_sosimage_said(packager, ["package", profile, path], env=env)
@@ -4571,6 +4628,7 @@ NS_DEAD_OUT = [
 # The lines `posix_files` prints: the C program's, forwarded by the driver, and
 # the status word the driver reads at its end: exit 55 shifted left by 8.
 POSIX_FILES_OUT = [
+    'SOS posixrun: fd1: files: a line need not be text: \ufffd\ufffd(\n',
     'SOS posixrun: fd1: files: open of an archive file takes the lowest fd\n',
     'SOS posixrun: fd1: files: fstat: a regular file of 15 bytes\n',
     'SOS posixrun: fd1: files: read answers the whole file\n',
@@ -6585,6 +6643,15 @@ def _stock_wifi_cases():
               secrets=[_WIFI_SSID, _WIFI_PASSPHRASE],
               expect_builder_says=["child0-wifi_env: input wificred from the "
                                    "environment"]),
+        # The same build with the builder's `off` for the object caches taken
+        # back: Blade's store then keeps the object the credentials are in.
+        boots("wifi_env_caches_on",
+              ["SOS wifi: credentials configured",
+               f"SOS wifi: ssid bytes={len(_WIFI_SSID)}",
+               "SOS wifi: passphrase in range=true"],
+              input_env=_WIFI_ENV, sawc_cache=True, caches_on=True,
+              secrets=[_WIFI_SSID, _WIFI_PASSPHRASE],
+              expect_leak="Blade's store of objects holds a secret"),
         # A quote, a backslash, braces and non-ASCII in both values: the
         # module compiles and the SSID is 13 bytes (the last two characters
         # are 2 and 3).
@@ -19835,7 +19902,7 @@ TEST_CASES = [
     # image states no limits: the builder derives the handle block the row
     # needs from the plan, the kernel links it, and root's `QuotaSet` for the
     # row attaches it. The child mints until it holds 40 handles, the last
-    # eight in the block, and reads its row through the last. Without the
+    # eight in the block, and reads its row through each. Without the
     # derivation root's `QuotaSet` answers `NoResource` and root stops.
     {
         "name": "stock_handles_wide",
@@ -19844,7 +19911,7 @@ TEST_CASES = [
         "image_file": {"riscv32": "stock_handles_wide.toml"},
         "expect_out": ["{banner}",
                        "SOS: slab area kind={thirteen} slots={one}",
-                       "SOS wide: held=40 limit=48, read through the last: yes",
+                       "SOS wide: held=40 limit=48, read through each: yes",
                        "root: wide ended status=65536"],
         "expect_tail": "root: wide ended status=65536",
         "expect_clean_exit": True,
@@ -29470,6 +29537,16 @@ def _posix_start_mutants(cases):
              mutate=[("package", "posix/rt", "src/core/table.saw",
                       "    if holds(conn) {\n        return\n    }\n    port().close(conn)",
                       "    port().close(conn)")]),
+        # A line that is not text, made text by the driver that forwards it.
+        dict(by["posix_files"], name="posix_files_mutant_line_text",
+             expect_red=True,
+             red_by=["invalid UTF-8"],
+             mutate=[("package", "tests/procdkit", "src/lib.saw",
+                      "                    say_bytes(&up, &line)\n",
+                      "                    var text = StringBuilder()\n"
+                      "                    for b in line { try! text.append("
+                      "b: Byte(b)) }\n"
+                      "                    say(&up, text.build())\n")]),
         dict(by["posix_files"], name="posix_files_mutant_umask",
              expect_red=True,
              red_by=["files: FAILED a create takes the mode less the mask"],
@@ -33297,6 +33374,7 @@ def _build_blade(build_dir):
           "--module-path", "blade=" + os.path.join(tc().blade_package_dir(), "src"),
           "--module-path", tc().module_path_arg("toml"),
           "--module-path", tc().module_path_arg("semver"),
+          "--module-path", tc().module_path_arg("sha256"),
           "--module-path", tc().module_path_arg("imgformat")])
     return blade_bin
 
@@ -33342,16 +33420,27 @@ def _start_store():
 
 
 def _apart(env):
-    """`env` without the build store: a build in it is made from nothing by
-    the tools themselves, and nothing of it is kept."""
-    return {k: v for k, v in env.items() if k != buildstore.STORE_ENV}
+    """`env` without the build store and without Blade's own store of objects
+    (`~/.cache/blade`, every build's of the machine): a build in it is made
+    from nothing by the tools themselves, and nothing of it is kept."""
+    return {**{k: v for k, v in env.items() if k != buildstore.STORE_ENV},
+            buildstore.BLADE_STORE_ENV: "off"}
+
+
+# How many entries of each kind Blade's store of objects keeps
+# (`BLADE_CACHE_ENTRIES`), unless the environment says. Blade drops the half no
+# build has used for longest when the other half is full, so half of this has
+# to hold the Saw objects of one whole gate, or a gate would find its first
+# ones gone at the next.
+BLADE_STORE_ENTRIES = "8192"
 
 
 def _environ():
     """The environment a build tool of this run is started with: this
     process's, less the Wi-Fi variables when this run is the gate, and with
-    the run's build store."""
+    the run's build store and room in Blade's for what a gate builds."""
     env = _scrub(dict(os.environ))
+    env.setdefault("BLADE_CACHE_ENTRIES", BLADE_STORE_ENTRIES)
     if _STORE is not None:
         env[buildstore.STORE_ENV] = _STORE
     return env
@@ -34436,6 +34525,12 @@ def _check_xtensa_process_isa(elf, clang, name, esp32):
         raise ToolError(f"{name}: {os.path.basename(elf)} holds an opcode its "
                         f"board's core lacks or its switch does not "
                         f"save:\n{shown}")
+
+
+def _env_with_ir(env):
+    """`env` for the builds `_check_xtensa_process_cpu` reads the LLVM IR of,
+    which only a compile leaves: an object from Blade's store has none."""
+    return {**env, buildstore.BLADE_STORE_ENV: "off"}
 
 
 def _check_xtensa_process_cpu(elf, name):
@@ -40124,8 +40219,10 @@ def _check_posix_split(native, fixture=None, scratch=None, floor=False):
     module; `_split_saw_findings` says what the net over raw pointers is).
 
     `native` is the `native/` directory of the build of `posix_start`'s image,
-    holding musl's objects (`musl/`) and the backend's (`sosposix/`); the
-    names musl defines are read from the first with `llvm-nm`. With no
+    holding musl's archive (`musl/`) and the backend's objects (`sosposix/`);
+    the names musl defines are read from the first with `llvm-nm`: the archive
+    is there whether Blade compiled its members or took it from its store,
+    which leaves none of them. With no
     `fixture` the check reads the backend (the Saw under `posix/rt/src/` and
     `posix/port/src/`, and the objects of `glue/core.c`, `glue/cabi.c` and
     `glue/support.c` in `native`). `glue/support.c` is held like `core.c`: it
@@ -40142,10 +40239,10 @@ def _check_posix_split(native, fixture=None, scratch=None, floor=False):
     """
     clang = _split_sawc_clang()
     nm = _llvm_tool("llvm-nm", clang)
-    musl = sorted(glob.glob(os.path.join(native, "musl", "*.o")))
-    if not musl:
-        raise ToolError(f"the split check found no musl objects in {native}")
-    defined = _split_symbols(nm, ["--defined-only"], musl)
+    musl = os.path.join(native, "musl", "archive.a")
+    if not os.path.isfile(musl):
+        raise ToolError(f"the split check found no musl archive in {native}")
+    defined = _split_symbols(nm, ["--defined-only"], [musl])
     objects = {}
     if fixture is None:
         trees = POSIX_SPLIT_TREES
@@ -40249,10 +40346,14 @@ def _run_sosimage_said(builder, args, env=None):
 
 
 def _write_json(path, value):
+    """Write `value` to `path` whole, by a rename: two builds of one tree
+    write its profile at once, and each reads it."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w") as f:
+    pending = f"{path}.{threading.get_ident()}"
+    with open(pending, "w") as f:
         json.dump(value, f, indent=1)
         f.write("\n")
+    os.replace(pending, path)
 
 
 def _profile_description(arch, clang, lld, native, linker_script,
@@ -41231,9 +41332,10 @@ def _check_build_sharing():
 # saying how it ends. As Blade it makes a package's image of the bytes of its
 # source and of each package it depends on, of the script and the modules its
 # command names, of the header its source names, which only the depfile it
-# writes says was read, and of the C of a package that archives it, compiled or
-# given; as sawc, an object of the bytes its command names. Both add what the
-# file `unnamed` holds, which nothing says was read. `runs` gets a line for
+# writes says was read (or the `.inputs`, in the mode `stored`, as for an object
+# from Blade's own store), and of the C of a package that archives it, compiled
+# or given; as sawc, an object of the bytes its command names. Both add what
+# the file `unnamed` holds, which nothing says was read. `runs` gets a line for
 # each run and for each compile of C.
 _STORE_FIXTURE = """
 import json, os, signal, sys, time, tomllib
@@ -41265,17 +41367,25 @@ if args[0] == "build":
             os.makedirs(kept, exist_ok=True)
             ran("compiled C")
             with open(os.path.join(kept, "archive.a"), "w") as f:
-                f.write(read(os.path.join(package, "c.c")))
+                f.write(read(os.path.join(package, native["c-sources"][0])))
             made += read(os.path.join(kept, "archive.a"))
         for archive in native.get("archives", []):
             made += read(archive)
+        for unit in manifest.get("sos", {}).get("t", {}).get("native",
+                                                             "").split():
+            made += read(os.path.join(package, unit))
         todo += [os.path.normpath(os.path.join(package, d["path"]))
                  for d in manifest.get("dependencies", {}).values()]
     header = os.path.join(os.getcwd(), "..", "..", "shared",
                           source(os.getcwd()).split()[-1])
     made += read(header)
-    with open(os.path.join(out, "p.o.d"), "w") as f:
-        f.write("p.o: \\\\\\n  " + header + "\\n")
+    if mode == "stored":
+        with open(os.path.join(out, "p.o.inputs"), "w") as f:
+            f.write("the inputs\\n<" + os.path.basename(os.getcwd()) + ">/"
+                    + os.path.relpath(header) + "\\n")
+    else:
+        with open(os.path.join(out, "p.o.d"), "w") as f:
+            f.write("p.o: \\\\\\n  " + header + "\\n")
     path = os.path.join(out, "p.sosimg")
 else:
     path = args[args.index("-o") + 1]
@@ -41291,7 +41401,7 @@ made += os.environ.get("STORE_FIXTURE", "")
 print("   Compiling p (sosimg, t)", flush=True)
 time.sleep(0.1)
 with open(path, "w") as f:
-    f.write(made if mode == "whole" else "half")
+    f.write(made if mode in ("whole", "stored") else "half")
 if mode == "killed":
     os.kill(os.getppid(), signal.SIGKILL)
 sys.exit(1 if mode == "fails" else 0)
@@ -41363,6 +41473,14 @@ def _check_build_store():
         package("clib", "clib.h", native='[native.t]\narchive = true\n'
                                          'c-sources = [\n    "c.c",\n]\n')
         write("pkg/clib/c.c", "the C")
+        # The C of `three` and of `four` lies outside them, where only their
+        # manifests name it.
+        package("three", "three.h",
+                native='[native.t]\nc-sources = ["../../shared/three.c"]\n')
+        package("four", "four.h",
+                native='[sos.t]\nnative = "../../shared/four.c"\n')
+        for name in ("three", "four"):
+            write(f"shared/{name}.c", "the C outside")
         os.makedirs(os.path.join(scratch, "tools"))
         tool = [sys.executable, "-S", "-E",
                 shutil.copy(os.path.join(REPO_ROOT, "tools", "buildstore.py"),
@@ -41548,6 +41666,21 @@ def _check_build_store():
             need("edit-b" in theirs and "edit-b" not in ours,
                  f"`{name}` built in a mutant first was {theirs!r}, and then "
                  f"the tree's was {ours!r}")
+        # An object from Blade's own store has a list of its inputs and no
+        # depfile, and the list leaves its source out.
+        for name in ("three", "four"):
+            trees[name] = mutant(name, {f"shared/{name}.c": "edit-o"})
+        store = reset()
+        write("mode", "stored")
+        for name, tree, edited in (("one", "header", "edit-h"),
+                                   ("three", "three", "edit-o"),
+                                   ("four", "four", "edit-o")):
+            ours = ask(store, process("stored", name))[2]
+            theirs = ask(store, process("stored-m", name,
+                                        tree=trees[tree]))[2]
+            need(edited in theirs and edited not in ours,
+                 f"`{name}`, whose objects Blade took from its own store, was "
+                 f"{theirs!r} in the mutant {tree} and {ours!r} in the tree")
         os.remove(os.path.join(scratch, ".build", "pkg-mutants", "leaf-a",
                                "edits.json"))
         status, said, _made = ask(store, process("unsaid", "one",
@@ -41629,10 +41762,14 @@ def _check_store_images(blade_bin, packager, jobs):
         use = (profile if tree == REPO_ROOT
                else _profile_in_tree(profile, tree, None))
         env = _blade_env(clang)
+        # What Blade compiles is what the build store had it build, so
+        # Blade's own store is off in both.
+        env = ({**env, buildstore.BLADE_STORE_ENV: "off"} if stored
+               else _apart(env))
         said = _run_sosimage(packager, [
             "build", use, tree, tree,
             os.path.join(tree, "tests", "images", f"{STORE_IMAGE}.toml"),
-            out], env=env if stored else _apart(env))
+            out], env=env)
         files = {}
         for path in glob.glob(os.path.join(out, "*.sosimg")) + [
                 os.path.join(out, f"{STORE_IMAGE}.elf")]:
@@ -42611,8 +42748,9 @@ def _run_qemu_dialogue(cmd, steps, at_once, timeout_s):
 def _run_qemu(qemu, arch, elf, feed=None, at_once=False, case=None):
     """Run the ELF under QEMU with a hard timeout.
 
-    Returns (exit_status, stdout, timed_out). A timeout is a hang: the
-    kernel-bug path exits the machine, so a fault never reaches the timeout.
+    Returns (exit_status, stdout, timed_out), a byte the guest writes that is
+    no part of any text as U+FFFD. A timeout is a hang: the kernel-bug path
+    exits the machine, so a fault never reaches the timeout.
 
     Serial input: `-nographic` wires the guest's console UART to this
     process's stdin and stdout both, so a case with a `stdin` key gets its
@@ -42652,7 +42790,8 @@ def _run_qemu(qemu, arch, elf, feed=None, at_once=False, case=None):
         read_fd, write_fd = os.pipe()
         try:
             proc = subprocess.run(cmd, stdin=read_fd, capture_output=True,
-                                  text=True, timeout=timeout_s)
+                                  text=True, errors="replace",
+                                  timeout=timeout_s)
             return proc.returncode, proc.stdout, False
         except subprocess.TimeoutExpired as e:
             return None, (e.stdout or (e.stdout and e.stdout.decode()) or ""), True
@@ -42665,7 +42804,8 @@ def _run_qemu(qemu, arch, elf, feed=None, at_once=False, case=None):
 
     read_fd, write_fd = os.pipe()
     proc = subprocess.Popen(cmd, stdin=read_fd, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, text=True)
+                            stderr=subprocess.PIPE, text=True,
+                            errors="replace")
     os.close(read_fd)
 
     def typist():
@@ -42899,6 +43039,7 @@ def _run_net_qemu(qemu, arch, elf, net, netpeer, bus, case=None,
                                case)
         proc = subprocess.Popen(cmd, stdin=read_fd, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True,
+                                errors="replace",
                                 pass_fds=(child.fileno(),))
         child.close()
         qmp = _Qmp(parent, time.monotonic() + timeout_s)
@@ -44193,6 +44334,8 @@ def _build_image_file(packager, profile, arch, case, env, board=False):
         env = dict(env, SOSIMAGE_KERNEL=os.path.relpath(src, REPO_ROOT))
     if tree != REPO_ROOT:
         profile = _profile_in_tree(profile, tree, case)
+    if arch["name"] == ESP32_ARCH["name"]:
+        env = _env_with_ir(env)
     printed = _run_sosimage(packager, [
         "flash" if board else "build", profile, tree, tree,
         description, out], env=env)
@@ -46467,9 +46610,10 @@ def _radio_env_build(packager, profile, clang, lld, name, variables):
     radio's own, with the credentials of those variables when it holds them),
     and answer what is wrong with it as a sentence, or None: the builder must
     say where the input came from and print no value, no file it wrote may hold
-    a value but the input's own module (0600), the compiler's cache, which the
-    build gets a directory of its own for, may hold none, and the linked ELF
-    holds none, since nothing reads them yet."""
+    a value but the input's own module (0600), the compiler's cache and
+    Blade's store of objects, which the build gets directories of its own for,
+    may hold none, and the linked ELF holds none, since nothing reads them
+    yet."""
     secrets = [v for k, v in variables.items()
                if k in ("SAWOS_WIFI_SSID", "SAWOS_WIFI_PASSPHRASE")]
     with _RADIO_BUILD_LOCK:
@@ -46477,8 +46621,6 @@ def _radio_env_build(packager, profile, clang, lld, name, variables):
         role = f"radio-env-{name}"
         out = os.path.join(RADIO_PKG, ".build", "xtensa-esp-unknown-elf")
         cache = os.path.join(REPO_ROOT, ".build", "wifi-sawc-cache", role)
-        shutil.rmtree(cache, ignore_errors=True)
-        os.makedirs(cache, exist_ok=True)
         description = dict(
             version=SOSIMAGE_SCHEMA_VERSION, name=role, package=RADIO_PKG,
             out=out, region={"base": RADIO_REGIONS["s3"],
@@ -46491,7 +46633,7 @@ def _radio_env_build(packager, profile, clang, lld, name, variables):
         path = os.path.join(out, f"{role}.process.json")
         _write_json(path, description)
         env = _apart(_blade_env(clang, lld))
-        env["SAWC_CACHE_DIR"] = cache
+        env.update(_wifi_caches(cache))
         env.update(variables)
         shutil.rmtree(os.path.join(out, f"{role}.inputs"), ignore_errors=True)
         stdout, stderr = _run_sosimage_said(packager, ["package", profile, path],
@@ -46506,12 +46648,9 @@ def _radio_env_build(packager, profile, clang, lld, name, variables):
                              (stderr, "standard error")):
             if any(x in text for x in secrets):
                 return f"the builder printed a secret on its {stream}"
-        for d, _s, fs in os.walk(cache):
-            for f in fs:
-                with open(os.path.join(d, f), "rb") as fh:
-                    data = fh.read()
-                if any(x.encode() in data for x in secrets):
-                    return "the compiler's cache holds a secret"
+        held = _cached_secret(cache, secrets)
+        if held:
+            return held
         for entry in sorted(os.listdir(out)):
             if not entry.startswith(f"{role}."):
                 continue
@@ -51554,7 +51693,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             "image_file": {arch["name"]: "stock_handles_wide_s3.toml"},
             "expect_out": ["{banner}",
                            "SOS: slab area kind={thirteen} slots={one}",
-                           "SOS wide: held=40 limit=48, read through the last: yes",
+                           "SOS wide: held=40 limit=48, read through each: yes",
                            "root: wide ended status=65536"],
             "expect_clean_exit": True,
         },
@@ -54084,6 +54223,8 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             if process not in processes:
                 processes.append(process)
     env = _blade_env(clang, lld)
+    if esp32:
+        env = _env_with_ir(env)
     # One package's roles are built in one job, in order, since Blade writes
     # the package's lock beside its manifest; the report is in package order
     # (`_map_ordered`), and the first failure in that order ends the run.

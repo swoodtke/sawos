@@ -627,6 +627,8 @@ int main(int argc, char **argv)
 		bad(argv[1]);
 		return 1;
 	}
+	/* What carries this program's lines carries bytes. */
+	say("files: a line need not be text: \xff\xc3(\n");
 	archive();
 	descriptors();
 	tmpfs();

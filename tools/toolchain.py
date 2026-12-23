@@ -15,9 +15,8 @@ its ENTRY POINTS are:
     `SAWLANG_ROOT` explicitly (below) so the resolution is visible in the log.
 
 Nothing else may compute a sawlang path. What this module owns is exactly:
-the compiler, the package manager, the three Saw packages a consumer
-compiles against — `imgformat`, `toml`, `semver` — and the v0 compiler's
-checkout (`v0_root`), which regenerates the Stage 0 snapshots.
+the compiler, the package manager and the three Saw packages a consumer
+compiles against — `imgformat`, `toml`, `semver`, `sha256`.
 
 RESOLUTION ORDER (design 238 D-b, ruled Aug 19): explicit intent first, then
 `$PATH`, then a pinned fetch, then a refusal naming all three.
@@ -45,7 +44,7 @@ travels verbatim and needs no per-repository edit.
 TWO ASYMMETRIES, STATED RATHER THAN PAPERED OVER.
 
   * A `$PATH` toolchain supplies EXECUTABLES ONLY. `sawc` and `blade` are
-    programs; `imgformat`, `toml` and `semver` are SOURCE DIRECTORIES inside a
+    programs; `imgformat`, `toml`, `semver` and `sha256` are SOURCE DIRECTORIES inside a
     sawlang checkout, and no install puts those on a `$PATH`. So step 2 can
     answer `sawc()` and `blade()` and cannot answer `module_source()` — a
     consumer that compiles against `imgformat` needs a ROOT, from step 1 or
@@ -71,12 +70,9 @@ import sys
 # the fresh-machine promise needs no credentials.
 UPSTREAM_URL = "https://github.com/swoodtke/sawlang.git"
 
-# The Python a fetched checkout's venv is built with: the version the frozen
-# compiler's gate ran on, not whatever `python3` a consumer's PATH has.
-FETCH_PYTHON = "python3.14"
-
 # Where a fetched checkout is cached, keyed by SHA — a hit is the steady state,
-# because the fetch is a clone plus a venv plus llvmlite, which is minutes.
+# because the fetch is a network clone and the first `bin/sawc` run then builds
+# the compiler, which is minutes.
 # (Design 238 D-b3 wrote this as `~/.cache/sawos/toolchain/`; the repo-neutral
 # spelling is used because this file is copied verbatim into the consumer at
 # unit 5 and names no consumer anywhere else.)
@@ -90,18 +86,10 @@ MODULE_DIRS = {
     "imgformat": ("libs", "imgformat", "src"),
     "toml": ("libs", "toml", "src"),
     "semver": ("libs", "semver", "src"),
+    "sha256": ("libs", "sha256", "src"),
 }
 
 PIN_FILE = "sawlang.pin"
-
-# The v0 compiler, `sawc0`: v0.18.0, the last release whose tree holds the
-# frozen Python compiler (that checkout's `sawc/`). The Stage 0 snapshots were
-# recorded by it, and only a snapshot's regeneration or a frozen source's build
-# runs it (`v0_root`).
-V0_ENV = "SAWLANG_V0_ROOT"
-V0_TAG = "v0.18.0"
-V0_VERSION = "0.18.0"
-V0_SHA = "4ab60f12ce2cd1359682b633869942bc0394d5d5"
 
 # How long `sawc --version` may take: a self-hosted `bin/sawc` builds its
 # compiler on first use, which is minutes, before it can answer.
@@ -234,7 +222,7 @@ class Toolchain:
     # -- the Saw packages a consumer compiles against ---------------------
 
     def module_source(self, name):
-        """The source directory for `imgformat` / `toml` / `semver`."""
+        """The source directory for `imgformat` / `toml` / `semver` / `sha256`."""
         if name not in MODULE_DIRS:
             raise ToolchainError(
                 f"`{name}` is not a sawlang package this resolver owns "
@@ -278,11 +266,8 @@ def _resolve_root(env, consumer_root):
 
 
 def _sawc_from_root(root):
-    """The checkout's own `bin/sawc`, whichever compiler that tree names.
-
-    Every pinnable tree's shim runs that tree's compiler (design 238 unit 3):
-    Stage 0 in an old one, the self-hosted compiler, built on first use, in a
-    new one. So one argv serves every pin, and no step here decides which.
+    """The checkout's own `bin/sawc`: the self-hosted compiler, built on first
+    use. One argv serves every pin. (design 238 unit 3)
     """
     return [os.path.join(root, "bin", "sawc")]
 
@@ -325,7 +310,7 @@ def _cache_root(env):
 
 
 def _fetch(sha, env, verbose=False):
-    """Step 3: `swoodtke/sawlang` at `sha`, cached, with a venv beside it.
+    """Step 3: `swoodtke/sawlang` at `sha`, cached.
 
     Publishes by RENAME so a fetch that dies half way leaves nothing a later
     run can mistake for a complete checkout.
@@ -372,63 +357,11 @@ def _fetch(sha, env, verbose=False):
         raise ToolchainError(
             f"the pinned sawlang commit {sha} has no bin/sawc, so it names no\n"
             f"compiler this resolver can run; pin a later commit.")
-    # A tree that still holds Stage 0 gets its OWN venv, which keeps the
-    # fresh-machine promise, and pins it: the Python the frozen compiler was
-    # gated on, and the checkout's own `sawc/requirements.txt`, so a later
-    # llvmlite cannot change a consumer's pinned build (SL-539). The
-    # self-hosted compiler is not built here: its `bin/sawc` builds it on first
-    # use, at its final path, which the runtime objects it records must name.
-    requirements = os.path.join(tmp, "sawc", "requirements.txt")
-    if os.path.isfile(requirements):
-        require(FETCH_PYTHON)
-        run([FETCH_PYTHON, "-m", "venv", os.path.join(tmp, ".venv")])
-        run([os.path.join(tmp, ".venv", "bin", "pip"), "install", "--quiet",
-             "-r", requirements])
+    # The compiler is not built here: the checkout's `bin/sawc` builds it on
+    # first use, at its final path, which the runtime objects it records must
+    # name.
     os.replace(tmp, dest)
     return dest
-
-
-def _v0_version(root):
-    """The `SAWC_VERSION` a checkout's `sawc/version.py` states, or None."""
-    try:
-        with open(os.path.join(root, "sawc", "version.py")) as f:
-            text = f.read()
-    except OSError:
-        return None
-    for line in text.splitlines():
-        if line.startswith("SAWC_VERSION = "):
-            return line.split("=", 1)[1].strip().strip('"')
-    return None
-
-
-def v0_root(env=None, verbose=False):
-    """The checkout of the v0 compiler, `sawc0`: `SAWLANG_V0_ROOT` when it is
-    set, else `V0_TAG` fetched and cached by SHA as step 3 fetches a pin. A
-    named tree that holds no `sawc/sawc.py`, or whose `sawc/version.py` is not
-    `V0_VERSION`, is refused naming both.
-
-    ENTRY POINTS
-        oracle.v0_root
-        bin/sawc0 (`toolchain.py v0-root`)
-    """
-    env = os.environ if env is None else env
-    named = env.get(V0_ENV)
-    if named:
-        root = os.path.abspath(os.path.expanduser(named))
-        has_compiler = os.path.isfile(os.path.join(root, "sawc", "sawc.py"))
-        found = _v0_version(root)
-        if not has_compiler or found != V0_VERSION:
-            what = ("no sawc/sawc.py" if not has_compiler
-                    else f"sawc/version.py says {found or 'no SAWC_VERSION'}")
-            raise ToolchainError(
-                f"{V0_ENV}={root} is not a checkout of the v0 compiler.\n"
-                f"\n"
-                f"  found:    {what}\n"
-                f"  required: sawc/sawc.py, and sawc/version.py at {V0_VERSION} ({V0_TAG})\n"
-                f"\n"
-                f"Name a checkout of {V0_TAG}, or unset {V0_ENV} so it is fetched.")
-        return root
-    return _fetch(V0_SHA, env, verbose=verbose)
 
 
 def _refusal(consumer_root, tried):
@@ -455,8 +388,8 @@ def _refusal(consumer_root, tried):
         f"     -> {tried['path']}\n"
         "\n"
         "  3. LET THIS REPOSITORY FETCH ONE.\n"
-        f"       Needs a `{PIN_FILE}` naming the commit, plus `git` and\n"
-        "       `python3`. The checkout is cached by SHA and reused.\n"
+        f"       Needs a `{PIN_FILE}` naming the commit, plus `git`. The\n"
+        "       checkout is cached by SHA and reused.\n"
         f"     -> {tried['fetch']}\n"
         "\n"
         f"(looked for {PIN_FILE} in {consumer_root})")
@@ -481,8 +414,7 @@ def resolve(env=None, consumer_root=None, verbose=False):
     named_blade = env.get("BLADE")
 
     if named_sawc:
-        # A string, because that is how Blade already takes it, an
-        # interpreter and its script included (`SAWC="python3 .../sawc.py"`).
+        # A string, because that is how Blade already takes it.
         sawc_argv = named_sawc.split()
     elif root:
         sawc_argv = _sawc_from_root(root)
@@ -531,16 +463,7 @@ def resolve(env=None, consumer_root=None, verbose=False):
 
 
 def main(argv=None):
-    """`python tools/toolchain.py` — report what would be resolved, and how.
-    `python tools/toolchain.py v0-root` prints the v0 compiler's checkout."""
-    argv = sys.argv[1:] if argv is None else argv
-    if argv == ["v0-root"]:
-        try:
-            print(v0_root())
-        except ToolchainError as e:
-            print(f"error: {e}", file=sys.stderr)
-            return 1
-        return 0
+    """`python tools/toolchain.py` — report what would be resolved, and how."""
     try:
         tc = resolve(verbose=True)
     except ToolchainError as e:

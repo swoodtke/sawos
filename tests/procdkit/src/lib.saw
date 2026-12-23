@@ -451,29 +451,66 @@ func reply_status(request: PipeRequest, f: &Frame) {
     let _ = (move r).reply_with(&f.bytes, f.len, &var handles)
 }
 
-/// A line written to fd 1, answered: the line.
-func sink_write(m: PipeMsg, r: PipeRequest) -> String {
+/// A line written to fd 1, answered: its bytes, which a C program need not
+/// make text; none for a write that was malformed.
+func sink_bytes(m: PipeMsg, r: PipeRequest) -> Vector<UInt8> {
+    var line = Vector<UInt8>()
     let msg = move m
     let frame = Frame(len: msg.len, bytes: msg.bytes)
     let _ = move msg
     let request = move r
     let req = try Request.decode(&frame) catch {
         reply_status(move request, &Reply.status(NsErr.EINVAL))
-        return ""
+        return move line
     }
     let n = req.a as Int
     if req.op != nsproto.NsOp.Write || not req.is_inline() || req.inline_len != n {
         reply_status(move request, &Reply.status(NsErr.EINVAL))
-        return ""
+        return move line
     }
-    var line = StringBuilder()
     var i = 0
     while i < n {
-        try! line.append(b: Byte(req.inline[i]))
+        try! line.push(req.inline[i])
         i = i + 1
     }
     reply_status(move request, &Reply.count(n as UInt64))
-    line.build()
+    move line
+}
+
+/// `sink_bytes` of a line a Saw program of the cases wrote, which is text.
+func sink_write(m: PipeMsg, r: PipeRequest) -> String {
+    let line = sink_bytes(move m, move r)
+    var text = StringBuilder()
+    for b in line {
+        try! text.append(b: Byte(b))
+    }
+    text.build()
+}
+
+/// Prints `line` as `SOS WHO: fd1: LINE`, its bytes as they were written: one
+/// that is text whole, as every line this program prints is, and any other
+/// byte by byte.
+func show(who: String, line: &Vector<UInt8>) {
+    let text = try String.from_utf8(&line[0..line.len()]) catch {
+        print("SOS {}: fd1: ", who, terminator: "")
+        for b in line {
+            let _ = sosmain.context().system().debug_print_byte(b)
+        }
+        print("")
+        return
+    }
+    print("SOS {}: fd1: {}", who, text)
+}
+
+/// Whether `line` is the bytes of `text`.
+func is_line(line: &Vector<UInt8>, text: String) -> Bool {
+    if line.len() != text.len() { return false }
+    var i = 0
+    while i < line.len() {
+        if line[i] != text.byte_at(i) { return false }
+        i = i + 1
+    }
+    true
 }
 
 public func kind_gone(r: &WaitResult) -> Bool {
@@ -498,13 +535,13 @@ func serve_with(waiter: &Waiter, who: String, until: String, up: &PipeInlet?) ->
         let (_, what) = (move w).open()
         match what {
             case Message(m, r) -> {
-                let line = sink_write(move m, move r)
+                let line = sink_bytes(move m, move r)
                 if up.is_some() {
-                    say(&up, line)
+                    say_bytes(&up, &line)
                 } else {
-                    print("SOS {}: fd1: {}", who, line)
+                    show(who, &line)
                 }
-                if not until.is_empty() && line.equals(until) { return true }
+                if not until.is_empty() && is_line(&line, until) { return true }
             },
             case _ -> {},
         }
@@ -714,6 +751,26 @@ func line_frame(text: String) -> Frame {
         i = i + 1
     }
     Request.write(n as UInt32).with_inline(&bytes, n).encode()
+}
+
+/// The `Write` of a line's bytes, inline.
+func bytes_frame(line: &Vector<UInt8>) -> Frame {
+    var bytes: [UInt8; MAX_INLINE_DATA] = [0; MAX_INLINE_DATA]
+    var n = line.len()
+    if n > MAX_INLINE_DATA { n = MAX_INLINE_DATA }
+    var i = 0
+    while i < n {
+        bytes[i] = line[i]
+        i = i + 1
+    }
+    Request.write(n as UInt32).with_inline(&bytes, n).encode()
+}
+
+/// `say`, for a line that need not be text.
+func say_bytes(fd: &PipeInlet?, line: &Vector<UInt8>) {
+    if fd.is_none() { return }
+    let f = bytes_frame(&line)
+    let _ = fd!.send(&f.bytes, f.len)
 }
 
 /// One line on `fd`, when there is one.

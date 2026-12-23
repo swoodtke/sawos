@@ -615,26 +615,34 @@ failure is the case's build error, with the builder's message.
 process build does: it compiles the package when a compile input changed
 (sources, generated modules, flags, target, an INCLUDEd script, the compiler),
 links the objects again when only the linker script did, and leaves it alone
-when nothing did. The runner builds each role under the name of its compile
-key (`_compile_key`: the profile's process facts, the plan and the input
-files' bytes; not the placement), so the roles of one package that differ only
-in placement, and the profiles that run one after another, share one output
+when nothing did. The runner builds each role under the name of its compile key
+(`_compile_key`: the profile's process facts, the plan and the input files'
+bytes; not the placement), so the roles of one package that differ only in
+placement, and the profiles that run one after another, share one output
 directory: one compile, a link for each placement, and the image and ELFs
 copied to the role's own paths (`_build_process`'s `into`). A package's roles
-are built one after another, as before, and different packages in parallel.
-The first such link of each profile phase is held to a build of the role in a
+are built one after another, as before, and different packages in parallel. The
+first such link of each profile phase is held to a build of the role in a
 directory of its own (`-linkcheck`, as the sharing check's is `-sharecheck`),
 emptied first and held to have compiled (`_build_apart`), and the image of the
 link must be the one it made. `_check_blade_freshness` builds one package at a
 placement, at another, at the other again and with another input, and holds
 what Blade said of each (`_judge_freshness`, with its own red cases in
 `_check_freshness_judge`); it also holds that a check build whose directory is
-not emptied is refused. `sosimage` prints those lines as `blade: NAME:
-LINE`. The runner calls the compiler's stage-2 binary, not the `bin/sawc`
-shim, which has the compiler's builder check its stages on every call
-(`_use_stage_compiler`). `--force` stays on the builds of the image builder,
-the vendor tool and the network peer: tools whose verdicts the whole run
-rests on, a few seconds each.
+not emptied is refused. A build that compiles nothing may also take its objects
+from Blade's own store, which every build of the machine's user shares
+(`~/.cache/blade`, or `BLADE_CACHE_DIR`): `Linking NAME (object from the
+store)`. The runner gives it room for what a gate builds
+(`BLADE_STORE_ENTRIES`). A build others are held to never does:
+`BLADE_OBJECT_CACHE=off` is set for the builds made apart (`_apart`,
+`build_apart` in `tools/buildstore.py`), the freshness check, the build store's
+images check and every ESP32 process (`_env_with_ir`), whose check of the CPU
+reads the `PKG.o.ll` that only a compile leaves. `sosimage` prints those lines
+as `blade: NAME: LINE`. The runner calls the compiler's stage-2 binary, not the
+`bin/sawc` shim, which has the compiler's builder check its stages on every
+call (`_use_stage_compiler`). `--force` stays on the builds of the image
+builder, the vendor tool and the network peer: tools whose verdicts the whole
+run rests on, a few seconds each.
 
 **A run makes each thing once.** Every process and kernel the image builder
 builds, for a case, a described image or a mutant alike, goes through the run's
@@ -653,12 +661,13 @@ one's objects, and Blade links them again. The C of a package others depend on
 reaches it, each object held by Blade to its source, arguments and headers.
 - A process in a mutant's tree is the tree's own when its build read none of
   the files the mutant changed (`edits.json` beside the copy): none in a
-  package it is made of, by the manifests' `path` dependencies, and none that a
-  depfile of its C compiles or its link names (`what_was_read`). Any other is
-  built in the mutant's tree. Blade knows a dependency's objects by their
-  absolute paths, so none is lent there, but a package that archives its C and
-  holds no edit is given there as the archive the tree's build made: the
-  copy's manifest names it in `archives` in place of its `c-sources`.
+  package it is made of, by the manifests' `path` dependencies, no C source
+  they name, and none that a depfile of its C compiles or its link names, or
+  the `.inputs` list of an object from Blade's own store, which has no depfile
+  (`what_was_read`). Any other is built in the mutant's tree. No dependency's
+  objects are lent there, but a package that archives its C and holds no edit
+  is given there as the archive the tree's build made: the copy's manifest
+  names it in `archives` in place of its `c-sources`.
 - One build of a kind compiles and the others wait for it (`flock`, which a
   killed build cannot leave held), and a build is published by a rename, so one
   that is killed or fails leaves nothing. The store is one run's: it is made
@@ -751,7 +760,12 @@ The builder then writes the input's module from `SAWOS_WIFI_SSID` and
 `SAWOS_WIFI_PASSPHRASE` (`tools/sosimage/src/envinput.saw`) into the
 process's build directory, 0600, and prints `PROCESS: input NAME from the
 environment` or `PROCESS: input NAME is the stub (SAWOS_WIFI_SSID not set)`:
-never a value, and the values go nowhere else. The gate always builds stubs:
+never a value, and the values go nowhere else: the builder turns the
+compiler's caches and Blade's store of objects off for that process's build
+(`Extras.uncached`), since they would keep the object the values are compiled
+into. A case with `sawc_cache` builds with ones of its own, which `_wifi_leaks`
+reads, and `wifi_env_caches_on` takes the builder's `off` back (`caches_on`)
+and must find the values there (`expect_leak`). The gate always builds stubs:
 `_environ` leaves both variables out of every builder, Blade and product-phase
 environment once `main` has made the run the gate (a product's own
 `tools/product.py` run keeps them, and so does `--emit-flash`, which builds a

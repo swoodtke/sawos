@@ -28,10 +28,9 @@ from the command and never from a list of the tree's files:
 * A process in a mutant's copy of the tree is the tree's own when its build
   read none of the files the mutant changed: none in a package it is made of,
   by the manifests, and none a depfile of its compiles or its link names
-  (`what_was_read`). Any other is built in the mutant's tree. Blade knows a
-  dependency's objects by where they lie, so none is lent there, but a package
-  that archives its C and holds no edit is given as the archive the tree's
-  build made (`archives_for`).
+  (`what_was_read`). Any other is built in the mutant's tree. No dependency's
+  objects are lent there, but a package that archives its C and holds no edit
+  is given as the archive the tree's build made (`archives_for`).
 * A kernel is a function of sawc's arguments (of its output the file's name
   alone, which the object holds), the entry and the Saw below its directory,
   and the Saw below each `--module-path` directory, all by their bytes, and the
@@ -51,6 +50,7 @@ a directory of its own, which must make the same bytes (`hold`).
 import contextlib
 import ctypes
 import fcntl
+import glob
 import hashlib
 import json
 import os
@@ -62,6 +62,9 @@ import time
 import uuid
 
 STORE_ENV = "SOS_BUILD_STORE"
+# Blade's own store of objects, which every build of the machine's user shares:
+# `off` compiles everything a build's output directory lacks.
+BLADE_STORE_ENV = "BLADE_OBJECT_CACHE"
 TREE = os.path.realpath(os.path.join(os.path.dirname(__file__), os.pardir))
 
 # Variables no build reads: this program's own, and the image builder's name
@@ -329,9 +332,8 @@ class ProcessBuild:
 
     def name_modules(self, store):
         """Name each module's directory to Blade by its bytes: a copy of it
-        in a place that says what is in it. Blade knows an object by the
-        places of its modules too, and the image builder writes each process's
-        into a directory of the process's own."""
+        in a place that says what is in it, for the image builder writes each
+        process's into a directory of the process's own."""
         for at, name, where, known in self.modules:
             place = os.path.join(os.path.dirname(store.path), "modules", known)
             if not os.path.isdir(place):
@@ -355,11 +357,13 @@ class ProcessBuild:
 
     def run(self, blade, out=None):
         """Run Blade as the build asks, or into the directory `out`; returns
-        its exit status and what it said."""
-        args = list(self.args)
+        its exit status and what it said. A build into `out` is one others are
+        held to, so it takes nothing from Blade's own store of objects."""
+        args, env = list(self.args), self.env
         if out is not None:
             args[args.index(OUT_DIR) + 1] = out
-        ran = subprocess.run([blade, *args], cwd=self.directory, env=self.env,
+            env = {**env, BLADE_STORE_ENV: "off"}
+        ran = subprocess.run([blade, *args], cwd=self.directory, env=env,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              text=True)
         return ran.returncode, ran.stdout
@@ -394,10 +398,8 @@ def target_of(build):
 
 def native_places(build, tree=None):
     """Where the store keeps the C objects `build` may be lent, or the ones it
-    would be in the tree `tree`: `{package: place}`. Blade names a
-    dependency's C by where it lies and the package's own by its place in the
-    package, so a build in a mutant's tree may be lent its own package's
-    alone."""
+    would be in the tree `tree`: `{package: place}`. A build in a mutant's
+    tree is lent its own package's alone."""
     tree = tree or build.tree
     directory = os.path.join(tree, build.rel)
     places = {}
@@ -438,22 +440,54 @@ def named_by_depfile(path):
                     rest.replace("\\ ", "\0").split())
 
 
+def named_by_inputs(path, places):
+    """The files the `.inputs` Blade writes beside a C object or an archive
+    names, below its first line: `<PACKAGE>/PATH` for one of a package, which
+    `places` gives the directory of, and any other by its path. It is all an
+    object taken from Blade's store has, and leaves the object's source out."""
+    with open(path, encoding="utf-8", errors="surrogateescape") as f:
+        lines = f.read().splitlines()[1:]
+    for line in lines:
+        package, inside, rest = line.partition(">/")
+        if inside and package[:1] == "<":
+            line = os.path.join(places[package[1:]], rest)
+        yield line
+
+
 def what_was_read(build):
     """What the tree's own `build` read of the tree, as paths in it: the
-    directory of each package it is made of, whole, and every file its C
-    compiles and its link say they read (Blade has the compiler and the linker
-    write each a depfile). The script's INCLUDEs are among the link's."""
-    dirs = sorted(os.path.relpath(where, TREE)
-                  for where, _manifest in packages(build.directory))
-    files = set()
+    directory of each package it is made of, whole, the C sources their
+    manifests name, and every file its C compiles and its link say they read
+    (Blade has the compiler and the linker write each a depfile, and keeps the
+    list of an object it stored). The script's INCLUDEs are among the
+    link's."""
+    made_of = packages(build.directory)
+    dirs = sorted(os.path.relpath(where, TREE) for where, _manifest in made_of)
+    places = {manifest.get("package", {}).get("name", ""): where
+              for where, manifest in made_of}
+    target = target_of(build)
+    named = []
+    for where, manifest in made_of:
+        native, sos = manifest.get("native", {}), manifest.get("sos", {})
+        sources = []
+        for table in (native, native.get(target, {})):
+            sources += table.get("c-sources", [])
+        for table in (sos, sos.get(target, {})):
+            sources += table.get("native", "").split()
+        for source in sources:
+            named += glob.glob(os.path.join(where, source))
     for where, _dirs, names in os.walk(build.out):
         for name in names:
-            if not name.endswith(".d"):
-                continue
-            for path in named_by_depfile(os.path.join(where, name)):
-                path = os.path.normpath(os.path.join(build.directory, path))
-                if path.startswith(TREE + os.sep):
-                    files.add(os.path.relpath(path, TREE))
+            path = os.path.join(where, name)
+            if name.endswith(".d"):
+                named += named_by_depfile(path)
+            elif name.endswith(".inputs"):
+                named += named_by_inputs(path, places)
+    files = set()
+    for path in named:
+        path = os.path.normpath(os.path.join(build.directory, path))
+        if path.startswith(TREE + os.sep):
+            files.add(os.path.relpath(path, TREE))
     return {"dirs": dirs, "files": sorted(files)}
 
 
@@ -635,8 +669,7 @@ def archives_for(store, blade, build, edits):
     compiling them: `[(manifest, its text naming the archive, place)]`, one for
     each package it depends on that archives its C, depends on nothing and
     holds no edit. The tree's own build of the process makes the archive, of
-    the same sources with the same flags; Blade would compile them again in the
-    mutant's tree only for where they lie. A manifest whose table is not laid
+    the same sources with the same flags. A manifest whose table is not laid
     out as the text expects is left as it is, and its C is compiled."""
     import tomllib
     places = native_places(build, TREE)
