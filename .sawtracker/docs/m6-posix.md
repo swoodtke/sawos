@@ -577,18 +577,30 @@ whatever underlies `__syscall(SYS_read, ...)` must be what a Saw
    one bracket of the core's:
    - inside it, `finish` delivers nothing. The bracket's end does, after the
      front end has written its results and freed its memory, once, by the same
-     step;
+     step. A wait inside a bracket therefore asks for a deliverable signal
+     before it parks, and does not rely on the wake that the signal latched: an
+     operation before it in the same bracket may have used that wake up, and a
+     signal that was blocked until now woke nobody;
    - every way out of a front end passes the bracket's end: a refusal it makes
-     before it calls an operation and an answer that is a constant among them;
+     before it calls an operation and an answer that is a constant among them.
+     `errno` alone is written after it, by a native export as by musl's
+     wrappers, or a handler whose own call fails would change what the
+     interrupted call told its caller;
    - the bracket is the core's, one for `__sos_syscall`, `__sos_posix_spawn` and
      every native export, so that all of them deliver at the same point. An
      operation called with no bracket open, as a Saw program calls it, delivers
      at its own return;
+   - only a call that is made again has its handlers in the middle (above). A
+     sleep and a `poll` never are, whatever `SA_RESTART` says: ended by a signal
+     that has a handler, they are over, with a result, `EINTR` and a sleep's
+     time left, which is worked out and written before the handler runs;
    - no bracket is open while handlers run. One that a wake runs in the middle
-     of a call (above) may jump and never come back, and the calls it makes are
-     calls of their own. A handler that returns finds the bracket as it was;
-   - so what a front end holds across a call that a wake can end is nothing that
-     a jump would lose: no memory of the heap, and no lock.
+     of a call may jump and never come back, and the calls it makes are calls of
+     their own. A handler that returns finds the bracket as it was;
+   - so what a front end or a core operation holds across a request that a wake
+     can end is nothing that a jump would lose: no memory of the heap, no lock,
+     and nothing half made at a server. A request of an operation that makes
+     several, as a spawn does, is not one a wake can end.
 
    Nothing else that POSIX can see happens in a front end's epilogue: each
    converts, calls one core operation and converts the answer.
@@ -2412,12 +2424,14 @@ park with `Woken`. With a signal to deliver:
   With none taken, the call has consumed nothing: it answers `EINTR`, or, when
   every handler that ran has `SA_RESTART`, makes the request again from the
   start.
-- **A `PARK_OP` sleep** answers `EINTR` with the time left, after the
-  handlers.
+- **A `PARK_OP` sleep** is over when a signal that has a handler ends it: it
+  answers `EINTR` with the time left at that moment, and the handlers run at the
+  call's end (Section 3.1, rule 4). A signal whose action is to be ignored ends
+  nothing, and the sleep goes on.
 - **`poll`** is neither: it posts a request to each server and parks on a
   Waiter. That Waiter ends, and every claim with it, before the first handler
   runs. Then `poll` answers `EINTR`, whether or not the handlers have
-  `SA_RESTART`.
+  `SA_RESTART`, and they run at the call's end as a sleep's do.
 
 Nothing waits for data here: a signal that finds none ends the wait at once.
 
