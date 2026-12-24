@@ -1,8 +1,15 @@
 # Saw's standard library on sawos
 
 A design for the owner's decision (SO-381). Nothing in the tree is built or
-changed. Written against sawos main at `083c5e73b` and sawlang v0.36.0
-(`dd1ee54c`), the compiler SO-389 moves this repository to.
+changed. Written against sawos main at `083c5e73b`, revised against `2b42cdeb3`,
+and sawlang v0.36.0 (`dd1ee54c`), the compiler this repository builds with.
+
+*Revision 2* answers the review. A cancelled wait leaves its question with the
+server, since taking it back could end the process, and a wait is in the table
+before it is asked (question 3). One lock covers every call to `procd`, and
+`procd` gains two more small things (question 5). The image states the main
+stack's length (question 2). The panic path has a rule (question 2). The units
+are thirteen, in an order that lets each be tested.
 
 ## For the owner
 
@@ -34,7 +41,13 @@ and nothing of the POSIX backend. Saw's own task executor stays as it is.
 **What it costs.** A program that prints is 29 KB, one that reads a file 37 KB,
 and Blade, 10,534 lines of Saw, 492 KB (linked prototypes, with parts still
 missing). The kernel does not change. Two protocols and `sos` gain a little.
-It is eleven patches, after two changes in Blade and `sawc` that we need first.
+It is thirteen patches, after two changes in Blade and `sawc` that we need
+first.
+
+**Where "the same source" ends.** A Mac gives a program 8 MB of stack for its
+main thread. Here I propose 1 MB, and an image can state more for a program that
+needs it. A program between the two runs on the Mac and is ended here. `procd`
+then says so on the console, by the program's name.
 
 **Yours to decide**
 
@@ -55,8 +68,8 @@ It is eleven patches, after two changes in Blade and `sawc` that we need first.
 7. **How many of sawlang's library tests run on every patch?** *About sixty.*
    The 1,232 that need only the seam run on demand.
 
-I am least sure of the reactor under load (question 3) and of the two changes
-that another project must make (Section 9).
+I am least sure of the reactor with several threads and under load (question 3),
+and of the two changes that another project must make (Section 9).
 
 ## 1. What was run, read and supposed
 
@@ -135,11 +148,11 @@ lines and is written again in `sosstd`, since the core's works on C strings in
 static storage. That is a rule in two places, and the same table of paths
 should test both.
 
-**What a program that uses only `print` and files then holds** (read, from
-what the prototype's start does): its image, 64 KB of arena, a stack of 256 KB
-from the shared pool, one thread, and the client ends `procd` gives every
-process. No Waiter, no Timer and no second thread. It makes a Waiter when a
-task first waits for something other than time.
+**What a program that uses only `print` and files then holds** (read, from what
+the prototype's start does): its image, 64 KB of arena, its stack from the
+shared pool, one thread, and the client ends `procd` gives every process. No
+Waiter, no Timer and no second thread. It makes a Waiter when a task first waits
+for something other than time.
 
 **To change later:** nothing of `std` or of a program depends on this. The
 seam stays, and the package behind it is ours alone. If M6's musl is ever
@@ -175,10 +188,50 @@ code in the same object cannot declare it (ran: the module then defines `main`
 twice), so a C leaf of a few lines calls it, beside the one that switches
 stacks.
 
+**The main thread's stack.** The reviewer ran `sawc` itself, an ordinary hosted
+program, with smaller main stacks: it overflows at 512 KB and is well at 1 MB.
+256 KB, which the POSIX programs have, is therefore too little for "the same
+source".
+
+- *The image states it,* from the first unit that starts a program:
+  `stack = 0x100000` beside `std = true`. The builder writes it into the
+  program's link script, as it does the arena's length.
+- *The default is 1 MB.* It is real memory from the program's first moment, four
+  times a POSIX program's, and the kernel clears it at each start (read, spec
+  §2.5). That is three times what a spawn of toybox copies; I have not timed
+  it. The most programs alive in the measured shell work were 15 (read,
+  `SO:server-limits`), so 15 MB of the pool of 64. With 64 programs the pool
+  would be gone, so an image that runs sawbox should give it 128 MB, of the 480
+  that processes have.
+- *A guard below it.* The first page under the stack is mapped read-only for the
+  process's life, as the POSIX start does. A page left unmapped would not stay
+  a guard, since a later mapping may be placed there (read, spec §2.5).
+- *An overflow is said aloud.* On a Mac the program itself prints one line.
+  Here it cannot, since no code of a process runs after a fault. The kernel's
+  own line is held back while a driver has the console. But the death record
+  has the address, and `procd` reads it. So a program tells `procd` where its
+  guard is, in the request of question 5, and `procd` prints to the image's
+  console: `box (12): stack overflow on the main thread (1024 KiB)`, the name
+  being the program's first argument, which `procd` keeps for it. For a
+  spawned thread it says the address and not the cause. The line goes to the
+  console and not to the program's standard error, and the status is
+  `SIGSEGV`, as on a Mac.
+
 **The end.** `main`'s status goes to `ProcessOp.Exit`. A panic writes its text
 to standard error and ends the process with `procd`'s code for `SIGABRT`, so a
-shell says what it says on a Mac. With no standard error the kernel's own
-panic op reports it, as now.
+shell says what it says on a Mac.
+
+**The panic path** keeps today's rule (read, `rt/common/src/lib.saw`): it takes
+no lock that its own thread could hold but the output lock, which is recursive,
+it allocates nothing, and nothing in it can trip a check, since a trip is a
+panic again. So it does not look descriptor 2 up in the table. The start keeps
+that descriptor's client end in a word of its own as well, and the panic sends
+the text through it in plain calls, laid out in the panicking thread's frame.
+Each has a deadline of one second in all, the ABI's own bound, for a terminal
+or a pipe that takes nothing. The kernel's panic op is used instead on a second
+entry, when a call fails or runs out of time, and when there is no standard
+error. `procd` prints a panic's text that the kernel held back, as it does the
+overflow, so no panic is silent.
 
 **The heap** needs work. The default heap grows one allocation from the front
 of a pool of its own (read, `SO:heap-growth`), and `procd`'s children share one
@@ -188,7 +241,8 @@ twice the last, and a request too large for one gets its own and gives it back.
 The POSIX core does the same for `mmap`. The fixed arena can then shrink from
 the prototype's 64 KB to a few (supposed).
 
-**To change later:** little. The record has a version.
+**To change later:** little. The record has a version, and the stack is a number
+in an image.
 
 ### 3. Tasks, and what they wait on
 
@@ -212,7 +266,7 @@ and the stack would hold them all.
 
 | | what waits | a cancel | cost of a wait | verdict |
 |---|---|---|---|---|
-| A. A held `Poll` | one Waiter, for every task | drops a question | 6 calls | recommended |
+| A. A held `Poll` | one Waiter, for every task | forgets a question | 6 calls | recommended |
 | B. A held `Read` | one Waiter | must take or give up an answer in one step | 3 calls | later, if measured |
 | C. A thread for each wait | the kernel, in each | cannot end it | a thread and its stack | no |
 | D. A thread that waits for all | that thread's Waiter | as A | A's, and two switches | no |
@@ -234,26 +288,57 @@ has used up nothing, holds with no code for it.
 
 #### How it works
 
-- **One Waiter for a process,** made at the first `register`.
-- **`register`** posts the `Poll`, gives its claim to the Waiter for one
-  delivery, and writes the task's token in a table under the claim's key.
+- **One Waiter for a process,** made at the first `register`, and **one lock**
+  over the table of what has been asked, a one-word lock that parks its
+  waiters. An entry is for one descriptor and one direction, and holds a token
+  and whether its question is with the server.
+- **`register`** takes the lock. If the question is with the server already, it
+  writes the token and is done. If not, it writes the entry first, then posts
+  the `Poll` and gives its claim to the Waiter, and lets the lock go. The two
+  calls answer at once. In the other order a wake can be lost for good: another
+  thread takes the answer, finds nobody under its key and drops it, and the
+  task parks after that.
 - **`poll`** waits on the Waiter, with the executor's deadline in the thread's
-  wait word. A delivery names a key, and the runtime marks that task ready. A
-  process whose tasks only sleep has no Waiter and parks as a native one does.
+  wait word. A delivery names a key. The thread takes the lock, notes that the
+  question is answered, marks the task if a token is there, and clears the
+  token. A key's number is never used twice, so an answer that comes after its
+  descriptor was closed finds nothing. A process whose tasks only sleep has no
+  Waiter and parks as a native one does.
 - **`wake`** is `sos.exec`'s, unchanged: it moves a count and ends the park of
   each thread that waits. The kernel ends a wait on a Waiter by the same call
   that ends a bare park (read, spec §2.2 and §7).
-- **`unregister`** clears the token and removes the attachment, which drops the
-  claim, which tells the server.
-- **Marking and clearing are under one short lock.** Several threads may be in
-  `poll`. One of them may have taken a delivery for a task that another thread
-  is just cancelling, and that task's memory goes away. With the token read
-  and marked inside the lock, a cancel that has returned is never followed by a
-  write. The kernel's Waiter gives each delivery to one thread, so no delivery
-  is seen twice.
+- **`unregister`** takes the lock and clears the token, and that is all. **The
+  question stays with the server,** and the next task that waits there finds it
+  asked.
+- **Marking and clearing are under the lock.** One thread may have taken a
+  delivery for a task that another is just cancelling, and that task's memory
+  goes away. A cancel that has returned is never followed by a write.
 - **A delivery for another thread's task** wakes that thread. `std` on a Mac
   leaves it to find out within 50 ms (read, `SHARED_POLL_CAP_MILLIS`); here the
   thread that took the delivery knows, and makes one call.
+
+**Why a cancel does not take its question back.** The first revision removed the
+attachment. That can end the process (read). When an answer meets a parked
+thread, the kernel makes the delivery as it wakes the thread, and the attachment
+is gone before the thread has run. A `Waiter.remove` of a key that is gone is
+the `BadState` fault. No lock of ours helps, since it is the kernel that
+detaches. It takes two threads. Three ways were open:
+
+| | a wait | a cancel | a handle for each wait | asks the kernel for |
+|---|---|---|---|---|
+| leave the question asked | as counted below | 0 calls, and the next wait there saves 2 | no | nothing |
+| keep the claim, attach it by `add`, and end it with `resolve_or_drop`, as the reviewer has it | 1 call more, to let the answered claim go | 1 call | yes, of 192 | nothing |
+| `remove` answers a status for a spent key | as counted below | 1 call | no | a ruling |
+
+*Recommended: the first.* It is sound because a `Poll` takes nothing: an answer
+that nobody waits for is dropped, and the next wait asks again. What it costs is
+a place in the server's table for as long as nothing comes, at most two for a
+descriptor. When the last client end of an open file goes, each server gives
+its held requests back (read, `pipeserve`, `nscore`), so the place goes with the
+`close`. The exception is a file that a child still has open: there the question
+stays until the file is ready or the process ends. If that ever matters, the
+second way is a change inside `sosstdport`. The third is not needed, and I leave
+it as it was asked: a question for the owner that nothing here waits for.
 
 **What a descriptor is.** An entry in `sosstd`'s table, of one of these kinds:
 
@@ -261,10 +346,10 @@ has used up nothing, holds with no code for it.
 |---|---|---|
 | pipe, terminal, device | posts a `Poll` | the server's answer |
 | regular file, directory | nothing: marks it at once | - |
-| a child's end | puts it on a list, then asks `procd` once | `SIGCHLD` on the signal pipe, then the question again |
+| a child's end | puts it on a list, then asks `procd` once, without waiting | `SIGCHLD` on the signal pipe, which marks every child on the list; each task asks again |
 | a watched signal | puts it on a list | the signal, taken off the signal pipe |
 | an offloaded call | puts it on a list | the thread that made the call, as it ends |
-| a socket (SO-346) | to be decided there | - |
+| a socket (`SO:sockets`) | posts a `Poll`, as for a pipe | the server's answer |
 
 The signal pipe is attached to the same Waiter at the first child or watch. A
 child's end needs no held request: `procd` posts `SIGCHLD` at each death and
@@ -280,7 +365,7 @@ after, so a death between the two is seen.
   on every system.
 - *A pipe and the terminal.* `std.console` asks whether a read would wait
   (`fs_readable`, a `Poll` that is answered at once), and reads or parks.
-- *A cancel* ends the park, the claim goes, and the next reader finds every
+- *A cancel* ends the park. Nothing was read, so the next reader finds every
   byte.
 - *In a thread with no tasks* `std` calls its other form of the same read. The
   `Poll` is then a plain call that holds that thread alone.
@@ -289,14 +374,18 @@ after, so a death between the two is seen.
 another process may take it. A shell and its child share the terminal, so this
 is ordinary. The read would then hold the whole thread, tasks and all. On a Mac
 the same can happen, and `std` cannot prevent it, since making the descriptor
-non-blocking would make the shell's non-blocking too. We can prevent it: a
-flag on one *request*, "answer `EAGAIN` and do not hold this", changes nothing
-that is shared. `std.console` already treats that answer as "ask again" (read,
+non-blocking would make the shell's non-blocking too. We can prevent it: a flag
+on one *request*, "answer `EAGAIN` and do not hold this", changes nothing that
+is shared. `std.console` already treats that answer as "ask again" (read,
 `console_step`). So `nsproto` gains `FLAG_NOWAIT` for `Read` and `Write`, and
 `set_nonblocking` is a mark in `sosstd`'s own table, never on the description.
-The flag goes with a read of standard input and of any descriptor so marked. In
-v0.36.0 `File.read(size:)` on a pipe still waits in the read and holds its
-thread, on every system. SL-900 mends that, and ask 6 is about how.
+The flag goes with a read of standard input and of any descriptor so marked,
+when it is a pipe, a terminal, a device or a socket. **Never for a regular
+file:** `fs_readable` says yes to one at once, so `EAGAIN` behind another
+process's long write would have the console ask again without end, on the core
+that the writer needs. There the read is held, and it is short. In v0.36.0
+`File.read(size:)` on a pipe still waits in the read and holds its thread, on
+every system. SL-900 mends that, and ask 6 is about how.
 
 **What it costs** (counted from the design, not run; kernel calls by the
 client):
@@ -305,8 +394,8 @@ client):
 |---|---|
 | a line that has already been typed | 2 (ask, read) |
 | a line that is typed later | 6 (ask, post, attach, wait, ask, read) |
-| a cancelled wait | 1 more than what was made |
-| a wait for a child | 5 (ask, ask once listed, wait, take the signal, ask) |
+| a cancelled wait | 0 more than what was made |
+| a wait for a child | 6 (ask, ask once listed, wait, take the signal, ask, reap) |
 | `print` | 1 |
 | a sleep in a task | 2 or 3 (the clock, the wait) |
 
@@ -319,7 +408,8 @@ first and asking only on `EAGAIN`. That needs a change in `std`, not here.
 no room for this client, the runtime must not report "ready": the task would
 read, be told to wait, ask again and spin. It keeps the registration and asks
 again after a pause that grows to 32 ms, as `std` does for a descriptor its
-system cannot watch.
+system cannot watch. A connection that has no room for the question is treated
+the same: it takes 16 requests at once, from everyone who shares the file.
 
 #### What it would cost to change later
 
@@ -332,23 +422,32 @@ came to rely on a read's answer surviving its cancel. That is why A comes
 first.
 
 **What I am least sure of here.** Whether a `Poll` held for each waiting task
-strains the servers' tables. `ttyd` and each file server keep 256 held requests,
-and `piped` 512, and one process may hold a quarter (read, `SO:server-limits`).
-A program with 129 tasks, each waiting on a different pipe, would meet the
-pause above. I think no such program comes before sockets, and sockets have a
-ring of their own.
+strains the servers' tables. In the tree today (read): a file server holds 256
+requests and lets one process have a quarter. `piped` holds 32 for the whole
+machine, for 8 pipes, and refuses the 33rd whoever asks. SO-370 to SO-372 give
+it the same rule and 512, and S7b waits for them. Sockets have no ring: a task
+that waits for one holds a request of `svc-net`, two if it reads and writes, of
+256 (`SO:sockets` §8 and §9). A Saw server with more than 32 busy connections,
+or 64 idle ones, then meets the pause above. It goes on and is slower. If that
+is too few, the number is a row the image states.
 
 ### 4. Threads
 
 **The options:** refuse `Thread.spawn` at the build until somebody needs it, or
-write the 17 seams. *Recommended: write them, last.* The kernel has threads,
-`sos` starts them with a block of their own, and what is missing is small:
+write the 17 seams. *Recommended: write them, the pools last.* The kernel has
+threads, `sos` starts them with a block of their own, and what is missing is
+small:
 
-- **`Thread.spawn`:** a stack from the pool with a page below it that nothing
-  grants, a record with the entry, and `thread_create`. A thread cannot unmap
-  the stack it runs on, so a finished detached thread leaves its stack on a
-  list, and the next spawn or join takes it back. A stack is 256 KB (supposed;
-  a Mac's is 512 KB). It is one constant.
+- **`Thread.spawn`:** a stack from the pool, a record with the entry, and
+  `thread_create`. A thread cannot unmap the stack it runs on, so a finished
+  detached thread leaves its stack on a list, and the next spawn takes it from
+  there. A stack is 512 KB, as on a Mac. It is one constant.
+- **Its guard** is a page mapped read-only below it and never unmapped, like the
+  main stack's. It is one page of memory for the whole process, mapped again for
+  each stack, which arm64 allows (read, spec §2.5). Mapped with a `room`, the
+  addresses between it and the stack stay free as well, so the guard is 64 KB
+  wide for the price of one row. That matters while there are no stack probes
+  (ask 2). So a stack takes two mappings and one memory.
 - **`join`** is the kernel's. **`detach`** is the ABI's handshake on one word,
   which `sos` can write in Saw.
 - **The one-word locks** exist (`sos.exec`), and hand a lock to the highest
@@ -364,11 +463,21 @@ write the 17 seams. *Recommended: write them, last.* The kernel has threads,
   as elsewhere. It marks its task and wakes the reactor, with no pipe.
 
 **Limits.** `procd` lets a child have 4 threads and 32 mappings (read,
-`svc-proc`). A Saw program with a pool of workers needs more. I propose 16 and
-48 (supposed). `procd` also gives its children no second core, so all threads
-of a process run on core 0, and `Env.core_count` answers 1. The answer must be
-what the process may use, not what the machine has. Giving children both cores
-is SO-357's ground.
+`svc-proc`). I propose 8 and 48 (supposed). Eight threads with their guards are
+16 mappings, which leaves 32 for the image's own, the main stack's and the
+heap's chunks. A thread past the row is `ResourcesExhausted`, as at a limit on a
+Mac. Three things go with the 8:
+
+- `procd`'s own row and `ROW_THREADS` rise to 8 too. A launcher that sets a row
+  above its own is ended by the kernel (read, `process_quota_set`; mappings are
+  the exception).
+- The shell image has 128 threads for 64 processes. A row is a limit and holds
+  nothing back, but sixteen programs that each use all of theirs would leave
+  none. An image for Saw programs should state 256.
+- `procd` gives its children no second core, so all threads of a process run on
+  core 0, and `Env.core_count` answers 1. The answer must be what the process
+  may use, not what the machine has. Giving children both cores is SO-357's
+  ground.
 
 **Pools of tasks** (`TaskGroup(threads:)`) then work with no further code.
 
@@ -384,17 +493,17 @@ and gains nothing I can see.
 | family | seams | answer |
 |---|---|---|
 | memory | 3 | **served**: exists, with the heap's chunks (S3). `alloc_deny_after` too: sawlang's tests use it |
-| output, panic | 6 | **served**: exists; a line goes to standard output whole, up to 4 KB in one request (S1, S4) |
-| time | 3 | **served**: exists; the date is the record's offset and the monotonic clock (S4) |
-| error codes | 2 | **served**: the raw code is the server's errno, by Linux's numbers, for each thread (S4) |
-| arguments, environment, exit | 10 | **served** (S4). `executable_path` answers `NotFound`, as the ABI has it for a system with no such path. `core_count` as above |
-| files, directories | 15 | **served** (S2, S4). `realpath` is the absolute path and one look that it exists: we have no symbolic links |
+| output, panic | 6 | **served**: exists; a line goes to standard output whole, up to 4 KB in one request (S1, S4a) |
+| time | 3 | **served**: exists; the date is the record's offset and the monotonic clock (S4a) |
+| error codes | 2 | **served**: the raw code is the server's errno, by Linux's numbers, for each thread (S4a) |
+| arguments, environment, exit | 10 | **served** (S4a). `executable_path` answers `NotFound`, as the ABI has it for a system with no such path. `core_count` as above |
+| files, directories | 15 | **served** (S2, S4b). `realpath` is the absolute path and one look that it exists: we have no symbolic links |
 | file locks | 3 | **later**: `nsproto` has no lock. `Unsupported` until then, an error that ask 5 is for |
-| processes | 12 | **served** (S7b): `proc_start`, its status and reap, `pipe_open`, `proc_exit_fd`. The seven older job seams are not written: sawlang is removing them (SL-1093) |
+| processes | 12 | **served** (S7b): `proc_start`, its status and reap, `pipe_open`, `proc_exit_fd`. The seven older job seams are not written: sawlang's main has removed them, and v0.36.0 still calls them, so S7b needs a later pin |
 | the reactor and executor | 11 | **served** (S6) |
 | one-word locks, yield | 5 | **served**: exists |
-| threads, pools | 12 | **served** (S8) |
-| offloaded calls | 5 | **served** (S8) |
+| threads, pools | 12 | **served** (S8a, S8b) |
+| offloaded calls | 5 | **served** (S8b) |
 | TCP, name lookup | 13 | **later, with SO-346**; refused at the build |
 | signals (`std.signal`) | 5 helpers | **served** (S7b), once sawlang makes them seams: they are named `__saw_signal_*`, and `sawc` lets no provider define such a name (ran: `export.reserved`) |
 
@@ -416,10 +525,10 @@ mentions a socket build, and fail in front of its user.
 |---|---|
 | start, with directory, streams, passed descriptors, environment | the steps of the POSIX spawn: the image, `SpawnBegin`, `SpawnArgs`, `SpawnFds`, `SpawnGo` |
 | a group, a session | `FLAG_SETPGROUP`, `FLAG_SETSID` |
-| "the id is held until the reap" | held for good: `procd` never uses a pid twice (read, `PID_LIMIT`). So the runtime may collect a status at the first look and keep it, and `procd` changes in nothing |
+| the status without the reap, and the reap | `Wait` with a new option, `WNOWAIT`, and `Wait` without it when the `Child` is dropped. Pids are never used twice (read, `PID_LIMIT`), but a group ends for `procd` with its last row: a look that reaped `true` in `true \| cat` would make its group refuse `cat` |
 | a deadline on the wait | the executor's |
 | a signal to a child or its group | `Kill`; `SIGKILL` ends it in `procd` |
-| whether a group still runs | `Kill` with signal 0 |
+| whether a group still runs | a new request, `GroupRuns`. `Kill` with signal 0 counts the dead who are not reaped, our own child among them, so `terminate` would always wait out its grace |
 | one descriptor for several | an entry whose mark is any of theirs |
 | wait on a descriptor with a time limit, in a thread | one `Poll` with the thread's deadline |
 | a write that never raises `SIGPIPE` | the server's `EPIPE` as an error |
@@ -427,18 +536,39 @@ mentions a socket build, and fail in front of its user.
 `std`'s other writes keep the meaning they have elsewhere: writing to a pipe
 nobody reads ends the program as `SIGPIPE` would, so `yes | head` ends.
 
+**One lock for every call to `procd`.** A process has one connection to it, and
+a spawn is a sequence on that connection. Any other request in the middle is
+answered `EINVAL`, and the spawn is abandoned (read, `procserve`). With two
+threads that would happen. So `sosstd` takes one lock from `SpawnBegin` to
+`SpawnGo`'s answer, and the same lock for every other request: `Wait`, `Kill`,
+`Default`, `GroupRuns`, a group or a session. A spawn that fails on our side in
+the middle sends one more request inside the lock, whose `EINVAL` clears what is
+half built.
+
+*What a long spawn then holds up.* Opening the program and fetching its image
+come before the lock. Inside it are the arguments, 8 KB a request and at most 24
+of them, the descriptors, four a request, and `procd`'s creation of the process
+with the copy of its image. No request made under the lock is one that `procd`
+holds: a `Wait` always says "do not wait". So the lock is held for a bounded
+number of `procd`'s turns. Meanwhile a task that asks about a child, or signals
+one, holds its thread until the spawn is done. The thread that polls does not:
+it marks the children's tasks from `SIGCHLD` and asks nothing itself, so pipes,
+timers and the other tasks go on. `procd` serves one request at a time, so the
+last and longest step would have held the other thread up without the lock too.
+
 **Signals.** `SIGINT` must end a program that computes and never asks us
-anything. The POSIX backend has a thread in every process for that, with a
-16 KB stack, a Waiter and a Timer. It must, because C programs change what they
-block at every turn. A Saw program does not: it watches a signal or it does
-not. So `procproto` gains one request, `Default`, with a set of signals.
-For a signal in the set `procd` does not post, but ends the process as that
-signal would. `sosstd` sends every signal that ends a process, at its start,
-less those its parent left ignored, and takes one out while a `SignalWatch` is
-alive. After the first request is answered it looks at its signal pipe once,
-for a signal that came before. A process that never sends the request is served
-as today, and an exec clears the set. SO:m6-posix §3.8 weighed this for C
-programs and refused it for the reason above, which does not hold here.
+anything. The POSIX backend has a thread in every process for that, with a 16 KB
+stack, a Waiter and a Timer. It must, because C programs change what they block
+at every turn. A Saw program does not: it watches a signal or it does not. So
+`procproto` gains one request, `Default`, with a set of signals and the place of
+the main stack's guard (question 2). For a signal in the set `procd` does not
+post, but ends the process as that signal would. `sosstd` sends every signal
+that ends a process, at its start, less those its parent left ignored, and takes
+one out while a `SignalWatch` is alive. After the first request is answered it
+looks at its signal pipe once, for a signal that came before. A process that
+never sends the request is served as today, and an exec clears the set.
+SO:m6-posix §3.8 weighed this for C programs and refused it for the reason
+above, which does not hold here.
 
 **To change later:** a family can be added at any time. Taking the request
 `Default` back would mean a signal thread in `sosstd`, and no change to a
@@ -467,8 +597,8 @@ What rules a small board out today, in order:
    list of words to change as it is loaded. That is a loader's work, not this
    design's, and it is why `procd` and the archive name arm64 alone (read).
 2. **Memory.** The S3's processes share 252 KB without PSRAM (read,
-   `SO:server-limits`). A stack of 256 KB does not fit, and the numbers here
-   would have to come down by ten.
+   `SO:server-limits`). A stack of 1 MB does not fit, and the numbers here would
+   have to come down by thirty.
 
 **What would run there:** a Saw program as a fixed process of an image, which
 root starts, with a stack its declaration sizes, a client end of tmpfs and no
@@ -489,7 +619,7 @@ Mac need nothing of ours.
 ```toml
 [archive]
 files = [
-  { path = "/bin/box", package = "box", std = true },
+  { path = "/bin/box", package = "box", std = true, stack = 0x100000 },
   { path = "/bin/ls", link = "/bin/box" },
 ]
 ```
@@ -555,21 +685,26 @@ As small as I could find.
 
 | where | what | why |
 |---|---|---|
-| kernel | nothing | a wait with a deadline that another thread can end, many threads on one Waiter, and claims that are waited on all exist |
+| kernel | nothing | a wait with a deadline that another thread can end, many threads on one Waiter, and claims that are waited on all exist. Question 3 says how `remove`'s fault is kept clear of |
 | `sos.exec` | `reactor_poll` calls a wait the program installed, once there is one, in place of the bare park | one reactor for both worlds, and no duplicate seams |
 | `sos.rt`, `sosrt` | a writer the program installed, given a line whole, and a panic that goes to it | `print` reaches descriptor 1 |
 | `sosrt` | the default heap grows by chunks when its pool is shared | question 2 |
 | `nsproto` and the servers that hold reads | `FLAG_NOWAIT` on `Read` and `Write` | question 3: no thread held by a read somebody else's process won |
 | `procproto`, `procd` | `Default`, a set of signals `procd` acts on itself | question 5: no thread in every process |
-| `procd` | 16 threads and 48 mappings for a child | question 4 |
-| `sosimage` | `std = true` | question 8 |
+| | `WNOWAIT` for `Wait`, and `GroupRuns` | question 5: a group that can still be joined, and one that has ended |
+| `procd` | two lines on the console: a stack overflow, and a panic the kernel held back | question 2 |
+| | 8 threads and 48 mappings for a child, and 8 threads for itself | question 4 |
+| `sosimage` | `std = true` and `stack` | questions 2 and 8 |
 
 **Left for later, each when a program needs it:** a lock on an open file in
 `nsproto` (held like a read, let go with the description), and symbolic links.
 
 ## 5. What to ask of sawlang now
 
-While SL-1093 and SL-900 are open. In order of how much waits on each.
+In order of how much waits on each. **sawlang has answered** (Dec 23): asks 2 to
+8 are fine as written. Ask 7 is taken into the units of SL-1093 that are still
+open. Ask 1 gets a design of its own there once you have said yes to question 3
+of the first page.
 
 **Nothing starts without the first two.**
 
@@ -600,8 +735,7 @@ While SL-1093 and SL-900 are open. In order of how much waits on each.
    sentences in the ABI would do: that `set_nonblocking` may change only this
    process's reads, and that a stream's read may answer `WouldBlock` though it
    was ready, in which case the task parks again. The console does so already.
-7. **SL-1093: the launch record, while it is open.** A new field needs a flag of
-   its own, so these are cheap now:
+7. **SL-1093: two things for a shell.** Both are taken:
    - *join a group that exists.* The second command of `a | b` must be in the
      first one's group, or `^C` ends only one of them. The record can only
      start a new group.
@@ -663,19 +797,26 @@ SO-380's to design. On a Mac sawbox has no `ps`, or one of its own.
 
 ## 7. The units
 
-In order. Each is one patch that one person builds and one reviewer reads.
-"Red" is a change to the code that a test must notice.
+In order. Each is one patch that one person builds and one reviewer reads, and
+each can be tested when it is built. "Red" is a change to the code that a test
+must notice. `SO:sockets` names S5, S6 and S8 of this list, so the numbers stay
+and two units have become pairs. Two stand out of their number's order: S7a
+before S4a, so that `^C` ends a Saw program from the first one on, and S8a
+before S6, which needs two threads.
 
 **S0. The asks of Section 5 are filed,** and the first two are in the pinned
-toolchain. No patch of ours. *Rests on:* SO-389.
+toolchain. No patch of ours.
 
 **S1. `sos`: a wait and a writer that a program installs.** The hook in
-`reactor_poll`, the writer in `sos.rt` with whole lines, and the panic through
-it.
-*Tests:* a native case that installs both, and waits for an Event and a wake.
-Every native image's transcript is as before.
+`reactor_poll`, the writer in `sos.rt` with whole lines, and the panic path of
+question 2: the installed panic writer is called once, with nothing held but the
+output lock, and the kernel's op follows if it answers "no".
+*Tests:* a native case that installs both, and waits for an Event and a wake; a
+panic written by the writer; a panic inside the writer. Every native image's
+transcript is as before.
 *Red:* the installed wait is not called; a wake that comes between the look and
-the wait is lost; a panic with a writer still goes to the kernel's line.
+the wait is lost; a second panic that calls the writer again; a writer that
+answers "no" and nothing follows.
 
 **S2. `sosstd`'s core: descriptors, paths, files, directories.** Hosted, over
 `nscore`'s fakes: open in the three modes, read, write, seek, metadata, the
@@ -693,61 +834,103 @@ the gate's three profiles.
 *Red:* a free in one chunk that goes to another; a chunk of its own that is not
 given back; growth that needs the next address.
 
-**S4. The start, and the first program.** `sosstdport`, the link script,
-`std = true` in the builder, `docs/formats.md`. Arguments, environment, exit,
-panic, `print`, files. From `procd` and from root.
-*Tests:* a program built for the host and for arm64 from one source, with the
-same arguments, input and files, whose two outputs are compared. This check is
-the runner's and is used by every later unit. The sizes of a one-line program
-and of a large one, Blade, are printed. Exit codes, a status past 255, and a
-panic, as `procd` sees them. A stack that runs out ends that process alone.
-*Red:* the two outputs differ by a line; a lost argument; an exit code of 256
-that reads as a signal.
-*Rests on:* S0, S1, S2, S3.
+**S7a. What `procd` gains.** `Default` with the guard's place, `WNOWAIT`,
+`GroupRuns`, the two lines on the console, and the rows for threads and
+mappings, its own among them.
+*Tests:* hosted in `procserve`: each signal in and out of the set, a group, a
+process that sent nothing, the set across an exec; a status looked at twice and
+then reaped; a group joined after its first member has ended and been looked at;
+a group whose last member is dead and not reaped. In a guest: a program that
+overflows and one that panics unheard, each with its line. A POSIX program is
+served as before.
+*Red:* a signal in the set that is also posted; a set that outlives an exec; a
+look that reaps; `GroupRuns` that counts the dead; a fault elsewhere called an
+overflow; a child's row above `procd`'s.
+*Rests on:* nothing. The guest cases come with S4a.
+
+**S4a. A program starts, prints and ends.** `sosstdport`, the link script,
+`std = true` and `stack` in the builder, `docs/formats.md`. From `procd` and
+from root: the arguments, the environment, the stack and its guard, `print`, a
+panic, the exit, and `Default` as the first thing it sends.
+*Tests:* `^C` at a program that computes. Arguments and environment as given. An
+exit code, and a status past 255. A panic with standard error, with none, and
+with a pipe there that nobody reads. A program that uses 700 KB of stack, at the
+default and at 256 KB, where it is ended and the program beside it runs on. The
+size of a one-line program is printed.
+*Red:* a lost argument; an exit code of 256 that reads as a signal; the
+description's `stack` not used; the guard unmapped; a panic that looks its
+descriptor up while the table's lock is held, which a test takes first.
+*Rests on:* S0, S1, S3, S7a.
+
+**S4b. Files, and the same output on both.** The file and directory seams over
+S2, and the runner's comparison: one program, built for the host and for arm64,
+is given the same arguments and files, and the two outputs are compared. Every
+later unit uses it. The size of Blade, the large program, is printed.
+*Tests:* a program that writes, reads, seeks, lists, renames and removes, and
+prints each error's kind. It reads nothing from standard input: a `main` that
+does waits on the reactor.
+*Red:* the two outputs differ by a line; a program that is not built for one of
+the two.
+*Rests on:* S2, S4a.
 
 **S5. A request that is not held.** `FLAG_NOWAIT` in `nsproto`, `pipeserve`,
 `ttycore`, `nscore` and devfs.
-*Tests:* hosted in each core: an empty and a full pipe, no line typed, and a
-read behind another's transfer.
+*Tests:* hosted in each core: an empty and a full pipe, no line typed. In
+`nscore`, that a server answers a flagged read of a file behind another's
+transfer `EAGAIN`, though `sosstd` never sends one.
 *Red:* the flag kept for the next request; a write that takes part of its bytes
 and answers `EAGAIN`.
-*Rests on:* nothing.
+*Rests on:* nothing. `SO:sockets` N3 also adds to `nsproto`, and whichever comes
+second rebases.
+
+**S8a. Threads.** Spawn, join and detach, the stack with its guard, a thread's
+two words, and a thread's own waits. A task's join needs only the wake that
+`sos.exec` has. Before S6, which needs two threads.
+*Tests:* two threads that add to a sum under a `Mutex`; a detached thread whose
+stack a later one gets; a thread that overflows its stack beside one that does
+not; each thread's own error code; a ninth thread at the row of 8, and the
+error it gets.
+*Red:* a stack used again while its thread runs; a guard that a later mapping
+takes; two threads that share an error code.
+*Rests on:* S4a.
 
 **S6. The reactor.** Question 3, with standard input.
-*Tests:* hosted, over a fake Waiter: every order of a delivery, a cancel and a
-second registration. In a guest: a task that reads a pipe another task writes;
-the terminal with a ticking sibling; a cancelled read whose byte the next one
-gets; two threads with a group each.
-*Red:* the claim kept after a cancel; the mark made outside the lock; a
-delivery for another thread's task that wakes nobody; a refused question
-reported as ready, which a count of questions shows and not time; a wait that
-holds the thread, shown by the sibling that never runs.
-*Rests on:* S1, S4, S5.
-
-**S7a. `procd` acts on a set of signals.** `Default`, and the new rows for
-threads and mappings.
-*Tests:* hosted in `procserve`: each signal in and out of the set, a group, a
-process that sent nothing, the set across an exec. A POSIX program is served as
-before.
-*Red:* a signal in the set that is also posted; a set that outlives an exec.
-*Rests on:* nothing.
+*Tests:* hosted, over a fake Waiter that faults as the kernel does (`remove` of
+a key that is gone, a key twice) and that makes a delivery before the parked
+thread runs: every order of a delivery, a cancel, a registration, a close and a
+second registration, on two threads. In a guest: a task that reads a pipe
+another task writes; a line typed, beside a ticking task; a cancelled read whose
+byte the next one gets; two threads with a group each; standard input from a
+file that another process is writing. S4b's comparison gains input from now on.
+*Red, hosted:* the claim given before the entry is written; a cancel that calls
+`remove`; the mark made outside the lock; an answered question that is taken to
+be still asked; a delivery for another thread's task that wakes nobody, by a
+count of the wakes, since in a guest `std` finds out by itself within 50 ms; a
+refused question reported as ready, by a count of the questions.
+*Red, in a guest:* a wait that holds the thread, shown by the task that never
+runs; the flag sent for a regular file.
+*Rests on:* S1, S4b, S5, S8a.
 
 **S7b. Processes and signals.** Spawn, pipes, a child's end, `Command`,
-`SignalWatch`. SL-1093's surface as far as the pinned sawlang has it.
+`SignalWatch`, and the one lock for `procd`. SL-1093's surface as far as the
+pinned sawlang has it.
 *Tests:* a missing program, one that is none, one with no execute permission, a
-missing directory. Twelve children at once. A child that ends before the first
-wait. 1 MB through a child each way. `^C` at a program that computes, and at
-one that watches. The same program on the host.
+missing directory. Twelve children at once with their output captured. A child
+that ends before the first wait. 1 MB through a child each way. `^C` at a
+program that watches for it. The same program on the host. Two threads
+that each spawn and wait in a loop, with a third that signals.
 *Red:* the child listed after the question; a descriptor a child was not given
-that it has; a status read twice from `procd`.
-*Rests on:* S6, S7a, and ask 3 for the watch.
+that it has; a `Wait` made outside the lock, hosted, in the middle of a spawn; a
+spawn that fails half-way and leaves the next one refused.
+*Rests on:* S6, S7a; ask 3 for the watch; a pin with SL-1093's second patch
+(sawlang `13e0e56f2`), since v0.36.0's `std.process` calls the seams it removes;
+and SO-370 to SO-372, since `piped` has 8 pipes today.
 
-**S8. Threads.** Spawn, join, detach, pools, offloaded calls.
-*Tests:* a pool that adds up a sum; a detached thread whose stack a later one
-gets; a thread and a task that wait for each other's channel; an offloaded
-sleep beside a ticking task.
-*Red:* a stack freed under its thread; a broadcast that wakes one; two threads
-that share an error code.
+**S8b. Pools and offloaded calls.** `TaskGroup(threads:)`, a blocked thread's
+channel, `File.lock`'s and a lookup's own thread.
+*Tests:* a pool that adds up a sum; a thread and a task that wait for each
+other's channel; an offloaded sleep beside a ticking task.
+*Red:* a broadcast that wakes one; an offloaded call whose end marks nobody.
 *Rests on:* S6.
 
 **S9. sawlang's library tests, here.** The runner compiles the chosen programs
@@ -756,7 +939,7 @@ in one boot with the single-boot runner, and judges each by the directives in
 its header.
 *Tests:* itself, with the list of what does not apply and why (below).
 *Red:* a test that prints one line less; one that is on no list.
-*Rests on:* S7b, S8. A first shard, files and environment, can come with S4.
+*Rests on:* S7b, S8b. A first shard, files and environment, can come with S4b.
 
 **S10. A program from outside.** The product template gains a hosted package
 and its image, and the product phase builds it for both.
@@ -765,7 +948,7 @@ and its image, and the product phase builds it for both.
 *Rests on:* S7b.
 
 After S10 sawbox can begin in its own repository. S2, S3, S5 and S7a rest on
-nothing and can go first, side by side.
+nothing and can go first, side by side. S1 rests on nothing either.
 
 **Which of sawlang's tests apply** (ran: 3,291 of its programs are meant to
 run, 1,309 of them use a system or tasks, and 1,291 of those compile for arm64
@@ -774,11 +957,11 @@ as they stand):
 | by the hardest thing each needs | programs | when |
 |---|---|---|
 | tasks, sleep, channels | 683 | S6 |
-| threads and pools | 365 | S8 |
-| nothing past `print`, and the environment | 31 | S4 |
-| files and directories | 62 | S4 |
+| threads and pools | 365 | S8a, S8b |
+| nothing past `print`, and the environment | 31 | S4a |
+| files and directories | 62 | S4b |
 | processes | 23 | S7b |
-| TCP | 68 | with SO-346 |
+| TCP | 68 | with `SO:sockets`, N11 and N12 |
 | **need only the seam** | **1,232** | |
 | name C functions of their own (`pipe`, `getpid`, `dup2`, `kill`, ...) or the signal helpers | 59 | not here, until rewritten |
 
@@ -795,8 +978,8 @@ the 85 of files and processes if the time allows. All of them run on the
 
 ## 8. Left out on purpose
 
-- **Sockets.** SO-346. Its design should say what a socket's entry in the
-  reactor waits on; the table of question 3 has the place.
+- **Sockets.** `SO:sockets` is their design. Its N11 writes their seams in
+  `sosstd`, over S6 and S8.
 - **A held read** (option B). Until a measurement asks for it.
 - **musl or any C library under a Saw program,** and Saw programs that call C
   functions of their own.
@@ -812,19 +995,26 @@ the 85 of files and processes if the time allows. All of them run on the
 ## 9. What could be wrong
 
 - **The two changes in Blade and `sawc`** are asked of another project. If they
-  come late, S4 waits. The way round it is in question 8 and is not pretty.
+  come late, S4a waits. The way round it is in question 8 and is not pretty.
 - **The prototype was not booted.** It shows what compiles, links and how large
   it is. That the reactor waits and wakes as question 3 says is read from the
   specification and the code.
 - **The sizes leave things out:** transfers of long files, the chunked heap, the
   spawn, the signal set and threads. I expect 5 to 10 KB more for a small
   program, and 12 to 15 for one that spawns.
-- **Memory for each process.** 256 KB of stack for each running program, and
-  the same again for each thread, comes from the pool of 64 MB that the shell
-  image shares. Twenty programs in a pipeline cost 5 MB, as POSIX programs do
-  now. A pool of 16 threads is 4 MB.
-- **SL-900's last patch is not merged** and rewrites how a `File` is read in a
-  task. S6 is written for v0.36.0, and ask 6 is there so that the two agree.
+- **Memory for each process.** 1 MB of stack for each running program and 512 KB
+  for each further thread come from the pool that the image's programs share.
+  Twenty programs in a pipeline cost 20 MB, where POSIX programs cost 5.
+- **1 MB is one measurement,** of one program on the Mac. Code for arm64 here is
+  made by the same compiler, but how deep sawbox's commands go nobody knows yet.
+- **The clearing of 1 MB at each start** was not timed. A shell loop that starts
+  a hundred small programs would show it first. `stack` can go down for them.
+- **SL-900's last patch** rewrites how a `File` is read in a task. S6 is written
+  for v0.36.0, and ask 6, which sawlang finds fine, is there so that the two
+  agree.
+- **The three faults the review found all came with a second thread.** I had
+  designed the reactor and the spawn for one. S6's hosted test tries every order
+  on two for that reason, and there may be a fourth.
 
 ## Appendix A. How the numbers were made
 
