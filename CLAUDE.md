@@ -165,7 +165,9 @@ drivers/           # userspace device drivers and the protocol packages their
                    # rings, the ends, the held reads, writes and polls, copy
                    # before commit) over that `Port`, and svc-pipe/ the
                    # process around it, serving pipes through message areas
-                   # (`MakePipe` in nsproto, then the description ops);
+                   # (`MakePipe` in nsproto, then the description ops), its
+                   # rings in a pool of the image and its tables as long as
+                   # its rows;
                    # ttycore/ is the terminal's hosted core: the line
                    # discipline (`ICRNL`, canonical lines with erase, kill
                    # and end of file, echo, `^C` and `^\`, non-canonical
@@ -191,11 +193,14 @@ drivers/           # userspace device drivers and the protocol packages their
                    # files it makes as an `NsTree`, every change `EROFS`),
                    # and svc-imagefs/ the process around it, which maps the
                    # archive and mounts into its host; tmpfs/ is tmpfs's
-                   # hosted tree (`NsTree` over fixed inode, name and block
-                   # tables, the write generation its images are kept by)
+                   # hosted tree (`NsTree` over inode, name and block tables
+                   # in one run of memory, names found by hash, the write
+                   # generation its images are kept by)
                    # and svc-tmpfs/ the process around it, mounted at
                    # `/tmp`, which builds each executable's `Memory` in its
-                   # own pool and stamps changes from its clock; svc-devfs/
+                   # own pool, keeps the files in another, whose length is
+                   # what `/tmp` holds, and stamps changes from its clock;
+                   # svc-devfs/
                    # is devfs (`null`, `zero`, `urandom`, an empty `term`
                    # for ttyd's mount, and the `console` and `tty` aliases
                    # nscore forwards to `/term/0` with the path inline);

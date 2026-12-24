@@ -1,5 +1,6 @@
 //! What the `hog_*` cases' programs do: take every description, or every held
-//! request, that one client may have of tmpfs, and say how many that was; fill
+//! request, that one client may have of tmpfs, or every held read it may have
+//! of the pipe service, and say how many that was; fill
 //! a connection's ring with requests whose answers are not collected; and ask a
 //! service to serve a connection of the program's own.
 //!
@@ -15,9 +16,11 @@ import sosmain
 
 static_assert(nsproto.BODY_BYTES == PIPE_BODY_BYTES, "the wire's body is the kernel's")
 
-/// The two cases: every description, or every held request.
+/// The cases: every description, every held request, or every held read of a
+/// pipe.
 public static MODE_OPEN: Int = 0
 public static MODE_HELD: Int = 1
+public static MODE_PIPE: Int = 2
 
 public static OK: Int = 0
 public static EBUSY: Int = 16
@@ -156,6 +159,46 @@ public func open_more(ns: &PipeInlet, files: &var Vector<PipeInlet>, most: Int) 
     OK
 }
 
+/// A pipe's two ends, by the service behind `service`: the status of the
+/// `MakePipe`, and the ends with 0.
+public struct Made {
+    status: Int,
+    read: PipeInlet?,
+    write: PipeInlet?,
+}
+
+extension Made: NoCopy {}
+
+public func make_pipe(service: &PipeInlet) -> Made {
+    let f = Request.make_pipe(0).encode()
+    var msg = try service.send(&f.bytes, f.len) catch {
+        return Made(status: NO_ANSWER, read: None, write: None)
+    }
+    var ends = Made(status: msg.bytes[0] as Int, read: None, write: None)
+    for i in 0..2 {
+        guard let h = msg.handles[i].take() else { continue }
+        match h {
+            case Inlet(end) -> { if i == 0 { ends.read = move end } else { ends.write = move end } },
+            case _ -> {},
+        }
+    }
+    move ends
+}
+
+/// Makes pipes until there are `most`, their ends onto `reads` and `writes`:
+/// the refusal's status, or 0.
+public func pipes_more(service: &PipeInlet, reads: &var Vector<PipeInlet>,
+                       writes: &var Vector<PipeInlet>, most: Int) -> Int {
+    while reads.len() < most {
+        var made = make_pipe(&service)
+        guard let r = made.read.take() else { return made.status }
+        guard let w = made.write.take() else { return made.status }
+        try! reads.push(move r)
+        try! writes.push(move w)
+    }
+    OK
+}
+
 /// What a client took of the held requests: the claims it has, how many of them
 /// are held, and the status of those that were refused.
 public struct Taken {
@@ -171,9 +214,20 @@ extension Taken: NoCopy {}
 /// begins and does not go on, and then reads behind it, as many as the
 /// connections' rings take.
 public func hold_all(files: &Vector<PipeInlet>) -> Taken {
+    post_all(&files, &Request.begin(true, 1 << 20, 0), &Request.read_at(4, 0))
+}
+
+/// Holds all it can on the read ends of empty pipes: reads, as many as the
+/// connections' rings take.
+public func hold_reads(ends: &Vector<PipeInlet>) -> Taken {
+    post_all(&ends, &Request.read(4), &Request.read(4))
+}
+
+/// Posts `first` and then `rest` on `files`, until their rings are full.
+func post_all(files: &Vector<PipeInlet>, first: &Request, rest: &Request) -> Taken {
     var t = Taken(claims: Vector<PipeReply>(), held: 0, refused: 0, status: OK)
-    let begin = Request.begin(true, 1 << 20, 0).encode()
-    let read = Request.read_at(4, 0).encode()
+    let begin = first.encode()
+    let read = rest.encode()
     let flags = Request.set_flags(0).encode()
     for i in 0..files.len() {
         for k in 0..POSTS {

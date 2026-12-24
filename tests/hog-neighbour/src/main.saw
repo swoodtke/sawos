@@ -1,18 +1,19 @@
-// hog-neighbour: a program that works in tmpfs beside one that holds all it
-// can (`tests/hog`).
+// hog-neighbour: a program that works with a server beside one that holds all
+// it can of it (`tests/hog`).
 //
 // It waits for the other to say it has all it can, and then makes a file and
 // moves more through it than one request carries. When requests are what the
 // other holds, it also reads the file the other has locked: the read is held,
-// and not refused. It answers the other, which ends, and then takes as much as
-// a client alone may, which is what the other had: every place the server gave
-// it is back.
+// and not refused. With the pipe service it reads an empty pipe, which is held
+// too, and writes to it, which answers the read. It answers the other, which
+// ends, and then takes as much as a client alone may, which is what the other
+// had: every place the server gave it is back.
 
 import sos.{AttachMode, PipeInlet, PipeOutlet, PipeReply, PipeRequest}
-import hogkit.{DATA_BYTES, EMFILE, MODE_HELD, MODE_OPEN, O_CREAT, O_RDWR, OK, hold_all, open,
-               open_more, status_of, transfer, yield_now}
+import hogkit.{DATA_BYTES, EMFILE, MODE_HELD, MODE_OPEN, MODE_PIPE, O_CREAT, O_RDWR, OK, hold_all,
+               hold_reads, open, open_more, pipes_more, status_of, transfer, yield_now}
 import hogscript
-import nsproto.{NsErr, Reply, Request}
+import nsproto.{Frame, MAX_INLINE_DATA, NsErr, Reply, Request}
 import sosmain
 
 static TAG_NS: UInt = 2
@@ -49,6 +50,7 @@ func main() -> Int {
     guard var go_rec = set.take(TAG_GO) else { return failed("no go connection", 0) }
     guard let go = go_rec.take_outlet() else { return failed("no go connection", 0) }
     guard let told = wait_for(move go) else { return failed("the greedy client is gone", 0) }
+    if hogscript.mode() == MODE_PIPE { return beside_reads(&ns, move told) }
 
     var mine = open(&ns, "/n", O_RDWR | O_CREAT)
     if mine.conn.is_none() { return failed("its first file is refused", mine.status) }
@@ -82,6 +84,50 @@ func main() -> Int {
     }
     if hogscript.mode() == MODE_OPEN { take_files(&ns, &var files) } else {
         take_requests(&ns, &var files)
+    }
+}
+
+/// The work beside one that holds all the reads it can of the pipe service
+/// behind `service`, and then as many reads.
+func beside_reads(service: &PipeInlet, told: PipeRequest) -> Int {
+    var reads = Vector<PipeInlet>()
+    var writes = Vector<PipeInlet>()
+    let made = pipes_more(&service, &var reads, &var writes, 1)
+    if made != OK { return failed("its first pipe is refused", made) }
+    let read = Request.read(4).encode()
+    let claim = try reads[0].post(&read.bytes, read.len) catch { return failed("its read", 0) }
+    // Answered once the read before it was taken.
+    let flags = Request.set_flags(0).encode()
+    let _ = reads[0].send(&flags.bytes, flags.len)
+    if try claim.ready() catch { true } {
+        return failed("its first read is answered", status_of(&(move claim).resolve()))
+    }
+    print("SOS neighbour: a program beside it reads an empty pipe and is held, not refused")
+    let bytes: [UInt8; MAX_INLINE_DATA] = [0x68; MAX_INLINE_DATA]
+    let write = Request.write(4).with_inline(&bytes, 4).encode()
+    let wrote = status_of(&writes[0].send(&write.bytes, write.len))
+    if wrote != OK { return failed("its write", wrote) }
+    let msg = try (move claim).resolve() catch { return failed("its read is not answered", 0) }
+    let got = try Reply.data_len(&Frame(len: msg.len, bytes: msg.bytes)) catch { -1 }
+    if got != 4 { return failed("its read answers", got) }
+    print("SOS neighbour: and its write answers it")
+    let ok = Reply.status(NsErr.Ok)
+    let _ = (move told).reply(&ok.bytes, ok.len)
+    // The other's pipes and reads are let go one by one.
+    while {
+        let said = pipes_more(&service, &var reads, &var writes, hogscript.files())
+        if said == OK { break }
+        if said != EMFILE { return failed("its pipes", said) }
+        yield_now()
+    }
+    while {
+        let t = hold_reads(&reads)
+        if t.held > hogscript.alone() { return failed("it is held", t.held) }
+        if t.held == hogscript.alone() {
+            print("SOS neighbour: once that one has ended it is held as many: {}", t.held)
+            return 0
+        }
+        yield_now()
     }
 }
 

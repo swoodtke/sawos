@@ -1,0 +1,100 @@
+// The bounds a tree has are its space's: how much `Statfs` says there is, a
+// full tree in which a file is removed and a write then goes through, and a
+// thousand files made, listed and removed.
+
+import nscore.harness.{check}
+import nsproto.{NsErr}
+import tmpfs.harness.{Rig, TEST_SPACE}
+import tmpfs.tree.{BLOCK_BYTES, FILE_SPAN, MAX_FILE}
+
+static CREATE: UInt32 = 0x42
+static MANY: Int = 1000
+
+func main() {
+    counted()
+    full()
+    a_thousand_files()
+}
+
+/// Every length a tree may have gives as many blocks and files as it holds.
+func counted() {
+    for k in 0..4 {
+        let space = (2 << (2 * k)) * FILE_SPAN + 12
+        var r = Rig.new(space)
+        let s = r.statfs()
+        check(s.block_size == 4096 && (s.blocks as Int) == space / BLOCK_BYTES,
+              "{space} bytes: the length of the space")
+        check((s.files as Int) == space / FILE_SPAN && s.files_free == s.files,
+              "{space} bytes: a file for each 16 KiB")
+        check(r.tree.names_len() == 2 * (s.files as Int), "{space} bytes: and two names for each")
+        check((s.blocks_free as Int) * 100 >= (s.blocks as Int) * 87,
+              "{space} bytes: the tables take a small part: {s.blocks_free} of {s.blocks} are left")
+    }
+}
+
+func full() {
+    var r = Rig.new(TEST_SPACE)
+    var files = 0
+    while r.tree.blocks_free() > 0 {
+        let d = r.open("/f{files}", CREATE)
+        var at = 0
+        while at < MAX_FILE / 4 {
+            let n = r.write(d, at, BLOCK_BYTES, 0x33)
+            if n == 0 { break }
+            at = at + n
+        }
+        r.close(d)
+        files = files + 1
+    }
+    check(files > 2 && r.statfs().blocks_free == 0, "the tree is full")
+    let d = r.open("/last", CREATE)
+    check(r.write(d, 0, 1, 1) == 0, "one byte more does not go")
+    check(r.holds(d, 0, 0, 0), "and the file it was for is empty")
+    check(r.mkdir("/dir") == NsErr.Ok, "a name still does")
+    check(r.unlink("/f0") == NsErr.Ok, "a file is removed")
+    check((r.statfs().blocks_free as Int) == MAX_FILE / 4 / BLOCK_BYTES, "which gives its blocks back")
+    check(r.write(d, 0, BLOCK_BYTES, 0x44) == BLOCK_BYTES, "and then the write goes through")
+    check(r.holds(d, 0, BLOCK_BYTES, 0x44), "byte for byte")
+}
+
+/// The names of directory `/d`, counted, each held to be `n` and a number, and
+/// each number met once.
+func listed(r: &var Rig) -> Int {
+    let d = r.open("/d", 0)
+    var seen = Vector<Bool>()
+    for _i in 0..MANY { try! seen.push(false) }
+    var cookie: UInt64 = 0
+    var count = 0
+    while {
+        let (text, next) = r.list(d, cookie, 4096)
+        if text.is_empty() { break }
+        for name in try! text.trim().split(" ") {
+            let k = name.substring(1, name.len()).to_int()!
+            check(not seen[k], "{name} is listed once")
+            seen[k] = true
+            count = count + 1
+        }
+        cookie = next
+    }
+    r.close(d)
+    count
+}
+
+func a_thousand_files() {
+    var r = Rig.new(1 << 24)
+    check(r.mkdir("/d") == NsErr.Ok, "a directory")
+    for i in 0..MANY { r.make("/d/n{i}") }
+    check(listed(&var r) == MANY, "every one is listed")
+    for i in 0..MANY { check(r.there("/d/n{i}"), "and found") }
+    for i in 0..MANY {
+        if i % 2 == 0 { check(r.unlink("/d/n{i}") == NsErr.Ok, "half are removed") }
+    }
+    check(listed(&var r) == MANY / 2, "half are left")
+    check(r.rmdir("/d") == NsErr.ENOTEMPTY, "the directory is not empty")
+    for i in 0..MANY {
+        if i % 2 != 0 { check(r.unlink("/d/n{i}") == NsErr.Ok, "the rest are removed") }
+    }
+    check(listed(&var r) == 0 && r.rmdir("/d") == NsErr.Ok, "until it is")
+    check(r.tree.names_free() == r.tree.names_len() && r.tree.inodes_free() == r.tree.inodes_len(),
+          "and the tree has everything back")
+}

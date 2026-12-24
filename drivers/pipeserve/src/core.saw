@@ -3,7 +3,8 @@
 //! `PipeCore` decides everything the service decides about a request and
 //! touches no kernel object: the driver hands it each request taken from its
 //! Waiter as an `Incoming`, and the core answers through a `Port`. The bytes
-//! of the pipes are in a `Store` the caller owns.
+//! of the pipes are in a `Store` the caller owns. How many pipes there may be,
+//! and how many requests are held, is what the caller makes the core with.
 //!
 //! # The driver's loop
 //!
@@ -62,23 +63,23 @@
 //! A held request keeps its obligation until the pipe changes in the way it
 //! waits for. After every change `settle` answers what can be, in the order
 //! the requests arrived, a write that cannot go stopping the writes behind it.
+//!
+//! They are in one table for every pipe (`nscore`'s `Held`), shared out among
+//! the clients by the rule the pipes are: a request past its client's share is
+//! answered `ENOMEM`, whether its end blocks or not. It is not `EAGAIN`, which
+//! tells a program that it asked not to wait.
 
-import nscore.areas.{Incoming, Source, gather, lent_bytes, scatter}
-import nscore.port.{AreaAccess, AreaMeta, Conn, Ob, Port}
-import nscore.share.{Share, share}
+import nscore.areas.{Incoming, gather, lent_bytes, scatter}
+import nscore.held.{Held, HeldKind, HeldReq}
+import nscore.port.{AreaAccess, Conn, Ob, Port}
+import nscore.share.{share}
 import nscore.tree.{Buf}
-import nsproto.{AREAS, FileKind, Frame, MAX_REPLY_INLINE, NsErr, NsOp, NsStat, OpClass,
-                PIECE_BYTES, Reply, Request}
-import pipeserve.ring.{MAX_PIPES, RING_BYTES, Ring, Store}
+import nsproto.{FileKind, MAX_REPLY_INLINE, NsErr, NsOp, NsStat, OpClass, PIECE_BYTES, Reply,
+                Request}
+import pipeserve.ring.{RING_BYTES, Ring, Store}
 
 /// The most bytes of a write that is atomic: it goes in whole or not at all.
 public static PIPE_BUF: Int = 4096
-
-/// How many ends the service holds.
-public static MAX_ENDS: Int = MAX_PIPES * 2
-
-/// How many requests are held at once, across every pipe.
-public static MAX_HELD: Int = 32
 
 /// How many pipes every client is promised.
 static FIRST_PIPE: Int = 1
@@ -92,19 +93,8 @@ public static POLLOUT: UInt64 = 4
 public static POLLERR: UInt64 = 8
 public static POLLHUP: UInt64 = 16
 
-/// What kind of request is held.
-public enum HeldKind {
-    case Read,
-    case Write,
-    case Poll,
-}
-
-@synthesize
-extension HeldKind: Equatable {}
-
 public struct End {
     used: Bool,
-    conn: Conn,
     pipe: Int,
     is_read: Bool,
     nonblock: Bool,
@@ -120,16 +110,6 @@ public struct Pipe {
     write_end: Int,
 }
 
-/// A request held, with the request it was and when it arrived.
-public struct Hold {
-    used: Bool,
-    kind: HeldKind,
-    end: Int,
-    inc: Incoming,
-    req: Request,
-    seq: UInt64,
-}
-
 /// What an attempt to write did.
 enum Wrote {
     /// The write answered, or was dropped.
@@ -139,10 +119,12 @@ enum Wrote {
 }
 
 public struct PipeCore {
-    pipes: [Pipe; MAX_PIPES],
-    ends: [End; MAX_ENDS],
-    holds: [Hold; MAX_HELD],
-    seq: UInt64,
+    pipes: Vector<Pipe>,
+    /// Two for each pipe, by the number of the end's connection. The port
+    /// numbers connections from 0 and gives the lowest free, so an end's is
+    /// below this table's length.
+    ends: Vector<End>,
+    held: Held,
     /// How many bytes each pipe's ring holds.
     cap: Int,
     /// Requests dropped because a client's lend was over, and requests
@@ -151,27 +133,24 @@ public struct PipeCore {
     refused: Int,
 }
 
+extension PipeCore: NoCopy {}
+
 extension PipeCore {
-    /// A service whose pipes hold `cap` bytes each.
-    public static func new(cap: Int) -> PipeCore {
+    /// A service of `pipes` pipes that hold `cap` bytes each, and of `held`
+    /// requests held for their clients.
+    public static func new(cap: Int, pipes: Int, held: Int) -> Result<PipeCore, AllocError> {
         assert(cap > 0 && cap <= RING_BYTES, "a pipe holds between 1 and RING_BYTES bytes")
-        let blank_end = End(used: false, conn: Conn(id: -1), pipe: -1, is_read: false,
-                            nonblock: false)
-        let blank_pipe = Pipe(used: false, client: 0, ring: Ring.at(0, cap), read_end: -1, write_end: -1)
-        let blank_inc = Incoming(ob: Ob(id: -1), source: Source.Ns, frame: Frame.zeroed(0),
-                                 pid: 0, forwarded: false,
-                                 areas: [AreaMeta.none(); AREAS], carried: None)
-        let blank_hold = Hold(used: false, kind: HeldKind.Read, end: -1, inc: blank_inc,
-                              req: Request(op: NsOp.Fstat), seq: 0)
-        var core = PipeCore(pipes: [blank_pipe; MAX_PIPES], ends: [blank_end; MAX_ENDS],
-                            holds: [blank_hold; MAX_HELD], seq: 0, cap: cap, dropped: 0,
-                            refused: 0)
-        var p = 0
-        while p < MAX_PIPES {
-            core.pipes[p].ring = Ring.at(p * RING_BYTES, cap)
-            p = p + 1
+        var all = try Vector<Pipe>(capacity: pipes)
+        var ends = try Vector<End>(capacity: 2 * pipes)
+        for p in 0..pipes {
+            try all.push(Pipe(used: false, client: 0, ring: Ring.at(p * RING_BYTES, cap),
+                              read_end: -1, write_end: -1))
         }
-        core
+        for _i in 0..2 * pipes {
+            try ends.push(End(used: false, pipe: -1, is_read: false, nonblock: false))
+        }
+        return PipeCore(pipes: move all, ends: move ends, held: try Held.new(held, 0), cap: cap,
+                        dropped: 0, refused: 0)
     }
 
     // Answers.
@@ -213,7 +192,7 @@ extension PipeCore {
             case Desc(slot) -> {
                 if class != OpClass.Desc {
                     self.refuse(&var port, inc.ob, NsErr.EINVAL)
-                } else if slot < 0 || slot >= MAX_ENDS || not self.ends[slot].used {
+                } else if not self.end_live(slot) {
                     self.refuse(&var port, inc.ob, NsErr.EBADF)
                 } else {
                     self.desc_request(&var port, &var store, &inc, &req, slot)
@@ -224,13 +203,10 @@ extension PipeCore {
     }
 
     /// The slot of the end whose connection is `conn`, or -1.
-    public func end_of(&self, conn: Conn) -> Int {
-        var i = 0
-        while i < MAX_ENDS {
-            if self.ends[i].used && self.ends[i].conn == conn { return i }
-            i = i + 1
-        }
-        -1
+    public func end_of(&self, conn: Conn) -> Int { if self.end_live(conn.id) { conn.id } else { -1 } }
+
+    func end_live(&self, slot: Int) -> Bool {
+        slot >= 0 && slot < self.ends.len() && self.ends[slot].used
     }
 
     func readers_open(&self, p: Int) -> Bool { self.pipes[p].read_end >= 0 }
@@ -241,7 +217,7 @@ extension PipeCore {
     public func pipes_open(&self) -> Int {
         var n = 0
         var i = 0
-        while i < MAX_PIPES {
+        while i < self.pipes.len() {
             if self.pipes[i].used { n = n + 1 }
             i = i + 1
         }
@@ -251,7 +227,7 @@ extension PipeCore {
     public func ends_open(&self) -> Int {
         var n = 0
         var i = 0
-        while i < MAX_ENDS {
+        while i < self.ends.len() {
             if self.ends[i].used { n = n + 1 }
             i = i + 1
         }
@@ -259,26 +235,11 @@ extension PipeCore {
     }
 
     /// How many requests are held.
-    public func held_count(&self) -> Int {
-        var n = 0
-        var i = 0
-        while i < MAX_HELD {
-            if self.holds[i].used { n = n + 1 }
-            i = i + 1
-        }
-        n
-    }
+    public func held_count(&self) -> Int { self.held.count }
 
     /// Whether the core holds request `ob`, which the driver watches for its
     /// claim's drop.
-    public func is_held(&self, ob: Ob) -> Bool {
-        var i = 0
-        while i < MAX_HELD {
-            if self.holds[i].used && self.holds[i].inc.ob == ob { return true }
-            i = i + 1
-        }
-        false
-    }
+    public func is_held(&self, ob: Ob) -> Bool { self.held.has(ob) }
 
     // MakePipe.
 
@@ -290,7 +251,8 @@ extension PipeCore {
         var p = -1
         var open = 0
         var mine = 0
-        for i in 0..MAX_PIPES {
+        let places = self.pipes.len()
+        for i in 0..places {
             if self.pipes[i].used {
                 open = open + 1
                 if self.pipes[i].client == inc.pid { mine = mine + 1 }
@@ -298,7 +260,7 @@ extension PipeCore {
                 p = i
             }
         }
-        match share(MAX_PIPES, MAX_PIPES - open, mine, FIRST_PIPE) {
+        match share(places, places - open, mine, FIRST_PIPE) {
             case Granted -> {},
             case ClientFull -> {
                 self.refuse(&var port, inc.ob, NsErr.EMFILE)
@@ -319,35 +281,14 @@ extension PipeCore {
             return
         }
         let nonblock = (req.a & (O_NONBLOCK as UInt64)) != 0
-        let r = self.alloc_end(rconn, p, true, nonblock)
-        let w = self.alloc_end(wconn, p, false, nonblock)
-        if r < 0 || w < 0 {
-            if r >= 0 { self.ends[r].used = false }
-            if w >= 0 { self.ends[w].used = false }
-            port.close_conn(rconn)
-            port.close_conn(wconn)
-            self.refuse(&var port, inc.ob, NsErr.ENFILE)
-            return
-        }
+        self.ends[rconn.id] = End(used: true, pipe: p, is_read: true, nonblock: nonblock)
+        self.ends[wconn.id] = End(used: true, pipe: p, is_read: false, nonblock: nonblock)
         self.pipes[p].used = true
         self.pipes[p].client = inc.pid
         self.pipes[p].ring = Ring.at(p * RING_BYTES, self.cap)
-        self.pipes[p].read_end = r
-        self.pipes[p].write_end = w
+        self.pipes[p].read_end = rconn.id
+        self.pipes[p].write_end = wconn.id
         port.reply_with_pair(inc.ob, &Reply.status(NsErr.Ok), rconn, wconn)
-    }
-
-    func alloc_end(&var self, conn: Conn, pipe: Int, is_read: Bool, nonblock: Bool) -> Int {
-        var i = 0
-        while i < MAX_ENDS {
-            if not self.ends[i].used {
-                self.ends[i] = End(used: true, conn: conn, pipe: pipe, is_read: is_read,
-                                   nonblock: nonblock)
-                return i
-            }
-            i = i + 1
-        }
-        -1
     }
 
     // Description ops.
@@ -382,22 +323,15 @@ extension PipeCore {
         }
     }
 
-    /// Keeps `inc` and `req` held under `kind`. The table holds `MAX_HELD`
-    /// requests, and a request that finds it full is answered `EAGAIN`,
-    /// blocking or not: held requests are bounded by the clients' connections and
-    /// their rings, which this library cannot see, so the table has a limit
-    /// of its own and a client that fills it is refused rather than held.
+    /// Holds `inc`, which arrived on `end`, until the end's pipe can answer it,
+    /// or refuses it when its client has its share of what is held.
     func hold<P: Port>(&var self, port: &var P, inc: &Incoming, req: &Request, end: Int,
                        kind: HeldKind) {
-        var i = 0
-        while i < MAX_HELD && self.holds[i].used { i = i + 1 }
-        if i == MAX_HELD {
-            self.refuse(&var port, inc.ob, NsErr.EAGAIN)
-            return
-        }
-        self.seq = self.seq + 1
-        self.holds[i] = Hold(used: true, kind: kind, end: end, inc: inc, req: req,
-                             seq: self.seq)
+        var h = HeldReq.of(kind, inc.pid, &inc)
+        h.desc = end
+        h.on = self.ends[end].pipe
+        h.amount = req.a
+        try self.held.hold(&h) catch { self.refuse(&var port, inc.ob, error) }
     }
 
     // Reads.
@@ -608,18 +542,10 @@ extension PipeCore {
     // Held requests.
 
     /// The oldest held request of `kind` on pipe `p`, or -1.
-    func oldest(&self, p: Int, kind: HeldKind) -> Int {
-        var at = -1
-        var i = 0
-        while i < MAX_HELD {
-            if self.holds[i].used && self.holds[i].kind == kind &&
-               self.ends[self.holds[i].end].pipe == p {
-                if at < 0 || self.holds[i].seq < self.holds[at].seq { at = i }
-            }
-            i = i + 1
-        }
-        at
-    }
+    func oldest(&self, p: Int, kind: HeldKind) -> Int { self.held.first_on(kind, p) }
+
+    /// The request held in entry `h`, as it was read when it arrived.
+    func request_of(&self, h: Int) -> Request { try! Request.decode(&self.held.items[h].inc.frame) }
 
     /// Answers every held request of pipe `p` that can be, until nothing
     /// changes: the reads while there are bytes or no writer, the writes
@@ -633,10 +559,10 @@ extension PipeCore {
                 let h = self.oldest(p, HeldKind.Read)
                 if h < 0 { break }
                 if self.pipes[p].ring.count == 0 && self.writers_open(p) { break }
-                let inc = self.holds[h].inc
-                let req = self.holds[h].req
-                let end = self.holds[h].end
-                self.holds[h].used = false
+                let inc = self.held.items[h].inc
+                let req = self.request_of(h)
+                let end = self.held.items[h].desc
+                self.held.free(h)
                 self.answer_read(&var port, &var store, &inc, &req, end)
                 progress = true
             }
@@ -644,17 +570,17 @@ extension PipeCore {
             while not stuck {
                 let h = self.oldest(p, HeldKind.Write)
                 if h < 0 { break }
-                let inc = self.holds[h].inc
-                let req = self.holds[h].req
-                let end = self.holds[h].end
+                let inc = self.held.items[h].inc
+                let req = self.request_of(h)
+                let end = self.held.items[h].desc
                 if not self.readers_open(p) {
-                    self.holds[h].used = false
+                    self.held.free(h)
                     self.refuse(&var port, inc.ob, NsErr.EPIPE)
                     progress = true
                 } else {
                     match self.try_write(&var port, &var store, &inc, &req, end) {
                         case Done -> {
-                            self.holds[h].used = false
+                            self.held.free(h)
                             progress = true
                         },
                         case Blocked -> { stuck = true },
@@ -663,14 +589,15 @@ extension PipeCore {
             }
         }
         var i = 0
-        while i < MAX_HELD {
-            if self.holds[i].used && self.holds[i].kind == HeldKind.Poll &&
-               self.ends[self.holds[i].end].pipe == p {
-                let ev = self.revents(self.holds[i].end, self.holds[i].req.a)
+        while i < self.held.end {
+            let polls = borrow let h = self.held.items[i] {
+                h.used && h.kind == HeldKind.Poll && h.on == p
+            }
+            if polls {
+                let ev = self.revents(self.held.items[i].desc, self.held.items[i].amount)
                 if ev != 0 {
-                    let ob = self.holds[i].inc.ob
-                    self.holds[i].used = false
-                    port.reply(ob, &Reply.count(ev))
+                    self.held.free(i)
+                    port.reply(Ob(id: i), &Reply.count(ev))
                 }
             }
             i = i + 1
@@ -683,46 +610,34 @@ extension PipeCore {
     /// the hold is dropped and the request answered `ENOMEM`, and what was held
     /// behind it is answered if it can be.
     public func unwatched<P: Port>(&var self, port: &var P, store: &var Store, ob: Ob) {
-        var i = 0
-        while i < MAX_HELD {
-            if self.holds[i].used && self.holds[i].inc.ob == ob {
-                let p = self.ends[self.holds[i].end].pipe
-                self.holds[i].used = false
-                self.refuse(&var port, ob, NsErr.ENOMEM)
-                self.settle(&var port, &var store, p)
-            }
-            i = i + 1
-        }
+        if not self.held.has(ob) { return }
+        let p = self.held.items[ob.id].on
+        self.held.free(ob.id)
+        self.refuse(&var port, ob, NsErr.ENOMEM)
+        self.settle(&var port, &var store, p)
     }
 
     /// The claim of request `ob` was dropped: a held request is forgotten,
     /// and what was held behind a write that can no longer block it is
     /// answered. The driver keeps no obligation for it.
     public func abandoned<P: Port>(&var self, port: &var P, store: &var Store, ob: Ob) {
-        var i = 0
-        while i < MAX_HELD {
-            if self.holds[i].used && self.holds[i].inc.ob == ob {
-                let p = self.ends[self.holds[i].end].pipe
-                self.holds[i].used = false
-                self.settle(&var port, &var store, p)
-            }
-            i = i + 1
-        }
+        if not self.held.has(ob) { return }
+        let p = self.held.items[ob.id].on
+        self.held.free(ob.id)
+        self.settle(&var port, &var store, p)
     }
 
     /// The last inlet of end `slot` is gone: its held requests are answered
     /// to nobody, its connection is given back, and the other end's held
     /// requests answer as the closed end now says.
     public func end_closed<P: Port>(&var self, port: &var P, store: &var Store, slot: Int) {
-        if slot < 0 || slot >= MAX_ENDS || not self.ends[slot].used { return }
+        if not self.end_live(slot) { return }
         let p = self.ends[slot].pipe
-        let conn = self.ends[slot].conn
         var i = 0
-        while i < MAX_HELD {
-            if self.holds[i].used && self.holds[i].end == slot {
-                let ob = self.holds[i].inc.ob
-                self.holds[i].used = false
-                self.drop(&var port, ob)
+        while i < self.held.end {
+            if self.held.of_desc(i, slot) {
+                self.held.free(i)
+                self.drop(&var port, Ob(id: i))
             }
             i = i + 1
         }
@@ -732,7 +647,7 @@ extension PipeCore {
             self.pipes[p].write_end = -1
         }
         self.ends[slot].used = false
-        port.close_conn(conn)
+        port.close_conn(Conn(id: slot))
         if self.pipes[p].read_end < 0 && self.pipes[p].write_end < 0 {
             self.pipes[p].used = false
         } else {

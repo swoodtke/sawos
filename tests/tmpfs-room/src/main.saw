@@ -1,0 +1,200 @@
+// tmpfs-room: a client that takes tmpfs to its bounds, which are the length of
+// the pool its image gives it (16 MiB here).
+//
+// It asks how much there is, as `df` does; makes a thousand files in one
+// directory, lists them, and removes them, half at a time; and fills every
+// block with files, is refused one byte more, removes a file and writes the
+// byte. A step that does not come out as expected is a `FAILED` line and exit
+// 1. Every wait is a call the server answers.
+
+import sos.{PipeInlet, PipeMsg, SosStatus, PIPE_BODY_BYTES}
+import nsproto
+import nsproto.{Frame, NsStatfs, Reply, Request}
+import sosmain
+
+static_assert(nsproto.BODY_BYTES == PIPE_BODY_BYTES, "the wire's body is the kernel's")
+
+static TAG_NS: UInt = 2
+
+static OK: Int = 0
+static ENOSPC: Int = 28
+static NO_ANSWER: Int = 255
+
+static O_RDWR: UInt32 = 2
+static O_CREAT: UInt32 = 0x40
+static AT_REMOVEDIR: UInt32 = 0x200
+
+static MANY: Int = 1000
+/// The bytes of one filling file, `tmpfs`'s longest.
+static FILE_BYTES: Int = 1 << 20
+
+static PIECE: Int = 8192
+static PATH_BYTES: Int = 32
+unsafe static var PATH: [UInt8; PATH_BYTES] = [0; PATH_BYTES]
+unsafe static var DATA: [UInt8; PIECE] = [0; PIECE]
+/// Which of the thousand names a listing met.
+unsafe static var SEEN: [Bool; MANY] = [false; MANY]
+
+func failed(what: String, n: Int) -> Int {
+    print("SOS tmpfsroom: FAILED: {}: {}", what, n)
+    1
+}
+
+/// Writes `stem` and then `k`, unless it is -1, to `PATH`: its length.
+func put_path(stem: String, k: Int) unsafe -> Int {
+    let n = stem.len()
+    for i in 0..n { PATH[i] = stem.byte_at(i) }
+    if k < 0 { return n }
+    var digits = 1
+    var top = 10
+    while k >= top {
+        digits = digits + 1
+        top = top * 10
+    }
+    var rest = k
+    for i in 0..digits {
+        PATH[n + digits - 1 - i] = 0x30 + ((rest % 10) as UInt8)
+        rest = rest / 10
+    }
+    n + digits
+}
+
+func status_of(r: &Result<PipeMsg, SosStatus>) -> Int {
+    match r {
+        case Ok(msg) -> msg.bytes[0] as Int,
+        case Err(_) -> NO_ANSWER,
+    }
+}
+
+func path_op(ns: &PipeInlet, req: &Request, stem: String, k: Int) unsafe -> Int {
+    let n = put_path(stem, k)
+    let f = req.encode()
+    status_of(&ns.send_reading(&f.bytes, f.len, &PATH[0..n]))
+}
+
+func open(ns: &PipeInlet, stem: String, k: Int, flags: UInt32) unsafe -> PipeInlet? {
+    let n = put_path(stem, k)
+    let f = Request.open(flags, 0x1A4).encode()
+    var msg = try ns.send_reading(&f.bytes, f.len, &PATH[0..n]) catch { return None }
+    guard let h = msg.handles[0].take() else { return None }
+    match h {
+        case Inlet(i) -> move i,
+        case _ -> None,
+    }
+}
+
+/// A write of `n` bytes of `DATA` at `at`: the count, or the status negated.
+func write(conn: &PipeInlet, at: Int, n: Int) unsafe -> Int {
+    let f = Request.write_at(n as UInt32, at as UInt64).encode()
+    let msg = try conn.send_reading(&f.bytes, f.len, &DATA[0..n]) catch { return -NO_ANSWER }
+    if msg.bytes[0] != 0 { return -(msg.bytes[0] as Int) }
+    Frame(len: msg.len, bytes: msg.bytes).word(8) as Int
+}
+
+func statfs(ns: &PipeInlet) unsafe -> NsStatfs {
+    let none = NsStatfs(block_size: 0, blocks: 0, blocks_free: 0, files: 0, files_free: 0)
+    let n = put_path("/", -1)
+    let f = Request.statfs().encode()
+    let msg = try ns.send_reading(&f.bytes, f.len, &PATH[0..n]) catch { return none }
+    try Reply.statfs_of(&Frame(len: msg.len, bytes: msg.bytes)) catch { none }
+}
+
+/// How many of the names `/d/nK` a listing gives, each once; -1 for a name
+/// twice or one of no file.
+func listed(ns: &PipeInlet) unsafe -> Int {
+    guard let dir = open(&ns, "/d", -1, 0) else { return -1 }
+    for i in 0..MANY { SEEN[i] = false }
+    var cookie: UInt64 = 0
+    var count = 0
+    while {
+        let f = Request.readdir(cookie, PIECE as UInt32).encode()
+        let msg = try dir.send_writing(&f.bytes, f.len, &var DATA[0..PIECE]) catch { return -1 }
+        let d = try Reply.readdir_of(&Frame(len: msg.len, bytes: msg.bytes)) catch { return -1 }
+        if d.count == 0 { return count }
+        var at = 0
+        while at < (d.count as Int) {
+            let n = DATA[at + 1] as Int
+            var k = 0
+            for j in 1..n { k = k * 10 + ((DATA[at + 2 + j] - 0x30) as Int) }
+            if k >= MANY || SEEN[k] { return -1 }
+            SEEN[k] = true
+            count = count + 1
+            at = at + 2 + n
+        }
+        cookie = d.next
+    }
+}
+
+func a_thousand_files(ns: &PipeInlet) -> Int {
+    let made = path_op(&ns, &Request.mkdir(0x1ED), "/d", -1)
+    if made != OK { return failed("mkdir", made) }
+    for k in 0..MANY {
+        guard let f = open(&ns, "/d/n", k, O_CREAT | O_RDWR) else { return failed("a file made", k) }
+        let _ = move f
+    }
+    let all = listed(&ns)
+    if all != MANY { return failed("its names listed", all) }
+    print("SOS tmpfsroom: {} files are made in one directory and listed, each once", all)
+    for turn in 0..2 {
+        for k in 0..MANY {
+            if k % 2 == turn {
+                let st = path_op(&ns, &Request.unlink(0), "/d/n", k)
+                if st != OK { return failed("a file removed", st) }
+            }
+        }
+        let left = listed(&ns)
+        if left != (1 - turn) * (MANY / 2) { return failed("the names left", left) }
+    }
+    let gone = path_op(&ns, &Request.unlink(AT_REMOVEDIR), "/d", -1)
+    if gone != OK { return failed("rmdir", gone) }
+    print("SOS tmpfsroom: and removed, half at a time, and the directory after them")
+    OK
+}
+
+/// Fills the file system with files `/fK`: how many there are.
+func fill(ns: &PipeInlet) -> Int {
+    var files = 0
+    while {
+        guard let f = open(&ns, "/f", files, O_CREAT | O_RDWR) else { return -1 }
+        files = files + 1
+        var at = 0
+        while at < FILE_BYTES {
+            let n = write(&f, at, PIECE)
+            if n == -ENOSPC { return files }
+            if n <= 0 { return -1 }
+            at = at + n
+        }
+    }
+}
+
+func full(ns: &PipeInlet) -> Int {
+    let files = fill(&ns)
+    if files < 2 { return failed("files filled", files) }
+    let left = statfs(&ns).blocks_free
+    if left != 0 { return failed("blocks left", left as Int) }
+    guard let last = open(&ns, "/last", -1, O_CREAT | O_RDWR) else { return failed("a file more", 0) }
+    let refused = write(&last, 0, 1)
+    if refused != -ENOSPC { return failed("a byte more", refused) }
+    print("SOS tmpfsroom: with every block written, one byte more is ENOSPC")
+    let st = path_op(&ns, &Request.unlink(0), "/f", 0)
+    if st != OK { return failed("a file removed", st) }
+    let back = statfs(&ns).blocks_free as Int
+    if back * 4096 != FILE_BYTES { return failed("blocks given back", back) }
+    let went = write(&last, 0, PIECE)
+    if went != PIECE { return failed("a write into them", went) }
+    print("SOS tmpfsroom: a file is removed, and then a write goes through")
+    OK
+}
+
+func main() -> Int {
+    var set = sosmain.take_boot_set()
+    guard var rec = set.take(TAG_NS) else { return failed("no namespace", 0) }
+    guard let ns = rec.take_inlet() else { return failed("no namespace", 0) }
+    let empty = statfs(&ns)
+    print("SOS tmpfsroom: statfs: {} blocks of {} bytes, the pool's length, and {} files", empty.blocks,
+          empty.block_size, empty.files)
+    let files = a_thousand_files(&ns)
+    if files != OK { return files }
+    if statfs(&ns) != empty { return failed("what the files took", statfs(&ns).blocks_free as Int) }
+    full(&ns)
+}

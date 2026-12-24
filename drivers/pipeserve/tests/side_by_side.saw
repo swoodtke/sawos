@@ -1,0 +1,43 @@
+// Pipes in use at one time keep their bytes apart: each is filled to its last
+// byte with its own, and each is then read back whole.
+
+import nscore.areas.{Source}
+import nscore.fake.{Lent, Net}
+import nsproto.{NsErr, Request}
+import pipeserve.core.{PipeCore}
+import pipeserve.harness.{Ends, check, count_of, make_pipe, send_read, serve, store_of}
+import pipeserve.ring.{RING_BYTES}
+
+static PIPES: Int = 3
+static PIECE: Int = 4096
+
+func main() {
+    var net = Net.new()
+    var store = store_of(PIPES)
+    var core = try! PipeCore.new(RING_BYTES, PIPES, 4)
+    var ends = Vector<Ends>()
+    for p in 0..PIPES {
+        try! ends.push(make_pipe(&var net, &var core, &var store, (p + 1) as UInt32, 0))
+    }
+    // In turns, so that each write lands beside the others' and not after them.
+    for _k in 0..RING_BYTES / PIECE {
+        for p in 0..PIPES {
+            let e = net.call(0, Source.Desc(ends[p].write), &Request.write(PIECE as UInt32), 9,
+                             Lent.filled(PIECE, (0x41 + p) as UInt8), Lent.absent())
+            serve(&var net, 0, &var core, &var store)
+            check(net.status(e) == NsErr.Ok && count_of(&net, e) == PIECE, "a piece of pipe {p}")
+            net.release(e)
+        }
+    }
+    for _k in 0..RING_BYTES / PIECE {
+        for p in 0..PIPES {
+            let e = send_read(&var net, ends[p].read, 9, PIECE)
+            serve(&var net, 0, &var core, &var store)
+            check(count_of(&net, e) == PIECE, "a piece of pipe {p} back")
+            var own = true
+            for i in 0..PIECE { if net.byte(e, 0, i) != (0x41 + p) as UInt8 { own = false } }
+            check(own, "pipe {p} answers its own bytes")
+            net.release(e)
+        }
+    }
+}

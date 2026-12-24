@@ -102,9 +102,10 @@ What each file server holds:
   with the description's `[archive]` entries, and a pool. An executable is
   answered as a `Memory` holding its image, which is what a process is made
   from.
-- **tmpfs** has a pool for the same purpose and a clock for its timestamps. Its
-  files are in fixed tables of its own memory, whose bounds are the constants of
-  `drivers/tmpfs`.
+- **tmpfs** has a pool for the same purpose, one for its files, and a clock for
+  its timestamps. The length of the files' pool is what `/tmp` holds: a file or
+  directory for each 16 KiB, two names for each of those, and the bytes in what
+  the tables of both leave. `statfs` counts the pool whole.
 - **devfs** has the right to draw random numbers, for `urandom`. `console` and
   `tty` are names for the first terminal, which it forwards to `ttyd`.
 
@@ -132,7 +133,9 @@ The tables are as long as the server's quota rows in the image make them:
 `pipes` for descriptions, and `attachments` for those and the held requests
 (`drivers/nsport/src/rows.saw`). A longer table needs a longer `handles` row and
 a larger `arena` too, and a server whose rows are too short to serve with says
-which one at its start and ends.
+which one at its start and ends. A pipe is two of `piped`'s `pipes` row, and its
+bytes are in the pool `rings`, which has 64 KiB for each; a pool too short is
+named in the same way.
 
 ### The terminal and the console
 

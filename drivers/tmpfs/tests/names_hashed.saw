@@ -1,0 +1,159 @@
+// Names are found by the hash of their directory and themselves. Names that
+// fall on one chain are told apart, whichever is made, removed or renamed, and
+// a listing gives a name its place for as long as the directory has it,
+// whatever comes and goes while the listing runs.
+
+import nscore.harness.{check}
+import nscore.path.{Path}
+import nsproto.{NsErr, Request}
+import tmpfs.harness.{Rig, TEST_SPACE}
+import tmpfs.tree.{SPACE_MIN, TmpTree, name_hash}
+
+func main() {
+    one_chain()
+    one_hash()
+    renamed_over()
+    in_two_directories()
+    every_name()
+    a_listing_runs()
+}
+
+/// The first `want` names `/nK` of the root that fall on the chain of the
+/// first.
+func colliding(tree: &TmpTree, want: Int) -> Vector<String> {
+    var out = Vector<String>()
+    var first: UInt32 = 0
+    var k = 0
+    while out.len() < want {
+        let name = "/n{k}"
+        let p = Path.of(name)
+        let chain = name_hash(0, &p, 1, name.len() - 1) % (tree.names_len() as UInt32)
+        if k == 0 { first = chain }
+        if chain == first { try! out.push(name) }
+        k = k + 1
+    }
+    move out
+}
+
+/// Five names of one chain, removed from its middle, its head and its end.
+func one_chain() {
+    var r = Rig.new(TEST_SPACE)
+    let names = colliding(&r.tree, 5)
+    var inos = Vector<UInt64>()
+    for i in 0..5 { try! inos.push(r.make(names[i])) }
+    for i in 0..5 {
+        check(r.ino(names[i]) == inos[i], "each of five names of one chain is its own file")
+    }
+    var gone: [Bool; 5] = [false; 5]
+    let order: [Int; 5] = [2, 4, 0, 3, 1]
+    for k in 0..5 {
+        let i = order[k]
+        check(r.unlink(names[i]) == NsErr.Ok, "{names[i]} is removed")
+        gone[i] = true
+        for j in 0..5 {
+            check(r.there(names[j]) == not gone[j], "with {names[i]} gone, {names[j]} is as it was")
+        }
+    }
+    check(r.tree.names_free() == r.tree.names_len(), "every entry is free again")
+}
+
+/// Two names of one length whose hashes are the same number: the bytes tell
+/// them apart.
+func one_hash() {
+    var r = Rig.new(TEST_SPACE)
+    let a = "/ltzx"
+    let b = "/23ad"
+    check(name_hash(0, &Path.of(a), 1, 4) == name_hash(0, &Path.of(b), 1, 4), "two names of one hash")
+    let x = r.make(a)
+    check(not r.there(b), "one is there and the other is not")
+    let y = r.make(b)
+    check(x != y && r.ino(a) == x && r.ino(b) == y, "each is its own file")
+    check(r.unlink(b) == NsErr.Ok, "one is removed")
+    check(r.ino(a) == x, "and the other is there")
+}
+
+/// A rename over a name of the same chain, and one to a name of another.
+func renamed_over() {
+    var r = Rig.new(TEST_SPACE)
+    let names = colliding(&r.tree, 3)
+    let a = r.make(names[0])
+    let _b = r.make(names[1])
+    let c = r.make(names[2])
+    let free = r.tree.names_free()
+    check(r.rename(names[0], names[1]) == NsErr.Ok, "a rename over a name of its chain")
+    check(not r.there(names[0]), "the old name is gone")
+    check(r.ino(names[1]) == a, "the new one is the file moved")
+    check(r.ino(names[2]) == c, "the third is untouched")
+    check(r.tree.names_free() == free + 1 && r.tree.inodes_free() == r.tree.inodes_len() - 2,
+          "and the file that was there is freed")
+    check(r.rename(names[2], "/else") == NsErr.Ok, "a rename to another chain")
+    check(r.ino("/else") == c, "is found there")
+    check(not r.there(names[2]), "and not where it was")
+    check(r.ino(names[1]) == a, "whose chain is whole")
+}
+
+/// One name in two directories is two names, and a directory's own counts say
+/// when it is empty and how many directories it holds.
+func in_two_directories() {
+    var r = Rig.new(TEST_SPACE)
+    check(r.mkdir("/d0") == NsErr.Ok, "a directory")
+    check(r.mkdir("/d1") == NsErr.Ok, "and another")
+    let x = r.make("/d0/same")
+    let y = r.make("/d1/same")
+    check(x != y && r.ino("/d0/same") == x, "one name in two directories is two files")
+    check(r.mkdir("/d0/sub") == NsErr.Ok, "a directory in one")
+    check(r.links("/d0") == 3, "which counts it")
+    check(r.links("/") == 4, "and the root its two")
+    check(r.rename("/d0/sub", "/d1/sub") == NsErr.Ok, "a directory moves")
+    check(r.links("/d0") == 2, "and is not counted where it was")
+    check(r.links("/d1") == 3, "but where it is")
+    check(r.rmdir("/d0") == NsErr.ENOTEMPTY, "a directory with a name in it is not removed")
+    check(r.unlink("/d0/same") == NsErr.Ok, "its last name goes")
+    check(r.rmdir("/d0") == NsErr.Ok, "and then it can")
+    check(r.links("/") == 3, "which its parent counts")
+}
+
+/// The shortest tree there is, every entry of it used, given back and used
+/// again.
+func every_name() {
+    var r = Rig.new(SPACE_MIN)
+    let most = r.tree.names_len()
+    check(r.tree.inodes_len() == 2 && most == 4, "two files and four names")
+    for _round in 0..3 {
+        r.make("/k0")
+        for i in 1..most { check(r.link("/k0", "/k{i}") == NsErr.Ok, "one name more") }
+        check(r.link("/k0", "/more") == NsErr.ENOSPC, "a name with no entry left is ENOSPC")
+        for i in 0..most { check(r.unlink("/k{i}") == NsErr.Ok, "each is removed") }
+        check(r.tree.names_free() == most && r.tree.inodes_free() == 2, "and the tree is empty")
+    }
+}
+
+/// A listing in pieces, with names made, removed and renamed between them:
+/// every name that is there throughout comes once.
+func a_listing_runs() {
+    var r = Rig.new(TEST_SPACE)
+    for i in 0..8 { r.make("/f{i}") }
+    let d = r.open("/", 0)
+    let (all, _) = r.list(d, 0, 200)
+    check(all == "f0 f1 f2 f3 f4 f5 f6 f7 ", "a directory lists in the order its names were made")
+    let (one, c1) = r.list(d, 0, 8)
+    check(one == "f0 f1 ", "the first piece")
+    // One that was listed and one that was not are removed, and another takes a
+    // name on another chain.
+    r.unlink("/f0")
+    r.unlink("/f3")
+    r.rename("/f4", "/moved")
+    let (two, c2) = r.list(d, c1, 4)
+    check(two == "f2 ", "the second piece")
+    // A new name takes the lowest entry free, which this listing has passed.
+    r.make("/new")
+    let (three, c3) = r.list(d, c2, 11)
+    check(three == "moved f5 ", "what is gone is left out, and what changed comes as it is now")
+    r.rename("/f1", "/f6")
+    let (four, c4) = r.list(d, c3, 200)
+    check(four == "f7 ", "a name listed, and then renamed over one that was not, does not come again")
+    let (none, _) = r.list(d, c4, 200)
+    check(none == "", "and the listing ends")
+    let (again, _) = r.list(d, 0, 200)
+    check(again == "new f6 f2 moved f5 f7 ", "the next one is as the entries lie")
+}

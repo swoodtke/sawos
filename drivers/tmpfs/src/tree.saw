@@ -3,22 +3,38 @@
 //!
 //! A file is named by a `FileId`: 0 is the root directory, and `k` the inode
 //! in slot `k - 1`. A directory entry is a slot of its own table, found by
-//! the id of its directory and its name.
+//! the id of its directory and its name: the entries whose names hash alike
+//! are a chain, and `heads` says where each begins.
+//!
+//! The tables and the blocks lie in the tree's `Space`, whose bytes are
+//! whatever they were. An entry is written whole when it is taken and read
+//! only while it is.
 
-import nscore.copy.{copy_bytes}
+import nscore.copy.{copy_bytes, zero_bytes}
 import nscore.path.{Path}
+import nscore.space.{Space, SpaceError, Table}
 import nscore.tree.{Buf, DirChunk, FileId, Found, ImageId, NsTree, Opening}
 import nsproto.{FileKind, Frame, NAME_MAX, NsErr, NsOp, NsStat, NsStatfs, Reply,
                 Request}
+import tmpfs.places.{Places}
 
-public static MAX_INODES: Int = 128
-public static MAX_DIRENTS: Int = 256
+/// The space a tree has one inode for, and how many names it has for each.
+public static FILE_SPAN: Int = 1 << 14
+public static FILE_NAMES: Int = 2
+
+/// The shortest space a tree fits in, and the longest: a file's block numbers
+/// and a chain's entries are 16 bits, which hold every one of a space this
+/// long.
+public static SPACE_MIN: Int = 2 * FILE_SPAN
+public static SPACE_MAX: Int = 1 << 28
+
 public static BLOCK_BYTES: Int = 4096
-public static BLOCKS: Int = 256
 public static MAX_FILE: Int = BLOCK_BYTES * NODE_BLOCKS
 
 public static NODE_BLOCKS: Int = 256
-static STORE_BYTES: Int = BLOCK_BYTES * BLOCKS
+
+static_assert(SPACE_MAX / BLOCK_BYTES <= 1 << 16, "a block of the longest space has a number")
+static_assert(SPACE_MAX / FILE_SPAN * FILE_NAMES < 1 << 16, "and so has a name")
 
 static O_CREAT: UInt32 = 0x40
 static O_EXCL: UInt32 = 0x80
@@ -37,7 +53,6 @@ static UTIME_NOW: UInt64 = 0x3FFF_FFFF
 static UTIME_OMIT: UInt64 = 0x3FFF_FFFE
 
 public struct Inode {
-    used: Bool,
     kind: FileKind,
     /// The permission bits.
     mode: UInt32,
@@ -49,33 +64,42 @@ public struct Inode {
     /// A directory's parent, which a rename checks a directory is not moved
     /// below itself with.
     parent: Int,
+    /// How many names a directory holds, and how many of them are
+    /// directories.
+    names: Int,
+    dirs: Int,
     atime_sec: UInt64,
     atime_nsec: UInt32,
     mtime_sec: UInt64,
     mtime_nsec: UInt32,
     ctime_sec: UInt64,
     ctime_nsec: UInt32,
-    /// The file's blocks: block `k` of the file is the pool's block
-    /// `map[k] - 1`, and 0 is a hole.
-    map: [UInt16; NODE_BLOCKS],
 }
 
 public struct Dirent {
-    used: Bool,
     /// The id of the directory the name is in.
     dir: Int,
     /// The id of what it names.
     ino: Int,
+    /// The next entry of its chain and one more, or 0.
+    next: Int,
+    hash: UInt32,
     name_len: Int,
     name: [UInt8; NAME_MAX],
 }
 
 public struct TmpTree {
-    inodes: [Inode; MAX_INODES],
-    dirents: [Dirent; MAX_DIRENTS],
-    block_used: [Bool; BLOCKS],
-    blocks_used: Int,
-    store: [UInt8; STORE_BYTES],
+    space: Space,
+    files: Places,
+    inodes: Table<Inode>,
+    /// `NODE_BLOCKS` for each inode, which `block_of` reads.
+    maps: Table<UInt16>,
+    names: Places,
+    dirents: Table<Dirent>,
+    /// The first entry of each chain and one more, or 0.
+    heads: Table<UInt16>,
+    blocks: Places,
+    store: Table<UInt8>,
     /// The last generation given out.
     gens: UInt64,
     /// The inode the last change freed, or 0: `take_freed` hands it out.
@@ -83,35 +107,87 @@ public struct TmpTree {
     /// The time the next change stamps.
     now_sec: UInt64,
     now_nsec: UInt32,
-    /// The root directory's own times, mode and generation.
+    /// The root directory's own times, mode and counts of names.
     root_mode: UInt32,
     root_mtime_sec: UInt64,
     root_mtime_nsec: UInt32,
     root_ctime_sec: UInt64,
     root_ctime_nsec: UInt32,
+    root_names: Int,
+    root_dirs: Int,
 }
 
-/// An empty tree: a root directory of mode 0755 and nothing in it. A process
-/// starts its static from this, which a program can do without building the
-/// value on its stack.
-public static EMPTY: TmpTree = TmpTree(
-    inodes: [Inode(used: false, kind: FileKind.Regular, mode: 0, nlink: 0, size: 0, gen: 0,
-                   opens: 0, parent: 0, atime_sec: 0, atime_nsec: 0, mtime_sec: 0, mtime_nsec: 0,
-                   ctime_sec: 0, ctime_nsec: 0, map: [0; NODE_BLOCKS]); MAX_INODES],
-    dirents: [Dirent(used: false, dir: 0, ino: 0, name_len: 0, name: [0; NAME_MAX]); MAX_DIRENTS],
-    block_used: [false; BLOCKS], blocks_used: 0, store: [0; STORE_BYTES], gens: 0, freed: 0,
-    now_sec: 0,
-    now_nsec: 0, root_mode: 0x1ED, root_mtime_sec: 0, root_mtime_nsec: 0, root_ctime_sec: 0,
-    root_ctime_nsec: 0)
+extension TmpTree: NoCopy {}
 
-/// Zeroes `into`.
-func zero(into: &var [UInt8]) {
-    for i in 0..into.len() { into[i] = 0 }
+/// The hash of the name that is the `n` bytes of `p` from `from`, in directory
+/// `dir`: FNV-1a of the directory's id and the name.
+public func name_hash(dir: Int, p: &Path, from: Int, n: Int) -> UInt32 {
+    var h: UInt32 = 0x811C_9DC5
+    for k in 0..4 { h = (h ^ (((dir >> (8 * k)) & 0xFF) as UInt32)) &* 0x0100_0193 }
+    for j in 0..n { h = (h ^ (p.bytes[from + j] as UInt32)) &* 0x0100_0193 }
+    h
+}
+
+func same_bytes(a: &[UInt8], b: &[UInt8]) -> Bool {
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Lays tables out in a space, one after another.
+struct Layout {
+    at: Int,
+}
+
+extension Layout {
+    /// Where a table of `count` values of `size` bytes goes, which any value
+    /// may begin at when the first does.
+    func next(&var self, count: Int, size: Int) -> Int {
+        let at = self.at
+        self.at = at + (count * size + 15) / 16 * 16
+        at
+    }
 }
 
 extension TmpTree {
-    /// An empty tree.
-    public static func new() -> TmpTree { EMPTY }
+    /// An empty tree in `space`, which the image calls `pool`: a root directory
+    /// of mode 0755 and nothing in it.
+    public static func new(space: Space, pool: String) unsafe -> Result<TmpTree, SpaceError> {
+        let len = space.len()
+        if len < SPACE_MIN { return SpaceError.Short(pool, len, SPACE_MIN) }
+        if len > SPACE_MAX { return SpaceError.Long(pool, len, SPACE_MAX) }
+        let files = len / FILE_SPAN
+        let names = files * FILE_NAMES
+        // The map of the blocks has a byte for each that the space would have
+        // with no table in it.
+        let most = len / BLOCK_BYTES
+        var layout = Layout(at: space.aligned())
+        let inodes_at = layout.next(files, sizeof<Inode>())
+        let maps_at = layout.next(files * NODE_BLOCKS, sizeof<UInt16>())
+        let dirents_at = layout.next(names, sizeof<Dirent>())
+        let heads_at = layout.next(names, sizeof<UInt16>())
+        let files_at = layout.next(files, 1)
+        let names_at = layout.next(names, 1)
+        let blocks_at = layout.next(most, 1)
+        let store_at = layout.at
+        let blocks = (len - store_at) / BLOCK_BYTES
+        var heads = Table<UInt16>.over(space.pointer(heads_at) as UnsafePointer<UInt16>, names)
+        for h in 0..names { heads[h] = 0 }
+        return TmpTree(
+            files: Places.new(Table<UInt8>.over(space.pointer(files_at), files)),
+            inodes: Table<Inode>.over(space.pointer(inodes_at) as UnsafePointer<Inode>, files),
+            maps: Table<UInt16>.over(space.pointer(maps_at) as UnsafePointer<UInt16>,
+                                     files * NODE_BLOCKS),
+            names: Places.new(Table<UInt8>.over(space.pointer(names_at), names)),
+            dirents: Table<Dirent>.over(space.pointer(dirents_at) as UnsafePointer<Dirent>, names),
+            heads: move heads,
+            blocks: Places.new(Table<UInt8>.over(space.pointer(blocks_at), blocks)),
+            store: Table<UInt8>.over(space.pointer(store_at), blocks * BLOCK_BYTES),
+            space: move space, gens: 0, freed: 0, now_sec: 0, now_nsec: 0, root_mode: 0x1ED,
+            root_mtime_sec: 0, root_mtime_nsec: 0, root_ctime_sec: 0, root_ctime_nsec: 0,
+            root_names: 0, root_dirs: 0)
+    }
 
     /// Sets the time the changes that follow are stamped with.
     public func set_now(&var self, sec: UInt64, nsec: UInt32) {
@@ -119,29 +195,20 @@ extension TmpTree {
         self.now_nsec = nsec
     }
 
-    /// How many blocks are free, and how many inodes.
-    public func blocks_free(&self) -> Int { BLOCKS - self.blocks_used }
+    /// How many blocks of the space a file may take, and how many are free.
+    public func blocks_len(&self) -> Int { self.blocks.len() }
 
-    public func inodes_free(&self) -> Int {
-        var n = 0
-        var i = 0
-        while i < MAX_INODES {
-            if not self.inodes[i].used { n = n + 1 }
-            i = i + 1
-        }
-        n
-    }
+    public func blocks_free(&self) -> Int { self.blocks.free() }
 
-    /// How many directory entries are free.
-    public func names_free(&self) -> Int {
-        var n = 0
-        var e = 0
-        while e < MAX_DIRENTS {
-            if not self.dirents[e].used { n = n + 1 }
-            e = e + 1
-        }
-        n
-    }
+    /// How many files and directories there may be, and how many more.
+    public func inodes_len(&self) -> Int { self.files.len() }
+
+    public func inodes_free(&self) -> Int { self.files.free() }
+
+    /// How many names there may be, and how many more.
+    public func names_len(&self) -> Int { self.names.len() }
+
+    public func names_free(&self) -> Int { self.names.free() }
 
     /// The generation of a file, or 0 for the root and a free slot.
     public func gen_of(&self, file: FileId) -> UInt64 {
@@ -151,7 +218,7 @@ extension TmpTree {
 
     /// Whether the inode `file` names is in use.
     public func live(&self, file: FileId) -> Bool {
-        file.id == 0 || self.inodes[file.id as Int - 1].used
+        file.id == 0 || self.files.has(file.id as Int - 1)
     }
 
     /// The link count of a file.
@@ -207,21 +274,25 @@ extension TmpTree {
         id == 0 || self.inodes[id - 1].kind == FileKind.Directory
     }
 
+    /// The chain a name of hash `hash` is on.
+    func chain_of(&self, hash: UInt32) -> Int { ((hash as UInt) % (self.heads.len() as UInt)) as Int }
+
     /// The entry naming `name` (`n` bytes of `p` from `from`) in directory
     /// `dir`, or -1.
     func find(&self, dir: Int, p: &Path, from: Int, n: Int) -> Int {
-        var e = 0
-        while e < MAX_DIRENTS {
-            if self.dirents[e].used && self.dirents[e].dir == dir && self.dirents[e].name_len == n {
-                var same = true
-                var j = 0
-                while j < n {
-                    if self.dirents[e].name[j] != p.bytes[from + j] { same = false }
-                    j = j + 1
+        let hash = name_hash(dir, &p, from, n)
+        var e = (self.heads[self.chain_of(hash)] as Int) - 1
+        while e >= 0 {
+            // The entry is read in place: taking a field out of `dirents[e]` by
+            // value would copy the name first.
+            let next = borrow let d = self.dirents[e] {
+                if d.hash == hash && d.dir == dir && d.name_len == n &&
+                   same_bytes(&d.name[0..n], &p.bytes[from..from + n]) {
+                    return e
                 }
-                if same { return e }
+                d.next
             }
-            e = e + 1
+            e = next - 1
         }
         -1
     }
@@ -250,91 +321,95 @@ extension TmpTree {
         return dir
     }
 
-    /// Whether directory `id` holds no entry.
-    func empty_dir(&self, id: Int) -> Bool {
-        var e = 0
-        while e < MAX_DIRENTS {
-            if self.dirents[e].used && self.dirents[e].dir == id { return false }
-            e = e + 1
-        }
-        true
+    /// How many names directory `id` holds, and how many of them are
+    /// directories.
+    func names_in(&self, id: Int) -> Int {
+        if id == 0 { self.root_names } else { self.inodes[id - 1].names }
     }
 
-    /// How many directories directory `id` holds.
     func subdirs(&self, id: Int) -> UInt32 {
-        var n: UInt32 = 0
-        var e = 0
-        while e < MAX_DIRENTS {
-            if self.dirents[e].used && self.dirents[e].dir == id && self.is_dir(self.dirents[e].ino) {
-                n = n + 1
-            }
-            e = e + 1
+        (if id == 0 { self.root_dirs } else { self.inodes[id - 1].dirs }) as UInt32
+    }
+
+    /// Counts a name of inode `ino` into directory `dir` (`by` 1), or out of
+    /// it (-1).
+    func count_name(&var self, dir: Int, ino: Int, by: Int) {
+        let dirs = if self.is_dir(ino) { by } else { 0 }
+        if dir == 0 {
+            self.root_names = self.root_names + by
+            self.root_dirs = self.root_dirs + dirs
+        } else {
+            self.inodes[dir - 1].names = self.inodes[dir - 1].names + by
+            self.inodes[dir - 1].dirs = self.inodes[dir - 1].dirs + dirs
         }
-        n
     }
 
     // Making and freeing.
-
-    /// A free inode, or -1.
-    func free_inode_slot(&self) -> Int {
-        var i = 0
-        while i < MAX_INODES {
-            if not self.inodes[i].used { return i }
-            i = i + 1
-        }
-        -1
-    }
-
-    /// A free directory entry, or -1.
-    func free_entry(&self) -> Int {
-        var e = 0
-        while e < MAX_DIRENTS {
-            if not self.dirents[e].used { return e }
-            e = e + 1
-        }
-        -1
-    }
 
     /// Makes the inode in `slot`, of `kind` and `mode`, named by `entry`: `n`
     /// bytes of `p` from `from` in `dir`. Both are free. Its id.
     func create(&var self, slot: Int, entry: Int, dir: Int, p: &Path, from: Int, n: Int,
                 kind: FileKind, mode: UInt32) -> Int {
-        self.inodes[slot].used = true
-        self.inodes[slot].kind = kind
-        self.inodes[slot].mode = mode & PERM_MASK
-        self.inodes[slot].nlink = 1
-        self.inodes[slot].size = 0
-        self.inodes[slot].opens = 0
-        self.inodes[slot].parent = dir
-        self.inodes[slot].atime_sec = self.now_sec
-        self.inodes[slot].atime_nsec = self.now_nsec
-        self.inodes[slot].mtime_sec = self.now_sec
-        self.inodes[slot].mtime_nsec = self.now_nsec
-        self.inodes[slot].ctime_sec = self.now_sec
-        self.inodes[slot].ctime_nsec = self.now_nsec
+        self.files.take(slot)
+        self.inodes[slot] = Inode(kind: kind, mode: mode & PERM_MASK, nlink: 1, size: 0, gen: 0,
+                                  opens: 0, parent: dir, names: 0, dirs: 0,
+                                  atime_sec: self.now_sec, atime_nsec: self.now_nsec,
+                                  mtime_sec: self.now_sec, mtime_nsec: self.now_nsec,
+                                  ctime_sec: self.now_sec, ctime_nsec: self.now_nsec)
+        for k in 0..NODE_BLOCKS { self.maps[slot * NODE_BLOCKS + k] = 0 }
         self.bump(slot + 1)
         self.name_entry(entry, dir, slot + 1, &p, from, n)
         self.stamp(dir, false, true, true)
         slot + 1
     }
 
+    /// Takes entry `e`, which is free, for the name of inode `ino` that is `n`
+    /// bytes of `p` from `from` in `dir`.
     func name_entry(&var self, e: Int, dir: Int, ino: Int, p: &Path, from: Int, n: Int) {
-        self.dirents[e].used = true
+        self.names.take(e)
+        self.enter(e, dir, ino, &p, from, n)
+    }
+
+    /// Writes the name into entry `e`, which is on no chain, and puts it at the
+    /// head of its own.
+    func enter(&var self, e: Int, dir: Int, ino: Int, p: &Path, from: Int, n: Int) {
+        let hash = name_hash(dir, &p, from, n)
+        let chain = self.chain_of(hash)
         self.dirents[e].dir = dir
         self.dirents[e].ino = ino
+        self.dirents[e].next = self.heads[chain] as Int
+        self.dirents[e].hash = hash
         self.dirents[e].name_len = n
-        var j = 0
-        while j < n {
-            self.dirents[e].name[j] = p.bytes[from + j]
-            j = j + 1
+        copy_bytes(&var self.dirents[e].name[0..n], &p.bytes[from..from + n])
+        self.heads[chain] = (e + 1) as UInt16
+        self.count_name(dir, ino, 1)
+    }
+
+    /// Takes entry `e` off its chain and out of its directory's counts. What it
+    /// names is there still.
+    func leave(&var self, e: Int) {
+        let chain = self.chain_of(self.dirents[e].hash)
+        let next = self.dirents[e].next
+        var at = (self.heads[chain] as Int) - 1
+        if at == e {
+            self.heads[chain] = next as UInt16
+        } else {
+            while self.dirents[at].next - 1 != e { at = self.dirents[at].next - 1 }
+            self.dirents[at].next = next
         }
+        self.count_name(self.dirents[e].dir, self.dirents[e].ino, -1)
+    }
+
+    /// Frees entry `e`.
+    func unname(&var self, e: Int) {
+        self.leave(e)
+        self.names.give(e)
     }
 
     /// Frees an inode and its blocks.
     func free_inode(&var self, id: Int) {
         self.drop_blocks(id, 0)
-        self.inodes[id - 1].used = false
-        self.inodes[id - 1].size = 0
+        self.files.give(id - 1)
         self.freed = id
     }
 
@@ -348,38 +423,37 @@ extension TmpTree {
         }
     }
 
+    /// Block `k` of the file of inode `i`: the space's block of that number
+    /// less one, or 0 for a hole.
+    func block_of(&self, i: Int, k: Int) -> Int { self.maps[i * NODE_BLOCKS + k] as Int }
+
     /// Frees file `id`'s blocks from block index `from` on.
     func drop_blocks(&var self, id: Int, from: Int) {
         var k = from
         while k < NODE_BLOCKS {
-            let b = self.inodes[id - 1].map[k] as Int
+            let b = self.block_of(id - 1, k)
             if b != 0 {
-                self.block_used[b - 1] = false
-                self.blocks_used = self.blocks_used - 1
-                self.inodes[id - 1].map[k] = 0
+                self.blocks.give(b - 1)
+                self.maps[(id - 1) * NODE_BLOCKS + k] = 0
             }
             k = k + 1
         }
     }
 
-    /// A free block, zeroed and taken, or -1.
+    /// A free block, zeroed and taken, or -1. What an earlier file left in it
+    /// ends here: a write fills only its own bytes of the block, and the file's
+    /// size may pass the rest.
     func take_block(&var self) -> Int {
-        var b = 0
-        while b < BLOCKS {
-            if not self.block_used[b] {
-                self.block_used[b] = true
-                self.blocks_used = self.blocks_used + 1
-                let at = b * BLOCK_BYTES
-                zero(&var self.store[at..at + BLOCK_BYTES])
-                return b
-            }
-            b = b + 1
-        }
-        -1
+        let b = self.blocks.first()
+        if b < 0 { return -1 }
+        self.blocks.take(b)
+        let at = b * BLOCK_BYTES
+        zero_bytes(&var self.store[at..at + BLOCK_BYTES])
+        b
     }
 
     /// Sets file `id`'s size to `len`, freeing what lies past it and zeroing
-    /// the rest of the last block.
+    /// the rest of the last block, which a longer size would show again.
     func resize(&var self, id: Int, len: Int) {
         let size = self.inodes[id - 1].size
         if len < size {
@@ -387,10 +461,10 @@ extension TmpTree {
             self.drop_blocks(id, keep)
             let tail = len % BLOCK_BYTES
             if tail != 0 {
-                let b = self.inodes[id - 1].map[len / BLOCK_BYTES] as Int
+                let b = self.block_of(id - 1, len / BLOCK_BYTES)
                 if b != 0 {
                     let at = (b - 1) * BLOCK_BYTES
-                    zero(&var self.store[at + tail..at + BLOCK_BYTES])
+                    zero_bytes(&var self.store[at + tail..at + BLOCK_BYTES])
                 }
             }
         }
@@ -416,8 +490,8 @@ extension TmpTree {
         let e = self.find(dir, &p, from, n)
         if e < 0 {
             if (flags & O_CREAT) == 0 { return NsErr.ENOENT }
-            let slot = self.free_inode_slot()
-            let entry = self.free_entry()
+            let slot = self.files.first()
+            let entry = self.names.first()
             if slot < 0 || entry < 0 { return NsErr.ENOSPC }
             let made = Found(file: FileId(id: (slot + 1) as UInt64), kind: FileKind.Regular,
                              size: 0)
@@ -455,7 +529,7 @@ extension TmpTree {
         } else {
             var k = 0
             while k < NODE_BLOCKS {
-                if self.inodes[i].map[k] != 0 { blocks = blocks + 8 }
+                if self.block_of(i, k) != 0 { blocks = blocks + 8 }
                 k = k + 1
             }
         }
@@ -473,8 +547,8 @@ extension TmpTree {
         let dir = try self.parent_of(&a) catch { return error }
         let s = a.component(a.count() - 1)
         if self.find(dir, &a, s.start, s.len) >= 0 { return NsErr.EEXIST }
-        let slot = self.free_inode_slot()
-        let entry = self.free_entry()
+        let slot = self.files.first()
+        let entry = self.names.first()
         if slot < 0 || entry < 0 { return NsErr.ENOSPC }
         self.create(slot, entry, dir, &a, s.start, s.len, FileKind.Directory, mode)
         return
@@ -489,11 +563,11 @@ extension TmpTree {
         let id = self.dirents[e].ino
         if (flags & AT_REMOVEDIR) != 0 {
             if not self.is_dir(id) { return NsErr.ENOTDIR }
-            if not self.empty_dir(id) { return NsErr.ENOTEMPTY }
+            if self.names_in(id) != 0 { return NsErr.ENOTEMPTY }
         } else if self.is_dir(id) {
             return NsErr.EISDIR
         }
-        self.dirents[e].used = false
+        self.unname(e)
         self.stamp(dir, false, true, true)
         self.unlinked(id)
         return
@@ -560,7 +634,7 @@ extension TmpTree {
         let dir = try self.parent_of(&b) catch { return error }
         let s = b.component(b.count() - 1)
         if self.find(dir, &b, s.start, s.len) >= 0 { return NsErr.EEXIST }
-        let entry = self.free_entry()
+        let entry = self.names.first()
         if entry < 0 { return NsErr.ENOSPC }
         self.name_entry(entry, dir, id, &b, s.start, s.len)
         self.inodes[id - 1].nlink = self.inodes[id - 1].nlink + 1
@@ -596,17 +670,13 @@ extension TmpTree {
             let dst_dir = self.is_dir(did)
             if src_dir && not dst_dir { return NsErr.ENOTDIR }
             if not src_dir && dst_dir { return NsErr.EISDIR }
-            if dst_dir && not self.empty_dir(did) { return NsErr.ENOTEMPTY }
-            self.dirents[f].used = false
+            if dst_dir && self.names_in(did) != 0 { return NsErr.ENOTEMPTY }
+            self.unname(f)
             self.unlinked(did)
         }
-        self.dirents[e].dir = ddir
-        self.dirents[e].name_len = ds.len
-        var j = 0
-        while j < ds.len {
-            self.dirents[e].name[j] = b.bytes[ds.start + j]
-            j = j + 1
-        }
+        // The entry stays where it is, so a listing that runs meets it once.
+        self.leave(e)
+        self.enter(e, ddir, sid, &b, ds.start, ds.len)
         if src_dir { self.inodes[sid - 1].parent = ddir }
         self.stamp(sid, false, false, true)
         self.stamp(sdir, false, true, true)
@@ -666,9 +736,9 @@ extension TmpTree: NsTree {
             },
             case Statfs -> {
                 return Reply.statfs(&NsStatfs(block_size: BLOCK_BYTES as UInt64,
-                                              blocks: BLOCKS as UInt64,
-                                              blocks_free: (BLOCKS - self.blocks_used) as UInt64,
-                                              files: MAX_INODES as UInt64,
+                                              blocks: (self.space.len() / BLOCK_BYTES) as UInt64,
+                                              blocks_free: self.blocks_free() as UInt64,
+                                              files: self.inodes_len() as UInt64,
                                               files_free: self.inodes_free() as UInt64))
             },
             case Mkdir -> {
@@ -716,9 +786,9 @@ extension TmpTree: NsTree {
             let off = pos % BLOCK_BYTES
             var chunk = BLOCK_BYTES - off
             if chunk > n - done { chunk = n - done }
-            let b = self.inodes[i].map[pos / BLOCK_BYTES] as Int
+            let b = self.block_of(i, pos / BLOCK_BYTES)
             if b == 0 {
-                zero(&var into.bytes[done..done + chunk])
+                zero_bytes(&var into.bytes[done..done + chunk])
             } else {
                 let from = (b - 1) * BLOCK_BYTES + off
                 copy_bytes(&var into.bytes[done..done + chunk], &self.store[from..from + chunk])
@@ -744,13 +814,13 @@ extension TmpTree: NsTree {
             let pos = at + done
             let k = pos / BLOCK_BYTES
             let off = pos % BLOCK_BYTES
-            var b = self.inodes[i].map[k] as Int
+            var b = self.block_of(i, k)
             if b == 0 {
                 let nb = self.take_block()
                 if nb < 0 {
                     full = true
                 } else {
-                    self.inodes[i].map[k] = (nb + 1) as UInt16
+                    self.maps[i * NODE_BLOCKS + k] = (nb + 1) as UInt16
                     b = nb + 1
                 }
             }
@@ -780,14 +850,18 @@ extension TmpTree: NsTree {
         return self.stat_of(file.id as Int)
     }
 
+    /// The names in the order of their entries, and the cookie the entry a call
+    /// begins at. An entry keeps its place for as long as its name is in the
+    /// directory, whatever comes and goes beside it.
     func readdir(&self, file: FileId, cookie: UInt64, len: Int,
                  into: &var Buf) -> Result<DirChunk, NsErr> {
         let dir = file.id as Int
         var at = 0
         var e = 0
-        if cookie < (MAX_DIRENTS as UInt64) { e = cookie as Int } else { e = MAX_DIRENTS }
-        while e < MAX_DIRENTS {
-            if self.dirents[e].used && self.dirents[e].dir == dir {
+        let last = self.names.len()
+        if cookie < (last as UInt64) { e = cookie as Int } else { e = last }
+        while e < last {
+            if self.names.has(e) && self.dirents[e].dir == dir {
                 let nlen = self.dirents[e].name_len
                 if at + 2 + nlen > len {
                     // The entry waits for the next call, which must have room
@@ -797,16 +871,14 @@ extension TmpTree: NsTree {
                 }
                 into.bytes[at] = self.inodes[self.dirents[e].ino - 1].kind as UInt8
                 into.bytes[at + 1] = nlen as UInt8
-                var j = 0
-                while j < nlen {
-                    into.bytes[at + 2 + j] = self.dirents[e].name[j]
-                    j = j + 1
+                borrow let d = self.dirents[e] {
+                    copy_bytes(&var into.bytes[at + 2..at + 2 + nlen], &d.name[0..nlen])
                 }
                 at = at + 2 + nlen
             }
             e = e + 1
         }
-        return DirChunk(len: at, next: MAX_DIRENTS as UInt64)
+        return DirChunk(len: at, next: last as UInt64)
     }
 
     func other(&var self, req: &Request, file: FileId,
@@ -821,7 +893,7 @@ extension TmpTree: NsTree {
         if file.id == 0 { return }
         let i = file.id as Int - 1
         self.inodes[i].opens = 0
-        if self.inodes[i].used && self.inodes[i].nlink == 0 { self.free_inode(file.id as Int) }
+        if self.files.has(i) && self.inodes[i].nlink == 0 { self.free_inode(file.id as Int) }
     }
 
     func image(&var self, file: FileId, write_running: Bool) -> Result<ImageId, NsErr> {
@@ -841,6 +913,6 @@ extension TmpTree: NsTree {
 
     func gone(&self, file: FileId) -> Bool {
         if file.id == 0 { return false }
-        not self.inodes[file.id as Int - 1].used
+        not self.files.has(file.id as Int - 1)
     }
 }

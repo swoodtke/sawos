@@ -7,8 +7,9 @@ import nscore.areas.{Source}
 import nscore.fake.{Lent, Net}
 import nscore.port.{Ob}
 import nsproto.{NsErr, Reply, Request}
-import pipeserve.core.{MAX_HELD, PipeCore}
-import pipeserve.harness.{check, count_of, counting_is, make_pipe, send_read, send_write, serve}
+import pipeserve.core.{PipeCore}
+import pipeserve.harness.{check, count_of, counting_is, make_pipe, send_read, send_write, serve,
+                          store_of, test_core, test_store}
 import pipeserve.ring.{Store}
 
 func main() {
@@ -24,8 +25,8 @@ func main() {
 
 func held_then_written() {
     var net = Net.new()
-    var store = Store.new()
-    var core = PipeCore.new(8192)
+    var store = test_store()
+    var core = test_core(8192)
     let p = make_pipe(&var net, &var core, &var store, 7, 0)
     let r = send_read(&var net, p.read, 8, 100)
     serve(&var net, 0, &var core, &var store)
@@ -42,8 +43,8 @@ func held_then_written() {
 
 func first_come_first_served() {
     var net = Net.new()
-    var store = Store.new()
-    var core = PipeCore.new(8192)
+    var store = test_store()
+    var core = test_core(8192)
     let p = make_pipe(&var net, &var core, &var store, 7, 0)
     let r1 = send_read(&var net, p.read, 8, 10)
     let r2 = send_read(&var net, p.read, 9, 10)
@@ -61,8 +62,8 @@ func first_come_first_served() {
 
 func end_of_file_answers_every_read() {
     var net = Net.new()
-    var store = Store.new()
-    var core = PipeCore.new(8192)
+    var store = test_store()
+    var core = test_core(8192)
     let p = make_pipe(&var net, &var core, &var store, 7, 0)
     let r1 = send_read(&var net, p.read, 8, 10)
     let r2 = send_read(&var net, p.read, 9, 10)
@@ -89,8 +90,8 @@ func end_of_file_answers_every_read() {
 
 func abandoned_read_takes_nothing() {
     var net = Net.new()
-    var store = Store.new()
-    var core = PipeCore.new(8192)
+    var store = test_store()
+    var core = test_core(8192)
     let p = make_pipe(&var net, &var core, &var store, 7, 0)
     let r = send_read(&var net, p.read, 8, 10)
     serve(&var net, 0, &var core, &var store)
@@ -110,8 +111,8 @@ func abandoned_read_takes_nothing() {
 
 func closed_end_answers_nobody() {
     var net = Net.new()
-    var store = Store.new()
-    var core = PipeCore.new(8192)
+    var store = test_store()
+    var core = test_core(8192)
     let p = make_pipe(&var net, &var core, &var store, 7, 0)
     let r = send_read(&var net, p.read, 8, 10)
     serve(&var net, 0, &var core, &var store)
@@ -125,8 +126,8 @@ func closed_end_answers_nobody() {
 /// the core: the bytes arrive, the reply lands nowhere, and they stay.
 func inline_read_whose_claim_dropped() {
     var net = Net.new()
-    var store = Store.new()
-    var core = PipeCore.new(8192)
+    var store = test_store()
+    var core = test_core(8192)
     let p = make_pipe(&var net, &var core, &var store, 7, 0)
     let r = net.call(0, Source.Desc(p.read), &Request.read(10), 8, Lent.absent(),
                      Lent.absent())
@@ -147,30 +148,62 @@ func inline_read_whose_claim_dropped() {
 
 /// The table of held requests is full: a blocking read is answered EAGAIN
 /// rather than held, and the held ones stay.
+/// A client alone is held a quarter of the table, and the next request is
+/// refused; one that holds nothing is held its first two whatever the others
+/// have, while there is a place; and with none it is refused as well.
 func table_full() {
     var net = Net.new()
-    var store = Store.new()
-    var core = PipeCore.new(8192)
+    var store = store_of(1)
+    var core = try! PipeCore.new(8192, 1, 16)
     let p = make_pipe(&var net, &var core, &var store, 7, 0)
-    var i = 0
-    while i < MAX_HELD {
-        let r = send_read(&var net, p.read, 8, 10)
-        serve(&var net, 0, &var core, &var store)
-        check(not net.answered(r), "held")
-        i = i + 1
+    let mine = reads_until_refused(&var net, &var core, &var store, p.read, 8)
+    check(mine.len() == 4 && core.held_count() == 4, "a client alone has a quarter of the table")
+    var pid: UInt32 = 100
+    while core.held_count() < 16 {
+        for k in 0..2 {
+            let r = send_read(&var net, p.read, pid, 10)
+            serve(&var net, 0, &var core, &var store)
+            check(not net.answered(r), "read {k} of client {pid} is held")
+        }
+        pid = pid + 1
     }
-    check(core.held_count() == MAX_HELD, "the table is full")
-    let extra = send_read(&var net, p.read, 8, 10)
+    check(reads_until_refused(&var net, &var core, &var store, p.read, pid).len() == 0,
+          "with no place left the first is refused")
+    // What the first client had is its own until it is answered.
+    let w = send_write(&var net, p.write, 7, 40, 0)
     serve(&var net, 0, &var core, &var store)
-    check(net.answered(extra) && net.status(extra) == NsErr.EAGAIN &&
-          core.held_count() == MAX_HELD, "one more is refused with EAGAIN")
+    check(count_of(&net, w) == 40 && net.answered(mine[3]) && core.held_count() == 12,
+          "its four reads are answered")
+    // The service's port has their numbers for others now.
+    for i in 0..mine.len() { net.release(mine[i]) }
+    let r = send_read(&var net, p.read, 8, 10)
+    serve(&var net, 0, &var core, &var store)
+    check(not net.answered(r), "and it is held again")
+}
+
+/// Client `pid` reads on `slot` until a read is refused, which is `ENOMEM`:
+/// those that are held.
+func reads_until_refused(net: &var Net, core: &var PipeCore, store: &var Store, slot: Int,
+                         pid: UInt32) -> Vector<Int> {
+    var held = Vector<Int>()
+    while {
+        let r = send_read(&var net, slot, pid, 10)
+        serve(&var net, 0, &var core, &var store)
+        if net.answered(r) {
+            check(net.status(r) == NsErr.ENOMEM, "a read past its client's share is ENOMEM")
+            net.release(r)
+            break
+        }
+        try! held.push(r)
+    }
+    move held
 }
 
 /// A held request the driver could not watch is dropped and answered.
 func unwatched_read() {
     var net = Net.new()
-    var store = Store.new()
-    var core = PipeCore.new(8192)
+    var store = test_store()
+    var core = test_core(8192)
     let p = make_pipe(&var net, &var core, &var store, 7, 0)
     let r = send_read(&var net, p.read, 8, 10)
     serve(&var net, 0, &var core, &var store)

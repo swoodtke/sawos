@@ -1,0 +1,123 @@
+//! The memory a server keeps its clients' bytes in.
+//!
+//! A server's process maps a pool its image gives it and hands the core a
+//! `Space` over it; a hosted test makes one on the heap. A core cuts its space
+//! into tables, each a `Table` of one type, and reads and writes them through
+//! it: every index and every range is held to the table's length.
+//!
+//! Nothing here clears anything. What a space holds before its first write is
+//! whatever was there, so a core writes every record and every byte before it
+//! reads it, and one that answers a client with bytes nobody wrote zeroes them
+//! first (`zero_bytes`).
+
+/// The most a value in a space is aligned to.
+static ALIGN: Int = 16
+
+/// Why a pool cannot hold what its server keeps in it.
+public enum SpaceError {
+    /// The pool the image calls `pool` is `len` bytes long.
+    case Short(pool: String, len: Int, needs: Int),
+    case Long(pool: String, len: Int, most: Int),
+}
+
+extension SpaceError: Printable {
+    func format(&self, into: &var StringBuilder) {
+        match self {
+            case Short(pool, len, needs) -> say(&var into, pool, len, " and needs ", needs),
+            case Long(pool, len, most) -> say(&var into, pool, len, " and may be ", most),
+        }
+    }
+}
+
+func say(into: &var StringBuilder, pool: String, len: Int, what: String, bound: Int) {
+    try! into.append("the ")
+    try! into.append(pool)
+    try! into.append(" pool is ")
+    len.format(into: &var into)
+    try! into.append(what)
+    bound.format(into: &var into)
+}
+
+/// A run of memory that is one server's own.
+public struct Space {
+    base: UnsafePointer<UInt8>,
+    bytes: Int,
+    /// The heap's memory the run lies in, empty for one the process mapped.
+    owned: Vector<UInt8>,
+}
+
+extension Space: NoCopy {}
+
+extension Space {
+    /// The `len` bytes at `base`, which nothing else reads or writes and which
+    /// stay mapped while the space lives.
+    public static func at(base: UnsafePointer<UInt8>, len: Int) unsafe -> Space {
+        assert(len >= 0, "a space has no fewer than no bytes")
+        Space(base: base, bytes: len, owned: Vector<UInt8>())
+    }
+
+    /// `len` bytes of the heap, each `fill`: memory with a past, for a test.
+    public static func heap(len: Int, fill: UInt8) unsafe -> Result<Space, AllocError> {
+        assert(len > 0, "a space of the heap has bytes")
+        var owned = try Vector<UInt8>(capacity: len)
+        for _i in 0..len { try owned.push(fill) }
+        let base = (&var owned[0]) as UnsafePointer<UInt8>
+        return Space(base: base, bytes: len, owned: move owned)
+    }
+
+    public func len(&self) -> Int { self.bytes }
+
+    /// Where byte `at` of the space is.
+    public func pointer(&self, at: Int) unsafe -> UnsafePointer<UInt8> {
+        assert(at >= 0 && at <= self.bytes, "a table begins in its space")
+        self.base + at
+    }
+
+    /// The first byte a value of any type may begin at. A pool begins where its
+    /// image puts it, which on some boards is any multiple of four.
+    public func aligned(&self) unsafe -> Int {
+        let past = (self.base as UInt) % (ALIGN as UInt)
+        if past == 0 { 0 } else { ALIGN - (past as Int) }
+    }
+}
+
+/// A table of `len` values of one type, in a space.
+///
+/// Reading an element of an array inside a value (`table[i].bytes[k]`) copies
+/// the whole value first: borrow the value, or give the arrays a table of their
+/// own.
+public struct Table<T> {
+    items: UnsafePointer<T>,
+    count: Int,
+}
+
+extension Table<T>: NoCopy {}
+
+extension Table<T> {
+    /// The `count` values from `items`, in a space that outlives the table.
+    public static func over(items: UnsafePointer<T>, count: Int) unsafe -> Table<T> {
+        assert(count >= 0, "a table has no fewer than no values")
+        Table<T>(items: items, count: count)
+    }
+
+    public func len(&self) -> Int { self.count }
+
+    @synthesize(shared)
+    @inline(always)
+    public func [](&var self, index: Int) unsafe borrows -> &var T {
+        if index < 0 || index >= self.count {
+            panic("Table.[]: index out of range: {} (len {})", index, self.count)
+        }
+        lend self.items[index]
+    }
+
+    @synthesize(shared)
+    @inline(always)
+    public func [](&var self, range: Range) unsafe borrows -> &var [T] {
+        if range.current < 0 || range.current > range.end || range.end > self.count {
+            panic("Table.[]: range out of range: {}..{} (len {})", range.current, range.end,
+                  self.count)
+        }
+        lend self.items[range.current..range.end]
+    }
+}

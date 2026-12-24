@@ -3,8 +3,9 @@
 // Every decision is `nscore.NsCore`'s over `tmpfs.TmpTree`: the paths, the
 // descriptions, the lock and the transfers, the files. This file is the
 // process around them: `nsport`'s `Port` over the kernel's pipes and message
-// areas, the Waiter, the mount handle, the pool the images are built in, and
-// the clock each request's changes are stamped from.
+// areas, the Waiter, the mount handle, the pool the files lie in and the one
+// the images are built in, and the clock each request's changes are stamped
+// from.
 //
 // # The loop
 //
@@ -28,10 +29,11 @@ import nsport
 import nsport.{Own, SosPort}
 import nsproto.{NsErr}
 import sosmain
-import tmpfs.{TmpTree, EMPTY}
+import tmpfs.{TmpTree}
 
 static TAG_MOUNT: UInt = 2
 static TAG_IMAGES: UInt = 3
+static TAG_FILES: UInt = 4
 
 static KEY_NS: UInt = 1
 static KEY_COVERS: UInt = 3
@@ -128,9 +130,6 @@ static WORK_STACK_BYTES: Int = 0x2_0000
 static WORK_STACK_WORDS: Int = WORK_STACK_BYTES / sizeof<UInt>()
 unsafe static var WORK_STACK: [UInt; WORK_STACK_WORDS] = [0; WORK_STACK_WORDS]
 
-/// The files, in the process's own memory.
-unsafe static var TREE: TmpTree = EMPTY
-
 func work_stack_top() unsafe -> UInt {
     let base = ((&var WORK_STACK) as UnsafePointer<UInt>) as UInt
     base + (WORK_STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
@@ -157,18 +156,22 @@ func no_record(kind: String, tag: UInt) -> UInt {
 }
 
 /// The process, on the worker's stack.
-func work(_arg: UInt) unsafe sync -> UInt {
-    let code = run(&var TREE)
+func work(_arg: UInt) sync -> UInt {
+    let code = run()
     try sosmain.context().process().exit(code) catch { return failed("exit", &error) }
     code
 }
 
-func run(tree: &var TmpTree) -> UInt {
+func run() -> UInt {
     var set = sosmain.take_boot_set()
     guard var mount_rec = set.take(TAG_MOUNT) else { return no_record("mount handle", TAG_MOUNT) }
     guard let handle = mount_rec.take_inlet() else { return no_record("mount handle", TAG_MOUNT) }
     guard var pool_rec = set.take(TAG_IMAGES) else { return no_record("pool", TAG_IMAGES) }
     guard let pool = pool_rec.take_pool() else { return no_record("pool", TAG_IMAGES) }
+    guard var files_rec = set.take(TAG_FILES) else { return no_record("pool", TAG_FILES) }
+    guard let files = files_rec.take_pool() else { return no_record("pool", TAG_FILES) }
+    let space = try nsport.storage(move files) catch { return failed("its files' memory", &error) }
+    var tree = try TmpTree.new(move space, "files") catch { return failed("its files", &error) }
     let waiter = try sosmain.context().process().waiter_create() catch {
         return failed("the Waiter", &error)
     }

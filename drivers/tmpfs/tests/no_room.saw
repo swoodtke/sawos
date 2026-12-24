@@ -1,0 +1,78 @@
+// A tree with no inode or no entry left refuses a name and goes on, and three
+// things a rename and a stat say that only a second request shows.
+
+import nscore.harness.{check}
+import nsproto.{NsErr}
+import tmpfs.harness.{Rig, open_status, stat}
+import tmpfs.tree.{BLOCK_BYTES, SPACE_MIN}
+
+static CREATE: UInt32 = 0x42
+
+func main() {
+    no_inode()
+    no_entry()
+    two_names_of_one_file()
+    a_directory_moved_knows_where()
+    blocks_of_a_file()
+}
+
+/// What an open that makes `path` answers.
+func made(r: &var Rig, path: String) -> NsErr {
+    let (st, d) = open_status(&var r.net, &var r.core, &var r.tree, path, CREATE)
+    if st == NsErr.Ok { r.close(d) }
+    st
+}
+
+/// Two directories are the shortest tree's two inodes, and leave it two names.
+func no_inode() {
+    var r = Rig.new(SPACE_MIN)
+    check(r.mkdir("/a") == NsErr.Ok && r.mkdir("/b") == NsErr.Ok, "two directories")
+    check(r.tree.inodes_free() == 0 && r.tree.names_free() == 2, "no inode and two names are left")
+    check(r.mkdir("/c") == NsErr.ENOSPC, "a directory with no inode left is ENOSPC")
+    check(made(&var r, "/c") == NsErr.ENOSPC, "and so is a file")
+    check(r.rmdir("/a") == NsErr.Ok && r.mkdir("/c") == NsErr.Ok,
+          "one removed, and then it can be made")
+}
+
+/// One file under four names leaves an inode and no name.
+func no_entry() {
+    var r = Rig.new(SPACE_MIN)
+    r.make("/k0")
+    for i in 1..4 { check(r.link("/k0", "/k{i}") == NsErr.Ok, "one name more") }
+    check(r.tree.inodes_free() == 1 && r.tree.names_free() == 0, "an inode and no name is left")
+    check(r.mkdir("/d") == NsErr.ENOSPC, "a directory with no name left is ENOSPC")
+    check(made(&var r, "/f") == NsErr.ENOSPC, "and so is a file")
+    check(r.tree.inodes_free() == 1, "neither took the inode")
+    check(r.rename("/k0", "/moved") == NsErr.Ok, "a rename needs no name more")
+    check(r.unlink("/k1") == NsErr.Ok && made(&var r, "/f") == NsErr.Ok,
+          "one removed, and then it can be made")
+}
+
+/// POSIX: a rename of one name of a file onto another does nothing.
+func two_names_of_one_file() {
+    var r = Rig.new(SPACE_MIN)
+    let f = r.make("/a")
+    check(r.link("/a", "/b") == NsErr.Ok, "a second name")
+    check(r.rename("/a", "/b") == NsErr.Ok, "a rename between them is answered")
+    check(r.ino("/a") == f && r.ino("/b") == f && r.links("/a") == 2, "and both are there")
+}
+
+/// `/a` is moved into `/b`; then `/b` cannot be moved below it.
+func a_directory_moved_knows_where() {
+    var r = Rig.new(SPACE_MIN)
+    check(r.mkdir("/a") == NsErr.Ok && r.mkdir("/b") == NsErr.Ok, "two directories")
+    check(r.rename("/a", "/b/a") == NsErr.Ok, "one is moved into the other")
+    check(r.rename("/b", "/b/a/b") == NsErr.EINVAL, "which cannot then be moved below it")
+    check(r.there("/b/a"), "and both are where they were")
+}
+
+/// `st_blocks` counts 512 bytes each, of the blocks a file has and not of its size.
+func blocks_of_a_file() {
+    var r = Rig.new(SPACE_MIN)
+    let d = r.open("/f", CREATE)
+    check(r.write(d, 2 * BLOCK_BYTES, 1, 7) == 1, "a byte past two blocks of hole")
+    let one = stat(&var r.net, &var r.core, &var r.tree, "/f")
+    check((one.size as Int) == 2 * BLOCK_BYTES + 1 && one.blocks == 8, "one block is eight of 512")
+    check(r.write(d, 0, 1, 7) == 1, "and a byte in the first")
+    check(stat(&var r.net, &var r.core, &var r.tree, "/f").blocks == 16, "is eight more")
+}

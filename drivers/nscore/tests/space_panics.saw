@@ -1,0 +1,55 @@
+// An index and a range outside a table stop the server: each is made by this
+// program run again as a child, which must fail with that panic's message, and
+// one that stays inside must not.
+
+import nscore.{Space, Table}
+import nscore.harness.{check}
+import std.env.{Env}
+import std.process.{Command}
+
+func child(mode: String) unsafe {
+    let space = try! Space.heap(64, 0)
+    // Half of the space, so that what is past the table is memory still.
+    var table = Table<UInt8>.over(space.pointer(16), 32)
+    let low = Env.argument_count() - 3
+    var n = 0
+    if mode == "after" { table[32] = 1 }
+    if mode == "before" { table[low] = 1 }
+    if mode == "long" { borrow let part = table[31..33] { n = part.len() } }
+    if mode == "early" { borrow let part = table[low..4] { n = part.len() } }
+    if mode == "backwards" { borrow let part = table[5..5 + low] { n = part.len() } }
+    if mode == "outside" { let _ = space.pointer(65) }
+    if mode == "negative" { let _ = Table<UInt8>.over(space.pointer(0), low) }
+    if mode == "shorter" { let _ = Space.at(space.pointer(0), low) }
+    if mode == "empty" { let _ = try! Space.heap(0, 0) }
+    table[31] = 1
+    borrow let whole = table[0..32] { n = whole.len() }
+    print("child done {n}")
+}
+
+/// Whether a child in `mode` fails, saying `message`.
+func fails(mode: String, message: String) -> Bool {
+    var cmd = Command(program: try! Env.executable_path())
+    try! cmd.arg(mode)
+    cmd.merge_stderr()
+    let out = try! cmd.output()
+    if mode == "inside" { return out.exit_code == 0 && out.stdout.contains(message) }
+    out.exit_code != 0 && out.stdout.contains(message)
+}
+
+func main() {
+    if Env.argument_count() > 1 {
+        child(try! Env.argument(1))
+        return
+    }
+    check(fails("inside", "child done 32"), "every index and range inside goes")
+    check(fails("after", "Table.[]: index out of range: 32 (len 32)"), "one past the end")
+    check(fails("before", "Table.[]: index out of range: -1 (len 32)"), "one before the start")
+    check(fails("long", "Table.[]: range out of range: 31..33 (len 32)"), "a range past the end")
+    check(fails("early", "Table.[]: range out of range: -1..4 (len 32)"), "one from before the start")
+    check(fails("backwards", "Table.[]: range out of range: 5..4 (len 32)"), "one that ends before it begins")
+    check(fails("outside", "a table begins in its space"), "a table from past the space")
+    check(fails("negative", "a table has no fewer than no values"), "one of fewer than no values")
+    check(fails("shorter", "a space has no fewer than no bytes"), "a space of fewer than no bytes")
+    check(fails("empty", "a space of the heap has bytes"), "one of the heap with none")
+}

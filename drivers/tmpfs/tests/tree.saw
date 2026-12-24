@@ -6,9 +6,9 @@ import nscore.fake.{Lent, Net}
 import nscore.harness.{check, serve, test_core}
 import nscore.serve.{NsCore}
 import nsproto.{FileKind, NsErr, Reply, Request}
-import tmpfs.harness.{open_status, path_op, read_at, read_is, stat, status_of,
+import tmpfs.harness.{TEST_SPACE, new_tree, open_status, path_op, read_at, read_is, stat, status_of,
                       status_of2, write_at}
-import tmpfs.tree.{BLOCKS, MAX_FILE, TmpTree}
+import tmpfs.tree.{BLOCK_BYTES, MAX_FILE}
 
 static CREATE: UInt32 = 0x42
 static EXCL: UInt32 = 0xC2
@@ -25,7 +25,7 @@ func main() {
 
 func files_and_directories() {
     var net = Net.new()
-    var tree = TmpTree.new()
+    var tree = new_tree()
     var core = test_core(true)
     check(status_of(&var net, &var core, &var tree, &Request.mkdir(0x1ED), "/d") == NsErr.Ok,
           "mkdir")
@@ -73,7 +73,7 @@ func files_and_directories() {
 
 func names() {
     var net = Net.new()
-    var tree = TmpTree.new()
+    var tree = new_tree()
     var core = test_core(true)
     let (_a, da) = open_status(&var net, &var core, &var tree, "/same", CREATE)
     let (_b, db) = open_status(&var net, &var core, &var tree, "/sama", CREATE)
@@ -92,7 +92,7 @@ func names() {
 
 func links_and_unlink_while_open() {
     var net = Net.new()
-    var tree = TmpTree.new()
+    var tree = new_tree()
     var core = test_core(true)
     let (_a, d) = open_status(&var net, &var core, &var tree, "/f", CREATE)
     check(write_at(&var net, &var core, &var tree, d, 0, 5, 0x71) == 5, "write")
@@ -141,7 +141,7 @@ func links_and_unlink_while_open() {
 
 func renames() {
     var net = Net.new()
-    var tree = TmpTree.new()
+    var tree = new_tree()
     var core = test_core(true)
     status_of(&var net, &var core, &var tree, &Request.mkdir(0x1ED), "/a")
     status_of(&var net, &var core, &var tree, &Request.mkdir(0x1ED), "/a/b")
@@ -187,7 +187,7 @@ func renames() {
 
 func times_and_modes() {
     var net = Net.new()
-    var tree = TmpTree.new()
+    var tree = new_tree()
     var core = test_core(true)
     tree.set_now(1000, 5)
     let (_a, d) = open_status(&var net, &var core, &var tree, "/f", CREATE)
@@ -226,13 +226,15 @@ func times_and_modes() {
           "access of a missing name is ENOENT")
     let sf = path_op(&var net, &var core, &var tree, &Request.statfs(), "/")
     let counts = try! Reply.statfs_of(&net.reply(sf))
-    check(counts.block_size == 4096 && counts.blocks == (BLOCKS as UInt64) &&
-          counts.blocks_free == ((BLOCKS - 1) as UInt64) && counts.files_free > 0, "statfs")
+    check(counts.block_size == 4096 && counts.blocks == ((TEST_SPACE / BLOCK_BYTES) as UInt64) &&
+          counts.blocks_free == ((tree.blocks_len() - 1) as UInt64) &&
+          counts.files == 128 && counts.files_free == 127,
+          "statfs: the length of the space, and what is left of it")
 }
 
 func readdir() {
     var net = Net.new()
-    var tree = TmpTree.new()
+    var tree = new_tree()
     var core = test_core(true)
     status_of(&var net, &var core, &var tree, &Request.mkdir(0x1ED), "/d")
     open_status(&var net, &var core, &var tree, "/d/aa", CREATE)
@@ -271,18 +273,18 @@ func readdir() {
 
 func bounds() {
     var net = Net.new()
-    var tree = TmpTree.new()
+    var tree = new_tree()
     var core = test_core(true)
     let (_a, d) = open_status(&var net, &var core, &var tree, "/f", CREATE)
     // A hole reads zeros, and a lengthening truncate exposes zeros.
     check(write_at(&var net, &var core, &var tree, d, 10_000, 4, 0x55) == 4, "write past the end")
     let free = tree.blocks_free()
-    check(free == BLOCKS - 1, "only the block written is taken")
+    check(free == tree.blocks_len() - 1, "only the block written is taken")
     let h = read_at(&var net, &var core, &var tree, d, 5000, 4)
     check(read_is(&var net, h, 4, 0), "a hole reads zeros")
     let _t = net.call(0, Source.Desc(d), &Request.truncate(100), 7, Lent.absent(), Lent.absent())
     serve(&var net, 0, &var core, &var tree)
-    check(tree.blocks_free() == BLOCKS, "a shorter file frees its blocks")
+    check(tree.blocks_free() == tree.blocks_len(), "a shorter file frees its blocks")
     let _t2 = net.call(0, Source.Desc(d), &Request.truncate(10_000), 7, Lent.absent(), Lent.absent())
     serve(&var net, 0, &var core, &var tree)
     let z = read_at(&var net, &var core, &var tree, d, 0, 100)
@@ -298,7 +300,7 @@ func bounds() {
     // and the next answers nothing.
     let (_s1, w1) = open_status(&var net, &var core, &var tree, "/p1", CREATE)
     var at1: UInt64 = 0
-    while at1 < 524_288 {
+    while at1 < (MAX_FILE as UInt64) {
         let wrote = write_at(&var net, &var core, &var tree, w1, at1, 4096, 0x33)
         at1 = at1 + wrote
     }

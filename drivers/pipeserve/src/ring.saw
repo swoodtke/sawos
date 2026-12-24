@@ -1,36 +1,41 @@
-//! The byte rings of the pipes: one region of memory the process owns, cut
-//! into a ring for each pipe.
+//! The byte rings of the pipes: one run of memory the image gives the service,
+//! cut into a ring for each pipe.
 //!
 //! A `Ring` is only the position of one ring in the region: where it begins,
 //! how long it is, where its oldest byte is and how many bytes it holds. The
 //! bytes are in the region (`Store`), which the caller passes to every call,
-//! so a process keeps the region in memory of its own and the position
-//! structures are small to copy.
+//! so the position structures are small to copy.
 //!
 //! Every change is made in two steps, so that a request's bytes are copied
 //! before the ring moves: `push` and `discard` are the only calls that move
 //! it, and `peek` only reads.
 
+import nscore.space.{Space, SpaceError, Table}
 import nscore.tree.{Buf}
 import nsproto.{PIECE_BYTES}
 
 /// The most bytes of one pipe's ring.
 public static RING_BYTES: Int = 65_536
 
-/// How many pipes the service holds at once.
-public static MAX_PIPES: Int = 32
-
-/// The bytes of every ring together.
-public static STORE_BYTES: Int = MAX_PIPES * RING_BYTES
-
 /// The memory of the rings: pipe `p`'s is the `RING_BYTES` from
-/// `p * RING_BYTES`.
+/// `p * RING_BYTES`. Nothing clears a ring that was another pipe's: a reader is
+/// given only bytes a writer put there (`peek`).
 public struct Store {
-    bytes: [UInt8; STORE_BYTES],
+    space: Space,
+    bytes: Table<UInt8>,
 }
 
+extension Store: NoCopy {}
+
 extension Store {
-    public static func new() -> Store { Store(bytes: [0; STORE_BYTES]) }
+    /// The rings of `pipes` pipes in `space`, which the image calls `pool`.
+    public static func new(space: Space, pool: String,
+                           pipes: Int) unsafe -> Result<Store, SpaceError> {
+        let needs = pipes * RING_BYTES
+        if space.len() < needs { return SpaceError.Short(pool, space.len(), needs) }
+        let bytes = Table<UInt8>.over(space.pointer(0), needs)
+        return Store(space: move space, bytes: move bytes)
+    }
 }
 
 public struct Ring {

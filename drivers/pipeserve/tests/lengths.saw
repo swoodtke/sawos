@@ -1,0 +1,72 @@
+// The service's tables are as long as it is made: how many pipes there may be,
+// the memory their rings need, and what a pipe reads from memory that held
+// another's bytes.
+
+import nscore.fake.{Lent, Net}
+import nscore.areas.{Source}
+import nscore.space.{Space}
+import nsproto.{NsErr, Request}
+import pipeserve.core.{PipeCore}
+import pipeserve.harness.{check, count_of, counting_is, make_pipe, send_read, send_write, serve,
+                          store_of}
+import pipeserve.ring.{RING_BYTES, Store}
+
+func main() {
+    too_short()
+    as_many_as_it_was_made_with()
+    a_ring_used_again()
+}
+
+func too_short() {
+    let space = try! Space.heap(2 * RING_BYTES - 1, 0)
+    match Store.new(move space, "rings", 2) {
+        case Ok(_) -> check(false, "memory a byte short is refused"),
+        case Err(e) -> check("{e}" == "the rings pool is 131071 and needs 131072",
+                             "and what is said names the pool: {e}"),
+    }
+}
+
+func as_many_as_it_was_made_with() {
+    for pipes in 1..4 {
+        var net = Net.new()
+        var store = store_of(pipes)
+        var core = try! PipeCore.new(RING_BYTES, pipes, 4)
+        // Each its own client's, so that no share ends it.
+        for k in 0..pipes { make_pipe(&var net, &var core, &var store, (k + 1) as UInt32, 0) }
+        let e = net.call(0, Source.Ns, &Request.make_pipe(0), 99, Lent.absent(), Lent.absent())
+        serve(&var net, 0, &var core, &var store)
+        check(net.status(e) == NsErr.ENFILE && core.pipes_open() == pipes, "{pipes} and no more")
+        // The last ring is whole, to its last byte.
+        let last = core.pipes[pipes - 1].write_end
+        var sent = 0
+        while sent < RING_BYTES {
+            let w = send_write(&var net, last, 9, 8192, 1)
+            serve(&var net, 0, &var core, &var store)
+            sent = sent + count_of(&net, w)
+            net.release(w)
+        }
+        check(core.pipes[pipes - 1].ring.free() == 0, "the last pipe of {pipes} holds a whole ring")
+    }
+}
+
+/// A pipe in a ring another one filled gives a reader its own bytes and
+/// none of the other's.
+func a_ring_used_again() {
+    var net = Net.new()
+    var store = store_of(1)
+    var core = try! PipeCore.new(RING_BYTES, 1, 4)
+    let a = make_pipe(&var net, &var core, &var store, 7, 0)
+    let w = send_write(&var net, a.write, 7, 8192, 100)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, w) == 8192, "bytes left in a pipe")
+    core.end_closed(&var net, &var store, a.read)
+    core.end_closed(&var net, &var store, a.write)
+    let b = make_pipe(&var net, &var core, &var store, 8, 0)
+    let r = send_read(&var net, b.read, 8, 8192)
+    serve(&var net, 0, &var core, &var store)
+    check(not net.answered(r), "a new pipe has nothing to read")
+    let w2 = send_write(&var net, b.write, 8, 30, 5)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, w2) == 30, "until it is written")
+    check(count_of(&net, r) == 30 && counting_is(&net, r, 30, 5), "and then its own bytes alone")
+}

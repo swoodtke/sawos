@@ -3,7 +3,10 @@
 // Every decision is `pipeserve.PipeCore`'s: the rings, the ends, the held
 // reads, writes and polls, and when each answers. This file is the process
 // around it: `nscore`'s `Port` over the kernel's pipes and message areas, the
-// Waiter, and the memory of the rings.
+// Waiter, and the memory of the rings, which is the pool `rings` its image
+// gives it. How many pipes there may be and how many requests are held is what
+// its rows say (`nsport`'s `rows`): two connections for each pipe, and an
+// attachment for each held request beside those the service has of its own.
 //
 // # The loop
 //
@@ -32,48 +35,39 @@
 // process's has a client end left and every pipe's ends are closed.
 
 import sos.{AttachMode, PipeAreaInfo, PipeHandles, PipeInlet, PipeMsg, PipeRequest, QuotaKind,
-            SosStatus, WaitResult, Waiter, PIPE_BODY_BYTES, PIPE_MSG_AREAS, PIPE_MSG_HANDLES}
-import nscore.{AreaAccess, AreaDir, AreaEnd, AreaMeta, Chunk, Conn, Incoming, Link, Ob,
+            SosStatus, WaitResult, Waiter, PIPE_BODY_BYTES, PIPE_MSG_AREAS}
+import nscore.{AreaAccess, AreaDir, AreaEnd, AreaMeta, Chunk, Conn, Incoming, Limits, Link, Ob,
                Passed, Port, Source}
 import nsproto
-import nsport.{RowError, Served, row_holds, take_serve}
+import nsport
+import nsport.{Own, RowError, Served, row_holds, take_serve}
 import nsproto.{AREAS, Frame, NsErr, SERVED_MAX}
-import pipeserve.{MAX_ENDS, MAX_HELD, PipeCore, RING_BYTES, Store, STORE_BYTES}
+import pipeserve.{PipeCore, RING_BYTES, Store}
 import sosmain
 
 static_assert(nsproto.BODY_BYTES == PIPE_BODY_BYTES, "the wire's body is the kernel's")
 static_assert(AREAS == PIPE_MSG_AREAS, "the wire's areas are the kernel's")
 
 static TAG_PIPES: UInt = 2
+static TAG_RINGS: UInt = 3
 
 static KEY_SERVICE: UInt = 1
-/// End connection `c`'s server end is attached under `KEY_CONN + c`.
-static KEY_CONN: UInt = 16
 /// The processes' connections are attached under the `SERVED_MAX` keys from
 /// this one.
-static KEY_SERVED: UInt = 256
-/// Each held obligation under a key of its own, from this one.
-static KEY_HELD: UInt = 1024
+static KEY_SERVED: UInt = 16
+/// End connection `c`'s server end is attached under `KEY_CONN + c`, and each
+/// held obligation under a key of its own past the last connection's.
+static KEY_CONN: UInt = 256
 
-/// The obligations the table holds: `MAX_HELD` held and the one being served,
-/// with some to spare.
-static OB_SLOTS: Int = MAX_HELD + 4
+static_assert(KEY_SERVED + (SERVED_MAX as UInt) <= KEY_CONN, "each kind of key has its own range")
 
-/// The connections the table holds: every end's, and the two a `MakePipe` is
-/// making.
-static CONN_SLOTS: Int = MAX_ENDS + 2
+/// What of its rows the process itself takes, at its most, as `process.toml`
+/// lists it: an attachment for the service's connection and each process's, and
+/// a handle for each of its own five and the two ends a `MakePipe` hands over.
+static OWN: Own = Own(pipes: 0, attachments: 1 + SERVED_MAX, handles: 5 + 2, mounts: 0)
 
-static_assert(KEY_CONN + (CONN_SLOTS as UInt) <= KEY_SERVED &&
-              KEY_SERVED + (SERVED_MAX as UInt) <= KEY_HELD, "each kind of key has its own range")
-
-/// What its tables need of each of its quota rows, as `process.toml` lists it:
-/// an attachment for the service's connection, each it makes, each process's
-/// and each held request; and a handle for each held request and the one being
-/// served, the two ends a `MakePipe` hands over, what a message carries and the
-/// process's own five.
-static ROW_PIPES: Int = CONN_SLOTS
-static ROW_ATTACHMENTS: Int = 1 + CONN_SLOTS + SERVED_MAX + MAX_HELD
-static ROW_HANDLES: Int = MAX_HELD + 1 + 2 + PIPE_MSG_HANDLES + 5
+/// The connections of one pipe.
+static PIPE_ENDS: Int = 2
 
 static EXIT_OK: UInt = 0
 static EXIT_FAILED: UInt = 1
@@ -87,37 +81,51 @@ struct SosPort {
     /// The obligations taken and not yet answered, by `Ob`, and the key a
     /// held one's attachment answers under (0 for one not attached).
     requests: Vector<PipeRequest?>,
-    keys: [UInt; OB_SLOTS],
+    keys: Vector<UInt>,
     /// The inlet of each connection made, until its reply carries it.
     inlets: Vector<PipeInlet?>,
-    conn_used: [Bool; CONN_SLOTS],
-    next_key: UInt,
+    conn_used: Vector<Bool>,
+    /// The last key a held obligation was attached under, at first the one
+    /// before them all.
+    last_key: UInt,
 }
 
 extension SosPort: NoCopy {}
 
 extension SosPort {
-    static func new(waiter: Waiter) -> SosPort {
-        var requests = Vector<PipeRequest?>()
-        var i = 0
-        while i < OB_SLOTS {
-            try! requests.push(None)
-            i = i + 1
+    /// A port for a core of these `limits`: a number for each request it may
+    /// hold and for the one being served, and a connection for each end.
+    static func new(waiter: Waiter, limits: &Limits) -> Result<SosPort, AllocError> {
+        let numbers = limits.held + 1
+        var requests = try Vector<PipeRequest?>(capacity: numbers)
+        var keys = try Vector<UInt>(capacity: numbers)
+        for _i in 0..numbers {
+            try requests.push(None)
+            try keys.push(0)
         }
-        var inlets = Vector<PipeInlet?>()
-        i = 0
-        while i < CONN_SLOTS {
-            try! inlets.push(None)
-            i = i + 1
+        var inlets = try Vector<PipeInlet?>(capacity: limits.descs)
+        var conn_used = try Vector<Bool>(capacity: limits.descs)
+        for _i in 0..limits.descs {
+            try inlets.push(None)
+            try conn_used.push(false)
         }
-        SosPort(waiter: move waiter, requests: move requests, keys: [0; OB_SLOTS],
-                inlets: move inlets, conn_used: [false; CONN_SLOTS], next_key: 0)
+        return SosPort(waiter: move waiter, requests: move requests, keys: move keys,
+                       inlets: move inlets, conn_used: move conn_used,
+                       last_key: KEY_CONN + (limits.descs as UInt) - 1)
+    }
+
+    /// Which end's connection `key` is, or -1.
+    func conn_of(&self, key: UInt) -> Int {
+        if key >= KEY_CONN && key < KEY_CONN + (self.conn_used.len() as UInt) {
+            return (key - KEY_CONN) as Int
+        }
+        -1
     }
 
     /// Keeps `request` under a free number, or answers -1.
     func put_request(&var self, request: PipeRequest) -> Int {
         var i = 0
-        while i < OB_SLOTS {
+        while i < self.requests.len() {
             if self.requests[i].is_none() {
                 self.requests[i] = move request
                 self.keys[i] = 0
@@ -129,14 +137,14 @@ extension SosPort {
     }
 
     func live(&self, ob: Ob) -> Bool {
-        ob.id >= 0 && ob.id < OB_SLOTS && self.requests[ob.id].is_some()
+        ob.id >= 0 && ob.id < self.requests.len() && self.requests[ob.id].is_some()
     }
 
     /// Attaches request `ob` for its claim's drop, under a key of its own.
     func watch(&var self, ob: Ob) -> Result<Void, SosStatus> {
         if not self.live(ob) { return }
-        self.next_key = self.next_key + 1
-        let key = KEY_HELD + self.next_key
+        self.last_key = self.last_key + 1
+        let key = self.last_key
         try self.waiter.add(request: &self.requests[ob.id]!, key: key, mode: AttachMode.OneShot)
         self.keys[ob.id] = key
         return
@@ -145,7 +153,7 @@ extension SosPort {
     /// The number of the obligation attached under `key`, or -1.
     func by_key(&self, key: UInt) -> Int {
         var i = 0
-        while i < OB_SLOTS {
+        while i < self.requests.len() {
             if self.keys[i] == key && self.requests[i].is_some() { return i }
             i = i + 1
         }
@@ -244,7 +252,7 @@ extension SosPort: Port {
     func open_conn(&var self) -> Result<Conn, NsErr> {
         var id = -1
         var i = 0
-        while i < CONN_SLOTS && id < 0 {
+        while i < self.conn_used.len() && id < 0 {
             if not self.conn_used[i] { id = i }
             i = i + 1
         }
@@ -264,7 +272,7 @@ extension SosPort: Port {
     }
 
     func close_conn(&var self, c: Conn) {
-        if c.id < 0 || c.id >= CONN_SLOTS || not self.conn_used[c.id] { return }
+        if c.id < 0 || c.id >= self.conn_used.len() || not self.conn_used[c.id] { return }
         self.conn_used[c.id] = false
         let _ = self.inlets[c.id].take()
         let _ = self.waiter.remove(KEY_CONN + (c.id as UInt))
@@ -307,7 +315,8 @@ extension Shell {
         let _ = move msg
         let at = self.port.put_request(move request)
         if at < 0 {
-            // Cannot happen: the core holds at most `MAX_HELD`.
+            // Cannot happen: there is a number for each request the core may
+            // hold and one more.
             return
         }
         let ob = Ob(id: at)
@@ -403,15 +412,13 @@ func kind_of(r: &WaitResult) -> Int {
 // Start
 // =============================================================================
 
-/// The serving thread's stack: building the core holds copies of it in the
-/// frames that return it, a request's buffers are copies of its areas, and a
-/// held one is a copy of its message; the main thread only starts the worker
-/// and joins it.
-static WORK_STACK_WORDS: Int = 65_536
+/// The serving thread's stack: a request's buffer is a copy of its areas and a
+/// held one a copy of its message, and no call here nests by what clients send.
+/// The tables are on the heap, and the main thread only starts the worker and
+/// joins it.
+static WORK_STACK_BYTES: Int = 0x2_0000
+static WORK_STACK_WORDS: Int = WORK_STACK_BYTES / sizeof<UInt>()
 unsafe static var WORK_STACK: [UInt; WORK_STACK_WORDS] = [0; WORK_STACK_WORDS]
-
-/// The rings' memory.
-unsafe static var STORE: Store = Store(bytes: [0; STORE_BYTES])
 
 func work_stack_top() unsafe -> UInt {
     let base = ((&var WORK_STACK) as UnsafePointer<UInt>) as UInt
@@ -443,22 +450,34 @@ func report_done(core: &PipeCore) {
 }
 
 /// The process, on the worker's stack.
-func work(_arg: UInt) unsafe sync -> UInt {
-    let code = run(&var STORE)
+func work(_arg: UInt) sync -> UInt {
+    let code = run()
     try sosmain.context().process().exit(code) catch { return failed("exit", &error) }
     code
 }
 
-func run(store: &var Store) -> UInt {
+func run() -> UInt {
     var set = sosmain.take_boot_set()
     guard var record = set.take(TAG_PIPES) else { return no_record("PipeOutlet", TAG_PIPES) }
     guard let outlet = record.take_outlet() else { return no_record("PipeOutlet", TAG_PIPES) }
-    try rows_hold() catch { return failed("its rows", &error) }
+    guard var pool_rec = set.take(TAG_RINGS) else { return no_record("pool", TAG_RINGS) }
+    guard let pool = pool_rec.take_pool() else { return no_record("pool", TAG_RINGS) }
+    let limits = try rows() catch { return failed("its rows", &error) }
+    let pipes = limits.descs / PIPE_ENDS
+    let space = try nsport.storage(move pool) catch { return failed("its rings' memory", &error) }
+    var store = try Store.new(move space, "rings", pipes) catch {
+        return failed("its rings", &error)
+    }
     let waiter = try sosmain.context().process().waiter_create() catch {
         return failed("the Waiter", &error)
     }
-    var shell = Shell(port: SosPort.new(move waiter), core: PipeCore.new(RING_BYTES),
-                      served: Served.new(KEY_SERVED))
+    let port = try SosPort.new(move waiter, &limits) catch {
+        return failed("the port's tables", &error)
+    }
+    let core = try PipeCore.new(RING_BYTES, pipes, limits.held) catch {
+        return failed("the core's tables", &error)
+    }
+    var shell = Shell(port: move port, core: move core, served: Served.new(KEY_SERVED))
     try shell.port.waiter.give(outlet: move outlet, key: KEY_SERVICE,
                                mode: AttachMode.Persistent) catch {
         let (why, back) = move error
@@ -468,12 +487,11 @@ func run(store: &var Store) -> UInt {
     serve(&var shell, &var store)
 }
 
-/// Whether each row is as long as the tables are.
-func rows_hold() -> Result<Void, RowError> {
-    try row_holds(QuotaKind.Pipe, "pipes", ROW_PIPES)
-    try row_holds(QuotaKind.Attachment, "attachments", ROW_ATTACHMENTS)
-    try row_holds(QuotaKind.Handle, "handles", ROW_HANDLES)
-    return
+/// The length of each table: the ends of the pipes, of which there is one at
+/// least, and the requests held.
+func rows() -> Result<Limits, RowError> {
+    try row_holds(QuotaKind.Pipe, "pipes", PIPE_ENDS)
+    return nsport.limits(&OWN)
 }
 
 /// The next delivery. One that hands over handles is refused while the
@@ -512,10 +530,9 @@ func serve(s: &var Shell, store: &var Store) -> UInt {
             }
         } else if s.served.has(key) {
             s.process(&var store, key, move wake)
-        } else if key >= KEY_CONN && key < KEY_CONN + (CONN_SLOTS as UInt) {
-            s.conn(&var store, (key - KEY_CONN) as Int, move wake)
-        } else if key >= KEY_HELD {
-            s.abandoned(&var store, key)
+        } else {
+            let c = s.port.conn_of(key)
+            if c >= 0 { s.conn(&var store, c, move wake) } else { s.abandoned(&var store, key) }
         }
         if service_gone && s.served.count == 0 && s.core.ends_open() == 0 { break }
     }

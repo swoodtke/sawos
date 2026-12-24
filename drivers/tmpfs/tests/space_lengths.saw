@@ -1,0 +1,58 @@
+// A tree refuses a space too short to hold it or too long to number, and says
+// which pool it was; and in one of any length, begun at any address, its last
+// block ends inside it.
+
+import nscore.harness.{check}
+import nscore.space.{Space}
+import tmpfs.harness.{Rig}
+import tmpfs.tree.{BLOCK_BYTES, FILE_SPAN, SPACE_MAX, SPACE_MIN, TmpTree}
+
+static CREATE: UInt32 = 0x42
+static GUARD: Int = 64
+
+func main() {
+    refused()
+    inside()
+}
+
+func refused() {
+    check(said(SPACE_MIN - 1) == "the files pool is 32767 and needs 32768", "a pool too short")
+    check(said(SPACE_MAX + 1) == "the files pool is 268435457 and may be 268435456", "and too long")
+    check(said(SPACE_MIN) == "", "the shortest is taken")
+}
+
+/// Why a tree refuses a space of `len` bytes. It looks at nothing in one whose
+/// length is wrong, so there need not be so many.
+func said(len: Int) unsafe -> String {
+    var memory = Vector<UInt8>()
+    for _i in 0..SPACE_MIN { try! memory.push(0xA5) }
+    let space = Space.at((&var memory[0]) as UnsafePointer<UInt8>, len)
+    match TmpTree.new(move space, "files") {
+        case Ok(_) -> "",
+        case Err(e) -> "{e}",
+    }
+}
+
+/// A tree over every length about a file's worth more than the least, at every
+/// place in sixteen, each block of it written, with nothing written outside.
+func inside() unsafe {
+    let room = SPACE_MIN + FILE_SPAN
+    var memory = Vector<UInt8>()
+    for _i in 0..room + 2 * GUARD { try! memory.push(0xA5) }
+    let base = (&var memory[0]) as UnsafePointer<UInt8>
+    var len = SPACE_MIN
+    while len <= room {
+        let skip = GUARD - (len / 4) % 17
+        for i in 0..room + 2 * GUARD { memory[i] = 0xA5 }
+        var r = Rig.over(try! TmpTree.new(Space.at(base + skip, len), "files"))
+        let d = r.open("/f", CREATE)
+        var at = 0
+        while r.tree.blocks_free() > 0 { at = at + r.write(d, at, BLOCK_BYTES, 0x11) }
+        check(at >= SPACE_MIN * 3 / 4, "{len} bytes at {skip}: most of it is the file's")
+        for i in 0..skip { check(memory[i] == 0xA5, "{len} bytes at {skip}: none before it") }
+        for i in skip + len..room + 2 * GUARD {
+            check(memory[i] == 0xA5, "{len} bytes at {skip}: none after it")
+        }
+        len = len + 1020
+    }
+}

@@ -288,7 +288,7 @@ expect-out = [
   "SOS tmpfsclient: rewritten with its times put back, Image holds the new bytes",
   "SOS tmpfsclient: Image while a write transfer runs is ETXTBSY",
   "SOS tmpfsclient: and served again once it ends, with what it wrote",
-  "SOS tmpfsclient: statfs counts the blocks and the room left",
+  "SOS tmpfsclient: statfs counts the blocks, which are the pool's, and the room left",
   "SOS tmpfsclient: the root namespace still answers",
   "root: client ended status=65536",
 ]
@@ -445,3 +445,88 @@ package = "drivers/nscore"
 file = "src/share.saw"
 old = "held < promised || held < left - places / 2"
 new = "true"
+
+[[case]]
+name = "tmpfs_room"
+# tmpfs with 16 MiB for its files, and a client (`tests/tmpfs-room`) that takes
+# it to its bounds: what `df` asks is the pool's length, a thousand files are
+# made in one directory, listed and removed, and in a full file system a file is
+# removed and a write then goes through.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+expect-absent = ["FAILED"]
+expect-tail = "root: client ended status=65536"
+expect-out = [
+  "{banner}",
+  "SOS tmpfsroom: statfs: 4096 blocks of 4096 bytes, the pool's length, and 1024 files",
+  "SOS tmpfsroom: 1000 files are made in one directory and listed, each once",
+  "SOS tmpfsroom: and removed, half at a time, and the directory after them",
+  "SOS tmpfsroom: with every block written, one byte more is ENOSPC",
+  "SOS tmpfsroom: a file is removed, and then a write goes through",
+]
+
+[case.image-file]
+riscv32 = "tmpfs_room.toml"
+riscv32-flat = "tmpfs_room_flat.toml"
+arm64 = "tmpfs_room_arm64.toml"
+
+[[case]]
+name = "tmpfs_room_mutant_half"
+# The process takes half of the pool it is given.
+like = "tmpfs_room"
+arches = ["arm64"]
+red-by = ["SOS tmpfsroom: statfs: 4096 blocks of 4096 bytes"]
+
+[[case.mutate]]
+package = "drivers/nsport"
+file = "src/storage.saw"
+old = "return Space.at(base as UnsafePointer<UInt8>, free.largest as Int)"
+new = "return Space.at(base as UnsafePointer<UInt8>, (free.largest / 2) as Int)"
+
+[[case]]
+name = "tmpfs_room_mutant_kept"
+# A file removed keeps its blocks.
+like = "tmpfs_room"
+arches = ["arm64"]
+red-by = ["SOS tmpfsroom: FAILED: blocks given back: 0"]
+
+[[case.mutate]]
+package = "drivers/tmpfs"
+file = "src/tree.saw"
+old = "                self.blocks.give(b - 1)\n"
+new = ""
+
+[[case]]
+name = "hog_pipe"
+# The same of the pipe service: a client (`tests/hog`) is held every read
+# `piped` gives one client, and the program beside it still has its first read
+# held and answered, and then as many. arm64 runs `piped` with 256 held
+# requests, the riscv32 boards with what it declares.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+expect-absent = ["FAILED"]
+expect-tail = "root: neighbour ended status=65536"
+expect-out = [
+  "{banner}",
+  { arm64 = ["SOS hog: one client is held its share of the reads and is told ENOMEM: 64\n"], other = ["SOS hog: one client is held its share of the reads and is told ENOMEM: 8\n"] },
+  "SOS neighbour: a program beside it reads an empty pipe and is held, not refused",
+  "SOS neighbour: and its write answers it",
+  "SOS hog: it ends with all of it in hand",
+  { arm64 = ["SOS neighbour: once that one has ended it is held as many: 64\n"], other = ["SOS neighbour: once that one has ended it is held as many: 8\n"] },
+]
+
+[case.image-file]
+riscv32 = "hog_pipe.toml"
+riscv32-flat = "hog_pipe_flat.toml"
+arm64 = "hog_pipe_arm64.toml"
+
+[[case]]
+name = "hog_pipe_mutant_one_client"
+# `piped` counts every held request as one client's.
+like = "hog_pipe"
+arches = ["arm64"]
+red-by = ["SOS neighbour: FAILED: its first read is answered: 12"]
+
+[[case.mutate]]
+package = "drivers/pipeserve"
+file = "src/core.saw"
+old = "HeldReq.of(kind, inc.pid, &inc)"
+new = "HeldReq.of(kind, 0, &inc)"

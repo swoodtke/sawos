@@ -1,0 +1,87 @@
+// What a file reads where nobody wrote is zeros, whatever the memory held
+// before: the space every test's tree lies in begins as 0xA5 throughout, and
+// the blocks here are ones another file filled and gave back.
+
+import nscore.harness.{check}
+import nsproto.{NsErr}
+import tmpfs.harness.{Rig}
+import tmpfs.tree.{BLOCK_BYTES, SPACE_MIN}
+
+static CREATE: UInt32 = 0x42
+static SECRET: UInt8 = 0x53
+static MINE: UInt8 = 0x4D
+
+func main() {
+    memory_never_used()
+    a_block_used_again()
+    a_file_cut_and_lengthened()
+    a_file_made_again()
+}
+
+/// Every block of `r`'s tree filled with `SECRET` by a file that is then
+/// removed.
+func fill_and_free(r: &var Rig) {
+    let d = r.open("/secret", CREATE)
+    var at = 0
+    while r.tree.blocks_free() > 0 { at = at + r.write(d, at, BLOCK_BYTES, SECRET) }
+    r.close(d)
+    check(r.unlink("/secret") == NsErr.Ok, "the file that filled them goes")
+    check(r.tree.blocks_free() == r.tree.blocks_len(), "and every block is free")
+}
+
+/// Ten bytes at 100 of a file's second block, and zeros about them: in the
+/// block, before it and after it.
+func hole_about(r: &var Rig, d: Int, what: String) {
+    check(r.write(d, BLOCK_BYTES + 100, 10, MINE) == 10, "{what}: ten bytes past the end")
+    check(r.holds(d, 0, BLOCK_BYTES, 0), "{what}: the block with none is zeros")
+    check(r.holds(d, BLOCK_BYTES, 100, 0), "{what}: before them zeros")
+    check(r.holds(d, BLOCK_BYTES + 100, 10, MINE), "{what}: they are there")
+    r.truncate(d, 3 * BLOCK_BYTES)
+    check(r.holds(d, BLOCK_BYTES + 110, BLOCK_BYTES - 110, 0),
+          "{what}: a longer size shows zeros after them")
+    check(r.holds(d, 2 * BLOCK_BYTES, BLOCK_BYTES, 0), "{what}: and in the block past it")
+}
+
+func memory_never_used() {
+    var r = Rig.new(SPACE_MIN)
+    let d = r.open("/f", CREATE)
+    hole_about(&var r, d, "memory as the tree was given it")
+}
+
+func a_block_used_again() {
+    var r = Rig.new(SPACE_MIN)
+    fill_and_free(&var r)
+    let d = r.open("/f", CREATE)
+    hole_about(&var r, d, "a block another file filled")
+}
+
+/// A shorter size frees whole blocks and leaves the last with bytes past it,
+/// which a longer size and a write further on would each show.
+func a_file_cut_and_lengthened() {
+    for way in 0..2 {
+        var r = Rig.new(SPACE_MIN)
+        let d = r.open("/f", CREATE)
+        check(r.write(d, 0, BLOCK_BYTES, SECRET) == BLOCK_BYTES, "a block")
+        check(r.write(d, BLOCK_BYTES, BLOCK_BYTES, SECRET) == BLOCK_BYTES, "and another")
+        r.truncate(d, 50)
+        if way == 0 { r.truncate(d, 2 * BLOCK_BYTES) } else { r.write(d, 2 * BLOCK_BYTES - 1, 1, 0) }
+        check(r.holds(d, 0, 50, SECRET), "what was kept is there")
+        check(r.holds(d, 50, BLOCK_BYTES - 50, 0), "what was cut from the block kept is zeros")
+        check(r.holds(d, BLOCK_BYTES, BLOCK_BYTES, 0), "and the block that was freed is")
+    }
+}
+
+/// A new file in the inode of one removed has none of its blocks, its size or
+/// its names.
+func a_file_made_again() {
+    var r = Rig.new(SPACE_MIN)
+    let d = r.open("/old", CREATE)
+    check(r.write(d, 0, 100, SECRET) == 100, "bytes in a file")
+    r.close(d)
+    let ino = r.ino("/old")
+    r.unlink("/old")
+    check(r.make("/new") == ino, "the new file has the old one's inode")
+    let n = r.open("/new", 2)
+    r.truncate(n, BLOCK_BYTES)
+    check(r.holds(n, 0, BLOCK_BYTES, 0), "and none of its bytes")
+}

@@ -1,13 +1,18 @@
 //! Helpers the package's tests share: path ops and single requests served
-//! over the fake transport, answering what the request did.
+//! over the fake transport, answering what the request did, and `Rig`, a tree
+//! behind a core with a client's calls on it.
 
 import nscore.areas.{Source}
 import nscore.fake.{Lent, Net}
-import nscore.harness.{check, serve}
+import nscore.harness.{check, serve, test_core}
 import nscore.serve.{NsCore}
 import nscore.port.{Conn}
-import nsproto.{NsErr, NsStat, Request, Reply}
+import nscore.space.{Space}
+import nsproto.{NsErr, NsStat, NsStatfs, Request, Reply}
 import tmpfs.tree.{TmpTree}
+
+/// `O_CREAT | O_EXCL | O_RDWR`.
+static O_CREAT_EXCL: UInt32 = 0xC2
 
 /// A path op of client `pid` on the namespace connection, served: the
 /// exchange.
@@ -102,4 +107,126 @@ public func stat(net: &var Net, core: &var NsCore, tree: &var TmpTree, path: Str
     let st = try! Reply.stat_of(&net.reply(e))
     net.release(e)
     st
+}
+
+/// The space a test's tree has when it does not say: 128 files and 256 names.
+public static TEST_SPACE: Int = 1 << 21
+
+/// An empty tree of `len` bytes whose every byte was something else's.
+public func tree_of(len: Int) -> TmpTree {
+    try! TmpTree.new(try! Space.heap(len, 0xA5), "files")
+}
+
+public func new_tree() -> TmpTree { tree_of(TEST_SPACE) }
+
+/// A tree behind a core, and a client's calls on it.
+public struct Rig {
+    net: Net,
+    core: NsCore,
+    tree: TmpTree,
+}
+
+extension Rig: NoCopy {}
+
+extension Rig {
+    /// An empty tree in `space` bytes.
+    public static func new(space: Int) -> Rig { Rig.over(tree_of(space)) }
+
+    public static func over(tree: TmpTree) -> Rig {
+        Rig(net: Net.new(), core: test_core(true), tree: move tree)
+    }
+
+    public func open(&var self, path: String, flags: UInt32) -> Int {
+        let (st, d) = open_status(&var self.net, &var self.core, &var self.tree, path, flags)
+        check(st == NsErr.Ok, "{path} opens")
+        d
+    }
+
+    public func close(&var self, d: Int) { self.core.desc_closed(&var self.net, &var self.tree, d) }
+
+    /// Makes a file at `path`: its inode's number.
+    public func make(&var self, path: String) -> UInt64 {
+        let d = self.open(path, O_CREAT_EXCL)
+        self.close(d)
+        self.ino(path)
+    }
+
+    func ask(&var self, req: &Request, path: String) -> NsErr {
+        status_of(&var self.net, &var self.core, &var self.tree, &req, path)
+    }
+
+    public func ino(&var self, path: String) -> UInt64 {
+        stat(&var self.net, &var self.core, &var self.tree, path).ino
+    }
+
+    public func links(&var self, path: String) -> UInt32 {
+        stat(&var self.net, &var self.core, &var self.tree, path).nlink
+    }
+
+    /// Whether `path` names anything.
+    public func there(&var self, path: String) -> Bool {
+        let st = self.ask(&Request.stat(0), path)
+        check(st == NsErr.Ok || st == NsErr.ENOENT, "{path} is there or is not")
+        st == NsErr.Ok
+    }
+
+    public func mkdir(&var self, path: String) -> NsErr { self.ask(&Request.mkdir(0x1ED), path) }
+
+    public func rmdir(&var self, path: String) -> NsErr { self.ask(&Request.unlink(0x200), path) }
+
+    public func unlink(&var self, path: String) -> NsErr { self.ask(&Request.unlink(0), path) }
+
+    public func rename(&var self, a: String, b: String) -> NsErr {
+        status_of2(&var self.net, &var self.core, &var self.tree, &Request.rename(), a, b)
+    }
+
+    public func link(&var self, a: String, b: String) -> NsErr {
+        status_of2(&var self.net, &var self.core, &var self.tree, &Request.link(), a, b)
+    }
+
+    public func truncate(&var self, d: Int, len: Int) {
+        let e = self.net.call(0, Source.Desc(d), &Request.truncate(len as UInt64), 7, Lent.absent(),
+                              Lent.absent())
+        serve(&var self.net, 0, &var self.core, &var self.tree)
+        check(self.net.status(e) == NsErr.Ok, "a truncate to {len}")
+        self.net.release(e)
+    }
+
+    /// Writes `len` bytes (at most 4096) of `fill` at `at`: how many went.
+    public func write(&var self, d: Int, at: Int, len: Int, fill: UInt8) -> Int {
+        write_at(&var self.net, &var self.core, &var self.tree, d, at as UInt64, len, fill) as Int
+    }
+
+    /// Whether the `len` bytes (at most 4096) at `at` are there and are all
+    /// `b`.
+    public func holds(&var self, d: Int, at: Int, len: Int, b: UInt8) -> Bool {
+        let e = read_at(&var self.net, &var self.core, &var self.tree, d, at as UInt64, len)
+        read_is(&var self.net, e, len, b)
+    }
+
+    public func statfs(&var self) -> NsStatfs {
+        let e = path_op(&var self.net, &var self.core, &var self.tree, &Request.statfs(), "/")
+        let counts = try! Reply.statfs_of(&self.net.reply(e))
+        self.net.release(e)
+        counts
+    }
+
+    /// What a listing of directory `d` from `cookie` answers in `room` bytes:
+    /// its names, a space after each, and the next cookie.
+    public func list(&var self, d: Int, cookie: UInt64, room: Int) -> (String, UInt64) {
+        let e = self.net.call(0, Source.Desc(d), &Request.readdir(cookie, room as UInt32), 9,
+                              Lent.sink(room), Lent.absent())
+        serve(&var self.net, 0, &var self.core, &var self.tree)
+        let answer = try! Reply.readdir_of(&self.net.reply(e))
+        var text = StringBuilder()
+        var at = 0
+        while at < (answer.count as Int) {
+            let n = self.net.byte(e, 0, at + 1) as Int
+            for j in 0..n { try! text.append(Byte(self.net.byte(e, 0, at + 2 + j))) }
+            try! text.append(" ")
+            at = at + 2 + n
+        }
+        self.net.release(e)
+        (text.build(), answer.next)
+    }
 }
