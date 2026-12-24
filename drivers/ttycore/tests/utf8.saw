@@ -1,0 +1,253 @@
+// IUTF8: an erase takes a whole character (the continuation bytes and the
+// byte before them), a continuation byte takes no column, and without the flag
+// every byte is a character and a column.
+
+import ttycore.{IUTF8, Tty}
+import ttycore.fake.{FakeUart, reads, shows, type_byte, type_text}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+/// A terminal with `IUTF8` set or cleared.
+func tty_with(utf8: Bool) -> Tty<64, 128> {
+    var t = Tty<64, 128>.new()
+    var tm = t.termios
+    if utf8 { tm.iflag = tm.iflag | IUTF8 } else { tm.iflag = tm.iflag & ~IUTF8 }
+    t.set_termios(&tm)
+    t
+}
+
+/// `n` backspaces.
+func back(n: Int) -> String {
+    var s = ""
+    var i = 0
+    while i < n {
+        s = "{s}\u{8}"
+        i = i + 1
+    }
+    s
+}
+
+/// `n` columns blanked by backspace, space, backspace.
+func rub(n: Int) -> String {
+    var s = ""
+    var i = 0
+    while i < n {
+        s = "{s}\u{8} \u{8}"
+        i = i + 1
+    }
+    s
+}
+
+func default_is_on() {
+    let t = Tty<64, 128>.new()
+    check(t.termios.input_flag(IUTF8), "IUTF8 is on by default")
+    check((t.termios.iflag & 0x4000) == 0x4000, "and it is 0x4000")
+}
+
+func settings_keep_it() {
+    var t = tty_with(false)
+    check(not t.termios.input_flag(IUTF8), "TCSETS clears it")
+    var tm = t.termios
+    tm.iflag = tm.iflag | IUTF8
+    t.set_termios(&tm)
+    check(t.termios.input_flag(IUTF8), "and sets it")
+}
+
+func two_bytes() {
+    var t = tty_with(true)
+    var uart = FakeUart.new()
+    type_text(&var t, "a\u{e9}")
+    type_byte(&var t, 127)
+    check(shows(&var t, &var uart, "a\u{e9}\u{8} \u{8}"), "one column is taken back for e-acute")
+    type_text(&var t, "b\n")
+    check(reads(&var t, 64, "ab\n"), "both bytes left the line")
+}
+
+func two_bytes_without() {
+    var t = tty_with(false)
+    var uart = FakeUart.new()
+    type_text(&var t, "a\u{e9}")
+    type_byte(&var t, 127)
+    check(shows(&var t, &var uart, "a\u{e9}\u{8} \u{8}"), "one byte is one column")
+    type_text(&var t, "\n")
+    check(t.readable() == 3, "half of the character is left, with the newline")
+    check(reads(&var t, 1, "a"), "after the a")
+}
+
+func three_bytes() {
+    var t = tty_with(true)
+    var uart = FakeUart.new()
+    type_text(&var t, "a\u{20ac}")
+    type_byte(&var t, 127)
+    check(shows(&var t, &var uart, "a\u{20ac}\u{8} \u{8}"), "a three byte character is one column")
+    type_text(&var t, "\n")
+    check(reads(&var t, 64, "a\n"), "and leaves with all three bytes")
+}
+
+func three_bytes_without() {
+    var t = tty_with(false)
+    var uart = FakeUart.new()
+    type_text(&var t, "\u{20ac}")
+    type_byte(&var t, 127)
+    check(shows(&var t, &var uart, "\u{20ac}\u{8} \u{8}"), "one column")
+    type_text(&var t, "\n")
+    check(t.readable() == 3, "two bytes are left, with the newline")
+}
+
+func four_bytes() {
+    var t = tty_with(true)
+    var uart = FakeUart.new()
+    type_text(&var t, "a\u{1f600}")
+    type_byte(&var t, 127)
+    check(shows(&var t, &var uart, "a\u{1f600}\u{8} \u{8}"), "a four byte character is one column")
+    type_text(&var t, "\n")
+    check(reads(&var t, 64, "a\n"), "and leaves with all four bytes")
+}
+
+func four_bytes_without() {
+    var t = tty_with(false)
+    type_text(&var t, "\u{1f600}")
+    type_byte(&var t, 127)
+    type_text(&var t, "\n")
+    check(t.readable() == 4, "three bytes are left, with the newline")
+}
+
+func a_wide_character_is_one_column() {
+    var t = tty_with(true)
+    var uart = FakeUart.new()
+    type_text(&var t, "\u{4e2d}")
+    type_byte(&var t, 127)
+    check(shows(&var t, &var uart, "\u{4e2d}\u{8} \u{8}"), "two columns wide, taken as one")
+}
+
+func continuation_alone() {
+    var t = tty_with(true)
+    type_byte(&var t, 0x80)
+    type_byte(&var t, 0xa9)
+    type_byte(&var t, 127)
+    type_text(&var t, "x\n")
+    check(reads(&var t, 64, "x\n"), "continuation bytes alone go to the start of the line")
+}
+
+func continuation_alone_after_a_line() {
+    var t = tty_with(true)
+    type_text(&var t, "ab\n")
+    type_byte(&var t, 0xa9)
+    type_byte(&var t, 127)
+    type_byte(&var t, 127)
+    check(reads(&var t, 64, "ab\n"), "a completed line is not reached")
+    type_text(&var t, "\n")
+    check(reads(&var t, 64, "\n"), "and the next line is empty")
+}
+
+func a_tab_after_a_character() {
+    var t = tty_with(true)
+    var uart = FakeUart.new()
+    type_text(&var t, "\u{e9}\u{20ac}\t")
+    type_byte(&var t, 127)
+    check(shows(&var t, &var uart, "\u{e9}\u{20ac}\t{back(6)}"), "the tab stops at column 8 from column 2")
+}
+
+func a_tab_after_a_character_without() {
+    var t = tty_with(false)
+    var uart = FakeUart.new()
+    type_text(&var t, "\u{e9}\u{20ac}\t")
+    type_byte(&var t, 127)
+    check(shows(&var t, &var uart, "\u{e9}\u{20ac}\t{back(3)}"), "every byte is a column: 5, then 3 to the stop")
+}
+
+func the_output_column_counts_one() {
+    var t = tty_with(true)
+    var uart = FakeUart.new()
+    check(t.write_out(0xc3) && t.write_out(0xa9), "a program writes e-acute")
+    type_text(&var t, "\t")
+    type_byte(&var t, 127)
+    check(shows(&var t, &var uart, "\u{e9}\t{back(7)}"), "the prompt's character is one column")
+}
+
+func kill_line() {
+    var t = tty_with(true)
+    var uart = FakeUart.new()
+    type_text(&var t, "a\u{e9}\u{20ac}")
+    type_byte(&var t, 21)
+    check(shows(&var t, &var uart, "a\u{e9}\u{20ac}{rub(3)}"),
+          "^U takes back a column for each character")
+    type_text(&var t, "\n")
+    check(reads(&var t, 64, "\n"), "and the line is empty")
+}
+
+func kill_line_without() {
+    var t = tty_with(false)
+    var uart = FakeUart.new()
+    type_text(&var t, "\u{e9}")
+    type_byte(&var t, 21)
+    check(shows(&var t, &var uart, "\u{e9}\u{8} \u{8}\u{8} \u{8}"), "^U takes a column for each byte")
+}
+
+func kill_with_a_tab() {
+    var t = tty_with(true)
+    var uart = FakeUart.new()
+    type_text(&var t, "\u{e9}\t")
+    type_byte(&var t, 21)
+    check(shows(&var t, &var uart, "\u{e9}\t{back(7)}\u{8} \u{8}"), "the tab is seven columns from one")
+}
+
+func between_the_bytes() {
+    var t = tty_with(true)
+    var uart = FakeUart.new()
+    type_text(&var t, "a")
+    type_byte(&var t, 0xc3)
+    let _ = t.drain(&var uart)
+    let _ = uart.took("")
+    type_byte(&var t, 127)
+    check(shows(&var t, &var uart, "\u{8} \u{8}"), "the byte that came is taken")
+    type_byte(&var t, 0xc3)
+    type_byte(&var t, 0xa9)
+    type_text(&var t, "\n")
+    check(reads(&var t, 64, "a\u{e9}\n"), "and the character typed after it is whole")
+}
+
+func a_full_line() {
+    var t = Tty<8, 128>.new()
+    type_text(&var t, "abcde\u{e9}")
+    type_byte(&var t, 127)
+    type_text(&var t, "\n")
+    check(reads(&var t, 8, "abcde\n"), "the last character of a full line is erased whole")
+}
+
+func an_erase_does_not_leave_the_line() {
+    var t = tty_with(true)
+    type_text(&var t, "\u{e9}\n")
+    type_byte(&var t, 127)
+    type_text(&var t, "\u{e9}\n")
+    check(reads(&var t, 64, "\u{e9}\n"), "the completed line is whole")
+    check(reads(&var t, 64, "\u{e9}\n"), "and an erase on an empty line took nothing")
+}
+
+func main() {
+    default_is_on()
+    settings_keep_it()
+    two_bytes()
+    two_bytes_without()
+    three_bytes()
+    three_bytes_without()
+    four_bytes()
+    four_bytes_without()
+    a_wide_character_is_one_column()
+    continuation_alone()
+    continuation_alone_after_a_line()
+    a_tab_after_a_character()
+    a_tab_after_a_character_without()
+    the_output_column_counts_one()
+    kill_line()
+    kill_line_without()
+    kill_with_a_tab()
+    between_the_bytes()
+    a_full_line()
+    an_erase_does_not_leave_the_line()
+}

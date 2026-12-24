@@ -31,7 +31,7 @@
 //! which echo shares, and `drain` hands the ring's bytes to a `Link` for as
 //! long as it takes them.
 
-import ttycore.termios.{ECHO, ECHOCTL, ECHOE, ECHOK, ECHONL, ICANON, ICRNL, ISIG,
+import ttycore.termios.{ECHO, ECHOCTL, ECHOE, ECHOK, ECHONL, ICANON, ICRNL, ISIG, IUTF8,
                         NOFLSH, ONLCR, OPOST, SIGINT, SIGQUIT, Termios, VEOF,
                         VERASE, VINTR, VKILL, VMIN, VQUIT, VTIME}
 
@@ -82,13 +82,26 @@ static TAB_STOP: Int = 8
 
 func lesser(a: Int, b: Int) -> Int { if a < b { a } else { b } }
 
+/// The column count is kept below this: past it, half of it is taken off,
+/// which is a multiple of the tab stop, so a tab's width and whether the
+/// cursor is at the left edge are still right and the count cannot overflow.
+static COLUMN_LIMIT: Int = 65536
+
 /// The columns a tab takes from column `column`.
 func tab_width(column: Int) -> Int { TAB_STOP - column % TAB_STOP }
 
+/// Whether `b` continues a UTF-8 character: its top two bits are `10`. No
+/// check is made that the bytes before it make a valid character.
+func is_continuation(b: UInt8) -> Bool { (b & 0xC0) == 0x80 }
+
 /// The column `b` leaves the cursor in, from `column`. The width of the
 /// screen is not known here, and an escape sequence is counted as the text
-/// it is made of, so a program's own cursor movement is not followed.
-func column_after(column: Int, b: UInt8) -> Int {
+/// it is made of, so a program's own cursor movement is not followed. With
+/// `utf8` a continuation byte takes no column, so a character is one column
+/// whatever its length in bytes; a character the screen draws two columns
+/// wide (many Chinese characters) is counted as one, as Linux counts it.
+func column_after(column: Int, b: UInt8, utf8: Bool) -> Int {
+    if utf8 && is_continuation(b) { return column }
     if b == CR { return 0 }
     if b == TAB { return column + tab_width(column) }
     if b == BS { return if column > 0 { column - 1 } else { 0 } }
@@ -115,6 +128,8 @@ public struct Tty<const N: Int, const O: Int> {
     ocount: Int,
     /// The column the output leaves the cursor in, and the one it was in when
     /// the line being edited began: what a tab's width is worked out from.
+    /// Each is kept below `COLUMN_LIMIT` by taking off a multiple of the tab
+    /// stop, so each is the true column up to a multiple of it.
     column: Int,
     line_column: Int,
     sigs: UInt32,
@@ -256,13 +271,19 @@ extension Tty<N, O> {
     }
 
     /// Takes the last character off the line, and off the screen.
+    /// With `IUTF8` that is the continuation bytes at the end of the line and
+    /// the byte before them, or all of them when nothing is before them.
     func erase(&var self, b: UInt8) {
         if self.elen == 0 { return }
-        self.elen = self.elen - 1
-        if not self.termios.local(ECHO) { return }
-        if self.termios.local(ECHOE) {
-            self.rub_out(self.edit[self.elen])
-        } else {
+        let utf8 = self.termios.input_flag(IUTF8)
+        let echoe = self.termios.local(ECHO) && self.termios.local(ECHOE)
+        while self.elen > 0 {
+            self.elen = self.elen - 1
+            let last = self.edit[self.elen]
+            if echoe { self.rub_out(last) }
+            if not (utf8 && is_continuation(last)) { break }
+        }
+        if self.termios.local(ECHO) && not self.termios.local(ECHOE) {
             self.echo_char(b)
         }
     }
@@ -340,9 +361,14 @@ extension Tty<N, O> {
         self.termios.local(ECHOCTL) && (b < 32 || b == DEL) && b != NL && b != TAB
     }
 
-    /// The columns the echo of `b` takes.
+    /// The columns the echo of `b` takes. A control character that is echoed
+    /// as itself moves nothing. A continuation byte takes none with `IUTF8`;
+    /// a character wider than one column is counted as one.
     func echo_width(&self, b: UInt8) -> Int {
-        if self.echoes_caret(b) { 2 } else { 1 }
+        if self.termios.input_flag(IUTF8) && is_continuation(b) { return 0 }
+        if self.echoes_caret(b) { return 2 }
+        if b < SP || b == DEL { return 0 }
+        1
     }
 
     /// Echoes a byte as the terminal shows it, when `ECHO` is set.
@@ -388,7 +414,8 @@ extension Tty<N, O> {
         if at >= O { at = at - O }
         self.out[at] = b
         self.ocount = self.ocount + 1
-        self.column = column_after(self.column, b)
+        self.column = column_after(self.column, b, self.termios.input_flag(IUTF8))
+        if self.column >= COLUMN_LIMIT { self.column = self.column - COLUMN_LIMIT / 2 }
     }
 
     /// The bytes the output ring has room for.

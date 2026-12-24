@@ -1,0 +1,107 @@
+// The columns the output is taken to have moved: a control character echoed as
+// itself takes none, and the count stays bounded however long the output
+// goes without a carriage return.
+
+import ttycore.{ECHOCTL, Tty}
+import ttycore.fake.{FakeUart, reads, shows, type_byte, type_text}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+/// `n` backspaces.
+func back(n: Int) -> String {
+    var s = ""
+    var i = 0
+    while i < n {
+        s = "{s}\u{8}"
+        i = i + 1
+    }
+    s
+}
+
+func without_echoctl() -> Tty<64, 128> {
+    var t = Tty<64, 128>.new()
+    var tm = t.termios
+    tm.lflag = tm.lflag & ~ECHOCTL
+    t.set_termios(&tm)
+    t
+}
+
+func a_control_character_echoed_as_itself_takes_no_column() {
+    var t = without_echoctl()
+    var uart = FakeUart.new()
+    type_text(&var t, "ab")
+    type_byte(&var t, 1)
+    type_byte(&var t, 127)
+    check(shows(&var t, &var uart, "ab\u{1}"), "it is erased from the line and takes nothing from the screen")
+    type_text(&var t, "c\n")
+    check(reads(&var t, 64, "abc\n"), "and the b is still in the line")
+}
+
+func a_tab_after_it() {
+    var t = without_echoctl()
+    var uart = FakeUart.new()
+    type_text(&var t, "a")
+    type_byte(&var t, 1)
+    type_text(&var t, "\t")
+    type_byte(&var t, 127)
+    check(shows(&var t, &var uart, "a\u{1}\t{back(7)}"), "a tab goes from column one")
+}
+
+func a_kill_over_it() {
+    var t = without_echoctl()
+    var uart = FakeUart.new()
+    type_text(&var t, "a")
+    type_byte(&var t, 1)
+    type_byte(&var t, 21)
+    check(shows(&var t, &var uart, "a\u{1}\u{8} \u{8}"), "^U takes back the column of the a alone")
+}
+
+func a_control_character_written_by_a_program() {
+    var t = Tty<64, 128>.new()
+    var uart = FakeUart.new()
+    check(t.write_out(65) && t.write_out(1) && t.write_out(66), "a program writes A, ^A, B")
+    type_text(&var t, "\t")
+    type_byte(&var t, 127)
+    check(shows(&var t, &var uart, "A\u{1}B\t{back(6)}"), "the control byte moved nothing")
+}
+
+func a_backspace_written_at_a_stop() {
+    var t = Tty<64, 128>.new()
+    var uart = FakeUart.new()
+    var i = 0
+    while i < 8 {
+        check(t.write_out(120), "a program writes x")
+        i = i + 1
+    }
+    check(t.write_out(8), "and a backspace")
+    type_text(&var t, "\t")
+    type_byte(&var t, 127)
+    check(shows(&var t, &var uart, "xxxxxxxx\u{8}\t\u{8}"), "from column seven a tab is one")
+}
+
+func the_count_stays_bounded() {
+    var t = Tty<64, 128>.new()
+    var uart = FakeUart.new()
+    t.column = 65535
+    check(t.write_out(120), "a program writes x at the limit")
+    check(t.column < 65536, "the column is brought back")
+    check(shows(&var t, &var uart, "x"), "and x was written")
+    type_text(&var t, "\t")
+    type_byte(&var t, 127)
+    check(shows(&var t, &var uart, "\t{back(8)}"), "a tab's width is still right, by the stop")
+    check(t.write_out(8) && t.column % 8 == 7, "and a backspace at a stop is still one column back")
+}
+
+func main() {
+    a_control_character_echoed_as_itself_takes_no_column()
+    a_tab_after_it()
+    a_kill_over_it()
+    a_control_character_written_by_a_program()
+    a_backspace_written_at_a_stop()
+    the_count_stays_bounded()
+}
