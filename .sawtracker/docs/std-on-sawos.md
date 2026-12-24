@@ -451,6 +451,11 @@ small:
   addresses between it and the stack stay free as well, so the guard is 64 KB
   wide for the price of one row. That matters while there are no stack probes
   (ask 2). So a stack takes two mappings and one memory.
+  The kernel places each at the first gap that holds it, so once the heap has
+  given something back, the two need not meet (ran by the reviewer, on the
+  kernel's own function). `sosstd` compares their addresses. When they do not
+  meet it keeps that guard where it is, maps another and tries again, and at the
+  end unmaps the ones it kept.
 - **`join`** is the kernel's. **`detach`** is the ABI's handshake on one word,
   which `sos` can write in Saw.
 - **The one-word locks** exist (`sos.exec`), and hand a lock to the highest
@@ -469,7 +474,8 @@ small:
 `svc-proc`). I propose 8 and 48 (supposed). Eight threads with their guards are
 16 mappings, which leaves 32 for the image's own, the main stack's and the
 heap's chunks. A thread past the row is `ResourcesExhausted`, as at a limit on a
-Mac. Three things go with the 8:
+Mac. An offloaded call has no error to give, and a refused thread would end the
+program there, so `sosstd` holds such a call until a thread is free for it. Three things go with the 8:
 
 - `procd`'s own row and `ROW_THREADS` rise to 8 too. A launcher that sets a row
   above its own is ended by the kernel (read, `process_quota_set`; mappings are
@@ -863,7 +869,7 @@ size of a one-line program is printed.
 *Red:* a lost argument; an exit code of 256 that reads as a signal; the
 description's `stack` not used; the guard unmapped; a panic that looks its
 descriptor up while the table's lock is held, which a test takes first.
-*Rests on:* S0, S1, S3, S7a.
+*Rests on:* S0, S1, S2, S3, S7a.
 
 **S4b. Files, and the same output on both.** The file and directory seams over
 S2, and the runner's comparison: one program, built for the host and for arm64,
@@ -892,9 +898,9 @@ two words, and a thread's own waits. A task's join needs only the wake that
 *Tests:* two threads that add to a sum under a `Mutex`; a detached thread whose
 stack a later one gets; a thread that overflows its stack beside one that does
 not; each thread's own error code; a ninth thread at the row of 8, and the
-error it gets.
+error it gets; a stack made once the heap has a gap.
 *Red:* a stack used again while its thread runs; a guard that a later mapping
-takes; two threads that share an error code.
+takes; a guard that is not next to its stack; two threads that share an error code.
 *Rests on:* S4a.
 
 **S6. The reactor.** Question 3, with standard input.
@@ -932,8 +938,10 @@ and SO-370 to SO-372, since `piped` has 8 pipes today.
 **S8b. Pools and offloaded calls.** `TaskGroup(threads:)`, a blocked thread's
 channel, `File.lock`'s and a lookup's own thread.
 *Tests:* a pool that adds up a sum; a thread and a task that wait for each
-other's channel; an offloaded sleep beside a ticking task.
-*Red:* a broadcast that wakes one; an offloaded call whose end marks nobody.
+other's channel; an offloaded sleep beside a ticking task; more offloaded calls
+at once than there are threads.
+*Red:* a broadcast that wakes one; an offloaded call whose end marks nobody; one
+past the row that ends the program.
 *Rests on:* S6.
 
 **S9. sawlang's library tests, here.** The runner compiles the chosen programs
