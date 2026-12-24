@@ -34,6 +34,10 @@ above, beside SO-395, and five more for names, sizes, Saw programs, local pairs
 and the end of the old protocol. A TCP socket holds about 11.5 KB on arm64 with
 today's buffers, and 38 KB with the buffers I propose.
 
+**Ruled, Dec 24:** the owner approved all seven as recommended, the guest's way
+out closed while the way in is open among them. Question 2 stands in place of
+the ruling of Nov 24 once the new form is measured on the ESP32-S3.
+
 **Yours to decide**
 
 1. **How is a socket a descriptor?** *As an open file that `svc-net` serves.*
