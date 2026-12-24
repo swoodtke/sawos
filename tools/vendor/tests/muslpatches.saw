@@ -2,8 +2,9 @@
 // release and a package made here: `patched/` holds the files the patches
 // change and no other, the manifest compiles those in place of the release's,
 // and each way the patches, `patched/`, the pin or the manifest can differ from
-// one another is refused naming the file. The test runs in the package's
-// directory, two below the tree's top.
+// one another is refused naming the file. The second patch changes a header,
+// and `patched/` has a source that reads it as the release has it. The test
+// runs in the package's directory, two below the tree's top.
 
 import vendor.commands.{dispatch}
 import vendor.failure.{VendorError}
@@ -42,7 +43,8 @@ func digest(path: String) -> String {
     (try! tool_stdout(&argv)).substring(0, 64)
 }
 
-/// A release with two directories of sources, one of them with a header.
+/// A release with two directories of sources, one of them with a header that
+/// `read.c` reads.
 func make_release(dir: String) {
     ran(["rm", "-rf", dir])
     put("{dir}/COPYRIGHT", "terms\n")
@@ -53,11 +55,13 @@ func make_release(dir: String) {
     put("{dir}/src/regex/exec.c", "one\ntwo\nthree\nfour\n")
     put("{dir}/src/regex/comp.c", "c1\nc2\nc3\n")
     put("{dir}/src/regex/impl.h", "h1\nh2\nh3\n")
+    put("{dir}/src/regex/read.c", "#include \"impl.h\"\n")
     put("{dir}/src/string/strlen.c", "int strlen_;\n")
 }
 
+/// The first patch, as `git format-patch` writes the commit `c0`.
 func patch_exec() -> String {
-    "--- a/src/regex/exec.c\n+++ b/src/regex/exec.c\n@@ -1,4 +1,4 @@\n one\n-two\n+TWO\n three\n four\n"
+    "From c0 Mon Sep 17 00:00:00 2001\n--- a/src/regex/exec.c\n+++ b/src/regex/exec.c\n@@ -1,4 +1,4 @@\n one\n-two\n+TWO\n three\n four\n"
 }
 
 /// The second patch, which changes what the first one made and a header.
@@ -67,7 +71,7 @@ func patch_both() -> String {
 
 /// The package's pin, with the digests of the patches as they stand.
 func write_pin(dir: String) {
-    put("{dir}/VENDOR.toml", "[release]\nversion = \"9.9.9\"\n\n[[patch]]\npath = \"patches/a.patch\"\nsha256 = \"{digest("{dir}/patches/a.patch")}\"\nsource = \"a list\"\nreason = \"the second line\"\ntouches = [\"src/regex/exec.c\"]\n\n[[patch]]\npath = \"patches/b.patch\"\nsha256 = \"{digest("{dir}/patches/b.patch")}\"\nsource = \"a commit\"\nreason = \"the third\"\ntouches = [\"src/regex/exec.c\", \"src/regex/impl.h\"]\n")
+    put("{dir}/VENDOR.toml", "[release]\nversion = \"9.9.9\"\n\n[[patch]]\npath = \"patches/a.patch\"\nsha256 = \"{digest("{dir}/patches/a.patch")}\"\nsource = \"git/commit/?id=c0\"\nmerged = true\nreason = \"the second line\"\ntouches = [\"src/regex/exec.c\"]\n\n[[patch]]\npath = \"patches/b.patch\"\nsha256 = \"{digest("{dir}/patches/b.patch")}\"\nsource = \"a list\"\nmerged = false\nreason = \"the third\"\ntouches = [\"src/regex/exec.c\", \"src/regex/impl.h\"]\nbeside = [\"src/regex/read.c\"]\n")
 }
 
 func make_package(dir: String) {
@@ -113,13 +117,15 @@ func test_import(release: String, package: String) {
     let imported = vendor("import", [release, package])
     check(imported.is_empty(), "the import: {imported}")
     let patched = (try! files_under("{package}/patched")).join(" ")
-    check(patched.equals("src/regex/exec.c src/regex/impl.h"), "only the files a patch changes: {patched}")
+    check(patched.equals("src/regex/exec.c src/regex/impl.h src/regex/read.c"),
+          "only the files a patch changes and the one beside them: {patched}")
+    check((try! read_text("{package}/patched/src/regex/read.c")).equals("#include \"impl.h\"\n"), "which is the release's")
     check((try! read_text("{package}/patched/src/regex/exec.c")).equals("one\nTWO\nTHREE\nfour\n"), "both patches, in order")
     check((try! read_text("{package}/upstream/src/regex/exec.c")).equals("one\ntwo\nthree\nfour\n"), "upstream keeps the release's file")
     // The directory a patch changes a source of is listed by name, and the
     // others by their globs.
     let manifest = try! read_text("{package}/Saw.toml")
-    check(manifest.contains("    # vendor: begin\n    \"patched/src/regex/exec.c\",\n    \"upstream/src/regex/comp.c\",\n    \"upstream/src/string/*.c\",\n    # vendor: end\n"),
+    check(manifest.contains("    # vendor: begin\n    \"patched/src/regex/exec.c\",\n    \"patched/src/regex/read.c\",\n    \"upstream/src/regex/comp.c\",\n    \"upstream/src/string/*.c\",\n    # vendor: end\n"),
           "the lists: {manifest}")
     let clean = vendor("check", [package])
     check(clean.is_empty(), "the check agrees with the import: {clean}")
@@ -131,6 +137,9 @@ func test_import(release: String, package: String) {
 
 func test_files(package: String) {
     refused(package, "patches/a.patch", "{patch_exec()}\n", ["patches/a.patch", "is not the patch VENDOR.toml pins"])
+    refused(package, "patches/c.patch", patch_exec(), ["patches/c.patch", "is no patch VENDOR.toml names"])
+    refused(package, "patched/src/regex/read.c", "#include <impl.h>\n",
+            ["patched/src/regex/read.c", "is not what the patches make"])
     refused(package, "patched/src/regex/exec.c", "one\nTWO\nthree\nfour\n",
             ["patched/src/regex/exec.c", "is not what the patches make"])
     refused(package, "patched/src/regex/comp.c", "c1\nc2\nc3\n",
@@ -145,19 +154,51 @@ func test_manifest(package: String) {
     refused_edit(package, "Saw.toml", "    \"sos/clone.c\",\n", "    \"sos/clone.c\",\n{by_name}",
                  ["upstream/src/regex/comp.c 2 times"])
     refused_edit(package, "Saw.toml", "\"patched/src/regex/exec.c\"", "\"upstream/src/regex/exec.c\"",
-                 ["compiles upstream/src/regex/exec.c", "which a patch changes"])
+                 ["compiles upstream/src/regex/exec.c", "which patched/ has"])
     refused_edit(package, "Saw.toml", by_name, "    \"upstream/src/regex/*.c\",\n",
-                 ["compiles upstream/src/regex/exec.c", "which a patch changes"])
+                 ["compiles upstream/src/regex/exec.c", "which patched/ has"])
     refused_edit(package, "Saw.toml", "    \"patched/src/regex/exec.c\",\n", "",
                  ["patched/src/regex/exec.c 0 times"])
 }
 
+/// What the pin says of a patch's merging is held to where the patch is from.
+func test_merged(package: String) {
+    let pin = "VENDOR.toml"
+    refused_edit(package, pin, "merged = true\n", "", ["patches/a.patch", "does not say whether it is merged"])
+    refused_edit(package, pin, "merged = true\n", "merged = false\n",
+                 ["patches/a.patch is not merged", "its source is the commit c0"])
+    refused_edit(package, pin, "merged = false\n", "merged = true\n",
+                 ["patches/b.patch is merged", "names no commit: a list"])
+    refused_edit(package, pin, "?id=c0\"", "?id=c1\"", ["patches/a.patch", "is not the commit c1"])
+}
+
+/// Each patch is held to its own `touches`, whatever the others' list, and
+/// `beside` to files that the package has and no patch changes.
+func test_touches(package: String) {
+    let pin = "VENDOR.toml"
+    let one = "touches = [\"src/regex/exec.c\"]"
+    let both = "touches = [\"src/regex/exec.c\", \"src/regex/impl.h\"]"
+    refused_edit(package, pin, one, both, ["touches lists src/regex/impl.h", "patches/a.patch does not change"])
+    refused_edit(package, pin, both, "touches = [\"src/regex/impl.h\"]",
+                 ["patches/b.patch changes src/regex/exec.c", "touches does not list"])
+    let beside = "beside = [\"src/regex/read.c\"]"
+    refused_edit(package, pin, beside, "beside = [\"src/regex/none.c\"]",
+                 ["beside lists src/regex/none.c", "the package does not take"])
+    refused_edit(package, pin, beside, "beside = [\"src/regex/exec.c\"]",
+                 ["beside lists src/regex/exec.c", "which a patch changes"])
+    refused_edit(package, pin, beside, "", ["patched/src/regex/read.c", "is no file the patches make"])
+}
+
 func test_pin(release: String, package: String) {
-    refused_edit(package, "VENDOR.toml", "source = \"a list\"\n", "", ["patches/a.patch", "states no source"])
+    refused_edit(package, "VENDOR.toml", "source = \"a list\"\n", "", ["patches/b.patch", "states no source"])
     refused_edit(package, "VENDOR.toml", "reason = \"the third\"\n", "", ["patches/b.patch", "states no reason"])
+    test_merged(package)
+    test_touches(package)
     // A pin with no patch, and a `patched/` that is still there.
     let pin = try! read_text("{package}/VENDOR.toml")
     put("{package}/VENDOR.toml", "[release]\nversion = \"9.9.9\"\n")
+    says(vendor("check", [package]), ["patches/a.patch", "is no patch VENDOR.toml names"], "patches/ with no patch pinned")
+    ran(["rm", "-rf", "{package}/patches"])
     says(vendor("check", [package]), ["patched/src/regex/exec.c", "is no file the patches make"], "patched/ with no patch")
     check(vendor("import", [release, package]).is_empty(), "the import with no patch")
     let none = vendor("check", [package])
@@ -165,11 +206,12 @@ func test_pin(release: String, package: String) {
     // A patch that does not fit leaves the package as it was.
     put("{package}/VENDOR.toml", pin)
     put("{package}/patches/a.patch", patch_exec().replace(" one\n", " ONE\n"))
+    put("{package}/patches/b.patch", patch_both())
     write_pin(package)
     says(vendor("import", [release, package]), ["patches/a.patch", "does not apply"], "another context")
     check((try! read_text("{package}/upstream/src/regex/exec.c")).contains("two"), "and upstream/ is still there")
     // A patch whose text says it is under other terms.
-    put("{package}/patches/a.patch", "This change is under the GPL.\n{patch_exec()}")
+    put("{package}/patches/a.patch", "{patch_exec()}This change is under the GPL.\n")
     write_pin(package)
     says(vendor("import", [release, package]), ["patches/a.patch", "terms that do not fit"], "a patch under the GPL")
 }

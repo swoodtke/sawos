@@ -90,6 +90,38 @@ void time_zone(void)
 	CHECK(!strcmp(text, "1970-01-01 00:00:00 UTC +0000"), "%s", text);
 }
 
+/* A zone file of the format's first version, whose times are 32 bits and which
+ * has no second part: ONE at +1:30, and TWO at +5:45 from 100000 to 2000000000
+ * seconds. */
+static const unsigned char first_version[] = {
+	'T', 'Z', 'i', 'f', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	/* The counts: universal, standard, leap seconds, times, types, names. */
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 8,
+	0x00, 0x01, 0x86, 0xa0, 0x77, 0x35, 0x94, 0x00,
+	1, 0,
+	0x00, 0x00, 0x15, 0x18, 0, 0,
+	0x00, 0x00, 0x50, 0xdc, 0, 4,
+	'O', 'N', 'E', 0, 'T', 'W', 'O', 0,
+};
+
+void time_version(void)
+{
+	char zone[300] = ":";
+	struct tm tm;
+	const char *text;
+	FILE *f = fopen("first", "w");
+
+	NEED(f && fwrite(first_version, 1, sizeof first_version, f) == sizeof first_version && fclose(f) == 0, "%s",
+	     strerror(errno));
+	NEED(getcwd(zone + 1, sizeof zone - 10), "%s", strerror(errno));
+	set_zone(strcat(zone, "/first"));
+	text = local_text(0, &tm);
+	CHECK(!strcmp(text, "1970-01-01 01:30:00 ONE +0130"), "%s", text);
+	text = local_text(1000000000, &tm);
+	CHECK(!strcmp(text, "2001-09-09 07:31:40 TWO +0545"), "%s", text);
+	unlink("first");
+}
+
 void time_format(void)
 {
 	char text[200], small[5];

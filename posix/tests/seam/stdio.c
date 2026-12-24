@@ -7,12 +7,14 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <wchar.h>
 #include "seam.h"
 
 #define MOST 32768
@@ -527,4 +529,55 @@ void stdio_unlinked(void)
 	CHECK(bad < 0, "byte %ld", bad);
 	CHECK(fgets(in, 10, g) && !strcmp(in, "other"), "%s", in);
 	CHECK(fclose(f) == 0 && fclose(g) == 0, "%s", strerror(errno));
+}
+
+/* A stream over memory keeps what fits. A write past the end says so, and the
+ * array's last byte is the program's where the text fills it. */
+void stdio_memory(void)
+{
+	char room[5] = "....";
+	FILE *f = fmemopen(room, 4, "w");
+	int r;
+
+	NEED(f, "%s", strerror(errno));
+	CHECK(fwrite("wxyz", 1, 4, f) == 4 && fclose(f) == 0, "%s", strerror(errno));
+	CHECK(!memcmp(room, "wxyz", 4) && room[4] == 0, "%02x %02x %02x %02x %02x", room[0], room[1], room[2],
+	      room[3], room[4]);
+
+	f = fmemopen(room, 4, "w");
+	NEED(f, "%s", strerror(errno));
+	fputs("123456", f);
+	errno = 0;
+	r = fflush(f);
+	CHECK(r == EOF && errno == ENOSPC && ferror(f), "%d, error %d: %s", r, ferror(f), strerror(errno));
+	CHECK(!memcmp(room, "1234", 4), "%.4s", room);
+	fclose(f);
+
+	/* A text that fits is followed by a NUL. */
+	f = fmemopen(room, 4, "w");
+	NEED(f, "%s", strerror(errno));
+	CHECK(fputs("ab", f) >= 0 && fclose(f) == 0 && !memcmp(room, "ab", 3), "%.4s", room);
+}
+
+/* The formats that fail. A field as wide as the least `int` is one no output
+ * can hold; and where `asprintf` fails, the pointer is null, which is more
+ * than POSIX promises. */
+void stdio_format(void)
+{
+	static const wchar_t none[] = { 0xd800, 0 };
+	wchar_t wide[8];
+	char text[8], *made = text;
+	volatile int width = INT_MIN;
+	int r;
+
+	errno = 0;
+	r = snprintf(text, sizeof text, "%*d", width, 1);
+	CHECK(r == -1 && errno == EOVERFLOW, "snprintf is %d: %s", r, strerror(errno));
+	errno = 0;
+	r = swprintf(wide, 8, L"%*d", width, 1);
+	CHECK(r == -1 && errno == EOVERFLOW, "swprintf is %d: %s", r, strerror(errno));
+	errno = 0;
+	r = asprintf(&made, "%ls", none);
+	CHECK(r == -1 && errno == EILSEQ, "asprintf is %d: %s", r, strerror(errno));
+	CHECK(!made, "the pointer is as it was: %d", made == text);
 }

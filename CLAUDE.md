@@ -319,7 +319,8 @@ posix/             # the POSIX userspace's C and its backend, arm64 only:
                    # `expected.toml`; and seam/, the seam suite: C programs
                    # against the POSIX API alone that hold the C library where
                    # it meets the backend, a file to a family (stdio, dirent,
-                   # malloc, start-up, spawn, signals, time, passwd, errno),
+                   # malloc, start-up, spawn, signals, time, passwd, errno, and
+                   # what the library works out by itself),
                    # one image whose first argument names the test, with the
                    # archive's `passwd` and time zone (zone/)), and runner/
                    # (`posixrun`, the
@@ -581,8 +582,9 @@ value can tell from a plain store. It also runs `vendor musl check`
 (`_check_vendored_musl`), which holds the vendored musl and its patches to
 their pin, `patched/` to what the patches make, each generated file to what the
 import writes and the manifest to one compile of each source; a copy with an
-edited upstream file, patch or patched file, a patched file no patch makes, or
-a source gone from the lists must be refused by name.
+edited upstream file, patch or patched file, a patch the pin does not name, a
+patched file no patch makes, or a source gone from the lists must be refused by
+name.
 `_check_vendored_compilerrt` does the same
 for compiler-rt (`vendor compilerrt check`: upstream/ to its digests, builtins/
 to what the patches make, with an edited upstream file, an edited patched file

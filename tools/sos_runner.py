@@ -7146,8 +7146,9 @@ def _check_vendored_musl(blade_bin):
     lists of `Saw.toml` and the table of Linux system call numbers as the
     import would write them. Then a copy of the package with one slip must be
     refused, naming the file: a vendored header, a patch and a patched file
-    edited, a patched file that no patch makes, and a source gone from the
-    lists. A check that passed one would hold nothing.
+    edited, a patch the pin does not name, a patched file that no patch makes,
+    and a source gone from the lists. A check that passed one would hold
+    nothing.
     """
     import shutil
     import tempfile
@@ -7175,6 +7176,8 @@ def _check_vendored_musl(blade_bin):
                  "not the file the pin names"),
                 ("patches/0001-regexec-multibyte.patch", edited, None,
                  "is not the patch VENDOR.toml pins"),
+                ("patches/unnamed.patch", edited, None,
+                 "is no patch VENDOR.toml names"),
                 ("patched/src/regex/regexec.c", edited, None,
                  "is not what the patches make"),
                 ("patched/src/regex/glob.c", edited, None,

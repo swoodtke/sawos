@@ -1,4 +1,5 @@
-/* The seam suite: tests of the C library where it meets the backend.
+/* The seam suite: tests of the C library where it meets the backend, and in
+ * library.c of what it works out by itself.
  *
  * The first argument names the test, which the runner takes from
  * `/etc/posixrun.list`, or, for a child a test spawns, one of the `child-`
@@ -161,12 +162,15 @@ static const struct {
 	{ "stdio_flush", stdio_flush },
 	{ "stdio_errors", stdio_errors },
 	{ "stdio_unlinked", stdio_unlinked },
+	{ "stdio_memory", stdio_memory },
+	{ "stdio_format", stdio_format },
 	{ "dirent_large", dirent_large },
 	{ "dirent_rewind", dirent_rewind },
 	{ "dirent_remove", dirent_remove },
 	{ "dirent_seek", dirent_seek },
 	{ "dirent_serial", dirent_serial },
 	{ "dirent_kinds", dirent_kinds },
+	{ "dirent_scan", dirent_scan },
 	{ "names_files", names_files },
 	{ "names_cwd", names_cwd },
 	{ "names_args", names_args },
@@ -190,10 +194,14 @@ static const struct {
 	{ "signal_jump_read", signal_jump_read },
 	{ "signal_starved", signal_starved },
 	{ "time_zone", time_zone },
+	{ "time_version", time_version },
 	{ "time_format", time_format },
 	{ "time_clocks", time_clocks },
 	{ "passwd_lookup", passwd_lookup },
 	{ "passwd_missing", passwd_missing },
+	{ "library_regex", library_regex },
+	{ "library_fnmatch", library_fnmatch },
+	{ "library_numbers", library_numbers },
 	{ "errno_failures", errno_failures },
 	{ "errno_kept", errno_kept },
 	{ "errno_handler", errno_handler },

@@ -4,18 +4,20 @@
 //! digest of each file taken), the files themselves under `upstream/` (and
 //! `COPYRIGHT` and `VERSION` at its top), `patches/` (upstream's own later
 //! changes, each held to a digest by the pin), `patched/` (each file a patch
-//! changes, with the patches applied, and no other), the headers the build
-//! generates under `generated/` and `Saw.toml`, whose source lists sit between
-//! two marker lines. `pin` writes the digests from an unpacked release,
-//! `import` holds the release to them and writes everything else but the
-//! patches, and `check` holds the package to the digests and to what `import`
-//! would write from it, so a hand edit of a vendored file, of a patch, of a
-//! patched or a generated file or of the lists is found by its name.
+//! changes, with the patches applied, those the pin puts beside them, and no
+//! other), the headers the build generates under `generated/` and `Saw.toml`,
+//! whose source lists sit between two marker lines. `pin` writes the digests
+//! from an unpacked release, `import` holds the release to them and writes
+//! everything else but the patches, and `check` holds the package to the
+//! digests and to what `import` would write from it, so a hand edit of a
+//! vendored file, of a patch, of a patched or a generated file or of the lists
+//! is found by its name.
 
 import vendor.failure.{VendorError}
 import vendor.musl.{alltypes, block_lines, compiled_once, contains, linux_syscalls, select,
                     source_lists, syscall_h, version_h, with_block}
-import vendor.patches.{Patches, check_patches, copy_files, make_patched, patch_paths, same_tree}
+import vendor.patches.{Patches, check_merged, check_patches, copy_files, make_patched, patch_paths,
+                       same_tree}
 import vendor.pin.{Digests, Pin, digests_text, read_digests, read_pin}
 import vendor.terms.{fitting_terms}
 import vendor.tool.{copy_file, files_under, is_directory, read_text, sha256_of, tool_stdout,
@@ -120,7 +122,7 @@ public func pin_release(release: String, package: String) -> Result<Void, Vendor
 
 /// The files the package holds that the tool writes, as `import` writes them
 /// and `check` expects them, from the vendored inputs: `kept` is the names of
-/// the files taken and `patched` of those a patch changes. `syscalls` is where
+/// the files taken and `patched` of those in `patched/`. `syscalls` is where
 /// the table of Linux system call numbers goes, or "" for none.
 public func made_files(package: String, kept: &Vector<String>, patched: &Vector<String>, syscalls: String) -> Result<Vector<Made>, VendorError> {
     let arch = "{package}/upstream/arch/aarch64/bits"
@@ -142,9 +144,11 @@ public func made_files(package: String, kept: &Vector<String>, patched: &Vector<
     return move made
 }
 
-/// Holds the patches to their digests, and their text to terms that fit.
+/// Holds the patches to their digests, to where the pin says they are from,
+/// and their text to terms that fit.
 func fitting_patches(package: String, patches: &Patches) -> Result<Void, VendorError> {
     try check_patches(package, &patches)
+    try check_merged(package, &patches)
     let paths = patch_paths(package, &patches)
     fitting_terms(&paths)
 }
@@ -194,14 +198,14 @@ public func import_release(release: String, package: String, syscalls: String) -
     let _ = try tool_stdout(&remove)
     try result
 
-    let made = try made_files(package, &names, &pin.patches.touches, syscalls)
+    let made = try made_files(package, &names, &pin.patches.files, syscalls)
     i = 0
     while i < made.len() {
         let one = made.find(i)!
         try write_text(one.path, one.text)
         i = i + 1
     }
-    try compiled_once(try read_text("{package}/Saw.toml"), &names, &pin.patches.touches)
+    try compiled_once(try read_text("{package}/Saw.toml"), &names, &pin.patches.files)
     print("imported {names.len()} files of musl {pin.version}, with {pin.patches.list.len()} patches")
     return
 }
@@ -214,7 +218,7 @@ func replace_files(release: String, names: &Vector<String>, package: String, pat
     let clear: Vector<String> = ["rm", "-rf", "{package}/upstream", "{package}/patched", "{package}/COPYRIGHT",
                                  "{package}/VERSION"]
     let _ = try tool_stdout(&clear)
-    try copy_files(&patches.touches, "{scratch}/patched", "{package}/patched")
+    try copy_files(&patches.files, "{scratch}/patched", "{package}/patched")
     var i = 0
     while i < names.len() {
         let name = names.get(i) ?? ""
@@ -254,8 +258,8 @@ public func check_package(package: String, syscalls: String) -> Result<Void, Ven
     }
     try fitting_patches(package, &pin.patches)
     try check_patched(package, &found, &pin.patches)
-    try compiled_once(try read_text("{package}/Saw.toml"), &found, &pin.patches.touches)
-    let made = try made_files(package, &found, &pin.patches.touches, syscalls)
+    try compiled_once(try read_text("{package}/Saw.toml"), &found, &pin.patches.files)
+    let made = try made_files(package, &found, &pin.patches.files, syscalls)
     i = 0
     while i < made.len() {
         let one = made.find(i)!

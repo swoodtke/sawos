@@ -361,3 +361,30 @@ void dirent_kinds(void)
 	errno = 0;
 	CHECK(!opendir("e") && errno == ENOENT, "%s", strerror(errno));
 }
+
+/* What `errno` was at each call of the filter below. */
+static int seen_errno, filtered;
+
+static int keep_etc(const struct dirent *e)
+{
+	filtered++;
+	if (errno == 0)
+		seen_errno++;
+	return !strcmp(e->d_name, "etc");
+}
+
+/* No function sets `errno` to 0, and the filter of a scan is a place where a
+ * program can look. */
+void dirent_scan(void)
+{
+	struct dirent **list = 0;
+	int n;
+
+	errno = ERANGE;
+	n = scandir("/", &list, keep_etc, alphasort);
+	CHECK(n == 1 && !strcmp(list[0]->d_name, "etc") && errno == ERANGE, "%d entries: %s", n, strerror(errno));
+	CHECK(filtered > 1 && seen_errno == 0, "errno was 0 at %d of the filter's %d calls", seen_errno, filtered);
+	if (n == 1)
+		free(list[0]);
+	free(list);
+}

@@ -10,11 +10,14 @@ aarch64. `VENDOR.toml` is the pin; `tools/vendor` holds the tree to it.
   is not here (musl's rule), and neither is a file the overlay stands in for
   (`VENDOR.toml` says each, with its reason). `upstream.sha256` has the SHA-256
   of every file taken, `COPYRIGHT` and `VERSION` included.
-- `patches/` and `patched/`: changes upstream made after the release, each a
-  memory fault or a wrong match mended in a file the build compiles, and those
-  files with the changes made, and no other. `VENDOR.toml` says of each where it
-  is from, whether musl has merged it and what it mends. `upstream/` keeps the
-  release's file, and the build compiles the one in `patched/`.
+- `patches/` and `patched/`: changes upstream made after the release to files
+  the build compiles, and those files with the changes made. `VENDOR.toml` says
+  of each patch where it is from, whether musl has merged it, what it mends and
+  the files it changes (`touches`). `upstream/` keeps the release's file, and
+  the build compiles the one in `patched/`. A source finds a header it includes
+  in quotes beside itself first, so a patched header is read by the sources in
+  `patched/` alone: where the others of its directory must read it too, the
+  patch names them (`beside`), and `patched/` has them as the release does.
 - `generated/`: the headers musl's build writes (`bits/alltypes.h`,
   `bits/syscall.h`, `version.h`), written by `tools/vendor` by musl's own rules.
 - `sos/`: the overlay. `syscall_arch.h` makes musl's `__syscall0` to
@@ -78,5 +81,8 @@ review the diff.
 vendored tree and the patches to the pin, `patched/` to what the patches make,
 every written file to what the import would write, and `Saw.toml` to one compile
 of each source: one that is compiled twice or not at all is refused by its name.
+A file of `patches/` that the pin does not name is refused, and so are a patch
+that changes other files than its own `touches` lists and one whose `merged`
+does not agree with its source: a merged patch is the commit its source names.
 The runner runs it, and refuses an edited file by name. The table of Linux
 system call numbers (`posix/rt/src/linux/syscall.saw`) is one of those files.

@@ -5,12 +5,18 @@
 //! A package keeps the files a patch changes in `patched/`, and no other, laid
 //! out as the release is: `upstream/` stays the release's, and the patches are
 //! the whole of the difference. Each patch is held to its digest, applies with
-//! no fuzz, and changes only the files its `touches` lists.
+//! no fuzz, and changes the files its own `touches` lists and no other, and
+//! every file of `patches/` is one the pin names.
+//!
+//! A source finds a header it includes in quotes beside itself first, so a
+//! header in `patched/` is read by the sources there and by no other of its
+//! directory. A patch that changes a header names in `beside` the files that
+//! must read it: `patched/` has those too, as the release has them.
 
 import toml.{TomlTable}
 import vendor.failure.{VendorError}
 import vendor.musl.{contains}
-import vendor.tool.{copy_file, files_under, sha256_of, tool_stdout}
+import vendor.tool.{copy_file, files_under, is_directory, read_text, sha256_of, tool_stdout}
 
 /// The strings of the array `key` of `table`, in order.
 public func strings(table: &TomlTable, key: String, file: String) -> Result<Vector<String>, VendorError> {
@@ -30,26 +36,46 @@ public func strings(table: &TomlTable, key: String, file: String) -> Result<Vect
     return move out
 }
 
-/// One patch: its path from the package's top, and its SHA-256.
+/// One patch: its path from the package's top, its SHA-256 and the files it
+/// changes. Of a patch of upstream's own, `source` is where it was taken from
+/// and `merged` whether that is a commit of upstream's repository.
 public struct Patch {
     path: String
     sha: String
+    touches: Vector<String>
+    source: String
+    merged: Bool
 }
 
-/// The patches of a pin, in the order they apply, and every file they change.
+extension Patch: NoCopy {}
+
+/// The patches of a pin, in the order they apply, and the files of `patched/`:
+/// `touches`, every file a patch changes, and `files`, those and every file a
+/// patch's `beside` lists.
 public struct Patches {
     list: Vector<Patch>
     touches: Vector<String>
+    files: Vector<String>
 }
 
 extension Patches: NoCopy {}
 
+/// Puts each of `names` that `into` does not hold at its end.
+func add_new(into: &var Vector<String>, names: &Vector<String>) {
+    for name in names {
+        if not contains(&into, name) {
+            try! into.push(name)
+        }
+    }
+}
+
 /// The `[[patch]]` entries of the pin at `file`, each of which says why. With
 /// `sourced`, for a package whose patches are upstream's own, each also says
-/// where it was taken from.
+/// where it was taken from and whether upstream has merged it.
 public func read_patches(root: &TomlTable, file: String, sourced: Bool) -> Result<Patches, VendorError> {
     var out = Vector<Patch>()
-    var touches = Vector<String>()
+    var all_touched = Vector<String>()
+    var all_beside = Vector<String>()
     if let list = root.array("patch") {
         var i = 0
         while i < list.len() {
@@ -63,24 +89,37 @@ public func read_patches(root: &TomlTable, file: String, sourced: Bool) -> Resul
                 let _ = try entry.string("reason") catch {
                     return VendorError(message: "{file}: patch {i} ({path}) states no reason: {error}")
                 }
+                var source = ""
+                var merged = false
                 if sourced {
-                    let _ = try entry.string("source") catch {
+                    source = try entry.string("source") catch {
                         return VendorError(message: "{file}: patch {i} ({path}) states no source: {error}")
                     }
-                }
-                for name in try strings(&entry, "touches", file) {
-                    if not contains(&touches, name) {
-                        try! touches.push(name)
+                    merged = try entry.boolean("merged") catch {
+                        return VendorError(message: "{file}: patch {i} ({path}) does not say whether it is merged: {error}")
                     }
                 }
-                try! out.push(Patch(path: path, sha: sha))
+                let touches = try strings(&entry, "touches", file)
+                add_new(&var all_touched, &touches)
+                if entry.contains("beside") {
+                    let beside = try strings(&entry, "beside", file)
+                    add_new(&var all_beside, &beside)
+                }
+                try! out.push(Patch(path: path, sha: sha, touches: move touches, source: source, merged: merged))
             } else {
                 return VendorError(message: "{file}: `patch` is an array of tables: write each as [[patch]]")
             }
             i = i + 1
         }
     }
-    return Patches(list: move out, touches: move touches)
+    for name in all_beside {
+        if contains(&all_touched, name) {
+            return VendorError(message: "{file}: a patch's beside lists {name}, which a patch changes")
+        }
+    }
+    var files = all_touched.copy()
+    add_new(&var files, &all_beside)
+    return Patches(list: move out, touches: move all_touched, files: move files)
 }
 
 /// The paths of the patches of the package at `package`.
@@ -92,8 +131,63 @@ public func patch_paths(package: String, patches: &Patches) -> Vector<String> {
     return move paths
 }
 
-/// Holds each patch to its digest.
+/// Holds the files of the package's `patches/` to `named`, the paths of the
+/// patches its pin names: one the pin does not name is never applied, and says
+/// nothing of that itself.
+public func check_named(package: String, named: &Vector<String>) -> Result<Void, VendorError> {
+    if not is_directory("{package}/patches") {
+        return
+    }
+    for name in try files_under("{package}/patches") {
+        if not contains(&named, "patches/{name}") {
+            return VendorError(message: "{package}/patches/{name} is no patch VENDOR.toml names: name it there, or take the file away")
+        }
+    }
+    return
+}
+
+/// The commit that the address `source` names, as cgit writes one, or "" for
+/// an address that names none.
+func commit_of(source: String) -> String {
+    let mark = "/commit/?id="
+    if let at = source.index_of(mark) {
+        return source.substring(at + mark.len(), source.len())
+    }
+    ""
+}
+
+/// Holds what the pin says of each patch's merging to where the patch is from:
+/// a merged one is the commit its `source` names, which the first line
+/// `git format-patch` writes names too, and the source of one that is not
+/// merged is no commit.
+public func check_merged(package: String, patches: &Patches) -> Result<Void, VendorError> {
+    for patch in patches.list {
+        let commit = commit_of(patch.source)
+        if not patch.merged {
+            if not commit.is_empty() {
+                return VendorError(message: "VENDOR.toml says {patch.path} is not merged, and its source is the commit {commit}")
+            }
+            continue
+        }
+        if commit.is_empty() {
+            return VendorError(message: "VENDOR.toml says {patch.path} is merged, and its source names no commit: {patch.source}")
+        }
+        let text = try read_text("{package}/{patch.path}")
+        if not text.starts_with("From {commit} ") {
+            return VendorError(message: "{package}/{patch.path} is not the commit {commit}, which VENDOR.toml says it is")
+        }
+    }
+    return
+}
+
+/// Holds each patch to its digest, and `patches/` to the patches the pin
+/// names.
 public func check_patches(package: String, patches: &Patches) -> Result<Void, VendorError> {
+    var named = Vector<String>()
+    for patch in patches.list {
+        try! named.push(patch.path)
+    }
+    try check_named(package, &named)
     let paths = patch_paths(package, &patches)
     let have = try sha256_of(&paths)
     var i = 0
@@ -107,19 +201,22 @@ public func check_patches(package: String, patches: &Patches) -> Result<Void, Ve
     return
 }
 
-/// Makes `into` the patched files: each file the pin says a patch changes,
-/// from `source`, whose files are `names`, then each patch in order with no
-/// fuzz, refused by its name when a hunk does not fit, when its change is
-/// there already (`-N`) or when it is for a file the pin does not list. The
-/// files that then differ must be all the pin lists.
+/// Makes `into` the patched files: each file the pin has in `patched/`, from
+/// `source`, whose files are `names`, then each patch in order with no fuzz,
+/// refused by its name when a hunk does not fit, when its change is there
+/// already (`-N`) or when it is for a file the pin does not list. The files
+/// that differ after a patch from what they were before it must be the ones its
+/// own `touches` lists.
 public func make_patched(source: String, names: &Vector<String>, package: String, patches: &Patches, into: String) -> Result<Void, VendorError> {
-    for name in patches.touches {
+    for name in patches.files {
         if not contains(&names, name) {
-            return VendorError(message: "VENDOR.toml's touches lists {name}, which the package does not take")
+            let key = if contains(&patches.touches, name) { "touches" } else { "beside" }
+            return VendorError(message: "VENDOR.toml's {key} lists {name}, which the package does not take")
         }
     }
     try ensure_empty(into)
-    try copy_files(&patches.touches, source, into)
+    try copy_files(&patches.files, source, into)
+    var before = try tree_of(into)
     let here = try absolute(package)
     for patch in patches.list {
         let argv: Vector<String> = ["patch", "-p1", "-F", "0", "-N", "-t", "--no-backup-if-mismatch", "-s", "-d", into,
@@ -127,9 +224,12 @@ public func make_patched(source: String, names: &Vector<String>, package: String
         let _ = try tool_stdout(&argv) catch {
             return VendorError(message: "{patch.path} does not apply to the files it patches: {error.message}")
         }
+        let after = try tree_of(into)
+        let touched = differing(&before, &after)
+        try check_touches("{package}/{patch.path}", &patch.touches, &touched)
+        before = move after
     }
-    let touched = try changed_files(&patches.touches, source, into)
-    check_touches("{package}/patches", &patches.touches, &touched)
+    return
 }
 
 /// Makes the directory `path`, empty.
@@ -157,47 +257,73 @@ public func copy_files(names: &Vector<String>, from: String, to: String) -> Resu
     return
 }
 
-/// The files in which the tree `into` differs from the files `kept` of
-/// `source`, in byte order: each that only one of them has, and each whose
-/// bytes are not the same. It compares the trees and does not read the patch,
-/// since `patch` takes the name of a file from headers of several forms.
-public func changed_files(kept: &Vector<String>, source: String, into: String) -> Result<Vector<String>, VendorError> {
-    let present = try files_under(into)
+/// The files of a tree, in byte order, and the SHA-256 of each.
+struct Tree {
+    names: Vector<String>
+    sums: Vector<String>
+}
+
+extension Tree: NoCopy {}
+
+/// The files `names` of the tree at `dir`.
+func tree_with(dir: String, names: &Vector<String>) -> Result<Tree, VendorError> {
+    var sorted = names.copy()
+    sorted.sort()
+    var paths = Vector<String>()
+    for name in sorted {
+        try! paths.push("{dir}/{name}")
+    }
+    let sums = try sha256_of(&paths)
+    return Tree(names: move sorted, sums: move sums)
+}
+
+/// Every file of the tree at `dir`.
+func tree_of(dir: String) -> Result<Tree, VendorError> {
+    let names = try files_under(dir)
+    tree_with(dir, &names)
+}
+
+/// The files in which two trees differ, in byte order: each that only one of
+/// them has, and each whose bytes are not the same.
+func differing(was: &Tree, now: &Tree) -> Vector<String> {
     var out = Vector<String>()
-    var both = Vector<String>()
-    var before = Vector<String>()
-    var after = Vector<String>()
     var i = 0
-    while i < kept.len() {
-        let name = kept.get(i) ?? ""
-        i = i + 1
-        if contains(&present, name) {
-            try! both.push(name)
-            try! before.push("{source}/{name}")
-            try! after.push("{into}/{name}")
-        } else {
+    while i < was.names.len() {
+        let name = was.names.get(i) ?? ""
+        let at = position(&now.names, name)
+        if at < 0 || not (was.sums.get(i) ?? "").equals(now.sums.get(at) ?? "") {
             try! out.push(name)
         }
-    }
-    i = 0
-    while i < present.len() {
-        let name = present.get(i) ?? ""
         i = i + 1
-        if not contains(&kept, name) {
+    }
+    for name in now.names {
+        if position(&was.names, name) < 0 {
             try! out.push(name)
         }
-    }
-    let was = try sha256_of(&before)
-    let now = try sha256_of(&after)
-    i = 0
-    while i < both.len() {
-        if not (was.get(i) ?? "").equals(now.get(i) ?? "") {
-            try! out.push(both.get(i) ?? "")
-        }
-        i = i + 1
     }
     out.sort()
     return move out
+}
+
+/// Where `names` holds `name`, or -1.
+func position(names: &Vector<String>, name: String) -> Int {
+    var i = 0
+    while i < names.len() {
+        if (names.get(i) ?? "").equals(name) {
+            return i
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// The files in which the tree `into` differs from the files `kept` of
+/// `source`, in byte order. It compares the trees and does not read the patch,
+/// since `patch` takes the name of a file from headers of several forms.
+public func changed_files(kept: &Vector<String>, source: String, into: String) -> Result<Vector<String>, VendorError> {
+    let was = try tree_with(source, &kept)
+    let now = try tree_of(into)
+    return differing(&was, &now)
 }
 
 /// Holds `touched`, the files the patch at `path` changed, to `listed`, the
