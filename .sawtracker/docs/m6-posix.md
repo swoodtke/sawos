@@ -1070,8 +1070,12 @@ mounting, the lookups held under that point, and every later one, answer
 `ENXIO`. Dynamic mounts later are the same op on handles a running server
 hands out.
 
-**One global namespace in M6.** Every POSIX process holds a sibling of one
-inlet to `namespaced`. Per-process namespaces (Plan 9's, or `chroot`'s) are
+**One global namespace in M6.** Every POSIX process has a connection of its
+own to one `namespaced`, which `procd` makes and hands over with a `Serve`
+(Section 3.6), so what a process leaves uncollected in its ring keeps no other
+from the namespace (`SO:server-limits` §4.2). A lookup that finds the connection
+to a mounted server full waits in the forwarder's held table, in order, until
+there is room. Per-process namespaces (Plan 9's, or `chroot`'s) are
 later, and need no new mechanism: a process's namespace is whichever
 namespace connection it holds, so `procd` would give a child a connection to
 a different `namespaced`, or to a namespace server mounted elsewhere.
@@ -1436,8 +1440,9 @@ only after the copy that delivers it succeeded.
 **A POSIX pipe has no name, so it is not the namespace's.** M6 serves pipes
 from a small service of their own, `piped`, through the same description ops
 a file has (`Read`, `Write`, `Fstat`, `SetFlags`, `Poll`), so the backend
-treats a pipe end as any other fd. Every POSIX process holds a sibling of one
-inlet to `piped`, given at spawn. `pipe2()` is one `MakePipe` call on it;
+treats a pipe end as any other fd. Every POSIX process has a connection of its
+own to `piped`, which `procd` makes at the spawn as it does the one to
+`namespaced`. `pipe2()` is one `MakePipe` call on it;
 `piped` makes two connections, the read end's and the write end's, and
 replies with both inlets. The pipe's buffer (64 KiB) is in `piped`.
 
@@ -1496,9 +1501,8 @@ into the reader's.
 `ProcessCreate` and `Mint` among them; a user RAM pool, whose allocations
 carry no `Physical`; the RTC's window, until it has read the clock offset;
 inlets to `namespaced` (to open the first programs and their terminal,
-`/dev/console`) and to `piped`, each with `Mint`, since it gives every
-child a sibling of its `piped` inlet and each first program one of its
-`namespaced` inlet; the Process handle of every POSIX process it made, each
+`/dev/console`, and to hand each process's own connection over) and to
+`piped` (for the latter); the Process handle of every POSIX process it made, each
 attached to its Waiter before its start so it learns every death; and, per
 process, the inlet of the process's signal pipe, the outlet of its
 `procproto` connection and its spawn right (below). How many of each it
@@ -1561,7 +1565,7 @@ permitted.
 
 | op | carries | answers |
 |---|---|---|
-| `SpawnBegin` | the executable's image, the `Memory` its file's server answered the parent's `Image` with, and a sibling of the parent's `namespaced` inlet (carried handles); flags (exec or spawn, and `FLAG_NOSPAWN`: the child starts without the spawn right); the child's state (process group, new session, blocked set, ignored set, umask, and for an exec the real-time timer's time left and interval); the spawn block's length, argv and envp count and fd count; the block's first 8 KiB as one or two `Read` areas. The block holds argv, envp, the cwd and each planned fd's number, kind and, for a directory, its absolute path | status |
+| `SpawnBegin` | the executable's image, the `Memory` its file's server answered the parent's `Image` with (a carried handle); flags (exec or spawn, and `FLAG_NOSPAWN`: the child starts without the spawn right); the child's state (process group, new session, blocked set, ignored set, umask, and for an exec the real-time timer's time left and interval); the spawn block's length, argv and envp count and fd count; the block's first 8 KiB as one or two `Read` areas. The block holds argv, envp, the cwd and each planned fd's number, kind and, for a directory, its absolute path | status |
 | `SpawnArgs` | the block offset it continues at; the block's next 8 KiB as one or two `Read` areas | status |
 | `SpawnFds` | up to four fd inlets per message with their fd numbers | status |
 | `SpawnGo` | for an exec, the caller's pending set | the pid, or an errno; nothing to a successful exec, whose caller `procd` ends |
@@ -1640,9 +1644,8 @@ and truncates nothing. Otherwise the core, in this order:
    for the scheduling values themselves answer `ENOSYS`).
    `POSIX_SPAWN_NOSPAWN_NP` starts the child without the spawn right
    (`SpawnAttrs.no_spawn`, above).
-5. **Sends the request**: `SpawnBegin` with the executable's image, a
-   minted sibling of the parent's `namespaced` inlet (the child's
-   namespace), the state and the spawn block's first 8 KiB; a `SpawnArgs`
+5. **Sends the request**: `SpawnBegin` with the executable's image, the
+   state and the spawn block's first 8 KiB; a `SpawnArgs`
    for each further 8 KiB of the block; `SpawnFds` with a minted sibling of
    each planned inlet at its child-side number, four to a message;
    `SpawnGo`, whose reply is the pid or the errno. The ops are one request
@@ -1708,13 +1711,15 @@ fewer than `PROCS_MAX` processes (its budget, below; `EAGAIN` otherwise):
    ceilings, set its band map (Normal below every server's), record its
    group and session, create its `procproto` connection and its signal pipe
    (`PipeCreate` twice), give its System sibling with an ordinary child's
-   rights, never `procd`'s own (`CHILD_SYSTEM`, the tags below), a sibling
-   of `procd`'s own `piped` inlet, a sibling of the
+   rights, never `procd`'s own (`CHILD_SYSTEM`, the tags below), its own
+   connections to `namespaced` and `piped` (`PipeCreate` twice more, through
+   the child's Process and charged to it, each serving end handed over with a
+   `Serve` on the image's connection to that server; one refused is the
+   spawn's `EAGAIN`, with nothing started), a sibling of the
    user pool (`Allocate | Map | MapWrite | Transfer | Mint`, no `MapExecute`, no
    `Physical`), the spawn record (the half-built spawn's `Memory`, which
    holds the block the parent's messages filled, completed with the signal
-   state, pids and the clock offset), the namespace inlet and the fd inlets
-   the parent sent, the inlet of its `procproto` connection and the outlet
+   state, pids and the clock offset), the fd inlets the parent sent, the inlet of its `procproto` connection and the outlet
    of its signal pipe, each under its tag (below). The executable's image
    is released once `ProcessCreate` has answered.
 4. Attach the child's Process handle to its Waiter, then `Start` it, and
@@ -1797,8 +1802,8 @@ sibling's word is the child's boot word:
 | 1 | `TAG_SYSTEM` | the System sibling, an ordinary child's (`CHILD_SYSTEM`) | `ProcessSelf`, `ClockGet`, `Random`, `Transfer` | needs it |
 | 2 | `TAG_RECORD` | the spawn record | `Map` | needs it |
 | 3 | `TAG_POOL` | a sibling of the user pool | `Allocate`, `Map`, `MapWrite`, `Transfer`, `Mint` | needs it |
-| 4 | `TAG_NAMESPACE` | the namespace inlet `SpawnBegin` carried | as carried | keeps it |
-| 5 | `TAG_PIPED` | a sibling of `procd`'s `piped` inlet | `Post`, `Wait`, `Transfer`, `Mint` | keeps it |
+| 4 | `TAG_NAMESPACE` | the inlet of the process's own `namespaced` connection | `Post`, `Wait` | keeps it |
+| 5 | `TAG_PIPED` | the inlet of the process's own `piped` connection | `Post`, `Wait` | keeps it |
 | 6 | `TAG_PROC` | the inlet of the process's own `procproto` connection | `Post`, `Wait` | keeps it |
 | 7 | `TAG_SIGNALS` | the outlet of the process's signal pipe | `Take`, `Wait` | keeps it |
 | 256 + n | `TAG_FD` + n | fd n's inlet, for each fd record of the block (n below `FD_ROOM`) | as carried | needs each the block names |
@@ -1809,15 +1814,14 @@ each right of it but `Transfer`: `ProcessSelf` for its Process handle at
 start-up, `ClockGet` for the realtime clock and the signal thread's Timer,
 `Random` for `AT_RANDOM` and `getrandom`. `Transfer` is inert without
 `ProcessCreate`, and `Debug` is left out, since the backend prints through
-its fds. The namespace and fd inlets keep the rights they were carried
-with, `Mint` and `Transfer` among them, since the core mints siblings of
-both for its own spawns. Every namespace inlet in the tree descends from
-one of `procd`'s, and every fd inlet from the server that opened its
-description, which makes the connection with every right and gives the
-inlet whole. `procd`'s `namespaced` and `piped` inlets hold `Mint` because
-the stock root gives a client inlet its record's keep word, whose default
-is the kind's whole ceiling (Section 6.5); `procd` stops at its start if
-either lacks it. Every tag lies below
+its fds. The fd inlets keep the rights they were carried with, `Mint` and
+`Transfer` among them, since the core mints siblings of them for its own
+spawns. Every fd inlet descends from the server that opened its description,
+which makes the connection with every right and gives the inlet whole. The
+namespace and `piped` inlets have neither right, so no process can give its
+connection to another. `procd` stops at its start if its own inlet to either
+server lacks `Post`, or the one to `namespaced` `Mint`, by which it gives its
+launching thread one. Every tag lies below
 `bootplan.RESERVED_TAG_FIRST`, which the backend holds with a static assert
 (`procproto` depends on nothing). A record the start-up needs that is
 missing, or an fd record with no inlet under its tag, is a skew between the
@@ -1878,7 +1882,7 @@ it lands; nothing here depends on it.
 
 **What `procd` holds between them** is the half-built spawn, the only spawn
 state it keeps between messages, one per connection: the executable's
-image and the namespace sibling `SpawnBegin` carried, the state words,
+image `SpawnBegin` carried, the state words,
 the declared lengths and the count of block bytes taken, the spawn record (a
 `Memory` from the user pool, allocated and mapped in `procd` at
 `SpawnBegin` at the declared length plus its own part, and filled as the
@@ -1902,11 +1906,11 @@ are bounded three ways:
   half-built spawns hold at most `SPAWN_PENDING_MAX` of `procd`'s 64 rows,
   and its image, heap and own mappings keep the rest whatever its clients
   do.
-- **Handles.** A half-built spawn holds the image and the namespace inlet
-  `SpawnBegin` carried, its record's `Memory` and `Mapping`, and an inlet
+- **Handles.** A half-built spawn holds the image `SpawnBegin` carried, its
+  record's `Memory` and `Mapping`, and an inlet
   for each fd it names, at most `FD_ROOM`: `BEGIN_HANDLES` + 2 + `FD_ROOM`
-  (132) at most, and the half-built spawns at most `SPAWN_PENDING_MAX`
-  times that (1056) of `procd`'s table, for which its budget (below) holds
+  (131) at most, and the half-built spawns at most `SPAWN_PENDING_MAX`
+  times that (1048) of `procd`'s table, for which its budget (below) holds
   room.
 - **Bytes.** The block's bound is `ARG_MAX` for argv and envp plus
   `SPAWN_META_MAX` (64 KiB) for the cwd and the fd records with their
@@ -1959,7 +1963,7 @@ Its `Handle` row is the sum of:
   `SpawnGo`'s create (its obligation, the new Process, its two
   connections' four ends and the sibling being given), whichever is more;
 - the half-built spawns: `SPAWN_PENDING_MAX` x (`BEGIN_HANDLES` + 2 +
-  `FD_ROOM`), 1056;
+  `FD_ROOM`), 1048;
 - two for each kernel process, its Process handle and its signal pipe's
   inlet, until its death is read: 2 x `PROCS_MAX`, 128;
 - one for each held `Wait`'s obligation: `WAITS_HELD_MAX` x `PROCS_MAX`,
@@ -1968,7 +1972,7 @@ Its `Handle` row is the sum of:
   messages from each in turn and no connection's stream starves another's
   or a death (the external one and one per process: 1 + `PROCS_MAX`, 65).
 
-The sum is 1522. The row is 1600, room for growth past the sum (owner
+The sum is 1514. The row is 1600, room for growth past the sum (owner
 ruling, Dec 16), inside arm64's longest table of 2032 (Section 5, K7). Its
 `Attachment` row (SO-317: an attachment is charged to the process that
 makes the `Add`) is the sum of one for each serving end its declaration
@@ -1990,8 +1994,8 @@ larger of its own use and the child's row (step 3 above):
 | `timers` | 2: the interval timer and a timed `poll`'s | none | 2 |
 | `memories` | 64 | a record per half-built spawn; for each process its destination, for its life, and its record, until its start-up releases it: `SPAWN_PENDING_MAX` + 2 x `PROCS_MAX` | 136 |
 | `mappings` | 32 | a record per half-built spawn, an image's header, the RTC's window, its runtime's | 16 (a `Mapping` row is not capped by the setter's) |
-| `handles` | 192 | the sum above, 1522 | 1600 |
-| `pipes` | 8 | none: the two connections it makes for a process are made through that process's handle and charged to it (spec §2.7) | 8 |
+| `handles` | 192 | the sum above, 1514 | 1600 |
+| `pipes` | 4, and what the image's build input `childpipes` lets a program make for itself, none unless it says so | none: the four connections it makes for a process are made through that process's handle and charged to it (spec §2.7) | the child's |
 | `attachments` | 3 + `FD_ROOM`: the signal thread's two, and a `poll` of every fd with its Timer | the sum above | 460 |
 
 `procd`'s declaration states each row, its terms in a comment. Its start-up
@@ -2048,7 +2052,7 @@ as above:
 | `SpawnFds` or `SpawnGo` before the block is whole | `EINVAL`; the spawn released |
 | a declared argv and envp count above `ARG_MAX`, a declared length above the block's bound, or a parsed block that does not count what was declared | `E2BIG`; the spawn released |
 | an fd number repeated (in one `SpawnFds` or across them), negative, or not below the child's handle-table room | `EBADF`; the spawn released |
-| a carried handle that is not a `PipeInlet` (the kernel's kind byte says), in `SpawnFds` or as `SpawnBegin`'s namespace, or a `SpawnBegin` image that is not a `Memory` holding `Map` and `Transfer` (its kind and rights read from its word before any use) | `EINVAL`; the spawn released |
+| a carried handle that is not a `PipeInlet` (the kernel's kind byte says), in `SpawnFds`, or a `SpawnBegin` image that is not a `Memory` holding `Map` and `Transfer` (its kind and rights read from its word before any use) | `EINVAL`; the spawn released |
 | inlets and numbers that disagree in count, or a `SpawnGo` whose inlets and the block's fd metadata name different numbers | `EINVAL`; the spawn released |
 | any other op while a spawn is half-built (`Wait`, `Kill`, ...) | `EINVAL`, the op not performed; the spawn released |
 
@@ -2540,7 +2544,7 @@ chain's length, because the answer comes straight back to its claim.
 | `chdir`, `getcwd` | a `Stat` chain; none | 1; 0 | as `stat`; - | - |
 | `pipe2` | piped | 1 | 5 | - |
 | 4 KiB through a pipe, writer and reader | direct | 1 + 1 | piped 4 (`ReadArea`, `WriteArea`, two `ReplyWait`) | 2 of 4 KiB, by the kernel |
-| `posix_spawn` of toybox with 3 fds, image cached, block under 8 KiB | open: namespaced, imagefs; `Image`: imagefs; then `SpawnBegin`, `SpawnFds`, `SpawnGo` to procd | about 11 (open, `Image`, 4 mints, 3 calls) | namespaced 3, imagefs 5 + 1 (`Image`), procd about 40, the block's one or two `ReadArea` among them | the spawn block once, by the kernel, into the spawn record; the kernel copies the image's segments |
+| `posix_spawn` of toybox with 3 fds, image cached, block under 8 KiB | open: namespaced, imagefs; `Image`: imagefs; then `SpawnBegin`, `SpawnFds`, `SpawnGo` to procd | about 10 (open, `Image`, 3 mints, 3 calls) | namespaced 3 and 3 more for its `Serve`, piped 3, imagefs 5 + 1 (`Image`), procd about 43, the block's one or two `ReadArea` among them | the spawn block once, by the kernel, into the spawn record; the kernel copies the image's segments |
 | each further 8 KiB of the spawn block | a `SpawnArgs` to procd | 1 | procd 3 (2 `ReadArea`, `ReplyWait`) | 8 KiB into the record |
 | the child's start-up, before `main` | none | about 28 (drain, map, stack, wait word, the signal thread, its Waiter and Timer) | - | - |
 | `waitpid` | direct to procd | 1 | 1 at the death | - |
@@ -3227,8 +3231,7 @@ opening each and asking its `Image` through its own `namespaced` inlet
   inlet of a client, mount or console record with the record's keep word
   and gives it with that word: a declaration's `rights`, or by default the
   kind's whole ceiling (`post`, `wait`, `transfer`, `mint`). So `procd`'s
-  `namespaced` and `piped` inlets may be minted from, and the POSIX tree's
-  namespace inlets and every `piped` sibling descend from them. A sibling
+  `namespaced` inlet may be minted from, which its launching thread's is. A sibling
   adds no reach, only another holder of the same connection, which matters
   to a server that keys a client by its connection: such a server's
   clients name their `rights` without `mint`. `procd` keys a process by its
@@ -3261,8 +3264,8 @@ opening each and asking its `Image` through its own `namespaced` inlet
   itself. In M6 `namespaced`, every mounted server and `procd` are the POSIX
   trusted base, and none is narrowed.
 - **Namespace authority is the connection.** A process can name only what
-  the namespace connection it holds reaches; in M6 every POSIX process holds
-  a sibling of one `namespaced` inlet, so there is one namespace. Per-process
+  the namespace connection it holds reaches; in M6 every POSIX process has a
+  connection to the one `namespaced`, so there is one namespace. Per-process
   namespaces later are `procd` giving a different connection.
 - **Ceilings.** `procd` narrows every POSIX child's ceilings: no
   `MapExecute`, no `Physical`, no `ProcessCreate` (it holds no System right
