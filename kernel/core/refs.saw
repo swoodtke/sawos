@@ -44,12 +44,28 @@
 //! # Zero frees synchronously
 //!
 //! The kernel is one context running to completion, so the count hits zero
-//! inside the syscall that dropped the last reference and the free is a plain
-//! call: no deferred reclamation, no cleanup queue. Cascades compose out of the
-//! same two functions (releasing a Waiter to zero detaches its attachments,
-//! which may drop an Event to zero, which frees and credits). They terminate
-//! because an attachment is counted on the waitable and never on the Waiter, so
-//! the graph is a forest.
+//! inside the syscall that dropped the last reference and the free happens
+//! there: no reclamation is left for later.
+//!
+//! A free can release other objects. An exchange that settles holds the handles
+//! of a message nobody took, a Waiter holds its attachments' references, and a
+//! connection whose outlet goes drops what is staged on it. Those are the three
+//! frees that can bring about another of the same kind, through a chain of
+//! messages that each carry the next connection's outlet, say, and a chain is
+//! as long as the image has exchanges. So none of the three releases anything
+//! itself. Each leaves what it owes on a stack (`kcore.cascade`), and
+//! `run_releases` does it a step at a time:
+//!
+//!   - None of the three walks a list as it releases. What a release does to a
+//!     list, a ring or a table is done before the next step reads it.
+//!   - The kernel stack a cascade uses is one step's, whatever its length. A
+//!     release inside a step only leaves more on the stack.
+//!   - It ends. A step releases one reference a message or an attachment held,
+//!     settles one exchange, answers one caller parked for room and lets go of
+//!     the handles its call was to carry, tells one claim or finishes one
+//!     connection. No step makes a message, an attachment or a parked caller,
+//!     but for a caller parked for room, whose message is staged once and who
+//!     then no longer waits for room.
 //!
 //! Quotas count objects, not bytes, in v1 (spec §2.9); bytes are the pool's own
 //! ledger (§2.5).
@@ -103,7 +119,6 @@ import kcore.objects.{
     WaiterState,
     waiters,
     StagedRef,
-    StagedRefs,
     iomemories,
     IoMemorySlot,
     mappings,
@@ -114,12 +129,14 @@ import kcore.objects.{
     alloc_exchange,
     exchange_body_addr,
     exchange_can_settle,
+    exchange_index,
     exchange_pipe,
     exchange_settle,
     exchanges,
     free_pipe,
+    next_staged,
     pipe_exchange_at,
-    pipe_idle,
+    pipe_unused,
     pipes,
     msg_kind_of,
     staged_count,
@@ -170,6 +187,8 @@ import kcore.waitables.{
     waitable_consume,
     waitable_ready,
 }
+import kcore.cascade.{Owed, next_release, pop_release, push_release,
+                      releases_done, step_pushed, turn_release}
 import kcore.process.{doom_process, generation_of, reclaim_process_record}
 import kcore.span.{DEST, KernelSpan, NO_HELD_SPAN, NO_USER_ADDR, SOURCE, UserAddr,
                    copy_in, copy_out, no_bytes}
@@ -274,35 +293,13 @@ public(package) func ref_object(kind: ObjType, slot: Int) {
     }
 }
 
-/// Whether connection `slot` may be given back now: no endpoint names it, and
-/// no exchange lives in it.
-///
-/// Ring slots live inside the `PIPES` row, so freeing the row while a claim is
-/// live would hand that claim a recycled connection. The connection therefore
-/// outlives its endpoints for as long as an exchange inside it does.
-///
-/// The state test is not defensive. Settling an exchange can cascade into
-/// freeing the connection (`exchange_settle`), and the outlet's zero-arm
-/// settles exchanges before asking this question, so the row may already be
-/// back on the slab. The answer is then no.
-func pipe_frees_now(slot: PipeIndex) -> Bool {
-    match pipes().at(slot).state {
-        case Free -> false,
-        case Live -> {
-            let unnamed = borrow var pipe = pipes().at(slot) {
-                pipe.inlet_refs == 0 && pipe.outlet_refs == 0
-            }
-            unnamed && pipe_idle(slot)
-        },
-    }
-}
-
 /// Take one reference away, and answer whether that was the last.
 ///
 /// Split out of `unref_object` for the two callers that decide about the free
 /// themselves: `exit_thread`, whose thread is still running when its handle
 /// goes, and the teardown's release, which counts what it frees for its report
-/// line.
+/// line. The second can drop any kind, so it runs what the drop left owed
+/// (`run_releases`), whatever the answer was.
 ///
 /// Most arms answer a decrement at a count already at zero by taking nothing:
 /// nothing reached zero then. The Thread and Interrupt arms stop the machine
@@ -426,12 +423,12 @@ public(package) func drop_reference(kind: ObjType, slot: Int) -> Bool {
             // it (`PeerGone` once the ring is dry), and a server waiting for a
             // message that can never come is told. Reentrancy: the delivery can
             // detach and unref the outlet's own attachment, which can take that
-            // column to zero and free the connection under us. `pipe_frees_now`
-            // below is guarded on the connection's state for that.
+            // column to zero and free the connection under us. `pipe_unused`
+            // below asks for the connection's state for that.
             if gone {
                 notify_if_ready(WaitableKind.PipeOutlet, slot)
             }
-            pipe_frees_now(c)
+            pipe_unused(c)
         },
         case PipeOutlet -> {
             let c = PipeIndex(slot)
@@ -441,33 +438,14 @@ public(package) func drop_reference(kind: ObjType, slot: Int) -> Bool {
                 pipe.outlet_refs == 0
             }
             if gone {
-                // Nobody can take again (a take needs an outlet handle), so a
-                // staged message has no future and its claim is abandoned by
-                // the server. `pipe_drop_staged` empties the list and gives
-                // back every exchange nobody names; exchanges a live claim
-                // still names stay, holding the `PeerClosed` their `Resolve` is
-                // owed.
-                //
-                // This runs before the notifications. The drop walks a list
-                // threaded through `Exchange.next` and settling an exchange
-                // zeroes its link, so a delivery inside that walk could settle
-                // a node the walk has not reached and truncate it. The
-                // notifications that follow are a bounded scan of the ring,
-                // which holds no list position and so cannot be broken by what
-                // it delivers.
+                // Nobody can take again (a take needs an outlet handle), so
+                // what is staged has no future, the client's room-to-post level
+                // is now `PeerGone`, and every claim on a staged message learns
+                // that its obligation can never be minted. All of that is left
+                // owed, and the connection is not freed until it is done.
                 pipe_drop_staged(c)
-                // The client's room-to-post level is now `PeerGone`: posting is
-                // over, which is a better thing to wake for than space.
-                // `notify_room` serves parked fused `Call`s before the
-                // subscription and, on this transition, serves all of them: a
-                // poster whose server end has gone is waiting for something
-                // that can never happen.
-                notify_room(c)
-                // Every claim still naming a staged message learns that its
-                // obligation can never be minted.
-                notify_claims(c)
             }
-            pipe_frees_now(c)
+            pipe_unused(c)
         },
         // An exchange is the same two-column object one level down, so these
         // arms read like the pair above: each decrements its column and answers
@@ -490,9 +468,10 @@ public(package) func drop_reference(kind: ObjType, slot: Int) -> Bool {
         //
         // Reentrancy: a reply delivery detaches whatever mode it was attached
         // under, so `notify_if_ready` can re-enter this function on the other
-        // column, settle the exchange and cascade into `free_pipe`. That is
+        // column and settle the exchange, or leave it owed its settle. That is
         // safe because the arm ends by reading the exchange afterwards:
-        // `exchange_can_settle` answers false for a `Free` slot.
+        // `exchange_can_settle` answers false for a `Free` slot and for one
+        // that is already owed.
         case PipeReply -> {
             let x = ExchangeIndex(slot)
             let abandoned = borrow var e = exchanges().at(x) {
@@ -576,21 +555,121 @@ func destroy_interrupt(slot: InterruptIndex) {
 /// in `drop_reference`). `exchange_settle` lives in `objects` with the storage
 /// it gives back; this is the acting half around it.
 ///
-/// The held handles are released before the level is raised: a settling
-/// exchange may still carry a message nobody took, and releasing it can itself
-/// free the connection. The `Live` test afterwards is not defensive: settling
-/// the last exchange of a connection whose endpoint columns are already zero
-/// frees the row (`exchange_settle`'s cascade), and a freed row has no level to
-/// raise.
+/// Two connections have nobody to tell. Settling the last exchange of one whose
+/// endpoint columns are already zero frees the row (`exchange_settle`), and a
+/// freed row has no level to raise. And one whose outlet is gone and that is
+/// still owed its step tells everybody `PeerGone` there, once, when all that
+/// was staged on it is settled.
 func settle_exchange(x: ExchangeIndex) {
     let c = exchange_pipe(x)
-    let held = exchange_settle(x)
-    release_staged(&held)
-    match pipes().at(c).state {
-        case Free -> {},
-        case Live -> { notify_room(c) },
+    exchange_settle(x)
+    let tell = borrow var pipe = pipes().at(c) {
+        match pipe.state {
+            case Free -> false,
+            case Live -> pipe.outlet_refs != 0 || pipe.staged == 0,
+        }
+    }
+    if tell {
+        notify_room(c)
     }
 }
+
+/// Do everything the releases so far have left owed (`kcore.cascade`), or
+/// nothing when a caller further out is doing so already: what a step releases
+/// then waits its turn on the stack, under that loop.
+///
+/// Each turn takes the top entry afresh, so nothing is held across a release
+/// that the release could change, and the entry stays under whatever its step
+/// pushes until its own work is done:
+///
+///   - An exchange releases one handle it holds, and settles once it holds
+///     none. Until then its ring slot is not free, so its connection stays.
+///   - An attachment of a freed Waiter goes, and so does its reference on what
+///     it watched. Its Waiter's slot is free by then with an empty blocked
+///     list, so a level that release raises on another attachment of the same
+///     Waiter reaches nobody.
+///   - A connection whose outlet went answers one caller parked for room, and
+///     with none left its inlet's watcher. A wake says `PeerGone` to each.
+///   - Then it tells the claims of its ring that their obligation can never be
+///     minted, one a step, each once. It goes on from the exchange after the
+///     one it told, and never begins again: an answer refused for want of
+///     handle rows leaves its claim attached with threads still parked, and a
+///     second telling would wake one of them for nothing new. The scan goes by
+///     the ring's indices, so an exchange settled meanwhile is `Free`, which is
+///     unattached.
+///   - Then it comes off the stack and is freed if nothing names it.
+///   - A thread a step woke is made runnable (`wake_one_waiter`).
+///
+/// The connection's step comes after its staged messages' because they were
+/// pushed above it (`pipe_drop_staged`), and `exchange_settle` leaves a
+/// connection on the stack alone (`pipe_unused`).
+public(package) func run_releases() unsafe {
+    if RELEASING || releases_done() {
+        return
+    }
+    RELEASING = true
+    while {
+        let top = next_release()
+        match top.owed {
+            case Nothing -> { break },
+            case Exchange -> {
+                let x = ExchangeIndex(top.slot)
+                let held = next_staged(x)
+                match held.obj_type {
+                    case Unbound -> {
+                        pop_release()
+                        settle_exchange(x)
+                    },
+                    case _ -> { unref_object(held.obj_type, held.target) },
+                }
+            },
+            case Attachment -> {
+                pop_release()
+                let a = AttachmentIndex(top.slot)
+                let (watched, target) = borrow var att = attachments().at(a) {
+                    (att.kind, att.target)
+                }
+                free_attachment(a)
+                set_waitable_attachment(watched, target, 0)
+                unref_waitable(watched, target)
+            },
+            case Room -> {
+                let c = PipeIndex(top.slot)
+                let t = call_room_waiter(c)
+                if t == NO_THREAD || not resume_call_room(t, c) {
+                    turn_release(Owed.Claim, pipe_exchange_at(c, 0))
+                    notify_if_ready(WaitableKind.PipeInlet, c)
+                }
+            },
+            case Claim -> {
+                let x = ExchangeIndex(top.slot)
+                let c = exchange_pipe(x)
+                if exchange_index(x) + 1 < PIPE_INFLIGHT {
+                    turn_release(Owed.Claim, x + 1)
+                } else {
+                    turn_release(Owed.Closed, c)
+                }
+                notify_claim(x)
+            },
+            case Closed -> {
+                pop_release()
+                let c = PipeIndex(top.slot)
+                if pipe_unused(c) {
+                    free_pipe(c)
+                }
+            },
+            case Wake -> {
+                pop_release()
+                make_runnable(ThreadIndex(top.slot))
+            },
+        }
+    }
+    RELEASING = false
+}
+
+/// Whether `run_releases` is on the stack: one loop runs a cascade, however
+/// deep in one of its steps a reference is dropped.
+unsafe static var RELEASING: Bool = false
 
 /// Something no longer names object `slot` of kind `kind`. Zero frees.
 ///
@@ -598,10 +677,14 @@ func settle_exchange(x: ExchangeIndex) {
 /// unbind, `Waiter.Remove`'s detach, and the cascade out of a freed Waiter. The
 /// kernel runs to completion, so the free happens inside the syscall that
 /// dropped the last reference and no zero-reference object is ever reachable.
+///
+/// Everything the free brings about is done when this returns, unless it was
+/// called from a step of `run_releases`: then it is done after that step.
 public(package) func unref_object(kind: ObjType, slot: Int) {
     if drop_reference(kind, slot) {
         free_object(kind, slot)
     }
+    run_releases()
 }
 
 /// Wake every thread parked on Waiter `w` with `Revoked`.
@@ -736,9 +819,13 @@ public(package) func end_park(t: ThreadIndex, status: SosStatus) unsafe {
 ///     is given back, so the free only returns an already-invalid slot.
 ///   - A Timer reprograms the comparator, so the kernel does not keep waking
 ///     itself for a dropped deadline.
-///   - A Waiter wakes what is parked on it and then detaches its attachment
-///     list (the one cascade in the system). The revocation answers everybody
-///     who was watching through it; the detach releases what it was watching.
+///   - A Waiter wakes what is parked on it and then gives up its attachment
+///     list. The revocation answers everybody who was watching through it; the
+///     attachments' frees release what it was watching.
+///
+/// Two of the kinds here only leave what they owe on the cascade's stack, and
+/// the caller runs it (`run_releases`): a Waiter's attachments, and an
+/// exchange, which is not settled until the handles it holds are released.
 ///
 /// One kind deliberately does less: see the `Mapping` arm.
 ///
@@ -783,47 +870,41 @@ public(package) func free_object(kind: ObjType, slot: Int) {
             // sibling still live never reaches this function, so it wakes
             // nobody. Only the last name going is the object ceasing to exist.
             //
-            // The wake must come before the cascade. A release in the cascade
-            // can raise the level of a waitable another row of this list still
-            // watches (a claim dropping to zero tells its obligation), and that
-            // notification reaches `wake_one_waiter` for this Waiter. With a
-            // thread still parked, the delivery would run mid-walk and could
-            // detach a one-shot row the cascade has yet to reach, which the
-            // cascade would then free and drop a second time. With the list
-            // empty, the wake finds nobody and nothing is delivered.
+            // The wake must come before the attachments go. A release of one
+            // can raise the level of a waitable another still watches (a claim
+            // dropping to zero tells its obligation), and that notification
+            // reaches `wake_owed` for this Waiter. With a thread still parked,
+            // it would be answered from a Waiter that is gone, and a one-shot
+            // attachment would be detached and its reference dropped here and
+            // again when its own turn comes. With the list empty, the wake
+            // finds nobody and nothing is delivered.
             let waiter = WaiterIndex(slot)
             revoke_blocked(waiter)
 
-            // An invalid Waiter's lists are already empty and its charge came
-            // back at the invalidation, so only a live one is credited. A live
-            // one is `Invalid` for the length of the cascade: it is being taken
-            // apart, so a level the cascade raises queues nothing on it.
-            let (owner, refund) = borrow var w = waiters().at(waiter) {
-                let was_live = match w.state {
-                    case Live -> true,
-                    case _ -> false,
-                }
-                w.state = WaiterState.Invalid
-                (ProcessIndex(w.process), was_live)
-            }
-
-            // The one cascade. A Waiter's attachments are references it holds,
-            // so its death frees each, crediting the process that made it
+            // A Waiter's attachments are references it holds, so its death
+            // frees each, crediting the process that made it
             // (`free_attachment`), and releases its reference, which may take a
             // waitable to zero, which frees and credits through this function.
-            // The list is taken whole and walked rather than through
-            // `detach_attachment`, because there is no list left to unlink
-            // from.
+            // The list is taken whole rather than through `detach_attachment`,
+            // because there is no list left to unlink from, and each attachment
+            // is left owed its end. The link is read before the push takes the
+            // field. The slot is free by the time the first of them goes, and a
+            // Waiter that is not `Live` queues nothing (`queue_turn`), so a
+            // level the cascade raises leaves nothing on it.
+            //
+            // An invalid Waiter's lists are already empty and its charge came
+            // back at the invalidation, so only a live one is credited.
+            let (owner, refund) = borrow var w = waiters().at(waiter) {
+                (ProcessIndex(w.process), match w.state {
+                    case Live -> true,
+                    case _ -> false,
+                })
+            }
             var cur = take_attachments(waiter)
             while cur != 0 {
                 let a = linked(cur)
-                let (next, watched, target) = borrow var att = attachments().at(a) {
-                    (att.link, att.kind, att.target)
-                }
-                free_attachment(a)
-                set_waitable_attachment(watched, target, 0)
-                unref_waitable(watched, target)
-                cur = next
+                cur = attachments().at(a).link
+                push_release(Owed.Attachment, a)
             }
 
             // A reused slot starts with an empty blocked list, so the next
@@ -975,12 +1056,12 @@ public(package) func free_object(kind: ObjType, slot: Int) {
         // exchange occupies is a ring slot, which belongs to the connection,
         // charged once at `PipeCreate` and credited when the row goes back.
         //
-        // The settle may cascade into freeing the connection (the ring slot is
-        // storage inside the connection's row). That terminates because an
-        // exchange references its connection and a connection references no
-        // exchange.
-        case PipeReply -> { settle_exchange(ExchangeIndex(slot)) },
-        case PipeRequest -> { settle_exchange(ExchangeIndex(slot)) },
+        // The exchange is only left owed its settle, because it may hold a
+        // message nobody took, or a reply nobody read, whose handles go first.
+        // The settle may free the connection too (the ring slot is storage
+        // inside the connection's row).
+        case PipeReply -> { push_release(Owed.Exchange, slot) },
+        case PipeRequest -> { push_release(Owed.Exchange, slot) },
         case System -> {
             fatal_kernel("free_object on the System singleton", slot as UInt)
         },
@@ -1186,26 +1267,20 @@ public(package) func unref_waitable(kind: WaitableKind, slot: Int) {
 // charged to nobody. `kcore.objects`' ledger header carries the bound that
 // makes that safe.
 //
-// A staged message that never arrives is unwound by releasing its references
-// (`take_staged` then `release_staged`) at these sites:
+// A staged message that never arrives is unwound by releasing its references,
+// at the one place an exchange settles (`run_releases`): each handle it still
+// holds is released, one a step, before its ring slot goes back. A message
+// nobody can take comes there from the outlet's zero-arm (`pipe_drop_staged`),
+// and any other exchange when its last name goes. The inlet's zero-arm must not
+// release: a staged message survives the client's departure and is still owed
+// to a live outlet (spec §2.1), so its handles stay held and arrive at the take
+// as usual.
 //
-//   - the outlet's zero-arm (`pipe_drop_staged`): nobody can ever take, so what
-//     is staged is dropped and its references go back;
-//   - `exchange_settle`, from each of its callers: it collects the batch and
-//     answers with it, and the caller releases;
-//   - not the inlet's zero-arm, which must not release: a staged message
-//     survives the client's departure and is still owed to a live outlet
-//     (spec §2.1), so its handles stay held and arrive at the take as usual.
-//
-// Reentrancy: a release can take an object to zero, and that object can be a
-// pipe endpoint or a one-shot pair, so a release can re-enter
-// `pipe_drop_staged` and `exchange_settle` on another exchange. Two things make
-// that safe. The batch is collected before any release runs, so the ledger a
-// re-entry reads is consistent (and `exchange_can_settle` answers false for the
-// `Free` slot the outer call left behind). And the recursion cannot cycle: a
-// reference held by exchange x's message keeps y's column non-zero, so y cannot
-// be settling while x holds it. Depth is bounded by the exchange count, a fixed
-// slab dimension.
+// A handle released there can be the last one onto a pipe endpoint or a
+// one-shot pair, whose own messages then go the same way, in the same loop. An
+// exchange is owed at most one settle: it is left owed when the last of its
+// columns falls, or its outlet's column falls after them, and
+// `exchange_can_settle` answers no from then on.
 
 /// The handle slots a rendezvous produced in the taker's table: one kind byte
 /// and one word per message slot, both zero for an empty or a dead one.
@@ -1654,37 +1729,25 @@ public(package) func mint_staged(x: ExchangeIndex,
     move out
 }
 
-/// Release a collected batch: the unwind half of the rendezvous, which every
-/// arm that drops a staged message ends with.
-///
-/// A plain loop of `unref_object`. A message that never arrives still holds
-/// real references, and dropping them is how the objects it carried reach zero
-/// and free. Each release can cascade (see the rendezvous block's reentrancy
-/// note), which is why the batch is collected before the first release runs.
-public(package) func release_staged(held: &StagedRefs) {
-    var i: Int = 0
-    while i < PIPE_MSG_HANDLES {
-        let ref = held.slots[i]
-        match ref.obj_type {
-            case Unbound -> {},
-            case _ -> { unref_object(ref.obj_type, ref.target) },
-        }
-        i = i + 1
-    }
-}
-
 /// The outlet's zero-arm: nothing staged can ever be taken again.
 ///
 /// Called when the outlet column reaches zero, because from then nobody can
 /// take: a take needs an outlet handle. Each staged exchange's claim becomes
 /// abandoned-by-server (its obligation will never be minted), so a later
-/// `Resolve` answers `PeerClosed` and consumes the claim. The list is emptied,
-/// since nothing will read it again, and each exchange nobody names is given
-/// back on the spot with its held references released. The rest stay, holding
-/// the answer their claims are owed and the handles it carries; `Resolve` reads
-/// `outlet_refs == 0` to know what to say. Abandonment is the columns, not a
-/// flag.
-public(package) func pipe_drop_staged(c: PipeIndex) {
+/// `Resolve` answers `PeerClosed` and consumes the claim. The list is taken
+/// apart, since nothing will read it again, and each exchange nobody names is
+/// left owed its settle, in the order the messages were staged. The rest stay,
+/// holding the answer their claims are owed and the handles it carries;
+/// `Resolve` reads `outlet_refs == 0` to know what to say. Abandonment is the
+/// columns, not a flag.
+///
+/// The connection itself is owed its step under them: telling its clients.
+///
+/// Nothing is released here, so nothing can change the list under the walk,
+/// which is as long as a ring (`PIPE_INFLIGHT`) at most. A handle one of these
+/// messages holds may be the claim on another of them that is kept here, and
+/// its release settles that one on its own.
+func pipe_drop_staged(c: PipeIndex) {
     var cur = borrow var pipe = pipes().at(c) {
         let head = pipe.staged
         pipe.staged = 0
@@ -1697,13 +1760,10 @@ public(package) func pipe_drop_staged(c: PipeIndex) {
             e.next = 0
         }
         if exchange_can_settle(x) {
-            // The link is read before the settle and the release runs after it,
-            // so the walk holds nothing a cascade could invalidate: `cur` is
-            // already the next node and `x` is already off the list.
-            let held = exchange_settle(x)
-            release_staged(&held)
+            push_release(Owed.Exchange, x)
         }
     }
+    push_release(Owed.Room, c)
 }
 
 /// The fixed prefix of the record `Waiter.Wait` answers with, in kernel memory
@@ -2075,8 +2135,11 @@ func deliver_take(p: ProcessIndex, b: BodyIndex, dst: &KernelSpan, key: UInt,
 ///
 /// The thread leaves the blocked list before the delivery, so cascades from the
 /// delivery (which can free objects and whole connections) cannot reach a walk
-/// this function has already finished. The attachment leaves the ready list in
-/// the delivery alone, so one that no thread lived to take keeps its place.
+/// this function has already finished. It is made runnable after them, behind
+/// the threads they wake: what the delivery released is done by the time it
+/// returns, or, in a step of `run_releases`, is owed ahead of the wake. The
+/// attachment leaves the ready list in the delivery alone, so one that no
+/// thread lived to take keeps its place.
 public(package) func wake_one_waiter(w: WaiterIndex) {
     if waiters().at(w).blocked == 0 {
         return
@@ -2111,10 +2174,19 @@ public(package) func wake_one_waiter(w: WaiterIndex) {
         // and its level raised, so waiting again is handed it.
         let answered = deliver_attachment(p, b, slot, &span, a)
         write_result(frame_slot(slot), op_status(answered))
-        threads().at(slot).state = ThreadState.Runnable
-        ready_push(slot)
+        if step_pushed() {
+            push_release(Owed.Wake, slot)
+        } else {
+            make_runnable(slot)
+        }
         return
     }
+}
+
+/// Thread `t`, which a wake has answered, can run.
+func make_runnable(t: ThreadIndex) {
+    threads().at(t).state = ThreadState.Runnable
+    ready_push(t)
 }
 
 /// Wake parked threads of `w`, each with the first ready attachment, until
@@ -2194,23 +2266,6 @@ public(package) func notify_if_ready(kind: WaitableKind, slot: Int) {
         return
     }
     notify_ready(kind, slot)
-}
-
-/// Tell every watched claim in connection `c` that its level just changed.
-///
-/// A scan and not a list walk, deliberately. It is called at the outlet's
-/// zero-arm, where each delivery can settle the exchange it just visited and
-/// cascade into freeing the connection, so it must hold no position in any
-/// structure those acts edit. A bounded walk over the ring's fixed indices
-/// holds nothing: an exchange settled underneath it becomes `Free`, which is
-/// unattached, which the next iteration skips. `PIPE_INFLIGHT` is small and
-/// `kcore.limits`' audit note covers a scan of it.
-func notify_claims(c: PipeIndex) {
-    var i: Int = 0
-    while i < PIPE_INFLIGHT {
-        notify_claim(pipe_exchange_at(c, i))
-        i = i + 1
-    }
 }
 
 // =============================================================================
@@ -2381,9 +2436,12 @@ func wake_call_reply(t: ThreadIndex, x: ExchangeIndex) unsafe {
 /// It loops where `notify_claim` does not, because a claim is one exchange with
 /// at most one holder, while room is a connection-wide level several threads
 /// may wait on. A settle frees one slot, so the ordinary pass serves one caller
-/// and the next finds no room and stops. A peer-gone transition serves every
-/// one, since a poster whose server end has died waits for something that can
-/// no longer happen.
+/// and the next finds no room and stops.
+///
+/// Serving one can end the connection's last outlet: its message is taken at
+/// once through a one-shot attachment that owned it. The connection is then
+/// owed its own step (`run_releases`), which answers every caller still parked
+/// and then the subscription, so nothing more is done here.
 ///
 /// The subscription is told afterwards and asks its own question: if a resumed
 /// caller took the freed slot, `notify_if_ready` finds the level false and says
@@ -2393,6 +2451,9 @@ public(package) func notify_room(c: PipeIndex) {
     while t != NO_THREAD {
         if not resume_call_room(t, c) {
             break
+        }
+        if pipes().at(c).outlet_refs == 0 {
+            return
         }
         t = call_room_waiter(c)
     }

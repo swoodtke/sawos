@@ -1,0 +1,193 @@
+//! What a cascade of releases still owes: a stack threaded through the objects
+//! themselves.
+//!
+//! Releasing the last reference to one object can release others: a message
+//! nobody will take holds handles, one of those can be the last outlet of
+//! another connection, whose own messages then go, and so on for as long as a
+//! program cares to chain them. `kcore.refs` runs that as a loop over this
+//! stack (`run_releases`), so the kernel stack it uses does not grow with the
+//! chain.
+//!
+//! An entry is work that is owed on one object, and its link lives in a field
+//! of the object that nothing else uses by then, so an entry costs no memory
+//! and a push cannot fail:
+//!
+//!   - an exchange nobody names is on no staged list: `Exchange.next`;
+//!   - an attachment of a freed Waiter is on no Waiter's list:
+//!     `Attachment.link`;
+//!   - a connection whose outlet is gone has nothing staged and can stage
+//!     nothing more: `PipeSlot.staged`;
+//!   - a thread that has been answered is on no list until it is made
+//!     runnable: `ThreadSlot.link`.
+//!
+//! A link is never zero, the bottom entry's included, and an entry that comes
+//! off leaves a zero behind. So the `next` of an exchange nobody names and the
+//! `staged` of a connection with no outlet also say whether the object is on
+//! the stack, which is what keeps an exchange from being pushed twice
+//! (`exchange_can_settle`) and a connection from being freed while it is still
+//! owed its step (`pipe_unused`).
+//!
+//! # Order
+//!
+//! What a step pushes goes above everything that was there and, among itself,
+//! in the order it was pushed. The loop always works on the top, so everything
+//! a step brings about is done before the next step of the same entry. Most
+//! steps release one reference. The one that answers a caller parked for room
+//! lets go of all the handles its call was to carry, so the second of those is
+//! gone before what the first brings about is done.
+
+import kcore.limits.{AttachmentIndex, ExchangeIndex, MAX_SLAB_CAPACITY,
+                     PipeIndex, ThreadIndex}
+import kcore.objects.{exchange_pipe, exchanges, pipes}
+import kcore.threads.{threads}
+import kcore.waitables.{attachments}
+
+/// What an entry of the stack owes.
+public(package) enum Owed: UInt8 {
+    /// The stack is empty.
+    case Nothing = 0,
+    /// An exchange nobody names: release the handles it still holds, one a
+    /// step, then settle it.
+    case Exchange = 1,
+    /// An attachment of a freed Waiter: free it and release what it watched.
+    case Attachment = 2,
+    /// A connection whose last outlet went: answer the callers parked for room
+    /// on it, one a step, then its inlet's watcher.
+    case Room = 3,
+    /// The same connection after that: tell the claims of its ring, one a step.
+    /// The slot is an exchange of the ring, the one to tell next, so the entry
+    /// keeps its place in the ring whatever is done above it.
+    case Claim = 4,
+    /// A thread a step gave a record to: make it runnable, once what the
+    /// delivery released is done.
+    case Wake = 5,
+    /// The same connection once its claims are told: free it if nothing names
+    /// it.
+    case Closed = 6,
+}
+
+/// One entry: what is owed, and the object's slot in its own table.
+public(package) struct Release {
+    owed: Owed,
+    slot: Int,
+}
+
+/// The bits of a link that hold its `Owed`; the slot plus one is above them.
+static OWED_BITS: Int = 3
+static OWED_MASK: Int = (1 << OWED_BITS) - 1
+
+static_assert((MAX_SLAB_CAPACITY + 1) << OWED_BITS <= 0x7FFF_FFFF,
+              "a link must fit an attachment's 32 bits")
+
+/// The link of the bottom entry, and the top of an empty stack. Not zero, so
+/// that no entry's link is.
+static BOTTOM: Int = -1
+
+/// The top entry's link.
+unsafe static var TOP: Int = BOTTOM
+
+/// The link of the entry this step pushed last, or 0 when it has pushed none:
+/// the next push goes under that one.
+unsafe static var PUSHED: Int = 0
+
+func link_to(owed: Owed, slot: Int) -> Int {
+    ((slot + 1) << OWED_BITS) | (owed as Int)
+}
+
+/// The entry `link` names.
+func entry_of(link: Int) -> Release {
+    if link == BOTTOM {
+        return Release(owed: Owed.Nothing, slot: 0)
+    }
+    let owed = match link & OWED_MASK {
+        case 1 -> Owed.Exchange,
+        case 2 -> Owed.Attachment,
+        case 3 -> Owed.Room,
+        case 4 -> Owed.Claim,
+        case 5 -> Owed.Wake,
+        case _ -> Owed.Closed,
+    }
+    Release(owed: owed, slot: (link >> OWED_BITS) - 1)
+}
+
+func link_below(at: Release) -> Int {
+    match at.owed {
+        case Nothing -> BOTTOM,
+        case Exchange -> exchanges().at(ExchangeIndex(at.slot)).next,
+        case Attachment -> {
+            attachments().at(AttachmentIndex(at.slot)).link as Int
+        },
+        case Room -> pipes().at(PipeIndex(at.slot)).staged,
+        case Claim -> {
+            pipes().at(exchange_pipe(ExchangeIndex(at.slot))).staged
+        },
+        case Closed -> pipes().at(PipeIndex(at.slot)).staged,
+        case Wake -> threads().at(ThreadIndex(at.slot)).link,
+    }
+}
+
+func set_link_below(at: Release, link: Int) {
+    match at.owed {
+        case Nothing -> {},
+        case Exchange -> {
+            exchanges().at(ExchangeIndex(at.slot)).next = link
+        },
+        case Attachment -> {
+            attachments().at(AttachmentIndex(at.slot)).link = (
+                Int32.from(truncating: link))
+        },
+        case Room -> { pipes().at(PipeIndex(at.slot)).staged = link },
+        case Claim -> {
+            pipes().at(exchange_pipe(ExchangeIndex(at.slot))).staged = link
+        },
+        case Closed -> { pipes().at(PipeIndex(at.slot)).staged = link },
+        case Wake -> { threads().at(ThreadIndex(at.slot)).link = link },
+    }
+}
+
+/// Owe `owed` on object `slot`.
+///
+/// The object must be on no list that uses the field its link goes in (the
+/// header says which), and not on the stack already, or a list would lose what
+/// followed it.
+public(package) func push_release(owed: Owed, slot: Int) unsafe {
+    let entry = Release(owed: owed, slot: slot)
+    let link = link_to(owed, slot)
+    if PUSHED == 0 {
+        set_link_below(entry, TOP)
+        TOP = link
+    } else {
+        let above = entry_of(PUSHED)
+        set_link_below(entry, link_below(above))
+        set_link_below(above, link)
+    }
+    PUSHED = link
+}
+
+/// Whether nothing is owed.
+public(package) func releases_done() unsafe -> Bool { TOP == BOTTOM }
+
+/// Begin a step: the top entry, which stays on the stack, under whatever the
+/// step pushes, until `pop_release` takes it off.
+public(package) func next_release() unsafe -> Release {
+    PUSHED = 0
+    entry_of(TOP)
+}
+
+/// Whether this step has pushed anything.
+public(package) func step_pushed() unsafe -> Bool { PUSHED != 0 }
+
+/// Take the top entry off, its link zero again. For the entry `next_release`
+/// answered, before the step pushes anything.
+public(package) func pop_release() unsafe {
+    let top = entry_of(TOP)
+    TOP = link_below(top)
+    set_link_below(top, 0)
+}
+
+/// Owe `owed` on `slot` in place of what the top entry owed: a connection's next
+/// stage. `slot` must name the same connection, which holds the entry's link.
+/// As `pop_release`, before the step pushes anything.
+public(package) func turn_release(owed: Owed, slot: Int) unsafe {
+    TOP = link_to(owed, slot)
+}

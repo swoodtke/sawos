@@ -2517,6 +2517,10 @@ public(package) struct PipeSlot {
     /// The oldest staged (untaken) exchange's flat index (see `Exchange`), plus
     /// one. Zero is "nothing staged" (the list-link idiom the thread queues
     /// use).
+    ///
+    /// Once the outlet is gone nothing is staged here again, and this is the
+    /// connection's link in the stack of what a cascade owes (`kcore.cascade`),
+    /// zero when it is not on it.
     staged: Int,
     /// The attachment watching the client end's room-to-post level (slot + 1);
     /// 0 = unattached. One field per end, not per connection: the two ends are
@@ -2706,13 +2710,7 @@ public(package) struct StagedRef {
 }
 
 /// A whole message's worth of them, collected out of the ledger: the value
-/// `take_staged` answers with and the only thing a release or a mint reads.
-///
-/// Releasing a reference lives in `kcore.refs`, which is above this file, so an
-/// unwind arm down here cannot release and must hand the batch upward. That is
-/// collect-then-free across a module boundary: the ledger is consistent before
-/// any release runs, so a cascade that re-enters this file never finds a
-/// half-emptied exchange.
+/// `take_staged` answers with and the only thing a mint reads.
 public(package) struct StagedRefs {
     slots: [StagedRef; PIPE_MSG_HANDLES],
 }
@@ -2958,8 +2956,11 @@ public(package) struct Exchange {
     sender_rec: Int,
     /// The staged list's link: the next staged exchange in this connection,
     /// plus one, or zero at the end. Only ever appended at the tail and removed
-    /// at the head (a take), or cleared whole (the outlet's zero-arm), so it is
-    /// a strict FIFO and never needs a removal from the middle.
+    /// at the head (a take), or taken apart whole (the outlet's zero-arm), so it
+    /// is a strict FIFO and never needs a removal from the middle.
+    ///
+    /// An exchange nobody names is on no staged list, and this is its link in
+    /// the stack of what a cascade owes (`kcore.cascade`), never zero there.
     next: Int,
     /// The references a post or a reply staged.
     ///
@@ -3122,12 +3123,9 @@ public(package) func staged_count(x: ExchangeIndex) -> Int {
 
 /// Take exchange `x`'s held references out of the ledger, leaving it empty.
 ///
-/// This is the one way anything leaves the ledger, so every consumer (the
-/// rendezvous that mints them onward and every unwind arm that drops them) goes
-/// through one door and the ledger is consistent the instant it returns. The
-/// caller must either mint each ref into a table or release each ref; doing
-/// neither leaks a reference. Every call site is named in `kcore.refs`'
-/// rendezvous header.
+/// This is how a message's handles leave the ledger when it arrives, and
+/// `next_staged` is how they leave when it never will. The caller must mint
+/// each ref into a table, or its reference is leaked.
 public(package) func take_staged(x: ExchangeIndex) -> StagedRefs {
     var out = StagedRefs(slots: [StagedRef(obj_type: ObjType.Unbound,
                                            rights: 0, target: 0);
@@ -3141,6 +3139,27 @@ public(package) func take_staged(x: ExchangeIndex) -> StagedRefs {
         }
     }
     out
+}
+
+/// Take the first reference exchange `x` still holds out of the ledger, or
+/// answer the empty slot when it holds none. The caller must release what it is
+/// given, or the reference is leaked.
+public(package) func next_staged(x: ExchangeIndex) -> StagedRef {
+    borrow var e = exchanges().at(x) {
+        var i: Int = 0
+        while i < PIPE_MSG_HANDLES {
+            let held = e.held[i]
+            match held.obj_type {
+                case Unbound -> {},
+                case _ -> {
+                    e.held[i] = no_staged_ref()
+                    return held
+                },
+            }
+            i = i + 1
+        }
+    }
+    no_staged_ref()
 }
 
 /// Which connection exchange `x` belongs to.
@@ -3288,6 +3307,23 @@ public(package) func stage_pop(c: PipeIndex) {
     }
 }
 
+/// Whether connection `c` can be given back: it is live, no endpoint names it,
+/// no exchange lives in it, and a cascade owes it no step.
+///
+/// The last is `staged`. With the outlet gone it is not the staged list's head
+/// but the connection's link in the stack of what a cascade owes
+/// (`kcore.cascade`), and the step that takes it off asks this again.
+public(package) func pipe_unused(c: PipeIndex) -> Bool {
+    let unnamed = borrow var pipe = pipes().at(c) {
+        match pipe.state {
+            case Free -> false,
+            case Live -> (pipe.inlet_refs == 0 && pipe.outlet_refs == 0
+                          && pipe.staged == 0),
+        }
+    }
+    unnamed && pipe_idle(c)
+}
+
 /// Is every ring slot of connection `c` free, with no exchange left in it?
 ///
 /// The connection outlives its endpoints for exactly as long as an exchange
@@ -3348,11 +3384,15 @@ public(package) func free_pipe(slot: PipeIndex) {
 /// claim (§2.1's tell idiom: post, drop the claim, and the server still
 /// receives the message). Once the outlet column is zero nobody can ever take
 /// it, so the message is owed to nobody and the slot may go.
+///
+/// The answer is no for an exchange a cascade is already going to settle: a
+/// link on an exchange nobody names is its place in the stack of what is owed
+/// (`kcore.cascade`), or in the staged list of an outlet that is still there.
 public(package) func exchange_can_settle(x: ExchangeIndex) -> Bool {
-    let (reply_refs, request_refs, state) = borrow var e = exchanges().at(x) {
-        (e.reply_refs, e.request_refs, e.state)
+    let (kept, state) = borrow var e = exchanges().at(x) {
+        (e.reply_refs != 0 || e.request_refs != 0 || e.next != 0, e.state)
     }
-    if reply_refs != 0 || request_refs != 0 {
+    if kept {
         return false
     }
     match state {
@@ -3373,20 +3413,14 @@ public(package) func exchange_can_settle(x: ExchangeIndex) -> Bool {
 /// The cascade terminates because an exchange references its connection's
 /// storage and a connection references no exchange, so the graph is a forest.
 ///
-/// The bytes are not zeroed, as in `pipe_drop_staged`: a staged or replied body
-/// is bytes that were copied, the slot is unreachable until a later post writes
-/// it, and every read of one is bounded by the length that post recorded.
+/// The bytes are not zeroed: a staged or replied body is bytes that were
+/// copied, the slot is unreachable until a later post writes it, and every read
+/// of one is bounded by the length that post recorded.
 ///
-/// It answers with the handle references the exchange was still holding, and
-/// the caller must release them. A settling exchange may still carry a message
-/// nobody took, and those handles are the kernel's references, so forgetting
-/// them would leak the objects. Releasing is `kcore.refs`' job and this file
-/// sits below it, so the batch travels up: the ledger is emptied here, every
-/// other line of the settle runs, and the release happens at the call site with
-/// the exchange already `Free`. The ordering matters: a release can take a pipe
-/// endpoint to zero and cascade back into this function, and by then there is
-/// nothing left here to corrupt.
-public(package) func exchange_settle(x: ExchangeIndex) -> StagedRefs {
+/// The exchange must hold no handle. A settling exchange may still carry a
+/// message nobody took, and those handles are the kernel's references, so the
+/// caller releases each of them first (`next_staged`), or the objects leak.
+public(package) func exchange_settle(x: ExchangeIndex) {
     // Neither half can be attached here (`free_pipe`'s assert one level down):
     // an attachment is a counted reference on the column it watches, so both
     // columns at zero means nobody is watching either. If this fired, a Waiter
@@ -3405,10 +3439,6 @@ public(package) func exchange_settle(x: ExchangeIndex) -> StagedRefs {
     if exchanges().at(x).caller != 0 {
         fatal_kernel("an exchange settled with a caller parked on it", x as UInt)
     }
-    // The held references come out first and are released last: collected here
-    // so the ledger is already empty for anything the caller's release cascades
-    // into, handed back so the release happens where releases live.
-    let held = take_staged(x)
     borrow var e = exchanges().at(x) {
         e.state = ExchangeState.Free
         e.reply_refs = 0
@@ -3420,17 +3450,9 @@ public(package) func exchange_settle(x: ExchangeIndex) -> StagedRefs {
     }
 
     let c = exchange_pipe(x)
-    match pipes().at(c).state {
-        case Free -> {},
-        case Live -> {
-            let unnamed = (pipes().at(c).inlet_refs == 0
-                           && pipes().at(c).outlet_refs == 0)
-            if unnamed && pipe_idle(c) {
-                free_pipe(c)
-            }
-        },
+    if pipe_unused(c) {
+        free_pipe(c)
     }
-    held
 }
 
 // =============================================================================

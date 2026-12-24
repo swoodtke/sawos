@@ -1,0 +1,257 @@
+// Who is woken while a connection loses its last outlet, and how often.
+//
+//   server   a settle makes room, and a caller parked for it stages its
+//            message. A one-shot attachment that owned the last outlet takes
+//            it, so the connection's end comes in the middle of serving its
+//            callers. The thread that watches the inlet is told of the end
+//            before the thread that was given the message runs
+//   refused  a claim whose answer carries more handles than the table has room
+//            for is refused to each thread that is told of it, and stays. When
+//            the outlet goes, the claims of the connection are told once each:
+//            what another claim's telling brings about does not start again
+//
+// The threads run on one core at one level with no tick, so a yield returns
+// once each has run until it parks or ends.
+
+import sos.{AttachMode, Event, PipeHandles, PipeInlet, PipeOutlet, PipeReply,
+            Process, SosStatus, Thread, Waiter, PIPE_BODY_BYTES}
+import sosmain
+
+static BODY: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+
+func fail(what: String) -> SosStatus {
+    print("SOS dropwakes: FAILED: {}", what)
+    SosStatus.BadImage
+}
+
+// =============================================================================
+// Threads
+// =============================================================================
+
+static THREADS: Int = 4
+static STACK_WORDS: Int = 1024
+unsafe static var STACK: [UInt; STACK_WORDS * THREADS] = (
+    [0; STACK_WORDS * THREADS])
+
+func top(i: Int) unsafe -> UInt {
+    let base = ((&var STACK) as UnsafePointer<UInt>) as UInt
+    base + ((i + 1) * STACK_WORDS) as UInt * (sizeof<UInt>() as UInt)
+}
+
+/// What each thread waits on or calls through, by address.
+unsafe static var AT: [UInt; THREADS] = [0; THREADS]
+
+/// What each wait answered: its key, or one of these.
+static NOTHING: Int = 0
+static REFUSED: Int = 90
+static REVOKED: Int = 91
+static OTHER: Int = 92
+static GIVEN: [Atomic<Int>; THREADS]
+
+/// The place of each thread among those that ran, from 1.
+static PLACE: [Atomic<Int>; THREADS]
+unsafe static var RAN: Int = 0
+
+func ran(i: Int, given: Int) unsafe sync {
+    RAN = RAN + 1
+    PLACE[i].store(RAN)
+    GIVEN[i].store(given)
+}
+
+func waiting(slot: UInt) unsafe sync -> UInt {
+    let i = slot as Int
+    borrow let held = (AT[i] as UnsafeConstPointer<Waiter>)[0..1] {
+        let wake = try held[0].wait() catch {
+            ran(i, match error {
+                case NoResource -> REFUSED,
+                case QuotaExceeded -> REFUSED,
+                case Revoked -> REVOKED,
+                case _ -> OTHER,
+            })
+            return 1
+        }
+        ran(i, wake.key as Int)
+    }
+    0
+}
+
+func calling(slot: UInt) unsafe sync -> UInt {
+    borrow let held = (AT[slot as Int] as UnsafeConstPointer<PipeInlet>)[0..1] {
+        let answer = try held[0].send(body: &BODY, len: 0) catch {
+            ran(slot as Int, OTHER)
+            return 1
+        }
+        let _ = move answer
+    }
+    0
+}
+
+func waiter_at(waiter: &Waiter) unsafe -> UInt {
+    ((&waiter) as UnsafeConstPointer<Waiter>) as UInt
+}
+
+func begin() unsafe {
+    RAN = 0
+    var i = 0
+    while i < THREADS {
+        GIVEN[i].store(NOTHING)
+        PLACE[i].store(0)
+        i = i + 1
+    }
+}
+
+/// Lets every other thread run until it parks or ends.
+func settle(me: &Thread) -> Result<Void, SosStatus> {
+    try me.yield_now()
+    return
+}
+
+func start_waiting(proc: &Process, me: &Thread, i: Int,
+                   waiter: &Waiter) unsafe -> Result<Thread, SosStatus> {
+    AT[i] = waiter_at(&waiter)
+    let thread = try proc.thread_create(run: waiting, arg: i as UInt,
+                                        stack_top: top(i))
+    try thread.start()
+    try settle(&me)
+    return move thread
+}
+
+// =============================================================================
+// Rounds
+// =============================================================================
+
+static KEY_INLET: UInt = 1
+static KEY_OUTLET: UInt = 2
+
+func server(proc: &Process, me: &Thread) unsafe -> Result<Void, SosStatus> {
+    begin()
+    let (inlet, outlet) = try proc.pipe_create()
+    // A ring full of answered messages, whose claims keep their slots.
+    var claims = Vector<PipeReply>()
+    while {
+        let claim = try inlet.post(body: &BODY, len: 0) catch { break }
+        let (msg, request) = try outlet.take()
+        let _ = move msg
+        try (move request).reply(body: &BODY, len: 0)
+        try! claims.push(move claim)
+    }
+    let watch = try proc.waiter_create()
+    let serve = try proc.waiter_create()
+    try watch.add(inlet: &inlet, key: KEY_INLET)
+    try serve.give(outlet: move outlet, key: KEY_OUTLET,
+                   mode: AttachMode.OneShot) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    let watcher = try start_waiting(&proc, &me, 0, &watch)
+    let taker = try start_waiting(&proc, &me, 1, &serve)
+    AT[2] = ((&inlet) as UnsafeConstPointer<PipeInlet>) as UInt
+    let caller = try proc.thread_create(run: calling, arg: 2, stack_top: top(2))
+    try caller.start()
+    try settle(&me)
+    if RAN != 0 { return fail("server: every thread parks") }
+
+    let _ = claims.pop()
+    let _ = try watcher.join()
+    let _ = try taker.join()
+    let _ = try caller.join()
+    if GIVEN[0].load() != KEY_INLET as Int ||
+       GIVEN[1].load() != KEY_OUTLET as Int {
+        return fail("server: both waits are given their connection's end")
+    }
+    if PLACE[0].load() != 1 || PLACE[1].load() != 2 {
+        print("SOS dropwakes: server: the watcher ran {}, the server {}",
+              PLACE[0].load(), PLACE[1].load())
+        return fail("server: the inlet's watcher runs first")
+    }
+    print("SOS dropwakes: server: the inlet's watcher, then the server")
+    return
+}
+
+static KEY_FULL: UInt = 3
+static KEY_ENDED: UInt = 4
+
+/// The threads of `refused` that wait where the refused claim is.
+static WAITERS: Int = 3
+
+func count(given: Int) -> Int {
+    var n = 0
+    var i = 0
+    while i < WAITERS {
+        if GIVEN[i].load() == given { n = n + 1 }
+        i = i + 1
+    }
+    n
+}
+
+func refused(proc: &Process, me: &Thread) unsafe -> Result<Void, SosStatus> {
+    begin()
+    let (inlet, outlet) = try proc.pipe_create()
+    let filler = try proc.event_create()
+    let full = try proc.waiter_create()
+    let ended = try proc.waiter_create()
+    // The first claim's answer is here, and the second's message is staged. The
+    // answer carries as many handles as a message can, more than there is room
+    // for once the outlet's row and that of each thread that ended are free.
+    let answered = try inlet.post(body: &BODY, len: 0)
+    let (msg, request) = try outlet.take()
+    let _ = move msg
+    var carrying = PipeHandles.none()
+    var slot = 0
+    while slot < carrying.slots() {
+        carrying.put(slot, event: try filler.mint())
+        slot = slot + 1
+    }
+    try (move request).reply_with(body: &BODY, len: 0, handles: &var carrying)
+    let staged = try inlet.post(body: &BODY, len: 0)
+    try ended.give(reply: move staged, key: KEY_ENDED) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    let one = try start_waiting(&proc, &me, 0, &full)
+    let two = try start_waiting(&proc, &me, 1, &full)
+    let three = try start_waiting(&proc, &me, 2, &full)
+    let last = try start_waiting(&proc, &me, 3, &ended)
+
+    var held = Vector<Event>()
+    while {
+        let more = try filler.mint() catch { break }
+        try! held.push(move more)
+    }
+    try full.add(reply: &answered, key: KEY_FULL)
+    try settle(&me)
+    if count(REFUSED) != 1 {
+        return fail("refused: the attach tells one thread")
+    }
+    // Each claim of the ring is told, the answered one first.
+    let _ = move outlet
+    try settle(&me)
+    let told = count(REFUSED)
+    let parked = count(NOTHING)
+    if GIVEN[3].load() != KEY_ENDED as Int {
+        return fail("refused: the other claim's thread is told")
+    }
+    let _ = move held
+    let _ = move full
+    let _ = try one.join()
+    let _ = try two.join()
+    let _ = try three.join()
+    let _ = try last.join()
+    if told != 2 || parked != 1 || count(REVOKED) != 1 {
+        print("SOS dropwakes: refused: {} told, {} parked", told, parked)
+        return fail("refused: a claim is told once")
+    }
+    print("SOS dropwakes: refused: told once, and one thread still parked")
+    return
+}
+
+func main() unsafe -> Result<Void, SosStatus> {
+    let proc = try sosmain.context().system().process_self()
+    let me = try proc.thread_self()
+    try server(&proc, &me)
+    try refused(&proc, &me)
+    print("SOS dropwakes: done")
+    return
+}

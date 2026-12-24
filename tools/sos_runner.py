@@ -1398,6 +1398,11 @@ WAITABLE_GIVE_PKG = os.path.join(TESTS_DIR, "waitable-give")
 GIVE_WAITABLE_RETURNS_PKG = os.path.join(TESTS_DIR, "give-waitable-returns")
 TIMER_OUTLIVE_PKG = os.path.join(TESTS_DIR, "timer-outlive")
 WAITER_OUTLIVE_PKG = os.path.join(TESTS_DIR, "waiter-outlive")
+# A root that lets go of connections whose staged messages hold each other's
+# handles, and its child, the same program.
+PIPE_DROP_PKG = os.path.join(TESTS_DIR, "pipe-drop")
+# A root whose threads are woken while a connection loses its last outlet.
+PIPE_DROP_TOLD_PKG = os.path.join(TESTS_DIR, "pipe-drop-told")
 TEARDOWN_DETACH_PKG = os.path.join(TESTS_DIR, "teardown-detach")
 FREE_CASCADE_PKG = os.path.join(TESTS_DIR, "free-cascade")
 WAITER_PARKED_PKG = os.path.join(TESTS_DIR, "waiter-parked")
@@ -2322,6 +2327,7 @@ E32_SMOKE = [
     "kill_churn",
     # the stack peak, against the board's 8 KiB
     "stack_peak_pipe_pingpong", "stack_peak_kill_churn",
+    "stack_peak_pipe_drop",
     # images in the flash's windows, limits, the stock root, the random source
     "image_held", "board_limits", "stock_root", "random_api",
     # the loader's read of an image at a base off a doubleword, on a part
@@ -31626,6 +31632,158 @@ def _waiter_turns():
 TEST_CASES += _waiter_turns()
 
 
+def _pipe_drop():
+    """What a connection's staged messages held comes back when its last outlet
+    goes (spec 2.1): `tests/pipe-drop`, whose header says what each round
+    holds.
+
+    - `pipe_drop`: at the kernel's floors, on the shipping kernel.
+    - `pipe_drop_chain`: with as many connections as `PIPE_DROP_CHAIN` adds, on
+      the kernel that reports its stack: a call for each link of a chain that
+      long would not fit in it.
+    - `pipe_drop_told`: `tests/pipe-drop-told`, who is woken while a connection
+      goes and how often, with the threads it takes added to the floor.
+
+    The mutants, each a kernel with one rule dropped, on one architecture:
+
+    - `_walk`: the drop releases what each message held as it goes, and an
+      exchange is settled whether or not it is still linked behind another.
+    - `_twice`: an exchange already owed its settle is owed it again.
+    - `_freed`: a connection owed its step is freed under it.
+    - `pipe_drop_chain_mutant_nested`: a release inside a step runs what it
+      owes there and then, a call deeper for each link. The slip stops the
+      machine short of the stack's end, so that it can say so.
+    - `pipe_drop_told_mutant_room`: the callers of a connection whose outlet
+      went while one of them was served are still served from there.
+    - `pipe_drop_told_mutant_again`: the scan of a dropped connection's claims
+      begins again when telling one left something owed.
+    """
+    clean = {
+        "name": "pipe_drop",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": PIPE_DROP_PKG,
+        "children": [PIPE_DROP_PKG],
+        "arches": ["riscv32", "arm64"],
+        "expect_out": [
+            "{banner}",
+            "SOS pipedrop: 4 connections\n",
+            "SOS pipedrop: steps: every connection back after each turn\n",
+            "SOS pipedrop: death: every connection back after each turn\n",
+            "SOS pipedrop: outlets: 4 links, every connection back\n",
+            "SOS pipedrop: waiters: 4 links, every connection back\n",
+            "SOS pipedrop: claims: 64 links, every connection back\n",
+            "SOS pipedrop: told: the thread was told, every connection back\n",
+            "SOS pipedrop: done\n"],
+        "expect_absent": ["FAILED"],
+        "expect_clean_exit": True,
+    }
+    def links(arch):
+        return 4 + PIPE_DROP_CHAIN[arch["name"]]
+
+    chain = dict(
+        clean, name="pipe_drop_chain",
+        src=os.path.join(TESTS_DIR, "stack_peak.saw"), stack_peak=True,
+        limits=lambda arch: {
+            "slabs": {"pipes": PIPE_DROP_CHAIN[arch["name"]]}},
+        expect_out=[
+            "{banner}",
+            lambda arch: [
+                f"SOS pipedrop: {links(arch)} connections\n",
+                f"SOS pipedrop: outlets: {links(arch)} links, every "
+                "connection back\n",
+                f"SOS pipedrop: claims: {links(arch) * 16} links, every "
+                "connection back\n"],
+            "SOS pipedrop: done\n"])
+
+    def slip(name, base, red_by, *rows):
+        return dict(base, name=name, arches=["riscv32"], expect_red=True,
+                    red_by=[red_by], mutate=list(rows))
+
+    told = {
+        "name": "pipe_drop_told",
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "root_pkg": PIPE_DROP_TOLD_PKG,
+        "arches": ["riscv32", "arm64"],
+        "limits": {"slabs": {"threads": 4}},
+        "expect_out": [
+            "{banner}",
+            "SOS dropwakes: server: the inlet's watcher, then the server\n",
+            "SOS dropwakes: refused: told once, and one thread still parked\n",
+            "SOS dropwakes: done\n"],
+        "expect_absent": ["FAILED"],
+        "expect_clean_exit": True,
+    }
+
+    linked = ("objects.saw",
+              "(e.reply_refs != 0 || e.request_refs != 0 || e.next != 0, e.state)",
+              "(e.reply_refs != 0 || e.request_refs != 0, e.state)")
+    return [
+        clean, chain, told,
+        slip("pipe_drop_mutant_walk", clean,
+             "SOS pipedrop: steps: 3 connections of 4 after turn 1",
+             linked,
+             ("refs.saw",
+              "        if exchange_can_settle(x) {\n"
+              "            push_release(Owed.Exchange, x)\n",
+              "        if exchange_can_settle(x) {\n"
+              "            var i = 0\n"
+              "            while i < PIPE_MSG_HANDLES {\n"
+              "                let held = next_staged(x)\n"
+              "                match held.obj_type {\n"
+              "                    case Unbound -> {},\n"
+              "                    case _ -> {\n"
+              "                        unref_object(held.obj_type, held.target)\n"
+              "                    },\n"
+              "                }\n"
+              "                i = i + 1\n"
+              "            }\n"
+              "            settle_exchange(x)\n")),
+        slip("pipe_drop_mutant_twice", clean, "SOS: deadlock", linked),
+        slip("pipe_drop_mutant_freed", clean, "panic at slab.saw",
+             ("objects.saw", "\n                          && pipe.staged == 0)",
+              ")")),
+        slip("pipe_drop_chain_mutant_nested", chain,
+             "a cascade reached the end of the kernel stack",
+             ("refs.saw", "    if RELEASING || releases_done() {\n",
+              "    if hal.stack_pointer() < hal.kernel_stack_bottom() + 4096 {\n"
+              "        fatal_kernel(\"a cascade reached the end of the kernel stack\",\n"
+              "                     hal.stack_pointer())\n"
+              "    }\n"
+              "    if releases_done() {\n")),
+        slip("pipe_drop_told_mutant_room", told,
+             "SOS dropwakes: server: the watcher ran 2, the server 1",
+             ("refs.saw", "        if pipes().at(c).outlet_refs == 0 {\n"
+              "            return\n        }\n        t = call_room",
+              "        t = call_room")),
+        slip("pipe_drop_told_mutant_again", told,
+             "SOS dropwakes: refused: 3 told, 0 parked",
+             ("refs.saw",
+              "                if exchange_index(x) + 1 < PIPE_INFLIGHT {\n"
+              "                    turn_release(Owed.Claim, x + 1)\n"
+              "                } else {\n"
+              "                    turn_release(Owed.Closed, c)\n"
+              "                }\n"
+              "                notify_claim(x)\n",
+              "                var i: Int = 0\n"
+              "                while i < PIPE_INFLIGHT {\n"
+              "                    notify_claim(pipe_exchange_at(c, i))\n"
+              "                    if step_pushed() { break }\n"
+              "                    i = i + 1\n"
+              "                }\n"
+              "                if i == PIPE_INFLIGHT {\n"
+              "                    turn_release(Owed.Closed, c)\n"
+              "                }\n")),
+    ]
+
+
+# The connections `pipe_drop_chain` adds to the kernel's floor. The riscv32
+# board's kernel range holds no more of them; the chain of claims is sixteen
+# times as long on both.
+PIPE_DROP_CHAIN = {"riscv32": 252, "arm64": 636}
+
+TEST_CASES += _pipe_drop()
+
+
 def _handle_bound_mutants(cases):
     """The index a handle table remembers, below which no entry is free, held
     by a case that sees which entry a mint takes:
@@ -32854,6 +33012,7 @@ STACK_PEAK_S3_BASES = [
     "process_lifecycle",    # processes created, started and ended
     "map_into_child",       # a map into another process
     "pipe_pingpong",        # a pipe's round trips
+    "pipe_drop",            # messages that hold each other's handles, dropped
     "tick_spinner",         # ticks arriving while a process runs
 ]
 STACK_PEAK_BASES = [

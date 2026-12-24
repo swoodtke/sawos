@@ -92,12 +92,25 @@ cannot be freed by its sender's teardown, and it is still there when the
 receiver takes. The move is `Give`'s (§3), performed in two halves — unbind at
 the post, bind at the take or delivery, rights verbatim, the count raised before
 it is lowered at each half — so a transfer changes no count and a message in
-flight changes none either. The price is the unwind: an arm that drops a staged
-message must release what it was holding, which is the outlet's zero-arm and
-every `exchange_settle`. The inlet's zero-arm must not, because
-close-drains-first says the message is still owed to a live outlet. A message's
-sender is not among what it holds: the pid it carries is a name, not a
+flight changes none either. The price is the unwind: a message nobody will take
+must release what it was holding, which every exchange does before it settles,
+those the outlet's zero-arm drops included. The inlet's zero-arm must not,
+because close-drains-first says the message is still owed to a live outlet. A
+message's sender is not among what it holds: the pid it carries is a name, not a
 reference (§2.1).
+
+**A cascade is a loop, not a recursion.** What a dropped message or a freed
+Waiter held can be the last handle onto another connection, whose own messages
+then go, and so on for as long as programs have chained them. All of it is done
+inside the syscall, or the release of a teardown, that began it, a step at a
+time off a stack threaded through the objects themselves. So a cascade walks no
+list while what is on it is released, and the kernel stack it takes does not
+grow with the chain. A message's handles are released one a step, and those that
+the call of a caller parked for room was to carry all in one. The number of
+steps is bounded by what exists: the handles messages hold, the exchanges, the
+attachments, the callers parked for room, the threads woken and the connections,
+with interrupts masked throughout. The order in which one cascade wakes the
+threads it reaches is not specified.
 
 **Last rites.** Three kinds hold something outside their slab and act on it when
 they are destroyed, whether by a free or by an invalidation (§2.10): an

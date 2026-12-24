@@ -73,7 +73,7 @@ import kcore.objects.{
 }
 import kcore.refs.{disown_shared, drop_reference, free_object, notify_ready,
                    ref_object, release_pending_calls, revoke_blocked,
-                   unref_object, waitable_obj_type}
+                   run_releases, unref_object, waitable_obj_type}
 import kcore.span.{NO_HELD_SPAN, NO_USER_ADDR, UserAddr}
 import kcore.threads.{
     CURRENT_THREAD,
@@ -1037,28 +1037,31 @@ func counted_owner(kind: ObjType, slot: Int) -> ProcessIndex {
 func release_held(kind: ObjType, slot: Int, p: ProcessIndex, is_caller: Bool,
                   counts: &var TeardownCounts) {
     let owned = counted_owner(kind, slot) == p
-    if not drop_reference(kind, slot) {
-        return
+    if drop_reference(kind, slot) && held_frees(kind, slot, is_caller) {
+        free_object(kind, slot)
+        if owned {
+            counts.count_freed(kind)
+        }
     }
+    run_releases()
+}
+
+/// Whether an object of `kind` whose last reference `release_held` dropped is
+/// freed there: always, but for a thread the caller is still using (`spared`)
+/// and one that has not exited, which is not freed by losing its last handle
+/// (`free_object`'s Thread arm), so there is nothing to count.
+func held_frees(kind: ObjType, slot: Int, is_caller: Bool) -> Bool {
     match kind {
         case Thread -> {
-            if spared(ThreadIndex(slot), is_caller) {
-                return
+            let t = ThreadIndex(slot)
+            let ended = match threads().at(t).state {
+                case Exited -> true,
+                case Invalid -> true,
+                case _ -> false,
             }
-            // A thread that has not exited is not freed by losing its last
-            // handle (`free_object`'s Thread arm), so there is nothing to
-            // count.
-            match threads().at(ThreadIndex(slot)).state {
-                case Exited -> {},
-                case Invalid -> {},
-                case _ -> { return },
-            }
+            ended && not spared(t, is_caller)
         },
-        case _ -> {},
-    }
-    free_object(kind, slot)
-    if owned {
-        counts.count_freed(kind)
+        case _ -> true,
     }
 }
 

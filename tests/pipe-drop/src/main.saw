@@ -1,0 +1,404 @@
+// A connection whose last outlet goes gives back everything its staged
+// messages held (spec §2.1), whatever those are and however far that reaches:
+// after each round, as many connections can be made as before it.
+//
+//   steps    the second of three staged messages is settled by what the first
+//            one held, while the drop has yet to reach it
+//   death    the same, let go by a process's end
+//   outlets  a chain of every connection, each message the outlet of the next
+//   waiters  the same, each outlet given to a Waiter that the message carries
+//   claims   a chain of every exchange, each reply the claim of the next
+//   told     a staged message holds a claim, and a thread waits to be told it
+//            was dropped: the thread is told, and what told it was the last
+//            thing that named the exchange
+//   callers  threads parked in calls for room, each on a connection of its own
+//            and carrying the outlet of the next one's: all are answered
+//
+// The chains are as long as the image's limits allow, past what a kernel stack
+// could hold a call for each link of.
+//
+// The child is this program too, told by the record it is given.
+
+import sos.{AttachMode, BootSet, Memory, PipeHandles, PipeInlet, PipeOutlet,
+            PipeReply, Process, SosStatus, SystemRight, Thread, Waiter,
+            PIPE_BODY_BYTES, PIPE_MSG_HANDLES, sos_handle_release,
+            sos_pipe_inlet_call, sos_pipe_inlet_post, sos_process_pipe_create}
+import sosmain
+
+static TAG_IMAGE: UInt = 0
+static TAG_RAM: UInt = 1
+
+/// The child's record.
+static TAG_BOOT: UInt = 31
+
+static CHILD_SYSTEM: UInt32 = (SystemRight.Debug | SystemRight.ProcessSelf
+                               | SystemRight.Transfer)
+
+static BODY: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+
+/// The turns of `steps` and `death`: one more than the connections an image
+/// that raises no limit can lose.
+static TURNS: Int = 5
+
+/// Both ends of the two connections of `steps`, with its messages staged.
+struct Held {
+    c_in: PipeInlet,
+    c_out: PipeOutlet,
+    d_in: PipeInlet,
+}
+extension Held: NoCopy {}
+
+func fail(what: String) -> SosStatus {
+    print("SOS pipedrop: FAILED: {}", what)
+    SosStatus.BadImage
+}
+
+// =============================================================================
+// Messages
+// =============================================================================
+
+func post(inlet: &PipeInlet,
+          carrying: PipeHandles) -> Result<PipeReply, SosStatus> {
+    var handles = move carrying
+    inlet.post_with(body: &BODY, len: 0, handles: &var handles)
+}
+
+func outlet_of(outlet: PipeOutlet) -> PipeHandles {
+    var carrying = PipeHandles.none()
+    carrying.put(0, outlet: move outlet)
+    move carrying
+}
+
+func claim_of(reply: PipeReply) -> PipeHandles {
+    var carrying = PipeHandles.none()
+    carrying.put(0, reply: move reply)
+    move carrying
+}
+
+func waiter_of(waiter: Waiter) -> PipeHandles {
+    var carrying = PipeHandles.none()
+    carrying.put(0, waiter: move waiter)
+    move carrying
+}
+
+/// Three messages on `c`: the outlet of `d`, one whose claim is staged on `d`,
+/// and one more. Letting `c`'s outlet go drops the first, whose handle was
+/// `d`'s last outlet, which drops the message on `d`, whose handle was the
+/// second one's claim.
+func staged(proc: &Process) -> Result<Held, SosStatus> {
+    let (c_in, c_out) = try proc.pipe_create()
+    let (d_in, d_out) = try proc.pipe_create()
+    let first = try post(&c_in, outlet_of(move d_out))
+    let _ = move first
+    let second = try post(&c_in, PipeHandles.none())
+    let on_d = try post(&d_in, claim_of(move second))
+    let _ = move on_d
+    let third = try post(&c_in, PipeHandles.none())
+    let _ = move third
+    return Held(c_in: move c_in, c_out: move c_out, d_in: move d_in)
+}
+
+// =============================================================================
+// Rounds
+// =============================================================================
+
+/// How many connections can be made now: the length of a chain of all of them
+/// (`chain`), let go of at once, which takes no handle for each.
+func can_make(proc: &Process) -> Result<Int, SosStatus> {
+    var links = 0
+    let head = try chain(&proc, false, &var links)
+    let _ = move head
+    return links
+}
+
+/// Holds a round to the count before it.
+func same(proc: &Process, round: String, turn: Int,
+          before: Int) -> Result<Void, SosStatus> {
+    let now = try can_make(&proc)
+    if now != before {
+        print("SOS pipedrop: {}: {} connections of {} after turn {}", round,
+              now, before, turn)
+        return fail("a connection is lost")
+    }
+    return
+}
+
+func steps(proc: &Process, before: Int) -> Result<Void, SosStatus> {
+    var i = 1
+    while i <= TURNS {
+        let held = try staged(&proc)
+        let _ = move held
+        try same(&proc, "steps", i, before)
+        i = i + 1
+    }
+    print("SOS pipedrop: steps: every connection back after each turn")
+    return
+}
+
+/// Runs the child to its end.
+func child_ends(proc: &Process, img: &Memory,
+                ram: &Memory) -> Result<Void, SosStatus> {
+    let child = try sosmain.context().system().process_create(image: &img,
+                                                              memory: &ram)
+    let boot = try sosmain.context().system().mint(rights: CHILD_SYSTEM)
+    try child.give(system: move boot, tag: TAG_BOOT) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    let watch = try proc.waiter_create()
+    try watch.add(process: &child, key: 1)
+    try child.start(boot_tag: TAG_BOOT)
+    let ended = try watch.wait()
+    let _ = move ended
+    return
+}
+
+func death(proc: &Process, img: &Memory, ram: &Memory,
+           before: Int) -> Result<Void, SosStatus> {
+    var i = 1
+    while i <= TURNS {
+        try child_ends(&proc, &img, &ram)
+        try same(&proc, "death", i, before)
+        i = i + 1
+    }
+    print("SOS pipedrop: death: every connection back after each turn")
+    return
+}
+
+/// A chain of connections, each holding one message with the outlet of the
+/// next, bare or given to a Waiter. Answers the outlet of the first, and in
+/// `links` how many there are.
+func chain(proc: &Process, waiters: Bool,
+           links: &var Int) -> Result<PipeOutlet, SosStatus> {
+    var (inlet, head) = try proc.pipe_create()
+    links = 1
+    while {
+        var waiter: Waiter? = None
+        if waiters {
+            waiter = try proc.waiter_create() catch { break }
+        }
+        let (next, outlet) = try proc.pipe_create() catch { break }
+        let carrying = if let w = move waiter {
+            try w.give(outlet: move outlet, key: 1) catch {
+                let (why, back) = move error
+                let _ = move back
+                return why
+            }
+            waiter_of(move w)
+        } else {
+            outlet_of(move outlet)
+        }
+        let claim = try post(&inlet, move carrying)
+        let _ = move claim
+        inlet = move next
+        links = links + 1
+    }
+    return move head
+}
+
+func chained(proc: &Process, round: String, waiters: Bool,
+             before: Int) -> Result<Void, SosStatus> {
+    var links = 0
+    let head = try chain(&proc, waiters, &var links)
+    let _ = move head
+    try same(&proc, round, 1, before)
+    print("SOS pipedrop: {}: {} links, every connection back", round, links)
+    return
+}
+
+/// A chain of exchanges, each answered with a reply nobody has read that
+/// carries the claim of the one before. A connection whose ends are gone stays
+/// for its exchanges.
+func claims(proc: &Process, before: Int) -> Result<Void, SosStatus> {
+    var last: PipeReply? = None
+    var links = 0
+    while {
+        let (inlet, outlet) = try proc.pipe_create() catch { break }
+        while {
+            let claim = try inlet.post(body: &BODY, len: 0) catch { break }
+            let (msg, request) = try outlet.take()
+            let _ = move msg
+            var carrying = PipeHandles.none()
+            if let held = move last {
+                carrying.put(0, reply: move held)
+            }
+            try (move request).reply_with(body: &BODY, len: 0,
+                                          handles: &var carrying)
+            last = move claim
+            links = links + 1
+        }
+    }
+    let _ = move last
+    try same(&proc, "claims", 1, before)
+    print("SOS pipedrop: claims: {} links, every connection back", links)
+    return
+}
+
+/// The threads' stacks, one for each of `callers`.
+static STACK_WORDS: Int = 1024
+static CALLERS: Int = 3
+unsafe static var STACK: [UInt; STACK_WORDS * CALLERS] = (
+    [0; STACK_WORDS * CALLERS])
+
+func top(i: Int) unsafe -> UInt {
+    let base = ((&var STACK) as UnsafePointer<UInt>) as UInt
+    base + ((i + 1) * STACK_WORDS) as UInt * (sizeof<UInt>() as UInt)
+}
+
+/// Starts `thread` and lets it run until it parks: at one level with no tick, a
+/// yield returns once it has.
+func start_parked(proc: &Process, thread: &Thread) -> Result<Void, SosStatus> {
+    try thread.start()
+    try (try proc.thread_self()).yield_now()
+    return
+}
+
+/// The Waiter the thread of `told` parks on, by address, and the key it was
+/// given.
+unsafe static var WAITER_AT: UInt = 0
+static GIVEN: Atomic<Int> = Atomic<Int>(0)
+static KEY_DROPPED: UInt = 7
+
+func parker(arg: UInt) unsafe sync -> UInt {
+    borrow let held = (WAITER_AT as UnsafeConstPointer<Waiter>)[0..1] {
+        let wake = try held[0].wait() catch { return 1 }
+        GIVEN.store(wake.key as Int)
+    }
+    0
+}
+
+func told(proc: &Process, before: Int) unsafe -> Result<Void, SosStatus> {
+    let waiter = try proc.waiter_create()
+    WAITER_AT = ((&waiter) as UnsafeConstPointer<Waiter>) as UInt
+    let (c_in, c_out) = try proc.pipe_create()
+    let (e_in, e_out) = try proc.pipe_create()
+    let claim = try post(&e_in, PipeHandles.none())
+    let (msg, request) = try e_out.take()
+    let _ = move msg
+    try waiter.give(request: move request, key: KEY_DROPPED,
+                    mode: AttachMode.OneShot) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    let carrying = try post(&c_in, claim_of(move claim))
+    let _ = move carrying
+    let thread = try proc.thread_create(run: parker, arg: 0, stack_top: top(0))
+    try start_parked(&proc, &thread)
+    let _ = move c_out
+    let _ = move c_in
+    let _ = move e_in
+    let _ = move e_out
+    let _ = try thread.join()
+    if GIVEN.load() != KEY_DROPPED as Int {
+        return fail("told: the claim's end reaches the thread waiting for it")
+    }
+    try same(&proc, "told", 1, before)
+    print("SOS pipedrop: told: the thread was told, every connection back")
+    return
+}
+
+/// A send record's words: body address, length, then the handles.
+static SEND_WORDS: Int = 2 + PIPE_MSG_HANDLES
+static SEND_BYTES: UInt = (SEND_WORDS * sizeof<UInt>()) as UInt
+
+/// Each caller's connection, the outlet its call carries, and what the call
+/// answered. Raw words, which a thread can be handed.
+unsafe static var INLETS: [UInt; CALLERS] = [0; CALLERS]
+unsafe static var OUTLETS: [UInt; CALLERS + 1] = [0; CALLERS + 1]
+unsafe static var ANSWERS: [UInt; CALLERS] = [0; CALLERS]
+
+/// A reply record's bytes, and more.
+static REPLY_WORDS: Int = 64
+
+func caller(slot: UInt) unsafe sync -> UInt {
+    let i = slot as Int
+    var msg: [UInt; SEND_WORDS] = [0; SEND_WORDS]
+    msg[2] = OUTLETS[i + 1]
+    var reply: [UInt; REPLY_WORDS] = [0; REPLY_WORDS]
+    var len: UInt = 0
+    ANSWERS[i] = sos_pipe_inlet_call(INLETS[i],
+                                     (&var msg) as UnsafePointer<UInt>,
+                                     SEND_BYTES,
+                                     (&var reply) as UnsafePointer<UInt>,
+                                     (&var len) as UnsafePointer<UInt>)
+    0
+}
+
+func callers(proc: &Process, before: Int) unsafe -> Result<Void, SosStatus> {
+    let at = ((&proc) as UnsafeConstPointer<Process>) as UInt
+    let word = (at as UnsafeConstPointer<UInt>)[0]
+    var i = 0
+    while i < CALLERS {
+        var ends: [UInt; 2] = [0; 2]
+        if sos_process_pipe_create(word, (&var ends) as UnsafePointer<UInt>,
+                                   (2 * sizeof<UInt>()) as UInt) != 0 {
+            return fail("callers: a connection for each")
+        }
+        INLETS[i] = ends[0]
+        OUTLETS[i] = ends[1]
+        // A full ring, whose claims are let go of.
+        while {
+            var msg: [UInt; SEND_WORDS] = [0; SEND_WORDS]
+            var claim: UInt = 0
+            if sos_pipe_inlet_post(ends[0], (&var msg) as UnsafePointer<UInt>,
+                                   SEND_BYTES,
+                                   (&var claim) as UnsafePointer<UInt>) != 0 {
+                break
+            }
+            let _ = sos_handle_release(claim)
+        }
+        i = i + 1
+    }
+    let one = try proc.thread_create(run: caller, arg: 0, stack_top: top(0))
+    try start_parked(&proc, &one)
+    let two = try proc.thread_create(run: caller, arg: 1, stack_top: top(1))
+    try start_parked(&proc, &two)
+    let three = try proc.thread_create(run: caller, arg: 2, stack_top: top(2))
+    try start_parked(&proc, &three)
+    // The first outlet goes: its caller is answered, and the outlet the call
+    // carried goes with it, and so on.
+    let _ = sos_handle_release(OUTLETS[0])
+    let _ = try one.join()
+    let _ = try two.join()
+    let _ = try three.join()
+    i = 0
+    while i < CALLERS {
+        let _ = sos_handle_release(INLETS[i])
+        if ANSWERS[i] != (SosStatus.PeerClosed as UInt8) as UInt {
+            print("SOS pipedrop: callers: {} answered {}", i, ANSWERS[i])
+            return fail("callers: every caller is told")
+        }
+        i = i + 1
+    }
+    try same(&proc, "callers", 1, before)
+    print("SOS pipedrop: callers: every caller told, every connection back")
+    return
+}
+
+func main() unsafe -> Result<Void, SosStatus> {
+    let proc = try sosmain.context().system().process_self()
+    var set = sosmain.take_boot_set()
+    guard var img_rec = set.take(TAG_IMAGE) else {
+        // The child: it ends holding every end.
+        let held = try staged(&proc)
+        try proc.exit(0)
+        let _ = move held
+        return
+    }
+    guard let img = img_rec.take_memory() else { return fail("no image") }
+    let before = try can_make(&proc)
+    print("SOS pipedrop: {} connections", before)
+    try steps(&proc, before)
+    guard var ram_rec = set.take(TAG_RAM) else { return fail("no memory") }
+    guard let ram = ram_rec.take_memory() else { return fail("no memory") }
+    try death(&proc, &img, &ram, before)
+    try chained(&proc, "outlets", false, before)
+    try chained(&proc, "waiters", true, before)
+    try claims(&proc, before)
+    try told(&proc, before)
+    try callers(&proc, before)
+    print("SOS pipedrop: done")
+    return
+}
