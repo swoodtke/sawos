@@ -308,7 +308,8 @@ piece in `posix/toybox/patches/spawn.patch`, of about 25 lines (supposed):
 
 - where it forks, a `posix_spawn` with the socket as fds 0, 1 and, with `-E`, 2,
   and a look for children that have ended;
-- after an `accept` or a spawn that fails, a line and the next turn. Today any
+- after an `accept` or a spawn that fails, a line, a pause of a second and the
+  next turn, so that an error that stays does not spin. Today any
   error there ends `netcat` (`perror_exit`, read), and with it the way in;
 - keep-alive on each connection.
 
@@ -353,7 +354,7 @@ connection (counted with the rule). So:
 - **A process that listens is promised four places,** and as many open sockets,
   while any are left: the listener, the one set aside and two connections. The
   others can then no longer shut it out by taking more. It would need some
-  thirty processes with a socket each.
+  thirty processes with a socket each, or nine that listen.
 - **An `accept` that finds no place waits** for one, as it waits for a client.
   Only one that asked not to wait is told `EAGAIN`.
 - **A connection whose peer has vanished ends in a minute.** Keep-alive is two
@@ -584,14 +585,16 @@ rule does not see them. Instead:
   ago: first of those in TIME-WAIT, then of those whose every byte is
   acknowledged, for which nothing is lost, and last of those with bytes unsent.
   That last one can lose data, and is counted in `/net/status`. Linux does the
-  same past a limit (supposed).
+  same past a limit (supposed). Only a `connect` of our own may take that last
+  kind. A SYN from outside is dropped then, which costs its sender a second, so
+  that a stranger cannot cut short what we still have to send.
 
 *The other way* was to count a closed connection against the process that closed
 it. But a loop in a shell is a new process each time, which is gone by then, and
 one program would be refused for a peer's slowness.
 
-**After a reset.** What had arrived can still be read, as on Linux and the Mac
-(supposed). Today it is lost (ran). Then the reset is told once, as
+**After a reset.** What had arrived can still be read, as on the Mac (ran by
+the reviewer) and on Linux (supposed). Today it is lost (ran). Then the reset is told once, as
 `ECONNRESET`, to whichever comes first: a read, a write or `SO_ERROR`. After
 that a read answers 0, and a write `EPIPE` with `SIGPIPE`. So `yes` in a shell
 whose connection is gone ends. A connection given up for want of an answer does
