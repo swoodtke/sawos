@@ -18,19 +18,17 @@ from the command and never from a list of the tree's files:
   (its output directory left out, the linker script and each `--module-path`
   directory by their bytes) and the environment. The tree does not change under
   a run, so everything else Blade reads is the same whenever these are. A build
-  asked for again is answered with the files the first one left (`take`).
-* A build that differs only in its script begins from the objects of the first
-  (`seed`) and is then Blade's to finish: Blade holds each object to the bytes
-  it was made from, and links them again.
-* The C of a package others depend on (musl) is compiled once for each set of
-  flags and lent to every build that reaches it (`native_places`), each object
-  held by Blade to its source, its arguments and every header it read.
+  asked for again is answered with the directory the first one left (`take`).
+* A build that differs in anything is Blade's to make. Blade keeps the objects
+  it compiles in a store of its own (in `BLADE_CACHE_DIR`), which knows each by
+  all that goes into it, so a build that differs in its script alone, and one
+  in another tree, is a link there. The first build of a kind compiles and the
+  rest wait until Blade has its objects (`one_compiles`).
 * A process in a mutant's copy of the tree is the tree's own when its build
   read none of the files the mutant changed: none in a package it is made of,
-  by the manifests, and none a depfile of its compiles or its link names
-  (`what_was_read`). Any other is built in the mutant's tree. No dependency's
-  objects are lent there, but a package that archives its C and holds no edit
-  is given as the archive the tree's build made (`archives_for`).
+  by the manifests, and none a depfile of its compiles or its link names, or
+  Blade's list of what an object from its store was made of (`what_was_read`).
+  Any other is built in the mutant's tree.
 * A kernel is a function of sawc's arguments (of its output the file's name
   alone, which the object holds), the entry and the Saw below its directory,
   and the Saw below each `--module-path` directory, all by their bytes, and the
@@ -42,9 +40,17 @@ what others may be waiting for, and publishes by renaming a finished copy into
 place, so a build that is killed leaves nothing another would take. The store
 is the run's own and is removed with it.
 
-The first answer of each kind for each package, the first link of objects made
-earlier and the first use of an archive are each held to a build made apart, in
-a directory of its own, which must make the same bytes (`hold`).
+Some answers are held to a build made apart, in a directory of its own, which
+must make the same bytes (`hold`):
+
+* The first answer from an earlier build for each set of Blade's flags and of
+  packages whose C the process shares, to one that compiles everything. It
+  shows that the key names all a build reads, and that what Blade's store gave
+  the run is what the tools make.
+* The first answer to a mutant for each package, to a build in the mutant's
+  tree, which may take its objects from Blade's store: Blade knows them by the
+  mutant's files. It shows that `what_was_read` left nothing out.
+* The first kernel answered for each set of sawc's flags, to a compile.
 """
 
 import contextlib
@@ -54,7 +60,6 @@ import glob
 import hashlib
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -62,7 +67,7 @@ import time
 import uuid
 
 STORE_ENV = "SOS_BUILD_STORE"
-# Blade's own store of objects, which every build of the machine's user shares:
+# Blade's own store of objects, which outlives a run and serves every checkout:
 # `off` compiles everything a build's output directory lacks.
 BLADE_STORE_ENV = "BLADE_OBJECT_CACHE"
 TREE = os.path.realpath(os.path.join(os.path.dirname(__file__), os.pardir))
@@ -159,8 +164,8 @@ def make_store(base):
         except PermissionError:
             pass
     store = os.path.join(base, f"{os.getpid()}-{uuid.uuid4().hex[:8]}")
-    for part in ("builds", "reads", "native", "kernels", "seeds", "held",
-                 "locks", "tmp"):
+    for part in ("builds", "reads", "kernels", "made", "held", "locks",
+                 "tmp"):
         os.makedirs(os.path.join(store, part))
     return store
 
@@ -236,13 +241,15 @@ class Store:
             return False
         return True
 
-    def note(self, tool, how, what):
+    def note(self, tool, how, what, mutant=""):
         """Add a line to the store's log, which the runner's summary counts:
         what was asked for, how it was answered, the seconds it took and those
-        of them it waited for another build."""
+        of them it waited for another build, and the mutant whose tree asked.
+        A build of the tree's own process that a mutant was the first to need
+        has a line of its own, as the tree's, before the mutant's answer."""
         line = json.dumps([tool, how, what,
                            round(time.monotonic() - self.began, 3),
-                           round(self.waited, 3)]) + "\n"
+                           round(self.waited, 3), mutant]) + "\n"
         fd = os.open(self.at("log"), os.O_CREAT | os.O_APPEND | os.O_WRONLY,
                      0o644)
         try:
@@ -330,17 +337,6 @@ class ProcessBuild:
     def kept(self):
         return self.script is not None and self.out is not None
 
-    def name_modules(self, store):
-        """Name each module's directory to Blade by its bytes: a copy of it
-        in a place that says what is in it, for the image builder writes each
-        process's into a directory of the process's own."""
-        for at, name, where, known in self.modules:
-            place = os.path.join(os.path.dirname(store.path), "modules", known)
-            if not os.path.isdir(place):
-                os.makedirs(os.path.dirname(place), exist_ok=True)
-                store.publish(where, place)
-            self.args[at] = f"{name}={place}"
-
     def moved(self, scratch):
         """The same process of the tree's own package, with its script and its
         output directory in `scratch`."""
@@ -355,13 +351,14 @@ class ProcessBuild:
         return ProcessBuild(args, TREE, self.rel, {
             k: self.at_home(v) for k, v in self.env.items()})
 
-    def run(self, blade, out=None):
+    def run(self, blade, out=None, compile_all=False):
         """Run Blade as the build asks, or into the directory `out`; returns
-        its exit status and what it said. A build into `out` is one others are
-        held to, so it takes nothing from Blade's own store of objects."""
+        its exit status and what it said. With `compile_all` the build takes
+        nothing from Blade's own store of objects."""
         args, env = list(self.args), self.env
         if out is not None:
             args[args.index(OUT_DIR) + 1] = out
+        if compile_all:
             env = {**env, BLADE_STORE_ENV: "off"}
         ran = subprocess.run([blade, *args], cwd=self.directory, env=env,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -396,38 +393,17 @@ def target_of(build):
     return build.flags[build.flags.index("--target") + 1]
 
 
-def native_places(build, tree=None):
-    """Where the store keeps the C objects `build` may be lent, or the ones it
-    would be in the tree `tree`: `{package: place}`. A build in a mutant's
-    tree is lent its own package's alone."""
-    tree = tree or build.tree
-    directory = os.path.join(tree, build.rel)
-    places = {}
-    for where, manifest in packages(directory):
-        own = where == directory
-        if not own and tree != TREE:
-            continue
+def shared_c(build):
+    """The packages `build` depends on that hold C, by name: their C is
+    compiled alike for every process of its flags that reaches them."""
+    names = []
+    for where, manifest in packages(build.directory):
         native = manifest.get("native", {})
-        if any("c-sources" in table for table in
-               (native, native.get(target_of(build), {}))
-               if isinstance(table, dict)):
-            name = manifest.get("package", {}).get("name", "")
-            places[name] = digest("native", name, own,
-                                  os.path.relpath(where, tree), build.flags,
-                                  build.env.get("SOS_CLANG", ""))
-    return places
-
-
-def lend_native(store, places, out):
-    """Give `out` a copy of its own of each package's objects the store has
-    and it does not."""
-    for name, place in places.items():
-        mine = os.path.join(out, "native", name)
-        if os.path.exists(mine) or not os.path.isdir(store.at("native",
-                                                              place)):
-            continue
-        os.makedirs(os.path.dirname(mine), exist_ok=True)
-        clone(store.at("native", place), mine)
+        if where != build.directory and any(
+                "c-sources" in table for table in
+                (native, native.get(target_of(build), {}))):
+            names.append(manifest["package"]["name"])
+    return sorted(names)
 
 
 def named_by_depfile(path):
@@ -446,7 +422,10 @@ def named_by_inputs(path, places):
     `places` gives the directory of, and any other by its path. It is all an
     object taken from Blade's store has, and leaves the object's source out."""
     with open(path, encoding="utf-8", errors="surrogateescape") as f:
-        lines = f.read().splitlines()[1:]
+        head, *lines = f.read().splitlines() or [""]
+    if head != "inputs":
+        raise StoreError(f"{path} is no list of what an object was made of: "
+                         f"it begins {head!r}")
     for line in lines:
         package, inside, rest = line.partition(">/")
         if inside and package[:1] == "<":
@@ -460,7 +439,7 @@ def what_was_read(build):
     manifests name, and every file its C compiles and its link say they read
     (Blade has the compiler and the linker write each a depfile, and keeps the
     list of an object it stored). The script's INCLUDEs are among the
-    link's."""
+    link's. C that nothing says the inputs of is refused."""
     made_of = packages(build.directory)
     dirs = sorted(os.path.relpath(where, TREE) for where, _manifest in made_of)
     places = {manifest.get("package", {}).get("name", ""): where
@@ -476,9 +455,13 @@ def what_was_read(build):
             sources += table.get("native", "").split()
         for source in sources:
             named += glob.glob(os.path.join(where, source))
+    native = os.path.join(build.out, "native")
     for where, _dirs, names in os.walk(build.out):
         for name in names:
             path = os.path.join(where, name)
+            if name.endswith((".o", ".a")) and where.startswith(native) and \
+                    not {f"{name}.d", f"{name}.inputs"} & set(names):
+                raise StoreError(f"nothing says what {path} was made of")
             if name.endswith(".d"):
                 named += named_by_depfile(path)
             elif name.endswith(".inputs"):
@@ -498,54 +481,13 @@ def reached(edits, read):
                for edit in edits)
 
 
-def seed(store, build, places):
-    """Begin `build`'s output directory from the objects of an earlier build
-    of the package, when the store has one: whether it did."""
-    entry = store.read("seeds", build.objects_key)
-    if entry is None:
-        return False
-    remove(build.out)
-    os.makedirs(os.path.dirname(build.out), exist_ok=True)
-    clone(store.at("builds", entry), build.out)
-    lend_native(store, places, build.out)
-    return True
-
-
 def take(store, build):
-    """Answer `build` with the files at the top of the output directory of the
-    build the store holds of it: its image, its ELF, its Saw object and what
-    Blade knows them by."""
+    """Answer `build` with the output directory of the build the store holds
+    of it, whole: a check of the tree may read the C objects there."""
     remove(build.out)
     os.makedirs(os.path.dirname(build.out), exist_ok=True)
     clone(store.at("builds", build.key), build.out)
     print("    note: the same build was made earlier in this run")
-
-
-def keep_native(store, build, places):
-    """Publish each package's C objects of `build` where the store has none."""
-    for name, place in places.items():
-        mine = os.path.join(build.out, "native", name)
-        if os.path.isdir(mine) and \
-                not os.path.isdir(store.at("native", place)):
-            store.publish(mine, "native", place)
-
-
-def keep(store, build, places):
-    """Publish what the tree's own `build` made: the files at the top of its
-    output directory, its C objects and what it read."""
-    keep_native(store, build, places)
-    store.point(json.dumps(what_was_read(build)), "reads", build.key)
-    pending = store.at("tmp", uuid.uuid4().hex)
-    os.mkdir(pending)
-    for name in os.listdir(build.out):
-        path = os.path.join(build.out, name)
-        if os.path.isfile(path):
-            clone(path, os.path.join(pending, name))
-    try:
-        os.rename(pending, store.at("builds", build.key))
-    except OSError:
-        remove(pending)
-    store.point(build.key, "seeds", build.objects_key)
 
 
 def image_of(out):
@@ -557,77 +499,82 @@ def image_of(out):
         return f.read()
 
 
-def build_apart(store, blade, build, places, how):
-    """The image `build` makes in a directory of its own with nothing in it,
-    or, once a build has been held to C compiled from nothing, with that C
-    lent. `how` says what is held to it."""
+def compiled(said):
+    """Whether Blade, which said `said`, compiled the process's Saw. It says
+    another line for an object it had."""
+    return any("Compiling " in line and "(sosimg" in line
+               for line in said.splitlines())
+
+
+def hold(store, blade, build, how, compile_all):
+    """Hold the image `build` was answered with (`how` says how) to the one it
+    makes in a directory of its own with nothing in it, by a build that
+    compiles everything or, without `compile_all`, one that may take its
+    objects from Blade's store."""
     apart = store.at("tmp", uuid.uuid4().hex)
-    lend_native(store, {name: place for name, place in places.items()
-                        if not store.first("held C", place)}, apart)
     try:
-        status, said = build.run(blade, apart)
+        status, said = build.run(blade, apart, compile_all)
         if status != 0:
             raise StoreError(f"{build.rel} was {how}, and the build it is "
                              f"held to failed:\n{said}")
-        if not any("Compiling " in line and "(sosimg" in line
-                   for line in said.splitlines()):
+        if compile_all and not compiled(said):
             raise StoreError(f"{build.rel} was {how}, and Blade did not "
                              f"compile the build it is held to:\n{said}")
-        return image_of(apart)
+        if image_of(build.out) != image_of(apart):
+            raise StoreError(f"{build.rel} was {how}, and its image is not "
+                             "the one a build made apart makes: the store "
+                             "misses something the build reads")
     finally:
         remove(apart)
 
 
-def hold(build, image, how):
-    """Hold the image `build` was answered with (`how` says how) to `image`,
-    one made apart."""
-    if image_of(build.out) != image:
-        raise StoreError(f"{build.rel} was {how}, and its image is not the "
-                         "one a build made apart makes: the store misses "
-                         "something the build reads")
+@contextlib.contextmanager
+def one_compiles(store, kinds):
+    """Hold the lock of each of `kinds`, names of what a build compiles, that
+    no build of this run has made yet. The holder says it has (`made/KIND`)
+    before the block ends, so that the next to ask finds the objects in Blade's
+    store and waits for nobody. The locks are taken in one order, whoever takes
+    them."""
+    with contextlib.ExitStack() as held:
+        for kind in sorted(kinds):
+            if store.read("made", kind) is None:
+                lock = store.lock(kind)
+                lock.__enter__()
+                if store.read("made", kind) is None:
+                    held.push(lock)
+                else:
+                    lock.__exit__(None, None, None)
+        yield
 
 
 def make_own(store, blade, build):
-    """Build a process of the tree where it is asked for, from the objects the
-    store lends it, and publish what it made; returns Blade's exit status and
-    what it said."""
-    places = native_places(build)
-    build.name_modules(store)
-    seeded = seed(store, build, places)
-    with contextlib.ExitStack() as held:
-        if not seeded:
-            # One build compiles a package's C and the rest wait for it. The
-            # locks are taken in one order, whoever takes them.
-            for place in sorted(places.values()):
-                if not os.path.isdir(store.at("native", place)):
-                    held.enter_context(store.lock(place))
-            lend_native(store, places, build.out)
+    """Build a process of the tree where it is asked for and publish what it
+    made: its output directory and what it read; returns Blade's exit status
+    and what it said."""
+    kinds = [build.objects_key, *(digest("C", name, build.flags)
+                                  for name in shared_c(build))]
+    with one_compiles(store, kinds):
         status, said = build.run(blade)
         if status != 0:
             return status, said
-        keep(store, build, places)
-    if seeded and store.first("seeded", build.flags):
-        how = "built from the objects of another build"
-        hold(build, build_apart(store, blade, build, places, how), how)
-    store.note("process", "from objects" if seeded else "built", build.rel)
+        for kind in kinds:
+            store.point("", "made", kind)
+    store.point(json.dumps(what_was_read(build)), "reads", build.key)
+    store.publish(build.out, "builds", build.key)
+    store.note("process", "compiled" if compiled(said) else "linked",
+               build.rel)
     return 0, said
 
 
 def answer_own(store, blade, build):
     """Answer a build of the tree's own process."""
     if not os.path.isdir(store.at("builds", build.key)):
-        with store.lock(build.objects_key):
+        with store.lock(build.key):
             if not os.path.isdir(store.at("builds", build.key)):
                 return make_own(store, blade, build)
     take(store, build)
-    # The directory is what a build leaves, C objects and all: a check of the
-    # tree reads them there.
-    places = native_places(build)
-    lend_native(store, places, build.out)
-    if store.first("taken", build.rel, build.flags):
-        build.name_modules(store)
-        how = "taken from an earlier build"
-        hold(build, build_apart(store, blade, build, places, how), how)
+    if store.first("taken", build.flags, shared_c(build)):
+        hold(store, blade, build, "taken from an earlier build", True)
     store.note("process", "taken", build.rel)
     return 0, ""
 
@@ -638,7 +585,7 @@ def make_for_mutant(store, blade, build):
     mutant's to build."""
     if os.path.isdir(store.at("builds", build.key)):
         return True
-    with store.lock(build.objects_key):
+    with store.lock(build.key):
         if os.path.isdir(store.at("builds", build.key)):
             return True
         scratch = store.at("tmp", uuid.uuid4().hex)
@@ -664,97 +611,28 @@ def edits_of(tree):
                          "beside it says what was changed")
 
 
-def archives_for(store, blade, build, edits):
-    """The archives of C a build in a mutant's tree may be given in place of
-    compiling them: `[(manifest, its text naming the archive, place)]`, one for
-    each package it depends on that archives its C, depends on nothing and
-    holds no edit. The tree's own build of the process makes the archive, of
-    the same sources with the same flags. A manifest whose table is not laid
-    out as the text expects is left as it is, and its C is compiled."""
-    import tomllib
-    places = native_places(build, TREE)
-    target = target_of(build)
-    found = []
-    for where, manifest in packages(os.path.join(TREE, build.rel))[1:]:
-        rel = os.path.relpath(where, TREE)
-        name = manifest.get("package", {}).get("name", "")
-        native = manifest.get("native", {}).get(target, {})
-        if name not in places or native.get("archive") is not True or \
-                manifest.get("dependencies") or \
-                reached(edits, {"dirs": [rel], "files": []}):
-            continue
-        archive = store.at("native", places[name], "archive.a")
-        if not os.path.isfile(archive) and not (
-                make_for_mutant(store, blade, build)
-                and os.path.isfile(archive)):
-            continue
-        with open(os.path.join(where, "Saw.toml"), encoding="utf-8") as f:
-            text = f.read()
-        given, sources = re.subn(r"^c-sources = \[.*?^\]$",
-                                 lambda _m: f"archives = "
-                                            f"[{json.dumps(archive)}]",
-                                 text, flags=re.M | re.S)
-        given, words = re.subn(r"^archive = true$", "", given, flags=re.M)
-        now = tomllib.loads(given)["native"][target]
-        if (sources, words) == (1, 1) and now["archives"] == [archive] and \
-                "c-sources" not in now:
-            found.append((os.path.join(build.tree, rel, "Saw.toml"), given,
-                          places[name]))
-    return found
-
-
-def give_archives(store, blade, build, archives, how):
-    """Name `archives` in the manifests of the mutant's tree `build` is in.
-    The first build of a run given one is held to a build made before it was,
-    which compiles the C: answers that build's image, or None."""
-    held = None
-    if any([store.first("held archive", place)
-            for _path, _text, place in archives]):
-        held = build_apart(store, blade, build, {}, how)
-    for path, text, _place in archives:
-        pending = f"{path}.{uuid.uuid4().hex}"
-        with open(pending, "w", encoding="utf-8") as f:
-            f.write(text)
-        os.replace(pending, path)
-    return held
-
-
 def answer_mutant(store, blade, build):
     """Answer a build of a process in a mutant's tree. One that read none of
     the files the mutant changed is the tree's own; any other is built in the
     mutant's tree."""
     edits = edits_of(build.tree)
+    mutant = os.path.basename(os.path.dirname(build.tree))
     made_of = {"dirs": [os.path.relpath(where, build.tree) for where, _manifest
                         in packages(build.directory)], "files": []}
-    taken = (not reached(edits, made_of)
-             and make_for_mutant(store, blade, build)
-             and not reached(edits, json.loads(store.read("reads",
-                                                          build.key))))
-    if taken:
+    if (not reached(edits, made_of) and make_for_mutant(store, blade, build)
+            and not reached(edits, json.loads(store.read("reads",
+                                                         build.key)))):
         take(store, build)
-        store.note("process", "taken", build.rel)
-        if not store.first("taken by a mutant", build.rel, build.flags):
-            return 0, ""
-    archives = archives_for(store, blade, build, edits)
-    build.name_modules(store)
-    # A manifest is changed only while nothing builds in the tree.
-    with store.lock(digest("tree", build.tree)):
-        how = "given C the tree's own build archived"
-        held = give_archives(store, blade, build, archives, how)
-        places = native_places(build)
-        if taken:
-            how = "taken from the tree's own build for a mutant"
-            hold(build, build_apart(store, blade, build, places, how)
-                 if held is None else held, how)
-            return 0, ""
-        lend_native(store, places, build.out)
-        status, said = build.run(blade)
-        if status == 0:
-            keep_native(store, build, places)
-            if held is not None:
-                hold(build, held, how)
-            store.note("process", "built for a mutant", build.rel)
-        return status, said
+        if store.first("taken by a mutant", build.rel, build.flags):
+            hold(store, blade, build,
+                 "taken from the tree's own build for a mutant", False)
+        store.note("process", "taken", build.rel, mutant)
+        return 0, ""
+    status, said = build.run(blade)
+    if status == 0:
+        store.note("process", ("compiled" if compiled(said) else "linked")
+                   + " for a mutant", build.rel, mutant)
+    return status, said
 
 
 def run_blade(blade, args):
@@ -823,11 +701,11 @@ def run_sawc(sawc, args):
             status = subprocess.run([*sawc, *args]).returncode
             if status == 0:
                 store.publish(output, "kernels", key)
-                store.note("kernel", "built", what)
+                store.note("kernel", "compiled", what)
             return status
     remove(output)
     clone(kept, output)
-    if store.first("kernel", what, flags):
+    if store.first("kernel", flags):
         held = store.at("tmp", uuid.uuid4().hex)
         os.mkdir(held)
         apart = os.path.join(held, os.path.basename(output))

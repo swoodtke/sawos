@@ -631,15 +631,23 @@ placement, at another, at the other again and with another input, and holds
 what Blade said of each (`_judge_freshness`, with its own red cases in
 `_check_freshness_judge`); it also holds that a check build whose directory is
 not emptied is refused. A build that compiles nothing may also take its objects
-from Blade's own store, which every build of the machine's user shares
-(`~/.cache/blade`, or `BLADE_CACHE_DIR`): `Linking NAME (object from the
-store)`. The runner gives it room for what a gate builds
-(`BLADE_STORE_ENTRIES`). A build others are held to never does:
-`BLADE_OBJECT_CACHE=off` is set for the builds made apart (`_apart`,
-`build_apart` in `tools/buildstore.py`), the freshness check, the build store's
-images check and every ESP32 process (`_env_with_ir`), whose check of the CPU
-reads the `PKG.o.ll` that only a compile leaves. `sosimage` prints those lines
-as `blade: NAME: LINE`. The runner calls the compiler's stage-2 binary, not the
+from Blade's own store: `Linking NAME (object from the store)`. The runner keeps
+it in `~/.cache/sawos-blade` (`BLADE_STORE_DIR`; an environment that sets
+`BLADE_CACHE_DIR` names another), which every sawos checkout of the machine's
+user shares: the server's runs, local ones, `--emit-flash`, and a product's own
+runs of `tools/product.py`. It is not Blade's default, `~/.cache/blade`: a build
+drops entries by its own bound, so any other Blade at the default bound would
+empty the store, and the runner refuses to start a Blade or an image builder
+that would use it (`_hold_blade_dir`, held by `_check_blade_dir`). It has room
+for what two gates build, `BLADE_STORE_ENTRIES` entries of each kind, which is
+about 5 GB when full, nearly all of it Saw objects of a third of a megabyte.
+It can be deleted at any time; the next run compiles again. A build others are
+held to never takes from it:
+`BLADE_OBJECT_CACHE=off` is set for the builds made apart (`_apart`, and
+`hold`'s `compile_all` in `tools/buildstore.py`), the freshness check and every
+ESP32 process (`_env_with_ir`), whose check of the CPU reads the `PKG.o.ll`
+that only a compile leaves. `sosimage` prints those lines as
+`blade: NAME: LINE`. The runner calls the compiler's stage-2 binary, not the
 `bin/sawc` shim, which has the compiler's builder check its stages on every
 call (`_use_stage_compiler`). `--force` stays on the builds of the image
 builder, the vendor tool and the network peer: tools whose verdicts the whole
@@ -655,28 +663,31 @@ list of files kept by hand: for a process the package's directory, Blade's
 arguments (the script and each `--module-path` directory by their bytes, the
 output directory left out) and the environment, and for a kernel sawc's
 arguments with the Saw below the entry's directory and each module's by their
-bytes. A process asked for again is given the first one's files, and a kernel
-its object. A process that differs in its script alone starts from the first
-one's objects, and Blade links them again. The C of a package others depend on
-(musl) is compiled once for each set of flags and lent to every build that
-reaches it, each object held by Blade to its source, arguments and headers.
+bytes. A process asked for again is given the first one's output directory, and
+a kernel its object. A process that differs in anything is Blade's to make, and
+Blade's own store of objects makes it a link where nothing it compiles differs:
+at another placement, in a mutant's tree, or with the C of a package others
+depend on (musl).
 - A process in a mutant's tree is the tree's own when its build read none of
   the files the mutant changed (`edits.json` beside the copy): none in a
   package it is made of, by the manifests' `path` dependencies, no C source
   they name, and none that a depfile of its C compiles or its link names, or
   the `.inputs` list of an object from Blade's own store, which has no depfile
-  (`what_was_read`). Any other is built in the mutant's tree. No dependency's
-  objects are lent there, but a package that archives its C and holds no edit
-  is given there as the archive the tree's build made: the copy's manifest
-  names it in `archives` in place of its `c-sources`.
-- One build of a kind compiles and the others wait for it (`flock`, which a
-  killed build cannot leave held), and a build is published by a rename, so one
-  that is killed or fails leaves nothing. The store is one run's: it is made
-  empty (`_start_store`) and removed at the end.
-- The first process taken of each package, for the tree and for a mutant, the
-  first link of another build's objects, the first use of an archive and the
-  first kernel taken for each entry and target are each held, byte for byte, to
-  a build made apart, and a difference fails the case.
+  (`what_was_read`). Any other is built in the mutant's tree. C with neither
+  a depfile nor a list, or with a list of another form, is refused.
+- One build of a kind compiles and the others wait until Blade's store has its
+  objects (`one_compiles`): of the builds of one process that differ in its
+  script, and of the processes that share a package's C. The locks are
+  `flock`'s, which a killed build cannot leave held, and a build is published
+  by a rename, so one that is killed or fails leaves nothing. The store is one
+  run's: it is made empty (`_start_store`) and removed at the end.
+- Some answers are held, byte for byte, to a build made apart, and a difference
+  fails the case. The first process taken for each set of Blade's flags and of
+  packages whose C it shares is held to a build that compiles everything, which
+  also holds what Blade's store gave the run. The first taken by a mutant for
+  each package is held to a build in the mutant's tree that may take its
+  objects from Blade's store, which knows them by the mutant's files: a link.
+  The first kernel taken for each set of sawc's flags is held to a compile.
 - A build that takes credentials from the environment, runs the compiler with
   its caches off or has variables of its own (`input_env`) goes to the tools
   directly and is not kept, as do the builds other builds are held to
@@ -686,13 +697,21 @@ reaches it, each object held by Blade to its source, arguments and headers.
 `_check_build_store` holds the store's rules in a small tree of its own with a
 stand-in for the two tools: each thing that must make another build and each
 that must not, four askers at once, a failed and a killed build, a secret, an
-input nothing names (which the first answer must refuse), and mutants whose
-edits lie in a leaf reached through another package, in a header only a
-depfile names, in archived C and in nothing the process reads.
+input nothing names (which the first answer must refuse), two builds that must
+not compile one thing at once, and mutants whose edits lie in a leaf reached
+through another package, in a header only a depfile or a list names, in another
+package's C, in nothing the process reads and in a header nothing says was
+read, and the tree and two mutants asking in every order. What the store's log
+must say of them (`_judge_answers`) holds in each: which of them builds the
+tree's own process is a matter of who asks first. `_check_build_store_red` runs
+the part of it that must go red on copies of the tool that each break one rule
+(`BUILD_STORE_BROKEN`).
 `_check_store_images` builds a described image of the tree and of two mutants
-of a leaf package side by side, with the store and without it, and holds the
-two byte for byte and Blade's compiles to the processes the edit reaches.
-`--mutant build_store` runs both alone.
+of a leaf package side by side: with the store and an empty Blade's store of
+the check's own, again with a new store once Blade's has every object, and
+with neither. It holds the three byte for byte, Blade's compiles to the
+processes the edit reaches, and the last answers to what a mutant may be given
+(`_judge_answers`). `--mutant build_store` runs all three alone.
 
 `sosimage board` holds a board file to the tree (`hal` is the file's own
 directory), to the profile (triple, C flags, the processor and the target
@@ -978,8 +997,9 @@ and the case that ran it, and the table gives each kind's count, seconds and
 longest, the commands run again with identical inputs, the package builds
 that were one build under two roles, the dearest commands, the time each pool
 item waited for a job slot, the tree copies of package-row mutants and what the
-build store answered (`taken` from an earlier build, built `from objects` of
-one, `built for a mutant` its edit reaches, or `built` from nothing); the
+build store answered (`taken` from an earlier build of the run, or made by
+Blade: `linked` from an object Blade had or `compiled`, each counted apart
+`for a mutant`); the
 file's `commands` object carries the same. A phase's lap also records the CPU
 its children used, and the summary prints it as busy cores beside the units'
 sum. A package's roles whose placement, plan and input files are identical
