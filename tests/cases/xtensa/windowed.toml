@@ -1,0 +1,434 @@
+# The windowed children: `death-notify`'s root, call0 Saw, launches the one
+# child and wakes on its end, and every case asserts the same frame around the
+# child's own lines. Status 131072 is a process the kernel ended for a fault
+# the hardware raised: `Faulted` (2) << 16, with no reason code.
+format = 1
+
+[[case]]
+name = "windowed_process"
+# A windowed C root (ABI.md §7d): the start state its `_start`
+# reads; overflow and underflow at each call size, 40 frames
+# deep; a system call from 30 frames deep; `movsp` with its call8
+# caller spilled; and two threads preempted deep in call4, call8
+# and call12 chains, then between a call and its callee's
+# `entry`. Every crossing waits on the other thread's progress,
+# so only a tick moves the processor.
+boards = ["esp32s3", "esp32s3-r8"]
+root-pkg = "tests/xtensa-windowed"
+tick = true
+expect-out = [
+  "{banner}",
+  "SOS win: start ps=0x00050020 wb=0x00000001 ws=0x00000003",
+  "SOS win: chain4 ok",
+  "SOS win: chain8 ok",
+  "SOS win: chain12 ok",
+  "SOS win: syscall from depth",
+  "SOS win: syscall chain ok",
+  "SOS win: alloca ok",
+  "SOS win: threads joined a=0x00000000 b=0x00000000",
+  "SOS win: done",
+]
+
+[[case]]
+name = "windowed_alloca"
+# The Alloca exception under each call size: in a thread's first
+# frame, whose caller is the start state's, and under a call4, a
+# call8 and a call12 caller holding every register it owns.
+boards = ["esp32s3", "esp32s3-r8"]
+root-pkg = "tests/xtensa-windowed-alloca"
+expect-out = [
+  "{banner}",
+  "SOS alloca: first frame p0=0x51ce0001 p11=0x51ce000b",
+  "SOS alloca: under call4 0x00000400",
+  "SOS alloca: under call8 0x00000800",
+  "SOS alloca: under call12 0x00001200",
+  "SOS alloca: done",
+]
+
+[[case]]
+name = "windowed_saw_threads"
+# A windowed Saw root, its runtime and stub windowed with it: the
+# probe says the code runs windowed; a chain of 100 frames makes a
+# system call from its bottom; and two threads, each 64 frames
+# down, cross by tick at the bottom in every round and then
+# unwind. Every crossing waits on the other thread's progress, so
+# only a tick moves the processor. Each chain's answer is asserted
+# as a number, beside the one `winsaw.expected` computes with
+# loops: the numbers are fixed by the seeds and depths in
+# `tests/xtensa-windowed-saw`.
+boards = ["esp32s3", "esp32s3-r8"]
+root-pkg = "tests/xtensa-windowed-saw"
+tick = true
+expect-out = [
+  "{banner}",
+  { lines = '''
+SOS winsaw: windowed code
+SOS winsaw: printed from 100 frames down
+SOS winsaw: 100 frames answered 3644919033, expected 3644919033
+SOS winsaw: two threads 64 frames down, 4 rounds, no yields
+SOS winsaw: threads answered a=685981353 b=1275536650, expected a=685981353 b=1275536650
+''' },
+]
+
+[[case]]
+name = "windowed_child_exit"
+# A windowed C child beside a call0 Saw root, which wakes on the
+# child's end and runs to its own.
+#
+# The child exits from deep in a chain.
+#
+# `Exited` (1) << 16 | 5.
+boards = ["esp32s3", "esp32s3-r8"]
+root-pkg = "tests/death-notify"
+children = ["tests/xtensa-windowed-child"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS deathnotify: started",
+  "SOS winchild: exiting from depth 30",
+  "SOS: process exit: code={five} process={one}",
+  "SOS deathnotify: woke key=44 status=65541\n",
+  "SOS deathnotify: done",
+]
+
+[[case]]
+name = "windowed_entry_returns"
+# The child's entry returns: `retw` to the return address the
+# start state gave it, which faults on the fetch, after an
+# underflow has filled the pane it started in.
+boards = ["esp32s3", "esp32s3-r8"]
+root-pkg = "tests/death-notify"
+children = ["tests/xtensa-windowed-returns"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS deathnotify: started",
+  "SOS winchild: returning from the entry",
+  "SOS: fault instruction-address-error cause=0x0000000e epc=0x7ffffffc tval=0x7ffffffc",
+  "SOS deathnotify: woke key=44 status=131072\n",
+  "SOS deathnotify: done",
+]
+
+[[case]]
+name = "windowed_saw_child"
+# A windowed Saw child beside the call0 Saw root: it says it runs
+# windowed, makes a system call from 100 frames down, prints its
+# chain's answer beside the loop's (fixed by the child's seed and
+# depth), and exits with 5 only when they agree.
+boards = ["esp32s3", "esp32s3-r8"]
+root-pkg = "tests/death-notify"
+children = ["tests/xtensa-windowed-saw-child"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS deathnotify: started",
+  { lines = '''
+SOS winsawchild: windowed code
+SOS winsawchild: printed from 100 frames down
+SOS winsawchild: answered 393937586, expected 393937586
+SOS winsawchild: exiting
+''' },
+  "SOS: process exit: code={five} process={one}",
+  "SOS deathnotify: woke key=44 status=65541\n",
+  "SOS deathnotify: done",
+]
+
+[[case]]
+name = "windowed_saw_main"
+# A child written with `main`, built whole for the windowed ABI and
+# beside the call0 Saw root: `sosmain`'s `_start` and the program are
+# one compile, so the start-up's call into `main` is windowed. `main`
+# says it runs windowed, makes a system call from 100 frames down,
+# prints its chain's answer beside the loop's and returns 5 only when
+# they agree, and the start-up exits with it.
+boards = ["esp32s3", "esp32s3-r8"]
+root-pkg = "tests/death-notify"
+children = ["tests/xtensa-main-windowed"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS deathnotify: started",
+  "SOS winmain: windowed code\n",
+  "SOS winmain: printed from 100 frames down\n",
+  "SOS winmain: answered 393937586, expected 393937586\n",
+  "SOS: process exit: code={five} process={one}",
+  "SOS deathnotify: woke key=44 status=65541\n",
+  "SOS deathnotify: done",
+]
+
+[[case]]
+name = "call0_saw_main"
+# The same program built for call0, the board's default ABI.
+boards = ["esp32s3", "esp32s3-r8"]
+root-pkg = "tests/death-notify"
+children = ["tests/xtensa-main-call0"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS deathnotify: started",
+  "SOS winmain: call0 code\n",
+  "SOS winmain: printed from 100 frames down\n",
+  "SOS winmain: answered 393937586, expected 393937586\n",
+  "SOS: process exit: code={five} process={one}",
+  "SOS deathnotify: woke key=44 status=65541\n",
+  "SOS deathnotify: done",
+]
+
+[[case]]
+name = "windowed_thread_run"
+# Threads made with `thread_create(run:)` in a child written with
+# `main` and built whole for the windowed ABI: the trampoline and the
+# threads' entries open with `entry`. Two threads joined with their
+# results, the output lock held by the main thread and then by a made
+# thread with the other waiting, and the main thread's panic while a
+# made thread holds it, as `thread_run` runs them on call0.
+boards = ["esp32s3", "esp32s3-r8"]
+root-pkg = "tests/death-notify"
+children = ["tests/xtensa-thread-windowed"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS deathnotify: started",
+  '''
+SOS threadwin: windowed code
+SOS threadrun: joined doubled(21)=42 and squared(12)=144
+SOS threadrun: the main thread holds the lock, and its line is whole
+SOS threadrun: a thread's line waited for it
+SOS threadrun: a thread holds the lock, and its line is whole
+SOS threadrun: the main thread's line waited for it
+''',
+  "SOS threadrun: a thread holds the lock, and its line is whole\nSOS: process fault: the program panicked process={one} text=panic at lib.saw:",
+  ": SOS threadrun: the main thread panicked while a thread held the output lock\nSOS: process teardown handles=",
+  " process={one}\n",
+  "SOS deathnotify: woke key=44 status=131086\n",
+  "SOS deathnotify: done",
+]
+
+[[case]]
+name = "s3_nullcall_call0"
+# A call through a null function pointer from `nullcall_here`, in a
+# call0 child and in a windowed one (spec §9a; ABI.md §7d). The call0
+# child's fault line holds the return address in `ra` (a0); the
+# windowed child's `callx8` faults on the fetch before the callee's
+# `entry`, so the return address is still in a8, and the line's
+# `caller` is that register decoded under the region of the child's
+# text. Each is held to the calling function's range in the child's
+# ELF, and a transcript with the line's registers, the caller, or the
+# caller's top bits damaged is refused.
+boards = ["esp32s3", "esp32s3-r8"]
+root-pkg = "tests/death-notify"
+children = ["tests/child-nullcall"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS deathnotify: started",
+  "SOS: fault ",
+  "SOS deathnotify: woke key=44 status=131072\n",
+  "SOS deathnotify: done",
+]
+fault-pc-in = ["child-nullcall", "nullcall_here", "ra"]
+expect-regex = [
+  'SOS: fault \S+ cause=0x[0-9a-f]+ epc=0x0+ tval=0x[0-9a-f]+ ra=0x[0-9a-f]+ sp=0x[0-9a-f]+(?: caller=0x[0-9a-f]+)?\n',
+]
+
+[[case]]
+name = "s3_nullcall_windowed"
+boards = ["esp32s3", "esp32s3-r8"]
+root-pkg = "tests/death-notify"
+children = ["tests/xtensa-windowed-nullcall"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS deathnotify: started",
+  "SOS: fault ",
+  "SOS deathnotify: woke key=44 status=131072\n",
+  "SOS deathnotify: done",
+]
+fault-pc-in = ["xtensa-windowed-nullcall", "nullcall_here", "caller"]
+expect-regex = [
+  'SOS: fault \S+ cause=0x[0-9a-f]+ epc=0x0+ tval=0x[0-9a-f]+ ra=0x[0-9a-f]+ sp=0x[0-9a-f]+(?: caller=0x[0-9a-f]+)?\n',
+]
+
+[[case]]
+name = "s3_nullcall_mutant_no_ra"
+boards = ["esp32s3", "esp32s3-r8"]
+root-pkg = "tests/death-notify"
+children = ["tests/xtensa-windowed-nullcall"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS deathnotify: started",
+  "SOS: fault ",
+  "SOS deathnotify: woke key=44 status=131072\n",
+  "SOS deathnotify: done",
+]
+fault-pc-in = ["xtensa-windowed-nullcall", "nullcall_here", "caller"]
+transcript-mutant = "no_ra"
+expect-regex = [
+  'SOS: fault \S+ cause=0x[0-9a-f]+ epc=0x0+ tval=0x[0-9a-f]+ ra=0x[0-9a-f]+ sp=0x[0-9a-f]+(?: caller=0x[0-9a-f]+)?\n',
+]
+
+[[case]]
+name = "s3_nullcall_mutant_no_caller"
+boards = ["esp32s3", "esp32s3-r8"]
+root-pkg = "tests/death-notify"
+children = ["tests/xtensa-windowed-nullcall"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS deathnotify: started",
+  "SOS: fault ",
+  "SOS deathnotify: woke key=44 status=131072\n",
+  "SOS deathnotify: done",
+]
+fault-pc-in = ["xtensa-windowed-nullcall", "nullcall_here", "caller"]
+transcript-mutant = "no_caller"
+expect-regex = [
+  'SOS: fault \S+ cause=0x[0-9a-f]+ epc=0x0+ tval=0x[0-9a-f]+ ra=0x[0-9a-f]+ sp=0x[0-9a-f]+(?: caller=0x[0-9a-f]+)?\n',
+]
+
+[[case]]
+name = "s3_nullcall_mutant_caller_top"
+boards = ["esp32s3", "esp32s3-r8"]
+root-pkg = "tests/death-notify"
+children = ["tests/xtensa-windowed-nullcall"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS deathnotify: started",
+  "SOS: fault ",
+  "SOS deathnotify: woke key=44 status=131072\n",
+  "SOS deathnotify: done",
+]
+fault-pc-in = ["xtensa-windowed-nullcall", "nullcall_here", "caller"]
+transcript-mutant = "caller_top"
+expect-regex = [
+  'SOS: fault \S+ cause=0x[0-9a-f]+ epc=0x0+ tval=0x[0-9a-f]+ ra=0x[0-9a-f]+ sp=0x[0-9a-f]+(?: caller=0x[0-9a-f]+)?\n',
+]
+
+[[case]]
+name = "windowed_saw_fault"
+# A windowed Saw child's fault, 64 frames down: the kernel ends that
+# process, the teardown names it, and the call0 root wakes and goes
+# on.
+#
+# The faulting load is the child's: its code runs in place in
+# the child slot's instruction window, 0x4218_0000 up.
+boards = ["esp32s3", "esp32s3-r8"]
+root-pkg = "tests/death-notify"
+children = ["tests/xtensa-windowed-saw-fault"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS deathnotify: started",
+  "SOS winsawfault: windowed code\n",
+  "SOS winsawfault: loading from 268435456, 64 frames down\n",
+  "SOS: fault load-access-fault cause=0x0000001c epc=0x4218",
+  " tval=0x10000000 ra=0x",
+  "SOS: process teardown ",
+  " process={one}\n",
+  "SOS deathnotify: woke key=44 status=131072\n",
+  "SOS deathnotify: done",
+]
+
+[[case]]
+name = "windowed_spill_fault4"
+# A spill to an address that takes no store, through each overflow
+# handler: the process's own fault, with the store's reason and the
+# base save area's first word as the address.
+boards = ["esp32s3", "esp32s3-r8", "esp32"]
+root-pkg = "tests/death-notify"
+children = ["tests/xtensa-windowed-spill4"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS deathnotify: started",
+  "SOS winchild: spilling below 0x10000010 through call4",
+  "SOS: fault store-access-fault cause=0x0000001d epc=",
+  " tval=0x10000000 ra=0x",
+  "SOS deathnotify: woke key=44 status=131072\n",
+  "SOS deathnotify: done",
+]
+
+[[case]]
+name = "windowed_spill_fault8"
+boards = ["esp32s3", "esp32s3-r8"]
+root-pkg = "tests/death-notify"
+children = ["tests/xtensa-windowed-spill8"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS deathnotify: started",
+  "SOS winchild: spilling below 0x10000010 through call8",
+  "SOS: fault store-access-fault cause=0x0000001d epc=",
+  " tval=0x10000000 ra=0x",
+  "SOS deathnotify: woke key=44 status=131072\n",
+  "SOS deathnotify: done",
+]
+
+[[case]]
+name = "windowed_spill_fault12"
+boards = ["esp32s3", "esp32s3-r8"]
+root-pkg = "tests/death-notify"
+children = ["tests/xtensa-windowed-spill12"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS deathnotify: started",
+  "SOS winchild: spilling below 0x10000010 through call12",
+  "SOS: fault store-access-fault cause=0x0000001d epc=",
+  " tval=0x10000000 ra=0x",
+  "SOS deathnotify: woke key=44 status=131072\n",
+  "SOS deathnotify: done",
+]
+
+[[case]]
+name = "windowed_fill_fault4"
+# The same for a fill, through each underflow handler, with the
+# load's reason; the first word a handler loads is a0's for call4
+# and a1's for call8 and call12.
+boards = ["esp32s3", "esp32s3-r8", "esp32"]
+root-pkg = "tests/death-notify"
+children = ["tests/xtensa-windowed-fill4"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS deathnotify: started",
+  "SOS winchild: filling from below 0x10000010 through call4",
+  "SOS: fault load-access-fault cause=0x0000001c epc=",
+  " tval=0x10000000 ra=0x",
+  "SOS deathnotify: woke key=44 status=131072\n",
+  "SOS deathnotify: done",
+]
+
+[[case]]
+name = "windowed_fill_fault8"
+boards = ["esp32s3", "esp32s3-r8"]
+root-pkg = "tests/death-notify"
+children = ["tests/xtensa-windowed-fill8"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS deathnotify: started",
+  "SOS winchild: filling from below 0x10000010 through call8",
+  "SOS: fault load-access-fault cause=0x0000001c epc=",
+  " tval=0x10000004 ra=0x",
+  "SOS deathnotify: woke key=44 status=131072\n",
+  "SOS deathnotify: done",
+]
+
+[[case]]
+name = "windowed_fill_fault12"
+boards = ["esp32s3", "esp32s3-r8"]
+root-pkg = "tests/death-notify"
+children = ["tests/xtensa-windowed-fill12"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS deathnotify: started",
+  "SOS winchild: filling from below 0x10000010 through call12",
+  "SOS: fault load-access-fault cause=0x0000001c epc=",
+  " tval=0x10000004 ra=0x",
+  "SOS deathnotify: woke key=44 status=131072\n",
+  "SOS deathnotify: done",
+]

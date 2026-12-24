@@ -1,0 +1,1414 @@
+format = 1
+
+[[case]]
+name = "trap_fault"
+src = "tests/trap.saw"
+# a fault produces no banner
+# the HAL's kernel-bug path
+expect-out = []
+expect-clean-exit = false
+
+[[case]]
+name = "kernel_spawn_refused"
+# The kernel compiles no module that declares the background group's
+# entries (`sos.floor` does, and the kernel never compiles `sos`), so
+# a `Task.spawn` in a kernel source is refused at compile time.
+src = "tests/kernel_spawn.saw"
+expect-build-error = "spawn.freestanding"
+expect-out = []
+expect-clean-exit = false
+
+[[case]]
+name = "umode_syscall"
+# The privilege split, without any image format.
+#
+# shutdown(0)
+src = "tests/umode.saw"
+asm = "payload_ok.S"
+# "SOS-U" is written one character at a time through `debug_print`, so
+# seeing it at all proves the syscall round trip resumed correctly.
+expect-out = ["SOS M1: entering U-mode", "SOS-U"]
+
+[[case]]
+name = "umode_access_fault"
+src = "tests/umode.saw"
+asm = "payload_fault.S"
+# Isolated-only. The payload stores into the kernel's own .text, which
+# it was never granted, and the assertion is the fault. A flat platform
+# permits the store, the payload runs on, and the expected line is
+# missing rather than wrong.
+tier = "isolated"
+tier-reason = "a U-mode store into kernel .text must FAULT; a flat platform permits it and the line never appears"
+# Both HALs report the same name for the same event, which is why one
+# string serves two architectures.
+expect-out = ["fault store-access-fault"]
+expect-clean-exit = false
+
+[[case]]
+name = "umode_bad_calls"
+# A caller's mistake is a fault, not a status. The payload makes a good
+# call (the '!' proves the round trip resumed) and then an op the
+# System object does not have, which terminates it. The transcript is
+# those events in order, and the exit status is the kernel's own
+# `ExitCode.ProcessFault` rather than anything the process chose. The
+# teardown line says the kernel stayed up to report.
+src = "tests/umode.saw"
+asm = "payload_badcall.S"
+expect-out = [
+  "SOS M1: entering U-mode",
+  "!",
+  "SOS: process fault: bad op",
+  "SOS: process teardown handles={three} threads={one}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "umode_bad_calls_mutant_status_zero"
+# A failing stop says status 0 on the console, which the harness must see as
+# the pass it is not.
+like = "umode_bad_calls"
+arches = ["arm64"]
+red-by = ["expected a failing (non-zero) exit, got 0"]
+
+[[case.mutate]]
+module = "hal"
+file = "lib.saw"
+old = "    sos_platform_exit(abort_status(code))\n"
+new = "    sos_platform_exit(0)\n"
+
+[[case]]
+name = "copy_out_door_align"
+# The copy-out door's own alignment test. `Clock.Now` copies its record
+# out with no check of the buffer before it, so a buffer one byte off a
+# word is refused by the door alone: `BadAlign` (10) for the first
+# round, and the same read into an aligned buffer is `Ok` for the
+# second. A status word is `Exited` (1) << 16 with the child's code, or
+# `Faulted` (2) << 16 with the reason.
+root-pkg = "tests/door-align-out-root"
+children = ["tests/door-align-child"]
+expect-out = [
+  "{banner}",
+  "SOS dooralign: clock odd: a read into a buffer one byte off",
+  "SOS: process fault: buffer is not word-aligned process={one}",
+  "SOS dooraligns: clock odd ended status=131082",
+  "SOS dooralign: clock ok: status 0",
+  "SOS dooraligns: clock ok ended status=65536",
+  "SOS dooraligns: done",
+]
+
+[[case]]
+name = "copy_in_door_align"
+# The copy-in door's own alignment test. `Timer.Arm` copies its record
+# in with no check of the source before it, so a record one byte off a
+# word is refused by the door alone: `BadAlign` (10) for the first
+# round, and the same arm from an aligned record is `Ok` for the
+# second.
+root-pkg = "tests/door-align-in-root"
+children = ["tests/door-align-child"]
+expect-out = [
+  "{banner}",
+  "SOS dooralign: timer odd: an arm from a record one byte off",
+  "SOS: process fault: buffer is not word-aligned process={one}",
+  "SOS dooraligns: timer odd ended status=131082",
+  "SOS dooralign: timer ok: status 0",
+  "SOS dooraligns: timer ok ended status=65536",
+  "SOS dooraligns: done",
+]
+
+[[case]]
+name = "umode_bad_handle"
+# A caller's mistake on a handle the process never held ends the
+# process; the kernel reports the reason, reports the teardown, and
+# stops the machine with its own exit code.
+#
+# It is a payload rather than a root server: the `sos` module's typed
+# layer has no way to build a `Thread` from a word, so a handle the
+# process was never given is not a thing a Saw program can spell. The
+# kernel's validation is therefore tested where raw handles legitimately
+# live, beside `umode_bad_calls`.
+src = "tests/umode.saw"
+asm = "payload_badhandle.S"
+expect-out = [
+  "SOS M1: entering U-mode",
+  "SOS: process fault: bad handle",
+  "SOS: process teardown handles={three} threads={one}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "umode_not_waitable"
+# Attaching something that is not a waitable. A payload rather than a
+# root server, for the reason `umode_bad_handle` is one: `Waiter.add`
+# takes an `&Event` and the typed layer has no way to build one from a
+# word. The teardown line is the second half: the Waiter the process
+# did make goes back to the kernel's slab.
+src = "tests/umode.saw"
+asm = "payload_notwaitable.S"
+expect-out = [
+  "SOS M1: entering U-mode",
+  "SOS: process fault: not a waitable",
+  "SOS: process teardown handles={four} threads={one} events={zero} waiters={one}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "umode_bad_wait_buffer"
+# The copy-out funnel's two rejection rows. `Waiter.Wait` answers by
+# writing a record into memory the caller supplies, and the funnel that
+# validates the destination is the only door. One case per row, because a
+# funnel with a matrix owes its tests row by row.
+#
+# Both are payloads for the reason `umode_bad_handle` is one: the typed
+# `Waiter.wait` supplies its own buffer out of its frame and never lets a
+# caller name one, so neither mistake is a thing a Saw process can spell.
+#
+# Row 1: in no row of the process that permits write. umode.saw
+# programs the hardware to give this payload its own bytes
+# read+execute and records no grant row for it, so no address is a
+# destination, and zero says so plainly.
+src = "tests/umode.saw"
+asm = "payload_badbuffer.S"
+expect-out = [
+  "SOS M1: entering U-mode",
+  "SOS: process fault: buffer is outside the process's memory",
+  "SOS: process teardown handles={four} threads={one} events={zero} waiters={one}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "umode_misaligned_wait_buffer"
+# Row 2: not word-aligned. The kernel writes machine words, so this is
+# refused before the range is even looked at; the cases are told
+# apart by that order, since this payload's address would fail the range
+# check too.
+src = "tests/umode.saw"
+asm = "payload_misalignbuf.S"
+expect-out = [
+  "SOS M1: entering U-mode",
+  "SOS: process fault: buffer is not word-aligned",
+  "SOS: process teardown handles={four} threads={one} events={zero} waiters={one}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "copy_from_code_refused"
+# A buffer a process hands the kernel may not lie in memory it can
+# execute. A child is launched once per role and hands a pipe send a
+# body at an address in its own code (the call ends it with
+# `BadBuffer`, status word 131083), then in its read-only data and in
+# its writable data (each sent, and the child exits with its own OK
+# code). The second row is what the rule leaves alone: the image keeps
+# read-only data, string literals among it, in a segment of its own,
+# so the code segment is the only executable one.
+#
+# Executable memory is not a buffer, and a thread's entry must be executable
+# (spec §2.2, §2.7). Both cases launch `child-exec-fault`, once per role.
+root-pkg = "tests/copy-from-code-refused"
+children = ["tests/child-exec-fault"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS copyexec: a body in the child's code is refused",
+  "SOS copyexec: a body in its read-only data is sent",
+  "SOS copyexec: a body in its writable data is sent",
+  "SOS copyexec: done",
+]
+
+[[case]]
+name = "wx_segment_not_buffer"
+# A buffer in a segment that is writable and executable is refused at
+# both doors. The child is linked as one such segment (the loader
+# accepts it), and the destination of a `PipeCreate` record (the
+# copy-out door) and the bodies of sends from its code, read-only data
+# and writable data each end it with `BadBuffer` (131083): the
+# segment's row permits write, so only its execute permission refuses
+# the record.
+root-pkg = "tests/wx-segment-refused"
+children = ["tests/child-wx-fault"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS wxseg: a record written into the writable data is refused",
+  "SOS wxseg: a body in the code is refused",
+  "SOS wxseg: a body in the read-only data is refused",
+  "SOS wxseg: a body in the writable data is refused",
+  "SOS wxseg: done",
+]
+
+[[case]]
+name = "buffer_rule"
+# Any memory a row of a process grants is a buffer, judged by the row,
+# on every profile (spec §2.2), and a thread can run on any of it that
+# it may write (§2.7). Root maps allocations from the pool (and the
+# device window) into `child-buffer-rule`, launched once per trial,
+# and reads the §8 word it ends with: `Exited` with 7 (65543) where
+# the kernel took its call, `BadBuffer` (131083) or `BadEntry`
+# (131078). A body and a record in a mapped allocation are taken, and
+# so is a wait record written there at the wake. A buffer is judged
+# whole: a body ending one byte past a mapping's top, and a record
+# starting one word below it, are `BadBuffer`; a wait record one word
+# below it, and the body of a call that would park on a full ring,
+# are refused at the call, before anything parks. A read-only mapping
+# is a source and no destination. Two allocations mapped side by side
+# are two rows: a body ending at the first one's top is taken, and
+# one running into the second is `BadBuffer`; with the second
+# read-execute, a body ending where its bytes begin is taken. A device
+# row is never a buffer. A thread whose stack top is a mapped
+# allocation's top runs with its stack in it; a stack top in a
+# read-only mapping, and one of zero, are `BadEntry`. The stats
+# region's row, which the child maps itself, permits read only: a body
+# from it is taken and a record into it is `BadBuffer`. Last,
+# `child-data-first`, whose first segment is its writable data, has a
+# record written there: the first row the loader recorded is a row
+# like any other. The pool is that child's destination row
+# (`pool-destinations`), which its destination is allocated from too.
+#
+# Any memory a row grants is a buffer, judged by the row (spec §2.2).
+root-pkg = "tests/buffer-rule"
+children = ["tests/child-buffer-rule", "tests/child-data-first"]
+pool-destinations = [1]
+device = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={five}",
+  "SOS bufrule: a body in a mapped allocation: taken",
+  "SOS bufrule: a record in a mapped allocation: taken",
+  "SOS bufrule: a wait record in a mapped allocation, written at the wake: taken",
+  "SOS bufrule: a body that ends one byte past a mapping's top: BadBuffer",
+  "SOS bufrule: a record one word below a mapping's top: BadBuffer",
+  "SOS bufrule: a wait record one word below a mapping's top: BadBuffer at the call",
+  "SOS bufrule: a call's body running out of its mapping, parked for room: BadBuffer at the call",
+  "SOS bufrule: a body in a read-only mapping: taken",
+  "SOS bufrule: a record in a read-only mapping: BadBuffer",
+  "SOS bufrule: a body at the end of the first of two adjacent mappings: taken",
+  "SOS bufrule: a body across two adjacent mappings: BadBuffer",
+  "SOS bufrule: a body ending at a read-write mapping's top, a read-execute one after it: taken",
+  "SOS bufrule: a body in a device mapping: BadBuffer",
+  "SOS bufrule: a stack in a mapped allocation: the thread ran on it",
+  "SOS bufrule: a stack top in a read-only mapping: BadEntry",
+  "SOS bufrule: a stack top at zero: BadEntry",
+  "SOS bufrule: a body in the stats region: taken",
+  "SOS bufrule: a record in the stats region: BadBuffer",
+  "SOS bufrule: a record in a child's first segment, its writable data: taken",
+  "SOS bufrule: done",
+]
+
+[[case]]
+name = "buffer_alias"
+# A writable view of bytes a process may execute through another view
+# is no buffer (spec §2.2): rows are compared by the bytes they grant,
+# not by the addresses the process sees them at. Only arm64 places a
+# mapping at an address of its own, so only there can one process hold
+# two views of the same bytes. An allocation mapped into
+# `child-buffer-rule` read-write and read-execute, in either order, is
+# no buffer through the read-write view (`BadBuffer`, 131083), and
+# read-write only it is (`Exited` with 7, 65543). The child's own
+# destination mapped into it read-write, by the launcher that keeps
+# it, is a view of the child's code (at its base) and its stack (at its
+# top): a body or a record in the code through it is `BadBuffer`, a
+# body in the stack is taken. The image links its read-only data at
+# its code's top, so a body at the read-only data's first byte, which
+# starts where the code's bytes end, is taken. `child-data-first`,
+# with its writable data linked below its code, has its destination
+# mapped into it read-write: a body through that view that starts in
+# the last doubleword below the code and runs into it is `BadBuffer`.
+# The pool is that child's destination row (`pool-destinations`).
+arches = ["arm64"]
+root-pkg = "tests/buffer-alias"
+children = ["tests/child-buffer-rule", "tests/child-data-first"]
+pool-destinations = [1]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={four}",
+  "SOS bufalias: an allocation, read-write only: a body taken",
+  "SOS bufalias: an allocation, read-write then read-execute: a body BadBuffer",
+  "SOS bufalias: an allocation, read-execute then read-write: a body BadBuffer",
+  "SOS bufalias: an allocation, read-write then read-execute: a record BadBuffer",
+  "SOS bufalias: its destination, read-write: taken at an address of its own",
+  "SOS bufalias: a body in its code through the view: BadBuffer",
+  "SOS bufalias: a record in its code through the view: BadBuffer",
+  "SOS bufalias: a body in its stack through the view: taken",
+  "SOS bufalias: a body at the first byte of its read-only data, at its code's top: taken",
+  "SOS bufalias: a body from its data into its code through the view: BadBuffer",
+  "SOS bufalias: done",
+]
+
+[[case]]
+name = "read_only_row_not_destination"
+# The kernel writes a result only into a row that permits write (spec
+# §2.2). A launcher maps a piece into its child read-only, an
+# allocation from the child's destination row, a pool, beside the
+# child's destination: a pipe-creation record aimed there ends the
+# child with `BadBuffer` and leaves the piece as the launcher stamped
+# it. A
+# wait parked with its record in the piece mapped read-write, and the
+# piece unmapped and mapped again at the same address before the
+# wake, is judged by the row there at the wake: read-only ends the
+# child and writes nothing, read-write is written. Where the target
+# places a mapping, the address the unmap freed is the one the new
+# mapping takes.
+root-pkg = "tests/ro-destination"
+children = ["tests/child-ro-destination"]
+pool-destinations = [0]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS rodest: read-write piece, record: taken",
+  "SOS rodest: read-only piece, record: the process ended with BadBuffer",
+  "SOS rodest: read-only piece, record: the piece is as root left it",
+  "SOS rodest: remapped read-only while parked: the process ended with BadBuffer",
+  "SOS rodest: remapped read-only while parked: the piece is as root left it",
+  "SOS rodest: remapped read-write while parked: delivered into the new row",
+  "SOS rodest: done",
+]
+
+[[case]]
+name = "read_only_segment_not_destination"
+# The same rule over an image's own rows, on every profile (spec
+# §2.2): a child linked with its read-only data above its writable
+# data has that segment between two destinations, its data and its
+# stack. A pipe-creation record aimed at a word of it
+# ends the child with `BadBuffer`; the same record aimed at its
+# writable data is taken. A wait on an Event already signalled (which
+# the kernel would deliver at once) is held to the same: its record
+# in the read-only data ends the child at the call, and its record in
+# the writable data is delivered.
+root-pkg = "tests/ro-segment"
+children = ["tests/child-ro-segment"]
+pool-destinations = [0]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS roseg: a record into the read-only data: BadBuffer",
+  "SOS roseg: a record into the writable data: taken",
+  "SOS roseg: a wait record into the read-only data: BadBuffer",
+  "SOS roseg: a wait record into the writable data: taken",
+  "SOS roseg: done",
+]
+
+[[case]]
+name = "kernel_refusals"
+# The mistakes a caller of `dispatch.saw`'s ops is ended for: a child for each
+# row of `tests/child-refusals`, whose name is followed at once by the
+# kernel's fault line, or by the status the call was refused with. Everything
+# else about each call is in order. The mutant is a kernel without any of the
+# checks: each row's mistake is one thing, and its own check is the only one
+# out that looks at it, so each row goes on for want of its own check, and
+# root names every one.
+root-pkg = "tests/refusals-root"
+children = ["tests/child-refusals"]
+pool = true
+device = true
+odd-regions = true
+expect-out = [
+  "{banner}",
+  "SOS refusals: DebugPrint without Debug\nSOS: process fault: access denied process={one}\n",
+  "SOS refusals: ProcessSelf without ProcessSelf\nSOS: process fault: access denied process={one}\n",
+  "SOS refusals: ClockGet without ClockGet\nSOS: process fault: access denied process={one}\n",
+  "SOS refusals: ProcessCreate without ProcessCreate\nSOS: process fault: access denied process={one}\n",
+  "SOS refusals: SlabDonate without SlabDonate\nSOS: process fault: access denied process={one}\n",
+  "SOS refusals: StatsRegionMap without StatsRegionMap\nSOS: process fault: access denied process={one}\n",
+  "SOS refusals: ThreadCreate without ThreadCreate\nSOS: process fault: access denied process={one}\n",
+  "SOS refusals: ThreadSelf without ThreadSelf\nSOS: process fault: access denied process={one}\n",
+  "SOS refusals: Process Exit without Exit\nSOS: process fault: access denied process={one}\n",
+  "SOS refusals: EventCreate without EventCreate\nSOS: process fault: access denied process={one}\n",
+  "SOS refusals: WaiterCreate without WaiterCreate\nSOS: process fault: access denied process={one}\n",
+  "SOS refusals: BootHandleNext without BootHandles\nSOS: process fault: access denied process={one}\n",
+  "SOS refusals: Give without Give\nSOS: process fault: access denied process={one}\n",
+  "SOS refusals: PipeCreate without PipeCreate\nSOS: process fault: access denied process={one}\n",
+  "SOS refusals: Map into a Process without Map\nSOS: process fault: access denied process={one}\n",
+  "SOS refusals: Start without Start\nSOS: process fault: access denied process={one}\n",
+  "SOS refusals: Yield without Control\nSOS: process fault: access denied process={one}\n",
+  "SOS refusals: Thread Exit without Control\nSOS: process fault: access denied process={one}\n",
+  "SOS refusals: Receive without Receive\nSOS: process fault: access denied process={one}\n",
+  "SOS refusals: Wait without Wait\nSOS: process fault: access denied process={one}\n",
+  "SOS refusals: Ack without Ack\nSOS: process fault: access denied process={one}\n",
+  "SOS refusals: TimerCreate without TimerCreate\nSOS: process fault: access denied process={one}\n",
+  "SOS refusals: Take without Take\nSOS: process fault: access denied process={one}\n",
+  "SOS refusals: ReplyWait on a Waiter without Wait\nSOS: process fault: access denied process={one}\n",
+  "SOS refusals: Disarm without Arm\nSOS: process fault: access denied process={one}\n",
+  "SOS refusals: Remove without Attach\nSOS: process fault: access denied process={one}\n",
+  "SOS refusals: Carve without Carve\nSOS: process fault: access denied process={one}\n",
+  "SOS refusals: Ready without Wait\nSOS: process fault: access denied process={one}\n",
+  "SOS refusals: WriteArea without Area\nSOS: process fault: access denied process={one}\n",
+  "SOS refusals: attach an Event without Wait\nSOS: process fault: access denied process={one}\n",
+  "SOS refusals: attach an Interrupt without Wait\nSOS: process fault: access denied process={one}\n",
+  "SOS refusals: attach a Timer without Wait\nSOS: process fault: access denied process={one}\n",
+  "SOS refusals: attach a Process without Wait\nSOS: process fault: access denied process={one}\n",
+  "SOS refusals: attach a PipeInlet without Wait\nSOS: process fault: access denied process={one}\n",
+  "SOS refusals: attach a PipeOutlet without Wait\nSOS: process fault: access denied process={one}\n",
+  "SOS refusals: attach a PipeReply without Wait\nSOS: process fault: access denied process={one}\n",
+  "SOS refusals: attach a PipeRequest without Wait\nSOS: process fault: access denied process={one}\n",
+  "SOS refusals: Post carrying a handle without Transfer\nSOS: process fault: access denied process={one}\n",
+  "SOS refusals: Call carrying a handle without Transfer\nSOS: process fault: access denied process={one}\n",
+  "SOS refusals: Reply carrying a handle without Transfer\nSOS: process fault: access denied process={one}\n",
+  "SOS refusals: ReplyWait carrying a handle without Transfer\nSOS: process fault: access denied process={one}\n",
+  "SOS refusals: Post carrying a System\nSOS: process fault: argument outside its domain process={one}\n",
+  "SOS refusals: Post carrying a Process\nSOS: process fault: argument outside its domain process={one}\n",
+  "SOS refusals: Post carrying a Clock\nSOS: process fault: access denied process={one}\n",
+  "SOS refusals: a System op that is none\nSOS: process fault: bad op process={one}\n",
+  "SOS refusals: a Process op that is none\nSOS: process fault: bad op process={one}\n",
+  "SOS refusals: a Thread op that is none\nSOS: process fault: bad op process={one}\n",
+  "SOS refusals: an Event op that is none\nSOS: process fault: bad op process={one}\n",
+  "SOS refusals: a Waiter op that is none\nSOS: process fault: bad op process={one}\n",
+  "SOS refusals: an Interrupt op that is none\nSOS: process fault: bad op process={one}\n",
+  "SOS refusals: a Clock op that is none\nSOS: process fault: bad op process={one}\n",
+  "SOS refusals: a Timer op that is none\nSOS: process fault: bad op process={one}\n",
+  "SOS refusals: a Memory op that is none\nSOS: process fault: bad op process={one}\n",
+  "SOS refusals: a Pool op that is none\nSOS: process fault: bad op process={one}\n",
+  "SOS refusals: an IoMemory op that is none\nSOS: process fault: bad op process={one}\n",
+  "SOS refusals: a Mapping op that is none\nSOS: process fault: bad op process={one}\n",
+  "SOS refusals: a PipeInlet op that is none\nSOS: process fault: bad op process={one}\n",
+  "SOS refusals: a PipeOutlet op that is none\nSOS: process fault: bad op process={one}\n",
+  "SOS refusals: a PipeReply op that is none\nSOS: process fault: bad op process={one}\n",
+  "SOS refusals: a PipeRequest op that is none\nSOS: process fault: bad op process={one}\n",
+  "SOS refusals: ProcessCreate from a dead word\nSOS: process fault: bad handle process={one}\n",
+  "SOS refusals: ProcessCreate bounded by a dead word\nSOS: process fault: bad handle process={one}\n",
+  "SOS refusals: Give of a dead word\nSOS: process fault: bad handle process={one}\n",
+  "SOS refusals: attach a dead word\nSOS: process fault: bad handle process={one}\n",
+  "SOS refusals: Mint from a dead word\nSOS: process fault: bad handle process={one}\n",
+  "SOS refusals: Post carrying a dead word\nSOS: process fault: bad handle process={one}\n",
+  "SOS refusals: ReplyWait on a dead word\nSOS: process fault: bad handle process={one}\n",
+  "SOS refusals: attach a Thread\nSOS: process fault: not a waitable process={one}\n",
+  "SOS refusals: attach a Waiter\nSOS: process fault: not a waitable process={one}\n",
+  "SOS refusals: attach a Clock\nSOS: process fault: not a waitable process={one}\n",
+  "SOS refusals: attach a Memory\nSOS: process fault: not a waitable process={one}\n",
+  "SOS refusals: attach an IoMemory\nSOS: process fault: not a waitable process={one}\n",
+  "SOS refusals: attach a Mapping\nSOS: process fault: not a waitable process={one}\n",
+  "SOS refusals: Map into an Event\nSOS: process fault: bad handle process={one}\n",
+  "SOS refusals: SlabDonate of a Process\nSOS: process fault: bad handle process={one}\n",
+  "SOS refusals: ProcessCreate bounded by an Event\nSOS: process fault: bad handle process={one}\n",
+  "SOS refusals: ReplyWait on an Event\nSOS: process fault: bad handle process={one}\n",
+  "SOS refusals: QuotaPeak of no kind\nSOS: process fault: argument outside its domain process={one}\n",
+  "SOS refusals: SlabDonate to no slab\nSOS: process fault: argument outside its domain process={one}\n",
+  "SOS refusals: Start with no tag form\nSOS: process fault: argument outside its domain process={one}\n",
+  "SOS refusals: Map with a bit that is no access\nSOS: process fault: argument outside its domain process={one}\n",
+  "SOS refusals: Map written and not read\nSOS: process fault: argument outside its domain process={one}\n",
+  "SOS refusals: Map with no access\nSOS: process fault: argument outside its domain process={one}\n",
+  "SOS refusals: Carve of no bytes\nSOS: process fault: argument outside its domain process={one}\n",
+  "SOS refusals: Carve past the window\nSOS: process fault: argument outside its domain process={one}\n",
+  "SOS refusals: SlabDonate of what is no RAM\nSOS: process fault: argument outside its domain process={one}\n",
+  "SOS refusals: Map of a window no board can grant\nSOS: process fault: argument outside its domain process={one}\n",
+  "SOS refusals: BootHandleNext into a short record\nSOS: process fault: argument outside its domain process={one}\n",
+  "SOS refusals: Stats into a short record\nSOS: process fault: argument outside its domain process={one}\n",
+  "SOS refusals: Now into a short record\nSOS: process fault: argument outside its domain process={one}\n",
+  "SOS refusals: Wait into a short record\nSOS: process fault: argument outside its domain process={one}\n",
+  "SOS refusals: Take into a short record\nSOS: process fault: argument outside its domain process={one}\n",
+  "SOS refusals: Resolve into a short record\nSOS: process fault: argument outside its domain process={one}\n",
+  "SOS refusals: StatsRegionMap into a short record\nSOS: process fault: argument outside its domain process={one}\n",
+  "SOS refusals: Post of a record of no published length\nSOS: process fault: argument outside its domain process={one}\n",
+  "SOS refusals: Start of a thread twice\nSOS: process fault: object in the wrong state process={one}\n",
+  "SOS refusals: Join of the caller itself\nSOS: process fault: object in the wrong state process={one}\n",
+  "SOS refusals: attach an Event twice\nSOS: process exit: ",
+  "SOS refusals: row 97 went on: already attached to a Waiter\n",
+  "SOS refusals: attach an Event under a key in use\nSOS: process fault: an attachment already uses that key process={one}\n",
+  "SOS refusals: Remove of a key nothing has\nSOS: process fault: object in the wrong state process={one}\n",
+  "SOS refusals: Exit of another thread\nSOS: process fault: not the caller process={one}\n",
+  "SOS refusals: Yield of another thread\nSOS: process fault: not the caller process={one}\n",
+  "SOS refusals: Post of a record elsewhere\nSOS: process fault: buffer is outside the process's memory process={one}\n",
+  "SOS refusals: Take into memory elsewhere\nSOS: process fault: buffer is outside the process's memory process={one}\n",
+  "SOS refusals: Resolve into memory elsewhere\nSOS: process fault: buffer is outside the process's memory process={one}\n",
+  "SOS refusals: Stats into memory elsewhere\nSOS: process fault: buffer is outside the process's memory process={one}\n",
+  "SOS refusals: StatsRegionMap into memory elsewhere\nSOS: process fault: buffer is outside the process's memory process={one}\n",
+  "SOS refusals: Death into memory elsewhere\nSOS: process fault: buffer is outside the process's memory process={one}\n",
+  "SOS refusals: Reply of a record elsewhere\nSOS: process fault: buffer is outside the process's memory process={one}\n",
+  "SOS refusals: Reply of a body elsewhere\nSOS: process fault: buffer is outside the process's memory process={one}\n",
+  "SOS refusals: Call answered into memory elsewhere\nSOS: process fault: buffer is outside the process's memory process={one}\n",
+  "SOS refusals: ReplyWait of a record elsewhere\nSOS: process fault: buffer is outside the process's memory process={one}\n",
+  "SOS refusals: ReplyWait answered into memory elsewhere\nSOS: process fault: buffer is outside the process's memory process={one}\n",
+  "SOS refusals: BootHandleNext into memory elsewhere\nSOS: process fault: buffer is outside the process's memory process={one}\n",
+  "SOS refusals: Park on a wait word unmapped since\nSOS: process fault: buffer is outside the process's memory process={one}\n",
+  "SOS refusals: ran 115 rows",
+]
+
+[[case]]
+name = "kernel_refusals_mutant"
+# The door a message's record comes in through hands its caller a span, so a
+# kernel that does not refuse the record reads one of no bytes, an empty
+# message.
+#
+# No Clock handle has `Transfer`, so a message that carries one is refused for
+# that, and the kind's check, which would refuse it too, is never asked: its
+# row goes on only with both checks out. A dead word has no rights, so a
+# message that carries one goes on likewise. Taken for a Process, either dead
+# word names root's record, and one allocation is the image and the
+# destination: `BadImage`. Taken for a region, the Process's record names the
+# memory the child runs in, which its rows hold.
+#
+# A window's check has no edit here: without it the board's rule for a window
+# refuses it the same way.
+like = "kernel_refusals"
+arches = ["riscv32", "arm64"]
+red-by = [
+  'SOS refusals: row 0 went on: ok\n',
+  'SOS refusals: row 1 went on: ok\n',
+  'SOS refusals: row 2 went on: ok\n',
+  'SOS refusals: row 3 went on: not a loadable process image\n',
+  'SOS refusals: row 4 went on: ok\n',
+  'SOS refusals: row 5 went on: ok\n',
+  'SOS refusals: row 6 went on: ok\n',
+  'SOS refusals: row 7 went on: ok\n',
+  'SOS refusals: row 8 went on: ok\n',
+  'SOS refusals: row 9 went on: ok\n',
+  'SOS refusals: row 10 went on: ok\n',
+  'SOS refusals: row 11 went on: ok\n',
+  'SOS refusals: row 12 went on: ok\n',
+  'SOS refusals: row 13 went on: ok\n',
+  'SOS refusals: row 14 went on: ok\n',
+  'SOS refusals: row 15 went on: ok\n',
+  'SOS refusals: row 16 went on: ok\n',
+  'SOS refusals: row 17 went on: ok\n',
+  'SOS refusals: row 18 went on: ok\n',
+  'SOS refusals: row 19 went on: ok\n',
+  'SOS refusals: row 20 went on: ok\n',
+  'SOS refusals: row 21 went on: ok\n',
+  'SOS refusals: row 22 went on: ok\n',
+  'SOS refusals: row 23 went on: ok\n',
+  'SOS refusals: row 24 went on: ok\n',
+  'SOS refusals: row 25 went on: ok\n',
+  'SOS refusals: row 26 went on: ok\n',
+  'SOS refusals: row 27 went on: the other end of this connection is gone\n',
+  'SOS refusals: row 28 went on: ok\n',
+  'SOS refusals: row 29 went on: ok\n',
+  'SOS refusals: row 30 went on: ok\n',
+  'SOS refusals: row 31 went on: ok\n',
+  'SOS refusals: row 32 went on: ok\n',
+  'SOS refusals: row 33 went on: ok\n',
+  'SOS refusals: row 34 went on: ok\n',
+  'SOS refusals: row 35 went on: ok\n',
+  'SOS refusals: row 36 went on: ok\n',
+  'SOS refusals: row 37 went on: ok\n',
+  'SOS refusals: row 38 went on: the other end of this connection is gone\n',
+  'SOS refusals: row 39 went on: ok\n',
+  'SOS refusals: row 40 went on: ok\n',
+  'SOS refusals: row 41 went on: ok\n',
+  'SOS refusals: row 42 went on: ok\n',
+  'SOS refusals: row 43 went on: ok\n',
+  'SOS refusals: row 44 went on: ok\n',
+  'SOS refusals: row 45 went on: ok\n',
+  'SOS refusals: row 46 went on: ok\n',
+  'SOS refusals: row 47 went on: ok\n',
+  'SOS refusals: row 48 went on: ok\n',
+  'SOS refusals: row 49 went on: ok\n',
+  'SOS refusals: row 50 went on: ok\n',
+  'SOS refusals: row 51 went on: ok\n',
+  'SOS refusals: row 52 went on: ok\n',
+  'SOS refusals: row 53 went on: ok\n',
+  'SOS refusals: row 54 went on: ok\n',
+  'SOS refusals: row 55 went on: ok\n',
+  'SOS refusals: row 56 went on: ok\n',
+  'SOS refusals: row 57 went on: ok\n',
+  'SOS refusals: row 58 went on: ok\n',
+  'SOS refusals: row 59 went on: ok\n',
+  'SOS refusals: ProcessCreate from a dead word\nSOS: process fault: access denied process={one}\n',
+  'SOS refusals: row 61 went on: not a loadable process image\n',
+  'SOS refusals: Give of a dead word\nSOS: process fault: access denied process={one}\n',
+  'SOS refusals: row 63 went on: ok\n',
+  'SOS refusals: Mint from a dead word\nSOS: process fault: access denied process={one}\n',
+  'SOS refusals: row 65 went on: ok\n',
+  'SOS refusals: row 66 went on: ok\n',
+  'SOS refusals: row 67 went on: ok\n',
+  'SOS refusals: row 68 went on: ok\n',
+  'SOS refusals: row 69 went on: ok\n',
+  'SOS refusals: row 70 went on: ok\n',
+  'SOS refusals: row 71 went on: ok\n',
+  'SOS refusals: row 72 went on: ok\n',
+  'SOS refusals: row 73 went on: ok\n',
+  'SOS refusals: SlabDonate of a Process\nSOS: process fault: object in the wrong state process={one}\n',
+  'SOS refusals: row 75 went on: not a loadable process image\n',
+  'SOS refusals: row 76 went on: ok\n',
+  'SOS refusals: row 77 went on: ok\n',
+  'SOS refusals: row 78 went on: ok\n',
+  'SOS refusals: row 79 went on: ok\n',
+  'SOS refusals: row 80 went on: ok\n',
+  'SOS refusals: row 81 went on: ok\n',
+  'SOS refusals: row 82 went on: ok\n',
+  'SOS refusals: row 84 went on: ok\n',
+  'SOS refusals: row 85 went on: ok\n',
+  'SOS refusals: row 86 went on: ok\n',
+  'SOS refusals: row 87 went on: ok\n',
+  'SOS refusals: row 88 went on: ok\n',
+  'SOS refusals: row 89 went on: ok\n',
+  'SOS refusals: row 90 went on: ok\n',
+  'SOS refusals: row 91 went on: ok\n',
+  'SOS refusals: row 92 went on: the other end of this connection is gone\n',
+  'SOS refusals: row 93 went on: ok\n',
+  'SOS refusals: row 94 went on: ok\n',
+  'SOS refusals: row 95 went on: ok\n',
+  'SOS refusals: row 96 went on: ok\n',
+  'SOS refusals: row 97 went on: ok\n',
+  'SOS refusals: row 98 went on: ok\n',
+  'SOS refusals: row 99 went on: ok\n',
+  'SOS refusals: row 100 went on: ok\n',
+  'SOS refusals: row 101 went on: ok\n',
+  'SOS refusals: row 102 went on: ok\n',
+  'SOS refusals: row 103 went on: ok\n',
+  'SOS refusals: row 104 went on: ok\n',
+  'SOS refusals: row 105 went on: ok\n',
+  'SOS refusals: row 106 went on: ok\n',
+  'SOS refusals: row 107 went on: ok\n',
+  'SOS refusals: row 108 went on: ok\n',
+  'SOS refusals: row 109 went on: ok\n',
+  'SOS refusals: row 110 went on: ok\n',
+  'SOS refusals: row 111 went on: ok\n',
+  'SOS refusals: row 112 went on: ok\n',
+  'SOS refusals: row 113 went on: ok\n',
+  "SOS refusals: row 114 went on: the wait's deadline came first\\n",
+]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "if not obj.allows(SystemRight.Debug) {"
+new = "if false {"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "if not obj.allows(SystemRight.ProcessSelf) {"
+new = "if false {"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "if not obj.allows(SystemRight.ClockGet) {"
+new = "if false {"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "if not obj.allows(SystemRight.ProcessCreate) {"
+new = "if false {"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "if not obj.allows(SystemRight.SlabDonate) {"
+new = "if false {"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "if not obj.allows(SystemRight.StatsRegionMap) {"
+new = "if false {"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "if not obj.allows(ProcessRight.ThreadCreate) {"
+new = "if false {"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "if not obj.allows(ProcessRight.ThreadSelf) {"
+new = "if false {"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "if not obj.allows(ProcessRight.Exit) {"
+new = "if false {"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "if not obj.allows(ProcessRight.EventCreate) {"
+new = "if false {"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "if not obj.allows(ProcessRight.WaiterCreate) {"
+new = "if false {"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "if not obj.allows(ProcessRight.BootHandles) {"
+new = "if false {"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "if not obj.allows(ProcessRight.Give) {"
+new = "if false {"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "if not obj.allows(ProcessRight.PipeCreate) {"
+new = "if false {"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "if not target.allows(ProcessRight.Map) {"
+new = "if false {"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "if not obj.allows(ProcessRight.Start) {"
+new = "if false {"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+case Yield -> {
+            if not obj.allows(ThreadRight.Control) {'''
+new = '''
+case Yield -> {
+            if false {'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+case Exit -> {
+            if not obj.allows(ThreadRight.Control) {'''
+new = '''
+case Exit -> {
+            if false {'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "if not obj.allows(EventRight.Receive) {"
+new = "if false {"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "if not obj.allows(WaiterRight.Wait) {"
+new = "if false {"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "if not obj.allows(InterruptRight.Ack) {"
+new = "if false {"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "if not obj.allows(ClockRight.TimerCreate) {"
+new = "if false {"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "if not obj.allows(PipeOutletRight.Take) {"
+new = "if false {"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "if not w.allows(WaiterRight.Wait) {"
+new = "if false {"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+case Disarm -> {
+            if not obj.allows(TimerRight.Arm) {'''
+new = '''
+case Disarm -> {
+            if false {'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+case Remove -> {
+            if not obj.allows(WaiterRight.Attach) {'''
+new = '''
+case Remove -> {
+            if false {'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "if not obj.allows(IoMemoryRight.Carve) {"
+new = "if false {"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "if not obj.allows(PipeReplyRight.Wait) {"
+new = "if false {"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+case WriteArea -> {
+            if not obj.allows(PipeRequestRight.Area) {'''
+new = '''
+case WriteArea -> {
+            if false {'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "if not ev.allows(EventRight.Wait) {"
+new = "if false {"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "if not irq.allows(InterruptRight.Wait) {"
+new = "if false {"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "if not t.allows(TimerRight.Wait) {"
+new = "if false {"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "if not pr.allows(ProcessRight.Wait) {"
+new = "if false {"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "if not inlet.allows(PipeInletRight.Wait) {"
+new = "if false {"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "if not outlet.allows(PipeOutletRight.Wait) {"
+new = "if false {"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "if not claim.allows(PipeReplyRight.Wait) {"
+new = "if false {"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "if not obligation.allows(PipeRequestRight.Wait) {"
+new = "if false {"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+            if not rights_allow_transfer(entry.rights) {
+                fault_process'''
+new = '''
+            if false {
+                fault_process'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+            guard let _ = msg_kind_of(entry.obj_type) else {
+                fault_process(p, FaultReason.BadArg)
+            }
+'''
+new = ""
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "guard let op = SystemOp.from(raw: raw_op) else { fault_process(p, FaultReason.BadOp) }"
+new = "guard let op = SystemOp.from(raw: raw_op) else { return op_status(SosStatus.Ok) }"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "guard let op = ProcessOp.from(raw: raw_op) else { fault_process(p, FaultReason.BadOp) }"
+new = "guard let op = ProcessOp.from(raw: raw_op) else { return op_status(SosStatus.Ok) }"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "guard let op = ThreadOp.from(raw: raw_op) else { fault_process(p, FaultReason.BadOp) }"
+new = "guard let op = ThreadOp.from(raw: raw_op) else { return op_status(SosStatus.Ok) }"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "guard let op = EventOp.from(raw: raw_op) else { fault_process(p, FaultReason.BadOp) }"
+new = "guard let op = EventOp.from(raw: raw_op) else { return op_status(SosStatus.Ok) }"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "guard let op = WaiterOp.from(raw: raw_op) else { fault_process(p, FaultReason.BadOp) }"
+new = "guard let op = WaiterOp.from(raw: raw_op) else { return op_status(SosStatus.Ok) }"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "guard let op = InterruptOp.from(raw: raw_op) else { fault_process(p, FaultReason.BadOp) }"
+new = "guard let op = InterruptOp.from(raw: raw_op) else { return op_status(SosStatus.Ok) }"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "guard let op = ClockOp.from(raw: raw_op) else { fault_process(p, FaultReason.BadOp) }"
+new = "guard let op = ClockOp.from(raw: raw_op) else { return op_status(SosStatus.Ok) }"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "guard let op = TimerOp.from(raw: raw_op) else { fault_process(p, FaultReason.BadOp) }"
+new = "guard let op = TimerOp.from(raw: raw_op) else { return op_status(SosStatus.Ok) }"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "guard let op = MemoryOp.from(raw: raw_op) else { fault_process(p, FaultReason.BadOp) }"
+new = "guard let op = MemoryOp.from(raw: raw_op) else { return op_status(SosStatus.Ok) }"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+guard let op = PoolOp.from(raw: raw_op) else {
+        fault_process(p, FaultReason.BadOp)
+'''
+new = '''
+guard let op = PoolOp.from(raw: raw_op) else {
+        return op_status(SosStatus.Ok)
+'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "guard let op = IoMemoryOp.from(raw: raw_op) else { fault_process(p, FaultReason.BadOp) }"
+new = "guard let op = IoMemoryOp.from(raw: raw_op) else { return op_status(SosStatus.Ok) }"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "guard let op = MappingOp.from(raw: raw_op) else { fault_process(p, FaultReason.BadOp) }"
+new = "guard let op = MappingOp.from(raw: raw_op) else { return op_status(SosStatus.Ok) }"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "guard let op = PipeInletOp.from(raw: raw_op) else { fault_process(p, FaultReason.BadOp) }"
+new = "guard let op = PipeInletOp.from(raw: raw_op) else { return op_status(SosStatus.Ok) }"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "guard let op = PipeOutletOp.from(raw: raw_op) else { fault_process(p, FaultReason.BadOp) }"
+new = "guard let op = PipeOutletOp.from(raw: raw_op) else { return op_status(SosStatus.Ok) }"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "guard let op = PipeReplyOp.from(raw: raw_op) else { fault_process(p, FaultReason.BadOp) }"
+new = "guard let op = PipeReplyOp.from(raw: raw_op) else { return op_status(SosStatus.Ok) }"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "guard let op = PipeRequestOp.from(raw: raw_op) else { fault_process(p, FaultReason.BadOp) }"
+new = "guard let op = PipeRequestOp.from(raw: raw_op) else { return op_status(SosStatus.Ok) }"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+                         rights: entry.rights, slot: entry.target)
+        },
+        case Unbound -> fault_process(p, FaultReason.BadHandle),'''
+new = '''
+                         rights: entry.rights, slot: entry.target)
+        },
+        case Unbound -> MemoryObject(handle: MemoryHandle(handle),
+                                     rights: entry.rights, slot: entry.target),'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+        case Process -> ProcessIndex(entry.target),
+        case Unbound -> fault_process(p, FaultReason.BadHandle),
+        case _ -> fault_process(p, FaultReason.BadHandle),'''
+new = "        case _ -> ProcessIndex(entry.target),"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+tag: UInt) -> BootHandleKind {
+    match entry.obj_type {
+        case Unbound -> fault_process(p, FaultReason.BadHandle),'''
+new = '''
+tag: UInt) -> BootHandleKind {
+    match entry.obj_type {
+        case Unbound -> {},'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+case Unbound -> fault_process(p, FaultReason.BadHandle),
+        case System -> fault_process('''
+new = '''
+case Unbound -> Waitable(kind: WaitableKind.Event, slot: 0),
+        case System -> fault_process('''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+func mint_sibling(p: ProcessIndex, entry: HandleEntry, keep: UInt) -> SyscallResult {
+    match entry.obj_type {
+        case Unbound -> fault_process(p, FaultReason.BadHandle),'''
+new = '''
+func mint_sibling(p: ProcessIndex, entry: HandleEntry, keep: UInt) -> SyscallResult {
+    match entry.obj_type {
+        case Unbound -> {},'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+            let entry = lookup_handle(p, word)
+            match entry.obj_type {
+                case Unbound -> fault_process(p, FaultReason.BadHandle),'''
+new = '''
+            let entry = lookup_handle(p, word)
+            match entry.obj_type {
+                case Unbound -> {},'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+            WaiterIndex(w.slot)
+        },
+        case Unbound -> fault_process(p, FaultReason.BadHandle),
+        case _ -> fault_process(p, FaultReason.BadHandle),'''
+new = '''
+            WaiterIndex(w.slot)
+        },
+        case _ -> WaiterIndex(1),'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "case Thread -> fault_process(p, FaultReason.NotWaitable),"
+new = "case Thread -> Waitable(kind: WaitableKind.Event, slot: 0),"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "case Waiter -> fault_process(p, FaultReason.NotWaitable),"
+new = "case Waiter -> Waitable(kind: WaitableKind.Event, slot: 0),"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "case Clock -> fault_process(p, FaultReason.NotWaitable),"
+new = "case Clock -> Waitable(kind: WaitableKind.Event, slot: 0),"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "case Memory -> fault_process(p, FaultReason.NotWaitable),"
+new = "case Memory -> Waitable(kind: WaitableKind.Event, slot: 0),"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "case IoMemory -> fault_process(p, FaultReason.NotWaitable),"
+new = "case IoMemory -> Waitable(kind: WaitableKind.Event, slot: 0),"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "case Mapping -> fault_process(p, FaultReason.NotWaitable),"
+new = "case Mapping -> Waitable(kind: WaitableKind.Event, slot: 0),"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+            record
+        },
+        case _ -> fault_process(p, FaultReason.BadHandle),'''
+new = '''
+            record
+        },
+        case _ -> p,'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+        case Pool -> MemoryIndex(entry.target),
+        case _ -> fault_process(p, FaultReason.BadHandle),'''
+new = '''
+        case Pool -> MemoryIndex(entry.target),
+        case _ -> MemoryIndex(entry.target),'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+func process_quota_peak(p: ProcessIndex, target: ProcessIndex, raw: UInt) -> SyscallResult {
+    guard let kind = QuotaKind.from(raw: raw) else {
+        fault_process(p, FaultReason.BadArg)'''
+new = '''
+func process_quota_peak(p: ProcessIndex, target: ProcessIndex, raw: UInt) -> SyscallResult {
+    guard let kind = QuotaKind.from(raw: raw) else {
+        return op_status(SosStatus.Ok)'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+guard let kind = SlabKind.from(raw: raw_kind) else {
+        fault_process(p, FaultReason.BadArg)'''
+new = '''
+guard let kind = SlabKind.from(raw: raw_kind) else {
+        return op_status(SosStatus.Ok)'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+guard let form = BootTagForm.from(raw: raw_form) else {
+        fault_process(caller, FaultReason.BadArg)'''
+new = '''
+guard let form = BootTagForm.from(raw: raw_form) else {
+        return op_status(SosStatus.Ok)'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "if (raw & (MAP_ACCESS_MASK as UInt)) != raw {"
+new = "if false {"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "&& (access & (MapAccess.Read as UInt32)) == 0) {"
+new = "&& false) {"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "    if access == 0 {"
+new = "    if false {"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "if len == 0 || offset > parent_len || len > parent_len - offset {"
+new = "if false {"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+|| not hal.map_source_ok(region_base, region_base + region_len))) {
+        fault_process(p, FaultReason.BadArg)'''
+new = '''
+|| not hal.map_source_ok(region_base, region_base + region_len))) {
+        return op_status(SosStatus.Ok)'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+                (w.base, w.len)
+            }
+            if not hal.device_window_ok(base, len) {
+                fault_process(p, FaultReason.BadArg)'''
+new = '''
+                (w.base, w.len)
+            }
+            if not hal.device_window_ok(base, len) {
+                return op_status(SosStatus.Ok)'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "if cap < (boot_handle_record_bytes() as UInt) {"
+new = "if false {"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "if cap < (process_stats_record_bytes() as UInt) {"
+new = "if false {"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "if cap < (clock_now_record_bytes() as UInt) {"
+new = "if false {"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "if cap < (wait_record_bytes() as UInt) {"
+new = "if false {"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "if rec_cap < (pipe_take_record_bytes() as UInt) {"
+new = "if false {"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "if cap < (pipe_msg_record_bytes() as UInt) {"
+new = "if false {"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "if cap < (stats_region_map_record_bytes() as UInt) {"
+new = "if false {"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+if bytes != (pipe_send_record_bytes() as UInt) &&
+       bytes != (pipe_send_areas_record_bytes() as UInt) {'''
+new = "if false {"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+case Invalid -> { return op_status(SosStatus.Revoked) },
+                case _ -> fault_process(p, FaultReason.BadState),
+            }
+            // No thread'''
+new = '''
+case Invalid -> { return op_status(SosStatus.Revoked) },
+                case _ -> return op_status(SosStatus.Ok),
+            }
+            // No thread'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+            if target == e.thread {
+                fault_process(p, FaultReason.BadState)'''
+new = '''
+            if target == e.thread {
+                return op_status(SosStatus.Ok)'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+    if waitable_attachment(target.kind, target.slot) != 0 {
+        return op_status(SosStatus.AlreadyAttached)'''
+new = '''
+    if waitable_attachment(target.kind, target.slot) != 0 {
+        return op_status(SosStatus.Ok)'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+    if attached_by_key(w, key) != NO_ATTACHMENT {
+        fault_process(p, FaultReason.DuplicateKey)'''
+new = '''
+    if attached_by_key(w, key) != NO_ATTACHMENT {
+        return op_status(SosStatus.Ok)'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+    if a == NO_ATTACHMENT {
+        fault_process(p, FaultReason.BadState)'''
+new = '''
+    if a == NO_ATTACHMENT {
+        return op_status(SosStatus.Ok)'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+fault_process(p, FaultReason.NotSelf)
+            }
+            // A thread that ends itself'''
+new = '''
+return op_status(SosStatus.Ok)
+            }
+            // A thread that ends itself'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+fault_process(p, FaultReason.NotSelf)
+            }
+            // The yielder does resume'''
+new = '''
+return op_status(SosStatus.Ok)
+            }
+            // The yielder does resume'''
+
+[[case.mutate]]
+file = "span.saw"
+old = '''
+func no_bytes(perms: UInt8) -> KernelSpan {
+    KernelSpan(addr: 0, bytes: 0, perms: perms, align: 0, user: NO_USER_ADDR,
+               gen: 0)'''
+new = '''
+func no_bytes(perms: UInt8, gen: UInt64 = 0) -> KernelSpan {
+    KernelSpan(addr: 0, bytes: 0, perms: perms, align: 0, user: NO_USER_ADDR,
+               gen: gen)'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+        src, bytes, SOURCE) catch { fault_process(p, error) }
+}
+
+/// `send_args` for the ops that may lend areas'''
+new = '''
+        src, bytes, SOURCE) catch { no_bytes(SOURCE, gen: generation_of(b)) }
+}
+
+/// `send_args` for the ops that may lend areas'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+rec_dst, pipe_take_record_bytes() as UInt, DEST) catch {
+        fault_process(p, error)'''
+new = '''
+rec_dst, pipe_take_record_bytes() as UInt, DEST) catch {
+        return op_status(SosStatus.Ok)'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+        dst, pipe_msg_record_bytes() as UInt, DEST) catch {
+        fault_process(p, error)'''
+new = '''
+        dst, pipe_msg_record_bytes() as UInt, DEST) catch {
+        return op_status(SosStatus.Ok)'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+dst, process_stats_record_bytes() as UInt, DEST) catch {
+        fault_process(p, error)'''
+new = '''
+dst, process_stats_record_bytes() as UInt, DEST) catch {
+        return op_status(SosStatus.Ok)'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+dst, stats_region_map_record_bytes() as UInt, DEST) catch {
+        fault_process(p, error)'''
+new = '''
+dst, stats_region_map_record_bytes() as UInt, DEST) catch {
+        return op_status(SosStatus.Ok)'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+dst, death_record_bytes() as UInt, DEST) catch {
+        fault_process(p, error)'''
+new = '''
+dst, death_record_bytes() as UInt, DEST) catch {
+        return op_status(SosStatus.Ok)'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+        src, bytes, SOURCE) catch { fault_process(p, error) }
+}
+
+/// The send record `Post` and `Call` name'''
+new = '''
+        src, bytes, SOURCE) catch { no_bytes(SOURCE, gen: generation_of(b)) }
+}
+
+/// The send record `Post` and `Call` name'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+UserAddr(word: args.body), len, SOURCE) catch {
+                    fault_process(p, error)'''
+new = '''
+UserAddr(word: args.body), len, SOURCE) catch {
+                    return SosStatus.Ok'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+reply_dst, pipe_msg_record_bytes() as UInt, DEST) catch {
+        fault_process(p, error)'''
+new = '''
+reply_dst, pipe_msg_record_bytes() as UInt, DEST) catch {
+        return op_status(SosStatus.Ok)'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+args_src, args_bytes, SOURCE) catch {
+        fault_process(p, error)'''
+new = '''
+args_src, args_bytes, SOURCE) catch {
+        return op_status(SosStatus.Ok)'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+rec_dst, wait_record_bytes() as UInt, DEST) catch {
+        fault_process(p, error)'''
+new = '''
+rec_dst, wait_record_bytes() as UInt, DEST) catch {
+        return op_status(SosStatus.Ok)'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+dst, boot_handle_record_bytes() as UInt, DEST) catch {
+        fault_process(p, error)'''
+new = '''
+dst, boot_handle_record_bytes() as UInt, DEST) catch {
+        return op_status(SosStatus.Ok)'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "            &processes().at(b).grants) catch { fault_process(p, error) }"
+new = '''
+            &processes().at(b).grants) catch {
+            return Park(wakeable: true, deadline: 0)
+        }'''

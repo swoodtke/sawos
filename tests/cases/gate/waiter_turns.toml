@@ -1,0 +1,371 @@
+# The Waiter's ready list (spec 2.2): what is ready is delivered in the order
+# it became so, and what stays ready goes behind the rest. Each `waiter_turns`
+# mutant is a kernel with one of its rules dropped, on one architecture:
+# `_kept`: what is still ready after a delivery keeps its place; `_gone`: it
+# does not join again; `_late`: attaching something ready does not queue it;
+# `_stale`: what is no longer ready is delivered; `_second`: only a level that
+# joins the list wakes a thread; `_once`: a level that rises wakes one thread,
+# whatever that is given; `_newest`: a parked thread is given what joined
+# last; `_unwoken`: attaching something ready wakes nobody; `_timer_ahead`: a
+# Timer found due is delivered ahead of the list; `_timer_kept`: a Timer a
+# wait finds due wakes nobody; `_timer_once`: it wakes one thread, whatever
+# that is given; `_refused` and `_refused_reply`: a refused delivery keeps its
+# place; `_refused_gone`: a refused delivery leaves the list.
+format = 1
+
+[[case]]
+name = "waiter_turns"
+# `tests/waiter-turns`, whose header says what each round holds. A line per
+# round, so a rule that goes shows at its own.
+#
+# - `_kept`: what is still ready after a delivery keeps its place.
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/waiter-turns"
+children = ["tests/child-turns"]
+expect-out = [
+  "{banner}",
+  { lines = '''
+SOS turns: given 123123123
+SOS turns: borrowed 123123123
+SOS turns: late 213213213
+SOS turns: stale 2 then 21
+SOS turns: threads 1 and 1
+SOS turns: first 1 and 1 then 5
+SOS turns: added 6
+SOS turns: three 1 1 then 5
+SOS turns: room 2 2 then 5
+SOS turns: joined 1 1 then 5
+SOS turns: timer 3 messages, no two fires between them
+SOS turns: other 200 fires
+SOS turns: beside 1 and 2 then 3
+SOS turns: refused request, the end behind it, the request
+SOS turns: refused reply, the Event behind it, the reply
+SOS turns: refused parked, the request
+SOS turns: ends: remove, resolve, reply, one-shot, release, death
+SOS turns: done
+''' },
+]
+expect-absent = ["FAILED"]
+
+[[case]]
+name = "waiter_turns_mutant_kept"
+like = "waiter_turns"
+arches = ["riscv32"]
+red-by = ["SOS turns: given 111222333"]
+
+[[case.mutate]]
+file = "waitables.saw"
+old = '''
+    drop_turn(a)
+    if waitable_ready(kind, target) {
+'''
+new = '''
+    if waitable_ready(kind, target) {
+        return
+    }
+    drop_turn(a)
+    if waitable_ready(kind, target) {
+'''
+
+[[case]]
+name = "waiter_turns_mutant_gone"
+like = "waiter_turns"
+arches = ["riscv32"]
+red-by = ["SOS: deadlock"]
+
+[[case.mutate]]
+file = "waitables.saw"
+old = '''
+    drop_turn(a)
+    if waitable_ready(kind, target) {
+'''
+new = '''
+    drop_turn(a)
+    if false {
+'''
+
+[[case]]
+name = "waiter_turns_mutant_late"
+like = "waiter_turns"
+arches = ["riscv32"]
+red-by = ["SOS: deadlock"]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+        level_rose(w, a)
+        wake_owed(w)
+'''
+new = "        wake_owed(w)\n"
+
+[[case]]
+name = "waiter_turns_mutant_stale"
+like = "waiter_turns"
+arches = ["riscv32"]
+red-by = ["SOS turns: stale 4"]
+
+[[case.mutate]]
+file = "waitables.saw"
+old = '''
+        if waitable_ready(kind, target) {
+            return a
+'''
+new = '''
+        if true {
+            return a
+'''
+
+[[case]]
+name = "waiter_turns_mutant_second"
+like = "waiter_turns"
+arches = ["riscv32"]
+red-by = ["FAILED: threads: a second message wakes a second thread"]
+
+[[case.mutate]]
+file = "refs.saw"
+old = "    level_rose(waiter, attachment)\n"
+new = '''
+    if attachments().at(attachment).queued { return }
+    level_rose(waiter, attachment)
+'''
+
+[[case]]
+name = "waiter_turns_mutant_once"
+like = "waiter_turns"
+arches = ["riscv32"]
+red-by = ["FAILED: three: what rises reaches a thread that is parked for it"]
+
+[[case.mutate]]
+file = "refs.saw"
+old = "    while wakes_owed(w) {\n"
+new = "    if wakes_owed(w) {\n"
+
+[[case]]
+name = "waiter_turns_mutant_newest"
+like = "waiter_turns"
+arches = ["riscv32"]
+red-by = ["SOS turns: first 5"]
+
+[[case.mutate]]
+file = "refs.saw"
+old = "    let a = waiter_ready_attachment(w)\n"
+new = '''
+    let a = if waiter_ready_attachment(w) == NO_ATTACHMENT {
+        NO_ATTACHMENT
+    } else {
+        linked(waiters().at(w).turn_last)
+    }
+'''
+
+[[case]]
+name = "waiter_turns_mutant_unwoken"
+like = "waiter_turns"
+arches = ["riscv32"]
+red-by = ["FAILED: added: attaching something ready wakes the thread parked"]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+        level_rose(w, a)
+        wake_owed(w)
+'''
+new = "        level_rose(w, a)\n"
+
+[[case]]
+name = "waiter_turns_mutant_timer_ahead"
+like = "waiter_turns"
+arches = ["riscv32"]
+red-by = ["FAILED: timer: a Timer"]
+
+[[case.mutate]]
+file = "waitables.saw"
+old = "    var first = waiters().at(w).turn_first\n"
+new = '''
+    var timed = waiters().at(w).timers
+    while timed != 0 {
+        let t = linked(timed)
+        if waitable_ready(WaitableKind.Timer, attachments().at(t).target) {
+            return t
+        }
+        timed = attachments().at(t).link
+    }
+    var first = waiters().at(w).turn_first
+'''
+
+[[case]]
+name = "waiter_turns_mutant_timer_kept"
+like = "waiter_turns"
+arches = ["riscv32"]
+red-by = ["FAILED: other: a wait keeps a Timer"]
+
+[[case.mutate]]
+file = "refs.saw"
+old = "    if ask_timers(w) {\n"
+new = "    if ask_timers(w) && false {\n"
+
+[[case]]
+name = "waiter_turns_mutant_timer_once"
+like = "waiter_turns"
+arches = ["riscv32"]
+red-by = ["FAILED: beside: a Timer found due goes ahead of no thread parked"]
+
+[[case.mutate]]
+file = "refs.saw"
+old = '''
+    if ask_timers(w) {
+        wake_owed(w)
+'''
+new = '''
+    if ask_timers(w) {
+        wake_one_waiter(w)
+'''
+
+[[case]]
+name = "waiter_turns_mutant_refused"
+like = "waiter_turns"
+arches = ["riscv32"]
+red-by = ["FAILED: refused: the end behind the message is delivered"]
+
+[[case.mutate]]
+file = "refs.saw"
+old = '''
+        end_turn(waiter, a, WaitableKind.PipeOutlet, c)
+        return mint_refusal(p)
+'''
+new = "        return mint_refusal(p)\n"
+
+[[case]]
+name = "waiter_turns_mutant_refused_reply"
+like = "waiter_turns"
+arches = ["riscv32"]
+red-by = ["FAILED: refused: the Event behind the reply is delivered"]
+
+[[case.mutate]]
+file = "refs.saw"
+old = '''
+            end_turn(waiter, a, kind, target)
+            return mint_refusal(p)
+'''
+new = "            return mint_refusal(p)\n"
+
+[[case]]
+name = "waiter_turns_mutant_refused_gone"
+# `end_turn` queues it again only while what it is told of is ready,
+# which the obligation of a staged message is not.
+like = "waiter_turns"
+arches = ["riscv32"]
+red-by = ["SOS: deadlock"]
+
+[[case.mutate]]
+file = "refs.saw"
+old = '''
+        end_turn(waiter, a, WaitableKind.PipeOutlet, c)
+        return mint_refusal(p)
+'''
+new = '''
+        end_turn(waiter, a, WaitableKind.PipeRequest, x)
+        return mint_refusal(p)
+'''
+
+[[case]]
+name = "waiter_lists"
+# `tests/waiter_lists.saw`, a harness kernel that drives the lists at random
+# and holds each to a model after every step.
+arches = ["riscv32", "arm64"]
+src = "tests/waiter_lists.saw"
+expect-out = [
+  "SOS lists: on ",
+  "SOS lists: every list held to the model after each step\n",
+  "SOS lists: full\n",
+  "SOS lists: taken apart\n",
+]
+expect-absent = ["FAILED"]
+
+[[case]]
+name = "waiter_lists_mutant_ends"
+# An attachment's end leaves it on the list.
+like = "waiter_lists"
+arches = ["riscv32"]
+red-by = ["SOS lists: FAILED: a list is wrong"]
+
+[[case.mutate]]
+file = "waitables.saw"
+old = '''
+    drop_turn(a)
+    unchain_attachment(a)
+'''
+new = "    unchain_attachment(a)\n"
+
+[[case]]
+name = "waiter_lists_mutant_twice"
+# An attachment on the list joins again.
+like = "waiter_lists"
+arches = ["riscv32"]
+red-by = ["SOS lists: FAILED: "]
+
+[[case.mutate]]
+file = "waitables.saw"
+old = "    if attachments().at(a).queued {\n"
+new = "    if false {\n"
+
+[[case]]
+name = "waiter_lists_mutant_apart"
+# A Waiter being taken apart takes one.
+like = "waiter_lists"
+arches = ["riscv32"]
+red-by = [
+  "SOS lists: FAILED: an attachment joined a Waiter that is taken apart",
+]
+
+[[case.mutate]]
+file = "waitables.saw"
+old = '''
+            case Live -> {},
+            case _ -> { return },
+        }
+        let last = waiter.turn_last
+'''
+new = '''
+            case _ -> {},
+        }
+        let last = waiter.turn_last
+'''
+
+[[case]]
+name = "waiter_lists_mutant_owed"
+# A wake that is owed is not made.
+like = "waiter_lists"
+arches = ["riscv32"]
+red-by = ["SOS lists: FAILED: a level that rose with threads parked"]
+
+[[case.mutate]]
+file = "waitables.saw"
+old = "        waiter.blocked != 0 && waiter.owed != 0\n"
+new = "        waiter.blocked != 0 && waiter.owed > 1\n"
+
+[[case]]
+name = "waiter_lists_mutant_unpaid"
+# One that was made is still owed.
+like = "waiter_lists"
+arches = ["riscv32"]
+red-by = ["SOS lists: FAILED: "]
+
+[[case.mutate]]
+file = "waitables.saw"
+old = "            waiter.owed = waiter.owed - 1\n"
+new = "            let _ = owed\n"
+
+[[case]]
+name = "waiter_lists_mutant_bucket"
+# An attachment's end leaves it in its key's bucket.
+like = "waiter_lists"
+arches = ["riscv32"]
+red-by = ["SOS lists: FAILED: "]
+
+[[case.mutate]]
+file = "waitables.saw"
+old = '''
+    drop_turn(a)
+    unchain_attachment(a)
+'''
+new = "    drop_turn(a)\n"

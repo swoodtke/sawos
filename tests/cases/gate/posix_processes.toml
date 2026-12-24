@@ -1,0 +1,479 @@
+format = 1
+
+[[case]]
+name = "posix_ipc_costs"
+# What the file operations cost the process that makes them, in traps
+# (`posix/tests/ipccosts`, a Saw program under musl's start-up that reads
+# its own `ProcessOp.Stats` before and after each): the client's traps per
+# operation, held exactly. A call is one trap whatever the chain it
+# reaches, and what the fd table does alone is none.
+#
+# Each line is what an operation cost the process, in traps: one for a call
+# whatever the chain it reaches (an `openat` of a mount point makes two
+# calls), none for what the fd table does alone. A spawn is a trap for the
+# image's open, its `Image` and the description's release, one for each
+# message of the request and one to make the sibling of each fd it carries:
+# `SpawnBegin`, a `SpawnArgs` for each piece of the block past the first, a
+# `SpawnFds` for each four fds, and `SpawnGo`.
+arches = ["arm64"]
+image-file = { arm64 = "posix_ipc_costs_arm64.toml" }
+expect-out = [
+  "{banner}",
+  { lines = '''
+SOS posixrun: fd1: ipccosts: open of an archive file 1
+SOS posixrun: fd1: ipccosts: open of a file in tmpfs 1
+SOS posixrun: fd1: ipccosts: stat of a file in tmpfs 1
+SOS posixrun: fd1: ipccosts: write of 100 bytes 1
+SOS posixrun: fd1: ipccosts: write of 8 KiB 1
+SOS posixrun: fd1: ipccosts: lseek 1
+SOS posixrun: fd1: ipccosts: read of 4 KiB from a file 1
+SOS posixrun: fd1: ipccosts: read of the next 4 KiB 1
+SOS posixrun: fd1: ipccosts: read of 8 KiB from a file 1
+SOS posixrun: fd1: ipccosts: write of 16 KiB to a file 4
+SOS posixrun: fd1: ipccosts: read of 64 KiB from a file 10
+SOS posixrun: fd1: ipccosts: dup 0
+SOS posixrun: fd1: ipccosts: fcntl F_SETFD 0
+SOS posixrun: fd1: ipccosts: close of an fd whose description another holds 0
+SOS posixrun: fd1: ipccosts: close of the last fd of a description 1
+SOS posixrun: fd1: ipccosts: openat of a plain name in a directory 1
+SOS posixrun: fd1: ipccosts: one read of a directory 1
+SOS posixrun: fd1: ipccosts: openat of a mount point, its Lookup answered EXDEV 2
+SOS posixrun: fd1: ipccosts: chdir 1
+SOS posixrun: fd1: ipccosts: getcwd 0
+SOS posixrun: fd1: ipccosts: unlink of a name relative to the cwd 1
+SOS posixrun: fd1: ipccosts: ioctl of a file, which answers ENOTTY 1
+SOS posixrun: fd1: ipccosts: poll of a file 0
+SOS posixrun: fd1: ipccosts: pipe2 1
+SOS posixrun: fd1: ipccosts: spawn with fd 1 alone 7
+SOS posixrun: fd1: ipccosts: wait for a child 1
+SOS posixrun: fd1: ipccosts: spawn with five descriptors 12
+SOS posixrun: fd1: ipccosts: spawn with a block of three pieces 9
+SOS posixrun: fd1: ipccosts: kill 1
+SOS posixrun: fd1: ipccosts: sigaction 0
+SOS posixrun: fd1: ipccosts: sigprocmask 0
+SOS posixrun: fd1: ipccosts: raise of an ignored signal 0
+SOS posixrun: fd1: ipccosts: setitimer that arms 2
+SOS posixrun: fd1: ipccosts: getitimer 1
+SOS posixrun: fd1: ipccosts: setitimer that disarms 2
+SOS posixrun: fd1: ipccosts: done
+SOS posixrun: fd1: posixrun: /bin/ipccosts status 14080
+''' },
+]
+expect-absent = ["FAILED"]
+
+[[case]]
+name = "posix_ipc_costs_mutant_close"
+# A close that releases the connection while another descriptor holds it,
+# which costs a trap.
+like = "posix_ipc_costs"
+red-by = [
+  "missing expected output 'SOS posixrun: fd1: ipccosts: close of an fd whose description another holds 0\\n'",
+]
+
+[[case.mutate]]
+package = "posix/rt"
+file = "src/core/table.saw"
+old = '''
+    STATE.fds[fd.number] = CLOSED
+    drop_conn(entry.conn)
+'''
+new = '''
+    STATE.fds[fd.number] = CLOSED
+    port().close(entry.conn)
+'''
+
+[[case]]
+name = "posix_ipc_costs_mutant_begin"
+# A transfer over 8 KiB sent as plain requests, with no `Begin`, which costs
+# fewer traps.
+like = "posix_ipc_costs"
+red-by = [
+  "missing expected output 'SOS posixrun: fd1: ipccosts: write of 16 KiB to a file 4\\n'",
+]
+
+[[case.mutate]]
+package = "posix/rt"
+file = "src/core/io.saw"
+old = "kind == (FdKind.Regular as UInt8) && total > PIECE_BYTES\n"
+new = "kind == (FdKind.Regular as UInt8) && total > Int.max\n"
+
+[[case]]
+name = "posix_ipc_costs_mutant_fds"
+# A `SpawnFds` message for each fd, which costs a trap more for each fd past
+# the first.
+like = "posix_ipc_costs"
+red-by = [
+  "missing expected output 'SOS posixrun: fd1: ipccosts: spawn with five descriptors 12\\n'",
+]
+
+[[case.mutate]]
+package = "posix/rt"
+file = "src/core/spawn.saw"
+old = "            if count == FDS_PER_MESSAGE {"
+new = "            if count == 1 {"
+
+[[case]]
+name = "posix_spawn_wait"
+# The backend's processes on the real servers
+# (`tests/images/posix_spawn_*_arm64.toml`): the C program of
+# `posix/tests/procs`, which spawns itself through musl's `posix_spawn`,
+# `posix_spawnp` and `waitpid` in the mode its image's input names.
+#
+# `posix_spawn_wait` spawns, waits, kills and reads the ids; a grandchild
+# spawned through the child's namespace opens a file.
+arches = ["arm64"]
+image-file = { arm64 = "posix_spawn_wait_arm64.toml" }
+expect-out = [
+  "{banner}",
+  { lines = '''
+SOS posixrun: fd1: procs: a spawned child's exit code is its status word
+SOS posixrun: fd1: procs: with no child left, wait is ECHILD
+SOS posixrun: fd1: procs: the grandchild read /etc/motd
+SOS posixrun: fd1: procs: a grandchild spawned through the child's namespace opens a file
+SOS posixrun: fd1: procs: the child's parent is this process
+SOS posixrun: fd1: procs: a pipe for a child that blocks
+SOS posixrun: fd1: procs: spawn a child that blocks on its input
+SOS posixrun: fd1: procs: WNOHANG finds the running child not ended
+SOS posixrun: fd1: procs: kill it
+SOS posixrun: fd1: procs: it ended by SIGKILL
+SOS posixrun: fd1: procs: a signal to no process is ESRCH
+SOS posixrun: fd1: procs: signal 0 to this process finds it
+SOS posixrun: fd1: procs: posix_spawnp goes on past a missing entry and finds the name
+SOS posixrun: fd1: procs: argv and envp reach the child
+SOS posixrun: fd1: procs: every child was reaped
+SOS posixrun: fd1: procs: every check held
+SOS posixrun: fd1: posixrun: /bin/procs wait status 14080
+''' },
+]
+expect-absent = ["FAILED"]
+
+[[case]]
+name = "posix_spawn_wait_mutant_status"
+# A wait that answers a status word of 0.
+like = "posix_spawn_wait"
+red-by = [
+  "missing expected output \"SOS posixrun: fd1: procs: a spawned child's exit code is its status word\\n\"",
+]
+
+[[case.mutate]]
+package = "posix/rt"
+file = "src/core/procs.saw"
+old = "return Waited(pid: reply.id, status: reply.status)"
+new = "return Waited(pid: reply.id, status: 0)"
+
+[[case]]
+name = "posix_spawn_nospawn"
+# A child spawned with `POSIX_SPAWN_NOSPAWN_NP` may not spawn or exec, and
+# a spawn it is refused opens and creates nothing.
+arches = ["arm64"]
+image-file = { arm64 = "posix_spawn_nospawn_arm64.toml" }
+expect-out = [
+  "{banner}",
+  { lines = '''
+SOS posixrun: fd1: procs: setflags admits POSIX_SPAWN_NOSPAWN_NP
+SOS posixrun: fd1: procs: and still refuses a flag nothing defines
+SOS posixrun: fd1: child: a spawn is EPERM
+SOS posixrun: fd1: child: a spawn along PATH is EPERM
+SOS posixrun: fd1: child: a spawn with an addopen is EPERM
+SOS posixrun: fd1: child: and the addopen created nothing
+SOS posixrun: fd1: child: an exec is EPERM
+SOS posixrun: fd1: procs: a child without the right to spawn is refused every way it tries
+SOS posixrun: fd1: procs: and this process, which has the right, still spawns
+SOS posixrun: fd1: procs: every check held
+SOS posixrun: fd1: posixrun: /bin/procs nospawn status 14080
+''' },
+]
+expect-absent = ["FAILED"]
+
+[[case]]
+name = "posix_spawn_nospawn_mutant"
+# A spawn that does not ask first whether the process may, so an `addopen`
+# creates its file before the process server refuses it.
+like = "posix_spawn_nospawn"
+red-by = [
+  "missing expected output 'SOS posixrun: fd1: child: and the addopen created nothing\\n'",
+]
+
+[[case.mutate]]
+package = "posix/rt"
+file = "src/core/spawn.saw"
+old = '''
+    if STATE.nospawn {
+        return Errno.EPERM
+    }
+    let arg_bytes'''
+new = "    let arg_bytes"
+
+[[case]]
+name = "posix_spawn_actions"
+# Every file action, the plan's directory and what a child inherits.
+arches = ["arm64"]
+image-file = { arm64 = "posix_spawn_actions_arm64.toml" }
+expect-out = [
+  "{banner}",
+  { lines = '''
+SOS posixrun: fd1: procs: an archive file and a directory to inherit
+SOS posixrun: fd1: child: the descriptor is open
+SOS posixrun: fd1: procs: an open descriptor is inherited and reads its file
+SOS posixrun: fd1: child: the descriptor is closed
+SOS posixrun: fd1: procs: a close-on-exec descriptor is not
+SOS posixrun: fd1: child: the descriptor is open
+SOS posixrun: fd1: procs: dup2 onto itself clears the flag and the child has it
+SOS posixrun: fd1: procs: this process's own flag is as it was
+SOS posixrun: fd1: child: the descriptor is closed
+SOS posixrun: fd1: procs: addclose closes the fd, and a close of one not open is ignored
+SOS posixrun: fd1: procs: and this process still reads its own
+SOS posixrun: fd1: child: the descriptor reads the file
+SOS posixrun: fd1: procs: adddup2 makes a number the child reads the file at
+SOS posixrun: fd1: procs: and the child's read moved the shared offset
+SOS posixrun: fd1: child: the descriptor reads the file
+SOS posixrun: fd1: procs: addopen opens the file at the number
+SOS posixrun: fd1: procs: and this process has none there
+SOS posixrun: fd1: procs: addopen creates a file
+SOS posixrun: fd1: procs: which is there
+SOS posixrun: fd1: child: the directory is the plan's
+SOS posixrun: fd1: procs: addchdir_np makes the child's directory
+SOS posixrun: fd1: child: the descriptor reads the file
+SOS posixrun: fd1: procs: an addopen after it is relative to the plan's directory
+SOS posixrun: fd1: child: the directory is the plan's
+SOS posixrun: fd1: procs: addfchdir_np makes the directory a descriptor holds the child's
+SOS posixrun: fd1: procs: this process's directory is where it was
+SOS posixrun: fd1: procs: a chdir to a file is ENOTDIR
+SOS posixrun: fd1: procs: a chdir to a missing directory is ENOENT
+SOS posixrun: fd1: procs: an fchdir to a file is ENOTDIR
+SOS posixrun: fd1: procs: a relative PATH entry is taken from the plan's directory
+SOS posixrun: fd1: procs: and from this process's, where it is not there
+SOS posixrun: fd1: child: the directory is the plan's
+SOS posixrun: fd1: procs: a plan's directory is not this process's own
+SOS posixrun: fd1: procs: which is the one it had changed to
+SOS posixrun: fd1: child: the descriptor is closed
+SOS posixrun: fd1: procs: the actions run in the order they were added
+SOS posixrun: fd1: procs: the signal attributes and the ones that hold trivially are accepted
+SOS posixrun: fd1: procs: every check held
+SOS posixrun: fd1: posixrun: /bin/procs actions status 14080
+''' },
+]
+expect-absent = ["FAILED"]
+
+[[case]]
+name = "posix_spawn_actions_mutant_cloexec"
+# The entries still close-on-exec kept in the plan.
+like = "posix_spawn_actions"
+red-by = [
+  "missing expected output 'SOS posixrun: fd1: procs: a close-on-exec descriptor is not\\n'",
+]
+
+[[case.mutate]]
+package = "posix/rt"
+file = "src/core/spawn.saw"
+old = "        if STATE.fds[n].open && STATE.fds[n].cloexec {\n"
+new = "        if false {\n"
+
+[[case]]
+name = "posix_spawn_actions_mutant_dup2self"
+# `dup2` onto itself that leaves the flag set.
+like = "posix_spawn_actions"
+red-by = [
+  "out of order expected output 'SOS posixrun: fd1: child: the descriptor is open\\n'",
+]
+
+[[case.mutate]]
+package = "posix/rt"
+file = "src/core/spawn.saw"
+old = "                STATE.fds[to].cloexec = false\n"
+new = ""
+
+[[case]]
+name = "posix_spawn_actions_mutant_close"
+# `addclose` that leaves the entry.
+like = "posix_spawn_actions"
+red-by = [
+  "out of order expected output 'SOS posixrun: fd1: child: the descriptor is closed\\n'",
+]
+
+[[case.mutate]]
+package = "posix/rt"
+file = "src/core/spawn.saw"
+old = '''
+                let conn = STATE.fds[fd].conn
+                STATE.fds[fd] = CLOSED
+                drop_conn(conn)
+'''
+new = '''
+                let conn = STATE.fds[fd].conn
+                drop_conn(conn)
+'''
+
+[[case]]
+name = "posix_spawn_actions_mutant_table"
+# The plan's table left as the process's own.
+like = "posix_spawn_actions"
+red-by = [
+  "out of order expected output 'SOS posixrun: fd1: child: the descriptor is open\\n'",
+]
+
+[[case.mutate]]
+package = "posix/rt"
+file = "src/core/spawn.saw"
+old = "        STATE.fds[n] = saved[n]\n"
+new = ""
+
+[[case]]
+name = "posix_spawn_actions_mutant_plancwd"
+# A plan's `chdir` left as the process's directory.
+like = "posix_spawn_actions"
+red-by = [
+  "missing expected output \"SOS posixrun: fd1: procs: this process's directory is where it was\\n\"",
+]
+
+[[case.mutate]]
+package = "posix/rt"
+file = "src/core/spawn.saw"
+old = '''
+    STATE.cwd_at = SAVED_CWD_AT
+    STATE.cwd_len = SAVED_CWD_LEN
+'''
+new = ""
+
+[[case]]
+name = "posix_spawn_actions_mutant_relative"
+# `addchdir_np` that changes nothing, so a relative `PATH` entry and `addopen`
+# are taken from the process's.
+like = "posix_spawn_actions"
+red-by = [
+  "missing expected output \"SOS posixrun: fd1: procs: addchdir_np makes the child's directory\\n\"",
+]
+
+[[case.mutate]]
+package = "posix/rt"
+file = "src/core/spawn.saw"
+old = '''
+            let record = try stat_at_checked(Dir.Cwd, path, true)
+            if record.kind != FileKind.Directory {
+                return Errno.ENOTDIR
+            }
+            let len = try resolve(Dir.Cwd, path, 0)
+            set_cwd(built_at(0), len)
+            return
+'''
+new = "            return\n"
+
+[[case]]
+name = "posix_spawn_fail"
+# Each answer a spawn has but success, a spawn that fails leaving the
+# parent as it was, and the bound on argv and envp.
+arches = ["arm64"]
+image-file = { arm64 = "posix_spawn_fail_arm64.toml" }
+expect-out = [
+  "{banner}",
+  { lines = '''
+SOS posixrun: fd1: procs: a missing program is ENOENT
+SOS posixrun: fd1: procs: a path through a file is ENOTDIR
+SOS posixrun: fd1: procs: a file with no execute bit is EACCES
+SOS posixrun: fd1: procs: a directory is not an executable
+SOS posixrun: fd1: procs: a search that meets a file it may not execute answers EACCES
+SOS posixrun: fd1: procs: a search goes on past an entry that is a file, ENOTDIR
+SOS posixrun: fd1: procs: a search that finds nothing is ENOENT
+SOS posixrun: fd1: procs: a file that is not an image is ENOEXEC
+SOS posixrun: fd1: procs: an empty executable is ENOEXEC
+SOS posixrun: fd1: procs: a tmpfs file with no execute bit is EACCES
+SOS posixrun: fd1: procs: dup2 from a descriptor not open is EBADF
+SOS posixrun: fd1: procs: an addopen of a negative number is refused when it is added
+SOS posixrun: fd1: procs: an addopen at a number past the table is EBADF
+SOS posixrun: fd1: procs: an addopen of a missing file is ENOENT
+SOS posixrun: fd1: procs: 300 failed spawns that opened a file each still fail as they should
+SOS posixrun: fd1: procs: and this process's descriptors are as they were
+SOS posixrun: fd1: procs: a failed spawn leaves no child to reap
+SOS posixrun: fd1: procs: an argv at ARG_MAX is spawned and the child reads every byte
+SOS posixrun: fd1: procs: one byte more is E2BIG
+SOS posixrun: fd1: procs: a spawn refused for E2BIG opens and creates nothing
+SOS posixrun: fd1: procs: an environment past the bound is E2BIG
+SOS posixrun: fd1: procs: an argv of thousands of short arguments reaches the child whole
+SOS posixrun: fd1: procs: every child was reaped
+SOS posixrun: fd1: procs: every check held
+SOS posixrun: fd1: posixrun: /bin/procs fail status 14080
+''' },
+]
+expect-absent = ["FAILED"]
+
+[[case]]
+name = "posix_spawn_fail_mutant_e2big"
+# A bound on argv and envp that is twice `ARG_MAX`, which the server holds to
+# alone, after an `addopen` has created its file.
+like = "posix_spawn_fail"
+red-by = [
+  "missing expected output 'SOS posixrun: fd1: procs: a spawn refused for E2BIG opens and creates nothing\\n'",
+]
+
+[[case.mutate]]
+package = "posix/rt"
+file = "src/core/spawn.saw"
+old = '''
+    let total = argv.cost + envp.cost
+    if total > ARG_MAX {'''
+new = '''
+    let total = argv.cost + envp.cost
+    if total > 2 * ARG_MAX {'''
+
+[[case]]
+name = "posix_spawn_fail_mutant_pieces"
+# A `SpawnArgs` that names a byte past where the block stopped.
+like = "posix_spawn_fail"
+red-by = [
+  "missing expected output 'SOS posixrun: fd1: procs: an argv at ARG_MAX is spawned and the child reads every byte\\n'",
+]
+
+[[case.mutate]]
+package = "posix/rt"
+file = "src/core/spawn.saw"
+old = "        let _ = try proc_call(&ProcRequest.SpawnArgs(BLOCK.sent))"
+new = "        let _ = try proc_call(&ProcRequest.SpawnArgs(BLOCK.sent + 1))"
+
+[[case]]
+name = "posix_spawn_fail_mutant_eacces"
+# A search that does not remember `EACCES`.
+like = "posix_spawn_fail"
+red-by = [
+  "missing expected output 'SOS posixrun: fd1: procs: a search that meets a file it may not execute answers EACCES\\n'",
+]
+
+[[case.mutate]]
+package = "posix/rt"
+file = "src/core/spawn.saw"
+old = "                        seen_eacces = true\n"
+new = ""
+
+[[case]]
+name = "posix_spawn_flags"
+# An inherited descriptor answers `F_GETFL` with what the parent opened.
+arches = ["arm64"]
+image-file = { arm64 = "posix_spawn_flags_arm64.toml" }
+expect-out = [
+  "{banner}",
+  { lines = '''
+SOS posixrun: fd1: procs: descriptors of each access mode
+SOS posixrun: fd1: child: a read-only descriptor is read-only
+SOS posixrun: fd1: child: a write-only descriptor is write-only
+SOS posixrun: fd1: child: a read-and-write descriptor keeps its flags
+SOS posixrun: fd1: child: a read-only descriptor is read-only
+SOS posixrun: fd1: child: a write-only descriptor is write-only
+SOS posixrun: fd1: procs: an inherited descriptor answers F_GETFL with what this process opened
+SOS posixrun: fd1: procs: every check held
+SOS posixrun: fd1: posixrun: /bin/procs flags status 14080
+''' },
+]
+expect-absent = ["FAILED"]
+
+[[case]]
+name = "posix_spawn_flags_mutant"
+# Every inherited fd recorded as read and write.
+like = "posix_spawn_flags"
+red-by = [
+  "missing expected output 'SOS posixrun: fd1: child: a read-only descriptor is read-only\\n'",
+]
+
+[[case.mutate]]
+package = "posix/rt"
+file = "src/core/spawn.saw"
+old = "            try put_u32(STATE.conn_flags[entry.conn])\n"
+new = "            try put_u32(2)\n"

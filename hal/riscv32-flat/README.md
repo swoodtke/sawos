@@ -2,8 +2,8 @@
 
 SOS's tier-3 demonstration: the flat end of the memory-protection tiers. It is
 one of the profiles `make sos-test` runs. There it boots a smoke list
-(`FLAT_SMOKE` in `tools/sos_runner.py`) and only builds, links and checks the
-other cases that apply to it; `make sos-test-full` boots those too.
+(`riscv32-flat` in `tests/cases/smoke.toml`) and only builds, links and checks
+the other cases that apply to it; `make sos-test-full` boots those too.
 
 This is not an architecture and not a board. It is the same riscv32 QEMU `virt`
 machine the `riscv32` profile runs, built with one module swapped: a protection
@@ -121,9 +121,9 @@ Two kinds of case do not apply to this profile, and neither `make sos-test` nor
 
 A case whose assertion is that the hardware denied something cannot pass here,
 since that is the one thing this platform cannot do. Such a case carries
-`"tier": TIER_ISOLATED` in the case table of `tools/sos_runner.py`, with its
-reason in the `tier_reason` beside it, and a run of this profile prints each one
-by name with that reason. `process_isolation` is one, and `map_unmap`, whose
+`tier = "isolated"` in its file under `tests/cases/`, with its reason in the
+`tier-reason` beside it, and a run of this profile prints each one by name with
+that reason. `process_isolation` is one, and `map_unmap`, whose
 subject is `unmap`'s revocation half.
 
 A case may also name the profiles it is about, in its `arches`, and one that

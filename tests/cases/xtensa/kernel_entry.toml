@@ -1,0 +1,480 @@
+format = 1
+
+[[case]]
+name = "stack_scan"
+# The stack scan and the overflow stop, as the gate's `stack_scan`.
+like = "stack_scan"
+boards = ["esp32s3", "esp32"]
+expect-out = [
+  "{rom}",
+  "SOS stack: scan check on",
+  { lines = '''
+SOS stack: nothing written reads 0
+SOS stack: one word reads 4
+SOS stack: forty bytes read 40
+SOS stack: all but the last word reads 252
+SOS stack: the whole buffer reads 256
+''' },
+  "SOS: kernel stack peak=",
+  "SOS: kernel bug: kernel stack overflow",
+  "{hal} halt fail code=0x00000006",
+]
+
+[[case]]
+name = "trap_fault"
+# A load the kernel cannot make arrives at the kernel vector
+# (0x300) as LoadProhibited (0x1C) on the probe address, and stops
+# the machine with 0x80 plus that vector's slot.
+like = "trap_fault"
+boards = ["esp32s3", "esp32"]
+expect-out = [
+  "{rom}",
+  "{hal} kernel fault vector=0x00000300 exccause=0x0000001c",
+  "excvaddr=0x10000000",
+]
+expect-status = 140
+
+[[case]]
+name = "excsave_fault"
+# A process that points EXCSAVE1 at nothing before it traps: the
+# user vector's first store faults with PS.EXCM = 1, a double
+# exception with PS.UM = 1 outside the window handlers, which is
+# the kernel's and stops the machine at the double vector rather
+# than entering the trap entry again (ABI.md §5e, §7d).
+boards = ["esp32s3", "esp32"]
+src = "tests/umode.saw"
+asm = "payload_excsave.S"
+expect-out = [
+  "{rom}",
+  "SOS M1: entering U-mode",
+  "{hal} kernel fault vector=0x000003c0 exccause=0x0000001d",
+  "excvaddr=0x10000008",
+]
+expect-clean-exit = false
+expect-status = 143
+
+[[case]]
+name = "umode_syscall"
+# "SOS-U" is written one character at a time through
+# `debug_print`, so seeing it at all proves the syscall round trip
+# resumed past each `syscall`; `shutdown(0)` is the last one.
+like = "umode_syscall"
+boards = ["esp32s3", "esp32"]
+expect-out = ["{rom}", "SOS M1: entering U-mode", "SOS-U", "{hal} halt pass"]
+
+[[case]]
+name = "preempt_tick"
+# The same tick, delivered at a preemption point through
+# `irq_poll`: `at 0x00000001` is the sentinel such a tick reports.
+# How many ticks the section took accrues with host time (a
+# loaded host lets a second period pass between two points), so
+# the count is printed and not asserted; the section ends only
+# once the first has been taken.
+like = "preempt_tick"
+boards = ["esp32s3", "esp32"]
+expect-out = [
+  "{rom}",
+  "SOS M3: kernel section begin",
+  "SOS: timer tick 0x00000001 at 0x00000001",
+  "SOS M3: kernel section end, ticks taken=",
+  "SOS M3: entering U-mode",
+  "{hal} halt pass",
+]
+
+[[case]]
+name = "external_irq"
+# A device line (UART0, source 27) raised in the kernel and taken
+# from user mode; the number crossing from the raise to the hook
+# says the claim found the source that was raised. The clean stop
+# after it says the masked line did not fire again.
+like = "external_irq"
+boards = ["esp32s3", "esp32"]
+expect-out = [
+  "{rom}",
+  "SOS M2: raised external irq {irq_line}",
+  "SOS M2: entering U-mode",
+  "SOS: external irq {irq_line}",
+  "{hal} halt pass",
+]
+
+[[case]]
+name = "console_held"
+# The same line and the tick report under a console claim: held
+# back, and the payload's stop takes the console back, with its
+# line straight after the handover marker (the gate's
+# `console_held`). The count follows the ticks the host let
+# through, so it is not asserted.
+like = "console_held"
+boards = ["esp32s3", "esp32"]
+expect-out = [
+  "{rom}",
+  "SOS M2: raised external irq {irq_line}",
+  '''
+SOS M2: claimed, entering U-mode
+SOS: console handover
+SOS: console returned, lines held=''',
+  "SOS: kernel stack peak=",
+  "{hal} halt pass",
+]
+
+[[case]]
+name = "console_fault"
+# The gate's `console_fault`: the C reporter writes its line
+# first, then takes the console back with its writes bounded, so
+# the held-back line follows the fault's report.
+like = "console_fault"
+expect-out = [
+  "{rom}",
+  "SOS M2: claiming, then faulting\n{hal} kernel fault vector=0x00000300 exccause=0x0000001c",
+  "excvaddr=0x10000000",
+  "\nSOS: console returned, lines held=0x00000001, debug bytes refused=0x00000000\n",
+]
+expect-status = 140
+
+[[case]]
+name = "irq_takeback"
+# CPU interrupts handed between lines by the HAL itself: a masked
+# line keeps its own, an unmask with none unassigned takes one
+# back from a masked line and not a pending one, and a line moved
+# off a CPU interrupt no longer reaches it. The file's header has
+# each step.
+#
+# `poll=0x000000ff` is `xtcore`'s `IRQ_NONE`, no line pending.
+boards = ["esp32s3", "esp32"]
+src = "tests/xtensa/irq_takeback.saw"
+expect-out = [
+  "{rom}",
+  "SOS irqtb: 27 raised, poll={irq_line}",
+  "SOS irqtb: 27 masked while asserting, poll=0x000000ff",
+  "SOS irqtb: lines 1-8 unmasked and masked, poll=0x000000ff",
+  "SOS irqtb: line 9 unmasked, poll=0x000000ff",
+  "SOS irqtb: 27 unmasked, poll={irq_line}",
+  "SOS irqtb: line 10 unmasked, poll=0x000000ff",
+  "SOS irqtb: 27 raised, line 10 unmasked again, poll=0x000000ff",
+  "SOS irqtb: 27 unmasked, poll={irq_line}",
+  "{hal} halt pass",
+]
+
+[[case]]
+name = "irq_source_zero"
+# Source 0, the emulator's Ethernet MAC's line, is taken, routed
+# and answered as a line, and `IRQ_NONE` is not it
+# (`tests/xtensa/irq_source_zero.saw`). The device is in the
+# machine only when a NIC of its model is, so the run has one.
+src = "tests/xtensa/irq_source_zero.saw"
+nic = "user"
+expect-out = [
+  "{rom}",
+  '''
+SOS irqzero: none is, 0x000000ff
+SOS irqzero: source 0 valid, 0x00000001
+SOS irqzero: source 0 unmasked, device quiet, poll, 0x000000ff
+SOS irqzero: device raised, poll, 0x00000000
+SOS irqzero: source 0 masked, poll, 0x000000ff
+''',
+  "{hal} halt pass",
+]
+
+[[case]]
+name = "rom_call"
+# The kernel calling windowed code through `sos_windowed_call`
+# (ABI.md §7g): the mask ROM's `crc32_le`; a chain deep enough to
+# spill and fill the stub's own frame; a12..a15 kept across a
+# callee that writes them; six arguments; the kernel's PS put
+# back; the Alloca exception under the stub, handled at the
+# kernel vector; the chain and the Alloca again with the stub
+# entered at WINDOWBASE 1; and the ROM again with every
+# WINDOWSTART bit set before the call and the same after it.
+#
+# The boards keep `crc32_le` at places of their own in the mask ROM, and the
+# ESP32's source skips the S3's phy table.
+boards = ["esp32s3", "esp32"]
+src = "tests/xtensa/rom_call.saw"
+asm = "rom_call.S"
+expect-out = [
+  "{rom}",
+  "SOS rom: crc32_le=0xcbf43926",
+  # The ROM ELF's own initial table, as its RAM
+  # holds it at boot: the pointer, and the six
+  # functions the PLL's ROM calls reach.
+  "SOS rom: phy table at 0x3fcef3d8 0x400354bc 0x40055bb8 0x40055bc0 0x400357f8 0x40035818 0x40035880",
+  "SOS rom: deep=0x00181000",
+  "SOS rom: a12-a15 lost=0x00000000",
+  "SOS rom: six arguments=0x00654321",
+  # WOE, CALLINC 2 (the `callx8`), INTLEVEL 15.
+  "SOS rom: ps inside=0x0006000f",
+  "SOS rom: ps after=0x0000000f",
+  "SOS rom: alloca under the stub=0x00001200",
+  "SOS rom: from WINDOWBASE 1, deep=0x00180000 alloca=0x00001200",
+  "SOS rom: dirty windowstart, crc32_le=0xcbf43926 windowstart=0x0000ffff",
+  "{hal} halt pass",
+]
+
+[case.on.esp32]
+src = "tests/xtensa-esp32/rom_call.saw"
+expect-out = [
+  "{rom}",
+  "SOS rom: crc32_le=0xcbf43926",
+  "SOS rom: deep=0x00181000",
+  "SOS rom: a12-a15 lost=0x00000000",
+  "SOS rom: six arguments=0x00654321",
+  "SOS rom: ps inside=0x0006000f",
+  "SOS rom: ps after=0x0000000f",
+  "SOS rom: alloca under the stub=0x00001200",
+  "SOS rom: from WINDOWBASE 1, deep=0x00180000 alloca=0x00001200",
+  "SOS rom: dirty windowstart, crc32_le=0xcbf43926 windowstart=0x0000ffff",
+  "{hal} halt pass",
+]
+
+[[case]]
+name = "rom_spill_fault"
+# A spill that faults with the kernel as the caller is the
+# kernel's own: it stops at the double vector (0x3C0). The
+# access is the overflow handler's first store, below `bad`,
+# and DEPC is that store: WindowOverflow8 is VECBASE + 0x80.
+boards = ["esp32s3", "esp32"]
+src = "tests/xtensa/rom_spill_fault.saw"
+asm = "rom_call.S"
+expect-out = [
+  "{rom}",
+  "SOS rom: spilling below 0x10000010 from the kernel",
+  "{hal} kernel fault vector=0x000003c0 exccause=0x0000001d",
+  "excvaddr=0x10000000 depc=0x40378480",
+]
+expect-clean-exit = false
+expect-status = 143
+
+[case.on.esp32]
+expect-out = [
+  "{rom}",
+  "SOS rom: spilling below 0x10000010 from the kernel",
+  "{hal} kernel fault vector=0x000003c0 exccause=0x0000001d",
+  "excvaddr=0x10000000 depc=0x40080480",
+]
+
+[[case]]
+name = "rom_call_refused"
+# Once the loader has begun, a windowed call is refused before
+# the callee runs, and the machine stops.
+boards = ["esp32s3", "esp32"]
+src = "tests/xtensa/rom_call_refused.saw"
+asm = "rom_call.S"
+expect-out = [
+  "{rom}",
+  "SOS rom: before the loader, crc32_le=0xcbf43926",
+  "SOS rom: the loader has run",
+  "{hal} kernel bug: windowed call to 0x40045c0c after the loader",
+  "{hal} halt fail code=0x00000006",
+]
+expect-tail = "{hal} halt fail code=0x00000006"
+expect-clean-exit = false
+expect-status = 6
+
+[case.on.esp32]
+src = "tests/xtensa-esp32/rom_call_refused.saw"
+expect-out = [
+  "{rom}",
+  "SOS rom: before the loader, crc32_le=0xcbf43926",
+  "SOS rom: the loader has run",
+  "{hal} kernel bug: windowed call to 0x4005cfec after the loader",
+  "{hal} halt fail code=0x00000006",
+]
+
+[[case]]
+name = "idle_wake"
+# The idle sleep (ABI.md §6d): `wait_for_irq` sleeps in `waiti 0`
+# and the interrupt that ends it is left for the poll, which
+# answers the timer, then the device line. Each says the HAL's
+# count of the idle `waiti`'s interrupts rose; by how much is
+# printed and not asserted. The timer's step arms its deadline
+# again until a wait is one the `waiti` ended, since a wait
+# reached after the deadline does not sleep; how many arms it
+# took is printed and not asserted. A deadline already behind the
+# counter is answered without a sleep. After each wait PS is the
+# kernel's own, 0x0F: the vector puts INTLEVEL 15 back.
+boards = ["esp32s3", "esp32"]
+src = "tests/xtensa/idle_wake.saw"
+asm = "idle_ps.S"
+expect-out = [
+  "{rom}",
+  "SOS idle: a deadline 1 ms ahead, poll=0x00000400, ps=0x0000000f, woke the idle waiti, wakes=",
+  "SOS idle: UART0's line raised, poll={irq_line}, ps=0x0000000f, woke the idle waiti, wakes=",
+  "SOS idle: a deadline behind the counter, poll=0x00000400, ps=0x0000000f, did not sleep\n",
+  "{hal} halt pass",
+]
+
+[[case]]
+name = "kernel_irq_fault"
+# An interrupt taken in kernel mode outside the idle wait, at
+# INTLEVEL 0 in a kernel path, is a kernel fault: a level-1
+# interrupt (EXCCAUSE 4) at the kernel vector (0x300).
+boards = ["esp32s3", "esp32"]
+src = "tests/xtensa/kernel_irq_fault.saw"
+asm = "kernel_irq.S"
+expect-out = [
+  "{rom}",
+  "SOS kirq: line {irq_line} pending, INTLEVEL 0 in a kernel path",
+  "{hal} kernel fault vector=0x00000300 exccause=0x00000004",
+]
+expect-clean-exit = false
+expect-status = 140
+
+[[case]]
+name = "kernel_irq_stray_waiti"
+# The same for a `waiti` that is not the idle wait's: the kernel
+# vector holds the interrupt to the idle wait's own address.
+boards = ["esp32s3", "esp32"]
+src = "tests/xtensa/kernel_irq_stray_waiti.saw"
+asm = "kernel_irq.S"
+expect-out = [
+  "{rom}",
+  "SOS kirq: line {irq_line} pending, a waiti that is not the idle wait's",
+  "{hal} kernel fault vector=0x00000300 exccause=0x00000004",
+]
+expect-clean-exit = false
+expect-status = 140
+
+[[case]]
+name = "irq_latency"
+# The images `--emit-set l0` writes for the part, as (case, clock key, flash
+# key): the interrupt latency and inversion measurement at the fast keys, and
+# the windowed and floating-point cases at the ROM's keys, which a first run
+# of them on the part should not mix with a clock switch. The windowed ones
+# cover each hardware path once: overflow and underflow at every call size, a
+# system call deep in a chain, `movsp`, the Alloca exception, threads crossing
+# by tick mid-chain (`windowed_process`, `windowed_alloca`), windowed Saw
+# (`windowed_saw_threads`), a fault taken deep in windowed code
+# (`windowed_saw_fault`), and a spill and a fill that fault through the
+# call12 handlers, which move the window furthest (`windowed_spill_fault12`,
+# `windowed_fill_fault12`; the call4 and call8 handlers are the emulator's).
+# The floating-point ones cover the first-use trap and a thread's own state
+# across tick switches (`s3_fp_threads`), another process never seeing it
+# (`s3_fp_leak`) and a thread that clears CPENABLE (`s3_fp_cpenable_cleared`).
+#
+# Interrupt latency and the inversion shape: timer group 1's
+# timer 0 alarm, a level line, bound to a thread at `Rt2` while a
+# thread of a child spins at `Rt0`; then the same with a holder
+# of root's own at `High` inside its section, which the scheduler
+# runs in the line thread's place until it leaves
+# (`tests/irq-latency` says what each fire measures). Every
+# number is printed for a reader and none is matched, the
+# counter's rate against the kernel's clock included (two host
+# clocks, which a loaded host skews); the lines below are the
+# order a capture shows.
+boards = ["esp32s3", "esp32s3-r8"]
+root-pkg = "tests/irq-latency"
+children = ["tests/irq-latency-spin"]
+pool = true
+limits = { slabs = { mappings = 16 }, root-handles = 64 }
+devices = ["TIMG1", "SYSTEM"]
+expect-out = [
+  "{banner}",
+  "SOS irqlat: line 53 bound;",
+  "SOS irqlat: free fire 0 ticks=",
+  "SOS irqlat: free attempts=",
+  "SOS irqlat: held fire 0 ticks=",
+  "SOS irqlat: held attempts=",
+  "SOS irqlat: held section 0 total_ticks=",
+  "SOS irqlat: spinner ended status=196617\n",
+  "SOS irqlat: done\n",
+]
+
+[[case]]
+name = "irq_line_cycle"
+# More distinct lines bound and released over the process's life
+# than the board has CPU interrupts for, one held at a time; then
+# the slab's limit, `MAX_INTERRUPTS`, is the one the process
+# meets, as `NoResource`.
+boards = ["esp32s3", "esp32s3-r8"]
+root-pkg = "tests/irq-cycle"
+expect-out = [
+  "{banner}",
+  "SOS irqcycle: bound and released lines 1 to 12, one at a time",
+  "SOS irqcycle: the next bind answered NoResource",
+  "SOS irqcycle: held 4 at once",
+  "SOS irqcycle: done",
+]
+
+[[case]]
+name = "frame_hold"
+# Two threads holding distinct values in every register the trap
+# frame carries, each round's handoff forced by the other's
+# progress, so only a tick moves the processor between them
+# (`thread_preempt` is the shape). A lost register is named, and
+# the joined codes are not 0.
+boards = ["esp32s3", "esp32s3-r8", "esp32"]
+root-pkg = "tests/frame-hold"
+tick = true
+expect-out = [
+  "{banner}",
+  "SOS framehold: two threads holding registers, no yields",
+  "SOS framehold: joined a=0 b=0",
+]
+
+[[case]]
+name = "irq_line_zero"
+# Source 0 is a line, and `IRQ_NONE` is not one
+# (`tests/xtensa-esp32/irq_line_zero.saw`).
+boards = ["esp32"]
+src = "tests/xtensa-esp32/irq_line_zero.saw"
+expect-out = [
+  "{rom}",
+  '''
+SOS e32line: source 0 valid
+SOS e32line: source 68 valid
+SOS e32line: source 14 refused
+SOS e32line: source 69 refused
+SOS e32line: IRQ_NONE refused
+''',
+  "{hal} halt pass",
+]
+
+[[case]]
+name = "spurious_claim"
+# The claim's report of an interrupt it cannot name, under
+# the `spurious` profile key: a software interrupt nothing is
+# routed to, claimed twice, written once. INTERRUPT and
+# INTENABLE are the core's own and the claim runs at INTLEVEL
+# 15; the counters and the UART's registers are not asserted.
+# The line ends at its closing bracket, and the second
+# claim's silence is the marker after the first's following
+# it at once.
+boards = ["esp32"]
+src = "tests/xtensa-esp32/spurious_claim.saw"
+prof = "spurious"
+expect-out = [
+  "{rom}",
+  "SOS spurious: begin",
+  "{hal} spurious claim: INTERRUPT=0x00000080 INTENABLE=0x000000c0 PS.INTLEVEL=0x0000000f ",
+  " early=0 early_takes=0 int 7 level=1 type=S srcs uart0[ raw=0x",
+  '''
+]
+SOS spurious: first claim done
+SOS spurious: second claim done
+''',
+  "{hal} halt pass",
+]
+
+[[case]]
+name = "spurious_quiet"
+# The same kernel at the default key writes nothing: its
+# first line follows the begin line.
+boards = ["esp32"]
+src = "tests/xtensa-esp32/spurious_claim.saw"
+expect-out = [
+  "{rom}",
+  '''
+SOS spurious: begin
+SOS spurious: first claim done
+SOS spurious: second claim done
+''',
+  "{hal} halt pass",
+]
+
+[[case]]
+name = "root_server_boot_spurious"
+# The same boot with the claim's report on: the emulator takes no
+# interrupt the claim cannot name, so it prints what it does without.
+like = "root_server_boot"
+boards = ["esp32"]
+prof = "spurious"

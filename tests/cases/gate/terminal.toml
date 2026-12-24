@@ -1,0 +1,750 @@
+format = 1
+
+[[case]]
+name = "ttyd_lines"
+# ttyd (`drivers/svc-tty`) mounted on devfs at `/term`, the PL011 driver as
+# the console it reads and writes, and `tests/ttyd-client` as procd's first
+# program (`tests/images/ttyd_*_arm64.toml`). The runner types, each step
+# after text the program printed through the terminal, and the program says
+# what it read through the terminal too. arm64 alone, as `procd_first` is.
+# Two typed lines, each read whole by a held read, then a write of the
+# program's own.
+arches = ["arm64"]
+image-file = { arm64 = "ttyd_lines_arm64.toml" }
+# Both lines at once: nothing is typed after the program has what it
+# reads, so the guest cannot end between two steps, and a mutant that
+# reads wrong is red by what it says.
+stdin-at-once = true
+dialogue = [{ after = "ttyc: ready", type = "hello\nsecond line\n" }]
+expect-out = [
+  "{banner}",
+  "ttyc: ready",
+  "ttyc: line 1 is hello",
+  "ttyc: line 2 is second line",
+  "ttyc: this line was written by the program",
+  "root: procd ended status=65536",
+]
+expect-absent = ["FAILED"]
+
+[[case]]
+name = "ttyd_lines_mutant_keep"
+like = "ttyd_lines"
+red-by = ["ttyc: line 2 is second line"]
+
+[[case.mutate]]
+package = "drivers/ttycore"
+file = "src/serve.saw"
+old = '''
+    if port.reply_landed(inc.ob, &Reply.count(n as UInt64)) {
+        tty.commit_read(n)
+    }
+'''
+new = "    port.reply(inc.ob, &Reply.count(n as UInt64))\n"
+
+[[case]]
+name = "ttyd_erase"
+# A character typed and erased with DEL is gone from the line.
+arches = ["arm64"]
+image-file = { arm64 = "ttyd_erase_arm64.toml" }
+dialogue = [{ after = "ttyc: ready", type = "abc\u007Fd\n" }]
+expect-out = [
+  "{banner}",
+  "ttyc: ready",
+  "ttyc: line 1 is abd",
+  "root: procd ended status=65536",
+]
+expect-absent = ["FAILED"]
+
+[[case]]
+name = "ttyd_erase_mutant_no_erase"
+like = "ttyd_erase"
+red-by = ["ttyc: line 1 is abd"]
+
+[[case.mutate]]
+package = "drivers/ttycore"
+file = "src/tty.saw"
+old = "        if self.is_char(b, VERASE) || b == BS || b == DEL {"
+new = "        if b == 0 {"
+
+[[case]]
+name = "ttyd_alias"
+# `/dev/console` and `/dev/tty` reach the terminal through devfs's aliases.
+arches = ["arm64"]
+image-file = { arm64 = "ttyd_alias_arm64.toml" }
+expect-out = [
+  "{banner}",
+  "ttyc: ready through the console alias",
+  "ttyc: line 1 is from the alias",
+  "ttyc: and through the tty alias",
+  "root: procd ended status=65536",
+]
+expect-absent = ["FAILED"]
+
+[[case.dialogue]]
+after = "ttyc: ready through the console alias"
+type = "from the alias\n"
+
+[[case]]
+name = "ttyd_alias_mutant_area"
+like = "ttyd_alias"
+red-by = ["ttyc: ready through the console alias"]
+
+[[case.mutate]]
+package = "drivers/nscore"
+file = "src/serve.saw"
+old = "let rewritten = req.skipping(0).with_inline(&bytes, t.len)"
+new = "let rewritten = req.skipping(0)"
+
+[[case]]
+name = "ttyd_intr"
+# `^C` reaches the foreground group through `procd`: the child that waits
+# for a signal ends with its number.
+arches = ["arm64"]
+image-file = { arm64 = "ttyd_intr_arm64.toml" }
+dialogue = [
+  { after = "ttyc: child waiting", type = "\u0003" },
+  { after = "^C", type = "go\n" },
+]
+expect-out = [
+  "{banner}",
+  "ttyc: child waiting",
+  "^C",
+  "ttyc: child got signal 2",
+  "ttyc: the child ended, exited with the signal's number",
+  "root: procd ended status=65536",
+]
+expect-absent = ["FAILED"]
+
+[[case]]
+name = "ttyd_intr_mutant_group"
+like = "ttyd_intr"
+red-by = ["ttyc: child got signal 2"]
+
+[[case.mutate]]
+package = "drivers/svc-tty"
+file = "src/main.saw"
+old = "        if self.group != 1 { target = -self.group }"
+new = "        target = -self.group - 1"
+
+[[case]]
+name = "ttyd_ioctl"
+# The terminal's ioctls, a held poll, and the refusals of a request that
+# cannot be answered.
+arches = ["arm64"]
+image-file = { arm64 = "ttyd_ioctl_arm64.toml" }
+dialogue = [{ after = "ttyc: ready", type = "abc\n" }]
+expect-out = [
+  "{banner}",
+  "ttyc: ready",
+  "ttyc: a poll waited for the line",
+  "ttyc: a poll with wait 0 answers the line that is there",
+  "ttyc: FIONREAD counted the line",
+  "ttyc: TCGETS read the settings",
+  "ttyc: TCSETS changed them",
+  "ttyc: TCSETSW was taken",
+  "ttyc: TCSETSW changed them back",
+  "ttyc: a short TCSETS is EINVAL",
+  "ttyc: line 1 is abc",
+  "ttyc: a poll with wait 0 and nothing typed answers at once",
+  "ttyc: a read past what can be answered inline is EINVAL",
+  "ttyc: TCSETSF was taken",
+  "ttyc: TIOCGWINSZ is 24 by 80",
+  "ttyc: TIOCSWINSZ set the size",
+  "ttyc: TIOCGPGRP is group 1",
+  "ttyc: TIOCSPGRP set the group",
+  "ttyc: group 0 is EINVAL",
+  "ttyc: and so is group -1",
+  "ttyc: an unknown ioctl is ENOTTY",
+  "root: procd ended status=65536",
+]
+expect-absent = ["FAILED"]
+
+[[case]]
+name = "ttyd_ioctl_mutant_poll_wait_zero"
+like = "ttyd_ioctl"
+red-by = ["ttyc: FAILED a poll with wait 0 and nothing typed answers at once"]
+
+[[case.mutate]]
+package = "drivers/svc-tty"
+file = "src/main.saw"
+old = "        if ready != 0 || req.a == 0 || req.b == 0 {"
+new = "        if ready != 0 || req.a == 0 {"
+
+[[case]]
+name = "ttyd_ioctl_mutant_tcgets"
+like = "ttyd_ioctl"
+red-by = ["ttyc: TCGETS read the settings"]
+
+[[case.mutate]]
+package = "drivers/svc-tty"
+file = "src/main.saw"
+old = "put32(&var out, 12, t.lflag)"
+new = "put32(&var out, 12, 0)"
+
+[[case]]
+name = "ttyd_ioctl_mutant_tcsets"
+like = "ttyd_ioctl"
+red-by = ["ttyc: TCSETS changed them"]
+
+[[case.mutate]]
+package = "drivers/svc-tty"
+file = "src/main.saw"
+old = "            self.tty.set_termios(&t)\n"
+new = "            self.tty.set_termios(&Termios.standard())\n"
+
+[[case]]
+name = "ttyd_ioctl_mutant_tcsets_short"
+like = "ttyd_ioctl"
+red-by = ["ttyc: a short TCSETS is EINVAL"]
+
+[[case.mutate]]
+package = "drivers/svc-tty"
+file = "src/main.saw"
+old = "            if req.inline_len < TERMIOS_BYTES {"
+new = "            if false {"
+
+[[case]]
+name = "ttyd_ioctl_mutant_winsz_get"
+like = "ttyd_ioctl"
+red-by = ["ttyc: TIOCGWINSZ is 24 by 80"]
+
+[[case.mutate]]
+package = "drivers/svc-tty"
+file = "src/main.saw"
+old = "out[2] = UInt8.from(truncating: self.cols)"
+new = "out[2] = 0"
+
+[[case]]
+name = "ttyd_ioctl_mutant_winsz_set"
+like = "ttyd_ioctl"
+red-by = ["ttyc: TIOCSWINSZ set the size"]
+
+[[case.mutate]]
+package = "drivers/svc-tty"
+file = "src/main.saw"
+old = "self.rows = (req.inline[0] as UInt16) | ((req.inline[1] as UInt16) << 8)"
+new = "self.rows = 24"
+
+[[case]]
+name = "ttyd_ioctl_mutant_pgrp_get"
+like = "ttyd_ioctl"
+red-by = ["ttyc: TIOCGPGRP is group 1"]
+
+[[case.mutate]]
+package = "drivers/svc-tty"
+file = "src/main.saw"
+old = "put32(&var out, 0, self.group as UInt32)"
+new = "put32(&var out, 0, 0)"
+
+[[case]]
+name = "ttyd_ioctl_mutant_pgrp_set"
+like = "ttyd_ioctl"
+red-by = ["ttyc: TIOCSPGRP set the group"]
+
+[[case.mutate]]
+package = "drivers/svc-tty"
+file = "src/main.saw"
+old = "            self.group = g\n"
+new = "            self.group = self.group\n"
+
+[[case]]
+name = "ttyd_ioctl_mutant_pgrp_zero"
+like = "ttyd_ioctl"
+red-by = ["ttyc: group 0 is EINVAL"]
+
+[[case.mutate]]
+package = "drivers/svc-tty"
+file = "src/main.saw"
+old = "            if g <= 0 {"
+new = "            if g < 0 {"
+
+[[case]]
+name = "ttyd_ioctl_mutant_pgrp_wide"
+like = "ttyd_ioctl"
+red-by = ["ttyc: and so is group -1"]
+
+[[case.mutate]]
+package = "drivers/svc-tty"
+file = "src/main.saw"
+old = "Int32.from(truncating: word32(&req.inline, 0)) as Int"
+new = "word32(&req.inline, 0) as Int"
+
+[[case]]
+name = "ttyd_ioctl_mutant_fionread"
+like = "ttyd_ioctl"
+red-by = ["ttyc: FIONREAD counted the line"]
+
+[[case.mutate]]
+package = "drivers/svc-tty"
+file = "src/main.saw"
+old = "put32(&var out, 0, self.tty.readable() as UInt32)"
+new = "put32(&var out, 0, 0)"
+
+[[case]]
+name = "ttyd_ioctl_mutant_enotty"
+like = "ttyd_ioctl"
+red-by = ["ttyc: an unknown ioctl is ENOTTY"]
+
+[[case.mutate]]
+package = "drivers/svc-tty"
+file = "src/main.saw"
+old = "self.port.reply(inc.ob, &Reply.status(NsErr.ENOTTY))"
+new = "self.port.reply(inc.ob, &Reply.status(NsErr.Ok))"
+
+[[case]]
+name = "ttyd_ioctl_mutant_poll"
+like = "ttyd_ioctl"
+red-by = ["ttyc: a poll waited for the line"]
+
+[[case.mutate]]
+package = "drivers/svc-tty"
+file = "src/main.saw"
+old = '''
+        if ready != 0 || req.a == 0 || req.b == 0 {
+            self.port.reply(inc.ob, &Reply.count(ready))'''
+new = '''
+        if true {
+            self.port.reply(inc.ob, &Reply.count(ready))'''
+
+[[case]]
+name = "ttyd_ioctl_mutant_read_limit"
+like = "ttyd_ioctl"
+red-by = ["ttyc: a read past what can be answered inline is EINVAL"]
+
+[[case.mutate]]
+package = "drivers/svc-tty"
+file = "src/main.saw"
+old = "        if want > limit {"
+new = "        if false {"
+
+[[case]]
+name = "ttyd_refuse"
+# Each refusal of a read or write the terminal cannot take.
+arches = ["arm64"]
+image-file = { arm64 = "ttyd_refuse_arm64.toml" }
+expect-out = [
+  "{banner}",
+  "ttyc: ready",
+  "ttyc: a write to a read-only description is EBADF",
+  "ttyc: a read of a write-only description is EBADF",
+  "ttyc: a read that would wait on a non-blocking description is EAGAIN",
+  "ttyc: a write whose length is not its bytes is EINVAL",
+  "ttyc: a read past the share of what is held is answered ENOMEM",
+  "root: procd ended status=65536",
+]
+expect-absent = ["FAILED"]
+
+[[case]]
+name = "ttyd_refuse_mutant_ebadf_read"
+like = "ttyd_refuse"
+red-by = ["ttyc: a read of a write-only description is EBADF"]
+
+[[case.mutate]]
+package = "drivers/svc-tty"
+file = "src/main.saw"
+old = "        if not d.readable {"
+new = "        if false {"
+
+[[case]]
+name = "ttyd_refuse_mutant_ebadf_write"
+like = "ttyd_refuse"
+red-by = ["ttyc: a write to a read-only description is EBADF"]
+
+[[case.mutate]]
+package = "drivers/svc-tty"
+file = "src/main.saw"
+old = "        if not d.writable {"
+new = "        if false {"
+
+[[case]]
+name = "ttyd_refuse_mutant_eagain"
+like = "ttyd_refuse"
+red-by = [
+  "ttyc: a read that would wait on a non-blocking description is EAGAIN",
+]
+
+[[case.mutate]]
+package = "drivers/svc-tty"
+file = "src/main.saw"
+old = "        if nonblock {\n"
+new = "        if false {\n"
+
+[[case]]
+name = "ttyd_refuse_mutant_einval_write"
+like = "ttyd_refuse"
+red-by = ["ttyc: a write whose length is not its bytes is EINVAL"]
+
+[[case.mutate]]
+package = "drivers/svc-tty"
+file = "src/main.saw"
+old = "            if req.inline_len != len {"
+new = "            if false {"
+
+[[case]]
+name = "ttyd_refuse_mutant_share_silent"
+like = "ttyd_refuse"
+red-by = ["ttyc: a read past the share of what is held is answered ENOMEM"]
+
+[[case.mutate]]
+package = "drivers/svc-tty"
+file = "src/main.saw"
+old = '''
+        try self.core.held.hold(&h) catch {
+            self.port.reply(inc.ob, &Reply.status(error))
+'''
+new = "        try self.core.held.hold(&h) catch {\n"
+
+[[case]]
+name = "ttyd_abandon"
+# Reads whose claims were let go, more of them than one client's share of
+# what the terminal holds, and one held on a description that then closed,
+# are forgotten, so the first line goes to the read after them.
+arches = ["arm64"]
+image-file = { arm64 = "ttyd_abandon_arm64.toml" }
+# Both lines at once: nothing is typed after the program has what it
+# reads, so the guest cannot end between two steps.
+stdin-at-once = true
+dialogue = [{ after = "ttyc: ready", type = "one\ntwo\n" }]
+expect-out = [
+  "{banner}",
+  "ttyc: ready",
+  "ttyc: after the read that was given up: one",
+  "ttyc: the read of the closed description is answered EIO",
+  "root: procd ended status=65536",
+]
+expect-absent = ["FAILED"]
+
+[[case]]
+name = "ttyd_abandon_mutant_forget_slot"
+like = "ttyd_abandon"
+red-by = ["ttyc: after the read that was given up: one"]
+
+[[case.mutate]]
+package = "drivers/nscore"
+file = "src/serve.saw"
+old = "if self.held.of_desc(i, slot) {"
+new = "if false {"
+
+[[case]]
+name = "ttyd_abandon_mutant_forget"
+like = "ttyd_abandon"
+red-by = ["ttyc: after the read that was given up: one"]
+
+[[case.mutate]]
+package = "drivers/nsport"
+file = "src/hosting.saw"
+old = '''
+    if at < 0 { return }
+    let ob = Ob(id: at)
+'''
+new = '''
+    if true { return }
+    let ob = Ob(id: at)
+'''
+
+[[case]]
+name = "ttyd_launcher"
+# A child that reuses the launcher's connection slot and ends at once leaves
+# procd serving.
+arches = ["arm64"]
+image-file = { arm64 = "ttyd_launcher_arm64.toml" }
+expect-out = [
+  "{banner}",
+  "ttyc: the child that ended at once was waited for",
+  "root: procd ended status=65536",
+]
+expect-absent = ["FAILED"]
+
+[[case]]
+name = "ttyd_launcher_mutant_slot"
+like = "ttyd_launcher"
+red-by = ["ttyc: the child that ended at once was waited for"]
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "if conn == launching && pending.is_some() {"
+new = "if conn == launching {"
+
+[[case]]
+name = "ttyd_hostile"
+# Tmpfs, imagefs, devfs and ttyd are each sent a write and a read that carry
+# the obligation of an exchange that lent nothing, and requests whose words
+# are too wide; another program is served by all four afterwards.
+# `_mutant_forged` serves a forwarded request on a description, `_mutant_wide`
+# narrows a length it has not bounded, and `_mutant_ttyd` has ttyd read a
+# request without the core's check of it.
+arches = ["arm64"]
+image-file = { arm64 = "ttyd_hostile_arm64.toml" }
+expect-out = [
+  "{banner}",
+  "ttyc: tmpfs refuses a write and a read that carry another's obligation",
+  "ttyc: tmpfs refuses words too wide for a Readdir, a Read, a Write and an Ioctl",
+  "ttyc: imagefs refuses a write and a read that carry another's obligation",
+  "ttyc: imagefs refuses words too wide for a Readdir, a Read, a Write and an Ioctl",
+  "ttyc: devfs refuses a write and a read that carry another's obligation",
+  "ttyc: devfs refuses words too wide for a Readdir, a Read, a Write and an Ioctl",
+  "ttyc: ttyd refuses a write and a read that carry another's obligation",
+  "ttyc: ttyd refuses words too wide for a Readdir, a Read, a Write and an Ioctl",
+  "ttyc: namespaced reads a forwarded path by its own exchange, and refuses a wide word",
+  "ttyc: another client is served by tmpfs, imagefs, devfs and ttyd",
+  "ttyc: the other client is done",
+  "root: procd ended status=65536",
+]
+expect-absent = ["FAILED"]
+
+[[case]]
+name = "ttyd_hostile_mutant_forged"
+like = "ttyd_hostile"
+red-by = [
+  "ttyc: tmpfs refuses a write and a read that carry another's obligation",
+]
+
+[[case.mutate]]
+package = "drivers/nscore"
+file = "src/serve.saw"
+old = "case Desc(_) -> { return NsErr.EINVAL },"
+new = "case Desc(_) -> {},"
+
+[[case]]
+name = "ttyd_hostile_mutant_wide"
+like = "ttyd_hostile"
+red-by = [
+  "ttyc: tmpfs refuses words too wide for a Readdir, a Read, a Write and an Ioctl",
+]
+
+[[case.mutate]]
+package = "drivers/nscore"
+file = "src/serve.saw"
+old = "case Readdir -> req.b <= PIECE_LIMIT,"
+new = "case Readdir -> true,"
+
+[[case]]
+name = "ttyd_hostile_mutant_ttyd"
+like = "ttyd_hostile"
+red-by = [
+  "ttyc: ttyd refuses a write and a read that carry another's obligation",
+]
+
+[[case.mutate]]
+package = "drivers/svc-tty"
+file = "src/main.saw"
+old = "let req = try checked_request(&inc) catch { return false }"
+new = "let req = try Request.decode(&inc.frame) catch { return false }"
+
+[[case]]
+name = "ttyd_launch"
+# `procd`'s launch waits at `namespaced` for a server that is told to mount
+# only once a client has read the terminal. The runner types `^C` until the
+# ring of ttyd's connection to `procd`, which takes nothing meanwhile, is
+# full, and one more, which is dropped with a line; then the line the client
+# reads. `_mutant_call` has ttyd call `procd`, which leaves the three waiting
+# on each other. The open of the first program is held twice on its way, at
+# `namespaced` and then at the server it is forwarded to, whose own mount has
+# yet to be served; `_mutant_watched` forwards it still attached to
+# `namespaced`'s Waiter, so the second server cannot watch the request and
+# refuses it.
+arches = ["arm64"]
+image-file = { arm64 = "ttyd_launch_arm64.toml" }
+expect-out = [
+  "{banner}",
+  "SOS nsclient: the terminal is open, and the first program is yet to be launched",
+  "SOS ttyd: signal 2 not sent",
+  "SOS nsclient: a line typed after the signals is read while the launch waits",
+  "SOS nsclient: the launch is let go on",
+  "ttyc: ready on fd 1",
+  "ttyc: and on fd 2",
+  "ttyc: line 1 is hello",
+  "root: procd ended status=65536",
+]
+expect-absent = ["FAILED", "no terminal"]
+
+[[case.dialogue]]
+after = "the first program is yet to be launched"
+type = "\u0003\u0003\u0003\u0003\u0003\u0003\u0003\u0003\u0003\u0003\u0003\u0003\u0003\u0003\u0003\u0003\u0003"
+
+[[case.dialogue]]
+after = "SOS ttyd: signal 2 not sent"
+type = "go\n"
+
+[[case.dialogue]]
+after = "ttyc: and on fd 2"
+type = "hello\n"
+
+[[case]]
+name = "ttyd_launch_mutant_call"
+like = "ttyd_launch"
+timeout-red = "the rule is that the terminal never waits for `procd`; without it the client waits for the terminal, the terminal for `procd` and `procd` for a launch only the client lets go on, and anything that ended the wait would bound it by the clock"
+red-by = ["QEMU hung", "the first program is yet to be launched"]
+
+[[case.mutate]]
+package = "drivers/svc-tty"
+file = "src/main.saw"
+old = "try self.proc.post(&body.bytes, n)"
+new = "try self.proc.send(&body.bytes, n)"
+
+[[case]]
+name = "ttyd_launch_mutant_watched"
+# The gate server refuses the open once it is forwarded there, so the
+# first program never prints the line the last step waits for.
+like = "ttyd_launch"
+red-by = [
+  "SOS procd: stopped: the first program /a/bin/ttyc: it cannot be opened",
+]
+
+[[case.dialogue]]
+after = "the first program is yet to be launched"
+type = "\u0003\u0003\u0003\u0003\u0003\u0003\u0003\u0003\u0003\u0003\u0003\u0003\u0003\u0003\u0003\u0003\u0003"
+
+[[case.dialogue]]
+after = "SOS ttyd: signal 2 not sent"
+type = "go\n"
+
+[[case.mutate]]
+package = "drivers/nsport"
+file = "src/port.saw"
+old = '''
+        self.unwatch(ob)
+        guard let request = self.take_request(ob) else { return Passed.Gone }
+'''
+new = "        guard let request = self.take_request(ob) else { return Passed.Gone }\n"
+
+[[case]]
+name = "ttyd_killed"
+# A reader is killed as the line its read waits for becomes readable
+# (`tests/ttyd-killer`), and the next reader gets the line. `_mutant_commit`
+# takes the line before the reply is known to have landed.
+arches = ["arm64"]
+image-file = { arm64 = "ttyd_killed_arm64.toml" }
+dialogue = [{ after = "SOS ttykill: ready", type = "kept\n" }]
+expect-out = [
+  "{banner}",
+  "SOS ttykill: ready",
+  "SOS ttykill: the reader is killed as its read can be answered",
+  "SOS ttykill: the line it did not get is still there",
+  "SOS ttykill: and the next reader gets it",
+  "root: killer ended status=65536",
+]
+expect-absent = ["FAILED"]
+
+[[case]]
+name = "ttyd_killed_mutant_commit"
+like = "ttyd_killed"
+red-by = ["SOS ttykill: the line it did not get is still there"]
+
+[[case.mutate]]
+package = "drivers/ttycore"
+file = "src/serve.saw"
+old = '''
+        if port.reply_landed(inc.ob, &Reply.data(&data, n)) {
+            tty.commit_read(n)
+        }
+'''
+new = '''
+        tty.commit_read(n)
+        port.reply(inc.ob, &Reply.data(&data, n))
+'''
+
+[[case]]
+name = "ttyd_attached"
+# Tmpfs, with a transfer running on the file, is sent a `Stat` that carries
+# the obligation of the client's own exchange, on a Waiter of the client's. It
+# answers that exchange `ENOMEM` (12) and serves the next `Stat`. ttyd is sent
+# such a `Read` on a description, where nothing forwards, so it is `EINVAL`
+# (22) before it is held, and `piped` holds the message and lets go of what it
+# carried (255, no answer): neither watches an obligation a client sent it.
+# arm64 alone, as `procd_first` is. `_mutant_fault` is a kernel that ends the
+# caller of the attach, and tmpfs with it. `_mutant_dropped` lets go of a
+# request it cannot watch and does not answer it, which leaves the client
+# waiting for as long as its own attachment stands. `_mutant_piped` has
+# `piped` hold the carried obligation in place of the message's own.
+arches = ["arm64"]
+image-file = { arm64 = "ttyd_attached_arm64.toml" }
+expect-out = [
+  "{banner}",
+  "ttyc: a Stat for tmpfs to hold, its obligation attached already, ends with 12\n",
+  "ttyc: tmpfs holds the next Stat, and answers it",
+  "ttyc: a Read for ttyd to hold, its obligation attached already, ends with 22\n",
+  "ttyc: ttyd answers the next request",
+  "ttyc: a Read for piped to hold ends with 0, and the exchange it carried with 255\n",
+  "ttyc: piped answers the next request",
+  "root: procd ended status=65536",
+]
+expect-absent = ["FAILED"]
+
+[[case]]
+name = "ttyd_attached_mutant_fault"
+like = "ttyd_attached"
+red-by = ["root: tmpfs ended status=131077"]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "        return op_status(SosStatus.AlreadyAttached)\n"
+new = "        fault_process(p, FaultReason.BadState)\n"
+
+[[case]]
+name = "ttyd_attached_mutant_dropped"
+like = "ttyd_attached"
+red-by = [
+  "ttyc: a Stat for tmpfs to hold, its obligation attached already, ends with 12",
+]
+
+[[case.mutate]]
+package = "drivers/nsport"
+file = "src/hosting.saw"
+old = "        port.reply(ob, &Reply.status(NsErr.ENOMEM))\n"
+new = "        port.release(ob)\n"
+
+[[case]]
+name = "ttyd_attached_mutant_piped"
+like = "ttyd_attached"
+red-by = [
+  "ttyc: a Read for piped to hold ends with 0, and the exchange it carried with 255",
+]
+
+[[case.mutate]]
+package = "drivers/svc-pipe"
+file = "src/main.saw"
+old = '''
+        let msg = move m
+        let len = msg.len
+'''
+new = '''
+        var msg = move m
+        var mine = move request
+        if let h = msg.handles[0].take() {
+            match h {
+                case Request(rq) -> { mine = move rq },
+                case _ -> {},
+            }
+        }
+        let len = msg.len
+'''
+
+[[case.mutate]]
+package = "drivers/svc-pipe"
+file = "src/main.saw"
+old = "        let at = self.port.put_request(move request)\n"
+new = "        let at = self.port.put_request(move mine)\n"
+
+[[case]]
+name = "ttyd_attached_forwarded"
+# The same with ttyd's `EINVAL` taken out, so that its `Read` is held and
+# cannot be watched: ttyd answers it `ENOMEM` and serves on.
+like = "ttyd_attached"
+expect-out = [
+  "{banner}",
+  "ttyc: a Stat for tmpfs to hold, its obligation attached already, ends with 12\n",
+  "ttyc: tmpfs holds the next Stat, and answers it",
+  "ttyc: a Read for ttyd to hold, its obligation attached already, ends with 12\n",
+  "ttyc: ttyd answers the next request",
+  "ttyc: a Read for piped to hold ends with 0, and the exchange it carried with 255\n",
+  "ttyc: piped answers the next request",
+  "root: procd ended status=65536",
+]
+
+[[case.mutate]]
+package = "drivers/nscore"
+file = "src/serve.saw"
+old = "case Desc(_) -> { return NsErr.EINVAL },"
+new = "case Desc(_) -> {},"

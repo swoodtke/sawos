@@ -1,0 +1,387 @@
+# What `procd` keeps of its clients ends with them, and what they are owed
+# comes. The scenarios are of `tests/procd-parent`, in the `procd_spawn`
+# image, but for those with an image of their own. `procd_stop_post` and
+# `procd_stop_room`, builds where a post of a signal and an `Add` of a pipe's
+# room answer `QuotaExceeded`, which the budget does not allow, are with the
+# limits.
+format = 1
+
+[[case]]
+name = "procd_fair"
+# No source of work starves another. `procd`'s first program, pid 1, hangs.
+# The client stages a SIGKILL to pid 1 and questions about it behind it, all
+# before `procd` runs, on the core they share. `procd` is the init, so it
+# stops when it has read pid 1's end. The Waiter delivers that end after at
+# most one of the questions, so `procd` stops with questions unanswered; one
+# that served the connection until it is empty would answer them all.
+#
+# The image gives `procd` no `procdlog`, and the case holds its ELF to have no
+# `report_end`, the function of the per-death line.
+arches = ["arm64"]
+image-file = { arm64 = "procd_fair_arm64.toml" }
+expect-out = [
+  "{banner}",
+  "SOS procd: first program /bin/child: pid 1",
+  "SOS procdfair: procd stopped with questions staged",
+  "root: client ended status=65536",
+]
+expect-absent = ["FAILED"]
+expect-tail = "root: client ended status=65536"
+process-symbols-absent = [["procd", "report_end"]]
+
+[[case]]
+name = "procd_fair_mutant_turns"
+# A kernel whose Waiter leaves what is still ready where it was, so the
+# connection is served until it is empty.
+#
+# The slip that takes the turns out of the Waiter's ready list: an attachment
+# still ready after its delivery stays at the front of it.
+like = "procd_fair"
+red-by = ["FAILED: procd answered every staged question"]
+
+[[case.mutate]]
+file = "waitables.saw"
+old = '''
+    drop_turn(a)
+    if waitable_ready(kind, target) {
+'''
+new = '''
+    if waitable_ready(kind, target) {
+        return
+    }
+    drop_turn(a)
+    if waitable_ready(kind, target) {
+'''
+
+[[case]]
+name = "procd_first"
+# The stock root launches `procd`, which launches its build input's first
+# program as pid 1, opening it and asking its `Image` through its own
+# `namespaced` inlet. The program checks that it is pid 1 with no parent and
+# was given its environment, spawns a child of its own (so it has the spawn
+# right), reads its end and exits with what it found; `procd` ends with pid
+# 1's status and root stops the machine.
+#
+# The image has no `/dev`, so the program starts with no fds and `procd` says
+# why.
+arches = ["arm64"]
+image-file = { arm64 = "procd_first_arm64.toml" }
+expect-out = [
+  "{banner}",
+  "SOS procd: first program /bin/child: no terminal: open answered 2",
+  "SOS procd: first program /bin/child: pid 1",
+  "SOS procd: ended status=1536 spawns=0 handles=0 records=0",
+  "SOS procd: ended status=0 spawns=0 handles=0 records=0",
+  "root: procd ended status=65536",
+]
+expect-absent = ["stopped"]
+expect-tail = "root: procd ended status=65536"
+
+[[case]]
+name = "procd_first_mutant_env"
+# The program is launched without its environment.
+like = "procd_first"
+red-by = ["ended status=768"]
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "    let env = envs(run)\n"
+new = "    let env = Vector<String>()\n"
+
+[[case]]
+name = "procd_first_mutant_right"
+# A child of a connection no process owns starts without the spawn right.
+like = "procd_first"
+red-by = ["ended status=1024"]
+
+[[case.mutate]]
+package = "drivers/procserve"
+file = "src/core.saw"
+old = "let may_spawn = self.conn_may_spawn(c) &&"
+new = "let may_spawn = false &&"
+
+[[case]]
+name = "procd_first_mutant_silent"
+# A terminal that does not open is not said.
+like = "procd_first"
+red-by = ["no terminal: open answered 2"]
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "        print(\"SOS procd: first program {}: no terminal: open answered {}\", path, status)\n"
+new = "        let _ = status\n"
+
+[[case]]
+name = "procd_log_quiet_red"
+# The same hold over an image that does give `procdlog`, which must refuse by
+# the symbol.
+arches = ["arm64"]
+image-file = { arm64 = "procd_spawn_arm64.toml" }
+process-symbols-absent = [["procd", "report_end"]]
+expect-build-error = "symbols containing 'report_end'"
+expect-clean-exit = false
+
+[[case]]
+name = "procd_letgo"
+# A third process holds the claim of a `Wait`, and one SIGKILL ends it and the
+# child waited for, both in one turn of `procd`'s loop, so a wait delivers a
+# claim let go while the child's death is unread. `procd` serves on, and the
+# next `Wait` answers the child.
+like = "procd_wait"
+expect-out = [
+  "{banner}",
+  "SOS procdclient: fd1: driver: scenario letgo",
+  "SOS procdclient: fd1: child: kept",
+  "SOS procdclient: fd1: parent: one SIGKILL ends the claim's keeper and the child",
+  "SOS procdclient: fd1: parent: a Wait let go as the child ended left its end to the next Wait",
+  "SOS procdclient: fd1: parent: the keeper is reaped",
+  "SOS procdclient: fd1: driver: letgo ended with status 0",
+  "root: client ended status=65536",
+]
+expect-absent = ["FAILED", "stopped"]
+
+[[case]]
+name = "procd_letgo_mutant_unread"
+# A claim's delivery is not acted on, so its wait is answered by the child's
+# end, and the key it is then taken off under is gone.
+like = "procd_letgo"
+red-by = ["SOS: process fault: object in the wrong state"]
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "            s.claim_gone((key - KEY_CLAIM) as Int)\n"
+new = "            let _ = key\n"
+
+[[case]]
+name = "procd_unheard"
+# As `procd_letgo` with the child the older, so that the SIGKILL ends it
+# first. Its death is delivered first, and `procd` answers the `Wait` with the
+# child before it hears that the claim is let go. The reply does not land, and
+# the next `Wait` answers the child.
+like = "procd_wait"
+expect-out = [
+  "{banner}",
+  "SOS procdclient: fd1: driver: scenario unheard",
+  "SOS procdclient: fd1: child: kept",
+  "SOS procdclient: fd1: parent: one SIGKILL ends the child and then the claim's keeper",
+  "SOS procdclient: fd1: parent: a status answered to a claim let go is the next Wait's",
+  "SOS procdclient: fd1: parent: the keeper is reaped",
+  "SOS procdclient: fd1: driver: unheard ended with status 0",
+  "root: client ended status=65536",
+]
+expect-absent = ["FAILED", "stopped"]
+
+[[case]]
+name = "procd_unheard_mutant_unasked"
+# A reply that did not land is taken for one that did.
+like = "procd_unheard"
+red-by = ["a status answered to a claim let go is the next Wait's"]
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "            case Err(_) -> false,\n"
+new = "            case Err(_) -> true,\n"
+
+[[case]]
+name = "procd_orphanwait"
+# A process ends with a `Wait` held whose claim another process has: the
+# obligation goes with the process, so the claim is told and does not wait for
+# ever.
+like = "procd_wait"
+expect-out = [
+  "{banner}",
+  "SOS procdclient: fd1: driver: scenario orphanwait",
+  "SOS procdclient: fd1: parent: the child that posted the Wait ended",
+  "SOS procdclient: fd1: parent: a Wait whose process has ended is dropped, and its claim says so",
+  "SOS procdclient: fd1: parent: the child it waited for is killed",
+  "SOS procdclient: fd1: driver: orphanwait ended with status 0",
+  "root: client ended status=65536",
+]
+expect-absent = ["FAILED", "stopped"]
+
+[[case]]
+name = "procd_orphanwait_mutant_kept"
+# A connection's requests outlive it.
+like = "procd_orphanwait"
+red-by = ["SOS: deadlock"]
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "            if self.requests[t].is_some() && self.ticket_conns[t] == conn { self.drop_request(t) }\n"
+new = ""
+
+[[case]]
+name = "procd_ring"
+# A process is sent more signals than its pipe holds before it takes any; it
+# takes each once, and one of them again when it is sent again.
+like = "procd_wait"
+expect-out = [
+  "{banner}",
+  "SOS procdclient: fd1: driver: scenario ring",
+  "SOS procdclient: fd1: parent: every signal of the flood is answered Ok",
+  "SOS procdclient: fd1: child: took every signal of the flood",
+  "SOS procdclient: fd1: parent: the last signal is sent again",
+  "SOS procdclient: fd1: child: took the last signal again",
+  "SOS procdclient: fd1: parent: the child took it again and ended",
+  "SOS procdclient: fd1: driver: ring ended with status 0",
+  "root: client ended status=65536",
+]
+expect-absent = ["FAILED", "stopped"]
+
+[[case]]
+name = "procd_ring_mutant_unwatched"
+# The host does not watch a full ring.
+#
+# A watch that is ready each time it is made keeps the loop from ever waiting,
+# so its deliveries are counted and a line ends the run.
+like = "procd_ring"
+red-by = ["taken never came"]
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = '''
+        self.kids[idx].room_watched = true
+    }
+'''
+new = '''
+        self.kids[idx].room_watched = true
+        self.unwatch_room(idx)
+    }
+'''
+
+[[case]]
+name = "procd_ring_mutant_unread"
+# The loop does not act on the room.
+like = "procd_ring"
+red-by = ["taken never came"]
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "            s.room((key - KEY_ROOM) as Int)\n"
+new = "            let _ = key\n"
+
+[[case]]
+name = "procd_ring_mutant_delivered"
+# The delivery of room is not recorded, so its key is taken off once more
+# after the attachment ended.
+like = "procd_ring"
+red-by = ["SOS: process fault: object in the wrong state"]
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "            if slot < self.kids.len() { self.kids[slot].room_watched = false }\n"
+new = "            let _ = slot\n"
+
+[[case]]
+name = "procd_ringexec"
+# An exec begun with the ring full has its fence once there is room, and the
+# new image, whose own ring the held signals fill, takes them to the last.
+like = "procd_wait"
+expect-out = [
+  "{banner}",
+  "SOS procdclient: fd1: driver: scenario ringexec",
+  "SOS procdclient: fd1: parent: every signal of the flood is answered Ok",
+  "SOS procdclient: fd1: child: the fence came behind the signals a full ring held",
+  "SOS procdclient: fd1: child: execdrain took the last signal held across the exec",
+  "SOS procdclient: fd1: parent: the exec with a full ring ended, and the new image took the rest",
+  "SOS procdclient: fd1: driver: ringexec ended with status 0",
+  "root: client ended status=65536",
+]
+expect-absent = ["FAILED", "stopped"]
+
+[[case]]
+name = "procd_ringexec_mutant_unwatched"
+# As the first, for the fence.
+like = "procd_ringexec"
+red-by = ["FAILED: child: the fence never came after the ring's signals"]
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = '''
+        self.kids[idx].room_watched = true
+    }
+'''
+new = '''
+        self.kids[idx].room_watched = true
+        self.unwatch_room(idx)
+    }
+'''
+
+[[case]]
+name = "procd_ringkill"
+# Two processes whose rings are full, each watched for room, end in one turn
+# of the loop.
+like = "procd_wait"
+expect-out = [
+  "{banner}",
+  "SOS procdclient: fd1: driver: scenario ringkill",
+  "SOS procdclient: fd1: parent: every signal of both floods is answered Ok",
+  "SOS procdclient: fd1: parent: one SIGKILL ends two children whose rings are full",
+  "SOS procdclient: fd1: parent: both are reaped",
+  "SOS procdclient: fd1: driver: ringkill ended with status 0",
+  "root: client ended status=65536",
+]
+expect-absent = ["FAILED", "stopped"]
+
+[[case]]
+name = "procd_ringclosed"
+# A process lets its signal pipe go and is sent signals: a pipe nobody takes
+# from is not watched, since its level is ready for ever.
+like = "procd_wait"
+expect-out = [
+  "{banner}",
+  "SOS procdclient: fd1: driver: scenario ringclosed",
+  "SOS procdclient: fd1: parent: signals to a child that let its pipe go are answered Ok",
+  "SOS procdclient: fd1: parent: and procd serves on",
+  "SOS procdclient: fd1: parent: the child that let its pipe go is reaped",
+  "SOS procdclient: fd1: driver: ringclosed ended with status 0",
+  "root: client ended status=65536",
+]
+expect-absent = ["FAILED", "stopped"]
+
+[[case]]
+name = "procd_ringclosed_mutant_kept"
+# `procd_ringclosed_mutant_kept` and `procd_stop_post_mutant_unsaid`: the
+# inlet of a pipe nobody takes from is kept, and the post's refusal is not
+# recorded. Either way the watch for room is ready each time it is made, which
+# a count of its deliveries turns into a line.
+like = "procd_ringclosed"
+red-by = ["SOS procd: room is delivered without end"]
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "if error == SosStatus.PeerClosed {"
+new = "if false {"
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "static EXIT_FAILED: UInt = 1\n"
+new = '''
+static EXIT_FAILED: UInt = 1
+static ROOMS: Atomic<Int>
+static ROOMS_MAX: Int = 100000
+'''
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "            s.room((key - KEY_ROOM) as Int)\n"
+new = '''
+            s.room((key - KEY_ROOM) as Int)
+            ROOMS.store(ROOMS.load() + 1)
+            if ROOMS.load() > ROOMS_MAX {
+                print("SOS procd: room is delivered without end")
+                return EXIT_FAILED
+            }
+'''

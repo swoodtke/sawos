@@ -1,0 +1,292 @@
+format = 1
+
+[[case]]
+name = "fp_planted"
+# A kernel with an FP, DFP or PIE instruction outside the FP state's
+# save and load, in `ktest_fp_planted`, which `kmain` calls: the
+# disassembly of the linked image finds it
+# (`_check_s3_kernel_fp_free`), and the build is refused. One kernel
+# per kind: an FP move (`fp_planted.S`), an FP-option op (`add.s`),
+# a write of FCR (`wur.fcr`), a PIE op (`ee.zero.q`), and an FP move
+# in code with no symbol size.
+src = "tests/xtensa/fp_planted.saw"
+asm = "fp_planted.S"
+expect-build-error = "the kernel executes FP instructions outside sos_fp_save, sos_fp_load, or code the check cannot read:\n  in ktest_fp_planted: an FP, DFP or PIE instruction:"
+expect-out = []
+expect-clean-exit = false
+
+[[case]]
+name = "fp_planted_add_s"
+src = "tests/xtensa/fp_planted.saw"
+asm = "fp_planted_add_s.S"
+expect-build-error = "the kernel executes FP instructions outside sos_fp_save, sos_fp_load, or code the check cannot read:\n  in ktest_fp_planted: an FP, DFP or PIE instruction:"
+expect-out = []
+expect-clean-exit = false
+
+[[case]]
+name = "fp_planted_wur_fcr"
+src = "tests/xtensa/fp_planted.saw"
+asm = "fp_planted_wur_fcr.S"
+expect-build-error = "the kernel executes FP instructions outside sos_fp_save, sos_fp_load, or code the check cannot read:\n  in ktest_fp_planted: an FP, DFP or PIE instruction:"
+expect-out = []
+expect-clean-exit = false
+
+[[case]]
+name = "fp_planted_pie"
+src = "tests/xtensa/fp_planted.saw"
+asm = "fp_planted_pie.S"
+expect-build-error = "the kernel executes FP instructions outside sos_fp_save, sos_fp_load, or code the check cannot read:\n  in ktest_fp_planted: an FP, DFP or PIE instruction:"
+expect-out = []
+expect-clean-exit = false
+
+[[case]]
+name = "fp_planted_unsized"
+src = "tests/xtensa/fp_planted.saw"
+asm = "fp_planted_unsized.S"
+expect-build-error = "the kernel executes FP instructions outside sos_fp_save, sos_fp_load, or code the check cannot read:\n  in ktest_fp_planted: an FP, DFP or PIE instruction:"
+expect-out = []
+expect-clean-exit = false
+
+[[case]]
+name = "fp_owner"
+# The coprocessor-disabled trap against the record of whose area
+# the FPU holds, driven through `hal.fp_trap` with two contexts and
+# no process (`fp_owner.saw`): two first uses, then the trap from
+# the thread whose area the FPU holds, which is claimed with
+# nothing loaded, then another cause, which is not claimed, then
+# the trap from an active thread whose area it does not hold,
+# which stops the machine as a kernel bug.
+boards = ["esp32s3", "esp32"]
+src = "tests/xtensa/fp_owner.saw"
+expect-out = [
+  "{rom}",
+  '''
+SOS fpowner: A's first use: claimed
+SOS fpowner: B's first use: claimed
+SOS fpowner: B again, the FPU holding B's state: claimed
+SOS fpowner: B with another cause: not claimed
+{hal} kernel bug: coprocessor 0 disabled for an active thread whose state the FPU does not hold, pc=0x00000000
+''',
+  "{hal} halt fail code=0x00000006",
+]
+expect-tail = "{hal} halt fail code=0x00000006"
+expect-clean-exit = false
+expect-status = 6
+
+[[case]]
+name = "s3_fp_threads"
+# FP state is per thread (ABI.md §7c). Two workers of one
+# process fill f0..f15, FCR and FSR with their own patterns
+# and yield to each other three times each, counting the
+# registers that stop matching; the initial thread uses none of
+# it. The kernel's `SOS: fp first use` line is the observable for
+# the first-use trap, and the expectations are adjacent runs so
+# an extra trap anywhere in them breaks the match, as
+# `fp_threads` reads them on arm64. With no save at a switch, B's
+# fill overwrites A's registers and A reports every one wrong.
+boards = ["esp32s3", "esp32s3-r8"]
+root-pkg = "tests/xtensa-fp-threads"
+expect-out = [
+  "{banner}",
+  "SOS fp: initial begin\nSOS fp: initial created\n",
+  '''
+SOS fp: A begin
+SOS: fp first use
+SOS fp: A filled
+''',
+  '''
+SOS fp: B begin
+SOS: fp first use
+SOS fp: B filled
+SOS fp: A bad=0
+''',
+  "SOS fp: B bad=0\n",
+  "SOS fp: joined a=0 b=0\nSOS fp: initial done\n",
+]
+
+[[case]]
+name = "s3_fp_leak"
+# A first FP use never sees another process's state. Root fills
+# every FP register and parks on its child; the child's first FP
+# instruction begins its read of them all, and it exits with the
+# number that were not zero. The FPU still holds root's pattern
+# when the child starts, so a first use that did not load the
+# child's own zeroed state would report every register.
+# `status=65536` is `Exited`(1) << 16 | 0.
+boards = ["esp32s3", "esp32s3-r8"]
+root-pkg = "tests/xtensa-fp-leak"
+children = ["tests/xtensa-child-fp-leak"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS: fp first use\nSOS fpleak: filled\n",
+  "SOS fpleak: started\n",
+  '''
+SOS fpleak child: begin
+SOS: fp first use
+SOS fpleak child: nonzero=0
+''',
+  "SOS fpleak: woke key=44 status=65536\n",
+  "SOS fpleak: done\n",
+]
+
+[[case]]
+name = "s3_fp_inactive"
+# A thread that has not used the FPU costs no save. Worker C
+# yields to worker A three times while the FPU holds A's
+# pattern, then makes its first FP use and counts the registers
+# that are not zero. Only a save of C's could write A's values
+# into C's area, so a kernel that saved every outgoing thread
+# would have C's first use load them, and `nonzero` would count
+# every register. One run of lines: neither of C's turns takes a
+# trap, and A's checks between them find its pattern.
+boards = ["esp32s3", "esp32s3-r8"]
+root-pkg = "tests/xtensa-fp-inactive"
+expect-out = [
+  "{banner}",
+  '''
+SOS fpinactive: A begin
+SOS: fp first use
+SOS fpinactive: A filled
+SOS fpinactive: C begin
+SOS fpinactive: A bad=0
+SOS: fp first use
+SOS fpinactive: C nonzero=0
+''',
+  "SOS fpinactive: joined a=0 c=0\n",
+]
+
+[[case]]
+name = "s3_fp_idle_teardown"
+# The outgoing thread's FP state is saved before the idle wait,
+# as `fp_idle_teardown` holds it on arm64. A child's second
+# thread fills the FP registers, takes the memory its first
+# thread's wait record lies in out of the child, arms a Timer and
+# parks, the last thread to block: the kernel idles with it
+# outgoing, and the fire ends the child during the idle wait. That
+# half is a liveness check (`tests/xtensa-fp-idle` says why).
+# Root then runs a thread of its own whose first FP use must see
+# zeros, and which fills its own pattern and parks on a Timer,
+# the last thread to block, and finds its pattern when the fire
+# brings it back: a kernel that skipped the save when the switch
+# idles would load the thread's area, never written, and `bad`
+# would count every register.
+boards = ["esp32s3", "esp32s3-r8"]
+root-pkg = "tests/xtensa-fp-idle"
+children = ["tests/xtensa-child-fp-idle"]
+pool = true
+limits = { slabs = { mappings = 16 }, root-handles = 64 }
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS fpidle: the child ended with BadBuffer\n",
+  '''
+SOS: fp first use
+SOS fpidle: new thread nonzero=0
+SOS fpidle: new thread bad=0
+''',
+  "SOS fpidle: done\n",
+]
+
+[[case]]
+name = "s3_fp_cpenable_cleared"
+# A thread already using the FPU that clears CPENABLE itself, which
+# the Flat tier cannot deny, runs on with its own values: with no
+# switch before its next FP instruction, which takes the
+# coprocessor-disabled trap and is given the coprocessor again
+# with nothing loaded (the kernel's `SOS: fp first use` line is
+# printed for every FP trap it claims), and with a yield to a
+# helper thread between, whose switch away saves the state with
+# CPENABLE clear and whose switch back loads it, so no trap. A
+# kernel that loaded at the first would hand the thread its area,
+# never saved, and `bad` would count every register; a save that
+# trusted CPENABLE would fault in the kernel at the yield.
+boards = ["esp32s3", "esp32s3-r8"]
+root-pkg = "tests/xtensa-fp-cleared"
+expect-out = [
+  "{banner}",
+  '''
+SOS: fp first use
+SOS fpcleared: filled
+SOS: fp first use
+SOS fpcleared: cleared, no switch, bad=0
+SOS fpcleared: cleared, a switch, bad=0
+''',
+  "SOS fpcleared: done\n",
+]
+
+[[case]]
+name = "s3_fp_reuse"
+# A thread slot whose last thread used the FPU comes back with
+# its FP area zeroed. T1 fills the FP registers and exits, its
+# state saved into its slot's area; T2 takes the slot and its
+# first use must count no register nonzero. A `frame_init` that
+# stopped short of the area would leave T1's state there, and its
+# active word: T2 would take no first-use trap and read T1's.
+boards = ["esp32s3", "esp32s3-r8"]
+root-pkg = "tests/xtensa-fp-reuse"
+expect-out = [
+  "{banner}",
+  '''
+SOS: fp first use
+SOS fpreuse: T1 filled
+SOS: fp first use
+SOS fpreuse: T2 nonzero=0
+''',
+  "SOS fpreuse: joined t2=0\n",
+]
+
+[[case]]
+name = "s3_xregs_clean"
+# BR, MAC16's ACCLO, ACCHI and M0..M3, and MISC0..MISC3 travel
+# in the trap frame (ABI.md §7c), so a new thread finds them zero
+# although the thread before it filled them, as
+# `register_file_clean` holds the address registers to it. A
+# resume that did not load them would leave the new thread the
+# filler's values.
+boards = ["esp32s3", "esp32s3-r8"]
+root-pkg = "tests/xtensa-xregs-clean"
+expect-out = [
+  "{banner}",
+  "SOS xregsclean: C nonzero=0\nSOS xregsclean: initial bad=0\n",
+]
+
+[[case]]
+name = "s3_xregs_hold"
+# And each thread keeps its own across switches: two workers fill
+# the eleven registers with their own patterns and yield to each
+# other three times each, checking after every turn. A trap entry
+# that did not save them would resume each worker with what its
+# frame held before.
+boards = ["esp32s3", "esp32s3-r8"]
+root-pkg = "tests/xtensa-xregs-hold"
+expect-out = [
+  "{banner}",
+  '''
+SOS xregshold: A filled
+SOS xregshold: B filled
+SOS xregshold: A bad=0
+SOS xregshold: B bad=0
+''',
+  "SOS xregshold: joined a=0 b=0\n",
+]
+
+[[case]]
+name = "register_file_clean"
+# A thread's first instructions find every physical register
+# zero but its stack pointer, its argument in a2 and a6, and a
+# windowed entry's return address in a4, although the thread
+# that ran just before filled all 64 with a pattern.
+boards = ["esp32s3", "esp32s3-r8"]
+root-pkg = "tests/xtensa-windowed-regs"
+expect-out = [
+  "{banner}",
+  "SOS regs: a thread fills all 64 registers, then starts the probe",
+  { lines = '''
+SOS regs: ar[1]=stack top
+SOS regs: ar[2]=0x5eed0001
+SOS regs: ar[4]=0x7ffffffc
+SOS regs: ar[6]=0x5eed0001
+''' },
+  "SOS regs: 4 nonzero, 0 unexpected",
+]

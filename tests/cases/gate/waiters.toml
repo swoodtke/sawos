@@ -1,0 +1,575 @@
+# Event consume: a wait delivery takes the Event's word. Two packages, split
+# by door: one where every wait finds something already ready (the waiting
+# thread reads its own record), and one where both takes are real wakes (a
+# signalling thread writes into a parked thread's frame). Each path needs its
+# own case.
+#
+# With no line bound, "nothing runnable" is still a deadlock, and it stops the
+# machine.
+#
+# Events are givable and shared: given, carried in a message, handed back by a
+# refused give, and outliving their owner. `child-event` plays the peer and
+# the owner.
+format = 1
+
+[[case]]
+name = "event_basics"
+# The Event and Waiter objects.
+#
+# Three claims. What an Event accumulates and what a Waiter reports is one
+# question, and whether a wait parks is another; testing them together
+# would let a scheduling bug hide behind an accumulation bug and the other
+# way round.
+#
+# Level-triggered attach (§2.2), OR and saturating-sum accumulation
+# (§2.4), and the key identifying which of several attachments became
+# ready. One thread, no timer: every wait here answers immediately, and
+# a wait that did not would park the only thread in the system, which
+# the kernel reports as the deadlock it is, so a regression fails in
+# microseconds rather than at the timeout.
+root-pkg = "tests/event-basics"
+expect-out = [
+  "{banner}",
+  # The signal came before the wait and was not lost.
+  # `at-wait` is read out of the record the kernel copied
+  # into the process's memory, and it is the accumulated
+  # word rather than a readiness flag: 4, then 8, then
+  # 1|2|1, then a count of five.
+  #
+  # `after` is the `receive` that follows each wait, and
+  # it reads zero every time: the delivery took the word.
+  # The `detached` line below is the same call answering
+  # a real number when no wait took it first, which says
+  # these zeroes are a take rather than a broken drain.
+  "SOS events: signal-then-wait key=11 at-wait=4 after=0",
+  # A second attachment on the same Waiter, told apart by
+  # its key alone.
+  "SOS events: second key=22 at-wait=8 after=0",
+  # 1 | 2 | 1 is 3, which is what a flag set answers and a
+  # counter does not.
+  "SOS events: or key=11 at-wait=3 after=0",
+  # Removed from the wait set, still an Event.
+  "SOS events: detached word=8",
+  # Five signals of one, counted; then two of the largest
+  # word there is, which saturate instead of wrapping back
+  # through zero, the value that means "not ready".
+  "SOS events: counting key=33 at-wait=5 after=0 saturated=1",
+  "SOS events: done",
+  # Teardown reports the event and waiter counts: three
+  # events and one waiter, beside eight handles and one
+  # thread. Teardown handle counts include the Process
+  # handle that `process_self()` mints, in cases that call
+  # it.
+  "SOS: process teardown handles={eight} threads={one} events={three} waiters={one}",
+]
+
+[[case]]
+name = "event_wake"
+# The park and the wake, read from the order: the middle line is
+# written by a thread that could only have run because the first one
+# blocked, since this kernel arms no timer and `start` does not switch.
+# The line after it carries the record back into the woken thread's own
+# stack buffer, written by the signalling thread through the copy-out
+# funnel: the block-on-wait substrate answering a syscall it did not
+# answer when the call was made.
+root-pkg = "tests/event-wake"
+expect-out = [
+  "{banner}",
+  "SOS wake: worker started, parking",
+  "SOS wake: worker signalling",
+  # One plus four is five, and that arithmetic is the
+  # third claim. The worker signals five times; the first
+  # wakes the parked thread and the delivery takes that 1,
+  # so the other four accumulate from zero and the
+  # `receive` after the wake reads 4. Nothing lost,
+  # nothing counted twice.
+  "SOS wake: woke key=77 at-wait=1 after=4",
+  "SOS wake: joined worker=99",
+]
+
+[[case]]
+name = "event_dupkey"
+# Keys are unique per Waiter. Two Events, one key, and the second
+# `add` terminates the process: the invariant that `remove(key)` and
+# the wait record both rest on.
+#
+# A root server rather than a payload, and the only fault case in this
+# group that can be one: the typed layer makes the others unspellable
+# (no handle you were not given, no buffer you name), while a duplicate
+# key is two real Events and two of the caller's own words, which no
+# type can catch. So the check is the kernel's, and the test lives
+# where a real process would hit it.
+#
+# A Waiter fault a Saw process can reach (a duplicate attachment key), so it
+# is written as a real process rather than a payload.
+root-pkg = "tests/event-dupkey"
+expect-out = [
+  "{banner}",
+  "SOS dupkey: first attach ok",
+  "SOS: process fault: an attachment already uses that key",
+  # Seven handles: the three it was given, the Process
+  # handle `process_self()` minted, a waiter and two
+  # events. Both events and the waiter still go back to
+  # their slabs.
+  "SOS: process teardown handles={seven} threads={one} events={two} waiters={one}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "wait_deadlock"
+# Nothing runnable, and nothing that could ever make something runnable.
+# With a bound IRQ line the kernel idles instead of reporting, so the
+# branch with no line bound is pinned here, beside the echo case that
+# proves the other. Without it, widening the idle rule could quietly
+# swallow a real deadlock and turn every such bug into a harness
+# timeout.
+#
+# It also protects an assumption `event_basics` relies on: a wait there
+# that stopped answering immediately would park the only thread in the
+# system, and this is the report that makes that fail in microseconds
+# rather than at the timeout.
+#
+# The report names no process and the machine stops with its own exit
+# status: a deadlock ends nothing.
+root-pkg = "tests/wait-deadlock"
+expect-out = [
+  "{banner}",
+  "SOS deadlock: waiting for a signal nobody sends",
+  "SOS: deadlock: every thread is blocked and nothing can wake one",
+]
+expect-clean-exit = false
+expect-status = 7
+
+[[case]]
+name = "wait_deadlock_tick"
+# `wait_deadlock` with the scheduler tick armed. The tick is not a wake
+# source, so the state is still a deadlock with the tick running: the
+# same report and the same exit status. A kernel that counted the tick
+# as a wake source would idle here until the harness timeout.
+root-pkg = "tests/wait-deadlock"
+tick = true
+expect-out = [
+  "{banner}",
+  "SOS deadlock: waiting for a signal nobody sends",
+  "SOS: deadlock: every thread is blocked and nothing can wake one",
+]
+expect-clean-exit = false
+expect-status = 7
+
+[[case]]
+name = "deadlock_after_death"
+# A deadlock found after a process's death. Root attaches an Event
+# nobody signals to a Waiter, starts `child-bye` and waits on the
+# Waiter, not on the child, with no Timer armed and no line bound. The
+# child runs and exits, its process is torn down, and with no thread
+# current and none runnable the kernel stops at the deadlock from the
+# path that resumes after a death. Root's one line precedes the start,
+# so the order below is fixed.
+#
+# A deadlock found after a process's death: root waits on an Event nobody
+# signals while `child-bye` exits.
+root-pkg = "tests/deadlock-after-death"
+children = ["tests/child-bye"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS deadafter: waiting, nothing signals",
+  "SOS bye: exiting",
+  "SOS: process exit: code={five} process={one}",
+  "SOS: process teardown handles={two} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={one}",
+  "SOS: deadlock: every thread is blocked and nothing can wake one",
+]
+expect-clean-exit = false
+expect-status = 7
+
+[[case]]
+name = "deadlock_after_death_tick"
+# `deadlock_after_death` with the tick armed. Root can now be preempted
+# between starting the child and waiting, so the child may exit while
+# root is still runnable, and the deadlock is then found when root
+# blocks rather than after the death. Either path may find the deadlock
+# in principle and nothing here asserts which one did; the transcript
+# is the same either way. `wait_deadlock_tick` is the case that
+# reaches `pick_next`'s arm under the tick.
+root-pkg = "tests/deadlock-after-death"
+children = ["tests/child-bye"]
+tick = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS deadafter: waiting, nothing signals",
+  "SOS bye: exiting",
+  "SOS: process exit: code={five} process={one}",
+  "SOS: process teardown handles={two} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={one}",
+  "SOS: deadlock: every thread is blocked and nothing can wake one",
+]
+expect-clean-exit = false
+expect-status = 7
+
+[[case]]
+name = "deadlock_from_idle"
+# A deadlock that arises while the kernel idles. Root waits on a Waiter
+# holding an Event nobody signals, with a one-shot Timer armed that no
+# Waiter holds. The armed Timer is a wake source, so the kernel idles;
+# the Timer fires, disarms itself and wakes nobody, and nothing can wake
+# a thread any more. The idle asks again after the delivery and stops
+# the machine. A kernel that decided once, before idling, would sleep
+# until the harness timeout. The delay is short and only the arrival of
+# the report is asserted, never how long it took.
+#
+# A deadlock that arises while the kernel idles: the last wake source, a
+# one-shot Timer nobody holds, runs down without waking anybody.
+root-pkg = "tests/deadlock-from-idle"
+expect-out = [
+  "{banner}",
+  "SOS idledead: waiting while a timer nobody holds runs down",
+  "SOS: deadlock: every thread is blocked and nothing can wake one",
+]
+expect-clean-exit = false
+expect-status = 7
+
+[[case]]
+name = "deadlock_from_idle_tick"
+# `deadlock_from_idle` with the tick armed: the tick is not a wake
+# source, so the ticks taken while idling change nothing and the same
+# report and status arrive.
+root-pkg = "tests/deadlock-from-idle"
+tick = true
+expect-out = [
+  "{banner}",
+  "SOS idledead: waiting while a timer nobody holds runs down",
+  "SOS: deadlock: every thread is blocked and nothing can wake one",
+]
+expect-clean-exit = false
+expect-status = 7
+
+[[case]]
+name = "event_consume"
+# Event consume: a wait delivery takes an Event's word.
+#
+# The cases split by door, and the split is not cosmetic: the delivery
+# runs a different path in each. A wait that finds something already ready
+# has the waiting thread read its own record, while a wake has the
+# signalling thread write into a parked thread's frame.
+# `deliver_attachment` is one funnel so those cannot diverge, and a case
+# per path is what that claim costs.
+#
+# The poll door, with nothing parking anywhere. A regression that
+# parked would park the only thread in the system and be reported as
+# the deadlock it is, in microseconds rather than at the timeout.
+root-pkg = "tests/event-consume"
+expect-out = [
+  "{banner}",
+  # Two signals, one record: 1 and 2 land with nobody
+  # waiting, and the wait carries the merged word. Per
+  # signal it would read 1.
+  "SOS consume: or key=11 at-wait=3 after=0",
+  # A signal after the take carries only the new bits: 8,
+  # not 1|2|8. This is the number that separates a take
+  # from a copy.
+  "SOS consume: newbits key=11 at-wait=8 after=0",
+  # The same in the counting mode, so the take cannot be a
+  # per-mode accident: three signals of one, one record of
+  # three, and the count restarts from zero.
+  "SOS consume: sum key=22 at-wait=3 after=0",
+  "SOS consume: done",
+  # Seven handles: the three it was given, the Process
+  # handle `process_self()` minted, a waiter and two
+  # events; one thread, and both events back on the slab.
+  "SOS: process teardown handles={seven} threads={one} events={two} waiters={one}",
+]
+
+[[case]]
+name = "event_consume_wake"
+# The wake door. Two threads, two parks, and the order is forced rather
+# than raced: this image's kernel arms no tick and a wake only makes a
+# thread runnable, so each thread runs until it blocks or exits.
+root-pkg = "tests/event-consume-wake"
+expect-out = [
+  "{banner}",
+  "SOS consumewake: initial parking",
+  # The worker could only have run because the initial
+  # thread parked.
+  "SOS consumewake: worker signalling",
+  # `after=0`: the `receive` following the wake finds
+  # nothing.
+  "SOS consumewake: woke first key=41 at-wait=5 after=0",
+  # Reached only because the second wait genuinely parked,
+  # which it can only do if the first wake emptied the
+  # event.
+  "SOS consumewake: worker second signal",
+  # Only the new bits: 2, not 5|2 = 7.
+  "SOS consumewake: woke second key=41 at-wait=2",
+  "SOS consumewake: joined worker=99",
+  # Both waiters and both events go back to their slabs.
+  "events={two} waiters={two}",
+]
+
+[[case]]
+name = "waiter_revoked"
+# Waiter revocation.
+#
+# Nothing parked can be silently doomed (the peer-gone doctrine).
+# Releasing the last handle to a Waiter a sibling thread is parked on
+# wakes that thread with a status that names what happened, rather than
+# leaving it Blocked forever.
+#
+# Three claims in one ordered transcript, and the order carries two of
+# them. Nothing in this image can move the processor except a thread
+# giving it up (this image asks for no tick, and `start` only makes a
+# thread runnable), so:
+#
+#   both `parking` lines      the two threads really are on one
+#                             Waiter's blocked list
+#   `sibling released, nobody woke`
+#                             printed after a yield that offered both
+#                             workers the processor, so its position is
+#                             the claim that the count gates the
+#                             revocation and not the release: 2 -> 1
+#                             frees nothing
+#   two `woke` lines, one release
+#                             the walk is the whole list, not the pop a
+#                             readiness does (§2.2's distribution,
+#                             which `event-wake` proves on the other
+#                             side)
+#
+# `b` before `a` is the blocked list being a stack (`block_on_wait`
+# pushes at the head), which this transcript happens to show and
+# nothing promises.
+#
+# The status is named, not numbered. The program decodes the raw word
+# through `SosStatus.from(raw:)`, so the words on the console are the
+# ABI enum's own `describe()` and a case added without a describe arm
+# would not compile.
+#
+# `waiters={zero}` in the teardown is the other half of "zero frees,
+# synchronously": the slab sweep found nothing left, because the
+# release freed it.
+#
+# Waiter revocation: one root server, because its three claims (a revocation
+# is delivered, the walk is the whole blocked list, the count gates it rather
+# than the release) are one story about one release, and splitting them would
+# need the same three threads on the same Waiter in each image.
+#
+# It is written at the C altitude, where a handle is a word: the count claim
+# needs two names for one Waiter, and the reference arithmetic mints the
+# second with `sos_handle_mint`.
+root-pkg = "tests/waiter-revoked"
+expect-out = [
+  "{banner}",
+  "SOS revoked: a parking",
+  "SOS revoked: b parking",
+  "SOS revoked: sibling released, nobody woke",
+  "SOS revoked: b woke: what this call was waiting for is gone",
+  "SOS revoked: a woke: what this call was waiting for is gone",
+  "SOS revoked: joined a=41 b=42",
+  "events={zero} waiters={zero} interrupts={zero} timers={zero}",
+]
+
+[[case]]
+name = "event_give"
+# An Event is givable (spec 3) and a message may carry one (spec 2.1).
+# Root gives a child one Event and sends it another; the child signals
+# both and sends them back, and root reads the words.
+root-pkg = "tests/event-give"
+children = ["tests/child-event"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS eventgive: started",
+  "SOS eventgive: given Event reads 5",
+  "SOS eventgive: sent Event waits 50",
+  "SOS eventgive: done",
+]
+
+[[case]]
+name = "event_outlive"
+# An Event outlives its owner (spec 2.10). The owner makes three Events,
+# sends one in a message and exits; its teardown frees the two only it
+# named (`events={two}`) and disowns the sent one, which root then
+# takes, signals and waits on. `held=7` is the Event slab less the one
+# live Event; if the owner's other two had not come back it would read
+# `5`, and `released=8` is the whole slab once root lets go.
+#
+# The probe is the refund half. It is created into the dead owner's
+# reclaimed record (`process={one}` again), makes one Event, and root
+# then releases the disowned Event. A free that credited the owner's
+# record would credit the probe, which would then make one Event more
+# than its allowance: `spent 4` is the allowance, `spent 5` the leak.
+root-pkg = "tests/event-outlive"
+children = ["tests/child-event"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS eventoutlive: started",
+  "SOS: process exit: code={owner_mark} process={one}",
+  "SOS: process teardown handles={five} threads={one} events={two} waiters={zero} interrupts={zero} timers={zero} process={one}",
+  "SOS eventoutlive: the owner is gone",
+  "SOS eventoutlive: the owner's Event delivered 6",
+  "SOS: process exit: code={four} process={one}",
+  "SOS eventoutlive: probe spent 4",
+  "SOS eventoutlive: capacity held=7 released=8",
+  "SOS eventoutlive: done",
+]
+
+[[case]]
+name = "event_narrow"
+# A give's keep mask narrows an Event. The child gets `Signal` alone:
+# it signals the Event, then attaching it (which spends `Wait`) ends it
+# with `AccessDenied`. Root sees the fault in the child's status word.
+root-pkg = "tests/event-narrow"
+children = ["tests/child-event"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS eventnarrow: started",
+  "SOS childevent: narrow signalled",
+  "SOS: process fault: access denied process={one}",
+  "SOS eventnarrow: the child faulted",
+]
+
+[[case]]
+name = "event_keeper"
+# A dying process counts only its own Events. Root makes an Event and
+# gives it to a keeper that exits holding it; the keeper's close-all
+# drops the last name and frees the Event, but it is charged to root,
+# so the keeper's `events=` reads zero (a count that ignored the owner
+# would read one). Root's slab is whole afterwards.
+root-pkg = "tests/event-keeper"
+children = ["tests/child-event"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS eventkeeper: started",
+  "SOS: process exit: code={keeper_mark} process={one}",
+  "SOS: process teardown handles={three} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={one}",
+  "SOS eventkeeper: the keeper is gone",
+  "SOS eventkeeper: capacity 8",
+]
+
+[[case]]
+name = "waitable_give"
+# A Waiter and a Timer are givable (spec 3) and a message may carry
+# them (spec 2.1). Root gives a child its pair at boot, keeping no
+# handle: the child attaches the Timer to the Waiter and reports the
+# fire count (`fired 1`). The child sends back a pair of its own, which
+# root uses the same way while the child lives.
+#
+# `before` and `after` are the free slab slots, counted by making
+# objects until refused. They agree only if every object of the case
+# was freed: root's pair by the child's teardown, whose close-all drops
+# their last names and so frees another process's objects, and the
+# child's pair by root's releases while the child lives. The child's
+# teardown line counts none of the four (`waiters=0 timers=0`): two are
+# root's, and two were already gone. Nothing here is invalidated;
+# `timer_outlive` and `waiter_outlive` cover that.
+#
+# Waiters and Timers are givable and bound to their creator: given, carried in
+# a message, handed back by a refused give, invalidated by their owner's
+# death, and freed when nothing names them. `child-waitable` plays the far
+# process.
+root-pkg = "tests/waitable-give"
+children = ["tests/child-waitable"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS waitablegive: capacity before waiters=4 timers=8",
+  "SOS waitablegive: started",
+  "SOS waitablegive: the child's given Timer fired 1",
+  "SOS waitablegive: the sent pair fired 1",
+  "SOS: process exit: code={served_mark} process={one}",
+  "SOS: process teardown handles={six} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={one}",
+  "SOS waitablegive: the child is gone",
+  "SOS waitablegive: capacity after waiters=4 timers=8",
+  "SOS waitablegive: done",
+]
+
+[[case]]
+name = "waiter_outlive"
+# A Waiter outlives its owner invalid (spec 2.10, 2.2). The owner sends
+# root a Waiter and dies; root has attached an Event to it and parked
+# on it. The death wakes the parked wait with `Revoked`, and a later
+# `Wait`, `Add` and `Remove` answer `Revoked` too. The Event is no
+# longer attached, so it attaches to a Waiter of root's own and
+# delivers there (`3`). The owner's teardown line counts no Waiter;
+# its `timers={one}` is the owner's Timer, whose last name was its own
+# sibling.
+#
+# `held=3` is the Waiter slab less the invalid Waiter root holds. The
+# probe holds its first Waiter when root releases the invalid one:
+# `spent 2` is its allowance, and a credit to the record would make it
+# 3. `after=4` is the whole slab.
+root-pkg = "tests/waiter-outlive"
+children = ["tests/child-waitable"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS waiteroutlive: capacity before=4",
+  "SOS waiteroutlive: started",
+  "SOS: process exit: code={owned_mark} process={one}",
+  "SOS: process teardown handles={five} threads={one} events={zero} waiters={zero} interrupts={zero} timers={one} process={one}",
+  "SOS waiteroutlive: the parked wait answered: what this call was waiting for is gone",
+  "SOS waiteroutlive: a later wait answered: what this call was waiting for is gone",
+  "SOS waiteroutlive: a later add answered: what this call was waiting for is gone",
+  "SOS waiteroutlive: a later remove answered: what this call was waiting for is gone",
+  "SOS waiteroutlive: a later mint answered: what this call was waiting for is gone",
+  "SOS waiteroutlive: the Event moved to another Waiter: 3",
+  "SOS waiteroutlive: an add of it through the dead Waiter answered: what this call was waiting for is gone",
+  "SOS waiteroutlive: capacity held=3",
+  "SOS: process exit: code={two} process={one}",
+  "SOS waiteroutlive: probe spent 2",
+  "SOS waiteroutlive: capacity after=4",
+  "SOS waiteroutlive: done",
+]
+
+[[case]]
+name = "waiter_outlive_mutant_attached_first"
+# An attach asks whether its target is attached before whether its Waiter is
+# invalid, so root's attached Event is `AlreadyAttached` through the dead
+# Waiter and not `Revoked`.
+like = "waiter_outlive"
+arches = ["riscv32"]
+red-by = [
+  "SOS waiteroutlive: an add of it through the dead Waiter answered: already attached to a Waiter",
+]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+    if waitable_attachment(target.kind, target.slot) != 0 {
+        return op_status(SosStatus.AlreadyAttached)
+    }
+'''
+new = ""
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "    // Nothing is attached, consumed or woken: the caller keeps its handle, as\n"
+new = '''
+    if waitable_attachment(target.kind, target.slot) != 0 {
+        return op_status(SosStatus.AlreadyAttached)
+    }
+    // Nothing is attached, consumed or woken: the caller keeps its handle, as
+'''
+
+[[case]]
+name = "waiter_parked"
+# A process dies with a thread parked on another process's Waiter
+# (spec 2.10): the parker's main thread parks on root's Waiter and its
+# second thread ends the process. The teardown takes the parked thread
+# off root's Waiter before it frees the thread's slot, so root's Event
+# signal afterwards is delivered to root's own wait (`5`), not to a
+# thread that no longer exists.
+root-pkg = "tests/waiter-parked"
+children = ["tests/child-waitable"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS waiterparked: started",
+  "SOS: process exit: code={parked_mark} process={one}",
+  "SOS: process teardown handles={six} threads={two} events={zero} waiters={zero} interrupts={zero} timers={zero} process={one}",
+  "SOS waiterparked: the child is gone",
+  "SOS waiterparked: the Event delivered 5",
+  "SOS waiterparked: done",
+]

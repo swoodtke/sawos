@@ -1,0 +1,514 @@
+format = 1
+
+[[kernel]]
+name = "device_grant_nocheck"
+
+[[kernel.mutate]]
+file = "loader.saw"
+old = "    if file_len != 0 {"
+new = "    if false {"
+
+[[kernel.mutate]]
+file = "loader.saw"
+old = "    if load_addr != hal.DEVICE_GRANT_BASE {"
+new = "    if false {"
+
+[[kernel.mutate]]
+file = "loader.saw"
+old = "    if mem_len != hal.DEVICE_GRANT_LEN {"
+new = "    if false {"
+
+[[case]]
+name = "no_root_image"
+# The kernel exists to hand control to root. Built with no image
+# appended it must say so and fail, never exit quietly as if the
+# system had run.
+expect-out = ["{banner}", "bad root image: no root image appended"]
+expect-clean-exit = false
+
+[[case]]
+name = "images_overrun"
+# An images section that would end above `ROOT_LOAD_BASE` stops the
+# link at the script's assert.
+arches = ["arm64"]
+src = "tests/linmap_images.saw"
+asm = "payload_huge.S"
+expect-build-error = ".images (root's image, the region table, the child images and the archive) overruns ROOT_LOAD_BASE (0x42000000)"
+expect-clean-exit = false
+
+[[case]]
+name = "root_image_load"
+# The sosimg format and the kernel's loader.
+#
+# These images are assembled by hand (tests/<arch>/payload_*.S), so they
+# pin the format independently of Blade's emitter: two producers, one
+# loader.
+asm = "payload_sosimg.S"
+expect-out = [
+  "{banner}",
+  "root image ok segments={one} entry={entry} prio={prio}",
+  "SOS-R",
+]
+
+[[case]]
+name = "root_image_bad_magic"
+asm = "payload_badmagic.S"
+expect-out = ["bad root image: bad magic"]
+expect-clean-exit = false
+
+[[case]]
+name = "root_image_bad_version"
+# A version bump is a refusal boundary. The payload is a real v2 image
+# (correct magic, right arch, sane permissions) and a v3 loader must
+# stop at the version rather than guess at a record whose address field
+# is a different width in a different place.
+asm = "payload_badversion.S"
+expect-out = ["bad root image: unsupported version"]
+expect-clean-exit = false
+
+[[case]]
+name = "root_image_wrong_arch"
+# One format, every profile. An image whose header is correct in every
+# other way but says it was built for the other machine is refused on
+# the tag, before a byte is copied.
+asm = "payload_wrongarch.S"
+expect-out = ["bad root image: image is for another architecture"]
+expect-clean-exit = false
+
+[[case]]
+name = "root_image_bad_segment"
+# The check that matters most: an image may not aim a segment at the
+# kernel. Rejected before a byte is copied.
+asm = "payload_badsegment.S"
+expect-out = ["bad root image: segment loads below the root region"]
+expect-clean-exit = false
+
+[[case]]
+name = "root_image_bad_band"
+# Root's band map applies verbatim from its image (spec §7, §12), and
+# a level past the last stops the boot naming the band, with the
+# level as the detail. Blade refuses such a manifest, so the image is
+# assembled by hand. Each band of the header is checked: the last,
+# here, and the first, below.
+asm = "payload_badband.S"
+expect-out = ["bad root image: band high is past the last level ({eight})"]
+expect-clean-exit = false
+
+[[case]]
+name = "root_image_bad_band_background"
+asm = "payload_badband_background.S"
+expect-out = [
+  "bad root image: band background is past the last level ({eight})",
+]
+expect-clean-exit = false
+
+[[case]]
+name = "root_image_bad_rt_band"
+# Root's header names its realtime bands in `rt_map` at version 4,
+# each checked as a header band is: the last, here.
+asm = "payload_badrtband.S"
+expect-out = ["bad root image: band rt3 is past the last level ({eight})"]
+expect-clean-exit = false
+
+[[case]]
+name = "root_image_rt_map_v3"
+# Version 3 is an image that names no realtime band, so a version-3
+# header with a nonzero `rt_map` is refused at the version.
+asm = "payload_rtmap_v3.S"
+expect-out = ["bad root image: unsupported version"]
+expect-clean-exit = false
+
+[[case]]
+name = "root_image_in_place"
+# A segment already where it is linked.
+#
+# Each image states its segment's load address and its entry as the
+# address of its own bytes, through a relocation, so it is in place
+# wherever the linker puts the payload (spec §5.6). The riscv32 boards use
+# such a segment in place; arm64 copies every segment. The entry moves
+# with the build, so `entry=` is asserted up to its value.
+#
+# Used in place and running: root's code row names the payload's own
+# bytes, and only that row lets the program print and shut down.
+arches = ["riscv32", "riscv32-flat"]
+asm = "payload_inplace.S"
+expect-out = ["{banner}", "root image ok segments={one} entry=", "SOS-I"]
+
+[[case]]
+name = "root_image_in_place_copied"
+# The same image on the board that uses nothing in place, its
+# addresses the physical ones the kernel holds the payload's bytes at:
+# copied, and judged against the virtual window root is linked into,
+# which the payload's physical address is above: the images follow
+# the kernel's `.bss`, past the window's top. Used in place, it would
+# be granted the payload's own page and run, printing `SOS-I`.
+arches = ["arm64"]
+asm = "payload_inplace.S"
+expect-out = ["bad root image: segment loads above the root region"]
+expect-clean-exit = false
+
+[[case]]
+name = "root_image_in_place_source"
+# Two segments used in place, code and read-only data, and a Timer's
+# arm record in the read-only one handed to the kernel where it sits:
+# the copy-in door takes the read-only segments used in place
+# (spec §2.2), and root goes on to print `SOS-T`.
+arches = ["riscv32", "riscv32-flat"]
+asm = "payload_inplace_rodata.S"
+expect-out = ["{banner}", "root image ok segments={two} entry=", "SOS-T"]
+
+[[case]]
+name = "root_image_entry_not_exec"
+# The entry in the read-only data segment: judged by the executable
+# segments alone, it is refused, though the image grants its bytes.
+arches = ["riscv32", "riscv32-flat"]
+asm = "payload_entry_not_exec.S"
+expect-out = ["bad root image: entry is not inside an executable segment"]
+expect-clean-exit = false
+
+[[case]]
+name = "root_image_in_place_writable"
+# In place and writable: the grant would let root write the image.
+arches = ["riscv32", "riscv32-flat"]
+asm = "payload_inplace_writable.S"
+expect-out = ["bad root image: segment used in place is writable"]
+expect-clean-exit = false
+
+[[case]]
+name = "root_image_in_place_tail"
+# In place with a zero-filled tail: nothing is placed, so the tail
+# would be the image's next bytes rather than zeros.
+arches = ["riscv32", "riscv32-flat"]
+asm = "payload_inplace_tail.S"
+expect-out = ["bad root image: segment used in place has a zero-filled tail"]
+expect-clean-exit = false
+
+[[case]]
+name = "root_image_in_place_grain"
+# In place off the grant grain: the row would grant the bytes before
+# the segment too.
+arches = ["riscv32", "riscv32-flat"]
+asm = "payload_inplace_grain.S"
+expect-out = [
+  "bad root image: segment is not aligned to the grant granularity",
+]
+expect-clean-exit = false
+
+[[case]]
+name = "root_image_segments_meet"
+# Two segments whose rows would meet: the second, zero-filled and
+# read-write, is linked two grains into the code segment. No two rows
+# of one image meet (spec §5.6), so the boot stops, naming the second
+# segment's address.
+asm = "payload_segments_meet.S"
+expect-out = [
+  "bad root image: two segments of the image meet ({segments_meet_at})",
+]
+expect-clean-exit = false
+
+[[case]]
+name = "root_image_devices_meet"
+# The board's one device window declared twice: two device segments,
+# whose rows would grant the same page. The boot stops, naming the
+# second's address.
+asm = "payload_devices_meet.S"
+expect-out = [
+  "bad root image: two segments of the image meet ({device_grant_base})",
+]
+expect-clean-exit = false
+
+[[case]]
+name = "root_server_boot"
+# The real two-image boot.
+#
+# Kernel and root are separate builds (separate linker scripts and load
+# addresses, root built by Blade from its own package manifest) and meet
+# only as an appended blob the kernel parses. The same root sources build
+# for every profile: only the manifest's `[sos.<triple>]` section differs.
+root-pkg = "tests/hello-root"
+expect-out = [
+  "{banner}",
+  "root image ok segments={three}",
+  "prio={root_prio}",
+  # The typed Saw altitude: a method on a handle.
+  "SOS root: hello from U-mode via a System op",
+  # The runtime seam altitude, end to end: `print` ->
+  # `__saw_rt_write` (sosrt) -> `sos_rt_write` (sysapi) ->
+  # `sos_system_debug_print` -> `sos_syscall1` -> the
+  # trap instruction (`ecall` on riscv32, `svc #0` on
+  # arm64). Every hop but the last is Saw. Also
+  # formatting with no allocator present.
+  "SOS root: boot handle 1",
+]
+
+[[case]]
+name = "root_server_oversteps"
+# The grant has to hold against a root that is merely wrong, not just
+# against one that behaves.
+root-pkg = "tests/faulting-root"
+# Isolated-only: "the grant has to hold" is a claim about what the
+# hardware refuses, and a flat platform holds no grant against anybody.
+# Root reaches for the kernel and simply arrives.
+tier = "isolated"
+tier-reason = "root reaching into kernel memory must FAULT; a flat platform lets the store land"
+expect-out = ["SOS root: reaching for the kernel", "fault store-access-fault"]
+expect-clean-exit = false
+
+[[case]]
+name = "image_held"
+# A child used in place holds its image's bytes until its teardown
+# (spec §5.6, §12). The blob's row is a pool (`pool-blobs`). Root
+# launches the child from the image allocated off the blob's front,
+# releases that allocation's handle, and allocates again: the pool
+# serves its free list first, so an allocation holding filler, not
+# the image, says the bytes are still held while the child runs, and
+# one after the child's death holding the image again says the
+# teardown gave them back. The child is hand-assembled and prints
+# `SOS-H` each time it runs; it is used in place only where the board
+# does that.
+#
+# A child running out of its image, launched from a hand-assembled image used
+# in place (`tests/<arch>/child_inplace.S`); and, on the ESP32-S3, what a
+# region over flash may not be.
+arches = ["xtensa-esp32s3"]
+root-pkg = "tests/image-held"
+child-asm = "child_inplace.S"
+pool-blobs = [0]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS imageheld: launched from the image, its handle released",
+  "SOS imageheld: the next allocation is filler: the bytes are held",
+  "SOS-H",
+  "SOS imageheld: the child exited from its image",
+  "SOS imageheld: after the teardown the next allocation is the image",
+  "SOS-H",
+  "SOS imageheld: done",
+]
+
+[[case]]
+name = "image_held_ram"
+# `image_held` in RAM: a child used in place holds its image's bytes
+# until its teardown (spec §5.6, §12). An allocation reads zero, so the
+# image is not the blob's row typed as a pool: the blob is an
+# allocation, and the child is linked for the RAM pool's first address
+# (`child_inplace_pool.S`). Root allocates the image off the pool's
+# front, copies it in from the blob, launches the child from that
+# allocation,
+# releases its handle, and allocates again: the pool serves its free
+# list first, so an allocation holding filler, not the image, says the
+# bytes are still held while the child runs, and one after the
+# child's death at the image's address, reading zero, says the
+# teardown gave them back and the kernel cleared them. The child is
+# hand-assembled and prints `SOS-H` when it runs.
+arches = ["riscv32", "riscv32-flat"]
+root-pkg = "tests/image-held-ram"
+child-asm = "child_inplace_pool.S"
+page-blobs = [0]
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS imageheld: launched from the image, its handle released",
+  "SOS imageheld: the next allocation is filler: the bytes are held",
+  "SOS-H",
+  "SOS imageheld: the child exited from its image",
+  "SOS imageheld: after the teardown, the same range, cleared",
+  "SOS imageheld: done",
+]
+
+[[case]]
+name = "image_rows_held"
+# An image allocation a child runs from in place is held by its rows
+# (spec §2.5, §5.6). The image is copied from the blob, an allocation,
+# into the first allocation of the RAM pool, which the child is linked
+# for (`child_inplace_pool.S`). Root launches the child from it and
+# releases the image's handle before the child runs; the child runs, and
+# after its death the image's range comes back to the pool, cleared.
+# Last, the next allocation, mapped into root, is donated, and an
+# allocation a row grants is no donation: root ends with `BadState`.
+arches = ["riscv32", "riscv32-flat"]
+root-pkg = "tests/image-rows-held-ram"
+child-asm = "child_inplace_pool.S"
+page-blobs = [0]
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS imagerows: launched from the image, its handle released",
+  "SOS-H",
+  "SOS imagerows: the child exited from its image",
+  "SOS imagerows: after its death the range came back, cleared",
+  "SOS: process fault: object in the wrong state process={zero}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "segments_meet"
+# No two rows of one image meet (spec §5.6). Root writes each image
+# itself and creates a process from it: two segments that meet, whole
+# or by one grain at either end, or by a segment ending a byte into a
+# grain that the next is linked at, are `BadImage`, and so are three
+# whose first and last, or whose last two, meet. Segments that only
+# touch, in either order, or past a grain the first ends a byte into,
+# load. A segment's row is rounded up to the grain, so a thread's stack
+# top at the end of a segment's part-filled last grain is a stack. A
+# segment of no bytes records no row and holds no address: inside
+# another segment, listed after it or before it, or at its base or its
+# top, it meets nothing and the image loads. It is still validated as
+# every segment is: one off the grain, one a grain below the
+# destination's link base, and one a grain above the room below the
+# kernel's stack grant are each `BadImage`.
+root-pkg = "tests/segments-meet"
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS segmeet: two at one address: BadImage",
+  "SOS segmeet: the second over the first's last grain: BadImage",
+  "SOS segmeet: the second under the first's first grain: BadImage",
+  "SOS segmeet: a byte into a grain, the next at that grain: BadImage",
+  "SOS segmeet: the first and the last of three: BadImage",
+  "SOS segmeet: the last two of three: BadImage",
+  "SOS segmeet: side by side: loaded",
+  "SOS segmeet: side by side, the second below: loaded",
+  "SOS segmeet: a byte into a grain, the next past it: loaded",
+  "SOS segmeet: three side by side: loaded",
+  "SOS segmeet: no bytes inside another, listed after it: loaded",
+  "SOS segmeet: no bytes inside another, listed before it: loaded",
+  "SOS segmeet: no bytes at another's base: loaded",
+  "SOS segmeet: no bytes at another's top: loaded",
+  "SOS segmeet: no bytes off the grain: BadImage",
+  "SOS segmeet: no bytes below the destination: BadImage",
+  "SOS segmeet: no bytes above the room below the stack: BadImage",
+  "SOS segmeet: a stack top at a part-filled grain's end: a thread made",
+  "SOS segmeet: done",
+]
+
+[[case]]
+name = "empty_segment_no_row"
+# A segment of no bytes loads and records no row (spec §5.6). Root
+# copies `child-buffer-rule`'s image from its blob into an allocation
+# of the RAM pool, which it can write, and adds two segments to it: a
+# zero-filled read-write segment of two pages above the image's last
+# row, and a read-execute segment of no bytes at its second page.
+# The image loads; the child, started, posts a body from a doubleword
+# below that address to a doubleword above it, which is taken
+# (`Exited` with 7, 65543); and a thread of the child, created again,
+# whose stack top is half a word above the address is made. A row of
+# no bytes there that permitted execute would have made both the body
+# and the stack's word memory the process may execute, which is no
+# buffer (§2.2).
+root-pkg = "tests/empty-segment"
+children = ["tests/child-buffer-rule"]
+page-blobs = [0]
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS emptyseg: an executable segment of no bytes inside a data segment: loaded",
+  "SOS emptyseg: a body across its address, from the child: taken",
+  "SOS emptyseg: a stack top across its address: a thread made",
+  "SOS emptyseg: done",
+]
+
+[[case]]
+name = "image_align"
+# An image's records are read bytewise (spec §5.6). Root writes one
+# image twice, into an allocation on a doubleword and into one a word
+# past it, which the grain of the riscv32 and Xtensa profiles allows
+# and a grain of a page does not, and creates a process from each. The
+# header's `entry` and each record's `load_addr` are doublewords, so a
+# kernel that read them through a doubleword's view of the image would
+# fault on a machine that traps a misaligned access. The two answers
+# agree: `{image_copy}` on this profile.
+root-pkg = "tests/image-align"
+children = ["tests/child-fault"]
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS imgalign: an image on a doubleword: {image_copy}",
+  "SOS imgalign: {image_off_line}",
+  "SOS imgalign: the two answered alike",
+  "SOS imgalign: done",
+]
+
+[[case]]
+name = "image_written_while_placed"
+# The kernel places the image it validated, whatever is written into
+# the image's memory while it places it (spec §2.8). The image is a
+# piece mapped into a child, an allocation from the child's
+# destination row, a pool, beside the child's destination, and the
+# child parks a wait with its record over the
+# image's second segment record, fed by a Timer of root's. A fire
+# during the first segment's long zero-filled tail is delivered at a
+# preemption point, between the two segments. Root tries until it
+# finds the record on the image of a create that succeeded, moving the
+# Timer's delay toward the placement after each miss; how many tries
+# that takes is the host's and is not printed. The image root builds
+# carries `ARCH_RISCV32` in its header, so arm64's loader refuses it.
+arches = ["riscv32", "riscv32-flat"]
+root-pkg = "tests/image-reread"
+children = ["tests/child-ro-destination"]
+pool-destinations = [0]
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS imgreread: a record landed during placement: created",
+  "SOS imgreread: done",
+]
+
+[[case]]
+name = "root_image_device_bytes"
+# A device window with one slip in root's own image
+# (`payload_device_grant.S`): the boot stops with the reason and the number
+# that is wrong. Without the checks, in one kernel the three share, each
+# image is accepted and its program runs.
+asm = "payload_device_grant.S"
+asm-set = { WINDOW_BYTES = 16 }
+expect-out = [
+  "SOS: bad root image: device grant carries image bytes ({sixteen})",
+]
+expect-clean-exit = false
+
+[[case]]
+name = "root_image_device_bytes_mutant_nocheck"
+like = "root_image_device_bytes"
+arches = ["riscv32", "arm64"]
+mutant-kernel = "device_grant_nocheck"
+red-by = ["SOS-M"]
+
+[[case]]
+name = "root_image_device_elsewhere"
+asm = "payload_device_grant.S"
+asm-set = { WINDOW_MOVE = 4096 }
+expect-out = [
+  "SOS: bad root image: device grant names a window this board does not offer ({device_grant_next})",
+]
+expect-clean-exit = false
+
+[[case]]
+name = "root_image_device_elsewhere_mutant_nocheck"
+like = "root_image_device_elsewhere"
+arches = ["riscv32", "arm64"]
+mutant-kernel = "device_grant_nocheck"
+red-by = ["SOS-M"]
+
+[[case]]
+name = "root_image_device_size"
+asm = "payload_device_grant.S"
+asm-set = { WINDOW_GROW = 4096 }
+expect-out = [
+  "SOS: bad root image: device grant is not the size of that window ({two_pages})",
+]
+expect-clean-exit = false
+
+[[case]]
+name = "root_image_device_size_mutant_nocheck"
+like = "root_image_device_size"
+arches = ["riscv32", "arm64"]
+mutant-kernel = "device_grant_nocheck"
+red-by = ["SOS-M"]

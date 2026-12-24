@@ -343,16 +343,24 @@ tests/             # kernel entries, test packages, hand-assembled payloads
                    # serve-refuser/ and serve-refused/ a service that
                    # refuses `procd`'s and the launcher that meets it, and
                    # hogkit/ what these share);
+                   # cases/ holds the runner's cases, one TOML file for each
+                   # family (docs/formats.md, "Case files"): gate/, xtensa/
+                   # and smoke.toml, what each smoke builds and boots;
+                   # case-files/ holds the fixtures of that format's
+                   # refusals, one mistake each;
                    # images/ holds hand-written image descriptions (TOML,
                    # docs/formats.md); product/ the gate's
                    # product fixture; xtensa-esp32/probe/ the plain ESP32's
                    # boot probes, hand-written images run by their own
                    # script, not cases of the suite (its README);
                    # radio-link/ the radio link's fixtures, one slip each
-tools/             # sos_runner.py (the harness: packages, cases, QEMU, every
-                   # profile) + buildstore.py (the run's build store: what
-                   # Blade and sawc are run through, each distinct build
-                   # once) + toolchain.py (the sawlang resolver) +
+tools/             # sos_runner.py (the harness: how a case is built, booted
+                   # and judged, on every profile) + casefiles.py and
+                   # casekinds.py (the reader of the cases' files, and the
+                   # keys and what each takes) + buildstore.py (the run's
+                   # build store: what Blade and sawc are run through, each
+                   # distinct build once) + toolchain.py (the sawlang
+                   # resolver) +
                    # product.py (a product's commands, run through its
                    # `.sawos` link, and `new`) + sosimg_dump.py +
                    # espressif.py (the fetch of Espressif's files by
@@ -456,13 +464,13 @@ is released by its software interrupt, arm64's second core by PSCI `CPU_ON`
 over `hvc`. A case that places nothing runs every process on core 0, as on one
 core, and its transcript is the same; the `core_*` cases, which place
 processes and threads on both cores, boot on both in the gate, and the
-ESP32-S3 smoke, whose two boards run two cores too, builds those that fit it
-(`CORE_CASES_S3`). arm64 is the one board with page tables, so
+ESP32-S3 smoke, whose two boards run two cores too, builds those that fit it.
+arm64 is the one board with page tables, so
 `core_unmap`, `core_unmap_own` and `core_asid_reuse` hold that a revocation
 made on one core reaches the translations the other has cached. The other
 platforms run a
-smoke, a named list in `tools/sos_runner.py` (`FLAT_SMOKE`, `S3_SMOKE`,
-`R8_SMOKE`; each list's comment says what it holds): one case through each
+smoke, the cases `tests/cases/smoke.toml` names for it, in groups that each say
+what they are there for: one case through each
 hardware-specific path (boot, trap entry, a syscall on each object kind, IPC,
 the timer and preemption, interrupts, each fault kind, process create and
 kill, the stack peak, the board's devices), the cases that exist for that
@@ -477,6 +485,24 @@ case everywhere. A case that exists for a smoke platform alone is on its list
 by being outside the gate's case names (`_s3_boots`); a new S3-only case boots
 without being listed, and a gate case belongs on a list only when it is the
 one that covers a hardware path there.
+
+**Adding a case.** The cases are TOML files the runner finds, one for each
+family, named for what it tests: `tests/cases/gate/FAMILY.toml`, and
+`tests/cases/xtensa/FAMILY.toml` for the ones the ESP32 boards have of their
+own. Add a `[[case]]` with its `name`, a comment that says why it is as it is,
+what it builds (`root-pkg`, `children`, or `image-file`) and what it must show
+(`expect-out`). A mutant is a `[[case]]` that is `like` another, with
+`[[case.mutate]]` edits and `red-by`. `docs/formats.md`, "Case files", states
+every key. A `-` in a key is an `_` in the runner, so `expect-out` is
+`expect_out` there. A file, a key or a value the reader does not know is
+refused by name, as is a name used twice; an unnarrowed run prints the number
+of cases by family and names each case `main` has and the tree has not; and a
+case that fails names its file. A key that needs another beside it (`NEEDS`
+and `INSTEAD` in `tools/casekinds.py`) is refused without it. `--mutant
+case_files` holds the reader to its fixtures in `tests/case-files/`, each place
+of it that refuses to having one, the document to its keys, and the names it
+finds to those sawlang's `toml` package finds.
+
 **The arm64-hvf profile.** `--arch arm64-hvf` boots the arm64 cases on the
 host's own cores, `-accel hvf -cpu host` (Apple Silicon, QEMU's
 Hypervisor.framework), with the images of `arm64` and no build of its own: the
@@ -511,38 +537,37 @@ and image description in the tree read clean) and the hosted packages'
 `tools/netpeer/` and `rt/common/`,
 the runtime's heap and generator),
 which need no emulator and print nothing when they pass. A hosted package
-shows that a check it makes can fail through `HOSTED_MUTANTS`, not through a
-test-only branch in its code: each row names a package, a file in it, an exact
-text edit that breaks one rule (it must match once) and the test that must go
-red. The runner clones the package and what it reaches by path to a scratch
-directory, applies the edit, keeps only that test, and fails the run, naming
-the mutant, unless `blade test` reports the test failed (a mutant that passes,
-that does not compile, or whose edit matches no or several places is a
-failure); a mutant red as it must be prints nothing. They run with
+shows that a check it makes can fail through the `mutants.toml` beside its
+`Saw.toml`, not through a test-only branch in its code: each `[[mutant]]` names
+a file of the package, an exact text edit that breaks one rule (it must match
+once) and the test that must go red. The runner clones the package and what it
+reaches by path to a scratch directory, applies the edit, keeps only that test,
+and fails the run, naming the mutant, unless `blade test` reports the test
+failed (a mutant that passes, that does not compile, or whose edit matches no or
+several places is a failure); a mutant red as it must be prints nothing. They
+run with
 `HOSTED_TESTS` in an unnarrowed `make sos-test`, `-j N` at a time in one pool
 (`_test_hosted`), the first failure in the rows' order ending the run;
 `--mutant NAME` (repeatable,
 comma-separated, or `all`) runs some alone. A package's scenarios are tests
 that pass on its real code, and each rule one holds gets a row.
 
-A booted case shows the same of code it runs through `mutate`, a list of
-edits that make the case a mutant, which also sets `expect_red` and `red_by`
-(text the judge's reason must hold). A row is `(file, old, new)` or
-`(module, file, old, new)` for the kernel (`kcore` or `hal`, compiled again
-from a changed copy), or `("package", "PATH", "file", old, new)` for a
-package of the tree, `PATH` its directory under the tree and `file` one in it,
-or for an image description (`PATH` is then `tests/images`).
+A booted case shows the same of code it runs through `mutate`, the edits that
+make the case a mutant, which also states `red-by` (text the judge's reason
+must hold). An edit is of the kernel (its core, or a `module`, compiled again
+from a changed copy) or of a `package` of the tree, by its directory, or of an
+image description (the package is then `tests/images`).
 A case with package rows is built against a copy of the whole tree made under
 `.build/pkg-mutants/NAME/`, a clone of the one copy the run makes of the tree
 (`_pristine_tree`) and deleted when the case passes, as a described image's
 build directory is (`_case_passed`; a case that fails keeps both), so every
 process that reaches the package by a
-`path` dependency builds the changed copy, for a described image (`image_file`)
-and for a case built by the runner (`root_pkg`, `children`) alike; the tree
+`path` dependency builds the changed copy, for a described image (`image-file`)
+and for a case built by the runner (`root-pkg`, `children`) alike; the tree
 itself is never touched. Each edit must match once, or the case fails naming
 the row (`ns_mutant_edit_none` and `ns_mutant_edit_twice` hold that). Cases
-that make the same kernel edits may share one compiled kernel, by naming it in
-`mutant_kernel`; two different edits under one name fail the run. A full run
+that make the same kernel edits share one compiled kernel, a `[[kernel]]` of
+their file, by naming it in `mutant-kernel`. A full run
 also compiles `tests/wipe_volatile.saw` to IR (`_check_wipe_volatile`) and fails
 unless `sosrt.wipe.wipe` holds `store volatile`, which no test of a buffer's
 value can tell from a plain store. It also runs `vendor musl check`
@@ -614,7 +639,7 @@ writes an image
 description into the case's staging directory and calls `sosimage link`,
 which refuses an image whose slab areas lie outside the board's slab region
 (a script that does not gather `.bss.sos_slab*`). A case with an
-`image_file` is built from its description instead (`sosimage build`, which
+`image-file` is built from its description instead (`sosimage build`, which
 measures and places every process itself), and `FROM_FILES` cases take the
 images and regions their description's build placed. `src/profile.saw`,
 `src/image.saw` and `src/package.saw` state the three schemas. A builder
@@ -697,7 +722,7 @@ depend on (musl).
   objects from Blade's store, which knows them by the mutant's files: a link.
   The first kernel taken for each set of sawc's flags is held to a compile.
 - A build that takes credentials from the environment, runs the compiler with
-  its caches off or has variables of its own (`input_env`) goes to the tools
+  its caches off or has variables of its own (`input-env`) goes to the tools
   directly and is not kept, as do the builds other builds are held to
   (`_apart`). `SOS_BUILD_STORE=off` in the runner's environment builds
   everything where it is asked for, as a product's build and `--emit-flash` do.
@@ -777,7 +802,7 @@ inputs its children declare (`inputs`, read with `sosimage declared`), each
 file the module of its name in that child's build; a name the board does
 not have, an input a child declares and the case does not give, one no child
 declares and a file that is not there are the case's build errors
-(`_resolve_case`). With `root_plan` they make a stock-root case whose plan
+(`_resolve_case`). With `root-plan` they make a stock-root case whose plan
 the builder would refuse, on the gate and on the ESP32-S3.
 
 **Wi-Fi credentials come from the environment, never from the tree.** A
@@ -799,19 +824,19 @@ environment once `main` has made the run the gate (a product's own
 `tools/product.py` run keeps them, and so does `--emit-flash`, which builds a
 board image to flash and runs nothing: its image's `env` inputs take the
 variables). A case gives `env` as an input's value and
-sets the variables for its own build alone with `input_env`; `secrets` and
-`wifi_module` hold that build's outputs to the leak rules (`_wifi_leaks`),
-`expect_builder_says` holds the lines the builder printed, and
-`ambient_env` makes the runner's own environment hold them while the gate's
+sets the variables for its own build alone with `input-env`; `secrets` and
+`wifi-module` hold that build's outputs to the leak rules (`_wifi_leaks`),
+`expect-builder-says` holds the lines the builder printed, and
+`ambient-env` makes the runner's own environment hold them while the gate's
 environment is made, to hold the strip. Use only made-up values
 (`sawos-test-ssid`) in a case.
 
 A case may state `limits`, which the image description carries and the
 builder turns into linked slab areas and the block after the table's rows, or
-carry a hand-made `slab_block` the runner writes from the slab sizes
+carry a hand-made `slab-block` the runner writes from the slab sizes
 `sosimage slabs` reads out of the kernel object. A case with no `limits`
 boots at the kernel's floors and compiled quota defaults on every board; one
-whose `limits` is `BOARD_LIMITS` gets its board's `[limits.default]`, as a
+whose `limits` is `"board"` gets its board's `[limits.default]`, as a
 hand-written image that states none does (`board_limits`, and
 `child_echo_ns16550`, whose description states none). Per profile the
 runner plans the board's `[limits.default]` against the shipping kernel
@@ -944,8 +969,8 @@ real processes, whose packages carry a `[sos.xtensa-esp-unknown-elf]` section.
 It boots every case that exists for the part alone (clock, PSRAM, flash and
 keys, the console UART, GPIO, PWM, windowed and floating-point state, the
 second core's stop and guards) and the
-gate's cases that `S3_SMOKE` names, and on the R8 board the PSRAM family and
-`R8_SMOKE`; the rest are built, linked and checked and not booted.
+gate's cases that `smoke.toml` names, and on the R8 board the PSRAM family and
+the ones it names there; the rest are built, linked and checked and not booted.
 `--case` narrows it as it does the gate. A case's `stdin` is typed at UART0 as
 the gate's typist types at its boards (`_boot_esp32s3`), and `stdin_after`
 holds the typing until the console has printed that text. A case's
@@ -956,8 +981,8 @@ before a step's text appeared, or a step typed to a guest that has gone, fails
 naming the step (`dialogue_unmet`) and not by the harness's timeout.
 
 `make sos-smoke-esp32` is the plain ESP32's smoke, `_xtensa_smoke` with
-`--board esp32` (the S3's machinery with the ESP32's profile and its own list,
-`E32_SMOKE`), under the emulator's `esp32` machine and with the same toolchain.
+`--board esp32` (the S3's machinery with the ESP32's profile and its own
+cases), under the emulator's `esp32` machine and with the same toolchain.
 It is gating: the server runs it after the S3's smoke. It is not part of
 `sos-test`. Its images are esptool images, which the image
 builder writes, and its kernel and every process image are held to the core's
@@ -968,8 +993,8 @@ stop of the switch is made by a harness key (`clock_stop_*`). An image that
 states no `clock` key builds at `pll80`, so a kernel that calls `clock_init`
 (the shipping kernel among them) prints the switch's line before the banner and
 seeds through the entropy window; the cases about the crystal state `clock =
-"rom"` (`flash_clock`, `entropy_probe`, `random_unseeded_rom`). `E32_SMOKE` holds
-a case through each hardware path the board has (the gate's, as `S3_SMOKE`'s
+"rom"` (`flash_clock`, `entropy_probe`, `random_unseeded_rom`). It has
+a case through each hardware path the board has (the gate's, as the S3's
 are),
 every harness kernel and loader refusal of the S3's that is not about its
 clock, PSRAM or flash switch, and the board's own: `mmu_map` (both MMU tables,

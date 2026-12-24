@@ -1,0 +1,319 @@
+# Each process's own connection to `namespaced` and to `piped`, which `procd`
+# makes and hands over with a `Serve` (`nsproto`), and the one connection of
+# everybody's to a mounted server.
+format = 1
+
+[[case]]
+name = "serve_own"
+# A client of the image (`tests/serve-client`) hands `namespaced` and `piped`
+# connections of its own, as `procd` does, and holds what each `Serve`
+# answers.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+expect-out = [
+  "{banner}",
+  "SOS serve: namespaced refuses a Serve that carries no outlet: EINVAL",
+  "SOS serve: namespaced refuses a connection a Waiter has already: EBUSY",
+  "SOS serve: namespaced serves a connection handed to it as it serves its first",
+  "SOS serve: a Serve on that connection is EINVAL, and what it carried is let go",
+  "SOS serve: and the connection is served on",
+  "SOS serve: namespaced serves 128 of them and then answers ENFILE",
+  "SOS serve: one let go makes room for another",
+  "SOS serve: and the first is served beside them",
+  "SOS serve: piped refuses a Serve that carries no outlet: EINVAL",
+  "SOS serve: piped refuses a connection a Waiter has already: EBUSY",
+  "SOS serve: piped serves a connection handed to it as it serves its first",
+  "SOS serve: a Serve on that connection is EINVAL, and what it carried is let go",
+  "SOS serve: and the connection is served on",
+  "SOS serve: piped serves 128 of them and then answers ENFILE",
+  "SOS serve: one let go makes room for another",
+  "SOS serve: and the first is served beside them",
+  "root: client ended status=65536",
+]
+expect-absent = ["FAILED", "stopped"]
+
+[case.image-file]
+riscv32 = "serve_own.toml"
+riscv32-flat = "serve_own_flat.toml"
+arm64 = "serve_own_arm64.toml"
+
+[[case]]
+name = "serve_own_mutant_kept"
+# The place of a connection whose client is gone is kept.
+like = "serve_own"
+arches = ["arm64"]
+red-by = ["one let go makes room for another"]
+
+[[case.mutate]]
+package = "drivers/nsport"
+file = "src/served.saw"
+old = "        self.used[at] = false\n"
+new = ""
+
+[[case]]
+name = "serve_own_mutant_passed_on"
+# `namespaced` takes a `Serve` on a process's own connection.
+like = "serve_own"
+arches = ["arm64"]
+red-by = ["a Serve on that connection is EINVAL, and what it carried is let go"]
+
+[[case.mutate]]
+package = "drivers/svc-namespace"
+file = "src/main.saw"
+old = "            case Message(m, r) -> self.ns_message(move m, move r),\n"
+new = '''
+            case Message(m, r) -> {
+                let taken = take_serve(&var self.served, &self.port.waiter, move m, move r)
+                guard let (msg, request) = move taken else { return }
+                self.ns_message(move msg, move request)
+            },
+'''
+
+[[case]]
+name = "procd_serve_refused"
+# `procd` over two services (`tests/serve-refuser`) that refuse a hundred
+# `Serve`s between them. Each is the spawn's `EAGAIN`; nothing of what the
+# spawn had taken is kept, and no pid was given.
+arches = ["arm64"]
+image-file = { arm64 = "procd_serve_refused_arm64.toml" }
+expect-out = [
+  "{banner}",
+  "SOS refused: 100 spawns are answered EAGAIN",
+  "SOS refused: fd1: child: pid=1 ppid=0",
+  "SOS refused: the one after them starts, as pid 1",
+  "SOS refused: and it is read ended, with nothing kept",
+  "root: client ended status=65536",
+]
+expect-groups = [
+  ["SOS refuser pipes: refused 50 of 50"],
+  ["SOS refuser ns: refused 50 of 100"],
+  ["SOS refuser ns: the 50 it took of those have no client left"],
+  ["SOS procd: ended status=0 spawns=0 handles=0 records=0"],
+]
+expect-absent = ["FAILED", "stopped"]
+
+[[case]]
+name = "procd_serve_refused_mutant_ignored"
+# The child is started all the same.
+like = "procd_serve_refused"
+red-by = ["spawn 1 is refused: 0"]
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "    if msg.bytes[0] != nsproto.NsErr.Ok as UInt8 { return Errno.EAGAIN }\n"
+new = "    let _ = msg.bytes[0]\n"
+
+[[case]]
+name = "procd_serve_refused_mutant_kept"
+# The refused child's Process is kept.
+like = "procd_serve_refused"
+red-by = ["the spawn after them"]
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = '''
+        let signal = try self.hand_over(&child, &spec) catch {
+            return error
+'''
+new = '''
+        let signal = try self.hand_over(&child, &spec) catch {
+            let why = error
+            self.put_kid(self.kids.len(), Kid(kpid: -2, process: move child, signal: None,
+                                              dest: move dest, death_watched: false,
+                                              room_watched: false))
+            return why
+'''
+
+[[case]]
+name = "hog_ring"
+# A program (`posix/tests/beside`) that opens, spawns and pipes beside one
+# that has filled its connection to `namespaced` with answers it does not
+# collect, and one that has done so to `piped`.
+arches = ["arm64"]
+image-file = { arm64 = "hog_ring_arm64.toml" }
+expect-out = [
+  "{banner}",
+  "SOS posixrun: fd1: beside: hogstat: a Serve on its own connection is EINVAL",
+  "SOS posixrun: fd1: beside: hogstat: its connection is full of 16 answers it does not collect",
+  "SOS posixrun: fd1: beside: hogpipe: a Serve on its own connection is EINVAL",
+  "SOS posixrun: fd1: beside: hogpipe: its connection is full of 16 answers it does not collect",
+  "SOS posixrun: fd1: beside: with both connections full:",
+  "SOS posixrun: fd1: beside: a file is opened and read",
+  "SOS posixrun: fd1: beside: and looked up by its path",
+  "SOS posixrun: fd1: beside: a program is spawned and waited for",
+  "SOS posixrun: fd1: beside: bytes go through a pipe",
+  "SOS posixrun: fd1: beside: the two are killed",
+  "SOS posixrun: fd1: beside: and with them gone:",
+  "SOS posixrun: fd1: beside: a file is opened and read",
+  "SOS posixrun: fd1: beside: and looked up by its path",
+  "SOS posixrun: fd1: beside: a program is spawned and waited for",
+  "SOS posixrun: fd1: beside: bytes go through a pipe",
+  "SOS posixrun: fd1: posixrun: /bin/beside status 0",
+]
+expect-absent = ["FAILED", "stopped"]
+
+[[case]]
+name = "hog_ring_mutant_shared"
+# Every process has a sibling of `procd`'s own inlet to `namespaced`, so the
+# second greedy program cannot even be started. The greedy programs leave out
+# the `Serve` they try, since the shared connection takes one.
+like = "hog_ring"
+red-by = ["beside: hogpipe: a Serve on its own connection is EINVAL"]
+
+[[case.mutate]]
+package = "tests/procd-child"
+file = "src/main.saw"
+old = "hogkit.serve_new(&own).status == hogkit.EINVAL"
+new = "true"
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "/// Makes a connection of the child's own,"
+new = '''
+func give_shared(child: &Process, server: &PipeInlet, tag: UInt) -> Result<Void, Errno> {
+    let inlet = try server.mint() catch { return Errno.EAGAIN }
+    try child.give(inlet: move inlet, tag: tag) catch {
+        let (_, back) = move error
+        let _ = move back
+        return Errno.EAGAIN
+    }
+    return
+}
+
+/// Makes a connection of the child's own,'''
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "connect(&child, &self.ns, TAG_NAMESPACE)"
+new = "give_shared(&child, &self.ns, TAG_NAMESPACE)"
+
+[[case]]
+name = "hog_ring_mutant_piped"
+# The same of the inlet to `piped`.
+like = "hog_ring"
+red-by = ["beside: bytes go through a pipe"]
+
+[[case.mutate]]
+package = "tests/procd-child"
+file = "src/main.saw"
+old = "hogkit.serve_new(&own).status == hogkit.EINVAL"
+new = "true"
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "/// Makes a connection of the child's own,"
+new = '''
+func give_shared(child: &Process, server: &PipeInlet, tag: UInt) -> Result<Void, Errno> {
+    let inlet = try server.mint() catch { return Errno.EAGAIN }
+    try child.give(inlet: move inlet, tag: tag) catch {
+        let (_, back) = move error
+        let _ = move back
+        return Errno.EAGAIN
+    }
+    return
+}
+
+/// Makes a connection of the child's own,'''
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "connect(&child, &self.piped, TAG_PIPED)"
+new = "give_shared(&child, &self.piped, TAG_PIPED)"
+
+[[case]]
+name = "hog_ring_mutant_unshared_pipes"
+# `piped` gives its pipes to whoever asks first, and has eight of them.
+like = "hog_ring"
+red-by = ["beside: bytes go through a pipe"]
+
+[[case.mutate]]
+package = "drivers/pipeserve"
+file = "src/core.saw"
+old = "share(MAX_PIPES, MAX_PIPES - open, mine, FIRST_PIPE)"
+new = "share(MAX_PIPES, MAX_PIPES - open, 0, FIRST_PIPE)"
+
+[[case.mutate]]
+package = "drivers/pipeserve"
+file = "src/ring.saw"
+old = "public static MAX_PIPES: Int = 32"
+new = "public static MAX_PIPES: Int = 8"
+
+[[case]]
+name = "hog_room"
+# More lookups at once under a mount than its connection has slots for, while
+# its server is busy and before it is there, each answered.
+arches = ["arm64"]
+image-file = { arm64 = "hog_room_arm64.toml" }
+expect-out = [
+  "{banner}",
+  "SOS serve: 40 lookups at once under /busy/id",
+  "SOS serve: and one elsewhere is answered on each connection",
+  "SOS serve: while every one of them waits",
+  "SOS serve: its server is told to go on",
+  "SOS serve: and each is answered: 40",
+  "SOS serve: 40 lookups at once under /late/id",
+  "SOS serve: and one elsewhere is answered on each connection",
+  "SOS serve: while every one of them waits",
+  "SOS serve: its server is told to go on",
+  "SOS serve: and each is answered: 40",
+  "root: client ended status=65536",
+]
+expect-absent = ["FAILED", "stopped"]
+
+[[case]]
+name = "hog_room_mutant_refused"
+# A lookup that finds no room is answered `EAGAIN`.
+like = "hog_room"
+red-by = ["SOS serve: while every one of them waits"]
+
+[[case.mutate]]
+package = "drivers/nsport"
+file = "src/port.saw"
+old = "                    if not watched || self.watch(ob).is_ok() { return Passed.Full }\n"
+new = '''
+                    self.reply(ob, &Reply.status(NsErr.EAGAIN))
+                    return Passed.Sent
+'''
+
+[[case]]
+name = "hog_room_mutant_untold"
+# `namespaced` never asks to be told of room.
+like = "hog_room"
+red-by = ["SOS serve: and each is answered: 40"]
+
+[[case.mutate]]
+package = "drivers/nscore"
+file = "src/serve.saw"
+old = "        if port.watch_room(self.mounts.items[point].link) { return }\n"
+new = "        if true { return }\n"
+
+[[case]]
+name = "procd_churn_mutant_served"
+# `procd_churn`, whose children come and go many times over what a service has
+# room for, with a service that keeps the place of a process that has ended.
+like = "procd_churn"
+red-by = ["root: procd ended status="]
+
+[[case.mutate]]
+package = "drivers/nsport"
+file = "src/served.saw"
+old = "        self.used[at] = false\n"
+new = ""
+
+[[case]]
+name = "pipe_basic_mutant_row"
+# `piped`'s declaration is a row short, which it says at its start.
+like = "pipe_basic"
+arches = ["arm64"]
+red-by = ["SOS piped: its rows: the pipes row is 60 and needs 66"]
+
+[[case.mutate]]
+package = "drivers/svc-pipe"
+file = "process.toml"
+old = "pipes = 66"
+new = "pipes = 60"

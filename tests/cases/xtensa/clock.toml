@@ -1,0 +1,593 @@
+# The stores the PLL keys make on the emulator's path, held in order by a
+# device trace (`expect-stores`) to ESP-IDF v5.4.1's
+# `rtc_clk_cpu_freq_to_pll_mhz` (esp_hw_support/port/esp32s3/rtc_clk.c), since
+# the emulator drops each of them and reads back nothing they wrote. A key
+# that sets the LDOs writes EXT_RTC_DREG, then EXT_DIG_DREG, then waits 40 us,
+# before CPUPERIOD_SEL: `rtc_init`'s order for `pll160`'s `non_240m` pair, and
+# that function's going up to 240 MHz for `pll240`'s `240m` pair. An LDO write
+# is the ROM's command word to the analog master (0x6000_E000) as the ROM
+# writes it: the block, 0x6D, in [7:0], the register in [15:8], the data in
+# [23:16], and bits 24 (a write) and 26 set. Both follow SYSTIMER's CONF
+# (CLK_EN and UNIT0_WORK_EN over its reset 0x4600_0000), the bring-up's first
+# store, so the writes are held to their place after it. Between the two
+# writes and the switch, the 40 us wait makes at least two SYSTIMER snapshots,
+# and its loads of UNIT0's low word span at least 640 of SYSTIMER's 16 MHz
+# counts, 40 us, stepping at most 32 counts, 2 us, from one load to the next
+# (`expect-counter-span`): on the instruction-counted clock a pass of the
+# wait's loop steps a few counts, so any wait of 608 counts, 38 us, or less is
+# red. The switch stores CPU_PER_CONF with the key's CPUPERIOD_SEL over the 0
+# the emulator reads, then SYSCLK_CONF twice: the PLL's word with the
+# pre-divider at 0.
+format = 1
+
+[[case]]
+name = "boot"
+# No image appended: the kernel must say so and fail. Direct boot,
+# the split flash layout, the vectors and the console in one.
+#
+# On the ESP32 this is the `pll80` boot, the default key's.
+boards = ["esp32s3", "esp32"]
+expect-out = [
+  "{rom}",
+  "{banner} ({chip})",
+  "SOS: bad root image: no root image appended",
+  "{hal} halt fail code=0x00000004",
+]
+expect-clean-exit = false
+expect-status = 4
+
+[[case]]
+name = "boot_xtal40"
+# The same boot at the `xtal40` clock key: the switch is made and
+# its line printed before the banner, and the console works after
+# it. The line's words are the emulator's and are asserted; its
+# two speeds are measured on host time and are not.
+clock = "xtal40"
+expect-out = [
+  "{rom}",
+  "{hal} clock xtal40 sysclk=0x000a8401->0x000a8401 cpu_per=0x00000000->0x00000000 mhz=",
+  " uart_clk=0x15122500 mspi_core=0x00000000 mspi_clock=0x00000000 rtc_date=0x00000000\n",
+  "{banner} ({chip})",
+  "SOS: bad root image: no root image appended",
+  "{hal} halt fail code=0x00000004",
+]
+expect-clean-exit = false
+expect-status = 4
+
+[[case]]
+name = "clock_mhz_icount"
+# The `xtal40` key's two measured speeds on the instruction-counted
+# clock, where CCOUNT (40 MHz) and SYSTIMER (16 MHz) count the
+# same virtual time, so each figure is the models' ratio and the
+# same on every run of one image. Both whole-MHz figures land
+# near 40; a unit, a window or an end out of place moves them by
+# a factor.
+clock = "xtal40"
+icount = true
+expect-number = [
+  { after = "mhz=", at-least = 36, at-most = 44 },
+  { after = "mhz=", past = "->", at-least = 36, at-most = 44 },
+]
+expect-out = [
+  "{rom}",
+  "{hal} clock xtal40 sysclk=0x000a8401->0x000a8401 cpu_per=0x00000000->0x00000000 mhz=",
+  " uart_clk=0x15122500 mspi_core=0x00000000 mspi_clock=0x00000000 rtc_date=0x00000000\n",
+  "{banner} ({chip})",
+  "SOS: bad root image: no root image appended",
+  "{hal} halt fail code=0x00000004",
+]
+expect-clean-exit = false
+expect-status = 4
+
+[[case]]
+name = "boot_pll80"
+# The same boot at the `pll80` clock key, on the emulator's path:
+# the CPU found on the PLL keeps it, the three stores are made
+# (the device trace holds them), the line is printed before the
+# banner and the console works after it. `pll_bringup` runs the
+# bring-up itself.
+#
+# The `pll80` clock line as the emulator prints it, the same way. The
+# emulator's word has the CPU on the PLL already, so the key keeps it and
+# brings nothing up (`bbpll=kept`); its three clock stores are dropped,
+# and RTC_CNTL_OPTIONS0 and the analog master read 0 (ABI.md §14e).
+clock = "pll80"
+expect-stores = [
+  [0x600c0010, 0], [0x600c0060, 0x000a8400], [0x600c0060, 0x000a8400],
+]
+expect-out = [
+  "{rom}",
+  "{hal} clock pll80 sysclk=0x000a8401->0x000a8401 cpu_per=0x00000000->0x00000000 options0=0x00000000->0x00000000 bbpll=kept ana_conf0=0x00000000 mhz=",
+  " uart_clk=0x15122500 mspi_core=0x00000000 mspi_clock=0x00000000 rtc_date=0x00000000\n",
+  "{banner} ({chip})",
+  "SOS: bad root image: no root image appended",
+  "{hal} halt fail code=0x00000004",
+]
+expect-clean-exit = false
+expect-status = 4
+
+[[case]]
+name = "boot_pll160"
+# The same boot at the `pll160` clock key, on the emulator's path
+# as `boot_pll80`, with the eFuse uncalibrated: the LDO settings
+# are ESP-IDF's defaults, written RTC first, then the wait, then
+# the three stores with CPUPERIOD_SEL 1 (the device trace holds
+# each).
+#
+# The clock line of a key that sets the LDOs (`pll160`, `pll240`) as the
+# emulator prints it, `sysclk` and `cpu_per` the clock words it found
+# (the emulator's own, unless a case hands others in): `pll80`'s, then
+# the LDO settings and the two LDO registers before and after their
+# writes. The emulator's eFuse reads 0 unless a case gives it a file, so
+# the settings are ESP-IDF's defaults (`ldo=default`); its analog bus has
+# no block, so the ROM's register read answers 0 before and after
+# (ABI.md §14e).
+boards = ["esp32s3", "esp32"]
+clock = "pll160"
+expect-stores = [
+  [0x60023000, 0xc6000000], [0x6000e000, 0x051b046d], [0x6000e000, 0x051b066d],
+  [0x60023004, 0x40000000], [0x60023004, 0x40000000], [0x600c0010, 1],
+  [0x600c0060, 0x000a8400], [0x600c0060, 0x000a8400],
+]
+expect-out = [
+  "{rom}",
+  "{hal} clock pll160 sysclk=0x000a8401->0x000a8401 cpu_per=0x00000000->0x00000000 options0=0x00000000->0x00000000 bbpll=kept ana_conf0=0x00000000 mhz=",
+  " uart_clk=0x15122500 mspi_core=0x00000000 mspi_clock=0x00000000 rtc_date=0x00000000 ldo=default dig=0x0000001b rtc=0x0000001b ext_dig_dreg=0x00000000->0x00000000 ext_rtc_dreg=0x00000000->0x00000000\n",
+  "{banner} ({chip})",
+  "SOS: bad root image: no root image appended",
+  "{hal} halt fail code=0x00000004",
+]
+expect-clean-exit = false
+expect-status = 4
+
+[case.expect-counter-span]
+after = [0x6000e000, 0x051b066d]
+before = [0x600c0010, 1]
+counter = 0x60023044
+at-least = 640
+step-at-most = 32
+
+[case.on.esp32]
+without = ["expect-stores", "expect-counter-span"]
+expect-out = [
+  "{rom}",
+  "{hal} clock pll160 clk_conf=0x20000000->0x28000000 cpu_per=0x00000000->0x00000001 options0=0x",
+  " clkdiv=0x",
+  "->0x007002b6 bbpll lref=0x",
+  " cycles_per_1000_counts=",
+  "{banner} ({chip})",
+  "SOS: bad root image: no root image appended",
+  "{hal} halt fail code=0x00000004",
+]
+
+[[case]]
+name = "boot_pll160_calibrated"
+# And on the calibrated eFuse (`s3_dbias_probe_calibrated`): the
+# settings the key writes are the ones computed from it.
+#
+# A calibrated eFuse for the emulator, by read register: block version
+# 1.2 (BLK_VERSION_MINOR at EFUSE_RD_MAC_SPI_SYS_3 [26:24],
+# BLK_VERSION_MAJOR at EFUSE_RD_SYS_PART1_DATA4 [1:0]); K_RTC_LDO 0x4C,
+# K_DIG_LDO 0x45 and V_RTC_DBIAS20's low bits 0x13 in SYS_4; its high
+# bits 4, V_DIG_DBIAS20 0x8A and DIG_DBIAS_HVT 24 in SYS_5.
+clock = "pll160"
+expect-stores = [
+  [0x60023000, 0xc6000000], [0x6000e000, 0x051e046d], [0x6000e000, 0x051a066d],
+  [0x60023004, 0x40000000], [0x60023004, 0x40000000], [0x600c0010, 1],
+  [0x600c0060, 0x000a8400], [0x600c0060, 0x000a8400],
+]
+expect-out = [
+  "{rom}",
+  "{hal} clock pll160 sysclk=0x000a8401->0x000a8401 cpu_per=0x00000000->0x00000000 options0=0x00000000->0x00000000 bbpll=kept ana_conf0=0x00000000 mhz=",
+  " uart_clk=0x15122500 mspi_core=0x00000000 mspi_clock=0x00000000 rtc_date=0x00000000 ldo=efuse dig=0x0000001a rtc=0x0000001e ext_dig_dreg=0x00000000->0x00000000 ext_rtc_dreg=0x00000000->0x00000000\n",
+  "{banner} ({chip})",
+  "SOS: bad root image: no root image appended",
+  "{hal} halt fail code=0x00000004",
+]
+expect-clean-exit = false
+expect-status = 4
+
+[case.efuse]
+0x60007050 = 0x02000000
+0x60007054 = 0x9c598000
+0x60007058 = 50260
+0x6000706c = 1
+
+[case.expect-counter-span]
+after = [0x6000e000, 0x051a066d]
+before = [0x600c0010, 1]
+counter = 0x60023044
+at-least = 640
+step-at-most = 32
+
+[[case]]
+name = "pll160_refused"
+# The `pll160` key handed LDO settings outside the range
+# ESP-IDF's arithmetic gives them, which no eFuse produces: it
+# refuses before it writes anything, says so, and the boot goes
+# on. SYSTIMER's CONF still reads its reset value, which the
+# key's first step past the check would have changed.
+src = "tests/xtensa/pll160_refused.saw"
+clock = "pll160"
+# The analog master, ANA_CONFIG, ANA_CONFIG2, both clock words
+# and SYSTIMER's CONF: none is stored.
+device-untouched = [
+  0x6000e000, 0x6000e044, 0x6000e048, 0x600c0010, 0x600c0060, 0x60023000,
+]
+expect-out = [
+  "{rom}",
+  "{hal} clock pll160 not taken: the LDO settings are outside ESP-IDF's range; nothing is written ldo=efuse dig=0x00000020 rtc=0x0000001b",
+  "SOS pll160: the boot goes on systimer_conf=0x46000000",
+  "{hal} halt pass",
+]
+
+[[case]]
+name = "boot_pll240"
+# The same boot at the `pll240` clock key, on the emulator's path
+# as `boot_pll80`, with the eFuse uncalibrated: both LDOs raised
+# to ESP-IDF's defaults for 240 MHz, RTC first, then the wait,
+# then the three stores with CPUPERIOD_SEL 2 (the device trace
+# holds each). The emulator finds the CPU at 80 MHz, so this is
+# ESP-IDF's path going up.
+boards = ["esp32s3", "esp32"]
+clock = "pll240"
+expect-stores = [
+  [0x60023000, 0xc6000000], [0x6000e000, 0x051c046d], [0x6000e000, 0x051c066d],
+  [0x60023004, 0x40000000], [0x60023004, 0x40000000], [0x600c0010, 2],
+  [0x600c0060, 0x000a8400], [0x600c0060, 0x000a8400],
+]
+expect-out = [
+  "{rom}",
+  "{hal} clock pll240 sysclk=0x000a8401->0x000a8401 cpu_per=0x00000000->0x00000000 options0=0x00000000->0x00000000 bbpll=kept ana_conf0=0x00000000 mhz=",
+  " uart_clk=0x15122500 mspi_core=0x00000000 mspi_clock=0x00000000 rtc_date=0x00000000 ldo=default dig=0x0000001c rtc=0x0000001c ext_dig_dreg=0x00000000->0x00000000 ext_rtc_dreg=0x00000000->0x00000000\n",
+  "{banner} ({chip})",
+  "SOS: bad root image: no root image appended",
+  "{hal} halt fail code=0x00000004",
+]
+expect-clean-exit = false
+expect-status = 4
+
+[case.expect-counter-span]
+after = [0x6000e000, 0x051c066d]
+before = [0x600c0010, 2]
+counter = 0x60023044
+at-least = 640
+step-at-most = 32
+
+[case.on.esp32]
+without = ["expect-stores", "expect-counter-span"]
+expect-out = [
+  "{rom}",
+  "{hal} clock pll240 clk_conf=0x20000000->0x28000000 cpu_per=0x00000000->0x00000002 options0=0x",
+  " clkdiv=0x",
+  "->0x007002b6 bbpll lref=0x",
+  " cycles_per_1000_counts=",
+  "{banner} ({chip})",
+  "SOS: bad root image: no root image appended",
+  "{hal} halt fail code=0x00000004",
+]
+
+[[case]]
+name = "boot_pll240_calibrated"
+# And on the calibrated eFuse: the `240m` settings computed from
+# it, which differ in both fields from the `non_240m` pair
+# `boot_pll160_calibrated` writes.
+clock = "pll240"
+expect-stores = [
+  [0x60023000, 0xc6000000], [0x6000e000, 0x051f046d], [0x6000e000, 0x051b066d],
+  [0x60023004, 0x40000000], [0x60023004, 0x40000000], [0x600c0010, 2],
+  [0x600c0060, 0x000a8400], [0x600c0060, 0x000a8400],
+]
+expect-out = [
+  "{rom}",
+  "{hal} clock pll240 sysclk=0x000a8401->0x000a8401 cpu_per=0x00000000->0x00000000 options0=0x00000000->0x00000000 bbpll=kept ana_conf0=0x00000000 mhz=",
+  " uart_clk=0x15122500 mspi_core=0x00000000 mspi_clock=0x00000000 rtc_date=0x00000000 ldo=efuse dig=0x0000001b rtc=0x0000001f ext_dig_dreg=0x00000000->0x00000000 ext_rtc_dreg=0x00000000->0x00000000\n",
+  "{banner} ({chip})",
+  "SOS: bad root image: no root image appended",
+  "{hal} halt fail code=0x00000004",
+]
+expect-clean-exit = false
+expect-status = 4
+
+[case.efuse]
+0x60007050 = 0x02000000
+0x60007054 = 0x9c598000
+0x60007058 = 50260
+0x6000706c = 1
+
+[case.expect-counter-span]
+after = [0x6000e000, 0x051b066d]
+before = [0x600c0010, 2]
+counter = 0x60023044
+at-least = 640
+step-at-most = 32
+
+[[case]]
+name = "pll240_refused"
+# The `pll240` key handed a digital setting for 240 MHz outside
+# the range ESP-IDF's arithmetic gives it, as `pll160_refused`.
+src = "tests/xtensa/pll240_refused.saw"
+clock = "pll240"
+device-untouched = [
+  0x6000e000, 0x6000e044, 0x6000e048, 0x600c0010, 0x600c0060, 0x60023000,
+]
+expect-out = [
+  "{rom}",
+  "{hal} clock pll240 not taken: the LDO settings are outside ESP-IDF's range; nothing is written ldo=efuse dig=0x00000020 rtc=0x0000001c",
+  "SOS pll240: the boot goes on systimer_conf=0x46000000",
+  "{hal} halt pass",
+]
+
+[[case]]
+name = "xtal40_found_at_240"
+# Each key below 240 MHz handed a CPU found at 240
+# (`clock_found_240.saw`): it lowers nothing, writes nothing
+# (not even SYSTIMER's CONF, which still reads its reset value;
+# nor RTC_CNTL_OPTIONS0), says so, and the boot goes on.
+#
+# The clock words a part reads with the CPU at 240 MHz: SYSCLK_CONF on
+# the PLL, CPU_PER_CONF with PLL_FREQ_SEL 1 and CPUPERIOD_SEL 2
+# (`clock_found_240.saw` hands them to a key). A key below 240 prints
+# this and writes nothing: no clock word, no analog-bus word and not
+# SYSTIMER's CONF.
+src = "tests/xtensa/clock_found_240.saw"
+clock = "xtal40"
+device-untouched = [
+  0x6000e000, 0x6000e044, 0x6000e048, 0x600c0010, 0x600c0060, 0x60023000,
+  0x60008000,
+]
+expect-out = [
+  "{rom}",
+  "{hal} clock xtal40 not taken: the CPU was found at 240 MHz, which this key does not lower; nothing is written sysclk=0x000a8400 cpu_per=0x0000000e",
+  "SOS clockfound: the boot goes on systimer_conf=0x46000000",
+  "{hal} halt pass",
+]
+
+[[case]]
+name = "pll80_found_at_240"
+src = "tests/xtensa/clock_found_240.saw"
+clock = "pll80"
+device-untouched = [
+  0x6000e000, 0x6000e044, 0x6000e048, 0x600c0010, 0x600c0060, 0x60023000,
+  0x60008000,
+]
+expect-out = [
+  "{rom}",
+  "{hal} clock pll80 not taken: the CPU was found at 240 MHz, which this key does not lower; nothing is written sysclk=0x000a8400 cpu_per=0x0000000e",
+  "SOS clockfound: the boot goes on systimer_conf=0x46000000",
+  "{hal} halt pass",
+]
+
+[[case]]
+name = "pll160_found_at_240"
+src = "tests/xtensa/clock_found_240.saw"
+clock = "pll160"
+device-untouched = [
+  0x6000e000, 0x6000e044, 0x6000e048, 0x600c0010, 0x600c0060, 0x60023000,
+  0x60008000,
+]
+expect-out = [
+  "{rom}",
+  "{hal} clock pll160 not taken: the CPU was found at 240 MHz, which this key does not lower; nothing is written sysclk=0x000a8400 cpu_per=0x0000000e",
+  "SOS clockfound: the boot goes on systimer_conf=0x46000000",
+  "{hal} halt pass",
+]
+
+[[case]]
+name = "pll240_found_at_240"
+# And `pll240` handed the same words: it is not lowering, so it
+# takes its switch, the two LDO writes and the wait first, as
+# `boot_pll240` does.
+src = "tests/xtensa/clock_found_240.saw"
+clock = "pll240"
+expect-stores = [
+  [0x60023000, 0xc6000000], [0x6000e000, 0x051c046d], [0x6000e000, 0x051c066d],
+  [0x60023004, 0x40000000], [0x60023004, 0x40000000], [0x600c0010, 2],
+  [0x600c0060, 0x000a8400], [0x600c0060, 0x000a8400],
+]
+expect-out = [
+  "{rom}",
+  "{hal} clock pll240 sysclk=0x000a8400->0x000a8401 cpu_per=0x0000000e->0x00000000 options0=0x00000000->0x00000000 bbpll=kept ana_conf0=0x00000000 mhz=",
+  " uart_clk=0x15122500 mspi_core=0x00000000 mspi_clock=0x00000000 rtc_date=0x00000000 ldo=default dig=0x0000001c rtc=0x0000001c ext_dig_dreg=0x00000000->0x00000000 ext_rtc_dreg=0x00000000->0x00000000\n",
+  "SOS clockfound: the boot goes on systimer_conf=0xc6000000",
+  "{hal} halt pass",
+]
+
+[case.expect-counter-span]
+after = [0x6000e000, 0x051c066d]
+before = [0x600c0010, 2]
+counter = 0x60023044
+at-least = 640
+step-at-most = 32
+
+[[case]]
+name = "xtal40_found_crystal"
+# The `xtal40` key handed a CPU on the crystal with CPUPERIOD_SEL
+# 2 (`clock_found_crystal.saw`): not at 240 MHz, so it takes its
+# switch and prints its line, with the words handed in as the
+# ones found.
+src = "tests/xtensa/clock_found_crystal.saw"
+clock = "xtal40"
+expect-out = [
+  "{rom}",
+  "{hal} clock xtal40 sysclk=0x000a8001->0x000a8401 cpu_per=0x0000000e->0x00000000 mhz=",
+  "SOS clockfound: the boot goes on",
+  "{hal} halt pass",
+]
+
+[[case]]
+name = "clock_ticks_xtal40"
+# The ROM's ticks per microsecond after each clock key
+# (`clock_ticks.saw`): the word is set to 7 first, read back with
+# `ets_get_cpu_frequency` once the key has run, and is the key's MHz
+# (ESP-IDF's `esp_rom_set_cpu_ticks_per_us`). The `rom` key writes no
+# clock word, so it leaves the 7: the line a key with its write
+# removed prints, which is what the other four are held apart from.
+src = "tests/xtensa/clock_ticks.saw"
+clock = "xtal40"
+expect-out = ["{rom}", "SOS ticks: 0x00000028", "{hal} halt pass"]
+
+[[case]]
+name = "clock_ticks_pll80"
+src = "tests/xtensa/clock_ticks.saw"
+clock = "pll80"
+expect-out = ["{rom}", "SOS ticks: 0x00000050", "{hal} halt pass"]
+
+[[case]]
+name = "clock_ticks_pll160"
+src = "tests/xtensa/clock_ticks.saw"
+clock = "pll160"
+expect-out = ["{rom}", "SOS ticks: 0x000000a0", "{hal} halt pass"]
+
+[[case]]
+name = "clock_ticks_pll240"
+src = "tests/xtensa/clock_ticks.saw"
+clock = "pll240"
+expect-out = ["{rom}", "SOS ticks: 0x000000f0", "{hal} halt pass"]
+
+[[case]]
+name = "clock_ticks_rom"
+src = "tests/xtensa/clock_ticks.saw"
+clock = "rom"
+expect-out = ["{rom}", "SOS ticks: 0x00000007", "{hal} halt pass"]
+
+[[case]]
+name = "s3_dbias_probe"
+# The read-only eFuse calibration probe: the four eFuse words
+# that hold the LDO calibration, their fields, and the settings
+# ESP-IDF would choose from them (`s3dbias`, ABI.md §14b), with
+# nothing written beyond what every image writes. The emulator's
+# eFuse reads 0 (the smoke gives it no file), a block version
+# below the PVT scheme's, so the settings are ESP-IDF's defaults.
+src = "tests/xtensa/s3_dbias_probe.saw"
+read-only-probe = true
+pure-modules = { s3dbias = "hal/xtensa-esp32s3/dbias/src" }
+expect-out = [
+  "{rom}",
+  "SOS dbiasprobe: efuse sys3=0x00000000 sys4=0x00000000 sys5=0x00000000 part1_data4=0x00000000",
+  "SOS dbiasprobe: fields blk_version_major=0x00000000 blk_version_minor=0x00000000 k_rtc_ldo=0x00000000 k_dig_ldo=0x00000000 v_rtc_dbias20=0x00000000 v_dig_dbias20=0x00000000 dig_dbias_hvt=0x00000000 pvt=no",
+  "SOS dbiasprobe: dbias source=default dig1v3=0x0000001f dig_240m=0x0000001c rtc_240m=0x0000001c dig_non_240m=0x0000001b rtc_non_240m=0x0000001b check=ok",
+  "{hal} halt pass",
+]
+
+[[case]]
+name = "s3_dbias_probe_calibrated"
+# The same probe on a calibrated eFuse, given to the emulator as
+# a file (`efuse`): block version 1.2, negative slopes and
+# voltages (each field's sign bit set) and DIG_DBIAS_HVT 24, each
+# at its own bits with the words around it clear. The settings
+# are the ones the image builder's tests hold to ESP-IDF's
+# arithmetic for these fields (`tests/s3_dbias.saw`).
+src = "tests/xtensa/s3_dbias_probe.saw"
+read-only-probe = true
+pure-modules = { s3dbias = "hal/xtensa-esp32s3/dbias/src" }
+expect-out = [
+  "{rom}",
+  "SOS dbiasprobe: efuse sys3=0x02000000 sys4=0x9c598000 sys5=0x0000c454 part1_data4=0x00000001",
+  "SOS dbiasprobe: fields blk_version_major=0x00000001 blk_version_minor=0x00000002 k_rtc_ldo=0x0000004c k_dig_ldo=0x00000045 v_rtc_dbias20=0x00000093 v_dig_dbias20=0x0000008a dig_dbias_hvt=0x00000018 pvt=yes",
+  "SOS dbiasprobe: dbias source=efuse dig1v3=0x0000001f dig_240m=0x0000001b rtc_240m=0x0000001f dig_non_240m=0x0000001a rtc_non_240m=0x0000001e check=ok",
+  "{hal} halt pass",
+]
+
+[case.efuse]
+0x60007050 = 0x02000000
+0x60007054 = 0x9c598000
+0x60007058 = 50260
+0x6000706c = 1
+
+[[case]]
+name = "pll_bringup"
+# The BBPLL's bring-up (ABI.md §14d): its ROM calls go through
+# the stub and return; the emulator has no analog block, so the
+# calibration is never reported done and the bring-up answers
+# that (1) instead of waiting for ever; and the three power-down
+# bits it clears in RTC_CNTL_OPTIONS0, which the emulator keeps,
+# come back clear with the bits beside them as they were.
+src = "tests/xtensa/pll_bringup.saw"
+expect-out = [
+  "{rom}",
+  "SOS pll: bringup=0x00000001 options0=0x1c000000",
+  "{hal} halt pass",
+]
+
+[[case]]
+name = "systimer_read"
+# The SYSTIMER read's costs: every number is host time here, so
+# only the lines are held.
+boards = ["esp32s3-r8"]
+src = "tests/xtensa/systimer_read.saw"
+flash-commands = ["0xab"]
+expect-out = [
+  "{rom}",
+  "SOS systimer: before conf=",
+  "SOS systimer: cpu ",
+  "SOS systimer: now x1 cycles min=",
+  "SOS systimer: now x10 cycles min=",
+  "SOS systimer: UPDATE to VALUE_VALID cycles min=",
+  "SOS systimer: UPDATE to VALUE_VALID polls min=",
+  "SOS systimer: VALUE_LO moved with no UPDATE, 1000 cycles apart min=",
+  "SOS systimer: 100 us spin, ticks between snapshots min=",
+  "SOS systimer: 100 us spin, spin cycles min=",
+  "SOS systimer: 100 us spin, cycles snapshot to snapshot min=",
+  "SOS systimer: 1 ms spin, ticks between snapshots min=",
+  "SOS systimer: 1 ms spin, spin cycles min=",
+  "SOS systimer: 1 ms spin, cycles snapshot to snapshot min=",
+  "SOS systimer: after conf=",
+  "{hal} halt pass",
+]
+
+[[case]]
+name = "clock_stop_ratio"
+# Each stop of the PLL switch, made by a harness key that asks for
+# it. The emulator models each key's ratio of CCOUNT to TIMG0's
+# counter, so a count stated wrong is measured wrong. The stops end the
+# emulator with their own status, and the banner never prints.
+boards = ["esp32"]
+clock = "test-bad-ratio"
+expect-out = [
+  "{rom}",
+  "{hal} clock pll80 not taken: the CPU does not run at the key's speed",
+]
+expect-clean-exit = false
+expect-status = 115
+
+[[case]]
+name = "clock_stop_speed"
+boards = ["esp32"]
+clock = "test-bad-speed"
+expect-out = ["{rom}", "{hal} clock pll120 not taken: no such speed"]
+expect-clean-exit = false
+expect-status = 114
+
+[[case]]
+name = "clock_stop_wait_found"
+boards = ["esp32"]
+clock = "test-slow-found"
+expect-out = [
+  "{rom}",
+  "{hal} clock pll80 not taken: the RTC slow clock gave no cycle",
+]
+expect-clean-exit = false
+expect-status = 113
+
+[[case]]
+name = "clock_stop_wait_bbpll"
+boards = ["esp32"]
+clock = "test-slow-bbpll"
+expect-out = [
+  "{rom}",
+  "{hal} clock pll80 not taken: the RTC slow clock gave no cycle",
+]
+expect-clean-exit = false
+expect-status = 113
+
+[[case]]
+name = "clock_stop_wait_final"
+boards = ["esp32"]
+clock = "test-slow-final"
+expect-out = [
+  "{rom}",
+  "{hal} clock pll80 not taken: the RTC slow clock gave no cycle",
+]
+expect-clean-exit = false
+expect-status = 113

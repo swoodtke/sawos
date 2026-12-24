@@ -4693,7 +4693,7 @@ load. The isolated tiers enforce both halves. The suite shows the syscall-path
 half: the object-model cases reach the kernel through syscalls, so one case can
 run unchanged on each tier. The gate runs on riscv32 and on arm64 every case
 that applies there. On the flat build profile it boots the smoke list
-(`FLAT_SMOKE` in `tools/sos_runner.py`), which has a case through each hardware
+(`tests/cases/smoke.toml`), which has a case through each hardware
 path, and builds, links and checks the others that apply, which
 `make sos-test-full` boots too. Two kinds of case do not apply to the flat
 profile. One is a case whose assertion is a hardware denial

@@ -1,0 +1,683 @@
+format = 1
+
+[[case]]
+name = "posix_suite"
+# The single-boot runner's own suite (`posix/tests/suite`): `posixrun` as
+# `procd`'s first program runs the shard's tests in one boot, and the
+# transcript is judged against `expected.toml` (`tools/posixsuite.py`).
+# One test passes, one fails, one crashes, one reports testcases, one
+# prints a result line of the runner's own on stdout and stderr and passes
+# only with nothing on its stdin, one names a program the image lacks
+# (`errors`), one leaves files with the longest names there are and the
+# next passes only when they are gone, one leaves a sleeper in a session
+# of its own, one passes only when the sleeper is gone, one prints more
+# than the runner keeps (`cut`), and the last two are reported `hung`: one
+# computes for ever and makes no trap, and one blocks on a pipe nothing
+# writes. `posix_suite_unknown` types a name the shard lacks beside one it
+# has (`unknown`), and the name it lacks begins with one it has.
+arches = ["arm64"]
+image-file = { arm64 = "posix_suite_arm64.toml" }
+dialogue = [{ after = "@posixrun ready", type = "*\n" }]
+# The `spin` and `hang` tests spend a whole guard each, which takes the boot
+# past what the suite's default clears: the deadline is four times the slowest
+# boot at twice as many jobs as the host has cores (see `timeout-s` in
+# docs/formats.md).
+timeout-s = 90
+expect-out = ["{banner}"]
+
+[case.suite]
+list = "posix/tests/suite/example.list"
+expected = "posix/tests/suite/expected.toml"
+cut = ["big"]
+errors = { missing = "spawn:2" }
+
+[[case]]
+name = "posix_suite_mutant_group_only"
+# The runner ends only the test's process group after a test. The
+# `leave` test's sleeper is in a session of its own, outlives the
+# group, and is re-parented to pid 1, whose reap of every child then
+# waits on it for ever, so the shard stops inside that test.
+like = "posix_suite"
+timeout-red = "the rule is that the runner ends every process after a test, so that the reap of its children returns; without it the reap waits for ever on a process outside the test's group, and nothing the runner could print comes first"
+red-by = [
+  "QEMU hung",
+  "not run: leave (running when the boot ended), alone, big, spin, hang",
+]
+
+[[case.mutate]]
+package = "posix/runner"
+file = "main.c"
+old = "static void clear_machine(void)"
+new = "static void clear_machine(pid_t group)"
+
+[[case.mutate]]
+package = "posix/runner"
+file = "main.c"
+old = """
+kill(-1, SIGKILL);
+\tfor (;;) {"""
+new = """
+if (group > 0)
+\t\tkill(-group, SIGKILL);
+\tfor (;;) {"""
+
+[[case.mutate]]
+package = "posix/runner"
+file = "main.c"
+old = "\tclear_machine();"
+new = "\tclear_machine(pid);"
+
+[[case]]
+name = "posix_suite_mutant_spawn_error"
+# Each path of the runner the suite takes only for one test is
+# removed in turn: the spawn error's report, the mark of cut output
+# and the report of a name the shard lacks.
+like = "posix_suite"
+red-by = [
+  "missing: the suite says the guest cannot run it (error=spawn:2), and it ended exit=0",
+]
+
+[[case.mutate]]
+package = "posix/runner"
+file = "main.c"
+old = """
+\tif (err != 0) {
+\t\tputs_(" error=spawn:");"""
+new = """
+\tif (0) {
+\t\tputs_(" error=spawn:");"""
+
+[[case]]
+name = "posix_suite_mutant_cut"
+like = "posix_suite"
+red-by = ["big: no CUT line"]
+
+[[case.mutate]]
+package = "posix/runner"
+file = "main.c"
+old = "\tif (len == OUT_MAX)\n"
+new = "\tif (len == OUT_MAX + 1)\n"
+
+[[case]]
+name = "posix_suite_mutant_litter"
+# A test's directory cleared by paths of a fixed length, which the
+# longest names do not fit.
+like = "posix_suite"
+dialogue = [{ after = "@posixrun ready", type = "litter swept\n" }]
+red-by = [
+  "swept: expected pass, got fail (exit=1)",
+  "the litter is still there",
+]
+
+[case.suite]
+list = "posix/tests/suite/example.list"
+expected = "posix/tests/suite/expected.toml"
+cut = ["big"]
+errors = { missing = "spawn:2" }
+only = ["litter", "swept"]
+
+[[case.mutate]]
+package = "posix/runner"
+file = "main.c"
+old = "\t\t\tif (e->d_type != DT_DIR) {\n"
+new = """
+\t\t\tif (strlen(e->d_name) > 150)
+\t\t\t\tcontinue;
+\t\t\tif (e->d_type != DT_DIR) {
+"""
+
+[[case]]
+name = "posix_suite_mutant_litter_deep"
+# The same directory cleared to eight levels and no deeper.
+like = "posix_suite"
+dialogue = [{ after = "@posixrun ready", type = "litter swept\n" }]
+red-by = [
+  "litter: the guest could not remove all the test left",
+  "swept: expected pass, got fail (exit=1)",
+  "the litter is still there",
+]
+
+[case.suite]
+list = "posix/tests/suite/example.list"
+expected = "posix/tests/suite/expected.toml"
+cut = ["big"]
+errors = { missing = "spawn:2" }
+only = ["litter", "swept"]
+
+[[case.mutate]]
+package = "posix/runner"
+file = "main.c"
+old = "\t\t\tif (dirfd(d) != top) {\n"
+new = """
+\t\t\tif (dirfd(d) != top && *serial >= 8)
+\t\t\t\tcontinue;
+\t\t\tif (dirfd(d) != top) {
+"""
+
+[[case]]
+name = "posix_suite_mutant_no_tick"
+# The kernel arms no tick, whatever the image asks, so `spin` keeps its
+# core and the runner never takes the guard's alarm.
+like = "posix_suite"
+timeout-red = "the rule is that a test which makes no trap is preempted, so that the hang guard can end it; without the tick no other thread at its level runs again on its core, the runner's among them, and nothing is left to print the test's result or stop the machine"
+red-by = ["QEMU hung", "not run: spin (running when the boot ended), hang"]
+
+[[case.mutate]]
+file = "process.saw"
+old = "    (header.flags & BOOT_FLAG_NO_TICK) == 0\n"
+new = "    false\n"
+
+[[case]]
+name = "posix_suite_mutant_indent"
+# What keeps a test's bytes from the console and the console's from a
+# test, each removed in turn with `forge` alone typed. The judge takes
+# the first line that names a result for the test's and refuses each
+# after it: without the indent those are the second line `forge`
+# prints and the runner's own, and without stderr in the test's file
+# the runner's own alone. Without `/dev/null` the test's read waits on
+# the console.
+like = "posix_suite"
+dialogue = [{ after = "@posixrun ready", type = "forge\n" }]
+red-by = [
+  "a RESULT line outside its test: 'RESULT forge exit=0'\na RESULT line outside its test: 'RESULT forge exit=0'",
+]
+
+[case.suite]
+list = "posix/tests/suite/example.list"
+expected = "posix/tests/suite/expected.toml"
+cut = ["big"]
+errors = { missing = "spawn:2" }
+only = ["forge"]
+
+[[case.mutate]]
+package = "posix/runner"
+file = "main.c"
+old = "\t\tput(\"  \", 2);\n"
+new = ""
+
+[[case]]
+name = "posix_suite_mutant_stderr"
+like = "posix_suite"
+dialogue = [{ after = "@posixrun ready", type = "forge\n" }]
+red-by = ["a RESULT line outside its test: 'RESULT forge exit=0'"]
+
+[case.suite]
+list = "posix/tests/suite/example.list"
+expected = "posix/tests/suite/expected.toml"
+cut = ["big"]
+errors = { missing = "spawn:2" }
+only = ["forge"]
+
+[[case.mutate]]
+package = "posix/runner"
+file = "main.c"
+old = "\tposix_spawn_file_actions_adddup2(&fa, 1, 2);\n"
+new = ""
+
+[[case]]
+name = "posix_suite_mutant_stdin"
+like = "posix_suite"
+dialogue = [{ after = "@posixrun ready", type = "forge\n" }]
+red-by = ["forge: expected pass, got hung (hung)"]
+
+[case.suite]
+list = "posix/tests/suite/example.list"
+expected = "posix/tests/suite/expected.toml"
+cut = ["big"]
+errors = { missing = "spawn:2" }
+only = ["forge"]
+
+[[case.mutate]]
+package = "posix/runner"
+file = "main.c"
+old = "\tposix_spawn_file_actions_addopen(&fa, 0, \"/dev/null\", O_RDONLY, 0);\n"
+new = ""
+
+[[case]]
+name = "posix_suite_unknown"
+arches = ["arm64"]
+image-file = { arm64 = "posix_suite_arm64.toml" }
+dialogue = [{ after = "@posixrun ready", type = "pass hangs\n" }]
+expect-out = ["{banner}"]
+
+[case.suite]
+list = "posix/tests/suite/example.list"
+expected = "posix/tests/suite/expected.toml"
+only = ["pass"]
+unknown = ["hangs"]
+
+[[case]]
+name = "posix_suite_mutant_unknown"
+like = "posix_suite_unknown"
+red-by = ["no UNKNOWN line for 'hangs'"]
+
+[[case.mutate]]
+package = "posix/runner"
+file = "main.c"
+old = '		if (!known && strcmp(word, "*") != 0) {'
+new = "\t\tif (0) {"
+
+[[case]]
+name = "posix_suite_mutant_name_prefix"
+# A typed word runs the test whose whole name it is: compared over the
+# name's length alone, `hangs` runs `hang`, which spends a guard.
+like = "posix_suite_unknown"
+timeout-s = 90
+red-by = [
+  "the tests ran as ['pass', 'hang'], not in the list's order from ['pass']",
+]
+
+[[case.mutate]]
+package = "posix/runner"
+file = "main.c"
+old = "\t\tif ((size_t)(line - w) == n && memcmp(w, name, n) == 0)"
+new = "\t\tif (memcmp(w, name, n) == 0)"
+
+[[case]]
+name = "posix_seam"
+# The seam suite (`posix/tests/seam`): C programs written against the POSIX
+# API that hold the C library where it meets the backend, all in one boot
+# through the single-boot runner. `main.c` there names them.
+arches = ["arm64"]
+image-file = { arm64 = "posix_seam_arm64.toml" }
+dialogue = [{ after = "@posixrun ready", type = "*\n" }]
+# Four times the slowest boot at twice as many jobs as the host has cores (see
+# `timeout-s` in docs/formats.md).
+timeout-s = 120
+expect-out = ["{banner}"]
+
+[case.suite]
+list = "posix/tests/seam/seam.list"
+expected = "posix/tests/seam/expected.toml"
+
+[[case]]
+name = "posix_seam_mutant_rules"
+# One rule broken for each family of the seam suite, all in one image:
+# each is a file of its own and shows in a test of its family, whose
+# lines `red-by` names. In order: a seek from here taken from the
+# start; a listing that loses the entry at an answer's end; a chunk
+# kept by a process that has freed it; the bytes at `AT_RANDOM` never
+# drawn; SETSIGDEF dropped; a handler not told who sent its signal;
+# musl's own `__map_file`, which leaves a zone file unread and every
+# time UTC; a socket's refusal that says there are no sockets at all,
+# which musl does not take for a name service that is not there; ESPIPE
+# answered as another number; and a listed name, a path's component and
+# a spawn's string that must be UTF-8.
+like = "posix_seam"
+red-by = [
+  "stdio_seek: expected pass, got fail (exit=1)",
+  "dirent_large: expected pass, got fail (exit=1)",
+  "malloc_exhaust: expected pass, got fail (exit=1)",
+  "startup_random: expected pass, got fail (exit=1)",
+  "spawn_signals: expected pass, got fail (exit=1)",
+  "signal_info: expected pass, got fail (exit=1)",
+  "time_zone: expected pass, got fail (exit=1)",
+  "0 is 1970-01-01 00:00:00 UTC +0000, dst 0, not 1970-01-01 01:30:00 OLD +0130",
+  "1768478400 is 2026-01-15 12:00:00 UTC +0000, dst 0, not 2026-01-15 08:30:00 NEW -0330",
+  "passwd_missing: expected pass, got fail (exit=1)",
+  "errno_failures: expected pass, got fail (exit=1)",
+  "names_files: expected pass, got fail (exit=1)",
+  "made, the listing ends: I/O error",
+  "61ff62 by its path: Invalid argument",
+  "names_cwd: expected pass, got fail (exit=1)",
+  "mkdir(raw_dir, 0755) == 0: Invalid argument",
+  "names_args: expected pass, got fail (exit=1)",
+  "the spawn of /bin/seam: Invalid argument",
+]
+
+[[case.mutate]]
+package = "posix/rt"
+file = "src/core/files.saw"
+old = "case Cur -> { origin = 1 },"
+new = "case Cur -> { origin = 0 },"
+
+[[case.mutate]]
+package = "drivers/tmpfs"
+file = "src/tree.saw"
+old = "return DirChunk(len: at, next: e as UInt64)"
+new = "return DirChunk(len: at, next: (e + 1) as UInt64)"
+
+[[case.mutate]]
+package = "posix/rt"
+file = "src/core/memory.saw"
+old = "if base < end && top > at && not holds_run(base, top) {"
+new = "if false {"
+
+[[case.mutate]]
+package = "posix/rt"
+file = "linux/start.c"
+old = "if (sosposix_random((word)random, RANDOM_LEN) != 0)"
+new = "if (0)"
+
+[[case.mutate]]
+package = "posix/rt"
+file = "src/core/spawn.saw"
+old = "            ignored_set = ignored_set & ~attrs.default_set.bits\n"
+new = ""
+
+[[case.mutate]]
+package = "posix/rt"
+file = "linux/frame.c"
+old = "\tsi.si_pid = (pid_t)info->pid;\n"
+new = ""
+
+[[case.mutate]]
+package = "posix/musl"
+file = "sos/map_file.c"
+old = "PROT_READ, MAP_PRIVATE, fd"
+new = "PROT_READ, MAP_SHARED, fd"
+
+[[case.mutate]]
+package = "posix/rt"
+file = "src/linux/decode.saw"
+old = "case Socket -> ret_errno(Errno.EAFNOSUPPORT),"
+new = "case Socket -> ret_errno(Errno.ENOSYS),"
+
+[[case.mutate]]
+package = "posix/rt"
+file = "src/linux/ret.saw"
+old = "case ESPIPE -> 29,"
+new = "case ESPIPE -> 22,"
+
+[[case.mutate]]
+package = "posix/rt"
+file = "src/core/files.saw"
+old = "import sosposix.core.errno.{Errno}\n"
+new = '''
+import std.data.{Data}
+import sosposix.core.errno.{Errno}
+'''
+
+[[case.mutate]]
+package = "posix/rt"
+file = "src/core/files.saw"
+old = "        var name = Vector<UInt8>()\n"
+new = '''
+        var checked = Data()
+        var checked_at = 0
+        while checked_at < size {
+            try! checked.push(wire[at + 2 + checked_at])
+            checked_at = checked_at + 1
+        }
+        let _ = try checked.to_string() catch { return Errno.EIO }
+        var name = Vector<UInt8>()
+'''
+
+[[case.mutate]]
+package = "posix/rt"
+file = "src/core/ns.saw"
+old = "import sosposix.core.errno.{Errno}\n"
+new = '''
+import std.data.{Data}
+import sosposix.core.errno.{Errno}
+'''
+
+[[case.mutate]]
+package = "posix/rt"
+file = "src/core/ns.saw"
+old = "            if n > NAME_MAX || len + 1 + n > PATH_MAX - 1 {\n"
+new = '''
+            var checked = Data()
+            var checked_at = 0
+            while checked_at < n {
+                try! checked.push(r[i + checked_at])
+                checked_at = checked_at + 1
+            }
+            let _ = try checked.to_string() catch { return Errno.EINVAL }
+            if n > NAME_MAX || len + 1 + n > PATH_MAX - 1 {
+'''
+
+[[case.mutate]]
+package = "posix/rt"
+file = "src/core/spawn.saw"
+old = "import sosposix.core.errno.{Errno}\n"
+new = '''
+import std.data.{Data}
+import sosposix.core.errno.{Errno}
+'''
+
+[[case.mutate]]
+package = "posix/rt"
+file = "src/core/spawn.saw"
+old = "    if BLOCK.text_put + text.len + 1 > BLOCK.text {\n"
+new = '''
+    var checked = Data()
+    var checked_at = 0
+    while checked_at < text.len {
+        try! checked.push((text.addr as UnsafePointer<UInt8>)[checked_at])
+        checked_at = checked_at + 1
+    }
+    let _ = try checked.to_string() catch { return Errno.EINVAL }
+    if BLOCK.text_put + text.len + 1 > BLOCK.text {
+'''
+
+[[case]]
+name = "posix_libctest_math"
+# musl's own tests, libc-test (`posix/libc-test`), in two shards: the math
+# tests, and the functional and regression ones, which start other programs
+# and so have toybox beside them. `expected.toml` says which fail here and
+# why, and `not-run.toml` which are in no shard. A test that prints a line
+# for each of its many failures is cut (`cut`).
+#
+# The lists' guard is a generous multiple of the slowest test's run on the
+# emulated core (functional.sscanf_long, which reads one number of 8 MiB),
+# and the deadline has room for one guard spent beside a boot four times
+# the slowest.
+arches = ["arm64"]
+image-file = { arm64 = "posix_libctest_math_arm64.toml" }
+dialogue = [{ after = "@posixrun ready", type = "*\n" }]
+timeout-s = 300
+expect-out = ["{banner}"]
+
+[case.suite]
+list = "posix/libc-test/math.list"
+expected = "posix/libc-test/expected.toml"
+
+[[case]]
+name = "posix_libctest_mutant_contract"
+# musl built as clang builds C unasked, a multiply and an add fused.
+like = "posix_libctest_math"
+dialogue = [{ after = "@posixrun ready", type = "math.yn\n" }]
+red-by = ["math.yn: expected pass, got fail (exit=1)"]
+
+[case.suite]
+list = "posix/libc-test/math.list"
+expected = "posix/libc-test/expected.toml"
+only = ["math.yn"]
+
+[[case.mutate]]
+package = "posix/musl"
+file = "Saw.toml"
+old = "\"-frounding-math\", \"-ffp-contract=off\",\n"
+new = "\"-frounding-math\",\n"
+
+[[case]]
+name = "posix_libctest_general"
+arches = ["arm64"]
+image-file = { arm64 = "posix_libctest_general_arm64.toml" }
+dialogue = [{ after = "@posixrun ready", type = "*\n" }]
+timeout-s = 300
+expect-out = ["{banner}"]
+
+[case.suite]
+list = "posix/libc-test/general.list"
+expected = "posix/libc-test/expected.toml"
+cut = ["functional.wordexp"]
+
+[[case]]
+name = "posix_libctest_mutant_unpatched"
+# libc-test's patched files, each in its form as upstream has it. Four
+# tests, and three that a helper fills the memory for, fail at what the
+# patch takes away; the last reads a table that nothing in the program
+# defines. With them, two faults musl had, put back in its look-up of a
+# user: an `errno` from before the call is answered as the call's, and
+# an entry that was not found is copied. Neither is reached in an image
+# with no `/etc/passwd`.
+#
+# musl's `regexec` with one of its two patches taken out, each red by the
+# test of what that patch mends.
+#
+# What `posix_libctest_mutant_unpatched` runs: the four tests of
+# `posix/libc-test/patches` that fail at run time without their patch (the
+# fifth, functional.tls_align, does not link), the three that the patched
+# helper `memfill.c` fills the memory for, and the two of musl's look-up of a
+# user.
+like = "posix_libctest_general"
+red-by = [
+  "functional.sscanf_long: expected pass, got fail (exit=1)",
+  "functional.vfork: expected pass, got fail (exit=1)",
+  "regression.fflush-exit: expected pass, got fail (exit=1)",
+  "regression.pthread_atfork-errno-clobber: expected pass, got fail (exit=1)",
+  "regression.malloc-oom: expected pass, got fail (exit=1)",
+  "regression.setenv-oom: expected pass, got fail (exit=1)",
+  "regression.pthread_create-oom: expected pass, got fail (exit=1)",
+  "regression.getpwnam_r-errno: expected pass, got fail (exit=1)",
+  "regression.getpwnam_r-crash: expected pass, got fail (signal=SIGSEGV)",
+]
+
+[case.suite]
+list = "posix/libc-test/general.list"
+expected = "posix/libc-test/expected.toml"
+cut = ["functional.wordexp"]
+only = [
+  "functional.sscanf_long",
+  "functional.vfork",
+  "regression.fflush-exit",
+  "regression.pthread_atfork-errno-clobber",
+  "regression.malloc-oom",
+  "regression.setenv-oom",
+  "regression.pthread_create-oom",
+  "regression.getpwnam_r-errno",
+  "regression.getpwnam_r-crash",
+]
+
+[[case.dialogue]]
+after = "@posixrun ready"
+type = "functional.sscanf_long functional.vfork regression.fflush-exit regression.pthread_atfork-errno-clobber regression.malloc-oom regression.setenv-oom regression.pthread_create-oom regression.getpwnam_r-errno regression.getpwnam_r-crash\n"
+
+[[case.mutate]]
+package = "posix/libc-test/general"
+file = "Saw.toml"
+old = "../patched/src/functional/sscanf_long.c"
+new = "../upstream/src/functional/sscanf_long.c"
+
+[[case.mutate]]
+package = "posix/libc-test/general"
+file = "Saw.toml"
+old = "../patched/src/functional/vfork.c"
+new = "../upstream/src/functional/vfork.c"
+
+[[case.mutate]]
+package = "posix/libc-test/general"
+file = "Saw.toml"
+old = "../patched/src/regression/fflush-exit.c"
+new = "../upstream/src/regression/fflush-exit.c"
+
+[[case.mutate]]
+package = "posix/libc-test/general"
+file = "Saw.toml"
+old = "../patched/src/regression/pthread_atfork-errno-clobber.c"
+new = "../upstream/src/regression/pthread_atfork-errno-clobber.c"
+
+[[case.mutate]]
+package = "posix/libc-test/common"
+file = "Saw.toml"
+old = "../patched/src/common/memfill.c"
+new = "../upstream/src/common/memfill.c"
+
+[[case.mutate]]
+package = "posix/musl"
+file = "upstream/src/passwd/getpwent_a.c"
+old = "rv = ferror(f) ? errno : 0;"
+new = "rv = errno;"
+
+[[case.mutate]]
+package = "posix/musl"
+file = "upstream/src/passwd/getpw_r.c"
+old = """
+\tif (*res) {
+\t\tmemcpy"""
+new = """
+\tif (!rv) {
+\t\tmemcpy"""
+
+[[case]]
+name = "posix_libctest_mutant_regexec_multibyte"
+like = "posix_libctest_general"
+red-by = ["regression.regex-backref-oob: expected pass, got fail (exit=1)"]
+
+[case.suite]
+list = "posix/libc-test/general.list"
+expected = "posix/libc-test/expected.toml"
+cut = ["functional.wordexp"]
+only = ["regression.regex-backref-oob", "regression.regexec-backref"]
+
+[[case.dialogue]]
+after = "@posixrun ready"
+type = "regression.regex-backref-oob regression.regexec-backref\n"
+
+[[case.mutate]]
+package = "posix/musl"
+file = "patched/src/regex/regexec.c"
+old = "      pos_add_next = str_byte - (const char*)string - pos;\t\t      \\\n"
+new = ""
+
+[[case.mutate]]
+package = "posix/musl"
+file = "patched/src/regex/regexec.c"
+old = '''
+  pos = pos_start;
+  pos_add_next = str_byte - (const char*)string - pos;
+'''
+new = "  pos = pos_start;\n"
+
+[[case.mutate]]
+package = "posix/musl"
+file = "patched/src/regex/regexec.c"
+old = "(const char*)string + so, str_byte - pos_add_next,"
+new = "(const char*)string + so, str_byte - 1,"
+
+[[case.mutate]]
+package = "posix/musl"
+file = "patched/src/regex/regexec.c"
+old = "str_byte += bt_len - pos_add_next;"
+new = "str_byte += bt_len - 1;"
+
+[[case.mutate]]
+package = "posix/musl"
+file = "patched/src/regex/regexec.c"
+old = "\t      pos += bt_len - pos_add_next;"
+new = "\t      pos += bt_len - 1;"
+
+[[case]]
+name = "posix_libctest_mutant_regexec_repetition"
+like = "posix_libctest_general"
+red-by = ["regression.regexec-backref: expected pass, got fail (exit=1)"]
+
+[case.suite]
+list = "posix/libc-test/general.list"
+expected = "posix/libc-test/expected.toml"
+cut = ["functional.wordexp"]
+only = ["regression.regex-backref-oob", "regression.regexec-backref"]
+
+[[case.dialogue]]
+after = "@posixrun ready"
+type = "regression.regex-backref-oob regression.regexec-backref\n"
+
+[[case.mutate]]
+package = "posix/musl"
+file = "patched/src/regex/regexec.c"
+old = "if (next_c_start == L'\\0')"
+new = "if (next_c == L'\\0')"
+
+[[case]]
+name = "posix_libctest_mutant_tls_align"
+like = "posix_libctest_general"
+expect-build-error = "undefined symbol: t\n"
+red-by = []
+
+[[case.mutate]]
+package = "posix/libc-test/general"
+file = "Saw.toml"
+old = "../patched/src/functional/tls_align.c"
+new = "../upstream/src/functional/tls_align.c"

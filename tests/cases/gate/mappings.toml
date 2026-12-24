@@ -1,0 +1,876 @@
+# Memory, IoMemory and Mapping. Where a case ends in a fault it does its
+# positive work first and meets its refusal last: the transcript reads as
+# everything that worked, then the one thing that must not.
+#
+# A root that names an address takes it from a one-line C constant per
+# architecture (`tests/poolbase_<arch>.c`): a region has no bounds reader, so
+# where a pool is, is a fact the build publishes and the program expects.
+format = 1
+
+[[case]]
+name = "mapping_husk_base"
+# A Mapping whose target died names nobody. A held dead child takes
+# record 1, so the mapped child is record 2 in body 1. It dies with the
+# page mapped and stays held, and a second child lands in body 1 with a
+# page at the same row index. Three things are pinned:
+#
+#   counters syscalls=1   the dead mapped child's `Stats` after the
+#                         second create zeroed body 1's row: the
+#                         record's own copy, so its body link was
+#                         cleared at the teardown
+#   process={two} again   the mapped child released, a third child
+#                         takes record 2 and dies; its teardown stops
+#                         the kernel on a Mapping naming record 2 with
+#                         no row, so dying normally is the husk's
+#                         `target` disown
+#   the Revoked answers   `Base` on the husk, before any address, and
+#                         a `map` naming the dead third child
+root-pkg = "tests/mapping-husk-base"
+children = ["tests/child-fault"]
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS: process fault: bad handle process={one}",
+  "SOS huskbase: mapped into the first child",
+  "SOS: process fault: bad handle process={two}",
+  "SOS: process teardown handles={zero} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={two}",
+  "SOS huskbase: mapped into the second child",
+  "SOS huskbase: the first child's counters syscalls=1 faults=0",
+  "SOS: process fault: bad handle process={two}",
+  "SOS: process teardown handles={zero} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={two}",
+  "SOS huskbase: the third child is gone",
+  "SOS huskbase: the husk's base answered: what this call was waiting for is gone",
+  "SOS huskbase: map into the gone child answered: what this call was waiting for is gone",
+]
+
+[[case]]
+name = "mapping_husk_unmap"
+# The same husk, asked to `Unmap`: `Revoked`, and the second child's
+# row stays where it is, so its holder's own unmap succeeds. A second
+# unmap of that Mapping is the `BadState` fault: unmapped by its
+# holder is a different state from target died. The counters and the
+# reused record are pinned as in `mapping_husk_base`.
+root-pkg = "tests/mapping-husk-unmap"
+children = ["tests/child-fault"]
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS: process fault: bad handle process={one}",
+  "SOS huskunmap: mapped into the first child",
+  "SOS: process fault: bad handle process={two}",
+  "SOS: process teardown handles={zero} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={two}",
+  "SOS huskunmap: mapped into the second child",
+  "SOS huskunmap: the first child's counters syscalls=1 faults=0",
+  "SOS: process fault: bad handle process={two}",
+  "SOS: process teardown handles={zero} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={two}",
+  "SOS huskunmap: the third child is gone",
+  "SOS huskunmap: the husk's unmap answered: what this call was waiting for is gone",
+  "SOS huskunmap: the second child's mapping unmapped",
+  "SOS: process fault: object in the wrong state process={zero}",
+  "SOS: process teardown handles=",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "mapping_len"
+# A Mapping answers how long its row is (spec §2.5): the row's own
+# span, which `extend` does not raise and `grow` does.
+root-pkg = "tests/mapping-len"
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS maplen: len: 8192",
+  "SOS maplen: extended by a page, len: 8192",
+  "SOS maplen: grown by a page, len: 12288",
+  "SOS maplen: done",
+]
+
+[[case]]
+name = "mapping_grow_past"
+# A row grows over its allocation's bytes and no others (spec §2.5).
+# A mapped page's row grown before its allocation holds more is
+# `NoMemory`; extended by a page, a growth of two is still
+# `NoMemory`, and one of a page is served and reaches the new last
+# byte.
+root-pkg = "tests/mapping-grow-past"
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS growpast: a page past the allocation: this pool has no free range that long",
+  "SOS growpast: extended by a page, grown by two: this pool has no free range that long",
+  "SOS growpast: grown by one: ok, its last byte holds its mark: yes",
+  "SOS growpast: all home: total={pool_bytes} largest={pool_bytes}",
+  "SOS growpast: done",
+]
+
+[[case]]
+name = "mapping_grow_gone"
+# A Mapping whose target died cannot grow (spec §2.5, §2.10). Root
+# maps a page from its pool's front into a child and extends it; the
+# child (`child-grow-leg`, its exiting role) ends with 7, and root's
+# growth of the Mapping is `Revoked`. A growth off the grain through
+# it is still the `BadArg` fault, which ends root: the length is
+# judged before the target's death.
+root-pkg = "tests/mapping-grow-gone"
+children = ["tests/child-grow-leg"]
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS growgone: mapped a page into the child and extended it",
+  "SOS growgone: the child ended: status=65543",
+  "SOS growgone: len: what this call was waiting for is gone",
+  "SOS growgone: grow: what this call was waiting for is gone",
+  "SOS growgone: grow off the grain",
+  "SOS: process fault: argument outside its domain process={zero}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "mapping_grow_room"
+# A row's room where a mapping has an address of its own (spec
+# §2.5). A row mapped with two pages of room puts the next `map` three
+# pages up. Grown into the room by a page, the row leaves one page of
+# it, so with the second row unmapped a third `map` lands three pages
+# up again (four, had the room not shrunk). Grown into the last of
+# the room, one page more meets the third row: `NoResource`. A row
+# asking for a page of room is not placed in a one-page hole: the
+# third row unmapped below a fourth, a fifth lands past the fourth.
+arches = ["arm64"]
+root-pkg = "tests/mapping-grow-room"
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS growroom: the second row, pages past the first: 3",
+  "SOS growroom: grown into the room: ok",
+  "SOS growroom: a row made then, pages past the first: 3",
+  "SOS growroom: grown past the room: no room for what was asked",
+  "SOS growroom: a row with a page of room, pages past the first: 5",
+  "SOS growroom: done",
+]
+
+[[case]]
+name = "map_room_window"
+# A room must fit the grant window with its row (spec §2.5). A
+# mapped page with a MiB of room fits; with the window's whole length
+# of room it is `NoResource`, and no row was installed.
+arches = ["arm64"]
+root-pkg = "tests/map-room-window"
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS roomwindow: a MiB of room: ok",
+  "SOS roomwindow: the window's length of room: no room for what was asked, rows +0",
+  "SOS roomwindow: done",
+]
+
+[[case]]
+name = "map_room_identity"
+# Where a mapping's address is its memory's own, a room is recorded
+# as zero (spec §2.5): a page mapped with a GiB of room is not
+# refused, and the pool's next page maps at its own address, inside
+# the room a translating target would have kept.
+arches = ["riscv32", "riscv32-flat"]
+root-pkg = "tests/map-room-identity"
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS roomidentity: a GiB of room: ok",
+  "SOS roomidentity: the next page, at its own address: yes",
+  "SOS roomidentity: done",
+]
+
+[[case]]
+name = "grow_faults"
+# What growing in place refuses as a fault (spec §2.5). Root launches
+# `child-grow-leg` once per role and prints the §8 word it ends with:
+# `Faulted` (2) in the high half and the reason in the low. Extending
+# an allocation from the back, and growing through a Mapping minted
+# without `Grow`, are `AccessDenied`; a length of zero or off the
+# grain for either op, a growth of a device window's row, and a room
+# off the grain at `map` are `BadArg`; growing an unmapped Mapping is
+# `BadState`. A length off the grain is `BadArg` even where the pool
+# could not serve the extension (a second cut after the first) or
+# the growth would pass the allocation's end (no extension first):
+# the argument is judged before either status. A child whose call
+# returned would end `Exited` with 8, one refused a status with 97.
+root-pkg = "tests/grow-faults"
+children = ["tests/child-grow-leg"]
+pool = true
+device = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={four}",
+  "SOS growfaults: extend a page from the back: status=131075",
+  "SOS growfaults: extend by zero: status=131081",
+  "SOS growfaults: extend off the grain: status=131081",
+  "SOS growfaults: extend off the grain, the frontier elsewhere: status=131081",
+  "SOS growfaults: grow through a mapping without Grow: status=131075",
+  "SOS growfaults: grow by zero: status=131081",
+  "SOS growfaults: grow off the grain: status=131081",
+  "SOS growfaults: grow off the grain, past the allocation: status=131081",
+  "SOS growfaults: grow a device row: status=131081",
+  "SOS growfaults: grow an unmapped mapping: status=131077",
+  "SOS growfaults: map with room off the grain: status=131081",
+  "SOS growfaults: len through a mapping without Base: status=131075",
+  "SOS growfaults: len of an unmapped mapping: status=131077",
+  "SOS growfaults: done",
+]
+
+[[case]]
+name = "ring_short"
+# A server checks a received Memory's length before it touches a byte
+# (spec §2.5, `pktring`). Root gives `child-ring-server` a Memory of
+# one page, shorter than the ring's layout, and one of three. The
+# child maps each and asks its Mapping the row's length: the short
+# one is refused and counted, the long one accepted, and a mark the
+# child stores in its last word reads back through root's own
+# mapping. A third Memory, as long, is given without `MapWrite`: the
+# child refuses it by its rights, since mapping it read-write would
+# end the server.
+root-pkg = "tests/ring-short"
+children = ["tests/child-ring-server"]
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS ringshort: short ring: refused: a memory shorter than the ring: 4096, counted 1",
+  "SOS ringshort: ring accepted: the last word holds its mark",
+  "SOS ringshort: unwritable ring: refused: the rights lack MapWrite",
+  "SOS ringshort: the child ended: status=65536",
+  "SOS ringshort: root reads the mark: 305419896",
+  "SOS ringshort: done",
+]
+
+[[case]]
+name = "ring_short_mutant_map_only"
+like = "ring_short"
+red-by = ["SOS ringshort: unwritable ring: refused: the rights lack MapWrite"]
+
+[[case.mutate]]
+package = "tests/child-ring-server"
+file = "src/main.saw"
+old = "static RING_RIGHTS: UInt32 = MemoryRight.Map | MemoryRight.MapWrite"
+new = "static RING_RIGHTS: UInt32 = MemoryRight.Map"
+
+[[case]]
+name = "extend_isolation"
+# A grown row grants exactly what it grew over (spec §2.5). A page
+# extended and its row grown by a page reaches its new last byte;
+# extended once more and not grown, the first byte past the row is
+# the allocation's own and still the hardware's fault.
+root-pkg = "tests/extend-isolation"
+tier = "isolated"
+tier-reason = "the bytes past a row being unreachable is a property the Flat tier disclaims — the read would succeed"
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS extendiso: grown, its last byte holds its mark: yes",
+  "SOS extendiso: extended again, reading past the row",
+  "SOS: fault ",
+]
+expect-clean-exit = false
+
+[[case]]
+name = "map_basics"
+# Installation. Root maps a page into itself and writes it, the inverse of a
+# protection proof such as `process_isolation`. It is also half the
+# live-domain rule: the scheduler skips equal domains, so a map into the
+# running process that did not reload would never be installed and the write
+# below would fault instead of printing.
+#
+# The second view shows two rows over one allocation with different
+# access, allowed: read-write in root and read-only in a child, created
+# and never started, since two rows of one process never overlap
+# (spec §2.5). The read afterwards says the second view changed
+# nothing.
+root-pkg = "tests/map-basics"
+children = ["tests/child-fault"]
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS mapbasics: wrote 0x5a read 90",
+  "SOS mapbasics: mapped read-only into a child",
+  "SOS mapbasics: still 90",
+  "SOS mapbasics: done",
+]
+
+[[case]]
+name = "region_childimg_mutant_nobound"
+# The bound a boot region row meets the kernel's RAM by: with the children's
+# images no longer let through, the first blob row is refused.
+like = "map_basics"
+red-by = ["SOS: bad root image: boot region meets the kernel's RAM"]
+
+[[case.mutate]]
+file = "process.saw"
+old = "not (base >= hal.childimg_start() && top <= hal.childimg_end())"
+new = "true"
+
+[[case]]
+name = "map_unmap"
+# Revocation, and the live-domain rule end to end. Root maps, writes,
+# reads, unmaps, and touches again, and the touch has to die.
+#
+# The assertion is the presence of the fault: a kernel that edited the
+# grant record without reloading would let the touch land, the program
+# would print `UNREACHABLE` and exit non-zero on its own account, and
+# the missing line would be the tell. A revocation that does not revoke
+# until the next reschedule is not a revocation.
+#
+# The fault's tag and cause differ per machine (a load access fault
+# here, a data abort there), so what is asserted is that one was taken.
+root-pkg = "tests/map-unmap"
+# Isolated-only: the other property the tier word disclaims, `unmap`'s
+# revocation half. On this profile the row leaves the record, the
+# hardware forgets it, and the touch dies. On a flat profile the row
+# still leaves the record and the Mapping still dies (the kernel-side
+# bookkeeping does not depend on the tier), but the hardware goes on
+# permitting the access, so the program prints its own UNREACHABLE line
+# and exits non-zero on its own account.
+tier = "isolated"
+tier-reason = "unmap's revocation half is a property the Flat tier disclaims — the touch after unmap would succeed"
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS mapunmap: wrote 0x77 read 119",
+  "SOS mapunmap: unmapped",
+  "SOS: fault ",
+]
+expect-clean-exit = false
+
+[[case]]
+name = "map_into_child"
+# Installation across a process boundary: the launcher shape. Root maps
+# a page into a child it has created but not started, and the child
+# touches an address its image never declared. (`share_double_map`
+# carries this shape through to a conversation: the same install, plus
+# a row in root's own domain over the same region, plus bytes crossing
+# in both directions.)
+#
+# The map is before the start and is not a boot record, which is why
+# the give-freeze does not reach it: §12's set freezes at `start`
+# because a child's handles must be complete at its first instruction,
+# and a protection row is not a handle. The row reaches the child
+# through the ordinary switch-in replay, carrying a row that did not
+# come from an image.
+#
+# `status=65596` is `Exited`(1)<<16 | 60: the byte the child read back,
+# arriving as a value through the Process handle root kept. The same
+# fact as the child's console line, from the other side.
+root-pkg = "tests/map-into-child"
+children = ["tests/child-touch"]
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS mapchild: created",
+  "SOS mapchild: mapped a page into it",
+  "SOS mapchild: started",
+  "SOS childtouch: wrote 60 read 60",
+  "SOS: process exit: code={touch_mark} process={one}",
+  "SOS mapchild: root observed child status=65596",
+  "SOS mapchild: done",
+]
+
+[[case]]
+name = "mapped_bytes_held"
+# Releasing a mapped allocation's handle does not free bytes the
+# mapping covers. Root maps a two-page allocation into itself, stamps
+# a mark and releases the allocation's only handle while it is mapped;
+# a fresh two-page allocation from the pool is written through a
+# second mapping and the first is read back.
+#
+# `shares the bytes=0` is the line to read: the released allocation
+# is a husk and not a free range, so the fresh one is other bytes. A
+# kernel that freed it at the release would serve its range again,
+# first fit, and `shares` would be 1. After the first mapping is
+# unmapped the husk's bytes come home, read from the pool's count of
+# what it could allocate, and an allocation taken then, served from
+# them, reads zero: it carries no mark.
+root-pkg = "tests/mapped-bytes-held"
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS mapheld: wrote mark",
+  "SOS mapheld: released while mapped",
+  "SOS mapheld: fresh allocation shares the bytes=0",
+  "SOS mapheld: unmapped, the pool has the husk's bytes back=1",
+  "SOS mapheld: unmapped, a fresh allocation carries the mark=0",
+  "SOS mapheld: done",
+]
+
+[[case]]
+name = "iomemory_carve"
+# Device authority. A window is carved non-exclusively (the same range
+# twice, which an allocation could not do), mapped, and then a window
+# the machine's protection hardware cannot express is a fault.
+#
+# The refusal is one line for two different rules: one profile needs a
+# naturally-aligned power of two (one protection entry), the other a
+# whole number of pages, and `0xC00` is neither. That is what a per-HAL
+# predicate buys: the case is arch-free and the rule is not.
+#
+# X-on-device needs no line: `map(iomemory:)` takes no access argument,
+# so an executable register block is not a thing a caller can ask for.
+root-pkg = "tests/iomemory-carve"
+device = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS carve: carved twice",
+  "SOS carve: mapped",
+  "SOS carve: asking for a window this board cannot grant",
+  "SOS: process fault: argument outside its domain",
+  "SOS: process teardown",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "mapping_slot_free"
+# Mapping slots recycle.
+#
+# `rounds=12` is past `MAX_MAPPINGS`, so the slab is demonstrably
+# recycling, and past root's own row allowance too (its free rows,
+# clamped to the Mapping slab's capacity, so no more than
+# `MAX_MAPPINGS`), so `Unmap` is demonstrably crediting the ledger as
+# well as returning the row. One number carries both halves.
+#
+# The other two lines are the second-zero condition from both sides.
+# `husk wrote 94 read 94`: every handle on the region is destroyed and
+# its bytes are still there, so the slot survived the handle drop; a
+# kernel counting handles alone would have freed it with a protection
+# row still reaching those bytes. `recycled read 0`: the unmap takes
+# the last row, the range folds back into the pool's frontier, and the
+# next allocation of the same size is the same page, proven by a read
+# at its address, and the marker written through the first mapping is
+# cleared.
+root-pkg = "tests/mapping-slot-free"
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS mapfree: rounds=12 refused=0",
+  "SOS mapfree: husk wrote 94 read 94",
+  "SOS mapfree: recycled read 0",
+  "SOS mapfree: done",
+  "SOS: process teardown",
+]
+
+[[case]]
+name = "share_double_map"
+# Shared memory: one region, two rows, two address spaces. §2.5's own
+# words ("the same physical memory ... the shared-memory primitive") as
+# a transcript, and the first cross-process double map.
+#
+# Both directions, and each is proved twice. Root writes 0xA5 through
+# its own row; the child says it saw 165 and carries that byte out as
+# its exit code, which root reads back as the §8 status word
+# (`Exited`(1) << 16 | 165 = 65701). The child writes 0x5A; root loads
+# it back out of the same page. On a machine that does not translate
+# there is no copy step for either fact to hide in.
+#
+# Root installs the child's row, and the child holds no Memory handle, in
+# deliberate contrast with `child_echo_ns16550` and `child_echo_pl011`, where
+# root gave the capability away and the child installed its own row. Access
+# without possession, beside possession-then-install: the object model answers
+# both without a mode flag anywhere.
+root-pkg = "tests/share-double-map"
+children = ["tests/child-share"]
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS sharemap: created",
+  "SOS sharemap: mapped into both",
+  "SOS sharemap: wrote 165",
+  "SOS sharemap: started",
+  "SOS childshare: saw 165 wrote 90",
+  "SOS: process exit: code={share_mark} process={one}",
+  # `handles={two}` is the claim of this case, in the
+  # kernel's own accounting. The child's entire estate is
+  # the masked System it was given and the Process handle
+  # it derived from it. There is no Memory handle among
+  # them and no Mapping either: the row it read and wrote
+  # through belongs to a region its launcher still holds,
+  # installed by that launcher into this process's domain.
+  # Access without possession, counted.
+  "SOS: process teardown handles={two} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={one}",
+  "SOS sharemap: root observed child status=65701",
+  "SOS sharemap: read back 90",
+  "SOS sharemap: done",
+]
+
+[[case]]
+name = "map_exec_gated"
+# Executable is an authority. Root maps a page read-execute through its
+# full allocation handle and it installs, and unmaps it again; root
+# then mints a sibling with `MemoryRight.MapExecute` masked out, proves
+# that sibling is a working handle by mapping read-write through it,
+# and asks for read-execute through it, which ends the process. The
+# unmap is there because two rows of one process never overlap
+# (spec §2.5).
+#
+# The read-write line is what makes the refusal mean anything: without
+# it, a sibling broken in any of a dozen ways would produce the same
+# `access denied`. One handle, two asks, one refusal; the difference is
+# the bit.
+#
+# This is split across cases rather than one. A single case with three arms
+# (root maps X successfully, a mint-without-`MapExecute` is refused, `W|X` in
+# one row is refused) cannot work: two of those arms are faults, and a fault
+# ends the process ("a second probe after one would never run"). So the arms
+# are split in two: this case, whose positive arm and refusal are both about
+# the right, and `map_wx_refused`, whose positive arm and refusal are both
+# about the word.
+root-pkg = "tests/map-exec-gated"
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS execgate: mapped executable",
+  "SOS execgate: minted a sibling without MapExecute",
+  "SOS execgate: the sibling maps read-write",
+  "SOS execgate: asking for execute through it",
+  "SOS: process fault: access denied",
+  # Nine, and the arithmetic is the program: §12's three
+  # boot handles, the pool region, the Process handle
+  # `process_self` minted, the page allocated, the
+  # executable Mapping (unmapped before the control maps
+  # the page, and still a handle), the narrowed sibling,
+  # and the read-write Mapping it installed. The refused
+  # map minted nothing, which is what a fault before any
+  # allocation means.
+  "SOS: process teardown handles={nine} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={zero}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "map_write_gated"
+# Writable is an authority. Root maps a page read-write through its
+# full allocation handle and it installs, and unmaps it again; root
+# then mints a sibling with `MemoryRight.MapWrite` masked out, proves
+# that sibling is a working handle by mapping read-only through it,
+# and asks for read-write through it, which ends the process.
+root-pkg = "tests/map-write-gated"
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS writegate: mapped read-write",
+  "SOS writegate: minted a sibling without MapWrite",
+  "SOS writegate: the sibling maps read-only",
+  "SOS writegate: asking for write through it",
+  "SOS: process fault: access denied",
+  "SOS: process teardown handles={nine} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={zero}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "map_write_gated_mutant_unchecked"
+# `map` does not check `MapWrite`.
+like = "map_write_gated"
+red-by = ["SOS: process fault: access denied"]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "&& not obj.allows(MemoryRight.MapWrite)) {"
+new = "&& false) {"
+
+[[case]]
+name = "map_wx_refused"
+# W^X, per row. One allocation is mapped read-write into root and
+# read-execute into a child, created and never started (two rows of one
+# process never overlap, spec §2.5), so the JIT-shaped pattern survives
+# while every individual protection row is W^X.
+#
+# The refusal goes through root's full allocation handle, which carries
+# `MemoryRight.MapExecute` and has just proved it. So this cannot be
+# the exec gate wearing a different hat: every right is present and the
+# word is what is wrong, which is what `argument outside its domain`
+# says and `access denied` would not.
+root-pkg = "tests/map-wx-refused"
+children = ["tests/child-fault"]
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS mapwx: read-write here, wrote 107 read 107",
+  "SOS mapwx: read-execute in a child: one allocation, two rows",
+  "SOS mapwx: asking for write and execute in one row",
+  "SOS: process fault: argument outside its domain",
+  # Eleven: `map_exec_gated`'s nine minus the sibling it
+  # minted, since this case narrows nothing, plus the
+  # child's image, its destination and the child's
+  # Process handle. Two Mappings are among them, of one
+  # allocation, which is the second view counted rather
+  # than merely printed.
+  "SOS: process teardown handles={eleven} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={zero}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "map_needs_map"
+# Installing a region is `Memory.map`'s own right (spec §2.5, §3).
+# Root maps a page read-write through its full handle and unmaps it,
+# then mints a sibling keeping every right but `Map`: its word is
+# `Transfer | Mint | MapWrite | MapExecute` (9219). Read-write through
+# it asks
+# no execute, so the one right missing is `Map`, and the ask is an
+# `AccessDenied` fault, the case's last line.
+root-pkg = "tests/map-needs-map"
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS mapright: the full handle maps read-write",
+  "SOS mapright: a sibling without Map: rights=9219",
+  "SOS mapright: asking for read-write through it",
+  "SOS: process fault: access denied",
+  "SOS: process teardown",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "carve_keeps_rights"
+# A `Carve` window carries its parent handle's rights. The parent keeps
+# `Carve` and drops `Map`; a window carved from it, and one carved from
+# that, are live (the second carve) and are refused a map.
+root-pkg = "tests/carve-keeps-rights"
+device = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS carvekeep: minted a sibling without Map",
+  "SOS carvekeep: the window carves again",
+  "SOS carvekeep: asking to map the carved window",
+  "SOS: process fault: access denied",
+  "SOS: process teardown",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "map_placed"
+# Shared at per-process addresses: one page, two domains, two different
+# addresses, and both processes read and write the same bytes through
+# their own.
+#
+# The addresses are asserted as literals, deliberately. They are what the
+# kernel's VA policy answers (first fit at or above a process's own region
+# top, every image linked at `hal.USER_IMAGE_BASE` = 0x4020_0000, a region
+# `CHILD_REGION_LEN` long), so root's spacer and the child's only mapping
+# both land at 0x4024_0000 (1076101120) and root's second mapping one page
+# higher at 0x4024_1000 (1076105216). Pinning them makes the case an oracle
+# rather than a tautology: a policy change has to come here and say so.
+#
+# The two witnesses are independent. The console lines say the two
+# processes got different numbers; the status word (65731 = `Exited`(1) <<
+# 16 | 195) says the child really read the byte root wrote, through a path
+# no console line goes near.
+#
+# Aarch64 only: riscv32 keeps identity placement, so there the two
+# addresses would be one and the case would assert nothing.
+#
+# Placement's own pair: one region, two address spaces, two different
+# addresses. aarch64 only; riscv32 keeps identity placement, so there the two
+# addresses would be one and the case would assert nothing.
+arches = ["arm64"]
+root-pkg = "tests/map-placed"
+children = ["tests/child-placed"]
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS placed: created",
+  "SOS placed: spacer at 1076101120",
+  "SOS placed: root sees 1076105216",
+  "SOS placed: wrote 195",
+  "SOS placed: gave the region",
+  "SOS placed: started",
+  "SOS childplaced: mapped at 1076101120",
+  "SOS childplaced: saw 195 wrote 45",
+  "SOS placed: root observed child status=65731",
+  "SOS placed: read back 45",
+  "SOS placed: done",
+]
+
+[[case]]
+name = "map_over_in_place_image"
+# A child running in place in its blob, and the blob mapped into it:
+# the mapping would meet the child's code row, its first row, and is
+# `NoResource` (spec §2.5). Then its destination, where the one row
+# the child holds is its stack grant, every segment being in place:
+# `NoResource` too. The child then runs and exits.
+arches = ["riscv32", "riscv32-flat"]
+root-pkg = "tests/inplace-launch"
+child-asm = "child_inplace.S"
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS inplacelaunch: a mapping over the child's image: no room for what was asked",
+  "SOS inplacelaunch: a mapping over the child's stack: no room for what was asked",
+  "SOS-H",
+  "SOS inplacelaunch: the child exited from its image",
+]
+
+[[case]]
+name = "map_over_image_refused"
+# A mapping does not cover a row of its target's image or stack. A
+# launcher keeps the memory it gave `process_create`, so it can map the
+# child's own region into it; where a mapping's address is its memory's
+# own that row would lie over the child's code and data. Root maps the
+# region read-write into one child and read-execute into another: each
+# map is refused with `NoResource` where addresses are the memory's
+# own and taken at an address of its own where the target translates.
+# Either way a send from the child's code ends it with `BadBuffer`
+# (131083). Where the read-execute map is refused a thread entry in
+# the child's data ends it with `BadEntry` (131078); where it is taken
+# the child's whole region is memory it may execute, so none of it is
+# a buffer (spec §2.2) and the drain of its boot set ends it with
+# `BadBuffer`.
+root-pkg = "tests/map-over-image"
+children = ["tests/child-exec-fault"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS mapimg: read-write map: {own_map}",
+  "SOS mapimg: a send from the child's code is refused",
+  "SOS mapimg: read-execute map: {own_map}",
+  "SOS mapimg: {own_rx_map_end}",
+  "SOS mapimg: done",
+]
+
+[[case]]
+name = "map_overlap_refused"
+# A mapping does not overlap a row its target already holds (spec
+# §2.5). Root launches `child-buffer-rule` once per trial and maps into
+# it: its own destination (over its copied segments and its stack), an
+# allocation twice, an allocation read-only and then read-write, the
+# device window twice; and the stats region into root twice. Where a
+# mapping takes its memory's own address each second row would lie
+# over the first and is refused with `NoResource`; where the target
+# places a mapping it is taken at an address of its own. A device
+# window is mapped at its own address on every profile, so its second
+# map is refused on every profile.
+#
+# After the refused read-write map no row over the read-only view
+# permits write, so a `PipeCreate` record there ends the child with
+# `BadBuffer`: the kernel does not store where the process cannot.
+# Two allocations side by side, mapped in either order, only touch and
+# are both taken.
+#
+# The last trial spends the child's mapping allowance, which is two,
+# around refused maps: the window taken, 16 refused maps of it, an
+# allocation taken, and the next refused by the quota. A refused map
+# that charged would have spent the allowance early; one that
+# installed a row would have filled the grant record, which has 16
+# rows at most, and stopped the machine. The window mapped once more
+# then is refused by the quota as well, which is asked before the
+# rows are.
+#
+# A process's rows never overlap (spec §2.5, §5.6).
+root-pkg = "tests/map-overlap"
+children = ["tests/child-buffer-rule"]
+pool = true
+device = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={four}",
+  "SOS mapoverlap: the child's destination, over its segments and its stack: {own_map}",
+  "SOS mapoverlap: an allocation mapped twice: {own_map}",
+  "SOS mapoverlap: an allocation read-only, then read-write: {own_map}",
+  "SOS mapoverlap: a record at the read-only view: BadBuffer",
+  "SOS mapoverlap: a device window mapped twice: refused with NoResource",
+  "SOS mapoverlap: the stats region mapped twice: {own_map}",
+  "SOS mapoverlap: an allocation mapped where the last one ends: taken",
+  "SOS mapoverlap: an allocation mapped where the next one begins: taken",
+  "SOS mapoverlap: refused maps installed nothing and charged nothing",
+  "SOS mapoverlap: done",
+]
+
+[[case]]
+name = "map_overlap_carves"
+# Where a mapping meets a row, to the grain (spec §2.5). Carves of the
+# console UART's page, each a naturally aligned power of two, mapped
+# into root around the eight bytes at offset 8: a carve over its first
+# or its last four bytes, or holding it, is refused with `NoResource`,
+# and one ending where it begins or beginning where it ends is taken.
+#
+# riscv32 only: arm64 grants a device window by the page, and the
+# window is one page.
+arches = ["riscv32", "riscv32-flat"]
+root-pkg = "tests/map-overlap-carves"
+device = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS mapcarves: eight bytes at offset 8: taken",
+  "SOS mapcarves: its first four bytes again: refused with NoResource",
+  "SOS mapcarves: its last four bytes again: refused with NoResource",
+  "SOS mapcarves: thirty-two bytes holding it: refused with NoResource",
+  "SOS mapcarves: eight bytes ending where it begins: taken",
+  "SOS mapcarves: sixteen bytes beginning where it ends: taken",
+  "SOS mapcarves: done",
+]
+
+[[case]]
+name = "map_refused_regions"
+# `map` answers a status, not a fault, for an allocation the board
+# cannot grant (spec §2.5). The build gives root the same two
+# allocations off the grain as `destination_off_grain`, one whose
+# length runs off the end of the address space (`wrapping-region`)
+# and one of no bytes (`empty-region`); root maps an allocation out of
+# its pool, which is taken, and then each of the four, which answer
+# `NoResource` and leave root running.
+root-pkg = "tests/map-off-grain"
+pool = true
+off-grain-destinations = true
+wrapping-region = true
+empty-region = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={map_regions}",
+  "SOS mapgrain: an allocation on the grain, mapped: taken",
+  "SOS mapgrain: a length off the grain: no room for what was asked",
+  "SOS mapgrain: a base off the grain: no room for what was asked",
+  "{map_wrap_line}",
+  "SOS mapgrain: a length of zero: no room for what was asked",
+  "SOS mapgrain: done",
+]
+
+[[case]]
+name = "map_meets_by_user_address"
+# A mapping meets a row by user address (spec §2.5). arm64 only, where
+# a mapping's address is not its frames': root maps one allocation,
+# nearly the pool's length, into itself three times, and the pool's
+# frames lie just above root's region, so the second view's addresses
+# hold the allocation's own frame numbers. The third view meets no row
+# by address and is taken.
+arches = ["arm64"]
+root-pkg = "tests/map-user-address"
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS mapuser: the second view's addresses hold its own frames",
+  "SOS mapuser: a third view: taken",
+  "SOS mapuser: done",
+]

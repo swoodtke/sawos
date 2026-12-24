@@ -1,0 +1,982 @@
+# `procd` stops when a table or its `Attachment` row fills while serving. A
+# declared row only raises the kernel's floor, and nobody sets a row once a
+# process has started, so a `procd_stop_*` case is `procd_caps` with the row
+# short in `procd`'s declaration and the check of the rows at its start left
+# out, run from the client directly (`caps` as the first program).
+#
+# What `procd_caps` drives to its caps, from one client, all at once: a chain
+# of processes each holding `WAITS_HELD_MAX` `Wait`s on the next (a held
+# `Wait` needs a live child, so the last process of a tree holds none, and a
+# chain holds the most the processes allow); `SPAWN_PENDING_MAX` half-built
+# spawns, each of `FD_ROOM` inlets; and the processes the machine has domains
+# for. The terms it cannot drive from a client to their sums are three. The
+# process count: the image's `processes` are fewer than `PROCS_MAX` once its
+# own have theirs, and the last `PROCS_KEPT` places are for the children of
+# pid 1, so no chain holds `PROCS_MAX` processes alive; what `procd` holds per
+# process goes when the death is read, so every per-process term is at its
+# worst with the most processes alive, which is the chain, and `procd_share`
+# holds the cap itself. A connection's serving end: `procd` holds one for each
+# open connection, so the chain's peak counts one for each process it holds
+# alive. The in-flight reserve at its worst: one delivery's handles on top of
+# every other term at its cap, which a client cannot stage.
+#
+# A row at exactly its sum (`procd_caps_exact`) holds that the sum is enough
+# for what the case drives; the rows it is below at their peak
+# (`procd_caps_reach_*`) hold that the case does drive what it says.
+format = 1
+
+[[case]]
+name = "procd_caps"
+# One client holds every bound `procd` counts at once (a chain of processes,
+# each holding the `Wait`s a connection may on the next, the first of them a
+# spawn half built with every inlet, up to the most the machine can hold
+# alive) with `procd`'s declared rows, and `procd` neither stops nor stops
+# serving.
+arches = ["arm64"]
+image-file = { arm64 = "procd_spawn_arm64.toml" }
+timeout-s = 120
+expect-out = [
+  "{banner}",
+  "SOS procdclient: fd1: driver: scenario caps",
+  "SOS procdclient: fd1: parent: every member of the chain holds Waits and the first ones a spawn half built with every inlet",
+  "SOS procdclient: fd1: parent: spawns end with EAGAIN beside every other bound",
+  "SOS procdclient: fd1: parent: every process of the chain is killed",
+  "SOS procdclient: fd1: parent: the Waits held on the first member are answered by its end",
+  "SOS procdclient: fd1: parent: a spawn after the ends is answered Ok",
+  "SOS procdclient: fd1: driver: caps ended with status 0",
+  "root: client ended status=65536",
+]
+expect-absent = ["FAILED", "stopped"]
+expect-tail = "root: client ended status=65536"
+
+[[case]]
+name = "procd_stop_handles"
+# The `Handle` row is short, and the delivery that hands over the inlets of a
+# half-built spawn finds the table full.
+like = "procd_caps"
+expect-out = [
+  "{banner}",
+  "SOS procd: stopped: the take of a connection's message answered no room for what was asked",
+  "root: procd ended status=65537",
+]
+expect-absent = ["the bound is reached"]
+expect-tail = "root: procd ended status=65537"
+expect-clean-exit = false
+expect-status = 1
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "process.toml"
+old = "handles = 1600"
+new = "handles = 400"
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "    if not rows_hold() { return EXIT_FAILED }\n"
+new = ""
+
+[[case.mutate]]
+package = "tests/procd-client"
+file = "src/main.saw"
+old = "    try! argv.push(\"driver\")\n"
+new = "    try! argv.push(\"caps\")\n"
+
+[[case]]
+name = "procd_stop_handles_mutant_retry"
+# The retry has a bound that counts retries: a table that stays full is waited
+# for `RETRY_MAX` times, and then the line says so.
+#
+# The wait and the take that find the table full are tried again, as they
+# were, up to a count of retries; the case ends by procd's line `the retry
+# bound is reached`, with no stop line.
+like = "procd_stop_handles"
+red-by = ["SOS procd: the retry bound is reached"]
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "process.toml"
+old = "handles = 1600"
+new = "handles = 400"
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "    if not rows_hold() { return EXIT_FAILED }\n"
+new = ""
+
+[[case.mutate]]
+package = "tests/procd-client"
+file = "src/main.saw"
+old = "    try! argv.push(\"driver\")\n"
+new = "    try! argv.push(\"caps\")\n"
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "static EXIT_FAILED: UInt = 1\n"
+new = '''
+static EXIT_FAILED: UInt = 1
+static RETRIES: Atomic<Int>
+static RETRY_MAX: Int = 100000
+'''
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = '''
+                            if temporary(&why) {
+                                return stop(&s, "the take of a connection's message", &why)
+                            }
+'''
+new = '''
+                            if temporary(&why) {
+                                RETRIES.store(RETRIES.load() + 1)
+                                if RETRIES.load() > RETRY_MAX {
+                                    print("SOS procd: the retry bound is reached")
+                                    return EXIT_FAILED
+                                }
+                                let me = try sosmain.context().process().thread_self() catch { continue }
+                                let _ = me.yield_now()
+                            }
+'''
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "            if temporary(&error) { return stop(&s, \"the Waiter's wait\", &error) }\n"
+new = '''
+            if temporary(&error) {
+                RETRIES.store(RETRIES.load() + 1)
+                if RETRIES.load() > RETRY_MAX {
+                    print("SOS procd: the retry bound is reached")
+                    return EXIT_FAILED
+                }
+                let me = try sosmain.context().process().thread_self() catch { continue }
+                let _ = me.yield_now()
+                continue
+            }
+'''
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = '''
+        if s.core.host.met_calls.len() > 0 {
+            let call = s.core.host.met_calls.get(0) ?? ""
+            return stop(&s, call, &s.core.host.met_whys[0])
+        }
+'''
+new = ""
+
+[[case]]
+name = "procd_stop_attach"
+# The `Attachment` row is short, and the `Add` of a process's death answers
+# `QuotaExceeded`.
+like = "procd_caps"
+expect-out = [
+  "{banner}",
+  "SOS procd: stopped: the Add of a held request's claim answered this process is at its quota",
+  "root: procd ended status=65537",
+]
+expect-absent = ["the bound is reached"]
+expect-tail = "root: procd ended status=65537"
+expect-clean-exit = false
+expect-status = 1
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "process.toml"
+old = "attachments = 460"
+new = "attachments = 140"
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "    if not rows_hold() { return EXIT_FAILED }\n"
+new = ""
+
+[[case.mutate]]
+package = "tests/procd-client"
+file = "src/main.saw"
+old = "    try! argv.push(\"driver\")\n"
+new = "    try! argv.push(\"caps\")\n"
+
+[[case]]
+name = "procd_stop_attach_mutant_retry"
+# The `Add` that finds the row full is answered `EAGAIN` and no more, so the
+# case ends without the stop.
+like = "procd_stop_attach"
+red-by = ["SOS procd: stopped: the Add of a held request's claim"]
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "process.toml"
+old = "attachments = 460"
+new = "attachments = 140"
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "    if not rows_hold() { return EXIT_FAILED }\n"
+new = ""
+
+[[case.mutate]]
+package = "tests/procd-client"
+file = "src/main.saw"
+old = "    try! argv.push(\"driver\")\n"
+new = "    try! argv.push(\"caps\")\n"
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = '''
+        if s.core.host.met_calls.len() > 0 {
+            let call = s.core.host.met_calls.get(0) ?? ""
+            return stop(&s, call, &s.core.host.met_whys[0])
+        }
+'''
+new = ""
+
+[[case]]
+name = "procd_caps_exact"
+# The rows are at exactly the sums their terms make (`ROW_HANDLES`,
+# `ROW_ATTACHMENTS`; the declaration's `attachments` is that sum already).
+#
+# `procd_caps` with the `Handle` row at the sum its terms make (a row is a
+# whole number of blocks, so the table is the block above it); the
+# `Attachment` row is that sum already.
+like = "procd_caps"
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "process.toml"
+old = "handles = 1600"
+new = "handles = 1514"
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "    if not rows_hold() { return EXIT_FAILED }\n"
+new = ""
+
+[[case]]
+name = "procd_slab"
+# An image whose attachment slab is no more than its rows add up to, and
+# children that take all of it. A held `Wait` whose claim the slab will not
+# take is answered `EINTR`, a spawn half built before the slab was full is
+# answered `EAGAIN` at its `SpawnGo`, and `procd` serves on.
+# `procd_slab_mutant_noted` makes `note_quota` record the slab's answer as it
+# does the row's, and is red by the stop line.
+#
+# The client is in an image whose attachment slab is no more than its rows add
+# up to, and runs `slab` as its first program.
+like = "procd_caps"
+image-file = { arm64 = "procd_slab_arm64.toml" }
+expect-out = [
+  "{banner}",
+  "SOS procdclient: fd1: parent: the filler is ready",
+  "SOS procdclient: fd1: parent: ballast has taken the machine's attachment slab",
+  "SOS procdclient: fd1: parent: a held Wait whose claim the slab will not take is answered EINTR",
+  "SOS procdclient: fd1: parent: the filler and its ballast are killed",
+  "SOS procdclient: fd1: parent: every process of the group is read ended",
+  "SOS procdclient: fd1: parent: the filler is ready",
+  "SOS procdclient: fd1: parent: a spawn is left half built",
+  "SOS procdclient: fd1: parent: ballast has taken the machine's attachment slab",
+  "SOS procdclient: fd1: parent: a spawn the slab will not take is answered EAGAIN",
+  "SOS procdclient: fd1: parent: the filler and its ballast are killed",
+  "SOS procdclient: fd1: parent: every process of the group is read ended",
+  "SOS procdclient: fd1: parent: a spawn after the slab is free again is answered Ok",
+  "root: client ended status=65536",
+]
+
+[[case.mutate]]
+package = "tests/procd-client"
+file = "src/main.saw"
+old = "    try! argv.push(\"driver\")\n"
+new = "    try! argv.push(\"slab\")\n"
+
+[[case]]
+name = "procd_slab_mutant_noted"
+# `note_quota` answers the slab's `NoResource` as it does the row's
+# `QuotaExceeded`: procd stops.
+like = "procd_slab"
+red-by = ["SOS procd: stopped: the Add of a held request's claim"]
+
+[[case.mutate]]
+package = "tests/procd-client"
+file = "src/main.saw"
+old = "    try! argv.push(\"driver\")\n"
+new = "    try! argv.push(\"slab\")\n"
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "        if why == SosStatus.QuotaExceeded { self.note(call, why) }\n"
+new = "        self.note(call, why)\n"
+
+[[case]]
+name = "procd_caps_mutant_handles"
+# `procd_caps_mutant_handles` and `procd_caps_mutant_attach`: `procd_caps`
+# itself, with the row short, is red by the stop line.
+like = "procd_caps"
+red-by = ["SOS procd: stopped: the take of a connection's message"]
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "process.toml"
+old = "handles = 1600"
+new = "handles = 400"
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "    if not rows_hold() { return EXIT_FAILED }\n"
+new = ""
+
+[[case.mutate]]
+package = "tests/procd-client"
+file = "src/main.saw"
+old = "    try! argv.push(\"driver\")\n"
+new = "    try! argv.push(\"caps\")\n"
+
+[[case]]
+name = "procd_caps_mutant_attach"
+like = "procd_caps"
+red-by = ["SOS procd: stopped: the Add of a held request's claim"]
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "process.toml"
+old = "attachments = 460"
+new = "attachments = 140"
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "    if not rows_hold() { return EXIT_FAILED }\n"
+new = ""
+
+[[case.mutate]]
+package = "tests/procd-client"
+file = "src/main.saw"
+old = "    try! argv.push(\"driver\")\n"
+new = "    try! argv.push(\"caps\")\n"
+
+[[case]]
+name = "procd_caps_attach_peak"
+# The `Attachment` row at the most the case holds, which is green;
+# `procd_caps_reach_attach` one below it and `procd_caps_reach_handles` a
+# `Handle` row several blocks below its peak are red, by the case's own lines.
+like = "procd_caps"
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "process.toml"
+old = "attachments = 460"
+new = "attachments = 341"
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "    if not rows_hold() { return EXIT_FAILED }\n"
+new = ""
+
+[[case]]
+name = "procd_caps_reach_handles"
+# `procd_caps` holds the `Attachment` row to its last attachment, so a row at
+# its peak is green and one below is red. A `Handle` row that is short ends the
+# chain sooner, each member being several handles, and the chain is held to its
+# shortest length (`CHAIN_MIN`), so the row here is short by more members than
+# the chain may lose.
+like = "procd_caps"
+red-by = ["parent: every member of the chain holds Waits"]
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "process.toml"
+old = "handles = 1600"
+new = "handles = 1312"
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "    if not rows_hold() { return EXIT_FAILED }\n"
+new = ""
+
+[[case]]
+name = "procd_caps_reach_attach"
+like = "procd_caps"
+red-by = ["parent: every member of the chain holds Waits"]
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "process.toml"
+old = "attachments = 460"
+new = "attachments = 340"
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "    if not rows_hold() { return EXIT_FAILED }\n"
+new = ""
+
+[[case]]
+name = "procd_budget_rows"
+# A row below what the bounds need (a build whose constant is above the
+# declaration's row).
+#
+# `procd` checks at its start what its bounds need and says what is short,
+# then stops. Each `procd_budget_*` case is the `procd_wait` image with one
+# thing short, held by the line `procd` stops with; the mutant of each leaves
+# its check out, so no line comes.
+arches = ["arm64"]
+image-file = { arm64 = "procd_spawn_arm64.toml" }
+expect-out = [
+  "{banner}",
+  "SOS procd: stopped: the handles row is 1600 and its bounds need 5000",
+]
+expect-clean-exit = false
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "static ROW_HANDLES: Int = 1514"
+new = "static ROW_HANDLES: Int = 5000"
+
+[[case]]
+name = "procd_budget_rows_mutant_check"
+like = "procd_budget_rows"
+red-by = ["procd: stopped"]
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "static ROW_HANDLES: Int = 1514"
+new = "static ROW_HANDLES: Int = 5000"
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "    if not rows_hold() { return EXIT_FAILED }\n"
+new = ""
+
+[[case]]
+name = "procd_budget_system"
+# A System handle without `Mint`.
+arches = ["arm64"]
+image-file = { arm64 = "procd_spawn_arm64.toml" }
+expect-out = ["{banner}", "SOS procd: stopped: its System handle lacks Mint"]
+expect-clean-exit = false
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "process.toml"
+old = '"process-create", "mint",'
+new = '"process-create",'
+
+[[case]]
+name = "procd_budget_system_mutant_check"
+like = "procd_budget_system"
+red-by = ["procd: stopped"]
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "process.toml"
+old = '"process-create", "mint",'
+new = '"process-create",'
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "    if not rights_hold_all(&pool, &piped, &ns) { return EXIT_FAILED }\n"
+new = ""
+
+[[case]]
+name = "procd_budget_piped"
+# A `piped` inlet without `Post`.
+arches = ["arm64"]
+image-file = { arm64 = "procd_spawn_arm64.toml" }
+expect-out = ["{banner}", "SOS procd: stopped: its piped inlet lacks Post"]
+expect-clean-exit = false
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "process.toml"
+old = '''
+protocol = "nsproto"
+tag = 3'''
+new = '''
+protocol = "nsproto"
+tag = 3
+rights = ["wait", "transfer"]'''
+
+[[case]]
+name = "procd_budget_piped_mutant_check"
+like = "procd_budget_piped"
+red-by = ["procd: stopped"]
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "process.toml"
+old = '''
+protocol = "nsproto"
+tag = 3'''
+new = '''
+protocol = "nsproto"
+tag = 3
+rights = ["wait", "transfer"]'''
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "    if not rights_hold_all(&pool, &piped, &ns) { return EXIT_FAILED }\n"
+new = ""
+
+[[case]]
+name = "procd_budget_ns"
+# A `namespaced` inlet without `Mint`.
+arches = ["arm64"]
+image-file = { arm64 = "procd_spawn_arm64.toml" }
+expect-out = [
+  "{banner}",
+  "SOS procd: stopped: its namespaced inlet lacks Mint",
+]
+expect-clean-exit = false
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "process.toml"
+old = '''
+protocol = "nsproto"
+tag = 6'''
+new = '''
+protocol = "nsproto"
+tag = 6
+rights = ["post", "wait", "transfer"]'''
+
+[[case]]
+name = "procd_budget_ns_mutant_check"
+like = "procd_budget_ns"
+red-by = ["procd: stopped"]
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "process.toml"
+old = '''
+protocol = "nsproto"
+tag = 6'''
+new = '''
+protocol = "nsproto"
+tag = 6
+rights = ["post", "wait", "transfer"]'''
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = '''
+ &&
+        rights_hold(ns.rights(), "its namespaced inlet", PipeInletRight.Mint as UInt32, "Mint")'''
+new = ""
+
+[[case]]
+name = "procd_budget_window"
+# The RTC's window is kept past the offset's read, so it holds more handles
+# than it was budgeted.
+arches = ["arm64"]
+image-file = { arm64 = "procd_spawn_arm64.toml" }
+expect-out = [
+  "{banner}",
+  "SOS procd: stopped: it holds 10 handles at rest and its bounds count 9",
+]
+expect-clean-exit = false
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "    let _ = move window\n"
+new = '''
+    var kept = Vector<IoMemory>()
+    try! kept.push(move window)
+'''
+
+[[case]]
+name = "procd_budget_window_mutant_check"
+like = "procd_budget_window"
+red-by = ["procd: stopped"]
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "    let _ = move window\n"
+new = '''
+    var kept = Vector<IoMemory>()
+    try! kept.push(move window)
+'''
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "    if not handles_at_rest(1) { return EXIT_FAILED }\n"
+new = ""
+
+[[case]]
+name = "procd_ceilings"
+# A child reads its own rights ceilings: no `MapExecute` of a Memory or a
+# Pool, no right of a spawner, and no `Kill`, its own Process handle's
+# included.
+like = "procd_wait"
+expect-out = [
+  "{banner}",
+  "SOS procdclient: fd1: driver: scenario ceilings",
+  "SOS procdclient: fd1: child: its System ceiling holds no right of a spawner",
+  "SOS procdclient: fd1: child: its Process ceiling holds no Kill",
+  "SOS procdclient: fd1: child: nor does its own Process handle",
+  "SOS procdclient: fd1: child: its Memory ceiling holds no MapExecute",
+  "SOS procdclient: fd1: child: nor does its Pool ceiling",
+  "SOS procdclient: fd1: child: nor does an allocation of its pool",
+  "SOS procdclient: fd1: parent: the child that read its ceilings ended",
+  "SOS procdclient: fd1: driver: ceilings ended with status 0",
+  "root: client ended status=65536",
+]
+expect-absent = ["FAILED", "stopped"]
+
+[[case]]
+name = "procd_ceilings_mutant_wide"
+# A child is not narrowed.
+like = "procd_ceilings"
+red-by = ["FAILED: child: its Memory ceiling"]
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "        try self.narrow(&child) catch { return errno_of(&error) }\n"
+new = ""
+
+[[case]]
+name = "procd_churn"
+# A first program spawns and reaps more children than the tables of `procd`'s
+# arena have rows for.
+#
+# Its boot is long: a process made and ended for each child.
+arches = ["arm64"]
+image-file = { arm64 = "procd_churn_arm64.toml" }
+expect-out = [
+  "{banner}",
+  "SOS procd: first program /bin/parent: pid 1",
+  "root: procd ended status=65536",
+]
+expect-absent = ["FAILED", "stopped"]
+expect-tail = "root: procd ended status=65536"
+timeout-s = 300
+
+[[case]]
+name = "procd_churn_mutant_rows"
+# A slot is not taken again.
+like = "procd_churn"
+red-by = ["SOS: process fault: the program panicked"]
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "            if self.kids[i].process.is_none() { return i }\n"
+new = ""
+
+[[case]]
+name = "procd_full"
+# Run from the client directly, in a build whose table holds two processes,
+# which run at `procd`'s own level, so that a request and an end can both be
+# waiting when it runs. A spawn finds it full while the end of a child is
+# queued behind the spawn's own connection: `procd` reads that end, which
+# makes the room, and the new process takes the slot it leaves, with nothing
+# of the old one attached under it.
+like = "procd_wait"
+expect-out = [
+  "{banner}",
+  "SOS procdclient: fd1: parent: a spawn is begun with the table full",
+  "SOS procdclient: fd1: parent: the child ended and is reaped",
+  "SOS procdclient: fd1: parent: an end not yet read makes room for the spawn",
+  "SOS procdclient: fd1: parent: the new child is killed",
+  "SOS procdclient: fd1: parent: and reaped",
+  "root: client ended status=65536",
+]
+expect-absent = ["FAILED", "stopped"]
+
+[[case.mutate]]
+package = "tests/procd-client"
+file = "src/main.saw"
+old = "    try! argv.push(\"driver\")\n"
+new = "    try! argv.push(\"full\")\n"
+
+[[case.mutate]]
+package = "drivers/procproto"
+file = "src/wire.saw"
+old = "public static PROCS_MAX: Int = 64\n"
+new = "public static PROCS_MAX: Int = 2\n"
+
+[[case.mutate]]
+package = "drivers/procproto"
+file = "src/wire.saw"
+old = "public static PROCS_KEPT: Int = 4\n"
+new = "public static PROCS_KEPT: Int = 0\n"
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "static CHILD_BANDS: UInt32 = 0x1111_1100\n"
+new = "static CHILD_BANDS: UInt32 = 0x3333_3210\n"
+
+[[case]]
+name = "procd_full_mutant_unread"
+# A spawn that finds the table full does not read the ended processes.
+like = "procd_full"
+red-by = ["FAILED: parent: an end not yet read makes room for the spawn"]
+
+[[case.mutate]]
+package = "tests/procd-client"
+file = "src/main.saw"
+old = "    try! argv.push(\"driver\")\n"
+new = "    try! argv.push(\"full\")\n"
+
+[[case.mutate]]
+package = "drivers/procproto"
+file = "src/wire.saw"
+old = "public static PROCS_MAX: Int = 64\n"
+new = "public static PROCS_MAX: Int = 2\n"
+
+[[case.mutate]]
+package = "drivers/procproto"
+file = "src/wire.saw"
+old = "public static PROCS_KEPT: Int = 4\n"
+new = "public static PROCS_KEPT: Int = 0\n"
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "static CHILD_BANDS: UInt32 = 0x1111_1100\n"
+new = "static CHILD_BANDS: UInt32 = 0x3333_3210\n"
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = " { self.reap() }\n"
+new = " {}\n"
+
+[[case]]
+name = "procd_full_mutant_running"
+# The read of the ended processes takes the ones still running for ended.
+like = "procd_full"
+red-by = ["FAILED: parent: "]
+
+[[case.mutate]]
+package = "tests/procd-client"
+file = "src/main.saw"
+old = "    try! argv.push(\"driver\")\n"
+new = "    try! argv.push(\"full\")\n"
+
+[[case.mutate]]
+package = "drivers/procproto"
+file = "src/wire.saw"
+old = "public static PROCS_MAX: Int = 64\n"
+new = "public static PROCS_MAX: Int = 2\n"
+
+[[case.mutate]]
+package = "drivers/procproto"
+file = "src/wire.saw"
+old = "public static PROCS_KEPT: Int = 4\n"
+new = "public static PROCS_KEPT: Int = 0\n"
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "static CHILD_BANDS: UInt32 = 0x1111_1100\n"
+new = "static CHILD_BANDS: UInt32 = 0x3333_3210\n"
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "if (death.status >> STATUS_KIND_SHIFT) != 0 {"
+new = "if (death.status >> STATUS_KIND_SHIFT) == 0 {"
+
+[[case]]
+name = "procd_full_mutant_attached"
+# A death read ahead of its delivery stays attached.
+like = "procd_full"
+red-by = ["SOS: process fault: an attachment already uses that key"]
+
+[[case.mutate]]
+package = "tests/procd-client"
+file = "src/main.saw"
+old = "    try! argv.push(\"driver\")\n"
+new = "    try! argv.push(\"full\")\n"
+
+[[case.mutate]]
+package = "drivers/procproto"
+file = "src/wire.saw"
+old = "public static PROCS_MAX: Int = 64\n"
+new = "public static PROCS_MAX: Int = 2\n"
+
+[[case.mutate]]
+package = "drivers/procproto"
+file = "src/wire.saw"
+old = "public static PROCS_KEPT: Int = 4\n"
+new = "public static PROCS_KEPT: Int = 0\n"
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "static CHILD_BANDS: UInt32 = 0x1111_1100\n"
+new = "static CHILD_BANDS: UInt32 = 0x3333_3210\n"
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "        self.unwatch_death(idx)\n"
+new = ""
+
+[[case]]
+name = "procd_full_mutant_delivered"
+# A death's delivery is not recorded.
+like = "procd_full"
+red-by = ["SOS: process fault: object in the wrong state"]
+
+[[case.mutate]]
+package = "tests/procd-client"
+file = "src/main.saw"
+old = "    try! argv.push(\"driver\")\n"
+new = "    try! argv.push(\"full\")\n"
+
+[[case.mutate]]
+package = "drivers/procproto"
+file = "src/wire.saw"
+old = "public static PROCS_MAX: Int = 64\n"
+new = "public static PROCS_MAX: Int = 2\n"
+
+[[case.mutate]]
+package = "drivers/procproto"
+file = "src/wire.saw"
+old = "public static PROCS_KEPT: Int = 4\n"
+new = "public static PROCS_KEPT: Int = 0\n"
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "static CHILD_BANDS: UInt32 = 0x1111_1100\n"
+new = "static CHILD_BANDS: UInt32 = 0x3333_3210\n"
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "            if slot < self.kids.len() { self.kids[slot].death_watched = false }\n"
+new = "            let _ = slot\n"
+
+[[case]]
+name = "procd_stop_post"
+like = "procd_wait"
+expect-out = [
+  "{banner}",
+  "SOS procd: stopped: the post of a signal answered this process is at its quota",
+]
+expect-absent = []
+expect-tail = "root: procd ended status=65537"
+expect-clean-exit = false
+expect-status = 1
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "let _ = try self.kids[idx].signal!.post(&body.bytes, n) catch {"
+new = "let _ = try Result<UInt, SosStatus>.Err(SosStatus.QuotaExceeded) catch {"
+
+[[case]]
+name = "procd_stop_post_mutant_unsaid"
+like = "procd_stop_post"
+red-by = ["SOS procd: room is delivered without end"]
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "let _ = try self.kids[idx].signal!.post(&body.bytes, n) catch {"
+new = "let _ = try Result<UInt, SosStatus>.Err(SosStatus.QuotaExceeded) catch {"
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "                self.note(\"the post of a signal\", error)\n"
+new = ""
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "static EXIT_FAILED: UInt = 1\n"
+new = '''
+static EXIT_FAILED: UInt = 1
+static ROOMS: Atomic<Int>
+static ROOMS_MAX: Int = 100000
+'''
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "            s.room((key - KEY_ROOM) as Int)\n"
+new = '''
+            s.room((key - KEY_ROOM) as Int)
+            ROOMS.store(ROOMS.load() + 1)
+            if ROOMS.load() > ROOMS_MAX {
+                print("SOS procd: room is delivered without end")
+                return EXIT_FAILED
+            }
+'''
+
+[[case]]
+name = "procd_stop_room"
+like = "procd_wait"
+expect-out = [
+  "{banner}",
+  "SOS procd: stopped: the Add of a signal pipe's room answered this process is at its quota",
+]
+expect-absent = []
+expect-tail = "root: procd ended status=65537"
+expect-clean-exit = false
+expect-status = 1
+
+[[case.mutate]]
+package = "tests/procd-client"
+file = "src/main.saw"
+old = "    try! argv.push(\"driver\")\n"
+new = "    try! argv.push(\"ring\")\n"
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = '''
+try self.waiter.add(inlet: &self.kids[idx].signal!, key: KEY_ROOM + (idx as UInt),
+                            mode: AttachMode.OneShot) catch {'''
+new = "try Result<Void, SosStatus>.Err(SosStatus.QuotaExceeded) catch {"
+
+[[case]]
+name = "procd_stop_room_mutant_unsaid"
+# The refused `Add` is not recorded, so `procd` goes on and the rest of the
+# flood never comes.
+like = "procd_stop_room"
+red-by = ["taken never came"]
+
+[[case.mutate]]
+package = "tests/procd-client"
+file = "src/main.saw"
+old = "    try! argv.push(\"driver\")\n"
+new = "    try! argv.push(\"ring\")\n"
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = '''
+try self.waiter.add(inlet: &self.kids[idx].signal!, key: KEY_ROOM + (idx as UInt),
+                            mode: AttachMode.OneShot) catch {'''
+new = "try Result<Void, SosStatus>.Err(SosStatus.QuotaExceeded) catch {"
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "            self.note_quota(\"the Add of a signal pipe's room\", error)\n"
+new = ""

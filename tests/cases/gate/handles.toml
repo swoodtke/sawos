@@ -1,0 +1,988 @@
+# Handle lifecycle, one claim per image: most of the refusals are faults, and
+# a fault ends the process, so a second probe after one would never run. A
+# release of nothing, of a word released already and of a malformed word are
+# the three shapes of "this word resolves to no object": one answer from the
+# kernel, three different mistakes from a caller.
+#
+# Those reach the C altitude: the typed Saw surface has no word extractor or
+# constructor, so a handle word cannot be compared, used again after its
+# release, or forged there at all. `handle_drop_release` is the same mechanism
+# seen from the typed side, where release is a value going out of scope and no
+# word appears.
+#
+# Mint, give, and the boot drain. The children here receive a masked system
+# handle, so they can print, name themselves, drain and exit.
+#
+# Rights ceilings: `rights-ceiling` drives them through successive runs of one
+# child image (`child-ceiling`, linked at the first child base) and a
+# never-started second child that serves as a ceiling source (`child-hold2`,
+# linked at the second). The `ceiling-*` roots are single-purpose:
+# derived-object mints, a kind that is not one, and the two rights that gate
+# the ops.
+#
+# A typed `mint(rights:)` narrows, and the withheld right is refused. Each is
+# its own image because the refusal is a fault, which ends the process.
+format = 1
+
+[[case]]
+name = "handle_remint"
+# The handle lifecycle.
+#
+# Cases covering release, stale words and drop-is-release. The three
+# mechanisms land together because each alone is broken. Mint-per-call
+# without release is a leak by design (`handle-drop-release` makes the
+# pairing visible). Release without generations is aliasing (`handle-remint`
+# is the proof that it is not). And a release op beside copyable wrappers is
+# a stale-fault factory, hence drop-is-release.
+#
+# The money proof: a released handle's word does not name its slot's
+# next occupant, it names nothing, and the kernel says so.
+#
+# `reused=1` is asserted without naming the split; see the source
+# header for the arithmetic. `HANDLE_INDEX_BITS` is configurable, and a
+# case that hardcoded an index mask would silently stop checking
+# anything the day it moved.
+root-pkg = "tests/handle-remint"
+expect-out = [
+  "{banner}",
+  "SOS remint: differs=1 reused=1",
+  "SOS remint: using the word we gave back",
+  "SOS: process fault: bad handle process={zero}",
+  # Five bound at the fault: §12's three, plus the two
+  # Clock handles still held (the re-mint and the fresh
+  # one). The one that was released is not among them.
+  "SOS: process teardown handles={five} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={zero}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "handle_remint_mutant_bound"
+# A release below it does not move it back, so the next mint passes the entry
+# released.
+#
+# The index a handle table remembers, below which no entry is free, held
+# by a case that sees which entry a mint takes:
+like = "handle_remint"
+arches = ["riscv32"]
+red-by = ["SOS remint: differs=1 reused=0"]
+
+[[case.mutate]]
+file = "objects.saw"
+old = "        if index < body.free_from {\n"
+new = "        if false {\n"
+
+[[case]]
+name = "handle_release_ungated"
+# The only clean exit in the family, and that is the assertion: a
+# release is an ordinary successful op. No right is checked, and the
+# slot it frees is available to the very next ask.
+root-pkg = "tests/handle-release-ungated"
+expect-out = [
+  "{banner}",
+  "SOS release: ungated=1 refilled=1",
+  "SOS release: done",
+  # Five: §12's three, the minted Process handle, and the
+  # one Clock left after a mint, a release and a re-mint.
+  "SOS: process teardown handles={five} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={zero}",
+]
+
+[[case]]
+name = "handle_release_nothing"
+# `NO_HANDLE` names nothing, so releasing it is asking to destroy a
+# capability the caller never had: the ordinary `BadHandle` fault. The
+# teardown's three is §12's boot set and nothing else: this process
+# derives nothing before it dies, so the number is a statement about
+# the fault rather than about what it happened to hold.
+root-pkg = "tests/handle-release-nothing"
+expect-out = [
+  "{banner}",
+  "SOS releasenothing: releasing a word that names nothing",
+  "SOS: process fault: bad handle process={zero}",
+  "SOS: process teardown handles={three} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={zero}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "handle_release_twice"
+# The same answer for a different mistake, and the first line is what
+# separates the two: the word released here was valid one instruction
+# earlier. What makes the second call a fault is the entry's life
+# having moved on, which is the generation doing the only job it has.
+#
+# This is also the shape a buggy transfer funnel would land in: a
+# diagnosed fault naming the process, never a silent alias.
+root-pkg = "tests/handle-release-twice"
+expect-out = [
+  "{banner}",
+  "SOS releasetwice: first release ok=1",
+  "SOS releasetwice: releasing the same word again",
+  "SOS: process fault: bad handle process={zero}",
+  # Three: the Clock this program minted is the one it
+  # released, so §12's boot set is all that is left. Four
+  # would mean the first release did not unbind.
+  "SOS: process teardown handles={three} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={zero}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "handle_malformed_word"
+# A lookup regression, pinned. `0x800` is not equal to `NO_HANDLE`, so
+# a lookup that kept a whole-word test would take it for a handle and
+# index the table with a zero. The rule that refuses it is that the
+# index field is 1-based, so zero is not an index at any generation;
+# the probe stays valid at every split, since a wider index field makes
+# this word an out-of-range index instead.
+root-pkg = "tests/handle-malformed-word"
+expect-out = [
+  "{banner}",
+  "SOS malformed: releasing a word whose index field is zero",
+  "SOS: process fault: bad handle process={zero}",
+  "SOS: process teardown handles={three} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={zero}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "handle_drop_release"
+# Drop is release, from the typed side: the one case in this family
+# that never names a handle word. Four Clock handles are minted; three
+# die in an inner scope and one is kept, and the teardown counts five
+# (§12's three, the minted Process handle, the kept Clock). Eight would
+# be mint-per-call without RAII, a leak by design.
+#
+# `scoped=3` is an assertion about the timing as well: the handle is
+# used inside the scope, so a release that ran too early would fault
+# the process there rather than quietly changing a count.
+root-pkg = "tests/handle-drop-release"
+expect-out = [
+  "{banner}",
+  "SOS droprelease: scoped=3 kept=1",
+  "SOS droprelease: done",
+  "SOS: process teardown handles={five} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={zero}",
+]
+
+[[case]]
+name = "give_boot_drain"
+# Mint, give, and the boot drain.
+#
+# Cases about the launch flow: narrow an authority, hand it across a
+# process boundary, name it with a word the kernel never reads, and let the
+# receiver find it.
+#
+# The three ops divide cleanly and the cases follow them. `MINT_OP`
+# narrows a capability inside one table (`mint_revoked`,
+# `give_no_transfer`); `Give` moves one between two (`give_duplicate_tag`,
+# `give_after_start`, `give_word_dead`); `Start` delivers one to a register
+# and freezes the set (`start_bad_tag`). `give_boot_drain` is all three at
+# once, and `child_no_shutdown` is what the narrowing is for.
+#
+# The money shot: mint, give, start. Three ordinary ops, and the
+# launcher keeps what it supervises with.
+#
+# Root narrows its own System authority into a sibling (`Debug |
+# ProcessSelf | ClockGet | Transfer`; `Shutdown`, `ProcessCreate` and
+# `Mint` absent by silence, the keep mask's fail-closed polarity),
+# gives the sibling under tag 7 with two Memory regions under 3 and 5,
+# and starts the child naming tag 7. It never gives away the child's
+# Process handle, so it still supervises. `Transfer` stays in the mask
+# because it is the bit `give` checks on the thing being given: a
+# launcher cannot narrow below the ticket that lets the handle arrive.
+#
+# `SOS childdrain:` is the child speaking. The child owns no device;
+# `Debug` travelled in the mask.
+#
+# `n=2` is deliberate, not an off-by-one: three capabilities were given
+# and the one named by the boot tag was consumed by `start`'s
+# resolution, because the register is its delivery. `tags=35` carries
+# the order as digits, so a kernel delivering out of order prints `53`.
+#
+# `code=2` and `status=65538` are the same fact from the two sides of
+# the boundary: the kernel's account of the child's exit, and root
+# reading `Exited`(1)<<16 | 2 through the Process handle it kept. Both
+# at once is what mint buys: a launcher can supervise and furnish.
+#
+# `handles={two}` in the teardown is the child's estate: the System
+# handle it printed through and the Process handle it derived from it.
+# It declined both regions at the drain, and their records dropped and
+# released them: drop-is-release showing up in a case that is not about
+# it.
+root-pkg = "tests/give-boot-drain"
+children = ["tests/child-drain"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS givedrain: created",
+  "SOS givedrain: minted a masked System",
+  "SOS givedrain: gave 7 3 5",
+  "SOS givedrain: started",
+  "SOS childdrain: n=2 tags=35 kinds=0",
+  "SOS: process exit: code={two} process={one}",
+  "SOS: process teardown handles={two} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={one}",
+  "SOS givedrain: root observed child status=65538",
+  "SOS givedrain: done",
+]
+
+[[case]]
+name = "give_duplicate_tag"
+# The tag is the identity, so two handles under one tag is broken
+# config: caller-checkable, and it would make the boot record a
+# multimap and `start(boot_tag:)`'s lookup ambiguous.
+#
+# The fault tag is the Waiter's, word for word: `DuplicateKey` was
+# written for §2.2's attachment keys and says the same thing here. It
+# is asserted verbatim because `event_dupkey` asserts that string.
+root-pkg = "tests/give-duplicate-tag"
+children = ["tests/child-fault"]
+expect-out = [
+  "{banner}",
+  "SOS givedup: first give ok",
+  "SOS: process fault: an attachment already uses that key process={zero}",
+  "SOS: process teardown handles=",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "give_after_start"
+# The freeze. The give-before-start ordering is the soundness argument
+# for the launch flow (a child's boot handles must answer completely at
+# its first instruction), and `start` is the barrier that makes a
+# half-populated table unrepresentable with no synchronization
+# invented. `BadState` is the same fault a second `start` raises,
+# through the same process-state word, which says the two refusals are
+# one rule.
+root-pkg = "tests/give-after-start"
+children = ["tests/child-fault"]
+expect-out = [
+  "{banner}",
+  "SOS giveafter: started",
+  "SOS: process fault: object in the wrong state process={zero}",
+  "SOS: process teardown handles=",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "give_no_transfer"
+# The attenuation proof, on §3's universal low byte: `Transfer` is
+# declared in every kind's rights enum, and `give` and sending a handle
+# in a message check it.
+#
+# One transcript, two claims. Root mints a sibling through a mask that
+# omits `Transfer` (the complement notation, the way to say "the same
+# handle, minus one bit") and the give of it is `AccessDenied`. So the
+# give's gate is real and a masked sibling is genuinely narrower than
+# its source, with no way back: a mint's result is a subset, so minting
+# again only narrows further.
+#
+# Root's own System handle carries `Transfer`, because giving a masked
+# System sibling to a child is the launch flow; the ungivable handle
+# here is one a launcher made ungivable.
+root-pkg = "tests/give-no-transfer"
+children = ["tests/child-fault"]
+expect-out = [
+  "{banner}",
+  "SOS notransfer: minted without Transfer",
+  "SOS: process fault: access denied process={zero}",
+  "SOS: process teardown handles=",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "give_word_dead"
+# The giver's word is dead: generations composing with a give. The
+# unbind is `unbind_handle`, the same one release and the teardown
+# call, so the word the giver held names a live slot at the wrong life
+# and using it is the ordinary `BadHandle`. Without generations it
+# would be an alias instead: the freed slot is the lowest free index,
+# so the very next mint takes it back.
+#
+# It works at the C altitude, and that is half the claim:
+# `Process.give` consumes its wrapper and disarms it before the
+# syscall, so "use the word you gave away" is not a sentence the typed
+# layer can express.
+root-pkg = "tests/give-word-dead"
+children = ["tests/child-fault"]
+expect-out = [
+  "{banner}",
+  "SOS worddead: gave the region, ok=1",
+  "SOS worddead: using the word we gave away",
+  "SOS: process fault: bad handle process={zero}",
+  "SOS: process teardown handles=",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "mint_revoked"
+# Proliferation is revocable. `MINT_OP` is gated on the universal
+# `Mint` bit and that bit is maskable, so a launcher hands out a handle
+# that can be used and not multiplied; otherwise one `Mint` anywhere
+# would be `Mint` everywhere downstream forever.
+#
+# The first mint succeeds, which makes the second refusal mean
+# something: the caller holds a perfectly good System handle and the
+# one thing it cannot do is the thing its mask took away.
+#
+# It also supplies a source lacking `Mint`, so this transcript is both
+# "the sibling cannot mint" and "a mint through a source without `Mint`
+# is `AccessDenied`".
+root-pkg = "tests/mint-revoked"
+expect-out = [
+  "{banner}",
+  "SOS mintrevoked: minted without Mint",
+  "SOS: process fault: access denied process={zero}",
+  "SOS: process teardown handles=",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "handle_info"
+# `INFO_OP` reads a handle's rights and kind. The default sets of an
+# Event, a boot Memory and the Process handle are the bits their kinds
+# mint (1795 is Transfer, Mint and the three Event bits, 13827
+# Transfer, Mint, Map, MapWrite, MapExecute and Physical, 33553155 the
+# Process
+# set); a
+# sibling minted through a keep mask
+# reports exactly the narrowed set and not the keep bit the source
+# never held; the floor's kind selector answers the published kind
+# numbers (System 0, Process 1) and its rights word equals the typed
+# one. The case ends on its own negative arm: a released word is the
+# ordinary `BadHandle` fault.
+root-pkg = "tests/handle-info"
+# The child supplies the boot regions the Memory is read from; it is
+# never created.
+children = ["tests/child-bye"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS handleinfo: event rights=1795",
+  "SOS handleinfo: memory rights=13827",
+  "SOS handleinfo: process rights=33553155",
+  "SOS handleinfo: a narrowed sibling reports exactly the narrowed set",
+  "SOS handleinfo: a keep bit the source lacks is not reported",
+  "SOS handleinfo: kinds system=0 process=1",
+  "SOS handleinfo: the floor and the typed tier read one rights word",
+  "SOS handleinfo: asking about a released word",
+  "SOS: process fault: bad handle process={zero}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "handle_info_selector"
+# A selector `INFO_OP` does not know is a `BadArg` fault, on a handle
+# that is otherwise good.
+root-pkg = "tests/handle-info-selector"
+expect-out = [
+  "{banner}",
+  "SOS handleinfo: asking with a selector that is not one",
+  "SOS: process fault: argument outside its domain process={zero}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "rights_ceiling"
+# Rights ceilings (spec §2.7), end to end. The launcher narrows a
+# child's Event ceiling (Signal dropped, 1539 against the default
+# 1795) before it starts; the child's own Event carries 1539 while an
+# Event it was given and a sibling of that keep 1795, because a
+# ceiling caps what a process mints and not what it receives. The child
+# narrows its own Thread ceiling (513) and empties its Timer ceiling
+# (a Timer with no rights is still made), then signals its capped Event
+# and is ended with `AccessDenied`; the launcher reads the status word
+# (`Faulted` << 16 | `AccessDenied`'s number, 131075) and then asks
+# through the dead child's handle: a narrowing, a ceiling read and a
+# ceiling source each answer `Revoked`. Root then drops `Arm` from its
+# own Timer ceiling (515 against 771), and two children created
+# afterwards inherit it, the first also taking a never-started
+# process's Event ceiling as its ceiling source.
+root-pkg = "tests/rights-ceiling"
+children = ["tests/child-ceiling", "tests/child-hold2"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={four}",
+  "SOS ceiling: root event ceiling=4294967295",
+  "SOS ceiling: child ceilings event=1539 timer=4294967295",
+  "SOS ceilchild: event rights=1539",
+  "SOS ceilchild: timer rights=771",
+  "SOS ceilchild: given event rights=1795",
+  "SOS ceilchild: sibling of the given event rights=1795",
+  "SOS ceilchild: ceilings event=1539 timer=4294967295",
+  "SOS ceilchild: thread rights=513",
+  "SOS ceilchild: emptied timer ceiling, timer rights=0",
+  "SOS ceilchild: signalling the capped event",
+  "SOS: process fault: access denied process={one}",
+  "SOS: process teardown",
+  "SOS ceiling: child ended=131075",
+  "SOS ceiling: restrict through a gone handle: revoked",
+  "SOS ceiling: ceiling read through a gone handle: revoked",
+  "SOS ceiling: a gone ceiling source: revoked",
+  "SOS ceiling: root timer ceiling=515",
+  "SOS ceilchild: event rights=1539",
+  "SOS ceilchild: timer rights=515",
+  "SOS ceiling: sourced child ended",
+  "SOS ceilchild: event rights=1795",
+  "SOS ceilchild: timer rights=515",
+  "SOS ceiling: plain child ended",
+  "SOS ceiling: done",
+]
+
+[[case]]
+name = "rights_ceiling_derived"
+# Ceilings cap the handles minted from a held object. Root narrows its
+# Memory (no `MapExecute` or `Physical`), Mapping (no `Base`) and
+# Process (no `Start`) ceilings; the pool it already held reads 81411
+# (`pool_rights()`, the Memory default set 13827, `PoolRight.Extend` and
+# `PoolRight.Allocate`), what it allocates reads 8707, the Mapping
+# that installs that 258 (the
+# Mapping default set is 770), and the process it creates 33537795,
+# the Process default set without `Start`.
+root-pkg = "tests/ceiling-derived"
+children = ["tests/child-bye"]
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS ceilderived: pool rights=81411",
+  "SOS ceilderived: allocation rights=8707",
+  "SOS ceilderived: mapping rights=258",
+  "SOS ceilderived: created process rights=33537795",
+  "SOS ceilderived: done",
+]
+
+[[case]]
+name = "rights_ceiling_badkind"
+# A kind past the last `HandleKind` is a `BadArg` fault; the last kind
+# itself narrows.
+root-pkg = "tests/ceiling-badkind"
+expect-out = [
+  "{banner}",
+  "SOS ceilbadkind: the last kind narrows",
+  "SOS ceilbadkind: restricting a kind past the last",
+  "SOS: process fault: argument outside its domain process={zero}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "rights_ceiling_gate_restrict"
+# Narrowing a ceiling needs `ProcessRight.RestrictRights` on the handle
+# used: the full handle narrows, a sibling without the bit is refused.
+root-pkg = "tests/ceiling-gate-restrict"
+expect-out = [
+  "{banner}",
+  "SOS ceilgate: narrowing through the full handle",
+  "SOS ceilgate: narrowing through a sibling without RestrictRights",
+  "SOS: process fault: access denied process={zero}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "rights_ceiling_gate_read"
+# Reading a ceiling needs `ProcessRight.Stats` on the handle used.
+root-pkg = "tests/ceiling-gate-read"
+expect-out = [
+  "{banner}",
+  "SOS ceilread: ceiling through the full handle=4294967295",
+  "SOS ceilread: reading through a sibling without Stats",
+  "SOS: process fault: access denied process={zero}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "refcount_free"
+# Quotas and the reference count.
+#
+# With the reference count, an object's slot comes back when its last
+# reference goes, not only at its process's teardown; that is what makes
+# `refcount_free` observable, lets `interrupt_unbind` succeed rather than
+# fault with `LineBound`, and gives `mapping_slot_free` its behaviour. The
+# ledger gives the two quota cases a refusal to name: `QuotaExceeded`.
+#
+# The two mechanisms land together because the zero-crossing and the
+# credit are one event: a count without a ledger reclaims silently and a
+# ledger without a count can only ever be credited by a death.
+#
+# The money proof of the count: two ways an object outlives a release,
+# and a teardown that counts neither of the events this program made.
+#
+# `events={zero}` is the line to read. Two Events were created here;
+# one was held by a sibling handle after its first was released, the
+# other by an attachment after its only handle was released, and each
+# freed at its own zero: the first at the second release, the second at
+# the `Waiter.Remove` that dropped its attachment. Without the count,
+# this would be the number of events a program had ever made.
+#
+# `waiters={one}` beside it is the asymmetry that makes the cascade
+# terminate: an attachment references the waitable and never the Waiter
+# that holds it, so the Waiter survives to the teardown while the thing
+# it watched did not.
+root-pkg = "tests/refcount-free"
+expect-out = [
+  "{banner}",
+  "SOS refcount: sibling word=42",
+  "SOS refcount: attached key=77 word=9",
+  "SOS refcount: done",
+  "SOS: process teardown handles={five} threads={one} events={zero} waiters={one} interrupts={zero} timers={zero} process={zero}",
+]
+
+[[case]]
+name = "give_interrupt_returns"
+# A give refused for capacity hands an Interrupt back usable, as
+# `give_waitable_returns` does a Waiter. `gave 16` is the child's handle
+# budget. The refusal released nothing, so the returned Interrupt is
+# the live one: it attaches, and releasing it frees the line.
+root-pkg = "tests/give-interrupt-returns"
+children = ["tests/child-bye"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS irqreturns: gave 16 siblings then refused: this process is at its quota",
+  "SOS irqreturns: the Interrupt give was refused: this process is at its quota",
+  "SOS irqreturns: the returned Interrupt attached",
+  "SOS irqreturns: released it, rebound the line",
+  "SOS irqreturns: done",
+]
+
+[[case]]
+name = "mint_narrow_event"
+# `Event.mint(rights:)` narrows. The sibling works (the line before
+# the refusal), and `EventRight.Signal` is refused through it.
+root-pkg = "tests/mint-event"
+expect-out = [
+  "{banner}",
+  "SOS mintevent: the sibling receives",
+  "SOS mintevent: asking to signal through it",
+  "SOS: process fault: access denied",
+  "SOS: process teardown",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "mint_narrow_waiter"
+# `Waiter.mint(rights:)` narrows. The sibling works (the line before
+# the refusal), and `WaiterRight.Attach` is refused through it.
+#
+# The teardown line pins the order of root's teardown (spec 2.10).
+# Root dies holding two Events, the first also attached to its Waiter.
+# The Waiter is invalidated before the close-all, so its attachment's
+# reference goes first and the close-all drops each Event's last
+# handle itself: `events={two}`. Were the Waiter invalidated after the
+# close-all, the close-all would drop the first Event's handle while
+# the attachment still held it, then free the Waiter through its last
+# handle (the sibling, minted last), and that free's cascade would
+# drop the Event's last reference uncounted: `events={one}`.
+root-pkg = "tests/mint-waiter"
+expect-out = [
+  "{banner}",
+  "SOS mintwaiter: the sibling waits",
+  "SOS mintwaiter: asking to attach through it",
+  "SOS: process fault: access denied",
+  "SOS: process teardown handles={eight} threads={one} events={two} waiters={one} interrupts={zero} timers={zero} process={zero}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "mint_narrow_timer"
+# `Timer.mint(rights:)` narrows. The sibling works (the line before
+# the refusal), and `TimerRight.Arm` is refused through it.
+root-pkg = "tests/mint-timer"
+expect-out = [
+  "{banner}",
+  "SOS minttimer: the sibling attaches",
+  "SOS minttimer: asking to arm through it",
+  "SOS: process fault: access denied",
+  "SOS: process teardown",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "mint_narrow_thread"
+# `Thread.mint(rights:)` narrows. The sibling works (the line before
+# the refusal), and `ThreadRight.Join` is refused through it.
+root-pkg = "tests/mint-thread"
+expect-out = [
+  "{banner}",
+  "SOS mintthread: the sibling yields",
+  "SOS mintthread: asking to join through it",
+  "SOS: process fault: access denied",
+  "SOS: process teardown",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "mint_narrow_clock"
+# `Clock.mint(rights:)` narrows. The sibling works (the line before
+# the refusal), and `ClockRight.Read` is refused through it.
+root-pkg = "tests/mint-clock"
+expect-out = [
+  "{banner}",
+  "SOS mintclock: the sibling makes a timer",
+  "SOS mintclock: asking for the time through it",
+  "SOS: process fault: access denied",
+  "SOS: process teardown",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "mint_narrow_iomemory"
+# `IoMemory.mint(rights:)` narrows. The sibling works (the line before
+# the refusal), and `IoMemoryRight.Map` is refused through it.
+root-pkg = "tests/mint-iomemory"
+device = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS mintiomem: the sibling carves",
+  "SOS mintiomem: asking to map through it",
+  "SOS: process fault: access denied",
+  "SOS: process teardown",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "mint_narrow_mapping"
+# `Mapping.mint(rights:)` narrows. The sibling works (the line before
+# the refusal), and `MappingRight.Unmap` is refused through it.
+root-pkg = "tests/mint-mapping"
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS mintmapping: the sibling reports its base",
+  "SOS mintmapping: asking to unmap through it",
+  "SOS: process fault: access denied",
+  "SOS: process teardown",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "give_keep_mask"
+# Attenuate at give, and at the derive. The case ends on its own
+# negative arm (root reads stats through a handle it derived without
+# `Stats`), which is `pipe_no_post`'s shape and the only one available
+# when the fault kills the reader.
+root-pkg = "tests/give-keep-mask"
+children = ["tests/child-narrow"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS childnarrow: the given rights read back as the masks left them",
+  "SOS childnarrow: posted through the wide end",
+  "SOS keepmask: a bit the source lacks was ignored, not refused",
+  "SOS keepmask: the narrowed end could not post",
+  "SOS keepmask: derived a Process handle without Stats",
+  "SOS: process fault: access denied process={zero}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "give_full_returns"
+# A give refused for capacity hands the object back. Root gives masked
+# System siblings to a child it never starts until the child's handle
+# budget, `DEFAULT_QUOTA_HANDLES`, refuses one with `QuotaExceeded`;
+# `gave 16` is that budget. The refused sibling comes back in the error
+# payload and prints, which only a live handle can do.
+#
+# `handles={seven}` in root's teardown is the count the same program
+# ends with when it stops at the budget without meeting the refusal.
+# Root dropped the returned sibling, so its entry went too; a refusal
+# that left the entry bound with no wrapper naming it would read
+# `{eight}`.
+#
+# Only `QuotaExceeded` can be provoked through a give here, not
+# `NoResource`: the child's default handle budget is below its table
+# size, `MAX_HANDLES`, so the budget always refuses first.
+#
+# `child-bye` is only the image the child is created from; it never
+# runs, so no child line appears.
+root-pkg = "tests/give-full-returns"
+children = ["tests/child-bye"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS givefull: created",
+  "SOS givefull: gave 16 then refused: this process is at its quota",
+  "SOS givefull: the refused System still speaks",
+  "SOS givefull: exiting",
+  "SOS: process teardown handles={seven} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={zero}",
+]
+
+[[case]]
+name = "give_event_returns"
+# A give refused for capacity hands an Event back usable, as
+# `give_full_returns` does a System. `gave 16` is the child's handle
+# budget, `DEFAULT_QUOTA_HANDLES`; the Event give meets the same
+# refusal, and the Event comes back in the error payload and reads the
+# bits root signalled.
+root-pkg = "tests/give-event-returns"
+children = ["tests/child-bye"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS eventreturns: gave 16 siblings then refused: this process is at its quota",
+  "SOS eventreturns: the Event give was refused: this process is at its quota",
+  "SOS eventreturns: the refused Event reads 9",
+  "SOS: process teardown handles={eight} threads={one} events={one} waiters={zero} interrupts={zero} timers={zero} process={zero}",
+]
+
+[[case]]
+name = "give_waitable_returns"
+# A give refused for capacity hands a Waiter and a Timer back usable,
+# as `give_event_returns` does an Event: `gave 16` is the child's
+# handle budget, and the returned Timer attached to the returned Waiter
+# fires once. Root's teardown frees both, since nothing else names
+# either.
+root-pkg = "tests/give-waitable-returns"
+children = ["tests/child-bye"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS waitablereturns: gave 16 siblings then refused: this process is at its quota",
+  "SOS waitablereturns: the Waiter give was refused: this process is at its quota",
+  "SOS waitablereturns: the Timer give was refused: this process is at its quota",
+  "SOS waitablereturns: the returned pair fired: key=60 fires=1",
+  "SOS: process teardown handles={ten} threads={one} events={zero} waiters={one} interrupts={zero} timers={one} process={zero}",
+]
+
+[[case]]
+name = "free_cascade"
+# A Waiter freed under a parked thread answers the thread before its
+# cascade releases what it watched (spec 2.2): `free_cascade` is
+# `teardown_detach`'s route through a release, in one process. The
+# claim's row is walked first and raises the obligation's level on the
+# next row; the worker parked on the Waiter must not be handed it.
+root-pkg = "tests/free-cascade"
+expect-out = [
+  "{banner}",
+  "SOS freecascade: parking",
+  "SOS freecascade: the reply answered: the other end of this connection is gone",
+  "SOS freecascade: the parked wait answered: what this call was waiting for is gone",
+]
+
+[[case]]
+name = "double_free"
+# A free the heap can tell is bad panics. The program frees a null
+# pointer, which is no block and is ignored, then frees one block
+# twice: its header still marks it free, so `__saw_rt_dealloc` panics
+# through the ordinary panic path, naming the address, on root's
+# fault line, and root's panic stops the machine with the panic's
+# status. A runtime that took
+# the second free reaches the program's UNREACHABLE line. It runs on
+# every profile, for the reason `arena_small` gives.
+#
+# Two bad frees the heap refuses: a block freed twice, and a pointer into a
+# live block.
+root-pkg = "tests/double-free"
+expect-out = [
+  # The panic's location is `sosrt`'s, and its words
+  # end with the address, which differs by profile.
+  "{banner}",
+  "SOS doublefree: a null free is no free",
+  "SOS doublefree: freeing a block twice",
+  "SOS: process fault: the program panicked process={zero} text=panic at lib.saw:",
+  ": bad free at ",
+  "\nSOS: process teardown handles=",
+  " process={zero}\n",
+]
+expect-clean-exit = false
+expect-status = 64
+
+[[case]]
+name = "stray_free"
+# A free of a pointer the heap never handed out panics as
+# `double_free` does: the program frees a pointer into a live block,
+# past a word it wrote zero where a header would be, and no block is
+# zero bytes long.
+root-pkg = "tests/stray-free"
+expect-out = [
+  "{banner}",
+  "SOS strayfree: freeing a pointer inside a live block",
+  "SOS: process fault: the program panicked process={zero} text=panic at lib.saw:",
+  ": bad free at ",
+  "\nSOS: process teardown handles=",
+  " process={zero}\n",
+]
+expect-clean-exit = false
+expect-status = 64
+
+[[case]]
+name = "pid_basics"
+# Pids, the sender's pid in a message, and the sender handle.
+#
+# Root serves clients of one image, and checks what the kernel wrote.
+# Two clients each tell once and call twice: every message carries the
+# pid root reads through `Stats` on that client's handle (so it is the
+# same across the client's messages), the sender handle on each
+# obligation names the client and carries exactly `Wait | Stats`, and
+# every empty reply names root as its sender, which the client checks
+# against root's pid of 1. The two clients' pids differ. A third client
+# fills the ring and then calls: the call parks for room and is staged
+# when root frees a slot, and it must carry the client's pid and not
+# root's, the process whose op staged it. Last, root asks itself, which
+# reads a reply through the two doors no child uses (`resolve` and a
+# wait that delivers it). No pid's number is asserted beyond root's 1.
+#
+# The pid cases (spec §2.1, §2.7). `child-pid-client` is one image that
+# several cases launch under different boot tags; the far end of a forwarded
+# request links at the second child address, as `child-far` does.
+root-pkg = "tests/pid-basics"
+children = ["tests/child-pid-client"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS pids: root is pid 1",
+  "SOS pids: first client ok",
+  "SOS pids: second client ok",
+  "SOS pids: the clients differ",
+  "SOS pids: a parked call names its client",
+  "SOS pids: resolve names the replier",
+  "SOS pids: a delivered reply names the replier",
+  "SOS pids: done",
+]
+
+[[case]]
+name = "pid_sender_dead"
+# The sender handle on a request whose sender is dead. A client tells
+# once and exits before anyone takes the message; the message still
+# names it, and the sender handle answers `Revoked` in the three states
+# the client's record can then be in: `Gone` and pinned by root's
+# handle, reclaimed, and taken over by a new process. The first needs
+# only the sender's state, the last needs the pid the message kept
+# beside the record index, since a live record sits at that index.
+root-pkg = "tests/pid-sender-dead"
+children = ["tests/child-pid-client"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS pidsdead: the sender has exited",
+  "SOS pidsdead: a dead sender root still holds answers Revoked",
+  "SOS pidsdead: a reclaimed record answers Revoked",
+  "SOS pidsdead: a reused record answers Revoked",
+  "SOS pidsdead: done",
+]
+
+[[case]]
+name = "pid_sender_rights"
+# What bounds the sender handle. A server takes a staged tell and asks
+# for its sender, under three ceilings root sets through the server's
+# handle first. Default ceilings: the handle carries the observe set,
+# `Stats` (1048576). A Process ceiling that keeps `Wait` and drops
+# `Stats`: it carries nothing (0), since `Wait` is not in the observe
+# set. A PipeRequest ceiling
+# without `Sender`: the obligation the server takes lacks the right,
+# so the ask ends the server with access denied, which root reads in
+# the status word (`Faulted` in the high half, 3 in the low) and the
+# server's own line never prints. Last, a server that empties its own
+# Process ceiling before it asks: the op still succeeds and the handle
+# reads rights 0, since an empty intersection is a handle with no
+# rights, not a refusal. Last, two servers that read a status word
+# through the observe set, which `Stats` allows, and then attach the
+# process to a Waiter, which it does not: the attach ends each with
+# access denied, on the sender handle and on a lookup of its pid.
+root-pkg = "tests/pid-sender-rights"
+children = ["tests/child-pid-server"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS pidrights: default ceilings",
+  "SOS pidserver: sender handle rights=1048576",
+  "SOS pidrights: a Process ceiling without Stats",
+  "SOS pidserver: sender handle rights=0",
+  "SOS pidrights: a PipeRequest ceiling without Sender",
+  "SOS: process fault: access denied",
+  "SOS pidrights: an empty Process ceiling",
+  "SOS pidserver: sender handle rights=0",
+  "SOS pidrights: a status read and an attach of the sender handle",
+  "SOS pidserver: status word read",
+  "SOS: process fault: access denied",
+  "SOS pidrights: a status read and an attach of a lookup by pid",
+  "SOS pidserver: status word read",
+  "SOS: process fault: access denied",
+  "SOS pidrights: done",
+]
+
+[[case]]
+name = "pid_sender_rights_mutant_observe_wait"
+# `ProcessRight.Wait` is back in the observe set (`sosabi`'s
+# `process_observe_rights()`): the sender handle then reads 1049600 where the
+# case holds 1048576, and the servers that attach an observed process are no
+# longer ended.
+like = "pid_sender_rights"
+red-by = ["SOS pidserver: sender handle rights=1049600"]
+
+[[case.mutate]]
+module = "sosabi"
+file = "rights.saw"
+old = '''
+    (ProcessRight.Stats as UInt32)
+}'''
+new = '''
+    ((ProcessRight.Wait as UInt32) | (ProcessRight.Stats as UInt32))
+}'''
+
+[[case]]
+name = "pid_forward"
+# The sender handle across a forwarded obligation, on the topology of
+# `pipe_delegate_3p`. The far process finds that the message it was
+# sent names the middle (the immediate sender), that the sender handle
+# on the obligation that arrived with it names that process (the
+# middle calls, so it is alive and the handle is obtainable), and that
+# the sender handle on the forwarded obligation names root, the client
+# that asked. Its checks are in its exit code (81 when they hold),
+# which root reads. Root's own half: the reply it gets names the far
+# process, which answered, and not the middle that routed, and its
+# body is the pid the forwarding message carried, which must be the
+# middle's pid as `Stats` reads it.
+root-pkg = "tests/pid-forward"
+children = ["tests/child-pid-forward", "tests/child-pid-far"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={four}",
+  "SOS pidforward: created",
+  "SOS pidforward: started far and middle",
+  "SOS pidforward: the forwarding message named the middle",
+  "SOS pidforward: the reply names the far process",
+  "SOS pidforward: middle=65607 far=65617",
+  "SOS pidforward: done",
+]
+
+[[case]]
+name = "pid_stats_row"
+# The pid column of the stats region's rows. Root maps the region and
+# reads every row against the pids `Process.stats()` answers: its own
+# row names it, and the pid is 1; exactly one row names a created
+# child, a row no process has occupied reads zero, the dead child's
+# row keeps its pid, and the create that takes the freed body renames
+# the row, so no row names the dead child any more.
+root-pkg = "tests/pid-stats-row"
+children = ["tests/child-bye"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS pidrow: root's row names root",
+  "SOS pidrow: a created process's row names it",
+  "SOS pidrow: a body no process occupied reads zero",
+  "SOS bye: exiting",
+  "SOS pidrow: the row keeps its pid after the death",
+  "SOS pidrow: a create reuses the body and renames the row",
+  "SOS pidrow: done",
+]

@@ -1,0 +1,399 @@
+# Clock and Timer objects. What an object answers and whether a wait parks are
+# separate questions, so they get separate packages: a scheduling bug cannot
+# hide behind an arithmetic one.
+format = 1
+
+[[case]]
+name = "timer_tick"
+# Interrupts.
+#
+# Three claims, one per case, each read from the order of the transcript
+# rather than any single line: a tick lands in the arch-free hook once user
+# mode is running; a tick that comes due in the kernel is not taken there;
+# and a device line goes round the interrupt controller's claim/complete
+# cycle. All three run the same spinning payload, which shuts the machine
+# down cleanly when done, so a kernel that wedged in its handler shows up
+# as a timeout, not a pass.
+src = "tests/timer.saw"
+asm = "payload_spin.S"
+# The tick count comes from the kernel's counter and the address from
+# the interrupted frame, so both halves of "a tick was taken from user
+# mode" are in the line. The address itself is the payload's and is not
+# asserted — what matters is that the kernel had already left.
+expect-out = [
+  "SOS M2: timer armed",
+  "SOS M2: entering U-mode",
+  "SOS: timer tick {one} at ",
+  "SOS: timer tick {two} at ",
+]
+
+[[case]]
+name = "timer_masked_in_kernel"
+src = "tests/timer_mask.saw"
+asm = "payload_spin.S"
+# The middle line is the whole case: the kernel spun until the timer
+# was due, and the tick counter is still zero, so the interrupt was
+# pending and untaken while the kernel ran. The tick arrives after the
+# entry to user mode, and ordered matching is what makes "after" an
+# assertion.
+expect-out = [
+  "SOS M2: kernel section begin",
+  "SOS M2: kernel section end, timer expired, ticks taken={zero}",
+  "SOS M2: entering U-mode",
+  "SOS: timer tick {one} at ",
+]
+
+[[case]]
+name = "timer_oneshot"
+# A process sleeps. One thread, no scheduler tick, no bound line: at the
+# moment of the wait there is nothing runnable and nothing that could ever
+# make something runnable except the clock. So this transcript existing at all
+# is the idle rule's timer branch working, and `timer_deadlock` is the idle
+# rule's other branch: a Timer that exists but is never armed.
+root-pkg = "tests/timer-oneshot"
+expect-out = [
+  "{banner}",
+  "SOS oneshot: parking on a timer",
+  # `slept=1` is the clock agreeing with itself across the
+  # park, which is what a `wait` that wrongly returned
+  # immediately would fail even with the right count.
+  "SOS oneshot: woke key=55 fires=1 slept=1",
+  # A one-shot disarms itself, so the second wake can only
+  # be reached by arming again: no ack, no re-attach.
+  "SOS oneshot: rearmed woke fires=1",
+  "SOS oneshot: done",
+  "SOS: process teardown handles={seven} threads={one} events={zero} waiters={one} interrupts={zero} timers={one}",
+]
+
+[[case]]
+name = "timer_interval"
+# The periodic half. Nothing happens between the first two waits (no
+# ack, no re-arm), so a timer that did not re-arm itself would leave
+# the second wait parked with nothing to wake it, which this kernel
+# reports as a deadlock rather than hanging.
+root-pkg = "tests/timer-interval"
+expect-out = [
+  "{banner}",
+  # Neither periodic count is asserted: a fire delivered
+  # late coalesces, so any count of one or more is
+  # correct, and no assertion here reads a duration. What
+  # is asserted is that each wake happened, with no ack
+  # and no re-arm between them (`ackfree`).
+  "SOS interval: tick one fires=",
+  "SOS interval: tick two fires=",
+  "ackfree=1",
+  # Fires that landed while nobody was waiting did not
+  # queue as separate wakes and were not dropped: they
+  # accumulated into one count above one. The program
+  # waits for two interrupts to be taken before it reads
+  # the count, so this holds however late the host
+  # delivers them.
+  "SOS interval: coalesced=1",
+  # A count taken after the first deadline of a
+  # one-nanosecond interval counts the periods since. The
+  # program reads the clock past that deadline before it
+  # waits, and a wait's count is as of the wait.
+  "SOS interval: late=1",
+  # The drain, proved without a stopwatch: cancel, re-arm
+  # one-shot, wait. A kernel that never reset the count
+  # would report the coalesced total here instead.
+  "SOS interval: drained fires=1",
+  "SOS interval: done",
+  "SOS: process teardown handles={seven} threads={one} events={zero} waiters={one} interrupts={zero} timers={one}",
+]
+
+[[case]]
+name = "timer_asof"
+# A wait's count is as of the wait, not as of the last interrupt. The
+# case runs in the kernel, where no interrupt is taken, so each Timer's
+# deadline passes with its interrupt unserviced by construction
+# (`untouched=1` reads the Timer's own count before the look). Every
+# number is bracketed by clock reads the case takes around the look,
+# so no assertion reads a duration. `counted-once` is the look and the
+# interrupt, run by hand afterwards, jointly counting each period
+# once. The one-shot's interrupt finds it disarmed, and a disarm or a
+# re-arm after the look clears what the look brought up. `due` and
+# `quiet` are the hardware: the timer's interrupt is pending before
+# the look, and after it the hardware has been programmed again, so
+# no interrupt is left to arrive for a deadline the look counted.
+src = "tests/timer_asof.saw"
+expect-out = [
+  "SOS asof: on ",
+  "SOS asof: periodic untouched={one} atleast={one} bracketed={one}",
+  "SOS asof: periodic again counted-once={one}",
+  "SOS asof: interrupt after wait counted-once={one}",
+  "SOS asof: oneshot fires={one} disarmed={one} second={zero} due={one} quiet={one}",
+  "SOS asof: disarmed up={one} gone={zero} quiet={zero}",
+  "SOS asof: rearmed up={one} reset={zero} quiet={zero}",
+]
+
+[[case]]
+name = "timer_asof_calls"
+# The same property through the system calls, and the attach's half of
+# it. A Timer at a one-microsecond interval, so the fires delivered,
+# summed, say what instant they are as of. Each round reads the clock
+# and then takes the count, by a wait and then by attaching the Timer
+# to a Waiter another thread is parked on: the count reaches past the
+# reading, because the kernel looks at the clock inside the call. A
+# stall between the reading and the call only raises the count. The
+# tick is off, so the two threads change places only where one parks.
+root-pkg = "tests/timer-asof"
+expect-out = [
+  "{banner}",
+  "SOS asofproc: wait stale=0\n",
+  "SOS asofproc: attach stale=0\n",
+  "SOS asofproc: done",
+]
+
+[[case]]
+name = "timer_cleared"
+# `Timer.Arm` and `Timer.Disarm` answer the fire count they clear
+# after bringing the Timer up to the clock. A harness kernel, so no
+# interrupt is taken: each section waits for the hardware's interrupt
+# to be pending, which says the deadline passed with the interrupt
+# unserviced, and then runs the op's own sequence by hand. A periodic
+# count is bracketed by clock reads either side of the call, so no
+# assertion reads a duration. `timer_cleared_mutant_disarm` and
+# `_mutant_arm` drop the look from one op each.
+src = "tests/timer_cleared.saw"
+expect-out = [
+  "SOS cleared: on ",
+  "SOS cleared: oneshot disarm untouched={one} cleared={one} held={zero} armed={zero} interrupt={zero}",
+  "SOS cleared: oneshot rearm cleared={one} ready={zero}",
+  "SOS cleared: periodic atleast={one} bracketed={one} held={zero}",
+  "SOS cleared: unarmed disarm={zero} arm={zero}",
+]
+
+[[case]]
+name = "timer_cleared_mutant_disarm"
+# `Disarm` answers the count without the look, so a deadline that passed with
+# its interrupt unserviced answers 0.
+like = "timer_cleared"
+red-by = ["SOS cleared: oneshot disarm untouched={one} cleared={zero}"]
+
+[[case.mutate]]
+file = "time.saw"
+old = '''
+    let _ = catch_up_timer(slot, now)
+    let cleared = timers().at(slot).fires
+    timers().at(slot).disarm()'''
+new = '''
+    let cleared = timers().at(slot).fires
+    timers().at(slot).disarm()'''
+
+[[case]]
+name = "timer_cleared_mutant_arm"
+# The same for `Arm`.
+like = "timer_cleared"
+red-by = ["SOS cleared: oneshot rearm cleared={zero}"]
+
+[[case.mutate]]
+file = "time.saw"
+old = '''
+    let _ = catch_up_timer(slot, now)
+    let cleared = timers().at(slot).fires
+    timers().at(slot).arm('''
+new = '''
+    let cleared = timers().at(slot).fires
+    timers().at(slot).arm('''
+
+[[case]]
+name = "timer_reprogram_tick"
+# A call made in a loop cannot hold off the scheduler tick, end to end.
+# With the tick on, a worker thread runs only when the tick takes the
+# processor from the initial thread, which never parks: it reads the
+# clock (the control), then waits on a Timer at a one-nanosecond
+# interval, then re-arms a Timer an hour out, each over and over until
+# the worker's pass count moves. A phase ends on the worker's progress
+# and never on the clock, so a late tick only lengthens it.
+#
+# It is a liveness case and not the check that holds the rule. A
+# kernel that counted a new lead at every call holds the tick off only
+# while every gap between two of the thread's calls is shorter than the
+# lead, so it hangs here, at the harness timeout, only on a host quiet
+# enough to keep every gap that short; a busy host ends each phase at
+# its first longer gap. `timer_floor` and `timer_floor_hw` hold the
+# rule by construction.
+root-pkg = "tests/timer-reprogram"
+tick = true
+expect-out = [
+  "{banner}",
+  "SOS reprogram: clock loop, the worker ran\n",
+  "SOS reprogram: wait loop, the worker ran\n",
+  "SOS reprogram: arm loop, the worker ran\n",
+  "SOS reprogram: done",
+]
+
+[[case]]
+name = "timer_floor"
+# Programming the timer hardware again never delays what it is already
+# waiting on. A harness kernel, so no interrupt is taken and each one
+# is run by hand. The hardware legs read `timer_pending` only after a
+# spin that waits for it to read pending, or straight after a call
+# that either leaves the hardware alone or programs it. The other legs
+# read the kernel's remembered instant through the probe module and
+# compare remembered instants with each other, never with the clock:
+# re-arms to the same deadline and, with the tick owed, re-arms and
+# looks at an always-due Timer never move it later; the interrupt's
+# service forgets it.
+src = "tests/timer_floor.saw"
+expect-out = [
+  "SOS floor: on ",
+  "SOS floor: sooner earlier={one} fires={one}",
+  "SOS floor: due again kept={one} fires={one} quiet={one}",
+  "SOS floor: periodic far fires={one} quiet={one}",
+  "SOS floor: same deadline remembered={one} later={zero}",
+  "SOS floor: interrupt forgets={one}",
+  "SOS floor: tick owed remembered={one} rearm later={zero} look later={zero}",
+]
+
+[[case]]
+name = "timer_floor_hw"
+# The same, read off the hardware: with the tick owed and never
+# serviced, re-arming a far Timer and looking at an always-due one in
+# a loop leave the comparator reached once the clock is past the tick
+# by more than the kernel's lead, read once after the loop.
+#
+# It runs on the two riscv32 profiles only. There `timer_pending` is
+# the guest's own comparison of the counter with the comparator, so a
+# late host only moves the counter further past it. This emulator's
+# arm64 timer raises its status from a host-side callback, so a single
+# read after a deadline depends on host time there; `timer_floor`'s
+# bookkeeping legs hold the same line on every profile.
+arches = ["riscv32", "riscv32-flat"]
+src = "tests/timer_floor_hw.saw"
+expect-out = [
+  "SOS floorhw: on ",
+  "SOS floorhw: rearm loop pending={one} look loop pending={one}",
+]
+
+[[case]]
+name = "timer_deadlock"
+# The idle rule's other branch: a Timer exists but is never armed, so it
+# can never fire and the system is as deadlocked as one with no Timer at
+# all. A kernel that counted Timers rather than armed ones would idle
+# here forever and fail at the harness timeout, the failure mode hardest
+# to read, which is why the report is pinned. (`wait_deadlock` pins the
+# same report with no Timer in the system.)
+root-pkg = "tests/timer-deadlock"
+expect-out = [
+  "{banner}",
+  "SOS timerdead: waiting on a timer nobody armed",
+  "SOS: deadlock: every thread is blocked and nothing can wake one",
+]
+expect-clean-exit = false
+expect-status = 7
+
+[[case]]
+name = "timer_badclock"
+# A clock domain this kernel cannot name. `ClockType` is raw-backed so
+# the domain space can grow without renumbering, and only one value is
+# declared, so any other number is a mistake the caller could have
+# checked, and the process is ended. It goes through the C altitude
+# because the typed Saw surface takes a `ClockType` and cannot express
+# the mistake at all, which is itself half the claim.
+root-pkg = "tests/timer-badclock"
+expect-out = [
+  "{banner}",
+  "SOS badclock: asking for a domain that does not exist",
+  "SOS: process fault: argument outside its domain",
+  "SOS: process teardown handles={three} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "timer_badrecord"
+# The copy-in door's first refusal. `Timer.Arm` reads a record out of a
+# process rather than writing one in, and the record's size is
+# published, so a wrong length is caller-checkable. The length is
+# checked for equality, not "at least": a copy-out capacity is a buffer
+# that may be over-provisioned, while a copy-in length is the caller's
+# statement of what it is handing over, and a number that is not the
+# record's size means the two sides disagree about the shape of the
+# thing being passed.
+root-pkg = "tests/timer-badrecord"
+expect-out = [
+  "{banner}",
+  "SOS badrecord: arming with a short record",
+  "SOS: process fault: argument outside its domain",
+  "SOS: process teardown handles={five} threads={one} events={zero} waiters={zero} interrupts={zero} timers={one}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "timer_outlive"
+# A Timer outlives its owner invalid (spec 2.10). The owner sends root
+# a Timer, keeps a sibling, arms it every 5 ms and dies; root has
+# attached the Timer to its own Waiter and parked. The death fires the
+# attachment with the Timer's ordinary record, zero fires because the
+# invalidation disarmed it (a fire of the period that came first
+# answers nonzero and root waits again, so the death's answer is the
+# first zero), and the level is terminal: waiting again
+# reads the same. `Arm` and `Disarm` answer `Revoked`, and after root
+# sleeps 25 ms, past several of the periods the owner armed, the record
+# still reads zero. The owner's teardown line counts no Timer.
+#
+# `held=7` is the Timer slab less the invalid Timer root holds. The
+# probe lands in the owner's reclaimed record (`process={one}` again)
+# and holds one Timer when root releases the invalid one: a free that
+# credited the record would let the probe make one more than its
+# allowance, `spent 4`. `after=8` is the whole slab.
+root-pkg = "tests/timer-outlive"
+children = ["tests/child-waitable"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS timeroutlive: capacity before=8",
+  "SOS timeroutlive: started",
+  "SOS: process exit: code={owned_mark} process={one}",
+  "SOS: process teardown handles={five} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={one}",
+  "SOS timeroutlive: the parked wait was answered: key=84 fires=0",
+  "SOS timeroutlive: waiting again reads key=84 fires=0",
+  "SOS timeroutlive: arming it answered: what this call was waiting for is gone",
+  "SOS timeroutlive: disarming it answered: what this call was waiting for is gone",
+  "SOS timeroutlive: minting it answered: what this call was waiting for is gone",
+  "SOS timeroutlive: its rights still read",
+  "SOS timeroutlive: past its deadlines it reads key=84 fires=0",
+  "SOS timeroutlive: the attachment was removed by key",
+  "SOS timeroutlive: capacity held=7",
+  "SOS: process exit: code={four} process={one}",
+  "SOS timeroutlive: probe spent 4",
+  "SOS timeroutlive: capacity after=8",
+  "SOS timeroutlive: done",
+]
+
+[[case]]
+name = "timer_outlive_mutant_nonzero"
+# An invalid Timer's record carries a count that is never zero, as one left
+# counting would. Root's waits answer it at once each time until its bound
+# ends them, and the case prints the last count.
+like = "timer_outlive"
+red-by = ["SOS timeroutlive: the parked wait was answered: key=84 fires=1"]
+
+[[case.mutate]]
+file = "waitables.saw"
+old = "payload: timers().at(TimerIndex(slot)).fires,"
+new = "payload: timers().at(TimerIndex(slot)).fires + 1,"
+
+[[case]]
+name = "timer_disarm"
+# An invalidated Timer is disarmed (spec 2.10). The firing owner arms
+# its Timer every 1 ms and sleeps 10 ms before it dies, so the Timer
+# has counted fires nobody consumed; root holds it attached but waits
+# elsewhere. After the death the record reads zero fires (the disarm
+# cleared the count), and again after root sleeps past more periods.
+root-pkg = "tests/timer-disarm"
+children = ["tests/child-waitable"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS timerdisarm: started",
+  "SOS: process exit: code={owned_mark} process={one}",
+  "SOS: process teardown handles={five} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={one}",
+  "SOS timerdisarm: the child is gone",
+  "SOS timerdisarm: the invalid Timer reads fires=0",
+  "SOS timerdisarm: later it still reads fires=0",
+  "SOS timerdisarm: done",
+]

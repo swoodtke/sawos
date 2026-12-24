@@ -1,0 +1,628 @@
+# The Interrupt object's lifetime and binding (spec 2.8, 2.10). An Interrupt
+# has one name, its handle: bound through System, given or sent to a driver,
+# and destroyed by the release of that handle (or the death of its holder)
+# whether or not a Waiter is attached. `tests/irq-lines` holds the board facts
+# (a line number) the packages link per target.
+format = 1
+
+[[case]]
+name = "device_window_blocks"
+# The device windows the arm64 HAL grants pages in: the console's 2 MiB
+# block and the virtio-mmio transports', and nowhere else. The
+# predicate is asked about the edges of both blocks, the pages around
+# them, a window that runs from one block into the next and a window
+# off the page grain. arm64 only: the other boards' windows are
+# naturally aligned power-of-two entries, not blocks of pages.
+arches = ["arm64"]
+src = "tests/device_window.saw"
+expect-out = [
+  "SOS window: console first page ok={one}",
+  "SOS window: console last page ok={one}",
+  "SOS window: transports first page ok={one}",
+  "SOS window: transports last page ok={one}",
+  "SOS window: transports whole block ok={one}",
+  "SOS window: between the blocks ok={zero}",
+  "SOS window: below the console block ok={zero}",
+  "SOS window: past the transports block ok={zero}",
+  "SOS window: the interrupt controller ok={zero}",
+  "SOS window: console block into the next ok={zero}",
+  "SOS window: transports block into the next ok={zero}",
+  "SOS window: off the page grain ok={zero}",
+]
+
+[[case]]
+name = "external_irq"
+src = "tests/extirq.saw"
+asm = "payload_spin.S"
+# The line is raised in the kernel and serviced in user mode, which is the
+# same masking claim `timer_masked_in_kernel` makes about the timer — and the
+# line number crossing from the raise to the hook is what says the
+# controller's claim gave back the line that was raised.
+expect-out = [
+  "SOS M2: raised external irq {irq_line}",
+  "SOS M2: entering U-mode",
+  "SOS: external irq {irq_line}",
+]
+
+[[case]]
+name = "preempt_extirq"
+# extirq's mirror, over the interrupt controller. The order is the
+# inversion: that case asserts the report lands after the entry to user
+# mode, this one before it, from inside the kernel section. Ordered
+# matching is what makes "before" an assertion.
+#
+# It arms no timer, which is why both cases exist: on one profile the
+# comparator is not a controller source at all, so "the point delivers
+# what the controller has" and "the point delivers what the comparator
+# has" are two claims about two pieces of hardware.
+src = "tests/preempt_extirq.saw"
+asm = "payload_spin.S"
+expect-out = [
+  "SOS M3: raised external irq {irq_line}",
+  "SOS M3: kernel section begin",
+  "SOS: external irq {irq_line}",
+  "SOS M3: kernel section end",
+  "SOS M3: entering U-mode",
+]
+
+[[case]]
+name = "irq_bad_line"
+# The Interrupt object's two caller-checkable refusals. Both are root
+# servers rather than payloads, for `event_dupkey`'s reason: a line number
+# and an ack are ordinary things a Saw driver writes, so no type can catch
+# either and the check has to be the kernel's, which puts the test at the
+# altitude a real driver would hit it from. Both line numbers mean the same
+# thing on either board, so one source serves every profile.
+root-pkg = "tests/irq-badline"
+expect-out = [
+  "{banner}",
+  "SOS badline: binding a line this board lacks",
+  "SOS: process fault: argument outside its domain",
+  "SOS: process teardown handles={three} threads={one} events={zero} waiters={zero} interrupts={zero}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "irq_early_ack"
+root-pkg = "tests/irq-earlyack"
+# The teardown counts the Interrupt the process did bind, and masking
+# its line is part of the same reclaim: a device the dead process was
+# driving must not be able to interrupt a kernel with nothing to
+# deliver it to.
+expect-out = [
+  "{banner}",
+  "SOS earlyack: bound, acking without a fire",
+  "SOS: process fault: object in the wrong state",
+  "SOS: process teardown handles={five} threads={one} events={zero} waiters={zero} interrupts={one}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "latency_counts"
+# The Interrupt's latency record (spec §9). Each case's line is the
+# console UART's transmitter-empty source, which asserts when it is
+# enabled with the transmitter empty and falls when the process disables
+# it (`tests/latency-line`, one C file per board), so each enable is one
+# fire. None asserts a latency's value: a stalled host only lengthens an
+# interval, so "the worst is not zero" is the one bound that holds.
+#
+# Four rounds of enable, wait, disable, ack: four fires counted, the
+# worst above zero, and the read leaves the window empty. It runs on
+# the ESP32-S3 too.
+root-pkg = "tests/latency-counts"
+device = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS latcount: the first read is empty",
+  "SOS latcount: four fires measured, the worst above zero",
+  "SOS latcount: the second read is empty",
+  "SOS latcount: done",
+]
+
+[[case]]
+name = "latency_pending"
+# A fire claimed while nobody waits, then found by a `Wait`: measured
+# once, and not measured by a second wait on the same unacked fire,
+# by a read before a thread has it, or by a wait on an Event. Each
+# step waits on the kernel's count of interrupts taken, never the
+# clock.
+root-pkg = "tests/latency-pending"
+device = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS latpend: a fire found pending is measured once",
+  "SOS latpend: a fire is not measured before a thread has it",
+  "SOS latpend: an Event's wait measures no fire",
+  "SOS latpend: the late wait measures it",
+  "SOS latpend: done",
+]
+
+[[case]]
+name = "latency_stale"
+# A thread's mark names an Interrupt slot, which can be freed and
+# bound again before the thread runs: the new Interrupt's record holds
+# only fires delivered to its own waiters. The control runs the parker
+# before the release, `moved` puts the new Interrupt in another slot,
+# and `stale` runs the parker after the rebind and the new fire. Then
+# an Event delivered at an Interrupt's slot number, and one past the
+# Interrupt slab, measure nothing.
+root-pkg = "tests/latency-stale"
+device = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS latstale: control: the parker's run measured I's fire",
+  "SOS latstale: control: I2 reads no fire",
+  "SOS latstale: moved: I2 in another slot reads its own fire only",
+  "SOS latstale: stale: I2 reads no fire before a thread has it, and main's own wait measures it",
+  "SOS latstale: kind1: an Event's wait at a pending Interrupt's slot measures no fire",
+  "SOS latstale: kind2: an Event past the Interrupt slab measures nothing",
+  "SOS latstale: done",
+]
+
+[[case]]
+name = "latency_teardown"
+# The same, with the Interrupt freed by the teardown of the child
+# that held its only handle.
+root-pkg = "tests/latency-teardown"
+children = ["tests/child-irq"]
+device = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS lattear: I2 reads no fire before a thread has it, and main's own wait measures it",
+  "SOS lattear: done",
+]
+
+[[case]]
+name = "latency_pins"
+# Rules the other cases do not reach, in one process whose band map
+# puts High above Normal: a read before the woken waiter runs, a High
+# waiter that preempts at the interrupt's return, the worst keeping
+# the longest interval (a bound in the passing direction alone), a
+# second claim before the first is stamped, and a record at an address
+# the process cannot write, which ends it.
+root-pkg = "tests/latency-pins"
+device = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS latpin: A: the interrupted thread reads no fire before the waiter runs",
+  "SOS latpin: B: the preempting waiter's first read counts its fire",
+  "SOS latpin: D: the worst is the longest interval",
+  "SOS latpin: G: a second claim before the first is stamped is measured too",
+  "SOS latpin: F: reading into a refused record",
+  "SOS: process fault:",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "latency_death"
+# A waiter woken while the scheduler picks a child to run first
+# returns to user mode through `resume_after_death`, which stamps it.
+root-pkg = "tests/latency-death"
+children = ["tests/child-bye"]
+device = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS latdeath: the waiter resumed after a death counts its fire on its first read",
+  "SOS latdeath: done",
+]
+
+[[case]]
+name = "latency_reply"
+# A reply-wait whose wait leg finds the fire pending measures it.
+root-pkg = "tests/latency-reply"
+device = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS latreply: the reply-wait's ready leg measures the pending fire",
+  "SOS latreply: done",
+]
+
+[[case]]
+name = "latency_denied"
+# The latency record needs `InterruptRight.Wait`: a handle minted
+# under a ceiling of `Ack` alone is refused, after a control read of a
+# full handle succeeds.
+root-pkg = "tests/latency-denied"
+expect-out = [
+  "{banner}",
+  "SOS latdeny: reading the record with Wait",
+  "SOS latdeny: reading the record without Wait",
+  "SOS: process fault: access denied",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "interrupt_unbind"
+# A bound line comes back mid-life. Releasing the last Interrupt handle
+# masks the line and frees the slot, so the very next bind of the same
+# line succeeds. The second line existing at all is therefore the
+# claim; binding a live line again would be a `LineBound` fault, which
+# ends the process.
+#
+# `interrupts={one}` says the kernel is holding exactly one Interrupt
+# when the process ends, after this program bound the same line twice.
+# `handles={five}` is §12's three, the Process handle this program
+# derived, and the second interrupt handle; the first is not among
+# them.
+root-pkg = "tests/interrupt-unbind"
+expect-out = [
+  "{banner}",
+  "SOS irqunbind: bound line 5",
+  "SOS irqunbind: rebound=1",
+  "SOS: process teardown handles={five} threads={one} events={zero} waiters={zero} interrupts={one} timers={zero} process={zero}",
+]
+
+[[case]]
+name = "irq_bind_denied"
+# Binding a line is a System op on its own right (spec 2.8). A System
+# sibling whose keep mask leaves `InterruptBind` out cannot bind: the
+# rights check faults the caller, like any op's missing right.
+root-pkg = "tests/irq-bind-denied"
+expect-out = [
+  "{banner}",
+  "SOS binddenied: binding through a System handle without the right",
+  "SOS: process fault: access denied",
+  "SOS: process teardown handles=",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "irq_bind_twice"
+# A line already bound is a `LineBound` fault on the caller. The first
+# Interrupt is destroyed by the teardown's close-all, so the teardown
+# line counts one: `handles={four}` is root's boot set (three) and that
+# Interrupt.
+root-pkg = "tests/irq-bind-twice"
+expect-out = [
+  "{banner}",
+  "SOS bindtwice: bound line 5",
+  "SOS bindtwice: binding it again",
+  "SOS: process fault: that interrupt line is already bound",
+  "SOS: process teardown handles={four} threads={one} events={zero} waiters={zero} interrupts={one}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "irq_bind_timer_line"
+# The kernel's own timer line is a `BadArg` fault. Its number is a board
+# fact, which the test links per target (`tests/irq-lines`).
+root-pkg = "tests/irq-bind-timer"
+expect-out = [
+  "{banner}",
+  "SOS bindtimer: binding the kernel timer's line",
+  "SOS: process fault: argument outside its domain",
+  "SOS: process teardown handles=",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "irq_consume_refused"
+# The consuming flag on an Interrupt target is a `BadArg` fault (spec
+# 2.2): its handle is its one name. The refused attach consumed
+# nothing, so the teardown still finds the Interrupt, the Waiter and the
+# Process handle beside root's boot set: `handles={six}`.
+root-pkg = "tests/irq-consume-refused"
+expect-out = [
+  "{banner}",
+  "SOS irqconsume: attaching an Interrupt with the consuming flag",
+  "SOS: process fault: argument outside its domain",
+  "SOS: process teardown handles={six} threads={one} events={zero} waiters={one} interrupts={one}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "irq_mint_denied"
+# An Interrupt has one name (spec 2.10, 3): `Mint` is not in its default
+# set, so the raw `MINT_OP` is an `AccessDenied` fault from the rights
+# check. The teardown destroys the one Interrupt: `handles={four}` is
+# root's boot set and that handle.
+root-pkg = "tests/irq-mint-denied"
+expect-out = [
+  "{banner}",
+  "SOS irqmint: minting a sibling of an Interrupt",
+  "SOS: process fault: access denied",
+  "SOS: process teardown handles={four} threads={one} events={zero} waiters={zero} interrupts={one}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "interrupt_attached_release"
+# An attachment does not extend an Interrupt's life (spec 2.10).
+# Releasing the handle destroys the Interrupt: the line is bindable at
+# once (`rebound line 5`; a line still bound would end the process),
+# while the attachment holds the invalid slot (`invalid=3` of the four
+# slots) and fires with the no-line value, `line=0`, not the old line.
+# The level is terminal (`wait 2` reads the same) until the attachment
+# is removed by key, which frees the slot (`capacity=4`).
+root-pkg = "tests/irq-attached"
+expect-out = [
+  "{banner}",
+  "SOS irqattached: capacity with it live=3",
+  "SOS irqattached: released it, rebound line 5",
+  "SOS irqattached: capacity with it invalid=3",
+  "SOS irqattached: wait 1 key=61 line=0",
+  "SOS irqattached: wait 2 key=61 line=0",
+  "SOS irqattached: removed it, capacity=4",
+  "SOS irqattached: done",
+]
+
+[[case]]
+name = "interrupt_give"
+# An Interrupt root binds is givable and sendable (spec 3, 2.1), usable
+# where it lands, and destroyed by its holder's death (spec 2.10). The
+# child attaches the given one and the sent one, then acks with no
+# fire outstanding: `BadState`, which shows the `Ack` right travelled
+# (`AccessDenied` would not). The child's teardown destroys both
+# (`interrupts={two}`), and root, which gave away the only name of each,
+# binds both lines again. A real fire serviced across a boundary is
+# `child_echo_*`.
+root-pkg = "tests/irq-give"
+children = ["tests/child-irq"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS irqgive: started",
+  "SOS childirq: attached the given and the sent Interrupt",
+  "SOS childirq: acking with no fire outstanding",
+  "SOS: process fault: object in the wrong state process={one}",
+  "SOS: process teardown handles={seven} threads={one} events={zero} waiters={one} interrupts={two}",
+  "SOS irqgive: the holder ended status=131077",
+  "SOS irqgive: capacity after the holder's death=4",
+  "SOS irqgive: both lines bound again",
+  "SOS irqgive: done",
+]
+
+[[case]]
+name = "interrupt_peer_gone"
+# A parked Waiter is woken when the holder of an attached Interrupt
+# dies (spec 2.2, 2.10). Root attaches the Interrupt, gives it to a
+# child that runs only once root has parked (the image arms no tick),
+# and parks: the Interrupt's destruction wakes root
+# with its key and `line=0`, the no-line value. Round 0 is a
+# persistent attachment and the child exits holding the Interrupt, so
+# its teardown destroys it: the level is terminal
+# (`wait 2` reads the same), the invalid slot is held (`invalid=3`) and
+# freed by `remove`. Round 1 is one-shot and the child releases the
+# Interrupt itself: the delivery detaches inside the destruction and
+# drops the last reference, so the slot is free at once
+# (`capacity=4`).
+root-pkg = "tests/irq-peer-gone"
+children = ["tests/child-hold", "tests/child-hold2"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={four}",
+  "SOS irqpeergone: round 0 wait 1 key=91 line=0",
+  "SOS irqpeergone: round 0 wait 2 key=91 line=0",
+  "SOS irqpeergone: persistent, capacity with it invalid=3",
+  "SOS irqpeergone: round 0 done, capacity=4",
+  "SOS irqpeergone: round 1 wait 1 key=91 line=0",
+  "SOS irqpeergone: round 1 done, capacity=4",
+  "SOS irqpeergone: done",
+]
+
+[[case]]
+name = "child_echo_ns16550"
+# The driver child, shared memory, and the exec gate.
+#
+# The driver-child cases are what the whole ladder was for: a second
+# process, a way to furnish one, a device window that arrives as a
+# capability, a budget and reference count, and a death a supervisor is
+# woken by add up to a launcher that hands a device to a driver.
+#
+# The split into five follows one claim per image plus the fact that a
+# fault ends the process, so two refusals cannot share a transcript. That
+# is why the exec gate is split across cases; see `map_exec_gated`.
+#
+# The driver child, from config, on riscv32.
+#
+# It is `uart_echo_ns16550` with one thing changed, and it is not the driver:
+# the echoing process is no longer the one the kernel loaded. Root drains the
+# console's register page out of its own boot set and binds the console's
+# line, gives both away, mints a masked System beside them, starts the child
+# and parks on its death. Everything after `gave the line` is a process that
+# root created, driving a device and servicing a line root no longer has.
+#
+# What each asserted line rules out, beyond what the root-as-driver
+# twin already ruled out:
+#
+#   boot regions={three}   the child's blob, its RAM, and the device
+#                          row
+#   gave the window        `Transfer` spent on an `IoMemory`; root's
+#                          wrapper is disarmed and root can map it
+#                          nowhere
+#   gave the line          root bound the line
+#                          (`SystemOp.InterruptBind`) and the Interrupt
+#                          crossed with `Transfer`; root cannot ack it,
+#                          and the child holds no authority to bind
+#                          another line
+#   window mapped          the child called `Process.map(iomemory:)` on
+#                          its own Process handle: the give moved
+#                          authority, and where the row goes was then
+#                          the holder's business
+#   Zq7#                   give, drain, map, enable, park, wake and
+#                          ack, all across a process boundary
+#   status=65536           `Exited`(1) << 16 | 0, read by root through
+#                          the Process handle it kept, so the driver's
+#                          clean ending is a fact root observed rather
+#                          than one the console merely showed
+#
+# There is no timer anywhere, which matters twice. A driver waits on a
+# human-scale serial port, so a deadline would have to be guessed; and
+# §9a's one bounded exception to the console handover is a harness
+# kernel whose tick report narrates over a process that owns the
+# device. A case whose transcript matters after handover boots an
+# image that asks for no tick.
+#
+# The driver body of `uart_echo_ns16550` as a child in place of root: the same
+# body in two transcripts shows that the difference is the launcher and not
+# the program.
+arches = ["riscv32", "riscv32-flat"]
+root-pkg = "tests/driver-child"
+children = ["tests/child-echo-ns16550"]
+device = true
+# Its board's defaults, which its hand-written description
+# (`FROM_FILES`), stating no limits, is given: the two images are one.
+limits = "board"
+stdin = "Zq7#"
+expect-out = [
+  "{banner}",
+  "root image ok segments={three}",
+  "SOS: boot regions={three}",
+  "SOS: console handover",
+  "SOS driverchild: created",
+  "SOS driverchild: gave the window",
+  "SOS driverchild: gave the line",
+  "SOS driverchild: started",
+  "SOS echo: window mapped",
+  "SOS echo: driver up",
+  "Zq7#",
+  "SOS echo: done 4 bytes on line 10",
+  # The driver's whole estate, counted by the kernel as it
+  # takes it back: the masked System its launcher gave it,
+  # the Process handle it derived, the IoMemory it was
+  # given, the Mapping that window produced, the Interrupt
+  # it was given and the Waiter it parked on. Six, and
+  # every
+  # one is a step of §9's cycle: a driver is exactly its
+  # handles.
+  "SOS: process teardown handles={six} threads={one} events={zero} waiters={one} interrupts={one} timers={zero} process={one}",
+  "SOS driverchild: root observed child status=65536",
+  "SOS driverchild: done",
+]
+
+[[case]]
+name = "child_echo_pl011"
+# The same on the other machine, with the same package split the
+# root-as-driver twins have: a driver names its device, so there are two
+# child packages named for the chip, while the launcher above them is
+# arch-free and built for both, because a capability has no datasheet.
+arches = ["arm64"]
+root-pkg = "tests/driver-child"
+children = ["tests/child-echo-pl011"]
+device = true
+stdin = "Zq7#"
+expect-out = [
+  "{banner}",
+  "root image ok segments={three}",
+  "SOS: boot regions={three}",
+  "SOS: console handover",
+  "SOS driverchild: created",
+  "SOS driverchild: gave the window",
+  "SOS driverchild: gave the line",
+  "SOS driverchild: started",
+  "SOS echo: window mapped",
+  "SOS echo: driver up",
+  "Zq7#",
+  "SOS echo: done 4 bytes on line 33",
+  # The same six, on the other machine and the other chip:
+  # what differs between the two packages is the datasheet.
+  "SOS: process teardown handles={six} threads={one} events={zero} waiters={one} interrupts={one} timers={zero} process={one}",
+  "SOS driverchild: root observed child status=65536",
+  "SOS driverchild: done",
+]
+
+[[case]]
+name = "device_window_four_bytes"
+# A device window of four bytes grants those four bytes and no more
+# (spec §2.5). Root carves the console UART's page down to the four
+# registers at offset 4, maps them, reads the scratch register inside
+# the carve, and then reads the receive buffer at offset 0, just below
+# it, which must fault. A window that size is one NA4 PMP entry; as a
+# NAPOT entry its size would come from the base's trailing ones, here
+# sixteen bytes from the page's start.
+#
+# riscv32 only: the assertion is the hardware's denial, which the flat
+# profile disclaims, and arm64 grants device memory by the page, so a
+# four-byte carve is a `BadArg` there before anything is mapped.
+arches = ["riscv32"]
+root-pkg = "tests/device-four-bytes"
+device = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS devfour: mapped four bytes at offset 4",
+  "SOS devfour: read inside the window",
+  "SOS devfour: reading below the window",
+  "SOS: fault ",
+]
+expect-clean-exit = false
+
+[[case]]
+name = "device_window_sets"
+# What a device grant in the transports' block reaches and leaves
+# behind, on arm64 (`tests/set-reuse`, `tests/child-window-probe`).
+# The first child is given VIRTIO24's page, maps it and reads it, then
+# reads the console block's page at the same index, 0x0900_3000, which
+# it was not granted: each block has a level-3 table of its own, so
+# that read faults. The second child, the same program with no
+# window, is made after the first has died and takes its body, so its
+# translation set: it reads VIRTIO24's page and faults, because
+# teardown cleared both windows of the set. A read that is let
+# through prints a line the transcript has no place for, so the
+# fault lines are missing or out of order.
+arches = ["arm64"]
+root-pkg = "tests/set-reuse"
+children = ["tests/child-window-probe", "tests/child-window-probe"]
+devices = ["VIRTIO24"]
+expect-out = [
+  "{banner}",
+  "SOS winprobe: granted page magic=1953655158",
+  "SOS winprobe: reading the other block's page",
+  "SOS: fault load-access-fault",
+  "SOS setreuse: the window holder ended status=",
+  "SOS winprobe: no window, reading the page",
+  "SOS: fault load-access-fault",
+  "SOS setreuse: the next process ended status=",
+  "SOS setreuse: done",
+]
+
+[[case]]
+name = "driver_irq_turn"
+# `tests/driver-irq-turn`, an interrupt beside two clients on core 1 that
+# never pause.
+#
+# The driver's interrupt waits its turn beside two clients on the other core.
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/driver-irq-turn"
+device = true
+expect-out = [
+  "{banner}",
+  "SOS irqturn: 32 interrupts, none behind more than one request of each client\n",
+]
+expect-absent = ["FAILED"]
+
+[[case]]
+name = "driver_irq_turn_mutant_kept"
+like = "driver_irq_turn"
+arches = ["riscv32"]
+red-by = ["FAILED: a connection is served twice while the interrupt waits"]
+
+[[case.mutate]]
+file = "waitables.saw"
+old = '''
+    drop_turn(a)
+    if waitable_ready(kind, target) {
+'''
+new = '''
+    if waitable_ready(kind, target) {
+        return
+    }
+    drop_turn(a)
+    if waitable_ready(kind, target) {
+'''

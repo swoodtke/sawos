@@ -1,0 +1,277 @@
+format = 1
+
+[[case]]
+name = "child_grant_past_image"
+# A child whose one segment, used in place, ends two bytes past a
+# word at the blob's end: its grant would run past the image, and the
+# create is `BadImage`.
+arches = ["riscv32", "riscv32-flat"]
+root-pkg = "tests/inplace-launch"
+child-asm = "child_grant_past.S"
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS inplacelaunch: create refused: not a loadable process image",
+]
+
+[[case]]
+name = "child_image_rt_map"
+# A child image that names realtime bands (`child_rt_map.S`, version
+# 4): only root's header is read for them, so the create door refuses
+# the image with `BadImage`, where it would otherwise drop the
+# request, before anything is placed.
+arches = ["riscv32", "riscv32-flat"]
+root-pkg = "tests/inplace-launch"
+child-asm = "child_rt_map.S"
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS inplacelaunch: create refused: not a loadable process image",
+]
+
+[[case]]
+name = "data_init"
+# Initialized writable data arrives with its values: the loader copies
+# the writable segment's bytes, not only its zero-filled tail.
+root-pkg = "tests/data-init"
+expect-out = [
+  "{banner}",
+  "SOS datainit: 1234567 7654321 31337 42",
+  "SOS datainit: written and read back 43",
+]
+
+[[case]]
+name = "destination_off_grain"
+# A destination is on the grain (spec §5.6). The build gives root two
+# allocations off the grain (`off-grain-destinations`): one whose
+# length is not whole grains and one whose base is a byte past the
+# grain. Root writes an image of one code segment, and a create into
+# either is `BadImage`. Into an allocation on the grain it loads, and a
+# thread is made on its stack's top word; with a one-byte executable
+# segment just below the stack it loads too, and a thread is made on
+# the stack's lowest grain, which no row the process may execute
+# grants.
+root-pkg = "tests/dest-grain"
+pool = true
+off-grain-destinations = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS destgrain: a destination whose length is off the grain: BadImage",
+  "SOS destgrain: a destination whose base is off the grain: BadImage",
+  "SOS destgrain: a destination on the grain: loaded",
+  "SOS destgrain: a thread on its stack's top word: made",
+  "SOS destgrain: a one-byte executable segment under the stack: loaded",
+  "SOS destgrain: a thread on the stack's bottom grain: made",
+  "SOS destgrain: done",
+]
+
+[[case]]
+name = "destination_past_window"
+# A destination is memory the profile can grant at the addresses the
+# child sees it at (spec §2.7, §5.6). Root writes an image of one code
+# segment and creates from it into a destination of two MiB and a
+# grain, out of a pool long enough to hold it: on arm64, where every
+# image links at one base and a process's RAM rows lie in a
+# page-granular window that ends 62 MiB above it, that loads, as it
+# does on the riscv32 profiles (`{wide_destination}`, which would be
+# `BadImage` on a board whose window ended below it). The room for
+# processes and for handles, each counted by holding what it makes until
+# one is refused, is the same after it as before. A destination of
+# exactly two MiB then loads on every profile.
+root-pkg = "tests/dest-window"
+pool = true
+pool-bytes = 0x00500000
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS destwin: a destination of two MiB and a grain: {wide_destination}",
+  "SOS destwin: the same room after it, for processes and for handles",
+  "SOS destwin: a destination of two MiB: loaded",
+  "SOS destwin: done",
+]
+
+[[case]]
+name = "room_record_rewritten"
+# A call parked for room keeps its args record in the caller's memory,
+# and the kernel reads it again at the resume, so a sibling thread can
+# rewrite it in between (spec §2.1). The record the resume reads is
+# held to the rules the call was: a body length past `PIPE_BODY_BYTES`
+# ends the process with `BadArg` (131081) and stages nothing, and a
+# record rewritten into another legal message is that message, staged
+# with the length the resume read. The child's second thread runs only
+# once the first has parked, since nothing ticks in this case. Each
+# child's destination is allocated from a pool that is its destination
+# row.
+root-pkg = "tests/room-rewrite"
+children = ["tests/child-room-rewrite"]
+pool-destinations = [0]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS roomrewrite: length past a slot: the process ended with BadArg",
+  "SOS roomrewrite: length past a slot: the ring is whole",
+  "SOS roomrewrite: shorter length: the message carries the new length",
+  "SOS roomrewrite: shorter length: the call was answered",
+  "SOS roomrewrite: done",
+]
+
+[[case]]
+name = "boot_set_release"
+# A boot set releases what was not taken. The child takes one record
+# of three and reads its `Handle` row with the set alive (its System,
+# its Process and the three records) and after the set drops (the
+# System, the Process and the Event it took). Then it drains again,
+# into a set that holds nothing, and asks for the record at its
+# length, which panics with `entry(at:)`'s text: `Faulted (Panic)`.
+root-pkg = "tests/boot-set-launch"
+children = ["tests/child-set-release"]
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS bootlaunch: started",
+  "SOS setrelease: handles 5 with the set, 3 after it dropped",
+  "SOS setrelease: a second drain holds 0 records",
+  "SOS: process fault: the program panicked process={one} text=panic at bootset.saw:",
+  ": BootSet.entry: index out of range: 0 (len 0)\nSOS: process teardown handles=",
+  " process={one}\n",
+  "SOS bootlaunch: child status=131086\n",
+  "SOS bootlaunch: done",
+]
+
+[[case]]
+name = "child_image_refused"
+# A child image with one slip, for each check `validate_image` makes of it:
+# each create is `BadImage`, and root goes on. The mutants are the kernels
+# without the checks, held to the same transcript.
+#
+# An image of no segments has no mutant: without that check its entry is in no
+# segment, and the create is `BadImage` all the same. Nor have the three
+# checks of a device window's shape, which only root's image reaches
+# (`root_image_device_*`): a child's window is refused before them.
+root-pkg = "tests/child-image-refused"
+pool = true
+pool-head = 56
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  { lines = '''
+SOS childimage: no slip: loaded
+SOS childimage: a segment that starts past the image: BadImage
+SOS childimage: a segment that runs past the image: BadImage
+SOS childimage: a segment of no bytes with bytes in the image: BadImage
+SOS childimage: a segment written and not read: BadImage
+SOS childimage: a segment neither read nor executed: BadImage
+SOS childimage: a declared device window: BadImage
+SOS childimage: a declared device window that executes: BadImage
+SOS childimage: no segments: BadImage
+SOS childimage: as many segments as an image may have: loaded
+SOS childimage: one segment more: BadImage
+SOS childimage: a segment table the image ends after: loaded
+SOS childimage: a segment table past the image: BadImage
+SOS childimage: a segment used in place and not read: BadImage
+SOS childimage: a segment past the address space: BadImage
+SOS childimage: an entry past the address space: BadImage
+SOS childimage: a segment a byte shorter than its bytes in the image: BadImage
+''' },
+  "SOS childimage: done",
+]
+
+[[case]]
+name = "child_image_refused_mutant_checks"
+# The checks whose image then loads, all of them at once, since each image has
+# one slip and it is one check's. The last image's `mem_len`, a byte short of
+# its `file_len`, then runs the kernel's own subtraction below zero.
+like = "child_image_refused"
+arches = ["riscv32", "arm64"]
+red-by = [
+  'SOS childimage: a segment that runs past the image: loaded\n',
+  'SOS childimage: a segment of no bytes with bytes in the image: loaded\n',
+  'SOS childimage: a segment written and not read: loaded\n',
+  'SOS childimage: a segment neither read nor executed: loaded\n',
+  'SOS childimage: a declared device window: loaded\n',
+  'SOS childimage: a declared device window that executes: loaded\n',
+  'SOS childimage: one segment more: loaded\n',
+  'SOS childimage: a segment table past the image: loaded\n',
+  "panic at loader.saw:",
+]
+
+[[case.mutate]]
+file = "loader.saw"
+old = "    if file_len > img_len - file_off {"
+new = "    if false {"
+
+[[case.mutate]]
+file = "loader.saw"
+old = "    if not seg.mem_covers_file() {"
+new = "    if false {"
+
+[[case.mutate]]
+file = "loader.saw"
+old = "    if not seg.has_sane_perms() {"
+new = "    if false {"
+
+[[case.mutate]]
+file = "loader.saw"
+old = "        if not allow_device {"
+new = "        if false {"
+
+[[case.mutate]]
+file = "loader.saw"
+old = "    if seg_count > hal.MAX_ROOT_SEGMENTS {"
+new = "    if false {"
+
+[[case.mutate]]
+file = "loader.saw"
+old = "    if table_len > img_len - header_len {"
+new = "    if false {"
+
+[[case]]
+name = "child_image_refused_mutant_starts"
+# Without the check of where a segment's bytes start, the check of where they
+# end subtracts below zero.
+like = "child_image_refused"
+arches = ["riscv32", "arm64"]
+red-by = ['SOS childimage: no slip: loaded\npanic at loader.saw:']
+
+[[case.mutate]]
+file = "loader.saw"
+old = "    if file_off > img_len {"
+new = "    if false {"
+
+[[case]]
+name = "child_image_refused_mutant_load_addr"
+# On the 32-bit board, whose word is the only one an address of the format can
+# pass, the kernel's narrowing of the address stops it, here and in
+# `_mutant_entry`. This one also drops the readable check of a segment used in
+# place, a rule of the boards that use one so.
+like = "child_image_refused"
+arches = ["riscv32"]
+red-by = [
+  'SOS childimage: a segment used in place and not read: loaded\n',
+  "panic at loader.saw:",
+]
+
+[[case.mutate]]
+file = "loader.saw"
+old = "    if not fits_target_word(seg.load_addr) {"
+new = "    if false {"
+
+[[case.mutate]]
+file = "loader.saw"
+old = "    if not seg.is_readable() {"
+new = "    if false {"
+
+[[case]]
+name = "child_image_refused_mutant_entry"
+like = "child_image_refused"
+arches = ["riscv32"]
+red-by = [
+  'SOS childimage: a segment past the address space: BadImage\npanic at loader.saw:',
+]
+
+[[case.mutate]]
+file = "loader.saw"
+old = "    if not fits_target_word(header.entry) {"
+new = "    if false {"

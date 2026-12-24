@@ -1,0 +1,1562 @@
+# A created process that is never started is torn down when the last name for
+# it goes: `unstarted-released` releases the handle itself,
+# `unstarted-launcher` has its launcher die holding it.
+#
+# `ProcessOp.Kill` (spec §8). `child-kill` does one thing to another process,
+# by role, and links at the first child address; `child-kill-caller` makes one
+# call and links at the second, so the two can run together.
+format = 1
+
+[[case]]
+name = "clock_basics"
+# The Clock and Timer objects.
+#
+# A process can sleep: without a Timer, every wake comes from a thread or
+# from a device line. The cases are split so that what an object answers and
+# whether a wait parks cannot cover for each other.
+#
+# The Clock alone, with no waiting anywhere: every call answers
+# immediately, so a regression that parked would park the only thread
+# in the system and be reported as the deadlock it is, in microseconds
+# rather than at the timeout. (`event_basics` uses the same trick.)
+root-pkg = "tests/clock-basics"
+expect-out = [
+  "{banner}",
+  # Asking twice mints twice. `minted=1` is the second ask
+  # succeeding and `differs=1` is its word being a
+  # different one: two capability instances onto the
+  # machine's single kernel-eternal Clock, each
+  # independently owned and releasable. It amplifies
+  # nothing: `SystemRight.ClockGet` gates the minting and
+  # every mint carries the kind's default rights. The
+  # teardown line carries no `clocks=` column, because a
+  # process owns no clock, so a dead one frees none.
+  "SOS clock: minted=1 differs=1",
+  "SOS clock: monotonic=1",
+  # `advanced` alone would pass on a counter of anything;
+  # `spanned` is what says the units are nanoseconds.
+  "SOS clock: advanced=1 spanned=1",
+  # The cancel idiom's precondition: disarming a Timer that
+  # was never armed must not fault, or a timeout that has
+  # already expired could not be cancelled safely.
+  "SOS clock: disarm_unarmed=1",
+  "SOS clock: done",
+  # Eight: the three boot handles, the Process handle `process_self()` minted,
+  # three Clock handles for three asks, and the Timer. Nothing here is released;
+  # `handle_drop_release` proves the other direction.
+  "SOS: process teardown handles={eight} threads={one} events={zero} waiters={zero} interrupts={zero} timers={one}",
+]
+
+[[case]]
+name = "process_lifecycle"
+# CreateProcess: the second address space.
+#
+# One claim per case. A case with no child runs in a system with exactly one
+# process, where a process's death was the machine's and a protection domain
+# never had to be put back. These cases append a child image and publish a
+# two-row region table.
+#
+# The headline. Root creates a process, starts it, and is still there
+# after it dies. Read the transcript as an order: the two-phase
+# lifecycle (created, then started), root printing after the start
+# (`start()` makes a child runnable, it does not hand the processor
+# over), the child's death naming process 1, and root's own line after
+# it.
+#
+# `handles={zero} threads={one}` in the teardown is the child's whole
+# estate: this child is handed nothing, so it owns one thread and no
+# handle. That number also asserts that the teardown ran against the
+# child's table and not root's, which holds several handles by then.
+#
+# `child status=131073` is the §8 status word root reads out of the
+# dead child through the handle it still holds: kind `Faulted` (2) in
+# the high half, reason `BadHandle` (1) in the low. It makes "the child
+# died, and this is how" a value rather than an inference from the
+# console.
+#
+# The process cases make one claim per image, so a bug in the reload cannot
+# hide behind a load that happened to work. On riscv32 each child that runs
+# beside another is linked for its own region, because that profile does not
+# translate and every process shares one physical address space; arm64
+# translates and links every image at one base. The child here holds no
+# handle, so what it does that can be seen is fault.
+root-pkg = "tests/process-lifecycle"
+children = ["tests/child-fault"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS lifecycle: boot regions tag0=0 tag1=1",
+  "SOS lifecycle: created",
+  "SOS lifecycle: started",
+  "SOS: process fault: bad handle process={one}",
+  "SOS: process teardown handles={zero} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={one}",
+  "SOS lifecycle: root survived child status=131073",
+  "SOS lifecycle: done",
+]
+
+[[case]]
+name = "child_nullcall"
+# A child calls through a null function pointer from
+# `nullcall_here`, and the fault line (spec §9a) names where the call
+# came from: epc is zero and `ra` is inside that function, whose range
+# the child's ELF gives. The registers are the machine's, so the case
+# matches the line's shape and holds `ra` to the range. The death
+# record keeps cause, pc and address only.
+#
+# A fault line ends, after `tval=`, with the return-address register and the
+# stack pointer, and for a windowed Xtensa process the decoded caller. The
+# values are the machine's, so other cases match their shape only.
+root-pkg = "tests/death-notify"
+children = ["tests/child-nullcall"]
+fault-pc-in = ["child-nullcall", "nullcall_here", "ra"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS deathnotify: started",
+  "SOS: fault ",
+  "SOS: process teardown ",
+  "SOS deathnotify: woke key=44 status=131072\n",
+  "SOS deathnotify: done",
+]
+expect-regex = [
+  'SOS: fault \S+ cause=0x[0-9a-f]+ epc=0x0+ tval=0x[0-9a-f]+ ra=0x[0-9a-f]+ sp=0x[0-9a-f]+(?: caller=0x[0-9a-f]+)?\n',
+]
+
+[[case]]
+name = "child_nullcall_mutant_package"
+# The same row form on a case the runner builds (`root-pkg`), whose root's
+# first line changes.
+like = "child_nullcall"
+red-by = ["SOS deathnotify: started"]
+
+[[case.mutate]]
+package = "tests/death-notify"
+file = "src/main.saw"
+old = '"SOS deathnotify: started\n"'
+new = '"SOS deathnotify: begun\n"'
+
+[[case]]
+name = "child_nullcall_mutant_no_ra"
+# The same case, its fault line without `ra` and `sp`: the checks
+# refuse it, so the case passes only if they do.
+root-pkg = "tests/death-notify"
+children = ["tests/child-nullcall"]
+fault-pc-in = ["child-nullcall", "nullcall_here", "ra"]
+transcript-mutant = "no_ra"
+expect-out = ["{banner}", "SOS: fault "]
+expect-regex = [
+  'SOS: fault \S+ cause=0x[0-9a-f]+ epc=0x0+ tval=0x[0-9a-f]+ ra=0x[0-9a-f]+ sp=0x[0-9a-f]+(?: caller=0x[0-9a-f]+)?\n',
+]
+
+[[case]]
+name = "process_isolation"
+# The money proof. The child stores into root's region and the access
+# faults, which can only happen if the switch into the child reloaded
+# the protection domain: riscv32 spends all four PMP regions on one
+# image and arm64's grant window is a single shared EL0 permission
+# map, so neither profile can carry two processes' grants at once.
+#
+# The assertion is the presence of the fault. A kernel that left root's
+# rows installed would let the store land, the child would spin, and
+# the line would be missing rather than wrong.
+#
+# `child status=131072` is `Faulted` with code zero, because a hardware
+# fault carries no `FaultReason`: the cause is in the console line.
+# That is the one thing that differs from the lifecycle case's
+# `131073`, and it says the two children died in two different ways.
+root-pkg = "tests/process-isolation"
+children = ["tests/child-poke"]
+# Isolated-only. This is the proof of protection, and the property it proves
+# (a peer cannot reach another process's memory) is precisely the one the flat
+# tier disclaims. Running it there would test a promise nobody made: the
+# child's store lands in root's stack, the child spins in the `while { }` its
+# own source calls unreachable, and the case runs out `QEMU_TIMEOUT_S` to
+# discover the tier word was telling the truth.
+tier = "isolated"
+tier-reason = "peer isolation is a property the Flat tier disclaims — the child's poke would land"
+expect-out = [
+  "{banner}",
+  "SOS isolation: started",
+  # The kernel's hardware-fault report. The tag and the
+  # cause differ per machine (a store access fault here, a
+  # data abort there), so what is asserted is that one was
+  # taken, and the teardown below says whose it was.
+  "SOS: fault ",
+  "SOS: process teardown handles={zero} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={one}",
+  "SOS isolation: root survived child status=131072",
+  # The sweep row: `child-poke`'s whole biography in two
+  # numbers. It holds no handles, so it never reached the
+  # kernel through the syscall door at all, and the one
+  # trap it took was the store the hardware refused. This
+  # is the only shape in which the fault column is
+  # observable: a faulting process cannot ask about
+  # itself, so the reader is the supervisor whose handle
+  # held the slot open. `death_fault` asserts the exact
+  # mirror.
+  "SOS isolation: child syscalls=0 faults=1",
+  "SOS isolation: done",
+]
+
+[[case]]
+name = "process_badimage"
+# Badimage is a status. Root hands `process_create` a region of zeros (its two
+# arguments swapped), gets a value back, reports it and exits clean, which
+# separates this from every other you-handed-the-kernel-something-wrong case,
+# all of which end with the process dead.
+#
+# `expect-clean-exit` is the load-bearing half: a kernel that faulted
+# here would still print a plausible-looking transcript and exit
+# non-zero.
+root-pkg = "tests/process-badimage"
+children = ["tests/child-fault"]
+expect-out = [
+  "{banner}",
+  "SOS badimage: create refused: not a loadable process image",
+  "SOS badimage: still running, exiting clean",
+]
+
+[[case]]
+name = "process_doublestart"
+# The line's other side: a second `start()` is the caller's fault, not
+# a status. `process=0` in both lines says root itself died, which
+# makes this transcript different from the lifecycle case's: the same
+# two report lines, a different process, and the machine stops.
+root-pkg = "tests/process-doublestart"
+children = ["tests/child-fault"]
+# ...and NOT the line root would print if the op had answered with a status
+# instead of ending it. The texts are matched in order, so its absence is
+# asserted by the clean-exit expectation below rather than by a pattern.
+expect-out = [
+  "{banner}",
+  "SOS doublestart: started once",
+  "SOS: process fault: object in the wrong state process={zero}",
+  "SOS: process teardown handles=",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "process_bootdrain"
+# The boot-handle iterator, drained. Two rows in, two records out, in
+# ordinal order, and then `Drained`, twice, because the cursor only
+# advances. It creates no process: the claim is the delivery, and a
+# launch beside it would let an iterator bug hide behind a load that
+# happened to work.
+root-pkg = "tests/process-bootdrain"
+children = ["tests/child-fault"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  # `tags` is the ordinals accumulated as digits, so it
+  # carries the delivery order and not only the set: 0 then
+  # 1 accumulates to 1, while 1 then 0 would print 10.
+  "SOS bootdrain: n=2 tags=1 kinds=0",
+  "SOS bootdrain: exhausted, and still exhausted",
+  "SOS bootdrain: done",
+]
+
+[[case]]
+name = "process_reclaim"
+# A dead process's body comes back at its teardown, while root still
+# holds its handle: only the record is held. With the dead child held,
+# an unstarted filler takes the lowest free body (the dead child's),
+# and a second create finds the last body free only because the dead
+# child's went back. The record half (held until
+# the last reference goes, then reclaimed) is `process_records`.
+#
+# It reuses the child-fault package, and every create loads the same
+# image into the same RAM; the first child's remains are nothing the
+# kernel tracks.
+root-pkg = "tests/process-reclaim"
+children = ["tests/child-fault"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS reclaim: started",
+  # The child dies first, and the teardown names process 1:
+  # the same two lines `process_lifecycle` asserts, here
+  # only as the precondition for what follows.
+  "SOS: process fault: bad handle process={one}",
+  "SOS: process teardown handles={zero} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={one}",
+  "SOS reclaim: body_back_while_held=1",
+  "SOS reclaim: done",
+]
+
+[[case]]
+name = "gone_reclaim_teardown"
+# A `Gone` record whose last reference is dropped by another process's
+# teardown is reclaimed. The supervisor makes a grandchild that faults,
+# waits for the death and exits; the first and third supervisors end
+# holding the grandchild's Process handle, the second holding only the
+# attachment. Root first holds two dead children of its own (records
+# 1 and 2), so every supervisor lands in record 3 and every grandchild
+# in record 4, past `MAX_PROCESSES`: free again only if the previous
+# supervisor's teardown scanned the whole record table and reclaimed
+# it. The fault lines' `process={four}` is the claim.
+# `spare=2` is the body table (root, a supervisor and a grandchild)
+# minus root: no body leaked. `status=65596` and `65597` are `Exited`
+# (1) << 16 with the supervisor's code in the low half; any other low
+# half is a step the supervisor could not take.
+root-pkg = "tests/gone-reclaim-teardown"
+children = ["tests/child-fault", "tests/child-supervisor"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={four}",
+  "SOS: process fault: bad handle process={one}",
+  "SOS: process fault: bad handle process={two}",
+  "SOS: process fault: bad handle process={four}",
+  "SOS gonereclaim: handle status=65596",
+  "SOS: process fault: bad handle process={four}",
+  "SOS gonereclaim: attachment status=65597",
+  "SOS: process fault: bad handle process={four}",
+  "SOS gonereclaim: again status=65596",
+  "SOS gonereclaim: spare=2",
+  "SOS gonereclaim: done",
+]
+
+[[case]]
+name = "unstarted_released"
+# A process that is created and never started is torn down when its
+# last handle is released. Root gives such a child a pipe end, a region
+# and a bound Interrupt, makes a thread in it, and releases it; every
+# leg then reads one thing the teardown freed.
+#
+# The child's teardown line is the first `process={one}` line after the
+# release: `handles={three}` is the pipe end, the region and the
+# Interrupt, `interrupts={one}` the line it destroyed, and
+# `threads={zero}` because the thread made in it is still named by
+# root's handle, so it is invalidated and not freed (`join says` the
+# call is gone, `Revoked`). `bodies gained=1` is the body table: root
+# can create one more process than while the child was held. The
+# `handles={zero}` lines around it are the processes those counts made
+# and dropped, themselves never started.
+#
+# The last two legs are faults on a kernel that does not tear the child
+# down: the line is still bound, and a cut of the whole pool is
+# larger than the pool holds.
+root-pkg = "tests/unstarted-released"
+children = ["tests/child-xhost"]
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS unstarted: releasing the unstarted child",
+  "SOS: process teardown handles={three} threads={zero} events={zero} waiters={zero} interrupts={one} timers={zero} process={one}",
+  "SOS unstarted: bodies gained=1",
+  "SOS unstarted: post says the other end of this connection is gone",
+  "SOS unstarted: thread join says what this call was waiting for is gone",
+  "SOS unstarted: line bound again",
+  "SOS unstarted: region came back",
+  "SOS unstarted: done",
+]
+
+[[case]]
+name = "unstarted_launcher"
+# A launcher that dies holding the only handle to a process it never
+# started: the teardown of the never-started process runs after the
+# launcher's own, and before root runs again. The launcher
+# (`child-launcher`) gives that process an Interrupt and exits; its
+# teardown line (`process={one}`) is followed by the grandchild's
+# (`process={two}`, `interrupts={one}`), and only then does root run:
+# the first thing it does after the launcher's death is bind the line
+# again, then it reads the launcher's status word (`Exited` (1) << 16 |
+# 70). `spare=2` is the body table less root's: the grandchild's body
+# is back.
+root-pkg = "tests/unstarted-launcher"
+children = ["tests/child-fault", "tests/child-launcher"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={four}",
+  "SOS launcher: leaving the child unstarted",
+  "SOS: process teardown handles={five} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={one}",
+  "SOS: process teardown handles={one} threads={zero} events={zero} waiters={zero} interrupts={one} timers={zero} process={two}",
+  "SOS unstartedl: line bound again",
+  "SOS unstartedl: launcher ended status=65606",
+  "SOS unstartedl: spare=2",
+  "SOS unstartedl: done",
+]
+
+[[case]]
+name = "create_rights"
+# `ProcessCreate` reads the image and writes the destination only
+# through handles that may: `Map` on the image and `MapWrite` on the
+# destination, else the `AccessDenied` fault (Faulted, 2 << 16, plus
+# the reason, 3), decided before anything is validated. Root runs a
+# launcher (`child-create-rights`) three times: with a destination
+# without `MapWrite`, an image without `Map`, and, the third, a
+# destination that is a handle with `Transfer` alone onto a region
+# root has mapped writable and filled with a pattern. Root reads the
+# pattern back after the third and it is as written.
+#
+# `ProcessCreate` is held to its handles' rights: `create-rights` runs
+# `child-create-rights`, a launcher, with handles that cannot be used.
+#
+# `create_rights` and its two red cases, each taking one of
+# `process_create`'s rights checks out of the kernel: `_mutant_destination`
+# (a create through a destination that cannot be written answers, and
+# destroys root's pattern) and `_mutant_image` (one through an image that
+# cannot be read).
+root-pkg = "tests/create-rights"
+children = ["tests/child-create-rights", "tests/child-fault"]
+expect-out = [
+  "{banner}",
+  "SOS createrights: creating",
+  "SOS: process fault: access denied process={one}",
+  "SOS: process teardown handles={four} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={one}",
+  "SOS createrights: trial 1 launcher=131075",
+  "SOS createrights: creating",
+  "SOS: process fault: access denied process={one}",
+  "SOS: process teardown handles={four} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={one}",
+  "SOS createrights: trial 2 launcher=131075",
+  "SOS createrights: creating",
+  "SOS: process fault: access denied process={one}",
+  "SOS: process teardown handles={four} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={one}",
+  "SOS createrights: trial 3 launcher=131075",
+  "SOS createrights: pattern intact=true",
+  "SOS createrights: done",
+]
+
+[[case]]
+name = "create_rights_mutant_destination"
+like = "create_rights"
+red-by = ["SOS createrights: trial 1 launcher=131075"]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+    if not dst_obj.allows(MemoryRight.MapWrite) {
+        fault_process(p, FaultReason.AccessDenied)
+    }
+'''
+new = ""
+
+[[case]]
+name = "create_rights_mutant_image"
+like = "create_rights"
+red-by = ["SOS createrights: trial 2 launcher=131075"]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+    if not img_obj.allows(MemoryRight.Map) {
+        fault_process(p, FaultReason.AccessDenied)
+    }
+'''
+new = ""
+
+[[case]]
+name = "process_records"
+# Dead processes hold records, not bodies. Root runs `child-fault` to
+# its death again and again, keeping every handle, until a create is
+# refused. `held=11` is the record table (`MAX_PROCESS_RECORDS`) less
+# root's own record, far past the body table, and `room=1` is a sibling
+# minted beside the refusal, so the wall is not root's handle table.
+#
+# The second line is every held handle read back on the way up:
+# `Faulted` (2) << 16 | `BadHandle` (1), and the one syscall the child
+# died making. The third is the reclaim: each level dropped its handle,
+# so a second pass holds as many again.
+#
+# A process is a record and a body. `process-records` holds dead children
+# until the record table refuses and then gives them back;
+# `process-records-donate` moves that wall by donation; the two husk packages
+# map into a child that dies and probe the Mapping once another child lives in
+# the dead one's body.
+root-pkg = "tests/process-records"
+children = ["tests/child-fault"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS records: pass 1 held=11 room=1, then no room for what was asked",
+  "SOS records: every held child answered status=131073 syscalls=1 faults=0",
+  "SOS records: pass 2 held=11 room=1, then no room for what was asked",
+  "SOS records: done",
+]
+
+[[case]]
+name = "process_records_donate"
+# The record table is donatable on its own. Root holds dead children
+# (each handed to a Waiter it never waits on, so its table stays small)
+# until a create is refused at the same `held=11`; a page donated to
+# `SlabKind.Processes` changes nothing, because no live process is
+# waiting for a body, and a page donated to `SlabKind.ProcessRecords`
+# lets the next create through.
+root-pkg = "tests/process-records-donate"
+children = ["tests/child-fault"]
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS recdonate: held=11, then no room for what was asked",
+  "SOS recdonate: after a body donation, no room for what was asked",
+  "SOS recdonate: after a record donation, held one more",
+  "SOS recdonate: done",
+]
+
+[[case]]
+name = "process_exit_not_self"
+# `Process.exit` is self-only. Root holds its child's Process handle,
+# which carries `ProcessRight.Exit`, so the rights check passes and the
+# target check refuses: a fault on the caller, the way `ThreadOp.Exit`
+# refuses a thread that is not the caller's own.
+root-pkg = "tests/process-exit-not-self"
+children = ["tests/child-fault"]
+expect-out = [
+  "{banner}",
+  "SOS exitnotself: started",
+  "SOS: process fault: not the caller process={zero}",
+  "SOS: process teardown handles=",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "create_cross"
+# Creation ops act on behalf of the process the handle names, and the
+# new handle is a word in the caller's table. Root makes a Thread, an
+# Event, a Waiter and a pipe through a host child's Process handle and
+# uses each directly. The host's Thread quota is what refuses the
+# fifth thread, and each object goes on to a child that was never
+# started. Once the host has ended, the same four ops answer `Revoked`
+# (the thread op with an entry and stack in no region, so `Revoked`
+# comes before the address-space check).
+#
+# Which process an op acts on (spec 2.7): the creation ops through another
+# process's handle, and the caller errors that fault the caller. `child-xhost`
+# is the process created through, `child-xcaller` the helper that makes the
+# mistaken op, and the sink is a child that is created and never started.
+root-pkg = "tests/create-cross"
+children = ["tests/child-xhost", "tests/child-hold2"]
+expect-out = [
+  "{banner}",
+  "SOS xcreate: thread created",
+  "SOS xcreate: thread joined=77",
+  "SOS xcreate: event received=5",
+  "SOS xcreate: waiter woke=91",
+  "SOS xcreate: pipe posted=3 first=65",
+  "SOS xcreate: thread quota refused after=2: this process is at its quota",
+  "SOS xcreate: gave=5 to the sink",
+  "SOS xcreate: host ended=65576",
+  "SOS xcreate: thread: what this call was waiting for is gone",
+  "SOS xcreate: event: what this call was waiting for is gone",
+  "SOS xcreate: waiter: what this call was waiting for is gone",
+  "SOS xcreate: pipe: what this call was waiting for is gone",
+  "SOS xcreate: done",
+]
+
+[[case]]
+name = "create_cross_fault"
+# A caller error in an op through another process's handle faults the
+# caller and leaves the named process alone. Four helpers in turn are
+# handed a Process handle onto a live host: a bad entry (`BadEntry`), a
+# bad event mode (`BadArg`), and the two self-only ops `ThreadSelf` and
+# `BootHandleNext` (`NotSelf`). Each helper ends with the kernel's
+# fault line and its teardown line, root reads the helper's status word
+# (Faulted, 2 << 16, plus the reason) and the host's (Running, zero),
+# and root's later lines show nothing was left unscheduled.
+root-pkg = "tests/create-cross-fault"
+children = ["tests/child-xhost", "tests/child-xcaller"]
+expect-out = [
+  "{banner}",
+  "SOS xfault: started",
+  "SOS: process fault: thread entry outside the process process={two}",
+  "SOS: process teardown",
+  "SOS xfault: role 1 caller=131078 victim=0",
+  "SOS: process fault: argument outside its domain process={two}",
+  "SOS: process teardown",
+  "SOS xfault: role 2 caller=131081 victim=0",
+  "SOS: process fault: not the caller process={two}",
+  "SOS: process teardown",
+  "SOS xfault: role 3 caller=131076 victim=0",
+  "SOS: process fault: not the caller process={two}",
+  "SOS: process teardown",
+  "SOS xfault: role 4 caller=131076 victim=0",
+  "SOS: process fault: thread entry outside the process process={two}",
+  "SOS: process teardown",
+  "SOS xfault: role 5 caller=131078 victim=0",
+  "SOS xfault: host ended=40",
+  "SOS: process fault: argument outside its domain process={two}",
+  "SOS: process teardown",
+  "SOS xfault: role 6 caller=131081",
+  "SOS: process fault: argument outside its domain process={two}",
+  "SOS: process teardown",
+  "SOS xfault: role 7 caller=131081",
+  "SOS: process fault: buffer is not word-aligned process={two}",
+  "SOS: process teardown",
+  "SOS xfault: role 8 caller=131082",
+  "SOS xfault: done",
+]
+
+[[case]]
+name = "create_cross_quota"
+# Creation ops through another process's handle charge that process's
+# quota rows: root, whose rows are unlimited, makes Events, Waiters
+# and pipes through the handle of a child that was never started, and
+# each kind stops at the child's own quota. Releasing the objects
+# credits the child again (the object's owner is the named process),
+# so the same number fits a second time.
+root-pkg = "tests/create-cross-quota"
+children = ["tests/child-fault"]
+expect-out = [
+  "{banner}",
+  "SOS xquota: events made=4 then refused, made=4 again",
+  "SOS xquota: waiters made=2 then refused, made=2 again",
+  "SOS xquota: pipes made=2 then refused, made=2 again",
+  "SOS xquota: done",
+]
+
+[[case]]
+name = "create_prestart"
+# No thread of a process runs before its `ProcessOp.Start`. A thread
+# made through a `Created` child's handle is accepted, and starting it
+# after the child is started runs it in the child; starting a thread
+# of a child that was never started is a `BadState` fault on the
+# caller.
+root-pkg = "tests/create-prestart"
+children = ["tests/child-xhost"]
+expect-out = [
+  "{banner}",
+  "SOS xprestart: created in the unstarted child",
+  "SOS xprestart: joined=77 after the child started",
+  "SOS xprestart: starting a thread of an unstarted child",
+  "SOS: process fault: object in the wrong state process={zero}",
+  "SOS: process teardown",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "create_budget"
+# The caller's Handle row governs a creation op. A child at one
+# handle short of its budget makes objects through another process's
+# handle: a pipe (two handles) is QuotaExceeded with nothing made or
+# leaked, so an Event then fits and a second does not. With its row
+# full and the Thread slab full, a thread create is QuotaExceeded (the
+# caller's row is policy, asked before the slab), and NoResource once
+# a handle is let go.
+root-pkg = "tests/create-budget"
+children = ["tests/child-xbudget", "tests/child-hold2"]
+expect-out = [
+  "{banner}",
+  "SOS budget: thread slab filled",
+  "SOS xbudget: pipe with one handle free: this process is at its quota",
+  "SOS xbudget: event made",
+  "SOS xbudget: second event: this process is at its quota",
+  "SOS xbudget: thread with the row full: this process is at its quota",
+  "SOS xbudget: thread with room: no room for what was asked",
+  "SOS budget: child ended=40",
+  "SOS budget: done",
+]
+
+[[case]]
+name = "child_no_shutdown"
+# The mask holds at run time: what the narrowing is for, and a case
+# where a rights refusal falls on a process that is not root.
+#
+# The child prints first, which is half the claim: a keep mask is a set
+# rather than a wall, `Debug` was named, so the program has a voice and
+# can announce what it is about to try. Then it asks to stop the
+# machine, `Shutdown` is absent by silence, and the fault names process
+# 1 (the asker, not the launcher) while the machine keeps running.
+#
+# `status=131075` is that same fact as a value through root's retained
+# handle: `Faulted`(2)<<16 | `AccessDenied`(3). A masked bit is
+# enforced by exactly the path a never-minted one is.
+root-pkg = "tests/child-no-shutdown"
+children = ["tests/child-oversteps"]
+expect-out = [
+  "{banner}",
+  "SOS noshutdown: started a child that may print and not stop the machine",
+  "SOS childover: I can print, so Debug travelled",
+  "SOS childover: now trying to stop the machine",
+  "SOS: process fault: access denied process={one}",
+  "SOS: process teardown handles={one} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={one}",
+  "SOS noshutdown: root survived child status=131075",
+  "SOS noshutdown: done",
+]
+
+[[case]]
+name = "process_stats_pinned"
+# A process's `pinned` column (spec §2.7), through `Process.stats()`
+# and its row of the stats region: it rises and falls with the pins
+# and unpins, an unpin by another process lowers the pinner's column
+# and not its own, and a dead pinner's record keeps what it left
+# pinned, in the body a later child reuses too. An unpin after the
+# pinner's death lowers the pool's pinned bytes and no column.
+root-pkg = "tests/process-stats-pinned"
+children = ["tests/child-pin-leg"]
+pool-destinations = [0]
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS statspin: nothing pinned: 0 0",
+  "SOS statspin: one page pinned: 4096 4096",
+  "SOS statspin: two pages pinned: 8192 8192",
+  "SOS statspin: the first unpinned: 4096 4096",
+  "SOS statspin: the second unpinned: 0 0",
+  "SOS statspin: first child: given while pinned: 4096",
+  "SOS pinleg: the given page's unpin: served",
+  "SOS pinleg: its pin: served",
+  "SOS pinleg: a second pin",
+  "SOS: process fault: object in the wrong state process={one}",
+  "SOS statspin: first child: ended status=131077",
+  "SOS statspin: first child: the unpin lowered the pinner's column: 0",
+  "SOS statspin: first child: the dead child's record: pinned 4096",
+  "SOS statspin: second child: given while pinned: 4096",
+  "SOS pinleg: the given page's unpin: served",
+  "SOS pinleg: its pin: served",
+  "SOS pinleg: a second pin",
+  "SOS: process fault: object in the wrong state process={one}",
+  "SOS statspin: second child: ended status=131077",
+  "SOS statspin: second child: the unpin lowered the pinner's column: 0",
+  "SOS statspin: second child: the dead child's record: pinned 4096",
+  "SOS pinleg: pinned the given sibling",
+  "SOS statspin: dead pinner: ended status=65543",
+  "SOS statspin: dead pinner: pool pinned 12288 quarantined 8192",
+  "SOS statspin: dead pinner: after the unpin, pool pinned 8192",
+  "SOS statspin: dead pinner: after the unpin, launcher column 0",
+  "SOS statspin: dead pinner: after the unpin, record pinned 4096",
+  "SOS statspin: done",
+]
+
+[[case]]
+name = "destination_held"
+# A destination released while its child runs is held until the
+# child's death. Root allocates a destination from the front of the
+# pool that is the child's destination row, creates a child in it that
+# holds a four-word pattern in its data and parks, releases its only
+# handle on the destination, and allocates afresh from the pool and
+# looks for the pattern in what it gets.
+#
+# `found=0` is the line to read: while the child lives, the bytes of
+# its image are not on the pool's free list, so a fresh allocation is
+# somebody else's bytes. A kernel that freed the destination at the
+# release would serve its front again, first fit, and `found` would be
+# 1; root's write through its mapping would then change the child's
+# data and the child would say `pattern changed`. The case asserts the
+# child's own verdict and its status word, and that after its death
+# the pool's count of what it could allocate has risen by the
+# destination's length (`bytes back=1`): the range comes home when the
+# rows go. A fresh allocation then, served first fit from that range,
+# reads zero (`found=0`).
+root-pkg = "tests/destination-held"
+children = ["tests/child-live-data"]
+pool-destinations = [0]
+expect-out = [
+  "{banner}",
+  "SOS desthold: child parked",
+  "SOS desthold: destination released",
+  "SOS desthold: next allocation taken and mapped",
+  "SOS desthold: while the child lives, witness found=0",
+  "SOS livedata: pattern intact",
+  "SOS desthold: child ended status=65607",
+  "SOS desthold: after its death, the pool has its bytes back=1",
+  "SOS desthold: after its death, witness found=0",
+  "SOS desthold: done",
+]
+
+[[case]]
+name = "death_notify"
+# A supervisor woken by a death. The launcher attaches the child's own
+# Process handle to a Waiter and parks on it with no timer armed, so
+# the only thing in the machine that can make root runnable again is the
+# child ending. A kernel that failed to notify would leave nothing
+# runnable and the run would end at the deadlock stop; the
+# failure is loud, which makes a plain `wait()` an assertion.
+#
+# The order of the last three lines is the claim. The kernel notifies
+# as soon as the §8 status word is recorded, before it closes a single
+# handle, but a notification only queues the woken thread, so the whole
+# teardown runs first and root is picked up afterwards. The wake line
+# therefore lands after the teardown line, and no supervisor observes a
+# half-dead process.
+#
+# `status=65541` is `Exited`(1) << 16 | 5, `child-bye`'s own exit code,
+# arriving in a wait record rather than through a `get_status` poll.
+# `key=44` is the word root chose at the attach and the kernel handed
+# back unread.
+#
+# `handles={two}` in the child's teardown is its whole estate: the
+# masked System handle it was given, and the Process handle it derived
+# from it to call `exit` through.
+#
+# The two notify cases differ only in how the child dies: the same attachment
+# and park deliver `Exited` for one and `Faulted` for the other
+# (`death_fault`), so a status word (spec §8) arrives through one mechanism
+# either way. `child-bye` is the smallest program that can die observably: it
+# derives a Process object, says one line and exits 5.
+root-pkg = "tests/death-notify"
+children = ["tests/child-bye"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS deathnotify: started",
+  "SOS bye: exiting",
+  "SOS: process exit: code={five} process={one}",
+  "SOS: process teardown handles={two} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={one}",
+  "SOS deathnotify: woke key=44 status=65541",
+  "SOS deathnotify: done",
+]
+
+[[case]]
+name = "death_fault"
+# The fault arm: the same program with one thing taken away. This
+# launcher gives its child nothing, so the child holds `NO_HANDLE` and
+# the kernel terminates it at its first `ecall`. The attachment, the
+# park and the wake are identical; what differs is the word that comes
+# back, which is the whole claim: a supervisor learns that a child died
+# and how through one mechanism, whether the child chose the ending or
+# the kernel did.
+#
+# `status=131073` is `Faulted`(2) << 16 | `BadHandle`(1), byte for byte
+# the word `process_lifecycle` reads through `get_status`, arriving
+# here as a wake instead of as a poll. §8's word has a second door and
+# no new vocabulary.
+root-pkg = "tests/death-fault"
+children = ["tests/child-fault"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS deathfault: started",
+  "SOS: process fault: bad handle process={one}",
+  "SOS: process teardown handles={zero} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={one}",
+  "SOS deathfault: woke key=45 status=131073",
+  # The sweep row, the mirror of `process_isolation`'s.
+  # `child-fault` made one `ecall`, naming handle zero, and
+  # the kernel ended it, so the trap is charged to the
+  # syscall column even though it killed the process. The
+  # columns are keyed by how the machine entered the
+  # kernel, not by how the kernel felt about it, which
+  # keeps `syscalls` predictable: a caller cannot know in
+  # advance which call gets refused.
+  "SOS deathfault: child syscalls=1 faults=0",
+  "SOS deathfault: done",
+]
+
+[[case]]
+name = "death_late_attach"
+# Nothing un-dies: the terminal level, and the reference count observed
+# through the supervision flow.
+#
+# `first=65541 second=65541` is two claims in one line. Root waits for
+# the child's death on a scratch Waiter, drops that attachment and only
+# then attaches to the Waiter under test, so an
+# edge-triggered design would have nothing left to report and this wait
+# would never return; it returns immediately, because readiness is
+# `state == Gone` and that is still true. And the second wait on the
+# same attachment answers the same word, because a death, unlike an
+# Event's word or a Timer's fire count, is not spent by the delivery
+# that reports it.
+#
+# `held=1` and the second child are which reference was load-bearing,
+# asked one at a time. With the Process handle released and only the
+# attachment left, a third wait still reads the same word (record 1 is
+# still `Gone`); remove the attachment and the count reaches zero, the
+# record frees inside that very syscall, and the next child takes it:
+# its exit line names process 1 again. A kernel that did not count the
+# attachment would stop at the release, reporting a record that
+# reached zero references while attached.
+root-pkg = "tests/death-late-attach"
+children = ["tests/child-bye"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS deathlate: started",
+  "SOS bye: exiting",
+  "SOS: process exit: code={five} process={one}",
+  "SOS: process teardown handles={two} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={one}",
+  "SOS deathlate: first=65541 second=65541",
+  "SOS deathlate: held=1",
+  "SOS bye: exiting",
+  "SOS: process exit: code={five} process={one}",
+  "SOS: process teardown handles={two} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={one}",
+  "SOS deathlate: done",
+]
+
+[[case]]
+name = "process_stats"
+# Exact trap introspection. The four rows below are the claims.
+#
+# `self delta=9 over 8 probes` is arithmetic, not observation. Root
+# brackets a window containing exactly eight `get_status` traps and
+# nothing else (no print, no mint, no allocation), and the delta is
+# nine because the closing `stats()` is itself a syscall and `ktrap`
+# charges it at trap entry, ahead of the dispatch. The window is
+# print-free on purpose: every printed byte is one `ecall`, so a
+# measured window containing a `print` would count the prose and the
+# assertion would break on a wording change rather than on a kernel
+# change.
+#
+# `child syscalls=8 faults=0` is read after the child is dead. The
+# handle root created the child with outlives it (the record is held
+# open while anything names it, with the counters the teardown copied
+# into it), which is the only way the fault column is ever observable,
+# since a faulting process is not around to ask about itself. Eight is
+# `child-stats`' whole life: one `process_self`, six probes, one `exit`,
+# and that child prints nothing precisely so the number is not a hash
+# of its own prose. Zero faults is the negative half of the same claim.
+#
+# `interrupts=` is the one timing-dependent row in this case and is
+# deliberately not asserted: a tick lands where the host puts it, so
+# asserting the value would be asserting the weather. It is printed
+# because the column is real and a reader wants to see what a userspace
+# `top` would read. The value is smaller than a reader expects: an
+# interrupt taken while the kernel is idle never reaches `ktrap`,
+# because a parked root idles in `idle_until_runnable`, which polls the
+# controller rather than taking a vector. The column counts interrupts
+# that preempted this process while it was running.
+#
+# The last two rows are the right being real. Root mints a sibling of
+# its own Process handle through a mask naming `Transfer | Mint | Wait`
+# and never `Stats`: "you may learn whether this process is alive, and
+# you may not watch it work", which is why the authority is a bit of
+# its own rather than a second use of `Wait`. The read through it is
+# `AccessDenied`, and it is a fault rather than a status because a
+# process knows which rights it holds. So this case ends the way
+# `pipe_no_post` and `pipe_no_wait` end.
+#
+# Exact trap introspection. The child prints nothing: every printed byte is an
+# `ecall`, so a talking child's syscall count would be a hash of its own
+# prose, and its launcher asserts the exact number.
+root-pkg = "tests/process-stats"
+children = ["tests/child-stats"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS stats: self delta=9 over 8 probes",
+  "SOS: process exit: code={seven} process={one}",
+  "SOS stats: child syscalls=8 faults=0",
+  "SOS stats: minted without Stats",
+  "SOS: process fault: access denied process={zero}",
+  "SOS: process teardown handles=",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "teardown_mint"
+# A dying process's close-all can stage a message that is ready for one
+# of its own parked threads, and the delivery must not reach it (spec
+# 2.10). The server child dies holding a full ring's obligations in a
+# message staged on its own connection, with its main thread parked on
+# its completion queue and root's call parked for room. Its close-all
+# drops that connection's outlet, the obligations go, the ring has room
+# and root's call is staged. A delivery to the parked thread would mint
+# into the dying table after the close-all had passed it, and the body
+# would go back holding that entry, which stops the machine; instead
+# the call stays staged until the server end goes, and root's call
+# answers `PeerClosed`.
+#
+# A dying server's close-all frees ring room that a parked call fills, while a
+# thread of the server is parked on its completion queue.
+root-pkg = "tests/teardown-mint"
+children = ["tests/child-teardown-mint"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS cqhold: holding 16 obligations",
+  "SOS: process exit: code={ended_mark} process={one}",
+  "SOS: process teardown handles={nine} threads={two} events={zero} waiters={one} interrupts={zero} timers={zero} process={one}",
+  "SOS teardownmint: the parked call answered: the other end of this connection is gone",
+  "SOS teardownmint: the server is gone",
+  "SOS teardownmint: done",
+]
+
+[[case]]
+name = "teardown_staged_thread"
+# A teardown invalidates before it releases (spec 2.10). Root posts the
+# only handle onto a thread it never starts in a message on its own
+# connection, keeps both ends and exits. The thread is invalidated
+# while the message still names it, and the close-all's release of the
+# outlet drops the message and frees the thread inside that cascade,
+# uncounted: `threads={one}` is root's own thread alone. Released
+# before it was invalidated, the thread would be found unfreed at a
+# count of zero and counted, and the line would read `threads={two}`.
+#
+# A thread only a staged message names is invalidated before the close-all
+# releases the message.
+root-pkg = "tests/teardown-staged-thread"
+expect-out = [
+  "{banner}",
+  "SOS stagedthread: staged",
+  "SOS: process teardown handles={six} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={zero}",
+]
+
+[[case]]
+name = "teardown_detach"
+# A dying process's Waiter is taken apart with nobody parked on it
+# (spec 2.10). Root parks on the owner's Waiter, which holds root's
+# claim (consuming, the lower attachment slot) and root's obligation
+# (one-shot, root keeps its handle). Dropping the claim's row raises
+# the obligation's level on the same Waiter. Root must already be
+# answered `Revoked`; a delivery to it in the middle of the sweep would
+# drop the obligation's reference twice, the exchange would settle
+# under root's handle, and the reply would stop the machine. Instead
+# the reply answers `PeerClosed`.
+#
+# A root whose threads are woken while a connection loses its last outlet.
+root-pkg = "tests/teardown-detach"
+children = ["tests/child-waitable"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS teardowndetach: started",
+  "SOS: process exit: code={owned_mark} process={one}",
+  "SOS: process teardown handles={five} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={one}",
+  "SOS teardowndetach: the parked wait answered: what this call was waiting for is gone",
+  "SOS teardowndetach: the reply answered: the other end of this connection is gone",
+  "SOS teardowndetach: done",
+]
+
+[[case]]
+name = "teardown_timer_before_release"
+# A dying process's Timer is invalidated before its close-all frees the
+# Waiter the Timer is attached to (spec 2.10). Root parks a thread on a
+# Waiter of its own and then gives the Waiter's one handle to a child
+# (`child-waitable`, the attacher), which attaches a Timer of its own
+# to it unarmed and exits holding the Waiter's last name. The
+# teardown's first step invalidates the Timer, and an attachment on an
+# invalidated waitable fires: the Waiter is still live, so the parked
+# thread is handed the Timer's ordinary record (the attacher's key,
+# `74`, and a fire count of `0`). The close-all then frees the Waiter
+# with nobody parked on it. Released first, the Waiter would be freed
+# under the parked thread, which answers it `Revoked` (spec 2.2), and
+# the Timer would be freed in that same release without ever firing.
+# The teardown line is asserted too: a teardown in which the Timer
+# goes uncounted, inside the Waiter's free, reads `timers=0`.
+#
+# A dying process's Timer is invalidated before its close-all frees the Waiter
+# it is attached to.
+root-pkg = "tests/teardown-timer-first"
+children = ["tests/child-waitable"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS timerfirst: parking",
+  "SOS timerfirst: started",
+  "SOS: process exit: code={attached_mark} process={one}",
+  "SOS: process teardown handles={five} threads={one} events={zero} waiters={zero} interrupts={zero} timers={one} process={one}",
+  "SOS timerfirst: the parked wait was handed key=74 payload=0",
+  "SOS timerfirst: done",
+]
+
+[[case]]
+name = "process_donate"
+# Process-body donation.
+#
+# It lists three children and asks for no pool, which is why the runner's
+# two-children-plus-a-pool refusal never comes up: each child's
+# destination row is a pool (`pool-destinations`), each child's span is
+# allocated off its front, and the allocation root donates is the third
+# one's next.
+#
+# `process-donate` fills the body table at `MAX_PROCESSES` (root plus two
+# children), watches the next create answer `NoResource`, donates, then
+# creates, starts and reaps a third child, and re-creates one that two fillers
+# leave no room for but the donated extent.
+#
+# There are three echo children for riscv32's sake: it places by identity, so
+# three concurrent children need three load addresses and therefore three
+# linker scripts, and a package's manifest picks a script. The three packages
+# differ only in that line and in an exit code. On aarch64 all three name one
+# `user.ld`.
+root-pkg = "tests/process-donate"
+children = ["tests/echo-child", "tests/echo-child2", "tests/echo-child3"]
+pool-destinations = [0, 1, 2]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={six}",
+  # Claim 1: root plus two children is the body
+  # table.
+  "SOS procdonate: floor=3 third child refused: no room for what was asked",
+  # Claims 2 and 3.
+  "SOS procdonate: donated a region of process bodies",
+  "SOS procdonate: third child created past the floor",
+  "SOS procdonate: started three children",
+  # Claim 4: each child is a whole process. The third
+  # one's line is a syscall made through a handle table
+  # that lives in donated memory.
+  "SOS echo0: alive",
+  "SOS echo1: alive",
+  "SOS echo2: alive",
+  "SOS procdonate: exits a=65577 b=65578 c=65579",
+  # Claim 5: the donated body came back at the third
+  # child's teardown and is spent again, the two below
+  # the floor being taken by fillers.
+  "SOS procdonate: donated slot reused d=65579",
+  "SOS procdonate: done",
+]
+
+[[case]]
+name = "process_walk"
+# The process walk and the lookup by pid.
+#
+# Root keeps one running process that nothing names and one dead
+# process it still holds, and walks the machine's processes from
+# cursor 0: root, the running one and the dead one, once each in pid
+# order, every handle reading the pid the cursor names with exactly
+# the observe set and the status word root reads itself. The walk ends
+# in `Drained` after the last pid. A process that has not been started
+# is passed over: two walkers interleave while one is created between
+# their steps and both end at `Drained` without it (its launcher's own
+# handle still reads running); once root starts it, the cursor that
+# ended at `Drained` answers it. The lookup answers a running process
+# and a dead one still held, answers `Revoked` for a process never
+# started, for a pid never assigned and for zero, and for a started
+# process once its record is reclaimed; a handle the lookup minted
+# keeps a dead record answered once the creator's handle is gone. No
+# pid's number is asserted beyond root's 1.
+#
+# The process walk and the lookup by pid (spec §2.8). `child-walk-idle` links
+# at the second child address, so it is listed second where it appears.
+root-pkg = "tests/process-walk"
+children = ["tests/child-bye", "tests/child-walk-idle"]
+# Its board's defaults, which its hand-written description
+# (`FROM_FILES`), stating no limits, is given: the two images are one.
+limits = "board"
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={four}",
+  "SOS bye: exiting",
+  "SOS walk: a walk from zero answers every process once, in order",
+  "SOS walk: every handle carries exactly the observe set",
+  "SOS walk: the walk ends in Drained after the last pid",
+  "SOS walk: a never-started child reads running to its launcher",
+  "SOS walk: a process created mid-walk is passed over until started",
+  "SOS walk: a second walker shares no state with the first",
+  "SOS walk: the same cursor answers the process once it has started",
+  "SOS walk: lookup answers a running process",
+  "SOS walk: lookup answers a dead process still held",
+  "SOS walk: lookup of a process never started is Revoked",
+  "SOS walk: lookup of a pid never assigned is Revoked",
+  "SOS walk: lookup of zero is Revoked",
+  "SOS walk: a reclaimed process is not answered",
+  "SOS walk: the loop the sysapi documents ends on Drained",
+  "SOS walk: a held observe handle keeps a dead record answered",
+  "SOS walk: done",
+]
+
+[[case]]
+name = "process_walk_ceiling"
+# The Process ceiling caps what the walk and the lookup mint, on the
+# sender handle's terms: root asks for a handle onto itself by each
+# under four ceilings it sets on itself. The default ceiling leaves
+# the observe set (1048576); a ceiling of `Stats | Wait | Exit` leaves
+# `Stats`; one of `Wait | Exit` leaves nothing, for the observe set has
+# no `Wait`; an empty ceiling still succeeds and the handles carry
+# nothing, while the walk's cursor still reads root's pid.
+root-pkg = "tests/process-walk-ceiling"
+expect-out = [
+  "{banner}",
+  "SOS walkceil: default ceiling",
+  "SOS walkceil: a ceiling with Stats, Wait and Exit",
+  "SOS walkceil: a ceiling with Wait and Exit",
+  "SOS walkceil: an empty ceiling",
+  "SOS walkceil: done",
+]
+
+[[case]]
+name = "process_wait_rights"
+# Which Process handles carry `Wait`: root's own does not, the handle
+# `ProcessCreate` answers does, a sibling of it that keeps the bit has
+# it and one that drops it lacks it. Root attaches the child through
+# the keeping sibling, so waiting is delegated on purpose, and reads
+# the same status word through the creator's handle. Last, a sibling
+# that keeps `Wait` and not `Stats` reads the status word, which
+# `GetStatus` gates on `Stats`: root is ended with access denied.
+root-pkg = "tests/process-wait-rights"
+children = ["tests/child-bye"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS waitrights: root's own handle has no Wait",
+  "SOS waitrights: the creator's handle has Wait",
+  "SOS waitrights: a sibling that keeps Wait has it",
+  "SOS waitrights: a sibling that drops Wait lacks it",
+  "SOS bye: exiting",
+  "SOS waitrights: the sibling attaches the child and hears its end",
+  "SOS waitrights: a Wait-only sibling reads",
+  "SOS: process fault: access denied process={zero}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "process_wait_rights_mutant_status_by_wait"
+# `GetStatus` accepts `Wait` as well as `Stats`, so the `Wait`-only sibling
+# reads a status.
+like = "process_wait_rights"
+red-by = ["SOS waitrights: a Wait-only sibling reads"]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+        case GetStatus -> {
+            if not obj.allows(ProcessRight.Stats) {'''
+new = '''
+        case GetStatus -> {
+            if not obj.allows(ProcessRight.Stats) && not obj.allows(ProcessRight.Wait) {'''
+
+[[case]]
+name = "process_wait_rights_mutant_create_no_wait"
+# `Wait` is taken out of what `ProcessCreate` answers
+# (`process_create_rights()`), so the creator's handle lacks it.
+like = "process_wait_rights"
+red-by = ["SOS waitrights: refused: not a loadable process image"]
+
+[[case.mutate]]
+module = "sosabi"
+file = "rights.saw"
+old = "    process_rights() | (ProcessRight.Wait as UInt32)\n"
+new = "    process_rights()\n"
+
+[[case]]
+name = "process_walk_gate"
+# The faults and refusals of the two ops, one child launched per role
+# and its ending read in the status word. A System handle without
+# `ProcessObserve` faults the caller (`AccessDenied`) on either op. An
+# address that is not word-aligned is `BadAlign` and one outside the
+# process `BadBuffer`, for the cursor and for the pid. A cursor in
+# read-only memory is `BadBuffer` too, since the op writes it back,
+# while a pid there is read and answered. The end of a
+# walk answers `Drained` and leaves the cursor as it was. A caller
+# with a full handle table is refused for the table's reason, its
+# cursor still holds what it held, and once a slot is free the same
+# cursor answers root and is written with root's pid. A lookup at a
+# full Handle row is `QuotaExceeded` and mints nothing, and at a full
+# table `NoResource`. A step refused onto a dead record leaves it
+# unreferenced: once its launcher lets go it is reclaimed, so neither
+# the lookup nor the walk answers it.
+root-pkg = "tests/process-walk-gate"
+children = ["tests/child-walk-fault"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS walkgate: ProcessNext without ProcessObserve",
+  "SOS walkgate: ProcessByPid without ProcessObserve",
+  "SOS walkgate: ProcessNext with a misaligned cursor",
+  "SOS walkgate: ProcessByPid with a misaligned pid",
+  "SOS walkgate: ProcessNext with a cursor outside the process",
+  "SOS walkgate: ProcessByPid with a pid outside the process",
+  "SOS walkgate: ProcessNext with a cursor in read-only memory",
+  "SOS walkgate: ProcessByPid reads a pid from read-only memory",
+  "SOS walkgate: the end of a walk leaves the cursor as it was",
+  "SOS walkgate: a refused mint writes nothing to the cursor",
+  "SOS walkgate: a refused lookup answers QuotaExceeded",
+  "SOS walkgate: a refused step takes no reference on a dead record",
+  "SOS walkgate: a full table refuses both ops with NoResource",
+  "SOS walkgate: done",
+]
+
+[[case]]
+name = "process_walk_start"
+# A process started after a walk has passed its pid is missed by that
+# walk, and a walk from zero answers it. Root creates a process and
+# does not start it, starts another created after it (which parks for
+# good), and walks: root, then the later process, the unstarted one
+# passed over, then `Drained`. It starts the unstarted one and lets it
+# end; the cursor that ended at `Drained` still answers nothing, and a
+# walk from zero answers root, that process and the later one, in pid
+# order. It is its own case because `process_walk` keeps a process
+# running throughout, and the kernel has three process bodies.
+root-pkg = "tests/process-walk-start"
+children = ["tests/child-bye", "tests/child-walk-idle"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={four}",
+  "SOS bye: exiting",
+  "SOS walkstart: a walk that passed its pid misses a started process",
+  "SOS walkstart: a walk from zero answers it",
+  "SOS walkstart: done",
+]
+
+[[case]]
+name = "process_kill"
+# `ProcessOp.Kill` through handles with and without the right (spec
+# §8). Root launches `child-walk-idle`, which parks for good, and a
+# watcher (`child-kill`) parked on a Waiter with it attached, then
+# kills it through the handle `ProcessCreate` gave it: the status word
+# reads `Killed` (196650) with the code, and the watcher is woken with
+# that word. A second kill of the dead child answers `Revoked` and
+# leaves the word. A process that kills through the handle
+# `ProcessByPid` answers (the observe set, no kill right), one that
+# kills through a handle minted without the right that names itself,
+# and a process that kills through its own full handle are each ended
+# with a fault (`AccessDenied` 131075, `AccessDenied`, `NotSelf`
+# 131076) and the target of the first still runs. A child whose Process
+# ceiling lacks the right creates a process and its handle on it lacks
+# the right too: the kill is `AccessDenied`.
+root-pkg = "tests/process-kill"
+children = ["tests/child-kill", "tests/child-walk-idle"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={four}",
+  "SOS kill: a child parked in a wait is killed; its status reads Killed",
+  "SOS kill: a watcher parked before the kill is woken with Killed",
+  "SOS kill: a kill of a Gone child answers Revoked and keeps its death",
+  "SOS kill: a lookup handle carries no kill right",
+  "SOS kill: a kill through a lookup handle is AccessDenied and the target lives",
+  "SOS kill: a handle without the right is AccessDenied, naming the caller or not",
+  "SOS kill: a kill through the caller's own handle is a NotSelf fault",
+  "SOS kill: a child whose Process ceiling lacks the right cannot kill its child",
+  "SOS kill: done",
+]
+
+[[case]]
+name = "process_kill_calls"
+# A kill ends the calls into and out of its target (spec §8). A
+# server (`child-kill`) holds the outlet of a connection and tells
+# root when a message is staged; a client (`child-kill-caller`) is
+# parked in its call on the other end. Root kills the server: the
+# staged message is abandoned and the client's call comes back
+# `PeerClosed`, its exit code (65587 in the status word). Then root is
+# the server: it takes the message a new client's call staged, reads
+# the sender handle (the observe set, no kill right), kills the client,
+# and its reply is told `PeerClosed`.
+root-pkg = "tests/process-kill-calls"
+children = ["tests/child-kill", "tests/child-kill-caller"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={four}",
+  "SOS killcalls: a client parked in a call on a killed server is told PeerClosed",
+  "SOS killcalls: the sender handle carries no kill right",
+  "SOS killcalls: a reply to a client killed while it waited is PeerClosed",
+  "SOS killcalls: done",
+]
+
+[[case]]
+name = "process_kill_created"
+# A kill naming a process that was never started is a `BadState`
+# fault on the caller and changes nothing in it (spec §8). Root creates
+# `child-walk-idle` and does not start it, gives `child-kill` a handle
+# onto it that carries the kill right, and starts `child-kill` first.
+# The killer is ended with the fault (131077); the target reads
+# running, has made no system call and was not torn down, then starts
+# and runs, and root kills it through the same handle (196650).
+root-pkg = "tests/process-kill-created"
+children = ["tests/child-kill", "tests/child-walk-idle"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={four}",
+  "SOS killer: killing",
+  "SOS: process fault: object in the wrong state",
+  "SOS killcreated: the kill of a Created process is a fault",
+  "SOS killcreated: nothing in the target changed",
+  "SOS killcreated: the target starts and runs",
+  "SOS killcreated: once started it is killed and reads Killed",
+  "SOS killcreated: done",
+]
+
+[[case]]
+name = "death_record"
+# `ProcessOp.Death` (spec §8), with no console claim. Root launches
+# `child-ends` once per role and reads each death record after the
+# wait: an exit and its code; a live process, which reads `Running`
+# (0) and nothing else, then killed with 0x2B (196651); a syscall
+# fault (`BadHandle`, 131073); a trap (`Faulted` with code 0), whose
+# recorded pc is the address the child called into; a panic on 300
+# bytes, whose text is cut at 256 (`Panic` 14, 131086); a lock wait
+# naming root's thread, whose holder is root's pid (`BadArg`,
+# 131081); the op through a handle carrying the observe set and no
+# `ProcessRight.Death` (`AccessDenied`), and into a short buffer
+# (`BadArg`); and the same op through a server's sender handle onto
+# root and through the handle `ProcessByPid` answers for root, which
+# carry the observe set too (`AccessDenied`, 131075). Root reads every
+# record through the handle `ProcessCreate` answered, which carries
+# the right. Every record says the kernel printed the death's lines,
+# and its teardown counts are the kernel's teardown line's, which
+# stands beside it unchanged. The lock wait's record is the panic's,
+# reused, and its empty text says a create emptied it. The trap's
+# cause word, pc and address read as the kernel's trap line prints
+# them (`expect-regex`).
+#
+# The death record and the console claim (spec §8, §9a): `child-ends` ends in
+# the way its role names, or meets the claim the way it names, and each root
+# launches it once per role, one at a time.
+#
+# `child-ends`' panic text as the kernel keeps and prints it: the byte at `i`
+# is `'a' + i % 26`, cut at the kernel's 256.
+root-pkg = "tests/death-record"
+children = ["tests/child-ends"]
+expect-out = [
+  "{banner}",
+  '''
+SOS: process exit: code={forty_two} process={one}
+SOS: process teardown handles={three} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={one}
+SOS: process peak threads=1/4 events=0/4 waiters=0/2 timers=0/4 memories=0/4 iomemories=0/2 mappings=0/2 handles=3/16 pipes=0/2 attachments=0/16 process={one}
+SOS deathrec: exit: status=65578 pid=2 cause=Exited printed=1 holder_pid=0 text_len=0
+SOS deathrec: exit: handles=3 threads=1 events=0 waiters=0 interrupts=0 timers=0
+SOS deathrec: running: status=0 pid=3 cause=Exited printed=0
+SOS: process teardown handles={five} threads={one} events={one} waiters={one} interrupts={zero} timers={zero} process={two}
+SOS: process peak threads=1/4 events=1/4 waiters=1/2 timers=0/4 memories=0/4 iomemories=0/2 mappings=0/2 handles=5/16 pipes=0/2 attachments=1/16 process={two}
+SOS deathrec: killed: status=196651 pid=3 cause=Killed printed=1 holder_pid=0 text_len=0
+SOS deathrec: killed: handles=5 threads=1 events=1 waiters=1 interrupts=0 timers=0
+SOS: process fault: bad handle process={three}
+SOS: process teardown handles={three} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={three}
+SOS: process peak threads=1/4 events=0/4 waiters=0/2 timers=0/4 memories=0/4 iomemories=0/2 mappings=0/2 handles=3/16 pipes=0/2 attachments=0/16 process={three}
+SOS deathrec: fault: status=131073 pid=4 cause=Fault printed=1 holder_pid=0 text_len=0
+SOS deathrec: fault: handles=3 threads=1 events=0 waiters=0 interrupts=0 timers=0
+SOS: fault ''',
+  # The trap's line names the HAL's cause, so it is matched from
+  # its teardown line on.
+  '''
+SOS: process teardown handles={four} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={four}
+SOS: process peak threads=1/4 events=0/4 waiters=0/2 timers=0/4 memories=0/4 iomemories=0/2 mappings=0/2 handles=4/16 pipes=0/2 attachments=0/16 process={four}
+SOS deathrec: trap: status=131072 pid=5 cause=Trap printed=1 holder_pid=0 text_len=0
+SOS deathrec: trap: handles=4 threads=1 events=0 waiters=0 interrupts=0 timers=0
+SOS deathrec: trap: the pc is the address it called: yes
+SOS deathrec: trap: cause=''',
+  '''
+SOS: process fault: the program panicked process={four} text=abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuv
+SOS: process teardown handles={three} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={four}
+SOS: process peak threads=1/4 events=0/4 waiters=0/2 timers=0/4 memories=0/4 iomemories=0/2 mappings=0/2 handles=3/16 pipes=0/2 attachments=0/16 process={four}
+SOS deathrec: panic: status=131086 pid=6 cause=Panic printed=1 holder_pid=0 text_len=256
+SOS deathrec: panic: handles=3 threads=1 events=0 waiters=0 interrupts=0 timers=0
+SOS deathrec: panic: text_len=256, the alphabet cut at the bound: yes
+SOS: lock wait: the owner is a thread of another process waiter={four} holder={zero}
+SOS: process fault: argument outside its domain process={four}
+SOS: process teardown handles={four} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={four}
+SOS: process peak threads=1/4 events=0/4 waiters=0/2 timers=0/4 memories=0/4 iomemories=0/2 mappings=0/2 handles=4/16 pipes=0/2 attachments=0/16 process={four}
+SOS deathrec: lock: status=131081 pid=7 cause=LockOwner printed=1 holder_pid=1 text_len=0
+SOS deathrec: lock: handles=4 threads=1 events=0 waiters=0 interrupts=0 timers=0
+SOS: process fault: access denied process={five}
+SOS: process teardown handles={four} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={five}
+SOS: process peak threads=1/4 events=0/4 waiters=0/2 timers=0/4 memories=0/4 iomemories=0/2 mappings=0/2 handles=4/16 pipes=0/2 attachments=0/16 process={five}
+SOS deathrec: denied: status=131075 pid=8 cause=Fault printed=1 holder_pid=0 text_len=0
+SOS deathrec: denied: handles=4 threads=1 events=0 waiters=0 interrupts=0 timers=0
+SOS: process fault: argument outside its domain process={six}
+SOS: process teardown handles={four} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={six}
+SOS: process peak threads=1/4 events=0/4 waiters=0/2 timers=0/4 memories=0/4 iomemories=0/2 mappings=0/2 handles=4/16 pipes=0/2 attachments=0/16 process={six}
+SOS deathrec: short: status=131081 pid=9 cause=Fault printed=1 holder_pid=0 text_len=0
+SOS deathrec: short: handles=4 threads=1 events=0 waiters=0 interrupts=0 timers=0
+''',
+  "SOS deathrec: sender: status=131075 ",
+  "SOS deathrec: lookup: status=131075 ",
+  "SOS deathrec: done",
+]
+# The trap's three words in the record read as the kernel's trap line
+# prints them, whatever they are on the profile.
+expect-regex = [
+  'SOS: fault \S+ cause=(0x[0-9a-f]+) epc=(0x[0-9a-f]+) tval=(0x[0-9a-f]+) ra=0x[0-9a-f]+ sp=0x[0-9a-f]+(?: caller=0x[0-9a-f]+)?\n(?:.*\n)*?SOS deathrec: trap: cause=\1 pc=\2 addr=\3\n',
+]
+
+[[case]]
+name = "process_kill_root"
+# Killing root stops the machine with a failing status of the
+# kernel's own (`ExitCode.KilledRoot`), whatever code the killer
+# passed, and root's teardown is the last thing on the console. Root
+# holds the only name of a process it never started and gives
+# `child-kill` a handle onto itself with the kill right; the kill's
+# code is 0, which would read as a pass if it were the machine's
+# status. The unstarted process's own teardown, owed once root's
+# handle table is released, is not run: the machine has stopped.
+root-pkg = "tests/process-kill-root"
+children = ["tests/child-kill", "tests/child-walk-idle"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={four}",
+  "SOS killer: killing",
+  "SOS: process teardown handles=",
+  " timers={zero} process={zero}\nSOS: process peak ",
+]
+expect-tail = " process={zero}"
+expect-clean-exit = false
+expect-status = 8
+
+[[case]]
+name = "kill_churn"
+# Create, start, kill and release a child, over and over, with the
+# scheduler tick on. Each round's child (`child-kill-victim`) is
+# spinning, parked on an Event, asleep on a Timer or parked in a call
+# on a pipe made for the round, and root kills it once its
+# system-call count says it holds still. Every create, pipe and give
+# of every round must succeed, so a body, record, thread, Waiter,
+# Timer, Event, pipe or handle a teardown failed to return runs a
+# slab dry and the case goes red. It ends with a child that runs to
+# its exit.
+#
+# `ProcessOp.Kill` on a child in a chosen state (spec §8). `child-kill-victim`
+# is a role-driven target; `kill-churn` kills one per round over many rounds
+# and `kill-runnable` kills one that is runnable and not running.
+# `kill-churn-profile` is the ESP32-S3 board's timed `kill-churn`.
+root-pkg = "tests/kill-churn"
+children = ["tests/child-kill-victim"]
+tick = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS killchurn: 200 rounds, every create succeeded",
+  "SOS killchurn: a new child runs to its exit",
+  "SOS killchurn: done",
+]
+
+[[case]]
+name = "kill_runnable"
+# A kill of a child that is runnable and not running. With the tick
+# on, root launches a spinner (`child-kill-victim`) that makes no
+# system call once it is set up, and yields until its system-call
+# count says it is in its loop: the processor comes back to root only
+# by the tick taking it from the spinner, so the spinner is on the
+# ready queue when the kill lands. The status word reads `Killed`
+# (196689) with the code, a second kill answers `Revoked` and leaves
+# the word, and a watcher attached after the death is woken at once
+# with it. A new child then runs in the same region to a clean exit,
+# so the dead child's slots are reused. Three rounds.
+root-pkg = "tests/kill-runnable"
+children = ["tests/child-kill-victim"]
+tick = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS: process teardown handles=",
+  "SOS killrun: round 0: a spinning child is killed and reads Killed\n",
+  "SOS killrun: round 0: a second kill is Revoked, word kept\n",
+  "SOS killrun: round 0: a late watcher reads Killed\n",
+  "SOS: process exit: code=",
+  "SOS: process teardown handles=",
+  "SOS killrun: round 0: a new child runs to its exit\n",
+  "SOS: process teardown handles=",
+  "SOS killrun: round 1: a spinning child is killed and reads Killed\n",
+  "SOS killrun: round 1: a second kill is Revoked, word kept\n",
+  "SOS killrun: round 1: a late watcher reads Killed\n",
+  "SOS: process exit: code=",
+  "SOS: process teardown handles=",
+  "SOS killrun: round 1: a new child runs to its exit\n",
+  "SOS: process teardown handles=",
+  "SOS killrun: round 2: a spinning child is killed and reads Killed\n",
+  "SOS killrun: round 2: a second kill is Revoked, word kept\n",
+  "SOS killrun: round 2: a late watcher reads Killed\n",
+  "SOS: process exit: code=",
+  "SOS: process teardown handles=",
+  "SOS killrun: round 2: a new child runs to its exit\n",
+  "SOS killrun: done\n",
+]
+
+[[case]]
+name = "kill_late_door"
+# A kill whose teardown finds a parked watcher's buffer gone ends that
+# watcher at the switch point the kill returns through (spec §8), with
+# the setup of `late_door_buffer_gone`: a process (`child-late-door`)
+# is parked on a Waiter that has another (`child-late-door2`)
+# attached, with its wait record in an allocation root mapped into it
+# and has since unmapped. Root kills the other process; the teardown's
+# notification finds the watcher's buffer gone and owes it a
+# `BadBuffer` end (131083), and root's first system call after the
+# kill, a read of the watcher's status word, already finds it ended.
+# The target reads `Killed` (196650). The watcher is another process
+# than the killer; the killer's own process owed the end is not built
+# here (the shared-Waiter trial of `late_door_buffer_gone` shows the
+# switch point paying the end of the process that owns the running
+# thread). Each child's destination and the allocation come from a
+# pool that is the child's destination row.
+root-pkg = "tests/kill-late-door"
+children = ["tests/child-late-door", "tests/child-late-door2"]
+pool-destinations = [0, 1]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={four}",
+  "SOS killdoor: the watcher found without a buffer ends with BadBuffer",
+  "SOS killdoor: the target reads Killed",
+  "SOS killdoor: done",
+]

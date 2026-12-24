@@ -1,0 +1,1877 @@
+# A rights refusal, a bad-argument refusal and a dead-handle refusal are all
+# faults, so no two of a pipe's refusals can share an image with each other or
+# with anything that has work left to do.
+#
+# Where one process can hold both ends it does: nothing waits, so the whole
+# data path (round trip, FIFO, the empty message, the ring's depth, both
+# zero-arms), the whole one-shot exchange (claim, obligation, would-block,
+# reply, out-of-order replies, the ring counted around one unsettled exchange)
+# and each arm a Waiter delivers are provable inside one address space, with
+# each level raised before it is waited on. The cases with a child are then
+# about what crosses a boundary: a given end and the boot drain
+# (`pipe_child`), an obligation (`pipe_delegate`), and a genuine park, which
+# needs something else to be runnable (`pipe_send_manual`).
+#
+# A root that lets go of connections whose staged messages hold each other's
+# handles, and its child, the same program.
+format = 1
+
+[[case]]
+name = "call_wakeable"
+# `PipeInlet.call_wakeable` and `PipeReply.resolve_wakeable` on one thread
+# that wakes itself (`tests/call-wakeable`): the call woken before it stages
+# anything, woken after, a claim resolved woken and then answered, and the
+# plain fallback at the handle quota.
+root-pkg = "tests/call-wakeable-root"
+children = ["tests/call-wakeable"]
+expect-out = [
+  "{banner}",
+  "SOS wakecall: a, a full ring and a wake: another thread woke this wait",
+  "SOS wakecall: b, room and a wake: staged, the claim is mine",
+  "SOS wakecall: b, the server took 7",
+  "SOS wakecall: b, resolved with a wake: another thread woke this wait",
+  "SOS wakecall: b, resolved again: answered 8",
+  "SOS wakecall: c, a full table: answered 41, fallbacks=1",
+  "SOS wakecall: done",
+  "SOS wakeroot: the child ended status=65536\n",
+]
+
+[[case]]
+name = "call_wakeable_mutant_unstaged"
+like = "call_wakeable"
+red-by = [
+  "missing expected output 'SOS wakecall: a, a full ring and a wake: another thread woke this wait'",
+]
+
+[[case.mutate]]
+package = "kernel/sysapi"
+file = "src/pipe.saw"
+old = '''
+            if value == NO_HANDLE {
+                return SosStatus.Woken
+            }
+            handles.handed_over()
+            return Called.Woken(PipeReply(handle: PipeReplyHandle(value)))'''
+new = '''
+            handles.handed_over()
+            return Called.Woken(PipeReply(handle: PipeReplyHandle(value)))'''
+
+[[case]]
+name = "call_wakeable_mutant_fallback"
+like = "call_wakeable"
+red-by = [
+  "missing expected output 'SOS wakecall: c, a full table: answered 41, fallbacks=1'",
+]
+
+[[case.mutate]]
+package = "kernel/sysapi"
+file = "src/pipe.saw"
+old = '''
+        if armed && is_claim_refusal(raw) && value == CALL_NOT_STAGED {
+            count_send_fallback()
+            plain = true
+            continue
+        }
+        handles.handed_over()
+        try checked(raw)
+        return Called.Answered(msg_of(&reply.meta, &reply.handles, &reply.areas,
+                                      reply.sender, &reply.bytes))'''
+new = '''
+        handles.handed_over()
+        try checked(raw)
+        return Called.Answered(msg_of(&reply.meta, &reply.handles, &reply.areas,
+                                      reply.sender, &reply.bytes))'''
+
+[[case]]
+name = "pipe_give_up"
+# `PipeReply.resolve_or_drop` in every state an exchange can be in
+# (`tests/pipe-give-up`): the answer if it is there, else the claim let go
+# in the same kernel entry, which the server's reply is told.
+root-pkg = "tests/pipe-give-up"
+expect-out = [
+  "{banner}",
+  "SOS giveup: staged: nothing yet",
+  "SOS giveup: staged: the reply was told: closed",
+  "SOS giveup: taken: nothing yet",
+  "SOS giveup: taken: the reply was told: closed",
+  "SOS giveup: replied: the reply landed",
+  "SOS giveup: replied: answered 13",
+  "SOS giveup: handles: answered 14, an inlet with it: true",
+  "SOS giveup: no room: no room",
+  "SOS giveup: no room: rows free after: 1",
+  "SOS giveup: no room: the inlet: closed",
+  "SOS giveup: dropped: closed",
+  "SOS giveup: delivered: the reply landed",
+  "SOS giveup: delivered: closed",
+  "SOS giveup: attached: nothing yet",
+  "SOS giveup: attached: the reply was told: closed",
+  "SOS giveup: attached: the key is free",
+  "SOS giveup: woken: nothing yet",
+  "SOS giveup: woken: the wake was kept: true",
+  "SOS giveup: woken: the reply was told: closed",
+  "SOS giveup: done",
+]
+
+[[case]]
+name = "pipe_give_up_mutant_parks"
+# `Resolve` giving up, a rule each: a pending exchange never parks, the
+# claim is spent, an attachment of it is detached, a reply that is
+# there is delivered, an exchange nobody can answer is closed, the wait
+# word is not read, and a third value is refused.
+like = "pipe_give_up"
+red-by = ["SOS giveup: staged: nothing yet"]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+        case GiveUp -> {
+            consume_entry(p, word, ObjType.PipeReply, x)
+            op_status(SosStatus.WouldBlock)
+        },
+'''
+new = "        case GiveUp -> park_resolve(&e, p, b, word, x, dst),\n"
+
+[[case]]
+name = "pipe_give_up_mutant_kept"
+like = "pipe_give_up"
+red-by = ["SOS giveup: staged: the reply was told: closed"]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+        case GiveUp -> {
+            consume_entry(p, word, ObjType.PipeReply, x)
+            op_status(SosStatus.WouldBlock)
+        },
+'''
+new = "        case GiveUp -> op_status(SosStatus.WouldBlock),\n"
+
+[[case]]
+name = "pipe_give_up_mutant_attached"
+like = "pipe_give_up"
+red-by = ["SOS giveup: attached: the reply was told: closed"]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+        case GiveUp -> {
+            consume_entry(p, word, ObjType.PipeReply, x)
+            op_status(SosStatus.WouldBlock)
+        },
+'''
+new = '''
+        case GiveUp -> {
+            unbind_handle(p, handle_word_index(word))
+            unref_object(ObjType.PipeReply, x)
+            op_status(SosStatus.WouldBlock)
+        },
+'''
+
+[[case]]
+name = "pipe_give_up_mutant_unasked"
+like = "pipe_give_up"
+red-by = ["SOS giveup: replied: answered 13"]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "    let (state, len, request_refs) = borrow var ex = exchanges().at(x) {\n"
+new = '''
+    match pending {
+        case Park -> {},
+        case GiveUp -> {
+            consume_entry(p, word, ObjType.PipeReply, x)
+            return op_status(SosStatus.WouldBlock)
+        },
+    }
+    let (state, len, request_refs) = borrow var ex = exchanges().at(x) {
+'''
+
+[[case]]
+name = "pipe_give_up_mutant_dropped"
+like = "pipe_give_up"
+red-by = ["SOS giveup: dropped: closed"]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+            if request_refs == 0 {
+                consume_entry(p, word, ObjType.PipeReply, x)
+'''
+new = '''
+            if false {
+                consume_entry(p, word, ObjType.PipeReply, x)
+'''
+
+[[case]]
+name = "pipe_give_up_mutant_word"
+like = "pipe_give_up"
+red-by = ["SOS giveup: woken: nothing yet"]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+        case GiveUp -> {
+            consume_entry(p, word, ObjType.PipeReply, x)
+            op_status(SosStatus.WouldBlock)
+        },
+'''
+new = '''
+        case GiveUp -> {
+            let _ = try park_plan(p, b, e.thread, false) catch {
+                return op_status_value(error, word)
+            }
+            consume_entry(p, word, ObjType.PipeReply, x)
+            op_status(SosStatus.WouldBlock)
+        },
+'''
+
+[[case]]
+name = "pipe_give_up_bad"
+# `Resolve`'s third argument past its two values, which are published:
+# the caller's mistake. `tests/pipe-give-up-bad` says how it is passed.
+root-pkg = "tests/pipe-give-up-bad"
+expect-out = [
+  "{banner}",
+  "SOS giveupbad: resolving with 2",
+  "SOS: process fault: argument outside its domain process={zero}",
+  "SOS: process teardown handles=",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "pipe_give_up_bad_mutant_taken"
+like = "pipe_give_up_bad"
+red-by = ["SOS: process fault: argument outside its domain"]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+            guard let pending = ResolvePending.from(raw: arg2) else {
+                fault_process(p, FaultReason.BadArg)
+            }
+'''
+new = "            let pending = ResolvePending.from(raw: arg2) ?? ResolvePending.GiveUp\n"
+
+[[case]]
+name = "bounded_send_table_full"
+# A bounded `send` from a client at its Handle quota falls back to a
+# plain `Call`, counted once, and the next one, with a row free, is
+# bounded again. `tests/bounded-send-child` says how.
+root-pkg = "tests/bounded-send-root"
+children = ["tests/bounded-send-child"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS boundedroot: took 0",
+  "SOS boundedchild: reply 0, fallbacks=0",
+  "SOS boundedchild: the table is full",
+  "SOS boundedroot: took 1",
+  "SOS boundedchild: reply 1, fallbacks=1",
+  "SOS boundedroot: took 2",
+  "SOS boundedchild: reply 2, fallbacks=1",
+  "SOS boundedroot: the child ended status=65536\n",
+]
+# Each request is taken once: no `took` line repeats.
+expect-regex = [
+  '(?s)\A(?!.*SOS boundedroot: took 1\n.*SOS boundedroot: took 1\n)',
+  '(?s)\A(?!.*SOS boundedroot: took 2\n.*SOS boundedroot: took 2\n)',
+]
+
+[[case]]
+name = "bounded_send_room"
+# A bounded `send` into a full ring: its early end at the room park
+# and the same `Call` made again, the fallback when the resume finds
+# no row for the claim, and a reply refused at its delivery, which is
+# the answer and is not made again. `tests/bounded-room-root` says how
+# each is made.
+root-pkg = "tests/bounded-room-root"
+children = ["tests/bounded-room-child"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS roomroot: took 65",
+  "SOS roomchild: A reply 65, fallbacks=0",
+  "SOS roomchild: the table is full",
+  "SOS roomroot: took 66",
+  "SOS roomchild: B reply 66, fallbacks=1",
+  "SOS roomroot: took 67",
+  "SOS roomchild: C refused: ",
+  "SOS roomroot: the child ended status=65536\n",
+]
+# Each request is taken once: no `took` line repeats, and the
+# refusal of C's reply leaves the fallback count at one.
+expect-regex = [
+  '(?s)\A(?!.*SOS roomroot: took 65\n.*SOS roomroot: took 65\n)',
+  '(?s)\A(?!.*SOS roomroot: took 66\n.*SOS roomroot: took 66\n)',
+  '(?s)\A(?!.*SOS roomroot: took 67\n.*SOS roomroot: took 67\n)',
+  'SOS roomchild: C refused: [^\n]*, fallbacks=1\n',
+]
+
+[[case]]
+name = "pipe_basics"
+# The pair.
+#
+# The data path, in one process. Root holds both ends, so every claim
+# below is about the connection rather than about scheduling: nothing
+# parks, nothing is given, and the transcript is a list of properties.
+#
+# `round trip len=3 b=65,66,67` is the bytes, not a status: the copy-in
+# and copy-out funnels really carried the body, which a status alone
+# would not have shown.
+#
+# `fifo order=123` carries the order as digits (`child-drain`'s
+# `tags=35` idiom), so a ring that handed back the newest first would
+# print 321.
+#
+# `empty message len=0` and `take empty is none` are the two halves of
+# one distinction: a data-free message is a message (§2.1's own
+# option), and the typed tier's `Optional` is what keeps it apart from
+# "nothing staged". A shape that could not tell them apart would make
+# the poll loop below unwritable.
+#
+# `ring depth=16` is a claim about a build constant this program cannot
+# name. `PIPE_INFLIGHT` is `2 * MAX_THREADS` in `kcore.limits` and is
+# deliberately not published to userspace; root posts until the kernel
+# refuses and counts. `drained=16` beside it says the refusal was a
+# refusal: a ring that dropped the oldest to make room would drain
+# fewer than it staged.
+root-pkg = "tests/pipe-basics"
+expect-out = [
+  "{banner}",
+  "SOS pipebasics: created",
+  "SOS pipebasics: round trip len=3 b=65,66,67",
+  "SOS pipebasics: fifo order=123",
+  "SOS pipebasics: empty message len=0",
+  "SOS pipebasics: ring depth=16",
+  "SOS pipebasics: drained=16",
+  "SOS pipebasics: take empty is none",
+  "SOS pipebasics: done",
+]
+
+[[case]]
+name = "pipe_peer_gone"
+# The peer-gone doctrine, and the two directions are not symmetric. Two
+# connections, killed from opposite ends, and the difference between
+# the two answers is the sharpest claim.
+#
+# The outlet goes: `post says …` at once. Nobody can ever take again,
+# so there is no future for a staged message and the refusal is
+# immediate.
+#
+# The inlet goes: `drained a=7 b=8` first, and only then `take says …`.
+# Everything the departed sender staged is handed over before the
+# server is ever told (close drains first), so a client exiting
+# mid-conversation loses nothing. A kernel that unwound the ring at the
+# inlet's zero would print the terminal line with no drain before it.
+#
+# `again says …` is terminal level: nothing un-closes, so a caller may
+# stop rather than retry. That separates `PeerClosed` from `WouldBlock`,
+# which `pipe_basics` meets on the same two ops.
+#
+# The statuses are named, not numbered: the program prints the ABI
+# enum's own `describe()`, so a case added without a describe arm would
+# not compile and a renumbering of the wire table would not move this
+# transcript.
+root-pkg = "tests/pipe-peer-gone"
+expect-out = [
+  "{banner}",
+  "SOS peergone: outlet dropped",
+  "SOS peergone: post says the other end of this connection is gone",
+  "SOS peergone: staged 2",
+  "SOS peergone: inlet dropped",
+  "SOS peergone: drained a=7 b=8",
+  "SOS peergone: take says the other end of this connection is gone",
+  "SOS peergone: again says the other end of this connection is gone",
+  "SOS peergone: done",
+]
+
+[[case]]
+name = "pipe_consume"
+# What a message's carried handles do on each outcome (spec 3). A
+# terminal refusal consumes them: each send op is aimed at a peer that
+# is gone, carrying the only outlet of a second connection, and the
+# case then asks that connection's inlet, which answers `PeerClosed`
+# because the outlet was released and not merely forgotten. A transient
+# refusal keeps them: a `post_with` into a full ring answers
+# `WouldBlock`, the same carrier posts once there is room, and the
+# inlet that arrives is live. The last arm parks a child's `send_with`
+# in a full ring with an outlet aboard and closes the server end under
+# it, which resumes the call with `PeerClosed` and releases the outlet.
+root-pkg = "tests/pipe-consume"
+children = ["tests/child-parked"]
+expect-out = [
+  "{banner}",
+  "SOS consume: post_with released the carried outlet",
+  "SOS consume: send_with released the carried outlet",
+  "SOS consume: reply_with released the carried outlet",
+  "SOS consume: reply_wait_with released the carried outlet",
+  "SOS consume: WouldBlock kept the carried inlet",
+  "SOS consume: the retry delivered a live inlet",
+  "SOS consume: NoResource kept the carried inlet",
+  "SOS consume: the table retry delivered a live inlet",
+  "SOS childparked: calling",
+  "SOS consume: closing the server end under a parked call",
+  "SOS childparked: call said PeerClosed",
+  "SOS consume: a parked send_with released the carried outlet",
+  "SOS consume: done",
+]
+
+[[case]]
+name = "pipe_child"
+# A connection that crosses a process boundary: the seed of the service
+# client. Root creates the pair, keeps the outlet, gives the inlet, and
+# the child posts through it.
+#
+# The launch flow is unchanged, because the pipe factory is a Process
+# op: mint a masked System sibling, give it, give the pipe end, start
+# naming the boot tag. The only new thing is the kind that travelled,
+# and `Transfer` is minted in `pipe_inlet_rights()` for exactly this.
+#
+# The order is the claim. `SOS childpost: posted`, the child's exit and
+# its teardown all come before root reads the bytes: root parks on the
+# child's death before it takes anything, so the child runs to
+# completion first. So the message outlives its sender, which is
+# `pipe_peer_gone`'s drain-first rule proved across a real process
+# boundary.
+#
+# `code={four}` and `len=4` are the same fact from the two sides of the
+# boundary: the child exits with its payload's length, and root reads
+# that many bytes. `b=80,73,80,69` is `PIPE` in ASCII: the bytes, so
+# that a status alone could not have passed this case.
+root-pkg = "tests/pipe-child"
+children = ["tests/child-post"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS pipechild: created",
+  "SOS pipechild: gave the inlet",
+  "SOS pipechild: started",
+  "SOS childpost: posted",
+  "SOS: process exit: code={four} process={one}",
+  "SOS: process teardown handles={two} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={one}",
+  "SOS pipechild: received len=4 b=80,73,80,69",
+  "SOS pipechild: done",
+]
+
+[[case]]
+name = "pipe_no_post"
+# An unspent right on a connection end (spec §3). An endpoint's default
+# set is permissive and has to be, since attenuation is monotonic and a
+# bit not minted at creation could never appear later, so the narrowing
+# is the holder's, written once at a `MINT_OP` keep mask.
+#
+# One transcript, two claims, exactly as `give_no_transfer` makes them:
+# a masked sibling of a pipe end is genuinely narrower than its source,
+# and the op's gate is real. The mask names `Transfer | Mint` and says
+# nothing about `Post`, which is what a keep mask's polarity means:
+# absent by silence, and no sequence of ops recovers it.
+root-pkg = "tests/pipe-no-post"
+expect-out = [
+  "{banner}",
+  "SOS nopost: minted without Post",
+  "SOS: process fault: access denied process={zero}",
+  "SOS: process teardown handles=",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "pipe_oversized"
+# A body bigger than the slot (spec §2.1's fixed body). The maximum is
+# published in `sosabi` (a caller cannot even declare the buffer
+# without it), so overshooting it is a mistake the process could have
+# checked, which makes it a fault rather than a status.
+#
+# The check is before the copy, which makes the refusal safe rather
+# than merely correct: nothing is read out of the caller's memory and
+# no staging slot is touched, so a hostile length is a diagnostic and
+# never a partial write.
+root-pkg = "tests/pipe-oversized"
+expect-out = [
+  "{banner}",
+  "SOS oversized: asking for 129",
+  "SOS: process fault: argument outside its domain process={zero}",
+  "SOS: process teardown handles=",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "pipe_oneshot"
+# The one-shot pair.
+#
+# The whole exchange, in one process. Root plays both sides, so every
+# row below is about the pair rather than about scheduling: nothing
+# parks, nothing is given.
+#
+# `request len=3 b=65,66,67` is the take answering two things: the
+# bytes, and (invisibly here, provably below) the obligation to reply
+# to them.
+#
+# `pending is not ready` is `PipeReply.ready()`, a non-consuming level
+# question. A `resolve` here would park; `ready()` consumes nothing, so
+# the same claim asks again and resolves afterwards, and readiness is
+# monotonic, so the `false` this row prints can only ever become a
+# `true`.
+#
+# `reply len=2 b=90,89` and `zero reply len=0` are the two halves of
+# one distinction on the way back: a reply that carries no data is an
+# answer, not an absence, mirroring the request side's `empty message
+# len=0`.
+#
+# `fifo replies a=11 b=22 c=33` is three exchanges in flight at once,
+# answered out of order (2, 3, 1) and resolved in order. A kernel with
+# one reply slot per connection rather than per exchange would print
+# the same digit three times; one that keyed replies by queue position
+# would print them permuted.
+#
+# `depth with one in flight=15` and `depth settled=16` are the sharpest
+# claim. A ring slot lives until its exchange settles, not until its
+# bytes are taken, so one unsettled exchange costs one slot, and
+# discharging it gives the slot back. The program never names
+# `PIPE_INFLIGHT`: it counts twice, around a held exchange, and the
+# difference is what a kernel that freed at the take could not produce.
+root-pkg = "tests/pipe-oneshot"
+expect-out = [
+  "{banner}",
+  "SOS oneshot: created",
+  "SOS oneshot: request len=3 b=65,66,67",
+  "SOS oneshot: pending is not ready",
+  "SOS oneshot: reply len=2 b=90,89",
+  "SOS oneshot: zero reply len=0",
+  # The sweep row: the smallest complete exchange in the
+  # file, counted. Post, take, reply, resolve are four ops,
+  # plus one for the closing `stats()` call, which `ktrap`
+  # charges at trap entry before the op answers. The
+  # bracket contains no printing (a printed byte is an
+  # `ecall`) and no wrapper falling out of scope (a release
+  # is an `ecall` too), which makes five arithmetic rather
+  # than observation.
+  "SOS oneshot: the exchange cost 5 traps",
+  "SOS oneshot: fifo replies a=11 b=22 c=33",
+  "SOS oneshot: depth with one in flight=15",
+  "SOS oneshot: depth settled=16",
+  "SOS oneshot: done",
+]
+
+[[case]]
+name = "pipe_abandon"
+# Abandonment is information, not an imperative (spec §2.1). Three ways
+# an exchange ends with nobody on the other side, and every one is a
+# delivered answer:
+#
+#   `reply says …`         the client dropped its claim, and the
+#                          server's obligation is discharged all the
+#                          same: §2.1's "never a silent success"
+#   `resolve says …`       the server dropped its obligation, and the
+#                          client is told rather than left waiting
+#   `staged claim says …`  the connection's server end went while the
+#                          message was still staged, so the obligation
+#                          could never be minted
+#
+# The third is the derived one, and is why the columns are the state:
+# the kernel reads `Staged` plus an outlet column at zero, with no flag
+# anywhere saying "abandoned".
+#
+# The statuses are named, not numbered, as in `pipe_peer_gone`.
+root-pkg = "tests/pipe-abandon"
+expect-out = [
+  "{banner}",
+  "SOS abandon: created",
+  "SOS abandon: reply says the other end of this connection is gone",
+  "SOS abandon: resolve says the other end of this connection is gone",
+  "SOS abandon: staged claim says the other end of this connection is gone",
+  "SOS abandon: done",
+]
+
+[[case]]
+name = "pipe_delegate"
+# The delegation primitive, across a real boundary: §2.1's zero-copy
+# example. Root asks its own question, takes the obligation off its own
+# outlet, and gives that obligation to a child that holds no end of the
+# connection at all.
+#
+# What the child cannot do is the proof. It cannot post, cannot take
+# and cannot name root's pipe; the obligation is the whole of its
+# authority, and it knows where the answer goes. That is the filesystem
+# forwarding a read to the flash driver, at its smallest.
+#
+# The order is the claim. `SOS childreply: replied`, the child's exit
+# and its teardown all come before root reads the bytes: root parks on
+# the child's death before it looks for the reply, so the child runs
+# to completion first. So a reply outlives the process that wrote it,
+# which is what putting it in the exchange's own ring slot buys.
+#
+# `code={four}` and `len=4` are the same fact from the two sides of the
+# boundary, and `b=68,79,78,69` is `DONE` in ASCII: the bytes, so that
+# a status alone could not have passed this case.
+root-pkg = "tests/pipe-delegate"
+children = ["tests/child-reply"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS delegate: created",
+  "SOS delegate: gave the request",
+  "SOS childreply: replied",
+  "SOS: process exit: code={four} process={one}",
+  "SOS: process teardown handles={two} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={one}",
+  "SOS delegate: reply len=4 b=68,79,78,69",
+  "SOS delegate: done",
+]
+
+[[case]]
+name = "pipe_no_reply"
+# An obligation has one name: the mirror of `pipe_dead_claim`'s probe
+# on the server half. `pipe_request_rights()` withholds the universal
+# `Mint` bit, so a sibling of an obligation cannot be made and asking
+# for one is `pipe_no_post`'s fault at a different kind.
+#
+# A one-shot is the exception to the uniform lean, and only because it
+# is spent by one op: a second name is not a second way to use the
+# object, it is a handle whose only possible answer is `PeerClosed`, and
+# it undermines the compile-time single use that `consumes` delivers on
+# all three one-shot ops.
+#
+# Delegation is untouched: §2.1's forwarding primitive is `Transfer`
+# moving the one name (`pipe_delegate`, `pipe_delegate_msg`), and
+# narrowing what a delegate may do is `give`'s keep mask
+# (`give_keep_mask`).
+#
+# The `Reply` gate is reachable only through a `give` keep mask into
+# another process, which is a two-process case: `pipe_reply_narrowed`
+# for the `Reply` op and `pipe_reply_wait_narrowed` for `ReplyWait`.
+root-pkg = "tests/pipe-no-reply"
+expect-out = [
+  "{banner}",
+  "SOS noreply: minting a sibling of an obligation",
+  "SOS: process fault: access denied process={zero}",
+  "SOS: process teardown handles=",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "pipe_reply_narrowed"
+# The `Reply` gate, reached through a give's keep mask. Root gives an
+# obligation to a child with `Transfer | Wait`, so the child holds an
+# obligation it may pass on and may not answer. The child reads the
+# missing bit back and replies anyway: the kernel kills it, which is a
+# fault because the caller held the handle and could have checked.
+#
+# The last row is why the death matters to the exchange. The child's
+# teardown releases the obligation undischarged, so the claim root
+# still holds answers `PeerClosed`. A gate that let the reply through
+# would let the child exit with its own code: the fault row would be
+# missing and root, refusing that status, would print neither of the
+# last two rows.
+root-pkg = "tests/pipe-reply-narrowed"
+children = ["tests/child-narrowed"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS narrowreply: gave the obligation without Reply",
+  "SOS childnarrowed: the obligation reads back without Reply",
+  "SOS childnarrowed: now replying",
+  "SOS: process fault: access denied process={one}",
+  "SOS narrowreply: the child died of the denial",
+  "SOS narrowreply: the claim answers the other end of this connection is gone",
+]
+
+[[case]]
+name = "pipe_reply_wait_narrowed"
+# The second `Reply` gate. `PipeRequestRight.Reply` is checked once in
+# the `Reply` op and once in `ReplyWait`, and `pipe_reply_narrowed`
+# reaches only the first. Same shape, with the child spending the
+# obligation through `reply_wait`: root gives it under the tag the
+# child reads as that choice. The fault comes before the reply is
+# written or the child parks, so the last row is again the claim's
+# `PeerClosed`; a gate that let the op through would write the reply
+# and park the child on its empty Waiter, which stops the machine at
+# the deadlock instead.
+root-pkg = "tests/pipe-reply-wait-narrowed"
+children = ["tests/child-narrowed"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS narrowreplywait: gave the obligation without Reply",
+  "SOS childnarrowed: the obligation reads back without Reply",
+  "SOS childnarrowed: now replying and waiting",
+  "SOS: process fault: access denied process={one}",
+  "SOS narrowreplywait: the child died of the denial",
+  "SOS narrowreplywait: the claim answers the other end of this connection is gone",
+]
+
+[[case]]
+name = "pipe_resolve_narrowed"
+# The `Resolve` gate, the client's half of `pipe_reply_wait_narrowed`. Root
+# keeps the obligation and gives the claim to a child with `Transfer | Wait`.
+# The child reads the missing bit back and resolves anyway, and is killed
+# before the resolve can park.
+#
+# The last row is the teardown's decision seen from the other end: the
+# claim died with the child, so root's reply through the obligation it
+# kept answers `PeerClosed`. A gate that let the resolve through would
+# park the child on a question nobody answers, and the machine would
+# stop at the deadlock instead.
+root-pkg = "tests/pipe-resolve-narrowed"
+children = ["tests/child-narrowed"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS narrowresolve: gave the claim without Resolve",
+  "SOS childnarrowed: the claim reads back without Resolve",
+  "SOS childnarrowed: now resolving",
+  "SOS: process fault: access denied process={one}",
+  "SOS narrowresolve: the child died of the denial",
+  "SOS narrowresolve: the obligation answers the other end of this connection is gone",
+]
+
+[[case]]
+name = "pipe_big_reply"
+# A reply bigger than the slot (spec §2.1's fixed body):
+# `pipe_oversized`'s line running outward. The reply rides the same
+# staging slot the request came in on, so one published maximum governs
+# both directions and overshooting it is a mistake the process could
+# have checked.
+#
+# The check is before the copy and before the consume, which is the part
+# worth a case of its own: a refused reply leaves the obligation
+# undischarged, so a hostile length cannot quietly close somebody's
+# exchange.
+root-pkg = "tests/pipe-big-reply"
+expect-out = [
+  "{banner}",
+  "SOS bigreply: asking for 129",
+  "SOS: process fault: argument outside its domain process={zero}",
+  "SOS: process teardown handles=",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "reply_carries_self"
+# A reply cannot carry the request handle it is invoked through
+# (spec.md §3). The reply consumes that handle, so a record naming it
+# would stage and consume one entry; the kernel refuses it as a caller
+# error before it touches the exchange.
+root-pkg = "tests/pipe-reply-self"
+expect-out = [
+  "{banner}",
+  "SOS replyself: replying with the request in its own record",
+  "SOS: process fault: argument outside its domain process={zero}",
+  "SOS: process teardown handles=",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "reply_wait_carries_self"
+# `reply_carries_self`'s rule at the fused op, whose message arrives
+# nested in a larger record and reaches the same check by a different
+# call. The fault comes before the wait leg, so nothing parks.
+root-pkg = "tests/pipe-reply-wait-self"
+expect-out = [
+  "{banner}",
+  "SOS replywaitself: reply_wait with the request in its own record",
+  "SOS: process fault: argument outside its domain process={zero}",
+  "SOS: process teardown handles=",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "reply_wait_carries_waiter"
+# Nor can a fused reply carry the Waiter its wait leg parks on: were
+# it that Waiter's last handle, the reply could free the Waiter under
+# the thread about to park on it. The fault comes before the exchange
+# and the wait leg, so nothing parks.
+root-pkg = "tests/pipe-reply-wait-waiter"
+expect-out = [
+  "{banner}",
+  "SOS replywaitwaiter: reply_wait carrying its own Waiter",
+  "SOS: process fault: argument outside its domain process={zero}",
+  "SOS: process teardown handles=",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "pipe_self_outlet"
+# A connection's outlet cannot travel through its own inlet (spec.md
+# §3). A staged reference on the outlet would keep the connection from
+# ever freeing once the sender dropped its inlet and claim, so the
+# kernel refuses the post as a caller error before staging anything.
+root-pkg = "tests/pipe-self-outlet"
+expect-out = [
+  "{banner}",
+  "SOS selfoutlet: posting the outlet through its own inlet",
+  "SOS: process fault: argument outside its domain process={zero}",
+  "SOS: process teardown handles=",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "pipe_parked_rewrite"
+# `pipe_self_outlet`'s rule at the resume of a parked call. The call
+# parks on a full ring; a sibling thread rewrites its args record to
+# carry the connection's own outlet; a take makes room and the kernel
+# re-reads the record. The caller is blocked, so nothing faults: the
+# slot arrives empty, the outlet stays in the caller's table, and the
+# connection frees once the ends are dropped. Three more calls are
+# rewritten the same way to carry a handle without `Transfer`, a
+# System and a Process, and each arrives without it.
+root-pkg = "tests/pipe-parked-rewrite"
+expect-out = [
+  "{banner}",
+  { lines = '''
+SOS parkedrewrite: the call is parked, its record names its own outlet
+SOS parkedrewrite: the message arrived without its own outlet
+SOS parkedrewrite: the call is parked, its record names a handle without Transfer
+SOS parkedrewrite: the message arrived without a handle without Transfer
+SOS parkedrewrite: the call is parked, its record names a System
+SOS parkedrewrite: the message arrived without a System
+SOS parkedrewrite: the call is parked, its record names a Process
+SOS parkedrewrite: the message arrived without a Process
+''' },
+  "SOS parkedrewrite: the connection was freed",
+]
+
+[[case]]
+name = "pipe_parked_rewrite_mutant_stageable"
+# The resume of a parked call stages any handle its rewritten record names:
+# the message carries the Event, and the System, which the take cannot tell
+# its receiver of, stops the kernel.
+like = "pipe_parked_rewrite"
+arches = ["riscv32", "arm64"]
+red-by = [
+  'SOS parkedrewrite: the message carried a handle without Transfer\n',
+  "a staged handle named a kind the record cannot spell",
+]
+
+[[case.mutate]]
+file = "refs.saw"
+old = "    may_send && spellable && not own"
+new = "    (may_send || true) && (spellable || true) && not own"
+
+[[case]]
+name = "pipe_dead_claim"
+# A claim that can never be answered. A second `resolve` of a spent
+# claim is a compile error, because `resolve` consumes on every path and
+# says so in its effect slot; the kernel's `BadHandle` check stands for
+# a raw-altitude caller (see `pipe_reply_wait_dead`).
+#
+# The case proves the expected flow in three rows: the server drops its
+# obligation, the client's `ready()` answers the terminal on the error
+# channel, and the claim is dropped rather than resolved. A reply that
+# can never come needs no second call, so the terminal does not sit
+# where a caller's instinct is to ask once more.
+#
+# The mint probe ends it: a one-shot has one name, so
+# `pipe_reply_rights()` withholds the universal `Mint` bit and asking
+# for a sibling is `pipe_no_post`'s fault at a different kind. It is the
+# last act deliberately: everything above it is the flow, and the flow
+# reaches its own end before the probe spends the process.
+root-pkg = "tests/pipe-dead-claim"
+expect-out = [
+  "{banner}",
+  "SOS deadclaim: the server let its obligation go",
+  "SOS deadclaim: ready says the other end of this connection is gone",
+  "SOS deadclaim: claim dropped unresolved",
+  "SOS deadclaim: minting a sibling of a one-shot",
+  "SOS: process fault: access denied process={zero}",
+  "SOS: process teardown handles=",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "pipe_wait_reply"
+# Waitability.
+#
+# The reply arm: the wait is the resolve. The claim is attached and the
+# bytes arrive in the wait record.
+#
+# `reply len=2 b=90,89` is the record's body region carrying a reply
+# out of the ring slot that held it: the second of the two copies
+# `deliver_wait_record` makes.
+#
+# `after delivery ...` is the sharper claim: the exchange was discharged
+# by the copy-out, so the claim the caller kept answers `PeerClosed`. A
+# kernel that left the slot `Replied` would hand the same answer out
+# twice, the duplicate §2.2's consume rule exists to make impossible.
+#
+# `keyed a=11 b=22` is two claims on one Waiter, asserted by key and
+# never by arrival order. A design with one reply slot per connection
+# would print one digit twice; one that keyed answers by queue position
+# would print them swapped.
+root-pkg = "tests/pipe-wait-reply"
+expect-out = [
+  "{banner}",
+  "SOS waitreply: created",
+  "SOS waitreply: reply len=2 b=90,89",
+  "SOS waitreply: after delivery the other end of this connection is gone",
+  "SOS waitreply: keyed a=11 b=22",
+  "SOS waitreply: done",
+]
+
+[[case]]
+name = "pipe_wait_give"
+# The consuming attach. `give` takes the wrapper by move and the
+# attachment owns the exchange; the caller holds nothing at all while
+# the answer is in flight.
+#
+# `depth after delivery=16` is the row that could not be faked.
+# `pipe_oneshot` showed a held exchange costing one ring slot and
+# settling giving it back; this counts the same ring after a delivery to
+# a consuming attachment and gets the whole depth, so the delivery ended
+# the attachment, the entry and the exchange in one act, with no
+# `resolve` anywhere in the program.
+#
+# `cancelled reply says ...` is §2.1's abandonment sentence: with the
+# claim given away there is no handle to drop, so cancelling is
+# destroying the subscription, and the server learns exactly what the
+# ratified text says it learns.
+root-pkg = "tests/pipe-wait-give"
+expect-out = [
+  "{banner}",
+  "SOS waitgive: created",
+  "SOS waitgive: given reply len=1 b=7",
+  "SOS waitgive: depth after delivery=16",
+  "SOS waitgive: cancelled reply says the other end of this connection is gone",
+  "SOS waitgive: done",
+]
+
+[[case]]
+name = "pipe_wait_room"
+# The inlet's room-to-post level. `post` can never block, so a refused
+# poster parks on the client end instead of polling, and the payload
+# word says which readiness woke it.
+#
+# `filled=16 then room says there is space` counts the ring around
+# itself: the fill runs until the kernel refuses (so the level is
+# provably false), one exchange is settled, and the level is provably
+# true. The program never names `PIPE_INFLIGHT`; it asserts the
+# difference.
+#
+# `room says the peer is gone` is the other reading, and the order is
+# the claim: the ring is empty there, so a kernel that answered "space"
+# would be telling a poster to write into a connection nobody can ever
+# read. `PipeInletOp.Post` asks the same two questions in the same
+# order.
+root-pkg = "tests/pipe-wait-room"
+expect-out = [
+  "{banner}",
+  "SOS waitroom: created",
+  "SOS waitroom: filled=16 then room says there is space",
+  "SOS waitroom: room says the peer is gone",
+  "SOS waitroom: done",
+]
+
+[[case]]
+name = "pipe_wait_server"
+# The server's two arms (spec §2.2's readable level; §2.1's
+# request-abandoned early notice).
+#
+# The two `readable says` rows are one ordering claim. The message is
+# staged and the whole client end is then dropped, so both facts are
+# true before either wait runs, and the level chooses the message. Only
+# after the take empties the ring does the second wait say the peer is
+# gone. That is close-drains-first at the wait door, and a kernel that
+# reported the terminal level as soon as the sender's last handle went
+# would lose a message that had already been sent.
+#
+# One persistent attachment answers both waits, which is also the
+# one-shot footgun stated from the other side: a `OneShot` attachment
+# would have detached at the first delivery and the second wait would
+# have had an empty Waiter to park on forever.
+#
+# `abandoned` is the third arm; it carries no payload (the fact is the
+# notification) and it is terminal, so the attach happens after the
+# client gave up and is still told at once.
+root-pkg = "tests/pipe-wait-server"
+expect-out = [
+  "{banner}",
+  "SOS waitserver: created",
+  "SOS waitserver: readable says a message",
+  "SOS waitserver: readable says the peer is gone",
+  "SOS waitserver: abandoned",
+  "SOS waitserver: done",
+]
+
+[[case]]
+name = "pipe_send_manual"
+# The blocking send written out of the primitives, with threads that
+# really park (spec §2.1's client API). Two processes, two blocked
+# threads, each waking the other exactly once.
+#
+# There is no library `send`. The composition is four calls this
+# program makes itself (post, attach, wait, and a Timer on the same
+# Waiter for the timeout leg), because a wrapper type would freeze a
+# shape the fused `Call` is meant to replace, and a timeout the kernel
+# ever genuinely needs arrives as an op. What the case proves is
+# therefore that the primitives suffice, a stronger claim than that a
+# wrapper works.
+#
+# The order is the proof. `SOS childserver: replied` comes before
+# root's reply row: root posted, attached its claim and parked, which
+# left the kernel nothing runnable but the child; the child parked on
+# its outlet and was woken by the post; its reply is what woke root. A
+# polling implementation of either half would print the same bytes with
+# none of that interleaving.
+#
+# `reply len=4 b=80,79,78,71` is `PONG` in ASCII, arriving in the wait
+# record's body region: there is no `resolve` anywhere on this path.
+#
+# `filled=16 then room says there is space` is the room leg, which a
+# library `send` would have hidden: the ring is filled first, so the
+# poster is refused and has to park on the inlet's level before it has
+# a claim at all. `pipe_wait_room` proves the level exists; this proves
+# a caller composing a blocking send has to use it.
+#
+# `timed out` is the same connection with nobody serving it: the Timer
+# on the same Waiter is what ends the wait, which is the whole of what a
+# timeout is here, and the kernel still knows nothing about durations.
+# The key is what resolves the race, and the bookkeeping after it
+# (remove the loser, keep the claim) is the caller's three lines. `after
+# cancel ...` is what the still-live claim being dropped means: §2.1's
+# cancellation primitive, and the server told rather than left to
+# succeed silently.
+root-pkg = "tests/pipe-send-manual"
+children = ["tests/child-server"]
+# The child serves two messages (the second is the fused turn below),
+# so it does not die at its first reply. It prints `replied` after its
+# first turn and exits with `code=4`, but root's report of the first
+# round precedes the child's death rather than following it.
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS sendmanual: gave the outlet",
+  "SOS childserver: replied",
+  "SOS sendmanual: reply len=4 b=80,79,78,71",
+  # The sweep's headline row. The composition a caller
+  # writes by hand is post, attach, wait (three ops), and
+  # the fourth trap is the closing `stats()` call, charged
+  # at trap entry before it answers. The number shows that
+  # the wait parked, that a whole cross-process round trip
+  # happened underneath it (the child was scheduled, woke
+  # on its outlet, took and replied), and that root paid
+  # one trap for all of it: a park is one `ecall` however
+  # long it parks, because the wake writes the answer into
+  # the parked frame rather than re-entering through the
+  # door.
+  "SOS sendmanual: the round trip cost 4 traps",
+  "SOS: process exit: code={four} process={one}",
+  "SOS: process teardown handles={four} threads={one} events={zero} waiters={one} interrupts={zero} timers={zero} process={one}",
+  # The companion rows: the same exchange, the same
+  # server, the same four bytes, done the other way and
+  # measured in the same boot by the same process.
+  # `ops manual=3 fused=1` is post + attach + wait against
+  # `send`. The fused call also mints nothing, which the
+  # numbers do not show: the composition holds a
+  # `PipeReply` handle for the length of the exchange and
+  # the fused path holds no table row at all.
+  "SOS sendmanual: fused reply len=4 b=80,79,78,71",
+  "SOS sendmanual: ops manual=3 fused=1",
+  "SOS sendmanual: filled=16 then room says there is space",
+  "SOS sendmanual: timed out",
+  "SOS sendmanual: after cancel the other end of this connection is gone",
+  "SOS sendmanual: done",
+]
+
+[[case]]
+name = "pipe_no_wait"
+# An unspent `Wait` right (spec §3): `pipe_no_post`'s claim at the wait
+# door. All four pipe kinds have a `Wait` bit in their default sets,
+# because attenuation is monotonic and a bit not minted at creation
+# could never appear later, so the narrowing is the holder's, written
+# once at a `MINT_OP` keep mask.
+#
+# The mask is the policy. `Transfer | Mint | Take` with `Wait` absent
+# describes a polling helper: a process handed work to drain and
+# deliberately not handed the authority to park on somebody else's
+# connection.
+root-pkg = "tests/pipe-no-wait"
+expect-out = [
+  "{banner}",
+  "SOS nowait: minted without Wait",
+  "SOS: process fault: access denied process={zero}",
+  "SOS: process teardown handles=",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "pipe_bad_mode"
+# A flags word outside its domain (spec §5.7's faults rule).
+# `WaiterOp.Add` takes a flags argument and publishes exactly two
+# bits; a word carrying any other names a behaviour the kernel has no
+# reading of, and the set is published, so it is a mistake the caller
+# could have checked.
+#
+# It reaches the C altitude, because the typed surface cannot spell an
+# invalid mode (`AttachMode` has two cases and consuming is a verb), so
+# the four legal combinations are the only things a Saw caller can ask
+# for. The kernel's check is still real underneath, and this is the
+# altitude at which a raw word legitimately exists to test it.
+root-pkg = "tests/pipe-bad-mode"
+expect-out = [
+  "{banner}",
+  "SOS badmode: asking for flags 4",
+  "SOS: process fault: argument outside its domain process={zero}",
+  "SOS: process teardown handles=",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "pipe_pingpong"
+# The ladder's performance claim, as a transcript row: a ping-pong case
+# that counts traps.
+#
+# Root serves and the child clients, and the topology is deliberate.
+# The client's measured window is its whole life, so the client has to
+# be silent (every printed byte is one `ecall`), and a silent process
+# cannot report its own number, so its launcher reads the column
+# through the handle that outlives it. Reversed, the exactly-asserted
+# count would have belonged to the process that also has to print the
+# report.
+#
+# The loop ends by itself, which is why the arithmetic is clean. The
+# child's exit takes the last inlet handle with it, the outlet's
+# readable level turns terminal, and root is already parked in the wait
+# that delivers `PeerGone`, so termination costs zero extra traps and
+# needs no counter, no timer and no sentinel message. The peer-gone
+# doctrine is the loop's exit condition.
+#
+# `client traps=11 for 8 round trips` is `process_self` + one
+# `boot_handle_next` + eight `send` calls + `exit`: one trap per RPC,
+# where the composed spelling `pipe_send_manual` writes out is three
+# (post, attach, wait). The fused client also holds zero handles for its
+# claims.
+#
+# `server traps=18 for 8 messages` is one opening `wait`, then a `take`
+# and a `reply_wait` per message, plus the closing read's own trap. The
+# server is two per message and not one, and the second is the `take`:
+# the readable level says "there is something", never "here it is", so
+# the take stays its own op. What the fusion removed is exactly one:
+# the composed loop is wait + take + reply, three. Delivery-as-take
+# removes the rest; see `pipe_cq`.
+#
+# `last request b=7,80,73,78` is round 7's `PIN` with its sequence
+# number, and `code=0x...21` is the child's verdict that every one of
+# the eight replies carried its own number plus one. The two together
+# are the payload round trip proved from both ends.
+#
+# The fused paths, with both trap counts asserted exactly: root serves with
+# `reply_wait`, a silent child is a client with `send`.
+root-pkg = "tests/pipe-pingpong"
+children = ["tests/child-pingpong"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS: process exit: code={pingpong_mark} process={one}",
+  "SOS pingpong: served=8 last request b=7,80,73,78",
+  "SOS pingpong: client traps=11 for 8 round trips",
+  "SOS pingpong: server traps=18 for 8 messages",
+  "SOS pingpong: per RPC client=1 server=2",
+]
+
+[[case]]
+name = "pipe_call_abandon"
+# Nothing parked can be silently doomed, and a fused call is the
+# hardest case that rule has met. A thread inside `PipeInlet.send` is
+# on no list (no Waiter, no joiner chain), so the only thing that can
+# reach it is the exchange it is tied to, which is what
+# `Exchange.caller` and the one wake arm exist for.
+#
+# Two arms, two ways to kill an exchange, one answer:
+#
+#   `dropped the obligation`  the server took the message and then let
+#                             the request fall out of scope. The
+#                             exchange is `Taken` and the request
+#                             column reaches zero.
+#   `closed the server end`   the server end went away with the message
+#                             still staged and never taken at all. The
+#                             exchange is `Staged` and the connection's
+#                             outlet column reaches zero.
+#
+# Different states, different columns, and both have to produce
+# `PeerClosed` at the client, the same word `resolve` answers with,
+# which says the fused and composed paths report one fact.
+#
+# The second arm takes two steps, and the first is not tidiness: an
+# attachment is a counted reference on the end it watches, so root's
+# own subscription holds the server end open and the handle going is
+# not the column reaching zero. `remove` then drop. Hanging up means
+# destroying the subscription too.
+#
+# `child said both were closed` is read out of the §8 status word:
+# `code=0x...33` is reachable only if both calls came back with that
+# exact status, so root asserts a conjunction it could not have
+# observed itself.
+root-pkg = "tests/pipe-call-abandon"
+children = ["tests/child-caller"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS childcaller: calling",
+  "SOS callabandon: dropped the obligation",
+  "SOS callabandon: closed the server end",
+  "SOS: process exit: code={caller_mark} process={one}",
+  "SOS callabandon: child said both were closed",
+]
+
+[[case]]
+name = "pipe_call_orphan"
+# The orphaned-claim arm. A fused call's claim is the one reference in
+# the system no handle table holds, which is the saving, so
+# `end_process`'s close-all cannot reach it and the teardown needs an
+# arm of its own.
+#
+# A process is made to die with a thread parked, which nothing outside
+# it can arrange. SOS cannot kill a thread, so `child-orphan` is two
+# threads doing the same thing: one fused call each, and
+# `ProcessOp.Exit` if it is answered. Root answers exactly one, and the
+# symmetry makes that deterministic: root never has to know which
+# thread it is talking to.
+#
+# `two calls in flight` is both messages taken, which means both
+# threads are parked; the second take is separated from the first by a
+# park rather than a poll, because nothing is staged until the sibling
+# runs. `answered one` ends the process. `the orphaned claim answers
+# ...` is the arm: root still holds the second obligation, and its
+# `reply` is told `PeerClosed` (§2.1's abandoned-by-client answer),
+# with no new vocabulary, because the teardown dropped the claim and
+# the reply op reads the columns exactly as it does elsewhere.
+root-pkg = "tests/pipe-call-orphan"
+children = ["tests/child-orphan"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS callorphan: two calls in flight",
+  "SOS callorphan: answered one",
+  "SOS: process exit: code={orphan_mark} process={one}",
+  "SOS callorphan: the orphaned claim answers the other end of this connection is gone",
+]
+
+[[case]]
+name = "pipe_no_call"
+# The fused call spends `PipeInletRight.Post`: `pipe_no_post`'s case at
+# the second op on the same object, and the pair says the two ops share
+# one gate. `Call` has no right of its own, deliberately: it submits a
+# message exactly as `post` does and adds a park, which needs no
+# authority because no Waiter is involved.
+#
+# It faults before it could ever park, which is worth a case of its own
+# for a blocking op: the check is in `pipe_inlet_op_decoded`, above
+# `pipe_call`, so nothing is staged and no thread is tied to an
+# exchange. A call that got past the gate here would park for ever
+# (nobody serves this connection) and the deadlock report would be the
+# answer instead of a fault.
+root-pkg = "tests/pipe-no-call"
+expect-out = [
+  "{banner}",
+  "SOS nocall: minted without Post",
+  "SOS: process fault: access denied process={zero}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "pipe_call_oversized"
+# A `send` longer than the published body is a fault:
+# `pipe_oversized`'s claim at the fused op. The maximum is a `sosabi`
+# constant the caller imports, so a length above it is a mistake it
+# could have checked.
+#
+# Both ends are held, so `PeerClosed` is not an answer this could have
+# got by accident: the length is refused ahead of the peer question and
+# ahead of the ring, which is the order `pipe_call` states.
+root-pkg = "tests/pipe-call-oversized"
+expect-out = [
+  "{banner}",
+  "SOS calloversized: calling with 129 bytes",
+  "SOS: process fault: argument outside its domain process={zero}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "pipe_reply_wait_dead"
+# The reply leg fires, and it does not park (§2.1's abandonment
+# paragraph). `reply_wait` does two things in one trap, so the order of
+# its failures is a contract: a reply that cannot land returns at once
+# and the wait leg never runs, which keeps one abandoned exchange from
+# taking a server loop down with it.
+#
+# The empty Waiter is the assertion. Nothing is attached to the Waiter
+# the op is handed, so a park would have nothing to wake it and the
+# case would end at the deadlock stop, `wait_deadlock`'s own report.
+# Reaching `done` is the proof that no park happened.
+#
+# `reply` and `reply_wait` are `consumes` methods, so a second use
+# through a spent wrapper does not compile; a spent obligation
+# answering `BadHandle` is reachable only from a raw-altitude caller.
+root-pkg = "tests/pipe-reply-wait-dead"
+expect-out = [
+  "{banner}",
+  "SOS replywaitdead: the client let its claim go",
+  "SOS replywaitdead: reply_wait says the reply did not land: the other end of this connection is gone",
+  "SOS replywaitdead: done",
+]
+
+[[case]]
+name = "pipe_send_exit"
+# A capability outlives the process that sent it. The child posts a live
+# connection end and exits at once; root parks on the death, then
+# takes, then posts through what arrived and reads its own byte back off
+# the far end. Every capability root spends there belongs to a process
+# that no longer exists.
+#
+# The sender's teardown count is asserted and is the write-off half of
+# the proof: two handles closed (its boot System and the Process it
+# derived). The gift is not among them, because it stopped being the
+# child's at the post (take-at-post); if the sender kept it, this row
+# would read three and the entry it closed would have been the one root
+# is about to be handed, so the case could not have finished at all.
+root-pkg = "tests/pipe-send-exit"
+children = ["tests/child-sender"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS sendexit: created",
+  "SOS: process teardown handles={two} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={one}",
+  "SOS sendexit: the sender is gone",
+  "SOS sendexit: the dead sender's capability still works",
+]
+
+[[case]]
+name = "pipe_table_full"
+# The rendezvous refuses atomically. Three table states, and the middle
+# one (one free slot, still refused) is the row that separates an
+# atomic refusal from a partial delivery.
+root-pkg = "tests/pipe-table-full"
+expect-out = [
+  "{banner}",
+  "SOS tablefull: probes=7 of 7",
+  "SOS tablefull: one free slot is not enough, two deliver both",
+]
+
+[[case]]
+name = "pipe_handles"
+# Handles in messages, both directions, with the ledger observed (spec
+# 2.1's send(data?, handles?)). The three free-slot readings are
+# printed and not asserted, because they are a property of root's own
+# table at three moments, while the verdict the case computes from them
+# is.
+root-pkg = "tests/pipe-handles"
+children = ["tests/child-handles"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS handles: the post moved the entry and the take was the child's",
+  "SOS handles: the answer came back through the subscription",
+]
+
+[[case]]
+name = "pipe_delegate_msg"
+# The delegation primitive, arriving as a message (spec 2.1's zero-copy
+# example). Root's own question is answered by a process that holds no
+# end of the connection it was asked on, and the four bytes prove the
+# payload never transited the middle.
+#
+# The round trip goes through two pipes rather than three processes: the
+# mechanism under test is a one-shot crossing a process boundary inside a
+# message, and the third party in 2.1's example differs from this child in
+# nothing the kernel can see. `pipe_delegate_3p` is the three-process
+# spelling; the two prove different things: this one that the mechanism is the
+# message, that one that the middle is a different principal.
+root-pkg = "tests/pipe-delegate-msg"
+children = ["tests/child-handles"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS delegatemsg: forwarded the obligation",
+  "SOS delegatemsg: reply len=4 b=68,79,78,69",
+  "SOS delegatemsg: the answer came from a process root never told about the pipe",
+  "SOS delegatemsg: the reply carried an end back",
+]
+
+[[case]]
+name = "pipe_cq"
+# The completion-queue server: one trap per message. The client is
+# `child-pingpong`, unchanged, so the server's trap count here and in
+# `pipe_pingpong` is measured over identical work.
+root-pkg = "tests/pipe-cq"
+children = ["tests/child-pingpong"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS cq: served=8 last request b=7,80,73,78",
+  "SOS cq: server traps=10 for 8 messages",
+  "SOS cq: per RPC client=1 server=1",
+  "SOS cq: the delivery was the take",
+]
+
+[[case]]
+name = "pipe_resolve_park"
+# The one-shot discipline.
+#
+# Resolve parks. Root posts and then resolves, with no Waiter anywhere
+# in the process and no attachment at all: the resolve finds the
+# exchange pending and blocks the calling thread on the claim's own
+# ready level, and a child server's reply is what wakes it, inside its
+# own syscall, with the bytes in its own buffer.
+#
+# Reaching the end is the proof: a resolve that answered `WouldBlock`
+# on a pending exchange would have fallen through with no reply and
+# failed this program's own length check. There is nothing else in root
+# that could have produced the answer.
+#
+# The order is the second half of it, and it is `pipe_send_manual`'s:
+# `SOS childserver: replied` comes before root's row, because root
+# parked with nothing else runnable and the kernel had to go find the
+# child; the child parked on its outlet and was woken by root's post.
+#
+# `ops resolve=2 fused=1` is the sweep row: post plus resolve against
+# the fused `send`, measured by the same process against the same
+# server in the same boot, each delta less its own closing `stats()`
+# trap. The composed post, attach, wait is three for the same answer,
+# which is the trap this saves a client that wants a handle on its
+# exchange.
+root-pkg = "tests/pipe-resolve-park"
+children = ["tests/child-server"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS resolvepark: gave the outlet",
+  "SOS childserver: replied",
+  "SOS resolvepark: reply len=4 b=80,79,78,71",
+  "SOS resolvepark: fused reply len=4 b=80,79,78,71",
+  "SOS resolvepark: ops resolve=2 fused=1",
+  "SOS resolvepark: done",
+]
+
+[[case]]
+name = "pipe_resolve_orphan"
+# The orphaned-claim arm at a handle-backed claim: `pipe_call_orphan`
+# with the other spelling. The child's threads park inside a `resolve`
+# rather than inside a fused `send`, and the launcher answers one,
+# watches the process die, and asks the orphaned obligation what the
+# teardown decided.
+#
+# The row proves nothing was added. `park_resolve` unbinds the caller's
+# entry and keeps its reference, so from the park onward a parked
+# resolver and a parked fused caller are the same thing: one reference
+# on the claim column, `Exchange.caller` naming the thread.
+# `release_pending_calls` walks threads with a claim tie and never asks
+# which op put it there, so this case reaches the arm through the same
+# code.
+#
+# Why a sibling case and not an arm on `pipe_call_orphan`: the proof
+# needs the orphaned thread to be the shape under test, and one
+# two-thread child can orphan only one shape, whichever thread the
+# launcher answers being the one that exits. `child-orphan`'s two
+# threads are interchangeable on purpose, which makes that case
+# deterministic; making them differ would trade a fact for a scan
+# order.
+root-pkg = "tests/pipe-resolve-orphan"
+children = ["tests/child-resolver"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS resolveorphan: two resolves in flight",
+  "SOS resolveorphan: answered one",
+  "SOS: process exit: code={resolve_orphan_mark} process={one}",
+  "SOS resolveorphan: the orphaned claim answers the other end of this connection is gone",
+]
+
+[[case]]
+name = "pipe_delegate_3p"
+# Delegation across three processes. `pipe_delegate_msg` proved the
+# mechanism with two pipes and one child; what three processes add is
+# that the middle is a genuinely different principal from both ends,
+# with its own table, its own quota and its own death.
+#
+#   reply len=4 b=68,79,78,69   `DONE`, written by a process that holds
+#                               no end of the connection root is parked
+#                               on, into a ring slot root owns both ends
+#                               of; the byte root posted never reached
+#                               it.
+#   middle=65607 far=65617      both §8 status words: `Exited` in the
+#                               high half, and codes that appear nowhere
+#                               else in any transcript.
+#
+# The middle is usually dead by the time the answer lands, which
+# take-at-post makes irrelevant; `pipe_send_exit` is where that
+# independence is the point.
+root-pkg = "tests/delegate-3p"
+children = ["tests/child-forward", "tests/child-far"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={four}",
+  "SOS delegate3p: created",
+  "SOS delegate3p: started far and middle",
+  "SOS delegate3p: reply len=4 b=68,79,78,69",
+  "SOS delegate3p: the answer crossed three processes",
+  "SOS delegate3p: middle=65607 far=65617",
+  "SOS delegate3p: done",
+]
+
+[[case]]
+name = "pipe_donate"
+# A connection in extent 1 carries a real message end to end (post, take,
+# reply, resolve), so the staging ring that lives in donated memory beside
+# its connection slot is shown to work rather than merely to exist.
+root-pkg = "tests/pipe-donate"
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS pipedonate: floor=4 fifth refused: no room for what was asked",
+  "SOS pipedonate: donated a region of pipes",
+  "SOS pipedonate: fifth connection created",
+  "SOS pipedonate: server took len=5 byte0=80",
+  "SOS pipedonate: client resolved len=3 byte0=90",
+  "SOS pipedonate: done",
+]
+
+[[case]]
+name = "pipe_taken"
+# `PipeInletOp.Taken` (spec §2.1): the count of messages a
+# connection's server has taken, read through the client end. A post
+# takes nothing; a `take` adds one; a delivery under a consuming
+# attach, which is the take, adds one. Through a sibling inlet minted
+# without `Post` the read is `AccessDenied` (131075).
+root-pkg = "tests/pipe-taken"
+children = ["tests/child-ends"]
+expect-out = [
+  "{banner}",
+  '''
+SOS pipetaken: a new connection: 0
+SOS pipetaken: a message staged: 0
+SOS pipetaken: taken: 1
+SOS pipetaken: delivered: 2
+SOS: process fault: access denied process={one}
+''',
+  "SOS pipetaken: through an inlet without Post: status=131075\nSOS pipetaken: done",
+]
+
+[[case]]
+name = "late_door_buffer_gone"
+# A buffer that was good when a call parked and is gone when the answer
+# arrives ends the process whose buffer it was, and the machine carries
+# on (spec §2.2). A call that parks keeps its buffer's address, and the
+# kernel resolves it again at the wake: a launcher maps an allocation
+# (the piece) into a child, the child parks with a buffer in it, and
+# the launcher unmaps it and makes the answer arrive.
+#
+# One trial per late door: a wait record, a fused call's reply, a
+# fused call's args record and its body when it parked for room, that
+# record when the room is the server end closing, and a wait record
+# whose piece a sibling thread of the child unmaps (so the process that
+# ends is the running one), and a wait record whose Timer fires while
+# the kernel idles (so nothing is running when the door refuses, and
+# the death it owes is what makes root runnable). Each ends the child
+# with `BadBuffer` (131083), which root reads before it starts the next
+# trial. The `Event` still holding its bits and the rings taking as
+# many messages as a fresh one are what "disposed of as a dead
+# receiver's would be" looks like from outside: nothing spent, nothing
+# pinned.
+#
+# The piece mapped into the child twice, the same bytes, with a call
+# through its read-write view (a send body, a pipe-creation record):
+# mapped read-write only it is a legal buffer. On arm64 the two views
+# are at two addresses, and mapped read-write and read-execute, in
+# either order, the read-write view is no buffer, since a row that
+# permits execute grants its bytes whatever the other row says
+# (`translate_user`, comparing the bytes rows grant). Where a mapping
+# takes its memory's own address the second map would lie over the
+# first and is refused (spec §2.5), so the call is through the first
+# row alone: the read-write view is taken after a refused read-execute
+# map, which shows the refusal installed nothing, and the read-execute
+# view is no buffer after a refused read-write one.
+#
+# The trials after those use a second child, linked at the second child
+# base: a Timer's interrupt taken from the doomed process's own
+# spinning thread; two processes parked on one Waiter with their
+# records gone, so one wake owes both a fault and the one that owns the
+# running thread must not leave the other unpaid (created in both
+# orders, which fixes the order of their records); a death owed by
+# another process's teardown, paid before the supervisor that teardown
+# wakes runs; two callers parked for room, the first ended and the
+# second served; and a process with two threads parked, whose second is
+# passed over so that the delivery reaches a process that lives.
+#
+# Each child's destination and its piece are allocated from a pool
+# that is the child's destination row (`pool-destinations`).
+#
+# A buffer that is gone when the answer to a parked call arrives (spec §2.2).
+root-pkg = "tests/late-door-gone"
+children = ["tests/child-late-door", "tests/child-late-door2"]
+pool-destinations = [0, 1]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={four}",
+  "SOS latedoor: wait record gone: the process ended with BadBuffer",
+  "SOS latedoor: wait record gone: the signal was not spent",
+  "SOS latedoor: call reply gone: the process ended with BadBuffer",
+  "SOS latedoor: call reply gone: the ring is whole",
+  "SOS latedoor: call record gone: the process ended with BadBuffer",
+  "SOS latedoor: call record gone: the ring is whole",
+  "SOS latedoor: call body gone: the process ended with BadBuffer",
+  "SOS latedoor: call body gone: the ring is whole",
+  "SOS latedoor: call record gone, server end closed: the process ended with BadBuffer",
+  # The running process's own two threads are both
+  # freed by its teardown, the running one included.
+  "SOS: process teardown handles={ten} threads={two} events={one} waiters={one}",
+  "SOS latedoor: wait record unmapped by a sibling: the process ended with BadBuffer",
+  "SOS latedoor: wait record gone while idle: the process ended with BadBuffer",
+  "SOS latedoor: exec row, send body, rw only: taken",
+  "SOS latedoor: exec row, send body, rw then rx: {late_rw_rx}",
+  "SOS latedoor: exec row, send body, rx then rw: {late_rx_rw}",
+  "SOS latedoor: exec row, record, rw only: taken",
+  "SOS latedoor: exec row, record, rw then rx: {late_rw_rx}",
+  "SOS latedoor: exec row, record, rx then rw: {late_rx_rw}",
+  "SOS latedoor: wait record, made executable by a map while parked: {late_alias_map}",
+  "SOS latedoor: wait record, made executable by a grow while parked: {late_alias_grow}",
+  "SOS latedoor: wait record gone, door reached from an interrupt: BadBuffer",
+  "SOS latedoor: shared waiter, A's record first: both ended with BadBuffer",
+  "SOS latedoor: shared waiter, B's record first: both ended with BadBuffer",
+  "SOS latedoor: death owed by a death: ended before its supervisor ran",
+  "SOS latedoor: second caller waiting for room: served after the first ended",
+  "SOS latedoor: two threads of one process: the delivery went to the other process",
+  "SOS latedoor: done",
+]
+
+[[case]]
+name = "late_door_order"
+# A late door asks its questions in the order the call did (spec
+# §2.2). A launcher maps a piece into a child, an allocation from the
+# child's destination row, a pool, beside the child's destination; the
+# child parks a fused call with a buffer in it, and the launcher
+# unmaps the piece before the answer arrives. A reply carrying a
+# handle ends the child with `BadBuffer` whether its table has room or
+# is full, since the reply
+# buffer is asked before the table, and the Event the reply carried
+# goes back to its slab (root counts the Events it can create before
+# and after). With the buffer kept, a full table is still answered
+# `QuotaExceeded`. A call parked for room asks its body before the
+# connection's state: a body that is gone ends the child with
+# `BadBuffer` whether the server end is open, closed while parked or
+# closed at the call, and a call whose buffers are all there is
+# answered `PeerClosed` when the server end closes. A wake that
+# carries only a status writes no buffer and asks about none: with the
+# reply buffer gone, a request dropped unanswered and a server end
+# closed while the call is parked for room are answered `PeerClosed`
+# and the child runs on, while a reply after the room appears ends it
+# with `BadBuffer`.
+root-pkg = "tests/reply-door-order"
+children = ["tests/child-reply-door-order"]
+pool-destinations = [0]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS replyorder: reply gone, a handle, table room: BadBuffer",
+  "SOS replyorder: reply gone, a handle, table room: the carried Event was released",
+  "SOS replyorder: reply gone, a handle, table full: BadBuffer",
+  "SOS replyorder: reply gone, a handle, table full: the carried Event was released",
+  "SOS replyorder: reply kept, a handle, table full: answered QuotaExceeded",
+  "SOS replyorder: body gone, server end open, parked: BadBuffer",
+  "SOS replyorder: body gone, server end closed while parked: BadBuffer",
+  "SOS replyorder: body gone, server end closed at the call: BadBuffer",
+  "SOS replyorder: body kept, server end closed while parked: answered PeerClosed",
+  "SOS replyorder: reply gone, the request dropped unanswered: answered PeerClosed",
+  "SOS replyorder: parked for room, reply gone, server end closed: answered PeerClosed",
+  "SOS replyorder: parked for room, reply gone, room then a reply: BadBuffer",
+  "SOS replyorder: done",
+]
+
+[[case]]
+name = "pipe_drop"
+# At the kernel's floors, on the shipping kernel.
+#
+# What a connection's staged messages held comes back when its last outlet
+# goes (spec 2.1): `tests/pipe-drop`, whose header says what each round holds.
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/pipe-drop"
+children = ["tests/pipe-drop"]
+expect-out = [
+  "{banner}",
+  { lines = '''
+SOS pipedrop: 4 connections
+SOS pipedrop: steps: every connection back after each turn
+SOS pipedrop: death: every connection back after each turn
+SOS pipedrop: outlets: 4 links, every connection back
+SOS pipedrop: waiters: 4 links, every connection back
+SOS pipedrop: claims: 64 links, every connection back
+SOS pipedrop: told: the thread was told, every connection back
+SOS pipedrop: done
+''' },
+]
+expect-absent = ["FAILED"]
+
+[[case]]
+name = "pipe_drop_chain"
+# With hundreds of connections, on the kernel that reports its stack: a call
+# for each link of a chain that long would not fit in it.
+#
+# The riscv32 board's kernel range holds no more connections than the case
+# adds; the chain of claims is sixteen times as long as the connections on
+# both.
+like = "pipe_drop"
+src = "tests/stack_peak.saw"
+expect-out = [
+  "{banner}",
+  { riscv32 = ["SOS pipedrop: 256 connections\n"], arm64 = ["SOS pipedrop: 640 connections\n"] },
+  { riscv32 = ["SOS pipedrop: outlets: 256 links, every connection back\n"], arm64 = ["SOS pipedrop: outlets: 640 links, every connection back\n"] },
+  { riscv32 = ["SOS pipedrop: claims: 4096 links, every connection back\n"], arm64 = ["SOS pipedrop: claims: 10240 links, every connection back\n"] },
+  "SOS pipedrop: done\n",
+]
+stack-peak = true
+limits = { slabs = { pipes = { riscv32 = 252, arm64 = 636 } } }
+
+[[case]]
+name = "pipe_drop_chain_mutant_nested"
+# A release inside a step runs what it owes there and then, a call deeper for
+# each link. The slip stops the machine short of the stack's end, so that it
+# can say so.
+like = "pipe_drop_chain"
+arches = ["riscv32"]
+red-by = ["a cascade reached the end of the kernel stack"]
+
+[[case.mutate]]
+file = "refs.saw"
+old = "    if RELEASING || releases_done() {\n"
+new = '''
+    if hal.stack_pointer() < hal.kernel_stack_bottom() + 4096 {
+        fatal_kernel("a cascade reached the end of the kernel stack",
+                     hal.stack_pointer())
+    }
+    if releases_done() {
+'''
+
+[[case]]
+name = "pipe_drop_mutant_walk"
+# The drop releases what each message held as it goes, and an exchange is
+# settled whether or not it is still linked behind another.
+like = "pipe_drop"
+arches = ["riscv32"]
+red-by = ["SOS pipedrop: steps: 3 connections of 4 after turn 1"]
+
+[[case.mutate]]
+file = "objects.saw"
+old = "(e.reply_refs != 0 || e.request_refs != 0 || e.next != 0, e.state)"
+new = "(e.reply_refs != 0 || e.request_refs != 0, e.state)"
+
+[[case.mutate]]
+file = "refs.saw"
+old = '''
+        if exchange_can_settle(x) {
+            push_release(Owed.Exchange, x)
+'''
+new = '''
+        if exchange_can_settle(x) {
+            var i = 0
+            while i < PIPE_MSG_HANDLES {
+                let held = next_staged(x)
+                match held.obj_type {
+                    case Unbound -> {},
+                    case _ -> {
+                        unref_object(held.obj_type, held.target)
+                    },
+                }
+                i = i + 1
+            }
+            settle_exchange(x)
+'''
+
+[[case]]
+name = "pipe_drop_mutant_twice"
+# An exchange already owed its settle is owed it again.
+like = "pipe_drop"
+arches = ["riscv32"]
+red-by = ["SOS: deadlock"]
+
+[[case.mutate]]
+file = "objects.saw"
+old = "(e.reply_refs != 0 || e.request_refs != 0 || e.next != 0, e.state)"
+new = "(e.reply_refs != 0 || e.request_refs != 0, e.state)"
+
+[[case]]
+name = "pipe_drop_mutant_freed"
+# A connection owed its step is freed under it.
+like = "pipe_drop"
+arches = ["riscv32"]
+red-by = ["panic at slab.saw"]
+
+[[case.mutate]]
+file = "objects.saw"
+old = '''
+
+                          && pipe.staged == 0)'''
+new = ")"
+
+[[case]]
+name = "pipe_drop_told"
+# `tests/pipe-drop-told`, who is woken while a connection goes and how often,
+# with the threads it takes added to the floor.
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/pipe-drop-told"
+limits = { slabs = { threads = 4 } }
+expect-out = [
+  "{banner}",
+  "SOS dropwakes: server: the inlet's watcher, then the server\n",
+  "SOS dropwakes: refused: told once, and one thread still parked\n",
+  "SOS dropwakes: done\n",
+]
+expect-absent = ["FAILED"]
+
+[[case]]
+name = "pipe_drop_told_mutant_room"
+# The callers of a connection whose outlet went while one of them was served
+# are still served from there.
+like = "pipe_drop_told"
+arches = ["riscv32"]
+red-by = ["SOS dropwakes: server: the watcher ran 2, the server 1"]
+
+[[case.mutate]]
+file = "refs.saw"
+old = '''
+        if pipes().at(c).outlet_refs == 0 {
+            return
+        }
+        t = call_room'''
+new = "        t = call_room"
+
+[[case]]
+name = "pipe_drop_told_mutant_again"
+# The scan of a dropped connection's claims begins again when telling one left
+# something owed.
+like = "pipe_drop_told"
+arches = ["riscv32"]
+red-by = ["SOS dropwakes: refused: 3 told, 0 parked"]
+
+[[case.mutate]]
+file = "refs.saw"
+old = '''
+                if exchange_index(x) + 1 < PIPE_INFLIGHT {
+                    turn_release(Owed.Claim, x + 1)
+                } else {
+                    turn_release(Owed.Closed, c)
+                }
+                notify_claim(x)
+'''
+new = '''
+                var i: Int = 0
+                while i < PIPE_INFLIGHT {
+                    notify_claim(pipe_exchange_at(c, i))
+                    if step_pushed() { break }
+                    i = i + 1
+                }
+                if i == PIPE_INFLIGHT {
+                    turn_release(Owed.Closed, c)
+                }
+'''

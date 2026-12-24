@@ -1,0 +1,447 @@
+# The namespace servers' tables are shared out among their clients (`nscore`'s
+# `share`) and sized by the image's rows (`nsport`'s `rows`): the `hog_*`
+# cases run a client that takes every place it is given beside one that must
+# still be served.
+format = 1
+
+[[case]]
+name = "archive_list"
+# A process given the image's archive (`[archive]`,
+# `tests/images/archive_list_arm64.toml`, `tests/archive-list`): the
+# builder builds a package for the board's one link address, writes a
+# `cpio` newc archive of it, a hard link to it, a directory with a
+# mode of its own and a host file, and gives its row to the process
+# that declares a `blob` record, as a read-only `Memory`. The process
+# maps it and lists it, so each header's mode, link count and size,
+# the directories the paths run through, a hard link's data riding
+# with its last name, and the file's bytes are in the transcript. The
+# package's own length is the build's, and prints as `big`.
+#
+# arm64 alone: the archive's packages are linked once, for a board
+# that translates.
+arches = ["arm64"]
+image-file = { arm64 = "archive_list_arm64.toml" }
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS archive: bin 40755 links=2 size=0",
+  "SOS archive: bin/musl-smoke 100755 links=2 size=0",
+  "SOS archive: bin/smoke 100755 links=2 size=big",
+  "SOS archive: tmp 41777 links=2 size=0",
+  "SOS archive: etc 40755 links=2 size=0",
+  "SOS archive: etc/motd 100600 links=1 size=15",
+  "SOS archive: etc/motd says hello, archive",
+  "SOS archive: 6 names",
+  "SOS: process exit: code={zero} process={one}",
+  "root: lister ended status=65536",
+]
+expect-tail = "root: lister ended status=65536"
+
+[[case]]
+name = "archive_refused"
+# An image with an archive on a board that places each process at its own
+# address (`tests/images/archive_refused.toml`): the archive's packages are
+# linked once, at the one base a board that translates links every process
+# at, so the builder refuses before it builds any.
+arches = ["riscv32"]
+image-file = { riscv32 = "archive_refused.toml" }
+expect-build-error = "the board riscv32-virt places processes at their own addresses"
+expect-out = []
+expect-clean-exit = false
+
+[[case]]
+name = "imagefs_serve"
+# `imagefs` (`drivers/svc-imagefs`) mounted at `/` of `namespaced`, serving
+# the image's archive (`tests/images/imagefs_arm64.toml`) to a client
+# (`tests/imagefs-client`) that reads it as the POSIX backend will.
+# arm64 alone: the builder writes an archive only for a board that
+# translates. Every step is a call the server answers for what the client
+# did.
+arches = ["arm64"]
+image-file = { arm64 = "imagefs_arm64.toml" }
+expect-out = [
+  "{banner}",
+  "SOS imagefsclient: the file in the archive reads back: its 15 bytes",
+  "SOS imagefsclient: and Fstat says 15",
+  "SOS imagefsclient: a read at the end is 0",
+  "SOS imagefsclient: the two names of a hard link are one file of one size",
+  "SOS imagefsclient: and read the same bytes",
+  "SOS imagefsclient: a read across the end answers what is there",
+  "SOS imagefsclient: a transfer asked for more than the file has moves the file, whole",
+  "SOS imagefsclient: two readers of one description get disjoint, contiguous ranges",
+  "SOS imagefsclient: an open for writing is EROFS",
+  "SOS imagefsclient: so are O_TRUNC and a create",
+  "SOS imagefsclient: mkdir, unlink, chmod and utimens are EROFS",
+  "SOS imagefsclient: rename and link are EROFS",
+  "SOS imagefsclient: a write Begin on a description opened for reading is EBADF",
+  "SOS imagefsclient: and so is a write",
+  "SOS imagefsclient: access: execute is EACCES where there is no execute bit",
+  "SOS imagefsclient: the root lists bin, etc, tmp and dev, and nothing else",
+  "SOS imagefsclient: a missing name is ENOENT and a path through a file ENOTDIR",
+  "SOS imagefsclient: statfs of the root answers real counts",
+  "SOS imagefsclient: Image of an executable answers a Memory holding the file's bytes",
+  "SOS imagefsclient: another name of the link answers its own sibling, the same bytes",
+  "SOS imagefsclient: Image on a description not opened to execute is EACCES",
+  "SOS imagefsclient: and on a file with no execute bit",
+  "root: client ended status=65536",
+]
+expect-absent = ["FAILED"]
+expect-tail = "root: client ended status=65536"
+
+[[case]]
+name = "imagefs_serve_mutant_link_bearer"
+# The names of a hard link are not joined to the entry that carries the data,
+# so the earlier name is an empty file.
+like = "imagefs_serve"
+red-by = [
+  "SOS imagefsclient: the two names of a hard link are one file of one size",
+]
+
+[[case.mutate]]
+package = "drivers/imagefs"
+file = "src/newc.saw"
+old = "self.entries[j].id = i + n - 1"
+new = "self.entries[j].id = j"
+
+[[case]]
+name = "imagefs_serve_mutant_exec_unchecked"
+# An execute access of a file with no execute bit passes.
+like = "imagefs_serve"
+red-by = [
+  "SOS imagefsclient: access: execute is EACCES where there is no execute bit",
+]
+
+[[case.mutate]]
+package = "drivers/imagefs"
+file = "src/tree.saw"
+old = "if e.kind == FileKind.Regular && (e.mode & EXEC_BITS) == 0 {"
+new = "if false {"
+
+[[case]]
+name = "imagefs_serve_mutant_image_no_exec"
+# `Image` of a file with no execute bit is answered.
+like = "imagefs_serve"
+red-by = ["SOS imagefsclient: and on a file with no execute bit"]
+
+[[case.mutate]]
+package = "drivers/imagefs"
+file = "src/tree.saw"
+old = "if e.kind != FileKind.Regular || (e.mode & EXEC_BITS) == 0 { return NsErr.EACCES }"
+new = "if e.kind != FileKind.Regular { return NsErr.EACCES }"
+
+[[case]]
+name = "imagefs_serve_mutant_write_begin"
+# The core takes a write `Begin` on a description opened for reading, which is
+# not refused EBADF.
+like = "imagefs_serve"
+red-by = [
+  "SOS imagefsclient: a write Begin on a description opened for reading is EBADF",
+]
+
+[[case.mutate]]
+package = "drivers/nscore"
+file = "src/serve.saw"
+old = "if (write && not d.writable) || (not write && not d.readable) {"
+new = "if (not write && not d.readable) {"
+
+[[case]]
+name = "imagefs_serve_mutant_map_offset"
+# The process reads the archive one byte off, so the index is not the
+# archive's.
+like = "imagefs_serve"
+red-by = ["SOS imagefsclient: the file in the archive reads back"]
+
+[[case.mutate]]
+package = "drivers/svc-imagefs"
+file = "src/main.saw"
+old = "self.base + (at as UInt)"
+new = "self.base + (at as UInt) + 1"
+
+[[case]]
+name = "devfs_basic"
+# devfs (`drivers/svc-devfs`) mounted at `/dev` of `namespaced`, with a
+# test server standing for ttyd mounted on it at `/term` and the ns
+# client's `devfs` scenario: the devices, the `tty` and `console` aliases
+# forwarded to `/term/0` with the target path inline, `ENOTDIR` for a path
+# through a device, the listing and the refusals of a tree nothing can be
+# made in.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+expect-out = [
+  "{banner}",
+  "SOS nsclient: /dev/null is a device that reads end of file and takes every byte written",
+  "SOS nsclient: /dev/zero reads as many zero bytes as asked, as often as asked, and takes writes",
+  "SOS nsclient: /dev/urandom reads 64 bytes, and different ones the next time",
+  "SOS nsclient: /dev/tty and /dev/console reach the server mounted at /dev/term, which answers its /0",
+  "SOS nsclient: a Stat of an alias is a Stat of its target, and /dev/term is the mounted server's root",
+  "SOS nsclient: a path through a device or an alias is ENOTDIR",
+  "SOS nsclient: a name devfs does not have is ENOENT, and /dev is its root",
+  "SOS nsclient: a listing of /dev is its six names, from devfs's own root",
+  "SOS nsclient: a Lookup in /dev finds a device, and answers EXDEV for an alias and for the mount point",
+  "SOS nsclient: a device answers Begin EINVAL, Image EACCES and Ioctl ENOTTY",
+  "SOS nsclient: devfs makes, removes and renames nothing, and a directory opens for reading only",
+  "SOS nsclient: the namespace answers on",
+  "root: client ended status=65536",
+]
+expect-absent = ["FAILED"]
+expect-tail = "root: client ended status=65536"
+
+[case.image-file]
+riscv32 = "devfs_basic.toml"
+riscv32-flat = "devfs_basic_flat.toml"
+arm64 = "devfs_basic_arm64.toml"
+
+[[case]]
+name = "devfs_basic_mutant_notdir"
+# A path through a device is not told from one that names nothing, so
+# `/dev/null/x` answers `ENOENT`.
+like = "devfs_basic"
+red-by = ["SOS nsclient: a path through a device or an alias is ENOTDIR"]
+
+[[case.mutate]]
+package = "drivers/svc-devfs"
+file = "src/tree.saw"
+old = "return Walk(id: -1, through: true)"
+new = "return Walk(id: -1, through: false)"
+
+[[case]]
+name = "devfs_basic_mutant_alias_area"
+# An alias is forwarded with its target path not inline, so the far server
+# reads the alias's name from the client's area.
+like = "devfs_basic"
+red-by = [
+  "SOS nsclient: /dev/tty and /dev/console reach the server mounted at /dev/term, which answers its /0",
+]
+
+[[case.mutate]]
+package = "drivers/nscore"
+file = "src/serve.saw"
+old = "let rewritten = req.skipping(0).with_inline(&bytes, t.len)"
+new = "let rewritten = req.skipping(0)"
+
+[[case]]
+name = "devfs_basic_mutant_device_cut"
+# A device's read is cut at the size its tree reports, which is 0, so
+# `/dev/zero` reads nothing.
+like = "devfs_basic"
+red-by = [
+  "SOS nsclient: /dev/zero reads as many zero bytes as asked, as often as asked, and takes writes",
+]
+
+[[case.mutate]]
+package = "drivers/nscore"
+file = "src/serve.saw"
+old = "if d.kind != FileKind.CharDevice {"
+new = "if true {"
+
+[[case]]
+name = "devfs_basic_mutant_urandom"
+# `urandom` draws nothing, so a read of it is empty.
+like = "devfs_basic"
+red-by = [
+  "SOS nsclient: /dev/urandom reads 64 bytes, and different ones the next time",
+]
+
+[[case.mutate]]
+package = "drivers/svc-devfs"
+file = "src/tree.saw"
+old = '''
+        if id == N_URANDOM {
+            try draw_seeded'''
+new = '''
+        if id == N_URANDOM + 100 {
+            try draw_seeded'''
+
+[[case]]
+name = "tmpfs_basic"
+# tmpfs (`drivers/svc-tmpfs`) at `/tmp` of `namespaced`, and a client
+# (`tests/tmpfs-client`) that works files, names, transfers and images
+# through it. Every step is a call the server answers for what the client
+# did, and the client prints what each answered.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+expect-out = [
+  "{banner}",
+  "SOS tmpfsclient: a file made in /tmp reads back the 100 bytes written, and no more",
+  "SOS tmpfsclient: /tmp/a is tmpfs's and /a is not; /id is the root's",
+  "SOS tmpfsclient: mkdir, and again EEXIST",
+  "SOS tmpfsclient: readdir fills two areas as one buffer: an entry across their boundary",
+  "SOS tmpfsclient: Lookup on a directory opens a name in it, and ENOENT for one not there",
+  "SOS tmpfsclient: rename within /tmp, and the open description follows the file",
+  "SOS tmpfsclient: rename and link across mounts are EXDEV",
+  "SOS tmpfsclient: a hard link is a second name for the file",
+  "SOS tmpfsclient: both names are removed",
+  "SOS tmpfsclient: and the file, held open, is read and written on",
+  "SOS tmpfsclient: a file of 50 bytes",
+  "SOS tmpfsclient: an O_TRUNC open empties it",
+  "SOS tmpfsclient: an O_APPEND write lands at the end, wherever the other description wrote",
+  "SOS tmpfsclient: a write of 20000 bytes is a Begin and three pieces, and counts them all",
+  "SOS tmpfsclient: and reads back as one transfer, byte for byte",
+  "SOS tmpfsclient: 8 KiB moves in two areas each way",
+  "SOS tmpfsclient: an O_TRUNC open waits for the write of its file",
+  "SOS tmpfsclient: and opens when it ends, whatever its path says by then",
+  "SOS tmpfsclient: the file it named when it was sent is the one emptied",
+  "SOS tmpfsclient: and the one its path names now is read whole",
+  "SOS tmpfsclient: a program of 64 bytes",
+  "SOS tmpfsclient: Image of a mode-644 file is EACCES, through an open to execute",
+  "SOS tmpfsclient: chmod 755",
+  "SOS tmpfsclient: Image through a description not opened to execute is EACCES",
+  "SOS tmpfsclient: Image answers a Memory holding the program",
+  "SOS tmpfsclient: rewritten with its times put back, Image holds the new bytes",
+  "SOS tmpfsclient: Image while a write transfer runs is ETXTBSY",
+  "SOS tmpfsclient: and served again once it ends, with what it wrote",
+  "SOS tmpfsclient: statfs counts the blocks and the room left",
+  "SOS tmpfsclient: the root namespace still answers",
+  "root: client ended status=65536",
+]
+expect-absent = ["FAILED"]
+expect-tail = "root: client ended status=65536"
+
+[case.image-file]
+riscv32 = "tmpfs_basic.toml"
+riscv32-flat = "tmpfs_basic_flat.toml"
+arm64 = "tmpfs_basic_arm64.toml"
+
+[[case]]
+name = "tmpfs_basic_mutant_no_pool"
+# The process gives its port no pool, so `Image` has nowhere to build a
+# Memory.
+like = "tmpfs_basic"
+red-by = ["SOS tmpfsclient: Image answers a Memory holding the program"]
+
+[[case.mutate]]
+package = "drivers/svc-tmpfs"
+file = "src/main.saw"
+old = "    shell.port.set_pool(move pool)\n"
+new = ""
+
+[[case]]
+name = "tmpfs_basic_mutant_read_again"
+# An open that waited for its file's lock reads its path again, from memory
+# its client has written since.
+like = "tmpfs_basic"
+red-by = [
+  "SOS tmpfsclient: and opens when it ends, whatever its path says by then",
+]
+
+[[case.mutate]]
+package = "drivers/nscore"
+file = "src/serve.saw"
+old = "self.run_named(&var port, &var tree, &inc, &req, client, file)"
+new = "self.path_request(&var port, &var tree, &inc, &req)"
+
+[[case]]
+name = "tmpfs_basic_mutant_exec_open"
+# Every description is taken for one opened to execute, so `Image` through a
+# plain open is served.
+like = "tmpfs_basic"
+red-by = [
+  "SOS tmpfsclient: Image through a description not opened to execute is EACCES",
+]
+
+[[case.mutate]]
+package = "drivers/nscore"
+file = "src/descs.saw"
+old = "exec: (flags & O_EXEC) != 0,"
+new = "exec: true,"
+
+[[case]]
+name = "tmpfs_basic_mutant_stale_image"
+# A write leaves the file's generation alone, so the image kept for the old
+# bytes is served after a rewrite whose times were put back.
+like = "tmpfs_basic"
+red-by = [
+  "SOS tmpfsclient: rewritten with its times put back, Image holds the new bytes",
+]
+
+[[case.mutate]]
+package = "drivers/tmpfs"
+file = "src/tree.saw"
+old = '''
+        if at + done > self.inodes[i].size { self.inodes[i].size = at + done }
+        self.bump(id)
+'''
+new = "        if at + done > self.inodes[i].size { self.inodes[i].size = at + done }\n"
+
+[[case]]
+name = "hog_open"
+# `hog_open` and `hog_held`: a client (`tests/hog`) takes every description,
+# or every held request, that tmpfs gives one client, says how many that was,
+# and waits. The program beside it (`tests/hog-neighbour`) starts on that
+# word: it opens a file and moves more through it than one request carries,
+# and in `hog_held` has a read held behind the other's transfer. The other
+# then ends with all of it in hand, and the program can take exactly as much
+# itself, so every place came back. arm64 runs tmpfs with 512 descriptions and
+# 256 held requests, the riscv32 boards, whose kernel has no room for so many
+# connections, with what it declares. `_mutant_unshared` grants a place to
+# whoever asks, and `_mutant_forwarder` counts an open against `namespaced`,
+# which forwarded it, so all programs are one client.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+expect-absent = ["FAILED"]
+expect-tail = "root: neighbour ended status=65536"
+expect-out = [
+  "{banner}",
+  { arm64 = ["SOS hog: one client opens its share of the files and is told EMFILE: 128\n"], other = ["SOS hog: one client opens its share of the files and is told EMFILE: 5\n"] },
+  "SOS neighbour: a program beside it opens a file, writes 20480 bytes and reads them back",
+  "SOS hog: it ends with all of it in hand",
+  { arm64 = ["SOS neighbour: once that one has ended it can open as many: 128\n"], other = ["SOS neighbour: once that one has ended it can open as many: 5\n"] },
+]
+
+[case.image-file]
+riscv32 = "hog_open.toml"
+riscv32-flat = "hog_open_flat.toml"
+arm64 = "hog_open_arm64.toml"
+
+[[case]]
+name = "hog_open_mutant_unshared"
+like = "hog_open"
+arches = ["arm64"]
+red-by = ["SOS hog: FAILED: an open past its share answers: 23"]
+
+[[case.mutate]]
+package = "drivers/nscore"
+file = "src/share.saw"
+old = "held < promised || held < left - places / 2"
+new = "true"
+
+[[case]]
+name = "hog_open_mutant_forwarder"
+like = "hog_open"
+arches = ["arm64"]
+red-by = ["SOS neighbour: FAILED: its first file is refused: 24"]
+
+[[case.mutate]]
+package = "drivers/nscore"
+file = "src/serve.saw"
+old = "        next = next.for_client(client)\n"
+new = ""
+
+[[case]]
+name = "hog_held"
+arches = ["riscv32", "riscv32-flat", "arm64"]
+expect-absent = ["FAILED"]
+expect-tail = "root: neighbour ended status=65536"
+expect-out = [
+  "{banner}",
+  { arm64 = ["SOS hog: one client is held its share of the requests and is told ENOMEM: 64\n"], other = ["SOS hog: one client is held its share of the requests and is told ENOMEM: 10\n"] },
+  "SOS neighbour: a program beside it opens a file, writes 20480 bytes and reads them back",
+  "SOS neighbour: and its read of the locked file is held, not refused",
+  "SOS hog: it ends with all of it in hand",
+  "SOS neighbour: it is answered when the client that locked the file ends",
+  { arm64 = ["SOS neighbour: once that one has ended it is held as many: 64\n"], other = ["SOS neighbour: once that one has ended it is held as many: 10\n"] },
+]
+
+[case.image-file]
+riscv32 = "hog_held.toml"
+riscv32-flat = "hog_held_flat.toml"
+arm64 = "hog_held_arm64.toml"
+
+[[case]]
+name = "hog_held_mutant_unshared"
+like = "hog_held"
+arches = ["arm64"]
+red-by = ["SOS hog: FAILED: it is held: 256"]
+
+[[case.mutate]]
+package = "drivers/nscore"
+file = "src/share.saw"
+old = "held < promised || held < left - places / 2"
+new = "true"

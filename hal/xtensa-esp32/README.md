@@ -29,7 +29,7 @@ ABI.md             boot, flash, memory, console, interrupts, timer
 ## Running
 
 ```
-make sos-smoke-esp32                       # E32_SMOKE
+make sos-smoke-esp32                       # every case tests/cases/ has for it
 python3 tools/sos_runner.py --board esp32 --case boot,timer_tick
 ```
 

@@ -1,0 +1,897 @@
+# The pool's own cases: its two ops read against each other, its free list
+# against a model of first fit, the free-list nodes a pool gives back, its
+# refusals and the rights it hands down (with a child that does one thing to
+# the pool it is given), what holds it, and the typed rows it comes from.
+#
+# A pool's two ends: cuts from its back and its front, where they land, how
+# the back reuses what comes home, where the two meet, the rights each cut is
+# minted with, a row trimmed to whole grains, and a `from` word past the last.
+#
+# Growing in place: an allocation extended over its pool's next bytes and its
+# row grown over them, the room `map` keeps above a row, and what each
+# refuses.
+#
+# `pool_dirty`: a pattern word loaded into the riscv32 virt machine's RAM
+# before the kernel runs, at the first byte of the pool window's first two
+# pages, at the first byte of its last two pages and at its last word
+# (`pool_base` 0x80280000, `pool_len` 0x40000).
+#
+# An allocation or a window carries the rights of the handle it came
+# through: a narrowed pool or parent never yields a wider one.
+format = 1
+
+[[case]]
+name = "pool_allocate"
+# Memory, IoMemory, Mapping.
+#
+# A mapping is an installed grant row, and proving that takes derivation
+# (two verbs, because the kinds differ), installation, revocation, and
+# installation across a process boundary.
+#
+# A protection case asserts that an address a process was not granted faults
+# (`root_server_oversteps`, `process_isolation`). These assert the other
+# direction: an address that would have faulted is memory, because somebody
+# installed a row. Together they make a protection domain data rather than a
+# property of an image.
+#
+# Those that end in a fault do their positive work first, `irq_early_ack`'s
+# shape: a `BadArg` fault ends the process, so a second probe would never run.
+#
+# Allocation, and the arithmetic made observable. An allocation has
+# no bounds reader, so "the pool advanced" is proven by using two
+# allocations: 0xaa into the first, 0xbb into the second, and the
+# first still 0xaa.
+root-pkg = "tests/pool-allocate"
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS poolalloc: a=170 b=187 a-again=170",
+  # Twenty allocate-and-drop rounds, past `MAX_MEMORIES`,
+  # complete with nothing refused: free-on-last-reference
+  # returns a dropped allocation's slot, so the Memory slab
+  # never runs out here.
+  "SOS poolalloc: rounds=20 refused=0",
+  "SOS poolalloc: asking for more than is left",
+  # A length no free range of the pool can serve is a
+  # status, `NoMemory`, and the program carries on.
+  "SOS poolalloc: refused: this pool has no free range that long",
+]
+
+[[case]]
+name = "pool_ops"
+# A pool's two ops read against each other (spec §2.5): what
+# `available` reports is what `allocate` serves. A fresh pool reports
+# its whole length twice and the grain's one bit as its set; the set's
+# lowest bit as the granularity answers what zero does. Four pages
+# allocated take four pages off both numbers, and an allocation's
+# rights are the pool's word (81411) less `Extend` and `Allocate`
+# (13827) under root's unrestricted ceiling. More than the pool holds
+# is `NoMemory` and changes nothing the next report sees. With the
+# frontier spent and the first and third page home, two pages are free
+# in two ranges: one unit past `largest` and the two pages in one piece
+# are `NoMemory`, exactly `largest` is served. Releasing the page
+# between them coalesces the three, releasing the rest folds the pool
+# whole with the same set, and a donated page stays out for good.
+root-pkg = "tests/pool-ops"
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS poolops: fresh total={pool_bytes} largest={pool_bytes} set={grain}",
+  "SOS poolops: the lowest set bit as the granularity: same=1",
+  "SOS poolops: four allocations: total fell by 16384 largest fell by 16384",
+  "SOS poolops: rights pool=81411 allocation=13827",
+  "SOS poolops: more than the pool holds: this pool has no free range that long unchanged=1",
+  "SOS poolops: fragmented total=8192 largest=4096",
+  "SOS poolops: one unit past largest: this pool has no free range that long",
+  "SOS poolops: the total in one piece: this pool has no free range that long unchanged=1",
+  "SOS poolops: exactly largest: ok",
+  "SOS poolops: coalesced total=12288 largest=12288",
+  "SOS poolops: all home: total={pool_bytes} set={grain}",
+  "SOS poolops: a donated allocation stays out: 4096",
+  "SOS poolops: done",
+]
+
+[[case]]
+name = "pool_first_fit"
+# The free list against a model of first fit (spec §2.5, §5.9), in
+# pages counted from the pool's base. Root labels every page with its
+# own number, lays out holes of one, two, three and four pages with a
+# page between each two and a cap spending the rest, and releases the
+# holes. Each allocation then lands where the model says (`at`, read
+# from the label its mapping sees), `available` agrees after each
+# allocation and release, and `intact=1` says every live allocation
+# still holds its own marks, so none shares a byte with another. The
+# remainder of a range longer than the ask is served next at the page
+# after the allocation, and a release beside it joins it again. The
+# releases reach a new node at the head and between two nodes, a range
+# joining the one above, the one below and both, and the fold into
+# the frontier with a node before it and with none. Then one page
+# between two live ones is released and allocated again forty times,
+# past `MAX_FREE_RANGES`, served every time. Then forty rounds of a
+# page released between two free pages, joining them with a third
+# range after them on the list, and the joined range cut again: the
+# third range stays listed and no node is lost. A page and a grain is
+# `NoMemory` while every free range is a page and the frontier is
+# spent, and comes off the frontier once it is back. Last, the whole
+# pool, its ledger back to nothing, is accepted as a donation.
+root-pkg = "tests/pool-first-fit"
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS firstfit: whole pool, then home: whole=1",
+  "SOS firstfit: four holes: free=10 largest=4 pages",
+  "SOS firstfit: five pages: this pool has no free range that long",
+  "SOS firstfit: two pages, an exact fit between two ranges: at 2 free=8 largest=4 intact=1",
+  "SOS firstfit: two pages from a range of three: at 5 free=6 largest=4 intact=1",
+  "SOS firstfit: one page, an exact fit at the head: at 0 free=5 largest=4 intact=1",
+  "SOS firstfit: one page, what the range of three kept: at 7 free=4 largest=4 intact=1",
+  "SOS firstfit: one page from a range of four: at 9 free=3 largest=3 intact=1",
+  "SOS firstfit: released, it joins what its range kept: free=4 largest=4 pages",
+  "SOS firstfit: a page released at the head: free=5 largest=4 pages",
+  "SOS firstfit: a page released between two ranges: free=6 largest=4 pages",
+  "SOS firstfit: two pages released below a range they touch: free=8 largest=4 pages",
+  "SOS firstfit: a page released between two ranges it touches: free=9 largest=8 pages",
+  "SOS firstfit: two pages released between two ranges: free=11 largest=8 pages",
+  "SOS firstfit: a page released between two ranges, three into one: free=12 largest=11 pages",
+  "SOS firstfit: cap released, the range folds: out=1 short=2 pages",
+  "SOS firstfit: the last page released: whole=1",
+  "SOS firstfit: forty exact fits of one page: served=40 last at 1.",
+  "SOS firstfit: home again: whole=1",
+  "SOS firstfit: three into one: rounds=40 free=3 largest=1 pages",
+  "SOS firstfit: a page and a grain, nothing that long: this pool has no free range that long",
+  "SOS firstfit: a page and a grain, the frontier back: at 7.",
+  "SOS firstfit: merged and home: whole=1",
+  "SOS firstfit: the whole pool donated: accepted",
+  "SOS firstfit: done",
+]
+
+[[case]]
+name = "pool_faults"
+# What a pool refuses, and how (spec §2.5, §2.7, §3). Root launches
+# `child-pool-leg` once per role with a pool sibling, narrowed by the
+# give's keep mask where the role needs it, and one allocation, and
+# prints the §8 word the child ends with: `Faulted` (2) in the high
+# half and the reason in the low, or `Exited` with 7 for a role that
+# ran to its end. No `Allocate` right refuses both ops
+# (`AccessDenied`); zero bytes, a length off the grain, a
+# granularity that is a bit the set lacks, and a record short of the
+# published size are `BadArg`; a record in read-only data is
+# `BadBuffer`; a pool where `process_create` wants
+# an allocation is `BadHandle`, and attached to a Waiter `NotWaitable`.
+# An allocation through a pool without `MapExecute` cannot be mapped
+# executable, and one through a pool without `Transfer` cannot be
+# given; the same give through a whole pool passes that test and is
+# refused for a different reason (`BadState`: a running process takes
+# no give). Then the roles that run to their end: `INFO_OP` names a
+# pool 15 and an allocation 8; a child's narrowed `Memory` ceiling caps
+# what it allocates (8707) under a pool word of 81411; a child takes
+# all the pool holds and is refused one unit more; a child at its
+# `Memory` quota is answered `QuotaExceeded` before the pool is asked;
+# and a child at its handle budget with the Memory slab full (root
+# fills it with staged pages) is answered `NoResource`, the slab asked
+# before the mint. A granularity of the grain with bit 0 set is
+# `BadArg` at both ops: one of its bits is in the set, and it is not
+# one bit. Last, two donations a child is given the only handle for:
+# root's pool with a page of it out here, and the allocation the
+# child runs in, which its own rows grant. Both are `BadState`, and
+# root's page then goes home to the pool the donation did not take.
+# Each child's destination is allocated from a pool that is the
+# child's destination row.
+root-pkg = "tests/pool-faults"
+children = ["tests/child-pool-leg"]
+pool-destinations = [0]
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS poolfaults: allocate without Allocate: status=131075",
+  "SOS poolfaults: available without Allocate: status=131075",
+  "SOS poolfaults: allocate of zero bytes: status=131081",
+  "SOS poolfaults: allocate off the grain: status=131081",
+  "SOS poolfaults: allocate at another granularity: status=131081",
+  "SOS poolfaults: available at another granularity: status=131081",
+  "SOS poolfaults: allocate at the grain with bit 0 set: status=131081",
+  "SOS poolfaults: available at the grain with bit 0 set: status=131081",
+  "SOS poolfaults: available with a short record: status=131081",
+  "SOS poolfaults: available into read-only data: status=131083",
+  "SOS poolfaults: a pool as an image: status=131073",
+  "SOS poolfaults: a pool as a destination: status=131073",
+  "SOS poolfaults: a pool attached to a Waiter: status=131080",
+  "SOS poolfaults: execute, through a pool without MapExecute: status=131075",
+  "SOS poolfaults: give, through a pool without Transfer: status=131075",
+  "SOS poolfaults: give, through a whole pool: status=131077",
+  "SOS poolleg: kinds pool=15 given=8 own=8",
+  "SOS poolfaults: kinds: status=65543",
+  "SOS poolleg: capped rights pool=81411 allocation=8707",
+  "SOS poolfaults: a capped allocation: status=65543",
+  "SOS poolleg: all it holds: ok; one unit more: this pool has no free range that long",
+  "SOS poolfaults: a budget: status=65543",
+  "SOS poolleg: at its quota, more than the pool holds: this process is at its quota",
+  "SOS poolfaults: a quota: status=65543",
+  "SOS poolleg: at its handle budget (this process is at its quota), the slab full: no room for what was asked",
+  "SOS poolfaults: the slab full: status=65543",
+  "SOS poolfaults: donate a pool with an allocation out: status=131077",
+  "SOS poolfaults: the allocation went home to the pool",
+  "SOS poolfaults: donate the allocation it runs in: status=131077",
+  "SOS poolfaults: done",
+]
+
+[[case]]
+name = "pool_lifetime"
+# What holds a pool (spec §2.5, §2.10), read as room in the Memory
+# slab. The child's image blob is typed as a second pool and the child
+# never runs. Root keeps a page allocated out of the blob pool and
+# fills the slab with pages out of the RAM pool, staged in messages on
+# a connection nobody takes from, until an allocation is
+# `NoResource`; while the slab is full more than the pool holds is
+# still `NoMemory`, because the pool is asked first. Releasing the
+# blob pool's only handle frees nothing while its page is out (room
+# grew by 0); releasing the page frees the page's slot and the pool's
+# (room grew by 2).
+root-pkg = "tests/pool-lifetime"
+children = ["tests/child-bye"]
+pool-blobs = [0]
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS poollife: the slab filled: no room for what was asked",
+  "SOS poollife: full, and too much: this pool has no free range that long",
+  "SOS poollife: no handle, a page out: room grew by 0",
+  "SOS poollife: the page home: room grew by 2",
+  "SOS poollife: done",
+]
+
+[[case]]
+name = "pool_lifetime_mutant_blob_read_only"
+# A written blob in the read-only images section stops the kernel:
+# `pool_lifetime` types its child's blob as a pool, so the blob lies
+# in the writable part after `.images`, and a linear map that holds
+# that part read-only too takes a data abort at the first write.
+like = "pool_lifetime"
+arches = ["arm64"]
+red-by = [
+  "missing expected output 'SOS poollife: the slab filled: no room for what was asked'",
+]
+
+[[case.mutate]]
+module = "hal"
+file = "lib.saw"
+old = '''
+    let end = images_end()
+    if first >= end {'''
+new = '''
+    let end = align_up(childimg_end(), PAGE_SIZE)
+    if first >= end {'''
+
+[[case]]
+name = "pool_freed"
+# A pool with nothing out is held by what names it (spec §2.5,
+# §2.10), read as room in the Memory slab as `pool_lifetime` reads it.
+# The child's image blob is typed as a second pool and never
+# allocated from. Its only handle moved into a message nobody takes
+# holds its slot (room grew by 0); closing that connection releases
+# the message's handle, the last name, and the pool frees (room grew
+# by 1).
+root-pkg = "tests/pool-freed"
+children = ["tests/child-bye"]
+pool-blobs = [0]
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS poolfreed: held only by a staged message: room grew by 0",
+  "SOS poolfreed: nothing names it, nothing out: room grew by 1",
+  "SOS poolfreed: done",
+]
+
+[[case]]
+name = "pool_nodes_home"
+# A pool's free-list nodes come back to their slab when the pool goes
+# (spec §2.8, §5.9), read as the node slab's room: how many holes the
+# RAM pool's free list takes before a release is dropped for want of a
+# node. The child's image blob and its destination are typed as pools
+# and the child never runs. Each of the two is left with nothing out
+# and two ranges on its list, the slab one node short of full
+# (`nodes free=1`); the blob pool's last handle is then released and
+# the destination pool donated, and each time the slab has two nodes
+# free. The room for the two is made by exact fits off the RAM pool's
+# list, so the case holds those too: an exact fit gives its node
+# back.
+#
+# A range needs a node only when it touches neither a free neighbour
+# nor the frontier (§5.9). Before the count, two units off the
+# frontier released lower first leave the longest run as it was: the
+# upper joins the frontier and the lower, listed, follows it. With the
+# slab full after the count, a range off the frontier released joins
+# it without a node, and a range cut from a listed hole's front and
+# released joins what is left of the hole: `available`'s total loses
+# nothing either time.
+#
+# riscv32 only, for `slab_donate_free_nodes`' reason: filling the node
+# slab takes as many holes as it has nodes, each cut longer than the
+# last so first fit cannot serve it from a hole already made, and at
+# the other profile's grain, a page, they would not fit in the pool.
+arches = ["riscv32", "riscv32-flat"]
+root-pkg = "tests/pool-nodes"
+children = ["tests/child-bye"]
+pool-blobs = [0]
+pool-destinations = [0]
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS poolnodes: two ranges off the frontier released, the lower first: largest back",
+  "SOS poolnodes: the node slab filled",
+  "SOS poolnodes: with the node slab full, a range off the frontier released: lost=0 bytes",
+  "SOS poolnodes: with the node slab full, a range below a listed one released: lost=0 bytes",
+  "SOS poolnodes: the blob pool, nothing out, two ranges listed: lost=2 units",
+  "SOS poolnodes: while the blob pool has them: nodes free=1.",
+  "SOS poolnodes: the blob pool released: nodes free=2.",
+  "SOS poolnodes: the destination pool, nothing out, two ranges listed: lost=2 units",
+  "SOS poolnodes: while the destination pool has them: nodes free=1.",
+  "SOS poolnodes: the destination pool donated: nodes free=2.",
+  "SOS poolnodes: done",
+]
+
+[[case]]
+name = "pool_boot"
+# The region table's rows are typed (spec §12). Root drains the
+# child's image blob (0), its destination (0) and the RAM pool (13),
+# and a pool's record answers no allocation. An allocation reads
+# zero, so root copies the blob's image into an allocation of the
+# pool and runs the child from that, which exits with its own code
+# (`Exited` and 5).
+root-pkg = "tests/pool-boot"
+children = ["tests/child-bye"]
+page-blobs = [0]
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS poolboot: row kinds 0 0 13",
+  "SOS poolboot: the pool row taken as an allocation: none=1",
+  "SOS bye: exiting",
+  "SOS poolboot: run from a pool allocation: status=65541",
+  "SOS poolboot: done",
+]
+
+[[case]]
+name = "pool_off_grain"
+# A pool row the build wrote off the protection grain (spec §2.5):
+# `pool-skew` moves its base one byte up and keeps its top. The kernel
+# starts the pool at the next grain boundary, so a fresh report is the
+# usual pool less one grain, and the first page allocated is on the
+# grain: `map` takes it, which it refuses for a base off the grain.
+root-pkg = "tests/pool-skew"
+pool = true
+pool-skew = 1
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS poolskew: total={pool_less_grain} largest={pool_less_grain}",
+  "SOS poolskew: the first page mapped and written: 90",
+  "SOS poolskew: the rest in one piece: ok",
+  "SOS poolskew: done",
+]
+
+[[case]]
+name = "pool_off_grain_top"
+# A pool row off the grain at both ends (spec §2.5): `pool-skew` moves
+# its base one byte up and `pool-short-top` brings its top one byte
+# down. The kernel starts the pool at the next grain boundary and
+# serves only whole grains below the top, so a fresh report is the
+# usual pool less two grains, the first page maps, and what is left
+# after it is served in one allocation of exactly `largest`.
+root-pkg = "tests/pool-skew"
+pool = true
+pool-skew = 1
+pool-short-top = 1
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS poolskew: total={pool_less_two_grains} largest={pool_less_two_grains}",
+  "SOS poolskew: the first page mapped and written: 90",
+  "SOS poolskew: the rest in one piece: ok",
+  "SOS poolskew: done",
+]
+
+[[case]]
+name = "pool_back"
+# A pool has two ends (spec §2.5). A page from the back and a page
+# from the front of a fresh pool leave the middle as one run, two
+# pages shorter. Mapped and written, each holds its own byte; where a
+# mapping's address is its memory's own, the front page is at the
+# pool's base and the back page one page below its top
+# (`{place_read}`). Released, both fold back into the frontier, from
+# below and from above, and the pool reads whole.
+root-pkg = "tests/pool-back"
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS poolback: fresh total={pool_bytes} largest={pool_bytes}",
+  "SOS poolback: both ends cut: total fell by 8192 largest fell by 8192",
+  "SOS poolback: each page holds its own pattern: yes",
+  "SOS poolback: front at the pool's base, back at its top: {place_read}",
+  "SOS poolback: all home: total={pool_bytes} largest={pool_bytes}",
+  "SOS poolback: done",
+]
+
+[[case]]
+name = "pool_back_reuse"
+# A cut from the back is the last fit (spec §2.5). With the frontier
+# spent, two holes lie above it, the higher one page long and the
+# lower two; a page from the back takes the higher one, so the
+# two-page hole stays whole (`largest` 8192, where the first fit
+# would leave 4096), and where a mapping's address is its memory's
+# own it reads the higher hole's address (`{place_read}`). Then
+# everything returns, joining the frontier from above as well as
+# from below, and the pool reads whole in one run.
+root-pkg = "tests/pool-back-reuse"
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS poolreuse: back four, front the rest: total=0",
+  "SOS poolreuse: two holes: total=12288 largest=8192",
+  "SOS poolreuse: a page from the back: total=8192 largest=8192",
+  "SOS poolreuse: in the highest hole: {place_read}",
+  "SOS poolreuse: all home: total={pool_bytes} largest={pool_bytes}",
+  "SOS poolreuse: done",
+]
+
+[[case]]
+name = "pool_meet"
+# The front and the back meet in the frontier (spec §2.5). With the
+# frontier spent and one hole freed below it, a page from the front
+# is `NoMemory` although the hole holds one, a page from anywhere is
+# served from the hole, and a page from the back is then `NoMemory`:
+# no range holds it. Everything released, the pool reads whole.
+root-pkg = "tests/pool-meet"
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS poolmeet: met: total=0",
+  "SOS poolmeet: a hole at the front: total=4096 largest=4096",
+  "SOS poolmeet: a page from the front: this pool has no free range that long",
+  "SOS poolmeet: a page from anywhere: ok",
+  "SOS poolmeet: a page from the back: this pool has no free range that long",
+  "SOS poolmeet: all home: total={pool_bytes} largest={pool_bytes}",
+  "SOS poolmeet: done",
+]
+
+[[case]]
+name = "pool_cut_rights"
+# Each cut's own mint mask (spec §2.5), under root's unrestricted
+# `Memory` ceiling. A cut from the front carries the pool handle's
+# `Map` (512), `MapWrite` (8192), `MapExecute` (1024) and `Extend`
+# (2048) and never `Transfer` or `Mint`: 11776 through the whole pool,
+# 10752 through a sibling without `MapExecute`, 8704 through one
+# without `Extend` or `MapExecute`. A cut from anywhere or from the
+# back never carries `Extend`: 13827 through the whole pool, 8707
+# through the narrowest sibling.
+root-pkg = "tests/pool-cut-rights"
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS cutrights: whole pool: front=11776 any=13827 back=13827",
+  "SOS cutrights: no MapExecute: front=10752",
+  "SOS cutrights: no Extend: front=8704 any=8707 back=8707",
+  "SOS cutrights: done",
+]
+
+[[case]]
+name = "pool_odd_len"
+# A boot pool is trimmed to whole grains (spec §2.5). The pool row is
+# a page and two bytes long from a base on the grain (`pool-bytes`),
+# so the pool is one page, and a page from its back is the pool's
+# first bytes: it maps, and where a mapping's address is its
+# memory's own it reads the pool's base (`{place_read}`). Untrimmed,
+# the cut would begin two bytes past the base, off the grain, and its
+# `map` would fault on every profile.
+root-pkg = "tests/pool-odd-len"
+pool = true
+pool-bytes = 4098
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS poolodd: total=4096 largest=4096",
+  "SOS poolodd: a page from the back, mapped: taken",
+  "SOS poolodd: at the pool's base: {place_read}",
+  "SOS poolodd: done",
+]
+
+[[case]]
+name = "pool_from_bad"
+# `Allocate`'s `from` word (spec §2.5): word 2, `Back`, is served.
+# `Any` cuts then spend the pool until a page is `NoMemory`, and word
+# 3, past the last `AllocateFrom`, asked of the spent pool, is the
+# `BadArg` fault, which ends root: the word is judged before the
+# pool's room.
+root-pkg = "tests/pool-from-bad"
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS poolfrom: from 2: taken",
+  "SOS poolfrom: spent from anywhere: this pool has no free range that long",
+  "SOS poolfrom: from 3",
+  "SOS: process fault: argument outside its domain process={zero}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "memory_extend"
+# An allocation and its row grown in place (spec §2.5). A page from
+# the front of a fresh pool, mapped with three pages of room, is
+# extended and its row grown by a page three times; each time the
+# new last byte is written and read back, the first byte keeps its
+# own, the row's address does not move, and root's `Mapping` and
+# `Memory` rows read one more than before the allocation. Four pages
+# are then out of the pool. Unmapped and released, the grown range
+# comes home whole: the extensions were on the pool's loan ledger
+# and no growth counted the row twice.
+root-pkg = "tests/memory-extend"
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS memextend: fresh total={pool_bytes} largest={pool_bytes}",
+  "SOS memextend: mapped: rows mapping +1 memory +1",
+  "SOS memextend: growth 1: last=yes first=yes same base=yes",
+  "SOS memextend: growth 1: rows mapping +1 memory +1",
+  "SOS memextend: growth 2: last=yes first=yes same base=yes",
+  "SOS memextend: growth 2: rows mapping +1 memory +1",
+  "SOS memextend: growth 3: last=yes first=yes same base=yes",
+  "SOS memextend: growth 3: rows mapping +1 memory +1",
+  "SOS memextend: grown: total fell by 16384 largest fell by 16384",
+  "SOS memextend: all home: total={pool_bytes} largest={pool_bytes}",
+  "SOS memextend: done",
+]
+
+[[case]]
+name = "memory_extend_met"
+# An extension takes the front of its pool's frontier and nothing
+# else (spec §2.5). With the rest of a fresh pool cut from its back
+# after a page from its front, the front page's extension is
+# `NoMemory`; with the back's allocation home, one longer than the
+# frontier still is, and a page is served. With a page freed after
+# it below the frontier, its extension is `NoMemory` again: the bytes
+# after it are a free range, not the frontier's front. Released, the
+# pool reads whole.
+root-pkg = "tests/memory-extend-met"
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS extendmet: the back at the front's end: this pool has no free range that long",
+  "SOS extendmet: the back home: total={pool_less_page}",
+  "SOS extendmet: more than the frontier: this pool has no free range that long",
+  "SOS extendmet: a page: ok",
+  "SOS extendmet: a free range after it: this pool has no free range that long",
+  "SOS extendmet: all home: total={pool_bytes} largest={pool_bytes}",
+  "SOS extendmet: done",
+]
+
+[[case]]
+name = "memory_extend_two"
+# Two pages from the front of a fresh pool (spec §2.5): the first's
+# extension would take the second's bytes and is `NoMemory`, though
+# the frontier holds a page; the second's is served.
+root-pkg = "tests/memory-extend-two"
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS extendtwo: the first: this pool has no free range that long",
+  "SOS extendtwo: the second: ok",
+  "SOS extendtwo: all home: total={pool_bytes} largest={pool_bytes}",
+  "SOS extendtwo: done",
+]
+
+[[case]]
+name = "pool_allocate_flags"
+# `Allocate`'s third word (spec §2.5): the contiguous flag beside each
+# `AllocateFrom` is served and recorded (a page from anywhere or the
+# back pins; one from the front is minted without `Physical`), and
+# bit 9, which no `AllocateFlag` names, is the `BadArg` fault.
+root-pkg = "tests/pool-allocate-flags"
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS allocflags: from anywhere, contiguous: ok, pinned: ok",
+  "SOS allocflags: from the front, contiguous: ok, carries Physical: no",
+  "SOS allocflags: from the back, contiguous: ok, pinned: ok",
+  "SOS allocflags: bit 9, which no flag names",
+  "SOS: process fault: argument outside its domain process={zero}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "pool_available_pinned"
+# A pool's pinned and quarantined bytes (spec §2.5): Pin raises
+# `pinned` and Unpin lowers it while `quarantined` stays zero under a
+# handle, and a pinned page whose only handle is released reads in
+# both.
+root-pkg = "tests/pool-available-pinned"
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS poolpin: fresh: pinned 0 quarantined 0",
+  "SOS poolpin: one page pinned: pinned 4096 quarantined 0",
+  "SOS poolpin: two pages pinned: pinned 8192 quarantined 0",
+  "SOS poolpin: the first unpinned: pinned 4096 quarantined 0",
+  "SOS poolpin: the second unpinned: pinned 0 quarantined 0",
+  "SOS poolpin: a pinned page, its handle released: pinned 4096 quarantined 4096",
+  "SOS poolpin: done",
+]
+
+[[case]]
+name = "pool_physical_capped"
+# `Physical` on an allocation is capped as every bit of one is (spec
+# §2.5, §2.7): a pool sibling without it allocates pages without it,
+# and so does the whole pool under a `Memory` ceiling without it,
+# whose page's pin is the `AccessDenied` fault. That page is made
+# without the contiguous flag, so the right is asked before its shape
+# (`NoResource`).
+root-pkg = "tests/pool-physical-capped"
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS physcap: through a pool sibling without Physical: carries Physical=no",
+  "SOS physcap: through the whole pool: carries Physical=yes",
+  "SOS physcap: under a Memory ceiling without Physical: carries Physical=no",
+  "SOS physcap: its pin",
+  "SOS: process fault: access denied process={zero}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "pool_zeroed"
+# An allocation's bytes read zero when it is made (spec §2.5). Two
+# pages of a fresh pool are filled with a pattern and released, and
+# the pool's next two-page allocation, which takes the same range,
+# reads zero in every byte; so does the page an `Extend` adds to an
+# allocation over a range the pattern was laid on again.
+root-pkg = "tests/pool-zeroed"
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS poolzero: allocated over a pattern: nonzero bytes 0",
+  "SOS poolzero: back allocated over a pattern: nonzero bytes 0",
+  "SOS poolzero: extended over a pattern: nonzero bytes 0",
+  "SOS poolzero: done",
+]
+
+[[case]]
+name = "pool_zeroed_mutant_allocate"
+# `pool_zeroed` with the zeroing of an `Allocate` taken out: the
+# allocation finds the pattern.
+root-pkg = "tests/pool-zeroed"
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS poolzero: allocated over a pattern: nonzero bytes 0",
+  "SOS poolzero: back allocated over a pattern: nonzero bytes 0",
+  "SOS poolzero: extended over a pattern: nonzero bytes 0",
+  "SOS poolzero: done",
+]
+red-by = ["SOS poolzero: allocated over a pattern: nonzero bytes 0"]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "            zero_allocation(base, len)\n"
+new = ""
+
+[[case]]
+name = "pool_zeroed_mutant_extend"
+# `pool_zeroed` with the zeroing of an `Extend` taken out: the
+# extension finds the pattern.
+root-pkg = "tests/pool-zeroed"
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS poolzero: allocated over a pattern: nonzero bytes 0",
+  "SOS poolzero: back allocated over a pattern: nonzero bytes 0",
+  "SOS poolzero: extended over a pattern: nonzero bytes 0",
+  "SOS poolzero: done",
+]
+red-by = ["SOS poolzero: extended over a pattern: nonzero bytes 0"]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "            zero_allocation(end, len)\n"
+new = ""
+
+[[case]]
+name = "pool_dirty"
+# A pool's bytes no allocation ever held read zero when allocated:
+# RAM a reset kept holds the last boot's data. The emulator loads a
+# pattern word at the start of the pool's first two pages and the
+# last of its last two before the kernel runs, and a back allocation
+# of two pages and a front page extended by a second, over them,
+# read zero in every byte.
+arches = ["riscv32", "riscv32-flat"]
+root-pkg = "tests/pool-dirty"
+pool = true
+qemu-args = [
+  "-device",
+  "loader,addr=0x80280000,data=0xa5a5a5a5a5a5a5a5,data-len=8",
+  "-device",
+  "loader,addr=0x80281000,data=0xa5a5a5a5a5a5a5a5,data-len=8",
+  "-device",
+  "loader,addr=0x802be000,data=0xa5a5a5a5a5a5a5a5,data-len=8",
+  "-device",
+  "loader,addr=0x802bfff8,data=0xa5a5a5a5a5a5a5a5,data-len=8",
+]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS pooldirty: back cut over loaded bytes: nonzero bytes 0",
+  "SOS pooldirty: extended over loaded bytes: nonzero bytes 0",
+  "SOS pooldirty: done",
+]
+
+[[case]]
+name = "pool_dirty_mutant_allocate"
+# `pool_dirty` with the clear of an `Allocate` taken out.
+arches = ["riscv32", "riscv32-flat"]
+root-pkg = "tests/pool-dirty"
+pool = true
+qemu-args = [
+  "-device",
+  "loader,addr=0x80280000,data=0xa5a5a5a5a5a5a5a5,data-len=8",
+  "-device",
+  "loader,addr=0x80281000,data=0xa5a5a5a5a5a5a5a5,data-len=8",
+  "-device",
+  "loader,addr=0x802be000,data=0xa5a5a5a5a5a5a5a5,data-len=8",
+  "-device",
+  "loader,addr=0x802bfff8,data=0xa5a5a5a5a5a5a5a5,data-len=8",
+]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS pooldirty: back cut over loaded bytes: nonzero bytes 0",
+  "SOS pooldirty: extended over loaded bytes: nonzero bytes 0",
+  "SOS pooldirty: done",
+]
+red-by = ["SOS pooldirty: back cut over loaded bytes: nonzero bytes 0"]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "            zero_allocation(base, len)\n"
+new = ""
+
+[[case]]
+name = "pool_dirty_mutant_extend"
+# `pool_dirty` with the clear of an `Extend` taken out.
+arches = ["riscv32", "riscv32-flat"]
+root-pkg = "tests/pool-dirty"
+pool = true
+qemu-args = [
+  "-device",
+  "loader,addr=0x80280000,data=0xa5a5a5a5a5a5a5a5,data-len=8",
+  "-device",
+  "loader,addr=0x80281000,data=0xa5a5a5a5a5a5a5a5,data-len=8",
+  "-device",
+  "loader,addr=0x802be000,data=0xa5a5a5a5a5a5a5a5,data-len=8",
+  "-device",
+  "loader,addr=0x802bfff8,data=0xa5a5a5a5a5a5a5a5,data-len=8",
+]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS pooldirty: back cut over loaded bytes: nonzero bytes 0",
+  "SOS pooldirty: extended over loaded bytes: nonzero bytes 0",
+  "SOS pooldirty: done",
+]
+red-by = ["SOS pooldirty: extended over loaded bytes: nonzero bytes 0"]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "            zero_allocation(end, len)\n"
+new = ""
+
+[[case]]
+name = "pool_keeps_rights"
+# An allocation carries the bits of the pool handle it came through.
+# A pool sibling keeps `Allocate` and `Map` and drops `MapExecute`; an
+# allocation through it maps read-write (the control) and is refused
+# execute.
+root-pkg = "tests/pool-keeps-rights"
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS poolkeep: minted a pool sibling without MapExecute",
+  "SOS poolkeep: its allocation maps read-write",
+  "SOS poolkeep: asking for execute through the allocation",
+  "SOS: process fault: access denied",
+  "SOS: process teardown",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "pool_keeps_rights_twice"
+# The narrowing survives a second mint: a sibling of the narrowed
+# pool sibling, minted with a keep mask of every bit, still allocates
+# memory that is refused execute.
+root-pkg = "tests/pool-keeps-rights-twice"
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS pooltwice: minted a pool sibling without MapExecute",
+  "SOS pooltwice: a sibling of that, asking for every bit",
+  "SOS pooltwice: its allocation maps read-write",
+  "SOS pooltwice: asking for execute through it",
+  "SOS: process fault: access denied",
+  "SOS: process teardown",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "memory_recycle"
+# The real allocator: spent bytes come back.
+#
+# `mapping_slot_free` proves the second zero from the region's side (its slot
+# survives a handle drop while a row counts against it, and the range returns
+# at the last unmap). This case proves the pool itself.
+#
+# The cases from here on are appended rather than filed beside their
+# topic: the report prints in case-definition order, so appending leaves
+# every existing case's ordinal where it was.
+#
+# The proof that a pool is a pool. `quarters=4` then `whole=1` is the
+# allocator's whole arithmetic in two numbers: four equal pieces are
+# the entire pool, they are released out of order (which forces
+# the free list, two disjoint holes and a three-into-one merge rather
+# than a tidy LIFO fold), and what comes out afterwards is one region
+# the size of the pool. A cursor that had not taken all four back could
+# not serve that allocation, and one too big for the pool answers
+# `NoMemory`, which the case reports as the pool not coming back
+# instead of printing a smaller number.
+#
+# `reused read 0` is the second zero across a process boundary: root
+# maps a page into a child and then destroys both of its own objects
+# (the Memory handle and the Mapping), leaving the child's protection
+# row as the only reference to that region. The bytes come home at the
+# child's teardown, and the read at the same address, which only the
+# same page grants, finds the child's mark (`{touch_mark}`, the byte
+# `map_into_child` asserts from the other side) cleared.
+#
+# The child is `child-touch`: it writes its mark at the pool base and
+# exits with it, which is exactly the witness this case needs.
+#
+# Its child is `child-touch`: the second leg needs a child that marks a page
+# it was mapped and dies.
+root-pkg = "tests/memory-recycle"
+children = ["tests/child-touch"]
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS recycle: quarters=4",
+  "SOS recycle: whole=1",
+  "SOS childtouch: wrote 60 read 60",
+  "SOS: process exit: code={touch_mark} process={one}",
+  "SOS recycle: reused read 0",
+  "SOS recycle: done",
+]

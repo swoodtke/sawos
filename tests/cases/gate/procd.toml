@@ -1,0 +1,1024 @@
+# The cases of the `procd_spawn` image run its raw client and its driver
+# (`tests/procd-parent`, one scenario at a time as a program of its own). Each
+# runs the whole image and holds the lines of its own scenario, in order; a
+# line the client or a program reports as FAILED is absent from the passing
+# run.
+format = 1
+
+[[case]]
+name = "procd_spawn"
+# `procd` (`drivers/svc-proc`) beside `namespaced`, `imagefs` and `piped`,
+# and a raw client (`tests/procd-client`): a refused `Image`, a `SpawnBegin`
+# whose image is not a `Memory` with `Map` and `Transfer`, and the spawn of
+# a Saw program from the archive that reads its record and writes what it
+# found to the fd the client serves. arm64 alone, as `imagefs_serve` is.
+# Every step is a call a server answers for what the client did.
+arches = ["arm64"]
+image-file = { arm64 = "procd_spawn_arm64.toml" }
+# Its boot, and those of the cases made from it, take more of a loaded host
+# than the suite's default clears: the deadline is four times the slowest
+# there (see `timeout-s` in docs/formats.md).
+timeout-s = 120
+expect-out = [
+  "{banner}",
+  "SOS procdclient: Image on a description opened read-only is EACCES",
+  "SOS procdclient: a SpawnBegin whose image is not a Memory with Map and Transfer is EINVAL",
+  "SOS procdclient: SpawnBegin of the executable is answered",
+  "SOS procdclient: SpawnFds carries the sink",
+  "SOS procdclient: SpawnGo answers pid 1",
+  "SOS procdclient: fd1: child: pid=1 ppid=0 pgid=1 sid=1 argc=3 fds=1",
+  "SOS procdclient: fd1: child: tags system=System pool=Pool namespace=Inlet piped=Inlet proc=Inlet signals=Outlet",
+  "root: client ended status=65536",
+]
+expect-absent = ["FAILED"]
+expect-tail = "root: client ended status=65536"
+
+[[case]]
+name = "procd_spawn_mutant_tag"
+# The child's connection to `piped` is given under a tag the record does not
+# name, so the child finds none.
+like = "procd_spawn"
+red-by = ["child: tags"]
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "connect(&child, &self.piped, TAG_PIPED)"
+new = "connect(&child, &self.piped, TAG_PIPED + 100)"
+
+[[case]]
+name = "procd_spawn_mutant_stack"
+# The destination is the segments' span alone, without the stack the kernel
+# places at its top, so the create refuses the image.
+like = "procd_spawn"
+red-by = ["SpawnGo answers pid 1"]
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "let dest_len = page_up(span) + STACK_LEN"
+new = "let dest_len = page_up(span)"
+
+[[case]]
+name = "procd_spawn_einval"
+# The same image and client, each case holding one step of it: a
+# `SpawnBegin` whose image is no `Memory` is `EINVAL` with `procd` serving
+# on (the client then spawns), and `Image` through a read-only description
+# is `EACCES`, which `procd` is never asked.
+arches = ["arm64"]
+image-file = { arm64 = "procd_spawn_arm64.toml" }
+timeout-s = 120
+expect-out = [
+  "{banner}",
+  "SOS procdclient: a SpawnBegin whose image is not a Memory with Map and Transfer is EINVAL",
+  "SOS procdclient: SpawnGo answers pid 1",
+  "root: client ended status=65536",
+]
+expect-absent = ["FAILED"]
+expect-tail = "root: client ended status=65536"
+
+[[case]]
+name = "procd_spawn_einval_mutant_image"
+# The core takes any handle as the executable's image.
+like = "procd_spawn_einval"
+red-by = ["is not a Memory with Map and Transfer is EINVAL"]
+
+[[case.mutate]]
+package = "drivers/procserve"
+file = "src/core.saw"
+old = "handles.len() != BEGIN_HANDLES || not handles[0].is_image()"
+new = "handles.len() != BEGIN_HANDLES"
+
+[[case]]
+name = "procd_spawn_eacces"
+arches = ["arm64"]
+image-file = { arm64 = "procd_spawn_arm64.toml" }
+timeout-s = 120
+expect-out = [
+  "{banner}",
+  "SOS procdclient: Image on a description opened read-only is EACCES",
+  "root: client ended status=65536",
+]
+expect-absent = ["FAILED"]
+expect-tail = "root: client ended status=65536"
+
+[[case]]
+name = "procd_spawn_eacces_mutant_exec"
+# `Image` is answered on a description not opened to execute.
+like = "procd_spawn_eacces"
+red-by = ["Image on a description opened read-only is EACCES"]
+
+[[case.mutate]]
+package = "drivers/nscore"
+file = "src/serve.saw"
+old = '''
+        if not d.exec {
+            self.refuse(&var port, inc.ob, NsErr.EACCES)'''
+new = '''
+        if false {
+            self.refuse(&var port, inc.ob, NsErr.EACCES)'''
+
+[[case]]
+name = "procd_tty_fds"
+# `procd` opens `/dev/console` for its first program and gives it the
+# terminal as fds 0, 1 and 2: the program reads a line from fd 0 and says
+# what it read on fd 1, and says something on fd 2, without opening
+# anything.
+arches = ["arm64"]
+image-file = { arm64 = "procd_tty_fds_arm64.toml" }
+dialogue = [{ after = "ttyc: and on fd 2", type = "hello\n" }]
+expect-out = [
+  "{banner}",
+  "ttyc: ready on fd 1",
+  "ttyc: and on fd 2",
+  "ttyc: line 1 is hello",
+  "root: procd ended status=65536",
+]
+expect-absent = ["FAILED", "no terminal"]
+
+[[case]]
+name = "procd_tty_fds_mutant_no_terminal"
+like = "procd_tty_fds"
+dialogue = []
+red-by = ["missing expected output 'ttyc: ready on fd 1'"]
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "    var terminal = move console\n"
+new = "    var terminal: PipeInlet? = None\n"
+
+[[case]]
+name = "procd_tty_fds_mutant_group_refused"
+like = "procd_tty_fds"
+dialogue = []
+red-by = ["its terminal is refused"]
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "static FIRST_GROUP: Int = 1\n"
+new = "static FIRST_GROUP: Int = 0\n"
+
+[[case]]
+name = "procd_tty_shell"
+# `^C` typed at a first program's terminal reaches the child that program
+# spawned: the foreground group is the program's.
+arches = ["arm64"]
+image-file = { arm64 = "procd_tty_shell_arm64.toml" }
+dialogue = [
+  { after = "ttyc: child waiting", type = "\u0003" },
+  { after = "^C", type = "go\n" },
+]
+expect-out = [
+  "{banner}",
+  "ttyc: child waiting",
+  "^C",
+  "ttyc: child got signal 2",
+  "ttyc: the child ended, exited with the signal's number",
+  "root: procd ended status=65536",
+]
+expect-absent = ["FAILED", "no terminal"]
+
+[[case]]
+name = "procd_tty_shell_mutant_group"
+like = "procd_tty_shell"
+red-by = ["ttyc: child got signal 2"]
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "static FIRST_GROUP: Int = 1\n"
+new = "static FIRST_GROUP: Int = 2\n"
+
+[[case]]
+name = "procd_wait"
+# `Wait` answers the child's pid and status, then ECHILD.
+arches = ["arm64"]
+image-file = { arm64 = "procd_spawn_arm64.toml" }
+timeout-s = 120
+expect-out = [
+  "{banner}",
+  "SOS procdclient: fd1: driver: scenario wait",
+  "SOS procdclient: fd1: parent: Wait answers the child's pid and its exit status",
+  "SOS procdclient: fd1: parent: a second Wait is ECHILD",
+  "SOS procdclient: fd1: parent: WNOHANG with no child is ECHILD",
+  "SOS procdclient: fd1: parent: Wait on a pid that is no child is ECHILD",
+  "SOS procdclient: fd1: driver: wait ended with status 0",
+  "root: client ended status=65536",
+]
+expect-absent = ["FAILED"]
+expect-tail = "root: client ended status=65536"
+
+[[case]]
+name = "procd_wait_mutant_status"
+like = "procd_wait"
+red-by = ["Wait answers the child's pid and its exit status"]
+
+[[case.mutate]]
+package = "drivers/procserve"
+file = "src/core.saw"
+old = "let reply = Reply.waited(child.pid as Int, child.status as UInt32)"
+new = "let reply = Reply.waited(child.pid as Int, 0)"
+
+[[case]]
+name = "procd_share"
+# `procd_share`: how `procd` shares out the processes it can hold, in an
+# image where the machine has room for more than those. Pid 1
+# (`tests/procd-parent`, run by the client before anything else) starts a
+# `greedy` program (`tests/procd-child`), which spawns the next of its kind
+# and then children that stay until a spawn is refused, says how many it
+# has, and gives the next its turn, until one can have none. Each takes half
+# of what the ones before it left. Pid 1 then starts as many children as
+# the table has places kept for them, and the next is refused.
+like = "procd_wait"
+image-file = { arm64 = "procd_share_arm64.toml" }
+expect-out = [
+  "{banner}",
+  "SOS procdclient: fd1: child: took 29",
+  "SOS procdclient: fd1: child: took 15",
+  "SOS procdclient: fd1: child: took 7",
+  "SOS procdclient: fd1: child: took 4",
+  "SOS procdclient: fd1: child: took 2",
+  "SOS procdclient: fd1: child: took 1",
+  "SOS procdclient: fd1: child: took 0",
+  "SOS procdclient: fd1: parent: the line has taken all it can",
+  "SOS procdclient: fd1: parent: pid 1 has children beside them until the table is full: 4",
+  "SOS procdclient: fd1: parent: every other process is killed",
+  "SOS procdclient: fd1: parent: and every child waited for",
+  "SOS procdclient: fd1: parent: a spawn after them is answered Ok",
+  "root: client ended status=65536",
+]
+expect-absent = ["FAILED", "stopped"]
+
+[[case.mutate]]
+package = "tests/procd-client"
+file = "src/main.saw"
+old = '''
+    refused(&ns)
+    narrowed(&ns, &proc)
+    no_map(&proc, &pool)
+    spawned(&ns, &proc)
+    misuse(&ns, &proc)
+    bigblock(&ns, &proc)
+    drive(&ns, &proc)
+'''
+new = '''
+    let _ = pool.rights()
+    drive(&ns, &proc)
+'''
+
+[[case.mutate]]
+package = "tests/procd-client"
+file = "src/main.saw"
+old = "    try! argv.push(\"driver\")\n"
+new = "    try! argv.push(\"share\")\n"
+
+[[case]]
+name = "procd_share_mutant_kept"
+# The last places are given to anyone, so the line takes them and pid 1 can
+# start nothing.
+like = "procd_share"
+expect-out = [
+  "{banner}",
+  "SOS procdclient: fd1: parent: the line has taken all it can",
+  "SOS procdclient: fd1: parent: pid 1 has children beside them until the table is full: 4",
+  "SOS procdclient: fd1: parent: every other process is killed",
+  "SOS procdclient: fd1: parent: and every child waited for",
+  "SOS procdclient: fd1: parent: a spawn after them is answered Ok",
+  "root: client ended status=65536",
+]
+red-by = ["beside them until the table is full: 4"]
+
+[[case.mutate]]
+package = "tests/procd-client"
+file = "src/main.saw"
+old = '''
+    refused(&ns)
+    narrowed(&ns, &proc)
+    no_map(&proc, &pool)
+    spawned(&ns, &proc)
+    misuse(&ns, &proc)
+    bigblock(&ns, &proc)
+    drive(&ns, &proc)
+'''
+new = '''
+    let _ = pool.rights()
+    drive(&ns, &proc)
+'''
+
+[[case.mutate]]
+package = "tests/procd-client"
+file = "src/main.saw"
+old = "    try! argv.push(\"driver\")\n"
+new = "    try! argv.push(\"share\")\n"
+
+[[case.mutate]]
+package = "drivers/procserve"
+file = "src/core.saw"
+old = "living >= left - PROCS_KEPT {"
+new = "living >= left {"
+
+[[case]]
+name = "procd_share_mutant_cap"
+# The table takes one process too many.
+like = "procd_share"
+red-by = ["beside them until the table is full: 4"]
+
+[[case.mutate]]
+package = "tests/procd-client"
+file = "src/main.saw"
+old = '''
+    refused(&ns)
+    narrowed(&ns, &proc)
+    no_map(&proc, &pool)
+    spawned(&ns, &proc)
+    misuse(&ns, &proc)
+    bigblock(&ns, &proc)
+    drive(&ns, &proc)
+'''
+new = '''
+    let _ = pool.rights()
+    drive(&ns, &proc)
+'''
+
+[[case.mutate]]
+package = "tests/procd-client"
+file = "src/main.saw"
+old = "    try! argv.push(\"driver\")\n"
+new = "    try! argv.push(\"share\")\n"
+
+[[case.mutate]]
+package = "drivers/procserve"
+file = "src/core.saw"
+old = "        if left <= 0 { return false }\n"
+new = "        if left < 0 { return false }\n"
+
+[[case]]
+name = "procd_zombie"
+# An ended child stays until it is reaped.
+arches = ["arm64"]
+image-file = { arm64 = "procd_spawn_arm64.toml" }
+timeout-s = 120
+expect-out = [
+  "{banner}",
+  "SOS procdclient: fd1: driver: scenario zombie",
+  "SOS procdclient: fd1: parent: a child that has ended is there until it is reaped",
+  "SOS procdclient: fd1: parent: a SIGKILL to it is answered Ok",
+  "SOS procdclient: fd1: parent: Wait reaps it with the status it exited with",
+  "SOS procdclient: fd1: parent: after the reap the pid is gone",
+  "SOS procdclient: fd1: parent: a reaped child is not waited twice",
+  "SOS procdclient: fd1: driver: zombie ended with status 0",
+  "root: client ended status=65536",
+]
+expect-absent = ["FAILED"]
+expect-tail = "root: client ended status=65536"
+
+[[case]]
+name = "procd_zombie_mutant_reap"
+like = "procd_zombie"
+red-by = ["after the reap the pid is gone"]
+
+[[case.mutate]]
+package = "drivers/procserve"
+file = "src/core.saw"
+old = "if self.host.answer(w.ticket, &reply) { self.zombies.remove(found) }"
+new = "let _ = self.host.answer(w.ticket, &reply)"
+
+[[case]]
+name = "procd_kill"
+# SIGKILL, a signal the child reads, and the refusals.
+arches = ["arm64"]
+image-file = { arm64 = "procd_spawn_arm64.toml" }
+timeout-s = 120
+expect-out = [
+  "{banner}",
+  "SOS procdclient: fd1: driver: scenario kill",
+  "SOS procdclient: fd1: parent: WNOHANG with a child still running answers pid 0",
+  "SOS procdclient: fd1: parent: a signal to a pid there is not is ESRCH",
+  "SOS procdclient: fd1: parent: a signal past 64 is EINVAL",
+  "SOS procdclient: fd1: parent: SIGSTOP is EINVAL",
+  "SOS procdclient: fd1: parent: SIGKILL is answered Ok",
+  "SOS procdclient: fd1: parent: Wait reads the SIGKILL as signal 9",
+  "SOS procdclient: fd1: parent: SIGTERM is answered Ok",
+  "SOS procdclient: fd1: child: signal 15 from its parent",
+  "SOS procdclient: fd1: parent: the child read the signal and exited with its number",
+  "SOS procdclient: fd1: driver: kill ended with status 0",
+  "root: client ended status=65536",
+]
+expect-absent = ["FAILED"]
+expect-tail = "root: client ended status=65536"
+
+[[case]]
+name = "procd_kill_mutant_sigkill"
+like = "procd_kill"
+red-by = ["Wait reads the SIGKILL as signal 9"]
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "let _ = self.kids[idx].process!.kill(signal as UInt)"
+new = "let _ = self.kids[idx].process!.kill((signal + 1) as UInt)"
+
+[[case]]
+name = "procd_kill_mutant_signal"
+like = "procd_kill"
+red-by = ["child: signal 15 from its parent"]
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "SignalMessage.Signal(signal, sender).encode"
+new = "SignalMessage.Signal(signal + 1, sender).encode"
+
+[[case]]
+name = "procd_kill_mutant_sender"
+like = "procd_kill"
+red-by = ["child: signal 15 from its parent"]
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "SignalMessage.Signal(signal, sender).encode"
+new = "SignalMessage.Signal(signal, 0).encode"
+
+[[case]]
+name = "procd_held"
+# A `Wait` posted before the child ends is answered by it.
+arches = ["arm64"]
+image-file = { arm64 = "procd_spawn_arm64.toml" }
+timeout-s = 120
+expect-out = [
+  "{banner}",
+  "SOS procdclient: fd1: driver: scenario held",
+  "SOS procdclient: fd1: parent: a Wait held when the child ends is answered by its end",
+  "SOS procdclient: fd1: driver: held ended with status 0",
+  "root: client ended status=65536",
+]
+expect-absent = ["FAILED"]
+expect-tail = "root: client ended status=65536"
+
+[[case]]
+name = "procd_held_mutant_answer"
+like = "procd_held"
+red-by = ["a Wait held when the child ends is answered by its end"]
+
+[[case.mutate]]
+package = "drivers/procserve"
+file = "src/core.saw"
+old = "if not self.answer_wait(self.conns[c].pid, &w) { try! keep.push(w) }"
+new = "let _ = self.host.answer(w.ticket, &Reply.refused(Errno.EINTR))"
+
+[[case]]
+name = "procd_grand"
+# A child spawns a grandchild through the namespace inlet its parent's chain
+# gave it.
+arches = ["arm64"]
+image-file = { arm64 = "procd_spawn_arm64.toml" }
+timeout-s = 120
+expect-out = [
+  "{banner}",
+  "SOS procdclient: fd1: driver: scenario grand",
+  "SOS procdclient: fd1: child: the grandchild is spawned",
+  "SOS procdclient: fd1: child: the grandchild's end is exited 4",
+  "SOS procdclient: fd1: parent: the child that spawned a grandchild ended",
+  "SOS procdclient: fd1: driver: grand ended with status 0",
+  "root: client ended status=65536",
+]
+expect-absent = ["FAILED"]
+expect-tail = "root: client ended status=65536"
+
+[[case]]
+name = "procd_grand_mutant_namespace"
+like = "procd_grand"
+red-by = ["driver: scenario grand"]
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "connect(&child, &self.ns, TAG_NAMESPACE)"
+new = "connect(&child, &self.ns, TAG_NAMESPACE + 100)"
+
+[[case]]
+name = "procd_rtc"
+arches = ["arm64"]
+image-file = { arm64 = "procd_spawn_arm64.toml" }
+timeout-s = 120
+expect-out = [
+  "{banner}",
+  "SOS procdclient: SpawnGo answers pid 1",
+  "SOS procdclient: fd1: child: the record's clock offset is a date after 2020",
+  "root: client ended status=65536",
+]
+expect-absent = ["FAILED"]
+expect-tail = "root: client ended status=65536"
+
+[[case]]
+name = "procd_rtc_mutant_offset"
+like = "procd_rtc"
+red-by = ["FAILED: child: the record's clock offset"]
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "    return seconds * NANOS - (mono as Int64)\n"
+new = "    return 0 * seconds - (mono as Int64)\n"
+
+[[case]]
+name = "procd_exec"
+# A child execs another image, keeping its pid, and a signal sent while the
+# exec is half built reaches the new image; the old image's end is no `Wait`'s
+# answer.
+arches = ["arm64"]
+image-file = { arm64 = "procd_spawn_arm64.toml" }
+timeout-s = 120
+expect-out = [
+  "{banner}",
+  "SOS procdclient: fd1: driver: scenario exec",
+  "SOS procdclient: fd1: child: before exec",
+  "SOS procdclient: fd1: parent: SIGTERM to a child with an exec half built is answered Ok",
+  "SOS procdclient: fd1: child: the fence is in the ring",
+  "SOS procdclient: fd1: child: execd exec=true",
+  "SOS procdclient: fd1: child: execd got signal 15 held across the exec",
+  "SOS procdclient: fd1: parent: the exec kept the pid, and Wait reads the new image's end",
+  "SOS procdclient: fd1: parent: the old image's end was no answer of a Wait",
+  "SOS procdclient: fd1: driver: exec ended with status 0",
+  "root: client ended status=65536",
+]
+expect-absent = ["FAILED"]
+expect-tail = "root: client ended status=65536"
+
+[[case]]
+name = "procd_exec_mutant_kill"
+like = "procd_exec"
+red-by = ["FAILED: child: the exec returned"]
+
+[[case.mutate]]
+package = "drivers/procserve"
+file = "src/core.saw"
+old = '''
+        self.host.kill(old_kpid, SIGKILL)
+        try! self.retired.push(old_kpid)
+'''
+new = "        try! self.retired.push(old_kpid)\n"
+
+[[case]]
+name = "procd_exec_mutant_fence"
+like = "procd_exec"
+red-by = ["FAILED: child: the fence is in the ring"]
+
+[[case.mutate]]
+package = "drivers/procserve"
+file = "src/core.saw"
+old = "self.procs[owner].fence_due = not self.host.post_fence(self.procs[owner].kpid)"
+new = "self.procs[owner].fence_due = false"
+
+[[case]]
+name = "procd_exec_mutant_held"
+like = "procd_exec"
+red-by = ["FAILED: child: the signal held across the exec did not arrive"]
+
+[[case.mutate]]
+package = "drivers/procserve"
+file = "src/core.saw"
+old = '''
+            self.deliver(idx, signal, sender)
+        }
+    }
+
+    func spawn_begin'''
+new = '''
+            let _ = sender
+        }
+    }
+
+    func spawn_begin'''
+
+[[case]]
+name = "procd_exec_pid1"
+arches = ["arm64"]
+image-file = { arm64 = "procd_spawn_arm64.toml" }
+timeout-s = 120
+expect-out = [
+  "{banner}",
+  "SOS procdclient: SpawnGo answers pid 1",
+  "SOS procdclient: fd1: child: pid=1 ppid=0 pgid=1 sid=1 argc=3 fds=1",
+  "SOS procdclient: fd1: child: execdone pid=1 ppid=0 exec=true",
+  "root: client ended status=65536",
+]
+expect-absent = ["FAILED"]
+expect-tail = "root: client ended status=65536"
+
+[[case]]
+name = "procd_exec_pid1_mutant_flag"
+like = "procd_exec_pid1"
+red-by = ["execdone pid=1 ppid=0 exec=true"]
+
+[[case.mutate]]
+package = "drivers/procserve"
+file = "src/core.saw"
+old = "if exec { record_flags = record_flags | RECORD_EXEC }"
+new = "if false { record_flags = record_flags | RECORD_EXEC }"
+
+[[case]]
+name = "procd_waitcap"
+# One more `Wait` than a connection holds answers the oldest `EINTR`.
+arches = ["arm64"]
+image-file = { arm64 = "procd_spawn_arm64.toml" }
+timeout-s = 120
+expect-out = [
+  "{banner}",
+  "SOS procdclient: fd1: driver: scenario waitcap",
+  "SOS procdclient: fd1: parent: the oldest of one Wait too many is answered EINTR",
+  "SOS procdclient: fd1: parent: the child's end answers one of the Waits that were held",
+  "SOS procdclient: fd1: driver: waitcap ended with status 0",
+  "root: client ended status=65536",
+]
+expect-absent = ["FAILED"]
+expect-tail = "root: client ended status=65536"
+
+[[case]]
+name = "procd_waitcap_mutant_cap"
+like = "procd_waitcap"
+red-by = ["the oldest of one Wait too many is answered EINTR"]
+
+[[case.mutate]]
+package = "drivers/procserve"
+file = "src/core.saw"
+old = "if self.conns[c].waits.len() >= WAITS_HELD_MAX {"
+new = "if self.conns[c].waits.len() >= WAITS_HELD_MAX + 1 {"
+
+[[case]]
+name = "procd_claimdrop"
+# A `Wait` whose claim is let go is dropped, and does not take the child's end
+# from the next `Wait`.
+arches = ["arm64"]
+image-file = { arm64 = "procd_spawn_arm64.toml" }
+timeout-s = 120
+expect-out = [
+  "{banner}",
+  "SOS procdclient: fd1: driver: scenario claimdrop",
+  "SOS procdclient: fd1: parent: a Wait whose claim was let go left the child's end to the next Wait",
+  "SOS procdclient: fd1: driver: claimdrop ended with status 0",
+  "root: client ended status=65536",
+]
+expect-absent = ["FAILED"]
+expect-tail = "root: client ended status=65536"
+
+[[case]]
+name = "procd_claimdrop_mutant_gone"
+# A claim let go is delivered and not acted on, so its wait stays held under a
+# key the delivery spent, and the child's end takes that key off the Waiter
+# again.
+like = "procd_claimdrop"
+red-by = ["SOS: process fault: object in the wrong state"]
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "            s.claim_gone((key - KEY_CLAIM) as Int)\n"
+new = "            let _ = key\n"
+
+[[case]]
+name = "procd_faults"
+# A read outside the memory, and a bad buffer, are SIGSEGV.
+arches = ["arm64"]
+image-file = { arm64 = "procd_spawn_arm64.toml" }
+timeout-s = 120
+expect-out = [
+  "{banner}",
+  "SOS procdclient: fd1: driver: scenario faults",
+  "SOS procdclient: fd1: parent: a read outside the process's memory is read as SIGSEGV",
+  "SOS procdclient: fd1: parent: a bad buffer is read as SIGSEGV",
+  "SOS procdclient: fd1: driver: faults ended with status 0",
+  "root: client ended status=65536",
+]
+expect-absent = ["FAILED"]
+expect-tail = "root: client ended status=65536"
+
+[[case]]
+name = "procd_faults_mutant_fault"
+like = "procd_faults"
+red-by = ["a bad buffer is read as SIGSEGV"]
+
+[[case.mutate]]
+package = "drivers/procserve"
+file = "src/death.saw"
+old = "case Fault -> return status_signaled(SIGSEGV as UInt32),"
+new = "case Fault -> return status_signaled(SIGABRT as UInt32),"
+
+[[case]]
+name = "procd_faults_mutant_trap"
+like = "procd_faults"
+red-by = ["a read outside the process's memory is read as SIGSEGV"]
+
+[[case.mutate]]
+package = "drivers/procserve"
+file = "src/death.saw"
+old = '''
+                return status_signaled(SIGSEGV as UInt32)
+            },
+            case Fault'''
+new = '''
+                return status_signaled(SIGBUS as UInt32)
+            },
+            case Fault'''
+
+[[case]]
+name = "procd_nospawn"
+# A process started without the spawn right gets EPERM.
+arches = ["arm64"]
+image-file = { arm64 = "procd_spawn_arm64.toml" }
+timeout-s = 120
+expect-out = [
+  "{banner}",
+  "SOS procdclient: fd1: driver: scenario nospawn",
+  "SOS procdclient: fd1: parent: a spawn without the spawn right is EPERM",
+  "SOS procdclient: fd1: parent: Wait still answers without it",
+  "SOS procdclient: fd1: driver: nospawn ended with status 0",
+  "root: client ended status=65536",
+]
+expect-absent = ["FAILED"]
+expect-tail = "root: client ended status=65536"
+
+[[case]]
+name = "procd_nospawn_mutant_right"
+like = "procd_nospawn"
+red-by = ["a spawn without the spawn right is EPERM"]
+
+[[case.mutate]]
+package = "drivers/procserve"
+file = "src/core.saw"
+old = "return idx >= 0 && self.procs[idx].may_spawn"
+new = "return idx >= 0"
+
+[[case]]
+name = "procd_limit"
+# One parent's spawns end at its share of the processes with EAGAIN, and a
+# child that has ended is a place of its again.
+arches = ["arm64"]
+image-file = { arm64 = "procd_spawn_arm64.toml" }
+timeout-s = 120
+expect-out = [
+  "{banner}",
+  "SOS procdclient: fd1: driver: scenario limit",
+  "SOS procdclient: fd1: parent: spawns end at a parent's share with EAGAIN after 29",
+  "SOS procdclient: fd1: parent: and waited for",
+  "SOS procdclient: fd1: parent: a spawn after it is answered Ok",
+  "SOS procdclient: fd1: parent: every child is reaped",
+  "SOS procdclient: fd1: driver: limit ended with status 0",
+  "root: client ended status=65536",
+]
+expect-absent = ["FAILED"]
+expect-tail = "root: client ended status=65536"
+
+[[case]]
+name = "procd_limit_mutant_cap"
+like = "procd_limit"
+red-by = ["spawns end at a parent's share with EAGAIN after 29"]
+
+[[case.mutate]]
+package = "drivers/procserve"
+file = "src/core.saw"
+old = "living >= left - PROCS_KEPT {"
+new = "living > left - PROCS_KEPT {"
+
+[[case]]
+name = "procd_killed_mid_spawn"
+# A parent killed with a spawn half built leaves no half-built spawn, handle
+# or record.
+arches = ["arm64"]
+image-file = { arm64 = "procd_spawn_arm64.toml" }
+timeout-s = 120
+expect-out = [
+  "{banner}",
+  "SOS procdclient: fd1: driver: scenario stalled",
+  "SOS procdclient: fd1: parent: begun",
+  "SOS procd: ended status=9 spawns=0 handles=0 records=0",
+  "SOS procdclient: fd1: driver: stalled ended with status 9",
+  "root: client ended status=65536",
+]
+expect-absent = ["FAILED"]
+expect-tail = "root: client ended status=65536"
+
+[[case]]
+name = "procd_killed_mid_spawn_mutant_abandon"
+like = "procd_killed_mid_spawn"
+red-by = ["SOS procd: ended status=9 spawns=0 handles=0 records=0"]
+
+[[case.mutate]]
+package = "drivers/procserve"
+file = "src/core.saw"
+old = '''
+        let was_open = self.conns[c].open
+        self.abandon(c)
+'''
+new = "        let was_open = self.conns[c].open\n"
+
+[[case]]
+name = "procd_killed_mid_spawn_mutant_record"
+like = "procd_killed_mid_spawn"
+red-by = ["SOS procd: ended status=9 spawns=0 handles=0 records=0"]
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = '''
+        let _ = self.records[record].memory.take()
+    }'''
+new = '''
+        let _ = self.records.len()
+    }'''
+
+[[case]]
+name = "procd_killed_mid_spawn_mutant_handles"
+like = "procd_killed_mid_spawn"
+red-by = ["SOS procd: ended status=9 spawns=0 handles=0 records=0"]
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = '''
+        let _ = self.slots[handle.id].inlet.take()
+    }'''
+new = '''
+        let _ = self.slots.len()
+    }'''
+
+[[case]]
+name = "procd_unmapped"
+# A parent whose lent piece is unmapped before the `SpawnArgs` is ended by the
+# kernel and leaves nothing either.
+arches = ["arm64"]
+image-file = { arm64 = "procd_spawn_arm64.toml" }
+timeout-s = 120
+expect-out = [
+  "{banner}",
+  "SOS procdclient: fd1: driver: scenario unmapped",
+  "SOS procdclient: fd1: parent: the next piece is lent from memory it has unmapped",
+  "SOS procd: ended status=11 spawns=0 handles=0 records=0",
+  "SOS procdclient: fd1: driver: unmapped ended with status 11",
+  "root: client ended status=65536",
+]
+expect-absent = ["FAILED"]
+expect-tail = "root: client ended status=65536"
+
+[[case]]
+name = "procd_unmapped_mutant_abandon"
+like = "procd_unmapped"
+red-by = ["SOS procd: ended status=11 spawns=0 handles=0 records=0"]
+
+[[case.mutate]]
+package = "drivers/procserve"
+file = "src/core.saw"
+old = '''
+        let was_open = self.conns[c].open
+        self.abandon(c)
+'''
+new = "        let was_open = self.conns[c].open\n"
+
+[[case]]
+name = "procd_block_big"
+# A block of three pieces reaches the child whole.
+arches = ["arm64"]
+image-file = { arm64 = "procd_spawn_arm64.toml" }
+timeout-s = 120
+expect-out = [
+  "{banner}",
+  "SOS procdclient: a block of three pieces is spawned",
+  "SOS procdclient: fd1: child: bigarg len=20000 last=122",
+  "root: client ended status=65536",
+]
+expect-absent = ["FAILED"]
+expect-tail = "root: client ended status=65536"
+
+[[case]]
+name = "procd_block_big_mutant_taken"
+like = "procd_block_big"
+red-by = ["a block of three pieces is spawned"]
+
+[[case.mutate]]
+package = "drivers/procserve"
+file = "src/core.saw"
+old = "self.spawns[c].taken = s + piece\n"
+new = "self.spawns[c].taken = s + piece + 1\n"
+
+[[case]]
+name = "procd_block_big_mutant_second"
+like = "procd_block_big"
+red-by = ["a block of three pieces is spawned"]
+
+[[case.mutate]]
+package = "drivers/procserve"
+file = "src/core.saw"
+old = "record, at + areas.len0, areas.len1)"
+new = "record, at, areas.len1)"
+
+[[case]]
+name = "procd_misuse"
+# Each way a spawn goes wrong on a connection no process owns.
+arches = ["arm64"]
+image-file = { arm64 = "procd_spawn_arm64.toml" }
+timeout-s = 120
+expect-out = [
+  "{banner}",
+  "SOS procdclient: misuse: SpawnArgs with no spawn begun is EINVAL",
+  "SOS procdclient: misuse: SpawnGo with no spawn begun is EINVAL",
+  "SOS procdclient: misuse: SpawnFds with no spawn begun is EINVAL",
+  "SOS procdclient: misuse: SpawnGo before the block is whole is EINVAL",
+  "SOS procdclient: misuse: SpawnArgs at the wrong offset is EINVAL",
+  "SOS procdclient: misuse: a SpawnBegin over a half-built spawn is EINVAL",
+  "SOS procdclient: misuse: more fds than a child has room for is EBADF",
+  "SOS procdclient: misuse: a block over BLOCK_MAX is E2BIG",
+  "SOS procdclient: misuse: a flag there is not is EINVAL",
+  "SOS procdclient: misuse: an exec from a connection no process owns is EINVAL",
+  "SOS procdclient: misuse: Wait on a connection no process owns is ECHILD",
+  "SOS procdclient: misuse: a signal to a pid there is not is ESRCH",
+  "root: client ended status=65536",
+]
+expect-absent = ["FAILED"]
+expect-tail = "root: client ended status=65536"
+
+[[case]]
+name = "procd_misuse_mutant_args"
+like = "procd_misuse"
+red-by = ["misuse: SpawnArgs with no spawn begun is EINVAL"]
+
+[[case.mutate]]
+package = "drivers/procserve"
+file = "src/core.saw"
+old = '''
+areas: &Areas) -> Served {
+        if not self.spawns[c].active { return refuse(Errno.EINVAL) }
+        let s = self.spawns[c].taken'''
+new = '''
+areas: &Areas) -> Served {
+        if not self.spawns[c].active { return refuse_ok() }
+        let s = self.spawns[c].taken'''
+
+[[case]]
+name = "procd_misuse_mutant_go"
+like = "procd_misuse"
+red-by = ["misuse: a block of three pieces is begun again"]
+
+[[case.mutate]]
+package = "drivers/procserve"
+file = "src/core.saw"
+old = '''
+        if self.spawns[c].taken < length {
+            self.abandon(c)
+            return refuse(Errno.EINVAL)
+        }
+        let info'''
+new = '''
+        if self.spawns[c].taken < length {
+            return refuse(Errno.EINVAL)
+        }
+        let info'''
+
+[[case]]
+name = "procd_misuse_mutant_block_max"
+like = "procd_misuse"
+red-by = ["misuse: a block over BLOCK_MAX is E2BIG"]
+
+[[case.mutate]]
+package = "drivers/procserve"
+file = "src/core.saw"
+old = "if b.arg_bytes > ARG_MAX || b.length > BLOCK_MAX {"
+new = "if b.arg_bytes > ARG_MAX {"
+
+[[case]]
+name = "procd_misuse_mutant_fd_room"
+like = "procd_misuse"
+red-by = ["misuse: more fds than a child has room for is EBADF"]
+
+[[case.mutate]]
+package = "drivers/procserve"
+file = "src/core.saw"
+old = "if b.fd_count > FD_ROOM {"
+new = "if b.fd_count > FD_ROOM + 1000 {"
+
+[[case]]
+name = "procd_spawn_nomap"
+# An image that lacks `Map` is `EINVAL`.
+arches = ["arm64"]
+image-file = { arm64 = "procd_spawn_arm64.toml" }
+timeout-s = 120
+expect-out = [
+  "{banner}",
+  "SOS procdclient: a SpawnBegin whose image lacks Map is EINVAL",
+  "root: client ended status=65536",
+]
+expect-absent = ["FAILED"]
+expect-tail = "root: client ended status=65536"
+
+[[case]]
+name = "procd_spawn_nomap_mutant_map"
+like = "procd_spawn_nomap"
+red-by = ["a SpawnBegin whose image lacks Map is EINVAL"]
+
+[[case.mutate]]
+package = "drivers/procserve"
+file = "src/host.saw"
+old = "self.kind == HandleKind.Memory && self.map && self.transfer"
+new = "self.kind == HandleKind.Memory && self.transfer"

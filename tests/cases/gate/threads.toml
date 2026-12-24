@@ -1,0 +1,480 @@
+# User FP/SIMD state, arm64 only: two threads' patterns across yields, and a
+# second process's first use after the first has filled the registers.
+#
+# Threads are givable and counted: given, carried in a message, handed back by
+# a refused give, outliving their process as `Exited` or invalid, and freed
+# when nothing names them. `child-thread` plays the far process.
+format = 1
+
+[[case]]
+name = "task_dump"
+# The in-process task dump, freestanding. The kernel walks its own task
+# slots through the in-binary backtrace table and writes each parked
+# task's logical stack to the serial port. Both halves are asserted, in
+# order: the explicit `dump_tasks()` with its two-frame nest, then the
+# panic line, then the dump the panic path emits by itself. A kernel has
+# no debugger to attach and no core to open, so this is its way to show
+# where its tasks are.
+src = "tests/taskdump.saw"
+expect-out = [
+  "saw tasks: 2 live (unsynchronized snapshot)",
+  "at taskdump.saw:91 in knap",
+  "at taskdump.saw:96 in ksleeper",
+  "panic at taskdump.saw:112: SOS task dump: deliberate panic",
+  "saw tasks: 1 live (as-of panic, unsynchronized)",
+  "at taskdump.saw:91 in knap",
+  "at taskdump.saw:96 in ksleeper",
+]
+expect-clean-exit = false
+
+[[case]]
+name = "task_dump_empty"
+# The dump path on every architecture: the table is in the image, the
+# walker links and runs freestanding, and a panic with no live task
+# still prints exactly its own message and nothing else.
+src = "tests/taskdump_empty.saw"
+expect-out = [
+  "saw tasks: none live",
+  "panic at taskdump_empty.saw:21: SOS task dump: no tasks here",
+]
+expect-clean-exit = false
+
+[[case]]
+name = "thread_basics"
+# Thread and Process objects + the scheduler.
+#
+# Three claims, one per case. The root servers are real Blade packages that
+# reach the kernel through the `sos` module, so what is under test is the
+# object surface a process actually has, not an op number written into an
+# assembler payload.
+#
+# Create two threads, start them, and join them for their own exit
+# values, with cooperative alternation in between. The kernel here arms
+# no timer, so nothing can take the processor away and the
+# eight-character run is exactly eight `yield` calls in a row. That one
+# substring is the strongest form the claim has: any missed switch, any
+# extra one, and it is not `ABABABAB`.
+root-pkg = "tests/thread-basics"
+expect-out = [
+  "{banner}",
+  "SOS threads: two workers, status word 0",
+  "ABABABAB",
+  "SOS threads: joined a=11 b=22",
+  # Teardown handle counts. Eight: the three boot handles, the two Threads this
+  # process created, and three Process derivations (each of the three threads
+  # asks the System object which Process it is). The two workers also ask the
+  # Process which Thread they are, and each releases that handle by exiting
+  # through it. The two trailing counts say a process that made no Event and no
+  # Waiter reports none, the null row of the claim the Event cases make with
+  # real objects.
+  "SOS: process teardown handles={eight} threads={three} events={zero} waiters={zero}",
+]
+
+[[case]]
+name = "fp_threads"
+# User FP/SIMD state is per thread. Two workers of one process fill
+# V0-V31, FPSR and FPCR with their own patterns and yield to each other
+# three times each, counting the registers that stop matching; the
+# initial thread uses none of it. The kernel's `SOS: fp first use` line
+# is the observable for the lazy enable, and the expectations are
+# adjacent runs so an extra trap anywhere in them breaks the match:
+#
+#   initial begin / created   the initial thread takes no trap
+#   A begin, first use, filled   each worker traps once, at its fill
+#   B filled, A bad=0         nothing between: A's three checks ran
+#                             after B's switches and took no trap, and
+#                             the count is zero, so each switch saved
+#                             and restored the pattern
+#
+# With no save at a switch, B's fill overwrites A's registers and A
+# reports every one wrong; with EL0 access left on at boot, no first
+# use line appears at all.
+arches = ["arm64"]
+root-pkg = "tests/fp-threads"
+expect-out = [
+  "{banner}",
+  "SOS fp: initial begin\nSOS fp: initial created\n",
+  '''
+SOS fp: A begin
+SOS: fp first use
+SOS fp: A filled
+''',
+  '''
+SOS fp: B begin
+SOS: fp first use
+SOS fp: B filled
+SOS fp: A bad=0
+''',
+  "SOS fp: B bad=0\n",
+  "SOS fp: joined a=0 b=0\nSOS fp: initial done\n",
+]
+
+[[case]]
+name = "fp_leak"
+# A first FP/SIMD use never sees another process's state. Root fills
+# every FP/SIMD register and parks on its child; the child's first
+# instruction reads them all and exits with the number that were not
+# zero. The hardware still holds root's pattern when the child starts,
+# so a first-use enable that did not load the child's own zeroed state
+# would report every register and flag. `status=65536` is
+# `Exited`(1) << 16 | 0.
+arches = ["arm64"]
+root-pkg = "tests/fp-leak"
+children = ["tests/child-fp-leak"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS: fp first use\nSOS fpleak: filled\n",
+  "SOS fpleak: started\n",
+  '''
+SOS fpleak child: begin
+SOS: fp first use
+SOS fpleak child: nonzero=0
+''',
+  "SOS fpleak: woke key=44 status=65536\n",
+  "SOS fpleak: done\n",
+]
+
+[[case]]
+name = "fp_idle_teardown"
+# The outgoing thread's FP/SIMD state is saved before the idle wait. A
+# child's second thread fills the registers, takes the memory its first
+# thread's wait record lies in out of the child, arms a Timer and
+# parks, the last thread to block: the kernel idles with it outgoing.
+# The fire finds the record gone and ends the child during the idle
+# wait, so the outgoing thread's slot is released there. Root then runs
+# a thread of its own that uses FP/SIMD.
+#
+# A liveness check, not a discriminating one. The death the fire owes
+# is the running process's (the outgoing thread is still current in
+# the idle wait), so it ends through the fault path and resumes in
+# `resume_after_death`, and `pick_next`'s tail is not reached; a save
+# placed after the wait would simply not run, and one that did run
+# would write a slot the next thread's `frame_init` overwrites whole.
+# The transcript is the same on either side of the wait, so the case
+# asserts that the path completes and the new thread's state is its
+# own.
+#
+# A child whose last thread to block has used FP/SIMD, ended while the kernel
+# idles, then a thread of the launcher's that uses it.
+arches = ["arm64"]
+root-pkg = "tests/fp-idle-teardown"
+children = ["tests/child-fp-idle"]
+pool-destinations = [0]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS fpidle: the child ended with BadBuffer\n",
+  "SOS fpidle: new thread nonzero=0\nSOS fpidle: new thread bad=0\n",
+  "SOS fpidle: done\n",
+]
+
+[[case]]
+name = "thread_wake"
+# `THREAD_WAKE_OP`: a wakeable park ended `Woken`, a wake latched
+# while its thread ran and while it was parked plain, a plain wait
+# that neither reads nor clears a latch set before it, a latch
+# answering a `Wait` and a `Join` at once, a wake of an exited thread
+# `Revoked`, a stale ID waking nothing in its slot's next thread, and
+# a latch left by a thread that exited gone from that thread.
+# `tests/thread-wake` says how each is made.
+root-pkg = "tests/thread-wake"
+expect-out = [
+  "{banner}",
+  "SOS threadwake: main wakes T in its wait: Ok",
+  "SOS threadwake: T's wakeable wait: Woken",
+  "SOS threadwake: main wakes T while it runs: Ok",
+  "SOS threadwake: T's park after a wake while it ran: Woken",
+  "SOS threadwake: main wakes T in its plain wait: Ok",
+  "SOS threadwake: T's plain wait: Ok bits=9",
+  "SOS threadwake: T's park after its plain wait: Woken",
+  "SOS threadwake: T's plain wait after a wake of itself: Ok bits=3",
+  "SOS threadwake: T's park after that wait: Woken",
+  "SOS threadwake: T's wakeable wait after a wake of itself: Woken",
+  "SOS threadwake: T's wakeable join after a wake of itself: Woken",
+  "SOS threadwake: T exited code=5",
+  "SOS threadwake: main wakes the exited T: Revoked",
+  "SOS threadwake: main wakes the freed T: Revoked",
+  "SOS threadwake: main wakes T's ID with U in its slot: Revoked",
+  "SOS threadwake: U, in T's slot: true, parks: TimedOut",
+  "SOS threadwake: done",
+]
+
+[[case]]
+name = "thread_give"
+# A Thread is givable (spec 3) and outlives its process (spec 2.10).
+# Root gives a child one of its threads, which the child joins: `33` is
+# that thread's exit code, so a Thread given at boot works. The child
+# sends back two of its own in a message, one exited and one parked, and
+# dies. Root's join of the parked one was itself parked, and the death
+# wakes it with `Revoked`; afterwards the exited one still reads `82`,
+# its code (`Exited` wins), and the invalid one answers `Revoked` to a
+# join and to a start.
+#
+# `before=7` and `after=7` are the free thread slots (the slab less
+# root's own thread), counted by a round that leaves nothing behind.
+# They agree only if every thread of the case was freed: the given
+# thread by the child's teardown, which drops its last name; the two
+# the child sent by root's releases, one `Exited` and one invalid; and
+# the child's main thread by its teardown.
+#
+# The child's `threads=` is its main thread alone: the two it sent
+# survive its death, named by root's handles. Its `handles=` are its
+# System and Process handles, the given thread's handle and its outbox,
+# its main thread's own word, and the exited worker's Process handle;
+# the worker's Thread handle went with its exit.
+root-pkg = "tests/thread-give"
+children = ["tests/child-thread"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS threadgive: capacity before=7",
+  "SOS threadgive: started",
+  "SOS threadgive: the child joined the given thread: 33",
+  "SOS: process exit: code={sent_mark} process={one}",
+  "SOS: process teardown handles={six} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={one}",
+  "SOS threadgive: the parked join answered: what this call was waiting for is gone",
+  "SOS threadgive: the child is gone",
+  "SOS threadgive: the late join reads 82",
+  "SOS threadgive: the held join answered: what this call was waiting for is gone",
+  "SOS threadgive: starting the invalid thread answered: what this call was waiting for is gone",
+  "SOS threadgive: minting from the exited thread worked",
+  "SOS threadgive: minting from the invalid thread answered: what this call was waiting for is gone",
+  "SOS threadgive: capacity after=7",
+  "SOS threadgive: done",
+]
+
+[[case]]
+name = "thread_quota"
+# A child's exited threads count against its Thread quota until their
+# slots are freed (spec 2.9, 2.10). The leaver dies leaving root one
+# exited thread, which still joins as `82`. The quota child lands in
+# the leaver's reused record (`process={one}` both times) and makes
+# workers that exit and stay named: `made 3` is its quota of four less
+# its main thread. Root then releases the leaver's thread, whose free
+# must credit nobody: credited to the record, it would reach the quota
+# child and let its next create in (`still refused`). The child then
+# releases its workers and makes `again=3`: each free credited it once.
+root-pkg = "tests/thread-quota"
+children = ["tests/child-thread"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS: process exit: code={left_mark} process={one}",
+  "SOS: process teardown handles={four} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={one}",
+  "SOS threadquota: the leaver's thread outlived it: joins 82",
+  "SOS childthread: quota made 3 then refused: this process is at its quota",
+  "SOS childthread: quota still refused: this process is at its quota",
+  "SOS childthread: quota again=3 then refused: this process is at its quota",
+  "SOS: process exit: code={quota_mark} process={one}",
+  "SOS: process teardown handles={three} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={one}",
+  "SOS threadquota: the quota child is gone",
+  "SOS threadquota: done",
+]
+
+[[case]]
+name = "thread_hang"
+# A process dies with a thread parked joining another process's thread
+# and a started thread still on the ready queue (spec 2.10). The child
+# parks joining root's thread, and its ending worker runs before its
+# other worker ever does. The teardown frees all three (`threads=3`).
+# Root's thread then exits: its joiner list must hold only root, whose
+# join reads `61`, and the never-run worker must stay unrun (it prints
+# if it runs).
+root-pkg = "tests/thread-hang"
+children = ["tests/child-thread"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS: process exit: code={hung_mark} process={one}",
+  "SOS: process teardown handles={six} threads={three} events={zero} waiters={zero} interrupts={zero} timers={zero} process={one}",
+  "SOS threadhang: the child is gone",
+  "SOS threadhang: my thread joins 61",
+  "SOS threadhang: done",
+]
+
+[[case]]
+name = "thread_give_returns"
+# A give refused for capacity hands a Thread back usable, as
+# `give_event_returns` does an Event: `gave 16` is the child's handle
+# budget, and the returned thread starts and joins for its code, `7`.
+# Root's teardown frees both its threads, its own and the returned one,
+# since nothing else names either.
+root-pkg = "tests/thread-give-returns"
+children = ["tests/child-bye"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS threadreturns: gave 16 siblings then refused: this process is at its quota",
+  "SOS threadreturns: the Thread give was refused: this process is at its quota",
+  "SOS threadreturns: the refused Thread joins 7",
+  "SOS: process teardown handles={nine} threads={two} events={zero} waiters={zero} interrupts={zero} timers={zero} process={zero}",
+]
+
+[[case]]
+name = "thread_slots"
+# Thread slots are counted (spec 2). Each round makes threads until the
+# slab refuses one and lets go of every handle before the thread runs;
+# the threads still run, publish a handle onto themselves and exit
+# through another, and root then releases the published one. `first=7`
+# is the slab less root's own thread, and `again=7` is every exited
+# slot coming back once nothing named it.
+root-pkg = "tests/thread-slots"
+expect-out = [
+  "{banner}",
+  "SOS threadslots: first=7 again=7",
+  "SOS threadslots: done",
+]
+
+[[case]]
+name = "thread_exit"
+# `ThreadOp.Exit` releases the handle it is invoked through (spec 2,
+# 2.10). Root keeps a worker's creator handle and joins it twice after
+# the worker exited through its own: the code reads both times. Root
+# then makes more workers than the slab holds, each exiting through the
+# only name its exited thread has, and none is refused because each
+# slot came back at its exit. `child-churn` does the same against a
+# Thread quota of four (`churned 8`), then ends its process by exiting
+# its last thread; the exit line carries its code and the teardown line
+# follows. A second `child-churn`, in its deadlock role, parks its main
+# thread and lets its only other thread exit through its only handle,
+# while root waits on it with no timeout: nothing can run and nothing
+# can wake a thread, so the kernel stops the machine with its deadlock
+# report and exit status. That is the last phase, as nothing runs after
+# the stop.
+root-pkg = "tests/thread-exit"
+children = ["tests/child-churn"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS threadexit: the kept handle joins 71, and again 71",
+  "SOS threadexit: churned 20 workers, 21 ran",
+  "SOS childchurn: churned 8 workers, 8 ran",
+  "SOS: process exit: code={churn_mark} process={one}",
+  "SOS: process teardown handles={two} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={one}",
+  "SOS threadexit: the churn child ended through its last thread",
+  "SOS childchurn: parking the main thread",
+  "SOS: deadlock: every thread is blocked and nothing can wake one",
+]
+expect-clean-exit = false
+expect-status = 7
+
+[[case]]
+name = "thread_donate"
+# Donation of the thread and pipe kinds.
+#
+# The risk first: a donated thread is not proven by a count, because what
+# matters is the context-switch path. So the case starts a thread whose slot
+# and frame are both in donated memory, watches it yield three times, and
+# reads its exit code back through a join. `TTT` is the three switches;
+# `code=33` is the register file surviving them.
+#
+# A donated thread is started, yields and is joined, so the context-switch
+# path runs on a frame in donated memory.
+root-pkg = "tests/thread-donate"
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS threaddonate: floor=8 ninth refused: no room for what was asked",
+  "SOS threaddonate: donated a page of threads",
+  "SOS threaddonate: extent thread created",
+  "TTT",
+  "SOS threaddonate: extent thread joined code=33",
+  "SOS threaddonate: done",
+]
+
+[[case]]
+name = "thread_entry_not_exec"
+# A thread's entry must lie in memory the process can execute. A
+# child is launched once per role and makes a thread of its own with
+# an entry in its writable data and then in its read-only data (each
+# ends it with `BadEntry`, status word 131078), then at the first
+# address past its code (the code row's upper bound excludes it), then
+# in its code (the thread is made and the child exits with its own OK
+# code). Every refused address is inside the child's region.
+root-pkg = "tests/thread-entry-not-exec"
+children = ["tests/child-exec-fault"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS entryexec: an entry in the child's writable data is refused",
+  "SOS entryexec: an entry in its read-only data is refused",
+  "SOS entryexec: an entry just past its code is refused",
+  "SOS entryexec: an entry in its code is made",
+  "SOS entryexec: done",
+]
+
+[[case]]
+name = "thread_run"
+root-pkg = "tests/thread-run"
+children = ["tests/child-thread-run"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS threadrun: joined doubled(21)=42 and squared(12)=144\nSOS: process exit: code={zero} process={one}",
+  "SOS threadrun: join ended status=65536\n",
+  '''
+SOS threadrun: the main thread holds the lock, and its line is whole
+SOS threadrun: a thread's line waited for it
+SOS threadrun: a thread holds the lock, and its line is whole
+SOS threadrun: the main thread's line waited for it
+SOS: process exit: code={zero} process={one}''',
+  "SOS threadrun: lock ended status=65536\n",
+  "SOS threadrun: a spinning waiter took the lock at step 2\nSOS: process exit: code={zero} process={one}",
+  "SOS threadrun: spin ended status=65536\n",
+  "SOS threadrun: a thread holds the lock, and its line is whole\nSOS: process fault: the program panicked process={one} text=panic at lib.saw:",
+  ": SOS threadrun: the main thread panicked while a thread held the output lock\nSOS: process teardown handles=",
+  " process={one}\n",
+  "SOS threadrun: claim ended status=131086\n",
+  "SOS: process fault: the program panicked process={one} text=panic at lib.saw:",
+  ": SOS threadrun: thread 7 panicked\nSOS: process teardown handles=",
+  " process={one}\n",
+  "SOS threadrun: panic ended status=131086\n",
+  "SOS threadrun: refused: this process is at its quota; threads 1 and handles 4 before, 1 and 4 after\nSOS: process exit: code={zero} process={one}",
+  "SOS threadrun: no room for a thread ended status=65536\n",
+  "SOS threadrun: refused: this process is at its quota; threads 1 and handles 4 before, 1 and 4 after\nSOS: process exit: code={zero} process={one}",
+  "SOS threadrun: no room for its own handle ended status=65536\n",
+  "SOS: process fault: the program panicked process={one} text=panic at rt.saw:",
+  ": sos: thread_create(run:) needs Start, Mint and Control on the new thread's handle\nSOS: process teardown handles=",
+  " process={one}\n",
+  "SOS threadrun: no mint ended status=131086\n",
+  "SOS: process fault: the program panicked process={one} text=panic at rt.saw:",
+  ": sos: thread_create(run:) needs Start, Mint and Control on the new thread's handle\nSOS: process teardown handles=",
+  " process={one}\n",
+  "SOS threadrun: no start ended status=131086\n",
+  "SOS: process fault: the program panicked process={one} text=panic at system.saw:",
+  ": sos: thread_create(run:) works only through the caller's own Process handle, from System.process_self()\nSOS: process teardown handles=",
+  " process={one}\n",
+  "SOS threadrun: own pid ended status=131086\n",
+  "SOS: process fault: the program panicked process={one} text=panic at system.saw:",
+  ": sos: thread_create(run:) works only through the caller's own Process handle, from System.process_self()\nSOS: process teardown handles=",
+  " process={one}\n",
+  "SOS threadrun: root pid ended status=131086\n",
+  "SOS: process fault: the program panicked process={one} text=panic at rt.saw:",
+  ": sos: thread_create(run:) needs Start, Mint and Control on the new thread's handle\nSOS: process teardown handles=",
+  " process={one}\n",
+  "SOS threadrun: no control ended status=131086\n",
+  "SOS: process fault: access denied process={one}",
+  "SOS threadrun: given back ended status=131075\n",
+  "SOS threadrun: done",
+]
+
+[[case]]
+name = "thread_take"
+# Two threads that both take the boot set (`child-thread-take`,
+# beside `death-notify`'s root): the first takes it and prints, and
+# the second's take panics before it prints, ending the process.
+# With no tick, the first runs to its exit before the second runs.
+root-pkg = "tests/death-notify"
+children = ["tests/child-thread-take"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS deathnotify: started",
+  "SOS threadtake: thread 1 took the boot set\nSOS: process fault: the program panicked process={one} text=panic at lib.saw:",
+  ": sos: the boot set was taken already\nSOS: process teardown handles=",
+  " process={one}\n",
+  "SOS deathnotify: woke key=44 status=131086\n",
+  "SOS deathnotify: done",
+]

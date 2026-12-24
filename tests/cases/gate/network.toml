@@ -1,0 +1,1634 @@
+# A case that boots `tests/net-client` begins with the network driver's two
+# start lines and the client's attach line, but one whose device offers other
+# features or whose link starts down.
+#
+# A `svc-net` case ends in the order each end causes the next: the
+# application's exit, its connection gone at `svc-net`, `svc-net` idle and its
+# exit, then the driver's. The driver's counts and root's lines for the
+# application and `svc-net` are left out: a frame sent again moves the one,
+# and where the other lands among `svc-net`'s lines is the scheduler's.
+format = 1
+
+[lists]
+driver_up = [
+  "SOS netdrv: virtio-mmio version 2, network device, features version_1 mac status\n",
+  "SOS netdrv: mac 52:54:00:12:34:56, link up, mtu 1500, queues 64 and 64",
+]
+# The peer's log for a pinger's three pings (`tests/net-ping`): the guest
+# announces its address, asks for the gateway's, and sends three echo
+# requests, each answered.
+ping_peer = [
+  "peer: arp announce 10.0.2.15 at 52:54:00:12:34:56",
+  "peer: arp request for 10.0.2.2 from 10.0.2.15 at 52:54:00:12:34:56, answered",
+  "peer: echo request 1 from 10.0.2.15, 56 bytes, answered",
+  "peer: echo request 2 from 10.0.2.15, 56 bytes, answered",
+  "peer: echo request 3 from 10.0.2.15, 56 bytes, answered",
+  "peer: closed after 5 frames",
+]
+# The peer's log for one ping: the announcement, the ARP request and the echo
+# request, the last two answered.
+one_ping_peer = [
+  "peer: arp announce 10.0.2.15 at 52:54:00:12:34:56",
+  "peer: arp request for 10.0.2.2 from 10.0.2.15 at 52:54:00:12:34:56, answered",
+  "peer: echo request 1 from 10.0.2.15, 56 bytes, answered",
+  "peer: closed after 3 frames",
+]
+
+[[case]]
+name = "net_svc_seed_late"
+# The seed arrives after a process has begun to wait for it. The CPU
+# has no source, so the kernel boots unseeded and the child's first
+# draw answers `Unseeded`. The child draws as `svc-net` does, through
+# `seeddraw`, which prints its waiting line once however many times
+# it retries. Root, which holds `entropy-add` (an image description
+# may not name it), waits several of the child's retries and then
+# adds a seed, and the child's draw goes through. Root's wait is a
+# lower bound only: the case reads no count of retries.
+arches = ["riscv32", "riscv32-flat"]
+root-pkg = "tests/seed-late-root"
+children = ["tests/seed-late-child"]
+cpu = { riscv32 = "rv32", riscv32-flat = "rv32" }
+expect-out = [
+  "{banner}",
+  "SOS: random unseeded: no source\n",
+  "SOS seedlatechild: waiting for the kernel's random seed",
+  "SOS seedlate: seeding",
+  "SOS seedlatechild: drew",
+  "SOS seedlate: the child ended status=",
+]
+# The waiting line is printed once, not once a retry.
+expect-regex = [
+  "(?s)\\A(?:(?!waiting for the kernel's random seed).)*waiting for the kernel's random seed(?:(?!waiting for the kernel's random seed).)*\\Z",
+]
+
+[[case]]
+name = "virtio_probe"
+# The first virtio-mmio transport a process is given: the image names
+# `VIRTIO7` (`VIRTIO24` on arm64, whose window is a page of eight transports
+# in the second device block), where the runner places the network device, and
+# the probe reads its identity registers (`tests/virtio-probe`). The case
+# boots with the network path (the peer, and QEMU paused until it connects),
+# so it also holds that start-up: the peer's port, the stream connected before
+# the guest runs, and a peer that sees no frame and closes when QEMU does. The
+# registers are QEMU's answer, not a clock's: "virt" (0x74726976), version 2
+# (the transports are modern), DeviceID 1 (a network card) and the vendor
+# "QEMU" (0x554D4551).
+arches = ["riscv32", "riscv32-flat", "arm64"]
+net = { script = "ping" }
+expect-out = [
+  "{banner}",
+  "SOS virtio probe: magic=1953655158 version=2 device=1 vendor=1431127377",
+  "root: probe ended status=65536",
+]
+expect-peer = ["peer: closed after 0 frames"]
+
+[case.image-file]
+riscv32 = "virtio_probe.toml"
+riscv32-flat = "virtio_probe_flat.toml"
+arm64 = "virtio_probe_arm64.toml"
+
+[[case]]
+name = "virtio_probe_empty"
+# The same image with no device on the bus: the transport still
+# answers its magic, version and vendor, and reads DeviceID 0, which
+# is how a driver tells an empty transport from a card.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+net = { script = "ping", device = "none" }
+expect-out = [
+  "{banner}",
+  "SOS virtio probe: magic=1953655158 version=2 device=0 vendor=1431127377",
+  "root: probe ended status=65536",
+]
+expect-peer = ["peer: closed after 0 frames"]
+
+[case.image-file]
+riscv32 = "virtio_probe_empty.toml"
+riscv32-flat = "virtio_probe_empty_flat.toml"
+arm64 = "virtio_probe_empty_arm64.toml"
+
+[[case]]
+name = "virtio_probe_legacy"
+# The transports left legacy, as QEMU has them without
+# `force-legacy=false`: the same registers read version 1, which is
+# what a driver refuses.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+net = { script = "ping", legacy = true }
+expect-out = [
+  "{banner}",
+  "SOS virtio probe: magic=1953655158 version=1 device=1 vendor=1431127377",
+  "root: probe ended status=65536",
+]
+expect-peer = ["peer: closed after 0 frames"]
+
+[case.image-file]
+riscv32 = "virtio_probe_legacy.toml"
+riscv32-flat = "virtio_probe_legacy_flat.toml"
+arm64 = "virtio_probe_legacy_arm64.toml"
+
+[[case]]
+name = "virtio_probe_wrong_device"
+# Another device on the bus, which `device` places without a netdev
+# (a random-number generator, DeviceID 4).
+arches = ["riscv32", "riscv32-flat", "arm64"]
+net = { script = "ping", device = "virtio-rng-device" }
+expect-out = [
+  "{banner}",
+  "SOS virtio probe: magic=1953655158 version=2 device=4 vendor=1431127377",
+  "root: probe ended status=65536",
+]
+expect-peer = ["peer: closed after 0 frames"]
+
+[case.image-file]
+riscv32 = "virtio_probe_wrong_device.toml"
+riscv32-flat = "virtio_probe_wrong_device_flat.toml"
+arm64 = "virtio_probe_wrong_device_arm64.toml"
+
+[[case]]
+name = "net_ping"
+# The virtio network driver (`drivers/svc-virtio-net`) and a pinger
+# (`tests/net-ping`), which attaches, takes the ring the driver
+# allocated and pinned, and pings the peer three times.
+#
+# Every line is ordered by what causes it. The driver prints its two
+# start lines before it answers any request, so before the pinger's
+# `attached`; each reply follows the peer's answer to its request; and
+# the driver's counts are read after the last reply, by which time the
+# device has used every transmit chain (a frame is sent before the
+# peer can answer it, and the driver drains both used rings at each
+# interrupt) and every reply is published. The pinger ends its process
+# still holding its end, so the teardown after the kernel's exit line
+# releases it, and its terminal level is the driver's `client gone`;
+# the driver's exit line precedes root's report of it. Root's report
+# of the pinger is left out: when it lands beside the driver's lines
+# is the scheduler's choice, not a cause's.
+#
+# TX is the gratuitous ARP, the ARP request for the gateway and three
+# echo requests; RX the ARP reply and three echo replies.
+#
+# On arm64 the cases that take interrupts hold the board's four
+# transport rows between them, this one `VIRTIO16`, so a row whose
+# base or line is wrong stops one: its driver finds no network card,
+# or waits on a line that never fires.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+net = { script = "ping" }
+net-bus = { arm64 = 16 }
+expect-out = [
+  "{banner}",
+  { list = "driver_up" },
+  "SOS netping: attached, mac 52:54:00:12:34:56, mtu 1500, slots 8 and 8",
+  "SOS netping: link up",
+  "SOS netping: 10.0.2.15 pinging 10.0.2.2",
+  "SOS netping: reply 1 from 10.0.2.2, 56 bytes",
+  "SOS netping: reply 2 from 10.0.2.2, 56 bytes",
+  "SOS netping: reply 3 from 10.0.2.2, 56 bytes",
+  "SOS netping: driver rx=4 rx_dropped=0 tx=5 tx_errors=0 ring_faults=0",
+  "SOS netping: stack drops=0",
+  "SOS: process exit: code={zero} process={two}",
+  "SOS netdrv: client gone: device reset, ring unmapped",
+  "SOS netdrv: rx=4 tx=5 tx_errors=0 ring_faults=0 abandoned=0",
+  "SOS: process exit: code={zero} process={one}",
+  "root: net ended status=65536",
+]
+expect-peer = [{ list = "ping_peer" }]
+
+[case.image-file]
+riscv32 = "net_ping.toml"
+riscv32-flat = "net_ping_flat.toml"
+arm64 = "net_ping_arm64.toml"
+
+[[case]]
+name = "net_no_status"
+# `net_ping` with a device that does not offer `STATUS`
+# (`status=off`): the driver takes the link to be up, as virtio says
+# a driver without the feature should, and says so. On arm64 it holds
+# `VIRTIO8`.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+net = { script = "ping", props = "status=off" }
+net-bus = { arm64 = 8 }
+expect-out = [
+  "{banner}",
+  "SOS netdrv: virtio-mmio version 2, network device, features version_1 mac\n",
+  "SOS netdrv: mac 52:54:00:12:34:56, link assumed up, mtu 1500, queues 64 and 64",
+  "SOS netping: attached, mac 52:54:00:12:34:56, mtu 1500, slots 8 and 8",
+  "SOS netping: link up",
+  "SOS netping: 10.0.2.15 pinging 10.0.2.2",
+  "SOS netping: reply 1 from 10.0.2.2, 56 bytes",
+  "SOS netping: reply 2 from 10.0.2.2, 56 bytes",
+  "SOS netping: reply 3 from 10.0.2.2, 56 bytes",
+  "SOS netping: driver rx=4 rx_dropped=0 tx=5 tx_errors=0 ring_faults=0",
+  "SOS netping: stack drops=0",
+  "SOS: process exit: code={zero} process={two}",
+  "SOS netdrv: client gone: device reset, ring unmapped",
+  "SOS: process exit: code={zero} process={one}",
+  "root: net ended status=65536",
+]
+expect-peer = [{ list = "ping_peer" }]
+
+[case.image-file]
+riscv32 = "net_no_status.toml"
+riscv32-flat = "net_no_status_flat.toml"
+arm64 = "net_no_status_arm64.toml"
+
+[[case]]
+name = "net_mtu"
+# `net_ping` with a device that offers `MTU` (`host_mtu=1400`): a
+# frame of 1400 and its Ethernet header fits a slot, so the driver
+# takes the feature and reports the device's MTU, and the pinger is
+# told it. On arm64 it holds `VIRTIO0`.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+net = { script = "ping", props = "host_mtu=1400" }
+net-bus = { arm64 = 0 }
+expect-out = [
+  "{banner}",
+  "SOS netdrv: virtio-mmio version 2, network device, features version_1 mac status mtu\n",
+  "SOS netdrv: mac 52:54:00:12:34:56, link up, mtu 1400, queues 64 and 64",
+  "SOS netping: attached, mac 52:54:00:12:34:56, mtu 1400, slots 8 and 8",
+  "SOS netping: link up",
+  "SOS netping: 10.0.2.15 pinging 10.0.2.2",
+  "SOS netping: reply 1 from 10.0.2.2, 56 bytes",
+  "SOS netping: reply 2 from 10.0.2.2, 56 bytes",
+  "SOS netping: reply 3 from 10.0.2.2, 56 bytes",
+  "SOS netping: driver rx=4 rx_dropped=0 tx=5 tx_errors=0 ring_faults=0",
+  "SOS netping: stack drops=0",
+  "SOS: process exit: code={zero} process={two}",
+  "SOS netdrv: client gone: device reset, ring unmapped",
+  "SOS: process exit: code={zero} process={one}",
+  "root: net ended status=65536",
+]
+expect-peer = [{ list = "ping_peer" }]
+
+[case.image-file]
+riscv32 = "net_mtu.toml"
+riscv32-flat = "net_mtu_flat.toml"
+arm64 = "net_mtu_arm64.toml"
+
+[[case]]
+name = "net_wait_told"
+# `net_ping` with a pinger that first tells a `WaitEvent`: it posts the
+# request and drops the claim, so the driver's answer, the link's
+# state, goes nowhere. The driver keeps the event for the next
+# `WaitEvent`, which the pinger calls; one that dropped it would hold
+# that call for an event that never comes. On arm64 it holds the
+# profile's own `VIRTIO24`.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+net = { script = "ping" }
+expect-out = [
+  "{banner}",
+  "SOS netping: attached, mac 52:54:00:12:34:56, mtu 1500, slots 8 and 8",
+  "SOS netping: told a wait_event",
+  "SOS netping: link up",
+  "SOS netping: 10.0.2.15 pinging 10.0.2.2",
+  "SOS netping: reply 3 from 10.0.2.2, 56 bytes",
+  "SOS netping: driver rx=4 rx_dropped=0 tx=5 tx_errors=0 ring_faults=0",
+  "SOS: process exit: code={zero} process={two}",
+  "SOS netdrv: client gone: device reset, ring unmapped",
+  "SOS: process exit: code={zero} process={one}",
+  "root: net ended status=65536",
+]
+expect-peer = [{ list = "ping_peer" }]
+
+[case.image-file]
+riscv32 = "net_wait_told.toml"
+riscv32-flat = "net_wait_told_flat.toml"
+arm64 = "net_wait_told_arm64.toml"
+
+[[case]]
+name = "net_legacy"
+# The transports left legacy (version 1): the driver refuses the
+# transport by its version, having written no register, and exits 1
+# with nothing pinned. The pinger's `Attach` then answers
+# `PeerClosed`, and it ends too, so root stops the machine; whether
+# the pinger's line lands before root's report of the driver is the
+# scheduler's choice, so the case asserts the driver's side.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+net = { script = "ping", legacy = true }
+expect-out = [
+  "{banner}",
+  "SOS netdrv: refused: virtio-mmio version 1, not 2",
+  "SOS: process exit: code={one} process={one}",
+  "root: net ended status=65537",
+]
+expect-peer = ["peer: closed after 0 frames"]
+
+[case.image-file]
+riscv32 = "net_legacy.toml"
+riscv32-flat = "net_legacy_flat.toml"
+arm64 = "net_legacy_arm64.toml"
+
+[[case]]
+name = "net_wrong_device"
+# A device that is not a network card on the transport (a
+# random-number generator, DeviceID 4): refused by its DeviceID.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+net = { script = "ping", device = "virtio-rng-device" }
+expect-out = [
+  "{banner}",
+  "SOS netdrv: refused: device 4, not a network device",
+  "SOS: process exit: code={one} process={one}",
+  "root: net ended status=65537",
+]
+expect-peer = ["peer: closed after 0 frames"]
+
+[case.image-file]
+riscv32 = "net_wrong_device.toml"
+riscv32-flat = "net_wrong_device_flat.toml"
+arm64 = "net_wrong_device_arm64.toml"
+
+[[case]]
+name = "net_no_device"
+# No device on the transport (DeviceID 0). The driver was bound to
+# this transport by its image, so an empty one is said, against
+# virtio's rule for a driver that probes, which must stay quiet.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+net = { script = "ping", device = "none" }
+expect-out = [
+  "{banner}",
+  "SOS netdrv: no device at this transport",
+  "SOS: process exit: code={one} process={one}",
+  "root: net ended status=65537",
+]
+expect-peer = ["peer: closed after 0 frames"]
+
+[case.image-file]
+riscv32 = "net_no_device.toml"
+riscv32-flat = "net_no_device_flat.toml"
+arm64 = "net_no_device_arm64.toml"
+
+[[case]]
+name = "net_link_down_first"
+# The link is down when the driver starts (`set_link` before the guest
+# runs), so the driver reports `link down` and the client's first event
+# is `LinkDown`. The client says it is waiting, the harness raises the
+# link when that line is on the console, and the driver's
+# configuration-change interrupt becomes `LinkUp`; a ping is then
+# answered. The link is raised on the client's word and not after any
+# time.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+expect-out = [
+  "{banner}",
+  "SOS netdrv: virtio-mmio version 2, network device, features version_1 mac status\n",
+  "SOS netdrv: mac 52:54:00:12:34:56, link down, mtu 1500, queues 64 and 64",
+  "SOS netclient: attached, mac 52:54:00:12:34:56, mtu 1500, slots 8 and 8",
+  "SOS netclient: link down",
+  "SOS netclient: waiting for link",
+  "SOS netclient: link up",
+  "SOS netclient: 10.0.2.15 pinging 10.0.2.2",
+  "SOS netclient: reply 1 from 10.0.2.2, 56 bytes",
+  "SOS netclient: driver rx=2 rx_dropped=0 tx=3 tx_errors=0 ring_faults=0",
+  "SOS netclient: stack drops=0",
+  "SOS: process exit: code={zero} process={two}",
+  "SOS netdrv: client gone: device reset, ring unmapped",
+  "SOS netdrv: rx=2 tx=3 tx_errors=0 ring_faults=0 abandoned=0",
+  "SOS: process exit: code={zero} process={one}",
+  "root: net ended status=65536",
+]
+expect-peer = [{ list = "one_ping_peer" }]
+
+[case.image-file]
+riscv32 = "net_link_down_first.toml"
+riscv32-flat = "net_link_down_first_flat.toml"
+arm64 = "net_link_down_first_arm64.toml"
+
+[case.net]
+script = "ping"
+before-cont = [["set_link", { name = "net0", up = false }]]
+
+[[case.net.on-console]]
+text = "SOS netclient: waiting for link"
+qmp = ["set_link", { name = "net0", up = true }]
+
+[[case]]
+name = "net_tx_length"
+# A frame the driver will not send: one of 2000 bytes, which a slot
+# holds and the MTU (1500, and its Ethernet header) does not, and one of
+# 10, under an Ethernet header. Neither is a ring fault. Each is counted
+# in `tx_errors` and its slot completes as sent, and a ping after them
+# is answered. The peer logs the length of every frame it receives
+# (`log`): the two are not among them, and it closed after the three the
+# stack sent.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+net = { script = "log" }
+expect-out = [
+  "{banner}",
+  { list = "driver_up" },
+  "SOS netclient: attached, mac 52:54:00:12:34:56, mtu 1500, slots 8 and 8",
+  "SOS netclient: link up",
+  "SOS netclient: 10.0.2.15 pinging 10.0.2.2",
+  "SOS netclient: reply 1 from 10.0.2.2, 56 bytes",
+  "SOS netclient: driver rx=2 rx_dropped=0 tx=3 tx_errors=2 ring_faults=0",
+  "SOS netclient: stack drops=0",
+  "SOS: process exit: code={zero} process={two}",
+  "SOS netdrv: client gone: device reset, ring unmapped",
+  "SOS netdrv: rx=2 tx=3 tx_errors=2 ring_faults=0 abandoned=0",
+  "SOS: process exit: code={zero} process={one}",
+  "root: net ended status=65536",
+]
+expect-peer = [
+  "peer: frame 60 bytes",
+  "peer: arp announce 10.0.2.15 at 52:54:00:12:34:56",
+  "peer: frame 60 bytes",
+  "peer: arp request for 10.0.2.2 from 10.0.2.15 at 52:54:00:12:34:56, answered",
+  "peer: frame 98 bytes",
+  "peer: echo request 1 from 10.0.2.15, 56 bytes, answered",
+  "peer: closed after 3 frames",
+]
+
+[case.image-file]
+riscv32 = "net_tx_length.toml"
+riscv32-flat = "net_tx_length_flat.toml"
+arm64 = "net_tx_length_arm64.toml"
+
+[[case]]
+name = "net_ring_index_past"
+# A ring fault, as the driver has it (the connection ends, `ring_faults`
+# is 1, exit 2): the client stores the `ToServer` head at 2n + 3 (19 in
+# a ring of eight) and rings `Tx`. The driver releases its end of the
+# connection, so the client's next call is answered `PeerClosed`. Its
+# line follows the driver's exit because a wake does not preempt, and
+# the image arms no tick. Root's report of the client is left out: where
+# it lands beside the driver's lines is the scheduler's choice.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+net = { script = "ping" }
+expect-out = [
+  "{banner}",
+  { list = "driver_up" },
+  "SOS netclient: attached, mac 52:54:00:12:34:56, mtu 1500, slots 8 and 8",
+  "SOS netclient: link up",
+  "SOS netdrv: connection ended: an index past the slot count: 19, ring_faults=1",
+  "SOS netdrv: rx=0 tx=0 tx_errors=0 ring_faults=1 abandoned=0",
+  "SOS: process exit: code={two} process={one}",
+  "SOS netclient: stats after the fault: the other end of this connection is gone",
+  "root: net ended status=65538",
+]
+expect-peer = ["peer: closed after 0 frames"]
+
+[case.image-file]
+riscv32 = "net_ring_index_past.toml"
+riscv32-flat = "net_ring_index_past_flat.toml"
+arm64 = "net_ring_index_past_arm64.toml"
+
+[[case]]
+name = "net_ring_index_order"
+# The client sends one frame and waits for its slot to come back, then
+# stores the `ToServer` head back at 0 and rings `Tx`: an index in range
+# that the ring cannot be at, since the driver has taken a slot.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+net = { script = "ping" }
+expect-out = [
+  "{banner}",
+  { list = "driver_up" },
+  "SOS netclient: attached, mac 52:54:00:12:34:56, mtu 1500, slots 8 and 8",
+  "SOS netclient: link up",
+  "SOS netclient: one frame sent",
+  "SOS netdrv: connection ended: an index out of order: 0, ring_faults=1",
+  "SOS netdrv: rx=0 tx=1 tx_errors=0 ring_faults=1 abandoned=0",
+  "SOS: process exit: code={two} process={one}",
+  "SOS netclient: stats after the fault: the other end of this connection is gone",
+  "root: net ended status=65538",
+]
+expect-peer = [
+  "peer: arp announce 10.0.2.15 at 52:54:00:12:34:56",
+  "peer: closed after 1 frames",
+]
+
+[case.image-file]
+riscv32 = "net_ring_index_order.toml"
+riscv32-flat = "net_ring_index_order_flat.toml"
+arm64 = "net_ring_index_order_arm64.toml"
+
+[[case]]
+name = "net_ring_length_past"
+# The client writes 4096 as the length word of the first `ToServer`
+# slot, which holds 2048, publishes it and rings `Tx`.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+net = { script = "ping" }
+expect-out = [
+  "{banner}",
+  { list = "driver_up" },
+  "SOS netclient: attached, mac 52:54:00:12:34:56, mtu 1500, slots 8 and 8",
+  "SOS netclient: link up",
+  "SOS netdrv: connection ended: a length past the slot: 4096, ring_faults=1",
+  "SOS netdrv: rx=0 tx=0 tx_errors=0 ring_faults=1 abandoned=0",
+  "SOS: process exit: code={two} process={one}",
+  "SOS netclient: stats after the fault: the other end of this connection is gone",
+  "root: net ended status=65538",
+]
+expect-peer = ["peer: closed after 0 frames"]
+
+[case.image-file]
+riscv32 = "net_ring_length_past.toml"
+riscv32-flat = "net_ring_length_past_flat.toml"
+arm64 = "net_ring_length_past_arm64.toml"
+
+[[case]]
+name = "net_ring_tail_past"
+# The client stores the `ToClient` tail at 2n + 1 (17) and rings
+# `RxReturn`. Every slot of that ring holds a posted buffer, so the
+# driver reads the tail at the doorbell to see which are free.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+net = { script = "ping" }
+expect-out = [
+  "{banner}",
+  { list = "driver_up" },
+  "SOS netclient: attached, mac 52:54:00:12:34:56, mtu 1500, slots 8 and 8",
+  "SOS netclient: link up",
+  "SOS netdrv: connection ended: an index past the slot count: 17, ring_faults=1",
+  "SOS netdrv: rx=0 tx=0 tx_errors=0 ring_faults=1 abandoned=0",
+  "SOS: process exit: code={two} process={one}",
+  "SOS netclient: stats after the fault: the other end of this connection is gone",
+  "root: net ended status=65538",
+]
+expect-peer = ["peer: closed after 0 frames"]
+
+[case.image-file]
+riscv32 = "net_ring_tail_past.toml"
+riscv32-flat = "net_ring_tail_past_flat.toml"
+arm64 = "net_ring_tail_past_arm64.toml"
+
+[[case]]
+name = "net_attach_too_large"
+# An `Attach` for 256 slots each way, about a mebibyte, which the
+# driver's pool cannot hold: it is answered with the status `NoMemory`
+# and the connection stays, so an `Attach` of eight each way is then
+# answered, and a ping.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+net = { script = "ping" }
+expect-out = [
+  "{banner}",
+  { list = "driver_up" },
+  "SOS netclient: attach of 256 and 256: refused: NoMemory",
+  "SOS netclient: attached, mac 52:54:00:12:34:56, mtu 1500, slots 8 and 8",
+  "SOS netclient: link up",
+  "SOS netclient: 10.0.2.15 pinging 10.0.2.2",
+  "SOS netclient: reply 1 from 10.0.2.2, 56 bytes",
+  "SOS netclient: driver rx=2 rx_dropped=0 tx=3 tx_errors=0 ring_faults=0",
+  "SOS netclient: stack drops=0",
+  "SOS: process exit: code={zero} process={two}",
+  "SOS netdrv: client gone: device reset, ring unmapped",
+  "SOS netdrv: rx=2 tx=3 tx_errors=0 ring_faults=0 abandoned=0",
+  "SOS: process exit: code={zero} process={one}",
+  "root: net ended status=65536",
+]
+expect-peer = [{ list = "one_ping_peer" }]
+
+[case.image-file]
+riscv32 = "net_attach_too_large.toml"
+riscv32-flat = "net_attach_too_large_flat.toml"
+arm64 = "net_attach_too_large_arm64.toml"
+
+[[case]]
+name = "net_attach_handle"
+# An `Attach` that carries a handle (a page of the client's heap, which
+# can be sent) is `BadOp`, since a request carries none; a plain
+# `Attach` after it is answered.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+net = { script = "ping" }
+expect-out = [
+  "{banner}",
+  { list = "driver_up" },
+  "SOS netclient: attach carrying a handle: refused: BadOp",
+  "SOS netclient: attached, mac 52:54:00:12:34:56, mtu 1500, slots 8 and 8",
+  "SOS: process exit: code={zero} process={two}",
+  "SOS netdrv: client gone: device reset, ring unmapped",
+  "SOS netdrv: rx=0 tx=0 tx_errors=0 ring_faults=0 abandoned=0",
+  "SOS: process exit: code={zero} process={one}",
+  "root: net ended status=65536",
+]
+expect-peer = ["peer: closed after 0 frames"]
+
+[case.image-file]
+riscv32 = "net_attach_handle.toml"
+riscv32-flat = "net_attach_handle_flat.toml"
+arm64 = "net_attach_handle_arm64.toml"
+
+[[case]]
+name = "net_ring_no_pin"
+# The client calls `Pin` on the ring the driver gave it. The handle
+# carries `Map` and `Transfer` and not `Physical`, so the client can
+# neither learn the ring's address nor drop the driver's pin: the kernel
+# ends it with `AccessDenied`, and the driver, finding its client gone,
+# resets the device and unpins and unmaps the ring. Root's report of the
+# client is left out: where it lands beside the driver's lines is the
+# scheduler's choice.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+net = { script = "ping" }
+expect-out = [
+  "{banner}",
+  { list = "driver_up" },
+  "SOS netclient: attached, mac 52:54:00:12:34:56, mtu 1500, slots 8 and 8",
+  "SOS netclient: link up",
+  "SOS netclient: pinning the ring",
+  "SOS: process fault: access denied process={two}",
+  "SOS netdrv: client gone: device reset, ring unmapped",
+  "SOS netdrv: rx=0 tx=0 tx_errors=0 ring_faults=0 abandoned=0",
+  "SOS: process exit: code={zero} process={one}",
+  "root: net ended status=65536",
+]
+expect-peer = ["peer: closed after 0 frames"]
+
+[case.image-file]
+riscv32 = "net_ring_no_pin.toml"
+riscv32-flat = "net_ring_no_pin_flat.toml"
+arm64 = "net_ring_no_pin_arm64.toml"
+
+[[case]]
+name = "net_ring_no_unpin"
+# The client calls `Unpin` on the ring the driver gave it. The handle
+# carries `Map` and `Transfer` and not `Physical`, so the client can
+# neither learn the ring's address nor drop the driver's pin: the kernel
+# ends it with `AccessDenied`, and the driver, finding its client gone,
+# resets the device and unpins and unmaps the ring. Root's report of the
+# client is left out: where it lands beside the driver's lines is the
+# scheduler's choice.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+net = { script = "ping" }
+expect-out = [
+  "{banner}",
+  { list = "driver_up" },
+  "SOS netclient: attached, mac 52:54:00:12:34:56, mtu 1500, slots 8 and 8",
+  "SOS netclient: link up",
+  "SOS netclient: unpinning the ring",
+  "SOS: process fault: access denied process={two}",
+  "SOS netdrv: client gone: device reset, ring unmapped",
+  "SOS netdrv: rx=0 tx=0 tx_errors=0 ring_faults=0 abandoned=0",
+  "SOS: process exit: code={zero} process={one}",
+  "root: net ended status=65536",
+]
+expect-peer = ["peer: closed after 0 frames"]
+
+[case.image-file]
+riscv32 = "net_ring_no_unpin.toml"
+riscv32-flat = "net_ring_no_unpin_flat.toml"
+arm64 = "net_ring_no_unpin_arm64.toml"
+
+[[case]]
+name = "net_protocol_states"
+# Each op of the protocol in a state that refuses it, and the status it
+# is answered with: an op byte that is none (`BadOp`, which is checked
+# first), a `Tx`, an `RxReturn`, a `WaitEvent` and a `Stats` before
+# `Attach` (`NotAttached`), an `Attach` of no slots (`BadArg`); then,
+# attached, a second `Attach` (`Attached`), a `WaitEvent` while one is
+# held (`Busy`), and a `Tx` and an `RxReturn` naming a slot a ring of
+# eight does not have, which the wire admits (`BadArg`). The client ends
+# holding its `WaitEvent`, so whether the driver counts it abandoned
+# before it sees the client gone is left out of the driver's last line.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+net = { script = "ping" }
+expect-out = [
+  "{banner}",
+  { list = "driver_up" },
+  "SOS netclient: an op that is none: refused: BadOp",
+  "SOS netclient: tx before attach: refused: NotAttached",
+  "SOS netclient: rx_return before attach: refused: NotAttached",
+  "SOS netclient: wait_event before attach: refused: NotAttached",
+  "SOS netclient: stats before attach: refused: NotAttached",
+  "SOS netclient: attach of no slots: refused: BadArg",
+  "SOS netclient: attached, mac 52:54:00:12:34:56, mtu 1500, slots 8 and 8",
+  "SOS netclient: a second attach: refused: Attached",
+  "SOS netclient: link up",
+  "SOS netclient: wait_event while one is held: refused: Busy",
+  "SOS netclient: tx past the ring: refused: BadArg",
+  "SOS netclient: rx_return past the ring: refused: BadArg",
+  "SOS: process exit: code={zero} process={two}",
+  "SOS netdrv: client gone: device reset, ring unmapped",
+  "SOS netdrv: rx=0 tx=0 tx_errors=0 ring_faults=0 abandoned=",
+  "SOS: process exit: code={zero} process={one}",
+  "root: net ended status=65536",
+]
+expect-peer = ["peer: closed after 0 frames"]
+
+[case.image-file]
+riscv32 = "net_protocol_states.toml"
+riscv32-flat = "net_protocol_states_flat.toml"
+arm64 = "net_protocol_states_arm64.toml"
+
+[[case]]
+name = "net_slow_client"
+# The peer answers `burst 20` with twenty datagrams, to a ring of eight
+# slots. The client takes frames and gives no slot back until all eight
+# are full (the ARP reply and seven datagrams), then gives one back at a
+# time and takes the frame it makes room for. The driver posts only the
+# slots that are free, and QEMU keeps the rest and stops reading the
+# peer's stream meanwhile: the datagrams arrive intact and in order, and
+# `rx_dropped` is 0.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+net = { script = "burst" }
+expect-out = [
+  "{banner}",
+  { list = "driver_up" },
+  "SOS netclient: attached, mac 52:54:00:12:34:56, mtu 1500, slots 8 and 8",
+  "SOS netclient: link up",
+  "SOS netclient: heard frame 1 of 20",
+  "SOS netclient: heard frame 2 of 20",
+  "SOS netclient: heard frame 3 of 20",
+  "SOS netclient: heard frame 4 of 20",
+  "SOS netclient: heard frame 5 of 20",
+  "SOS netclient: heard frame 6 of 20",
+  "SOS netclient: heard frame 7 of 20",
+  "SOS netclient: holding 8 frames",
+  "SOS netclient: heard frame 8 of 20",
+  "SOS netclient: heard frame 9 of 20",
+  "SOS netclient: heard frame 10 of 20",
+  "SOS netclient: heard frame 11 of 20",
+  "SOS netclient: heard frame 12 of 20",
+  "SOS netclient: heard frame 13 of 20",
+  "SOS netclient: heard frame 14 of 20",
+  "SOS netclient: heard frame 15 of 20",
+  "SOS netclient: heard frame 16 of 20",
+  "SOS netclient: heard frame 17 of 20",
+  "SOS netclient: heard frame 18 of 20",
+  "SOS netclient: heard frame 19 of 20",
+  "SOS netclient: heard frame 20 of 20",
+  "SOS netclient: 20 datagrams, in order",
+  "SOS netclient: driver rx=21 rx_dropped=0 tx=3 tx_errors=0 ring_faults=0",
+  "SOS: process exit: code={zero} process={two}",
+  "SOS netdrv: client gone: device reset, ring unmapped",
+  "SOS netdrv: rx=21 tx=3 tx_errors=0 ring_faults=0 abandoned=0",
+  "SOS: process exit: code={zero} process={one}",
+  "root: net ended status=65536",
+]
+expect-peer = [
+  "peer: arp announce 10.0.2.15 at 52:54:00:12:34:56",
+  "peer: arp request for 10.0.2.2 from 10.0.2.15 at 52:54:00:12:34:56, answered",
+  "peer: burst of 20 to 10.0.2.15:5000",
+  "peer: closed after 3 frames",
+]
+
+[case.image-file]
+riscv32 = "net_slow_client.toml"
+riscv32-flat = "net_slow_client_flat.toml"
+arm64 = "net_slow_client_arm64.toml"
+
+[[case]]
+name = "net_client_dies"
+# The client sends the announcement and an echo request, which waits for
+# the peer's ARP answer, waits for both frames' slots to come back, and
+# ends with its receive buffers posted and the peer's answer on its way.
+# The driver finds its client gone, resets the device and waits for the
+# reset to read as complete before it unmaps and releases the ring, so a
+# buffer the device still holds does not outlive its memory. How many
+# frames the driver received before that depends on when the answer
+# lands, so the line of counts is read from `tx=` on. The peer saw both
+# frames, as their slots coming back says.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+net = { script = "ping" }
+expect-out = [
+  "{banner}",
+  { list = "driver_up" },
+  "SOS netclient: attached, mac 52:54:00:12:34:56, mtu 1500, slots 8 and 8",
+  "SOS netclient: link up",
+  "SOS netclient: two frames sent, leaving with the receive buffers posted",
+  "SOS: process exit: code={zero} process={two}",
+  "SOS netdrv: client gone: device reset, ring unmapped",
+  " tx=2 tx_errors=0 ring_faults=0 abandoned=0",
+  "SOS: process exit: code={zero} process={one}",
+  "root: net ended status=65536",
+]
+expect-peer = [
+  "peer: arp announce 10.0.2.15 at 52:54:00:12:34:56",
+  "peer: arp request for 10.0.2.2 from 10.0.2.15 at 52:54:00:12:34:56, answered",
+  "peer: closed after 2 frames",
+]
+
+[case.image-file]
+riscv32 = "net_client_dies.toml"
+riscv32-flat = "net_client_dies_flat.toml"
+arm64 = "net_client_dies_arm64.toml"
+
+[[case]]
+name = "net_wait_abandoned"
+# The client posts a `WaitEvent` the driver has no event for and keeps
+# the claim. It then yields: this image arms no tick, so the yield
+# returns only once the driver has taken the request, attached it
+# one-shot and parked in `wait`. Dropping the claim writes the abandoned
+# delivery into the driver's `wait` there, before anything else is
+# posted (`tests/uart-cancel` is forced the same way). The ping that
+# follows asks `WaitEvent` again, which is answered; a driver that kept
+# the abandoned obligation would answer `Busy`. The driver's last line
+# counts the abandonment.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+net = { script = "ping" }
+expect-out = [
+  "{banner}",
+  { list = "driver_up" },
+  "SOS netclient: attached, mac 52:54:00:12:34:56, mtu 1500, slots 8 and 8",
+  "SOS netclient: link up",
+  "SOS netclient: wait_event posted",
+  "SOS netclient: claim dropped",
+  "SOS netclient: 10.0.2.15 pinging 10.0.2.2",
+  "SOS netclient: reply 1 from 10.0.2.2, 56 bytes",
+  "SOS netclient: driver rx=2 rx_dropped=0 tx=3 tx_errors=0 ring_faults=0",
+  "SOS netclient: stack drops=0",
+  "SOS: process exit: code={zero} process={two}",
+  "SOS netdrv: client gone: device reset, ring unmapped",
+  "SOS netdrv: rx=2 tx=3 tx_errors=0 ring_faults=0 abandoned=1",
+  "SOS: process exit: code={zero} process={one}",
+  "root: net ended status=65536",
+]
+expect-peer = [{ list = "one_ping_peer" }]
+
+[case.image-file]
+riscv32 = "net_wait_abandoned.toml"
+riscv32-flat = "net_wait_abandoned_flat.toml"
+arm64 = "net_wait_abandoned_arm64.toml"
+
+[[case]]
+name = "net_greeted"
+# The peer speaks first, and the client only listens: it sends nothing,
+# so nothing completes and no interrupt would make the driver post a
+# buffer later. The frame can be received only if the driver posted
+# receive buffers when it attached. The peer is held until the client's
+# attach line is on the console (its standard input, written by the
+# harness), since QEMU drops a frame it flushes to a device that is not
+# up yet; once the driver has posted its buffers the device takes the
+# frame, and one it has not would keep it queued for ever.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+expect-out = [
+  "{banner}",
+  { list = "driver_up" },
+  "SOS netclient: attached, mac 52:54:00:12:34:56, mtu 1500, slots 8 and 8",
+  "SOS netclient: link up",
+  "SOS netclient: heard 60 bytes from 52:55:0a:00:02:02 to ff:ff:ff:ff:ff:ff: hello from the peer",
+  "SOS: process exit: code={zero} process={two}",
+  "SOS netdrv: client gone: device reset, ring unmapped",
+  "SOS netdrv: rx=1 tx=0 tx_errors=0 ring_faults=0 abandoned=0",
+  "SOS: process exit: code={zero} process={one}",
+  "root: net ended status=65536",
+]
+expect-peer = ["peer: greeted with 60 bytes", "peer: closed after 0 frames"]
+
+[case.image-file]
+riscv32 = "net_greeted.toml"
+riscv32-flat = "net_greeted_flat.toml"
+arm64 = "net_greeted_arm64.toml"
+
+[case.net]
+script = "greet"
+on-console = [{ text = "SOS netclient: attached", peer = "go\n" }]
+
+[[case]]
+name = "net_tcp_echo"
+# A TCP connection through the stack to the peer's echo server: the
+# SYN waits on the peer's address, the handshake, a message written
+# and read back, and the close, the client's FIN first and the peer's
+# taking it to TIME-WAIT. Every step waits on a frame the peer sends
+# for the one before it, and nothing waits on the clock, so nothing is
+# retransmitted. The ping last orders the final acknowledgment ahead of
+# the echo reply on the wire. The client sends the announcement, the
+# ARP request, the SYN, the handshake's ACK, the data, the ACK of the
+# echo, the FIN, the ACK of the peer's FIN and the echo request, and
+# takes the ARP reply, the SYN,ACK, the echo, the peer's FIN and the
+# echo reply.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+net = { script = "tcp_echo" }
+expect-out = [
+  "{banner}",
+  { list = "driver_up" },
+  "SOS netclient: attached, mac 52:54:00:12:34:56, mtu 1500, slots 8 and 8",
+  "SOS netclient: link up",
+  "SOS netclient: tcp connected to 10.0.2.2:7",
+  "SOS netclient: tcp wrote 14 bytes",
+  "SOS netclient: tcp read back: hello over tcp",
+  "SOS netclient: tcp TIME-WAIT",
+  "SOS netclient: reply 1 from 10.0.2.2, 56 bytes",
+  "SOS netclient: driver rx=5 rx_dropped=0 tx=9 tx_errors=0 ring_faults=0",
+  "SOS netclient: stack drops=0",
+  "SOS netclient: tcp drops=0",
+  "SOS: process exit: code={zero} process={two}",
+  "SOS netdrv: client gone: device reset, ring unmapped",
+  "SOS netdrv: rx=5 tx=9 tx_errors=0 ring_faults=0 abandoned=0",
+  "SOS: process exit: code={zero} process={one}",
+  "root: net ended status=65536",
+]
+expect-peer = [
+  "peer: arp announce 10.0.2.15 at 52:54:00:12:34:56",
+  "peer: arp request for 10.0.2.2 from 10.0.2.15 at 52:54:00:12:34:56, answered",
+  "peer: tcp syn from 10.0.2.15:ephemeral to port 7, answered",
+  "peer: tcp established",
+  "peer: tcp 14 bytes, echoed",
+  "peer: tcp fin, answered with fin",
+  "peer: tcp closed",
+  "peer: echo request 1 from 10.0.2.15, 56 bytes, answered",
+  "peer: closed after 9 frames",
+]
+
+[case.image-file]
+riscv32 = "net_tcp_echo.toml"
+riscv32-flat = "net_tcp_echo_flat.toml"
+arm64 = "net_tcp_echo_arm64.toml"
+
+[[case]]
+name = "net_tcp_reorder"
+# `net_tcp_echo` against the peer's `tcp_reorder` script: the same
+# client, but the peer sends the echo as two segments, the second
+# half first, and never sends either again. The stack must keep the
+# half that arrives ahead of its place, answer it with the
+# acknowledgment of what it has, and deliver both halves in order
+# when the first arrives, or the client reads back less than it
+# wrote. The client sends one more frame than in `net_tcp_echo`, the
+# acknowledgment of the first half arrived, and takes one more, the
+# second segment of the echo. The kept segment is not a drop.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+net = { script = "tcp_reorder" }
+expect-out = [
+  "{banner}",
+  { list = "driver_up" },
+  "SOS netclient: attached, mac 52:54:00:12:34:56, mtu 1500, slots 8 and 8",
+  "SOS netclient: link up",
+  "SOS netclient: tcp connected to 10.0.2.2:7",
+  "SOS netclient: tcp wrote 14 bytes",
+  "SOS netclient: tcp read back: hello over tcp",
+  "SOS netclient: tcp TIME-WAIT",
+  "SOS netclient: reply 1 from 10.0.2.2, 56 bytes",
+  "SOS netclient: driver rx=6 rx_dropped=0 tx=10 tx_errors=0 ring_faults=0",
+  "SOS netclient: stack drops=0",
+  "SOS netclient: tcp drops=0",
+  "SOS: process exit: code={zero} process={two}",
+  "SOS netdrv: client gone: device reset, ring unmapped",
+  "SOS netdrv: rx=6 tx=10 tx_errors=0 ring_faults=0 abandoned=0",
+  "SOS: process exit: code={zero} process={one}",
+  "root: net ended status=65536",
+]
+expect-peer = [
+  "peer: arp announce 10.0.2.15 at 52:54:00:12:34:56",
+  "peer: arp request for 10.0.2.2 from 10.0.2.15 at 52:54:00:12:34:56, answered",
+  "peer: tcp syn from 10.0.2.15:ephemeral to port 7, answered",
+  "peer: tcp established",
+  "peer: tcp 14 bytes, echoed in two segments, the second first",
+  "peer: tcp fin, answered with fin",
+  "peer: tcp closed",
+  "peer: echo request 1 from 10.0.2.15, 56 bytes, answered",
+  "peer: closed after 10 frames",
+]
+
+[case.image-file]
+riscv32 = "net_tcp_reorder.toml"
+riscv32-flat = "net_tcp_reorder_flat.toml"
+arm64 = "net_tcp_reorder_arm64.toml"
+
+[[case]]
+name = "net_svc_udp"
+# `svc-net`, the stack as a server of `sockproto`, between the virtio
+# network driver and one application of `tests/sock-client`, against the
+# peer's `svc` script. `svc-net` runs the stack's clock on a Timer, so a
+# host stall that delays an answer past a retransmission timeout has the
+# guest send a frame again: the peer answers it as it did the first, and
+# neither logs nor counts it, so its log is the same either way: an ARP
+# request, a DHCP message, a DNS query (every retry of a `Resolve` is
+# answered as the first was) and a TCP segment or SYN. No line this
+# asserts counts anything that accrues with time. The application's end,
+# every connection's, and `svc-net`'s idle follow from what each side did,
+# never from a clock.
+#
+# Two answers are given up on in `svc-net`'s defaults, and a stall longer than
+# either would redden a case: a frame waiting on the peer's address is dropped
+# after `arp.PENDING_TIMEOUT_MS` (3 s; TCP sends again, a UDP datagram is
+# lost), and a `Resolve` is answered `TimedOut` after `DNS_TRIES` tries
+# `DNS_RETRY_MS` apart (3 s) with no answer taken. A stall of the peer's
+# process does it, and so does one of the whole host, after which the guest's
+# clock has jumped: `svc-net` takes the frames the driver published before it
+# ages anything, so what arrived in the stall is not given up on. The gate's
+# images give neither up: their `nettiming`
+# (`tests/images/svcnet/patient.saw`) is an hour for the first and an hour of
+# tries for the second, while a retry keeps its protocol interval, and
+# `net_svc_udp_stalled` and `net_svc_refusals_stalled` hold that with a peer
+# that answers its first ARP request and first DNS query `NET_STALL_MS` late
+# (`stall-ms`). `_stalled_standard` copies of those two run the same stall
+# against an image that states no `nettiming`, and must be red. The other
+# `net_*` cases (`net_dns`, `net_dhcp`, `net_tcp_*`, `net_ping`, ...) run a
+# stack that keeps no clock, and give nothing up.
+#
+# A UDP echo through `svc-net`, whose interface comes up by DHCP, its
+# default: the DISCOVER and the REQUEST from 0.0.0.0, the lease, then
+# the announcement. The application reads the interface's addresses,
+# opens a socket, sends a datagram to the peer's echo port and takes
+# its echo with its source, and closes. `svc-net` ends once every
+# connection has: the application's, and the second, which no
+# application attached.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+net = { script = "svc" }
+expect-out = [
+  "{banner}",
+  { list = "driver_up" },
+  "SOS svcnet: driver attached, mac 52:54:00:12:34:56, mtu 1500",
+  "SOS svcnet: up 10.0.2.15 netmask 255.255.255.0 gateway 10.0.2.2 dns 10.0.2.3, by dhcp",
+  "SOS sockclient: attached, slots 4 and 4",
+  "SOS sockclient: interface 10.0.2.15 gateway 10.0.2.2 dns 10.0.2.3 mtu 1500",
+  "SOS sockclient: udp socket 0 on an ephemeral port",
+  "SOS sockclient: udp echo from 10.0.2.2:7: hello over udp",
+  "SOS sockclient: udp closed",
+  "SOS: process exit: code={zero} process={three}",
+  "SOS svcnet: connection 0 gone",
+  "SOS svcnet: idle: aborted=0 ring_faults=0 rings_refused=0 short=0 dropped=0",
+  "SOS: process exit: code={zero} process={two}",
+  "SOS netdrv: client gone: device reset, ring unmapped",
+  "SOS: process exit: code={zero} process={one}",
+  "root: net ended status=65536",
+]
+expect-peer = [
+  "peer: dhcp discover from 52:54:00:12:34:56, offered 10.0.2.15",
+  "peer: dhcp request for 10.0.2.15 from 52:54:00:12:34:56, acked",
+  "peer: arp announce 10.0.2.15 at 52:54:00:12:34:56",
+  "peer: arp request for 10.0.2.2 from 10.0.2.15 at 52:54:00:12:34:56, answered",
+  "peer: udp 14 bytes from 10.0.2.15:ephemeral to port 7, echoed",
+  "peer: closed after 5 frames",
+]
+
+[case.image-file]
+riscv32 = "net_svc_udp.toml"
+riscv32-flat = "net_svc_udp_flat.toml"
+arm64 = "net_svc_udp_arm64.toml"
+
+[[case]]
+name = "net_svc_udp_stalled"
+# `net_svc_udp` (its ARP wait) and `net_svc_refusals` (its ARP wait and its
+# `Resolve`) against a peer that answers the first ARP request and the first
+# DNS query 4 s late, past ARP's 3 s and a `Resolve`'s three tries. The gate's
+# `nettiming` outlasts it; the same stall against an image that states no
+# `nettiming`, which gives up at 3 s, must be red.
+like = "net_svc_udp"
+arches = ["riscv32"]
+image-file = { riscv32 = "net_svc_udp_stalled.toml" }
+net = { script = "svc", stall-ms = 4000 }
+
+[[case]]
+name = "net_svc_udp_stalled_standard"
+# The datagram dropped at 3 s is never echoed, so the application waits until
+# the run's timeout.
+like = "net_svc_udp"
+arches = ["riscv32"]
+image-file = { riscv32 = "net_svc_udp_stalled_standard.toml" }
+net = { script = "svc", stall-ms = 4000 }
+timeout-s = 20
+timeout-red = "a datagram the stack dropped after its give-up is lost without a word, so nothing the client can count tells a lost echo from a late one but the clock"
+red-by = ["QEMU hung"]
+
+[[case]]
+name = "net_svc_dns_pinned"
+# `net_svc_udp` with the interface's setup `DhcpDns`: the address from
+# the lease and the DNS server the setup names (the peer, 10.0.2.2)
+# in place of the one the lease names (10.0.2.3). The stack's line and
+# the interface the application reads say the setup's; with the lease's
+# taken they would say 10.0.2.3.
+arches = ["riscv32"]
+image-file = { riscv32 = "net_svc_dns_pinned.toml" }
+net = { script = "svc" }
+expect-out = [
+  "{banner}",
+  { list = "driver_up" },
+  "SOS svcnet: driver attached, mac 52:54:00:12:34:56, mtu 1500",
+  "SOS svcnet: up 10.0.2.15 netmask 255.255.255.0 gateway 10.0.2.2 dns 10.0.2.2, by dhcp",
+  "SOS sockclient: attached, slots 4 and 4",
+  "SOS sockclient: interface 10.0.2.15 gateway 10.0.2.2 dns 10.0.2.2 mtu 1500",
+  "SOS sockclient: udp socket 0 on an ephemeral port",
+  "SOS sockclient: udp echo from 10.0.2.2:7: hello over udp",
+  "SOS sockclient: udp closed",
+  "SOS: process exit: code={zero} process={three}",
+  "SOS svcnet: connection 0 gone",
+  "SOS svcnet: idle: aborted=0 ring_faults=0 rings_refused=0 short=0 dropped=0",
+  "SOS: process exit: code={zero} process={two}",
+  "SOS netdrv: client gone: device reset, ring unmapped",
+  "SOS: process exit: code={zero} process={one}",
+  "root: net ended status=65536",
+]
+expect-peer = [
+  "peer: dhcp discover from 52:54:00:12:34:56, offered 10.0.2.15",
+  "peer: dhcp request for 10.0.2.15 from 52:54:00:12:34:56, acked",
+  "peer: arp announce 10.0.2.15 at 52:54:00:12:34:56",
+  "peer: arp request for 10.0.2.2 from 10.0.2.15 at 52:54:00:12:34:56, answered",
+  "peer: udp 14 bytes from 10.0.2.15:ephemeral to port 7, echoed",
+  "peer: closed after 5 frames",
+]
+
+[[case]]
+name = "net_svc_ids_differ"
+# `net_svc_udp`'s image booted twice with the peer logging every DHCP
+# transaction id and DNS (id, port) the guest drew (`svc_ids`): each
+# boot logs some, and the two boots' sets differ, since `svc-net`'s
+# secret comes from the kernel's generator. The case asserts that the
+# numbers differ, never what they are.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+net = { script = "svc_ids" }
+boots = 2
+differ-peer = "ids: "
+expect-out = [
+  "{banner}",
+  { list = "driver_up" },
+  "SOS svcnet: driver attached, mac 52:54:00:12:34:56, mtu 1500",
+  "SOS svcnet: up 10.0.2.15 netmask 255.255.255.0 gateway 10.0.2.2 dns 10.0.2.3, by dhcp",
+  "SOS sockclient: attached, slots 4 and 4",
+  "SOS sockclient: interface 10.0.2.15 gateway 10.0.2.2 dns 10.0.2.3 mtu 1500",
+  "SOS sockclient: udp socket 0 on an ephemeral port",
+  "SOS sockclient: udp echo from 10.0.2.2:7: hello over udp",
+  "SOS sockclient: udp closed",
+  "SOS: process exit: code={zero} process={three}",
+  "SOS svcnet: connection 0 gone",
+  "SOS svcnet: idle: aborted=0 ring_faults=0 rings_refused=0 short=0 dropped=0",
+  "SOS: process exit: code={zero} process={two}",
+  "SOS netdrv: client gone: device reset, ring unmapped",
+  "SOS: process exit: code={zero} process={one}",
+  "root: net ended status=65536",
+]
+expect-peer = [
+  "peer: dhcp discover from 52:54:00:12:34:56, offered 10.0.2.15",
+  "peer: dhcp request for 10.0.2.15 from 52:54:00:12:34:56, acked",
+  "peer: arp announce 10.0.2.15 at 52:54:00:12:34:56",
+  "peer: arp request for 10.0.2.2 from 10.0.2.15 at 52:54:00:12:34:56, answered",
+  "peer: udp 14 bytes from 10.0.2.15:ephemeral to port 7, echoed",
+  "peer: closed after 5 frames",
+]
+
+[case.image-file]
+riscv32 = "net_svc_ids_differ.toml"
+riscv32-flat = "net_svc_ids_differ_flat.toml"
+arm64 = "net_svc_ids_differ_arm64.toml"
+
+[[case]]
+name = "net_svc_tcp"
+# A TCP echo through `svc-net`: the connection held until the
+# handshake is done, a message written and read back, and the close.
+# The application ends at once; `svc-net` ends only when the close it
+# asked for has reached TIME-WAIT, the peer's FIN acknowledged.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+net = { script = "svc" }
+expect-out = [
+  "{banner}",
+  { list = "driver_up" },
+  "SOS svcnet: driver attached, mac 52:54:00:12:34:56, mtu 1500",
+  "SOS svcnet: up 10.0.2.15 netmask 255.255.255.0 gateway 10.0.2.2 dns 10.0.2.2, static",
+  "SOS sockclient: attached, slots 4 and 4",
+  "SOS sockclient: tcp socket 0 on an ephemeral port",
+  "SOS sockclient: tcp keepalive on",
+  "SOS sockclient: tcp read back: hello over tcp",
+  "SOS sockclient: tcp closed",
+  "SOS: process exit: code={zero} process={three}",
+  "SOS svcnet: connection 0 gone",
+  "SOS svcnet: idle: aborted=0 ring_faults=0 rings_refused=0 short=0 dropped=0",
+  "SOS: process exit: code={zero} process={two}",
+  "SOS netdrv: client gone: device reset, ring unmapped",
+  "SOS: process exit: code={zero} process={one}",
+  "root: net ended status=65536",
+]
+expect-peer = [
+  "peer: arp announce 10.0.2.15 at 52:54:00:12:34:56",
+  "peer: arp request for 10.0.2.2 from 10.0.2.15 at 52:54:00:12:34:56, answered",
+  "peer: tcp syn from 10.0.2.15:ephemeral to port 7, answered",
+  "peer: tcp established",
+  "peer: tcp 14 bytes, echoed",
+  "peer: tcp fin, answered with fin",
+  "peer: tcp closed",
+  "peer: closed after 8 frames",
+]
+
+[case.image-file]
+riscv32 = "net_svc_tcp.toml"
+riscv32-flat = "net_svc_tcp_flat.toml"
+arm64 = "net_svc_tcp_arm64.toml"
+
+[[case]]
+name = "net_svc_client_dies"
+# The application ends holding a TCP connection to the peer's echo.
+# Its end is its connection's peer-closed, which closes every socket
+# it held: `svc-net` aborts the connection, and the peer sees the
+# reset. `svc-net` ends once the reset has gone out.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+net = { script = "svc" }
+expect-out = [
+  "{banner}",
+  { list = "driver_up" },
+  "SOS svcnet: driver attached, mac 52:54:00:12:34:56, mtu 1500",
+  "SOS svcnet: up 10.0.2.15 netmask 255.255.255.0 gateway 10.0.2.2 dns 10.0.2.2, static",
+  "SOS sockclient: attached, slots 4 and 4",
+  "SOS sockclient: tcp socket 0 on an ephemeral port",
+  "SOS sockclient: tcp keepalive on",
+  "SOS sockclient: tcp read back: hello over tcp",
+  "SOS sockclient: leaving with the connection open",
+  "SOS: process exit: code={zero} process={three}",
+  "SOS svcnet: connection 0 gone",
+  "SOS svcnet: idle: aborted=1 ring_faults=0 rings_refused=0 short=0 dropped=0",
+  "SOS: process exit: code={zero} process={two}",
+  "SOS netdrv: client gone: device reset, ring unmapped",
+  "SOS: process exit: code={zero} process={one}",
+  "root: net ended status=65536",
+]
+expect-peer = [
+  "peer: arp announce 10.0.2.15 at 52:54:00:12:34:56",
+  "peer: arp request for 10.0.2.2 from 10.0.2.15 at 52:54:00:12:34:56, answered",
+  "peer: tcp syn from 10.0.2.15:ephemeral to port 7, answered",
+  "peer: tcp established",
+  "peer: tcp 14 bytes, echoed",
+  "peer: tcp reset",
+  "peer: closed after 7 frames",
+]
+
+[case.image-file]
+riscv32 = "net_svc_client_dies.toml"
+riscv32-flat = "net_svc_client_dies_flat.toml"
+arm64 = "net_svc_client_dies_arm64.toml"
+
+[[case]]
+name = "net_svc_refusals"
+# The protocol's refusals through a real connection, each line the
+# status a request was answered (`drivers/netserve/tests` holds every
+# one, in order, on the host): before `Attach`, a second `Attach`, no
+# socket, a port bound, the wrong kind, a second held call, a held
+# call a `Close` answers, slots not published, a connection refused,
+# and a name not found beside one found. Last, on the second
+# connection, an `Attach` whose ring is a page, shorter than its
+# layout: `svc-net` ends that connection, counted, and its next call
+# answers `PeerClosed`.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+net = { script = "svc" }
+# The listener, aborted when the client went.
+expect-out = [
+  "{banner}",
+  { list = "driver_up" },
+  "SOS svcnet: driver attached, mac 52:54:00:12:34:56, mtu 1500",
+  "SOS svcnet: up 10.0.2.15 netmask 255.255.255.0 gateway 10.0.2.2 dns 10.0.2.2, static",
+  "SOS sockclient: if_status before attach: refused: NotAttached",
+  "SOS sockclient: an op that is none: refused: BadOp",
+  "SOS sockclient: attached, slots 4 and 4",
+  "SOS sockclient: a second attach: refused: Attached",
+  "SOS sockclient: recv on no socket: refused: NoSocket",
+  "SOS sockclient: udp socket 0 on port 5000",
+  "SOS sockclient: udp_open of a port bound: refused: InUse",
+  "SOS sockclient: accept on a udp socket: refused: WrongKind",
+  "SOS sockclient: tcp listener 1 on port 8080",
+  "SOS sockclient: recv on a listener: refused: WrongKind",
+  "SOS sockclient: keep_alive on a udp socket: refused: WrongKind",
+  "SOS sockclient: keep_alive on a listener: refused: WrongKind",
+  "SOS sockclient: a second recv: refused: Busy",
+  "SOS sockclient: close: accepted",
+  "SOS sockclient: the held recv after the close: refused: NoSocket",
+  "SOS sockclient: send of slots not published: refused: BadArg",
+  "SOS sockclient: tcp_connect to a closed port: refused: Refused",
+  "SOS sockclient: resolve sawos.test: 10.0.2.7",
+  "SOS sockclient: resolve nope.test: refused: NotFound",
+  # `svc-net` replies, then ends the connection, before
+  # the application, at its level, runs again.
+  "SOS svcnet: connection 1 ended",
+  "SOS sockclient: spare: attach of a short ring: refused: BadArg",
+  "SOS sockclient: spare: if_status after it: the other end of this connection is gone",
+  "SOS: process exit: code={zero} process={three}",
+  "SOS svcnet: connection 0 gone",
+  "SOS svcnet: idle: aborted=1 ring_faults=1 rings_refused=0 short=0 dropped=0",
+  "SOS: process exit: code={zero} process={two}",
+  "SOS netdrv: client gone: device reset, ring unmapped",
+  "SOS: process exit: code={zero} process={one}",
+  "root: net ended status=65536",
+]
+expect-peer = [
+  "peer: arp announce 10.0.2.15 at 52:54:00:12:34:56",
+  "peer: arp request for 10.0.2.2 from 10.0.2.15 at 52:54:00:12:34:56, answered",
+  "peer: tcp syn from 10.0.2.15:ephemeral to port 9, refused",
+  "peer: dns query sawos.test from 10.0.2.15, answered 10.0.2.7",
+  "peer: dns query nope.test from 10.0.2.15, no such name",
+  "peer: closed after 5 frames",
+]
+
+[case.image-file]
+riscv32 = "net_svc_refusals.toml"
+riscv32-flat = "net_svc_refusals_flat.toml"
+arm64 = "net_svc_refusals_arm64.toml"
+
+[[case]]
+name = "net_svc_refusals_stalled"
+like = "net_svc_refusals"
+arches = ["riscv32"]
+image-file = { riscv32 = "net_svc_refusals_stalled.toml" }
+net = { script = "svc", stall-ms = 4000 }
+
+[[case]]
+name = "net_svc_refusals_stalled_standard"
+like = "net_svc_refusals"
+arches = ["riscv32"]
+image-file = { riscv32 = "net_svc_refusals_stalled_standard.toml" }
+net = { script = "svc", stall-ms = 4000 }
+timeout-s = 20
+red-by = [
+  "missing expected output 'SOS sockclient: resolve sawos.test: 10.0.2.7'",
+]
+
+[[case]]
+name = "net_svc_ring_unwritable"
+# A ring is input: a client that gives `svc-net` a whole ring without
+# `MemoryRight.MapWrite` is answered `BadArg` and its connection
+# ends, counted, and `svc-net` lives: the first connection, attached
+# as usual, still answers. Mapped read-write, such a ring would end
+# `svc-net`.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+net = { script = "svc" }
+expect-out = [
+  "{banner}",
+  { list = "driver_up" },
+  "SOS svcnet: driver attached, mac 52:54:00:12:34:56, mtu 1500",
+  "SOS svcnet: up 10.0.2.15 netmask 255.255.255.0 gateway 10.0.2.2 dns 10.0.2.2, static",
+  "SOS svcnet: connection 1 ended",
+  "SOS sockclient: spare: attach of a ring without MapWrite: refused: BadArg",
+  "SOS sockclient: the first connection still answers: accepted",
+]
+expect-peer = [
+  "peer: arp announce 10.0.2.15 at 52:54:00:12:34:56",
+  "peer: closed after 1 frames",
+]
+
+[case.image-file]
+riscv32 = "net_svc_ring_unwritable.toml"
+riscv32-flat = "net_svc_ring_unwritable_flat.toml"
+arm64 = "net_svc_ring_unwritable_arm64.toml"
+
+[[case]]
+name = "net_svc_ring_unwritable_mutant_map_only"
+# `net_svc_ring_unwritable_mutant_map_only` and `ring_short_mutant_map_only`:
+# a server checks a received ring for `Map` alone, so the read-write map ends
+# it.
+#
+# The server checks a received ring for `Map` alone, so the read-write map
+# ends it. `ring_short_mutant_map_only` is the same slip.
+like = "net_svc_ring_unwritable"
+red-by = ["SOS svcnet: connection 1 ended"]
+
+[[case.mutate]]
+package = "drivers/svc-net"
+file = "src/main.saw"
+old = "static RING_RIGHTS: UInt32 = MemoryRight.Map | MemoryRight.MapWrite"
+new = "static RING_RIGHTS: UInt32 = MemoryRight.Map"
+
+[[case]]
+name = "net_svc_driver_gone"
+# The driver gone before the link ever came up: its `netdrvcase`
+# (`tests/images/svcnet/driver_stops.saw`) has it answer `svc-net`'s
+# `Attach` and stop, so `svc-net`'s first `WaitEvent` answers that the
+# driver is gone, whichever of the two comes first. `svc-net` serves
+# its connections all the same (`Server.ready`): the application's
+# `Attach` is answered, the interface is down, and a UDP `Recv` and a
+# `TcpConnect` are `Down`. Its end is seen, and `svc-net` ends.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+net = { script = "svc" }
+expect-out = [
+  "{banner}",
+  { list = "driver_up" },
+  "SOS netdrv: stopped after the attach, as the image asks: device reset",
+  "SOS svcnet: the driver is gone: the interface is down",
+  "SOS sockclient: attached, slots 4 and 4",
+  "SOS sockclient: the interface is down",
+  "SOS sockclient: udp socket 0 on an ephemeral port",
+  "SOS sockclient: recv with the driver gone: refused: Down",
+  "SOS sockclient: tcp_connect with the driver gone: refused: Down",
+  "SOS: process exit: code={zero} process={three}",
+  "SOS svcnet: connection 0 gone",
+  "SOS svcnet: idle: aborted=0 ring_faults=0 rings_refused=0 short=0 dropped=0",
+  "SOS: process exit: code={zero} process={two}",
+]
+expect-peer = ["peer: closed after 0 frames"]
+
+[case.image-file]
+riscv32 = "net_svc_driver_gone.toml"
+riscv32-flat = "net_svc_driver_gone_flat.toml"
+arm64 = "net_svc_driver_gone_arm64.toml"
+
+[[case]]
+name = "net_svc_accept_dropped"
+# An `Accept` answered into a claim the client dropped. The peer
+# dials the application's listener (its `svc` script's `dial 8080`)
+# and says so once the handshake is done, so the connection waits in
+# the listener. The application posts an `Accept` and drops its claim
+# before `svc-net` runs; `svc-net` answers it as it takes it, before
+# it waits again, so the reply lands nowhere whatever order the
+# Waiter would report in (`Server.undelivered`): the connection the
+# application never learned of is aborted, the peer sees the reset,
+# and its id is the next socket's.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+net = { script = "svc" }
+# It, and the listener when the client went.
+expect-out = [
+  "{banner}",
+  { list = "driver_up" },
+  "SOS svcnet: driver attached, mac 52:54:00:12:34:56, mtu 1500",
+  "SOS svcnet: up 10.0.2.15 netmask 255.255.255.0 gateway 10.0.2.2 dns 10.0.2.2, static",
+  "SOS sockclient: attached, slots 4 and 4",
+  "SOS sockclient: tcp listener 0 on port 8080",
+  "SOS sockclient: udp socket 1 on an ephemeral port",
+  "SOS sockclient: the peer dialed 8080",
+  # The aborted connection's id, free again.
+  "SOS sockclient: udp socket 2 on an ephemeral port, not socket 1's",
+  "SOS: process exit: code={zero} process={three}",
+  "SOS svcnet: connection 0 gone",
+  "SOS svcnet: idle: aborted=2 ring_faults=0 rings_refused=0 short=0 dropped=0",
+  "SOS: process exit: code={zero} process={two}",
+  "SOS netdrv: client gone: device reset, ring unmapped",
+  "SOS: process exit: code={zero} process={one}",
+  "root: net ended status=65536",
+]
+expect-peer = [
+  "peer: arp announce 10.0.2.15 at 52:54:00:12:34:56",
+  "peer: arp request for 10.0.2.2 from 10.0.2.15 at 52:54:00:12:34:56, answered",
+  "peer: tcp dial to 10.0.2.15:8080",
+  "peer: tcp dial established",
+  "peer: tcp dial reset",
+  "peer: closed after 5 frames",
+]
+
+[case.image-file]
+riscv32 = "net_svc_accept_dropped.toml"
+riscv32-flat = "net_svc_accept_dropped_flat.toml"
+arm64 = "net_svc_accept_dropped_arm64.toml"
+
+[[case]]
+name = "net_tcp_drop"
+# A TCP stream through the stack to the peer's dropping sink, which
+# offers 256-byte segments, drops the fifth data segment and answers
+# each later one with a duplicate acknowledgment, keeping it. The
+# client writes 4096 bytes in writes of a segment and never calls
+# `poll`, so no retransmission timer runs; only a fast retransmit can
+# send the lost segment again. The initial window is four segments,
+# and the next four wait in the send buffer from the first writes;
+# the ACKs of the first two send them, and the peer has sent all four
+# ACKs before it sees the fifth, so at least three segments follow
+# the lost one and three duplicates come by construction. The peer
+# says the segment came again after at least three duplicates and
+# that the stream arrived whole and in order, never when. Since the
+# construction makes three certain, a lower threshold would pass here
+# too: the hosted `fast_retransmit` in drivers/netstack/tests pins
+# it, and this case shows the retransmission recovers the stream
+# through the driver and the device. The client closes
+# once everything is acknowledged, so the FIN goes alone, and every
+# data segment is a whole one: sixteen and the retransmission. With
+# the announcement, the ARP request, the SYN, the handshake's ACK, the
+# FIN, the ACK of the peer's FIN and the echo request the client
+# sends 24 frames, and takes the ARP reply, the SYN,ACK, an ACK of
+# each data segment that arrives, the peer's FIN and the echo reply.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+net = { script = "tcp_drop" }
+expect-out = [
+  "{banner}",
+  { list = "driver_up" },
+  "SOS netclient: attached, mac 52:54:00:12:34:56, mtu 1500, slots 8 and 8",
+  "SOS netclient: link up",
+  "SOS netclient: tcp connected to 10.0.2.2:9",
+  "SOS netclient: tcp wrote 4096 bytes, all acknowledged",
+  "SOS netclient: tcp TIME-WAIT",
+  "SOS netclient: reply 1 from 10.0.2.2, 56 bytes",
+  "SOS netclient: driver rx=20 rx_dropped=0 tx=24 tx_errors=0 ring_faults=0",
+  "SOS netclient: stack drops=0",
+  "SOS netclient: tcp drops=0",
+  "SOS: process exit: code={zero} process={two}",
+  "SOS netdrv: client gone: device reset, ring unmapped",
+  "SOS netdrv: rx=20 tx=24 tx_errors=0 ring_faults=0 abandoned=0",
+  "SOS: process exit: code={zero} process={one}",
+  "root: net ended status=65536",
+]
+expect-peer = [
+  "peer: arp announce 10.0.2.15 at 52:54:00:12:34:56",
+  "peer: arp request for 10.0.2.2 from 10.0.2.15 at 52:54:00:12:34:56, answered",
+  "peer: tcp syn from 10.0.2.15:ephemeral to port 9, answered",
+  "peer: tcp established",
+  "peer: tcp segment at byte 1024 dropped",
+  "peer: tcp byte 1024 sent again after three duplicate acknowledgments",
+  "peer: tcp fin after 4096 bytes of the pattern, answered with fin",
+  "peer: tcp closed",
+  "peer: echo request 1 from 10.0.2.15, 56 bytes, answered",
+  "peer: closed after 24 frames",
+]
+
+[case.image-file]
+riscv32 = "net_tcp_drop.toml"
+riscv32-flat = "net_tcp_drop_flat.toml"
+arm64 = "net_tcp_drop_arm64.toml"
+
+[[case]]
+name = "net_dhcp"
+# A DHCP client with no address (`tests/net-client`, `dhcp`): the
+# stack sends the DISCOVER from 0.0.0.0 to the broadcast, takes the
+# peer's OFFER, sends the REQUEST naming it and takes the ACK, and the
+# lease configures the stack, which announces the address. The client
+# then pings the router the lease names, which shows the lease is
+# what the stack runs on. The client's time is 0 throughout, so
+# nothing is ever retransmitted and no line depends on a clock; each
+# line follows the peer's answer to the frame before it.
+#
+# TX is the DISCOVER, the REQUEST, the announcement, the ARP request
+# for the router and the echo request; RX the OFFER, the ACK, the ARP
+# reply and the echo reply.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+net = { script = "dhcp" }
+expect-out = [
+  "{banner}",
+  { list = "driver_up" },
+  "SOS netclient: attached, mac 52:54:00:12:34:56, mtu 1500, slots 8 and 8",
+  "SOS netclient: link up",
+  "SOS netclient: dhcp lease 10.0.2.15 netmask 255.255.255.0 router 10.0.2.2 dns 10.0.2.3 server 10.0.2.2 for 3600 s",
+  "SOS netclient: 10.0.2.15 pinging 10.0.2.2",
+  "SOS netclient: reply 1 from 10.0.2.2, 56 bytes",
+  "SOS netclient: driver rx=4 rx_dropped=0 tx=5 tx_errors=0 ring_faults=0",
+  "SOS netclient: stack drops=0",
+  "SOS: process exit: code={zero} process={two}",
+  "SOS netdrv: client gone: device reset, ring unmapped",
+  "SOS netdrv: rx=4 tx=5 tx_errors=0 ring_faults=0 abandoned=0",
+  "SOS: process exit: code={zero} process={one}",
+  "root: net ended status=65536",
+]
+expect-peer = [
+  "peer: dhcp discover from 52:54:00:12:34:56, offered 10.0.2.15",
+  "peer: dhcp request for 10.0.2.15 from 52:54:00:12:34:56, acked",
+  "peer: arp announce 10.0.2.15 at 52:54:00:12:34:56",
+  "peer: arp request for 10.0.2.2 from 10.0.2.15 at 52:54:00:12:34:56, answered",
+  "peer: echo request 1 from 10.0.2.15, 56 bytes, answered",
+  "peer: closed after 5 frames",
+]
+
+[case.image-file]
+riscv32 = "net_dhcp.toml"
+riscv32-flat = "net_dhcp_flat.toml"
+arm64 = "net_dhcp_arm64.toml"
+
+[[case]]
+name = "net_dhcp_retry"
+# `net_dhcp` against a peer that does not answer the first DISCOVER
+# it hears. The client reads the clock and sends another DISCOVER once
+# its retry interval has passed; that it did is all the case holds of
+# time: the peer's log has the dropped DISCOVER and then one it
+# offers to, and the client says it sent another. After the second
+# DISCOVER the client stops reading the clock, so no later message
+# can be retransmitted however long the host stalls, and the rest is
+# `net_dhcp`'s.
+#
+# TX is one DISCOVER more than `net_dhcp`'s.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+net = { script = "dhcp_retry" }
+expect-out = [
+  "{banner}",
+  { list = "driver_up" },
+  "SOS netclient: attached, mac 52:54:00:12:34:56, mtu 1500, slots 8 and 8",
+  "SOS netclient: link up",
+  "SOS netclient: dhcp: no offer, discover sent again",
+  "SOS netclient: dhcp lease 10.0.2.15 netmask 255.255.255.0 router 10.0.2.2 dns 10.0.2.3 server 10.0.2.2 for 3600 s",
+  "SOS netclient: 10.0.2.15 pinging 10.0.2.2",
+  "SOS netclient: reply 1 from 10.0.2.2, 56 bytes",
+  "SOS netclient: driver rx=4 rx_dropped=0 tx=6 tx_errors=0 ring_faults=0",
+  "SOS netclient: stack drops=0",
+  "SOS: process exit: code={zero} process={two}",
+  "SOS netdrv: client gone: device reset, ring unmapped",
+  "SOS netdrv: rx=4 tx=6 tx_errors=0 ring_faults=0 abandoned=0",
+  "SOS: process exit: code={zero} process={one}",
+  "root: net ended status=65536",
+]
+expect-peer = [
+  "peer: dhcp discover from 52:54:00:12:34:56, dropped",
+  "peer: dhcp discover from 52:54:00:12:34:56, offered 10.0.2.15",
+  "peer: dhcp request for 10.0.2.15 from 52:54:00:12:34:56, acked",
+  "peer: arp announce 10.0.2.15 at 52:54:00:12:34:56",
+  "peer: arp request for 10.0.2.2 from 10.0.2.15 at 52:54:00:12:34:56, answered",
+  "peer: echo request 1 from 10.0.2.15, 56 bytes, answered",
+  "peer: closed after 6 frames",
+]
+
+[case.image-file]
+riscv32 = "net_dhcp_retry.toml"
+riscv32-flat = "net_dhcp_retry_flat.toml"
+arm64 = "net_dhcp_retry_arm64.toml"
+
+[[case]]
+name = "net_dns"
+# Name resolution (`tests/net-client`, `dns`): the client asks the
+# peer's DNS server three names from an ephemeral port: `sawos.test`,
+# which it has, `alias.sawos.test`, which it has by a CNAME to the
+# first (the answer's names are compressed pointers, and the CNAME's
+# data points into the question), and `nope.test`, which it does not
+# (NXDOMAIN). The first query waits for the router's address to be
+# resolved, and goes when the ARP reply comes. Each line follows the
+# peer's response.
+#
+# TX is the announcement, the ARP request and the three queries; RX the
+# ARP reply and the three responses.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+net = { script = "dns" }
+expect-out = [
+  "{banner}",
+  { list = "driver_up" },
+  "SOS netclient: attached, mac 52:54:00:12:34:56, mtu 1500, slots 8 and 8",
+  "SOS netclient: link up",
+  "SOS netclient: dns sawos.test is 10.0.2.7, ttl 300",
+  "SOS netclient: dns alias.sawos.test is 10.0.2.7, ttl 300",
+  "SOS netclient: dns nope.test: no such name",
+  "SOS netclient: driver rx=4 rx_dropped=0 tx=5 tx_errors=0 ring_faults=0",
+  "SOS netclient: stack drops=0",
+  "SOS: process exit: code={zero} process={two}",
+  "SOS netdrv: client gone: device reset, ring unmapped",
+  "SOS netdrv: rx=4 tx=5 tx_errors=0 ring_faults=0 abandoned=0",
+  "SOS: process exit: code={zero} process={one}",
+  "root: net ended status=65536",
+]
+expect-peer = [
+  "peer: arp announce 10.0.2.15 at 52:54:00:12:34:56",
+  "peer: arp request for 10.0.2.2 from 10.0.2.15 at 52:54:00:12:34:56, answered",
+  "peer: dns query sawos.test from 10.0.2.15, answered 10.0.2.7",
+  "peer: dns query alias.sawos.test from 10.0.2.15, answered 10.0.2.7 via sawos.test",
+  "peer: dns query nope.test from 10.0.2.15, no such name",
+  "peer: closed after 5 frames",
+]
+
+[case.image-file]
+riscv32 = "net_dns.toml"
+riscv32-flat = "net_dns_flat.toml"
+arm64 = "net_dns_arm64.toml"

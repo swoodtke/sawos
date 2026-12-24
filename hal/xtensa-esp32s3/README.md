@@ -183,27 +183,28 @@ The things most likely to surprise someone arriving here:
   region map is in `kernel/lib.saw` above `RAM_BASE`, and the flash layout in
   ABI.md §13. The build refuses an image not linked for its slot.
 
-The smoke's cases are in `_esp32s3_smoke` in `tools/sos_runner.py`; `--case`
-narrows it. The kernel-only ones are the gate's harness kernels of the same
-names on hand-assembled payloads from `tests/xtensa/`, and `irq_takeback`,
-which drives this HAL's CPU interrupt table directly, and images the loader
-must refuse (`code_in_dram`, `code_not_in_place`, `writable_in_flash`,
-`grant_past_image`, `rodata_in_ibus`, `code_in_dbus`, each a hand-assembled
-root image whose header says why). The process ones are the gate's own
-cases, named there, and the board's own: `irq_line_cycle` (more lines bound
-over a life than there are CPU interrupts), `frame_hold` (every register of
-the trap frame held across ticks, in `tests/frame-hold/`), `flash_region` (a
-region over flash is no destination and no donation), `image_rows_held_flash`
-(the gate's `image_rows_held` over a flash image), `slot_mismatch` (a root
-image linked for child 0's slot, which the build refuses), `launch_all` (root
-and three processes from a hand-written description, every address the
-image builder's) and `too_many_processes` (more processes than slots,
-refused). Their packages carry a `[sos.xtensa-esp-unknown-elf]` section
-naming `hal/xtensa-common/user/user.ld` (or a script of their own that
-INCLUDEs it) and, as native sources, `hal/xtensa-common/user/syscall.c` and
-`rt/common_c/support.c`, so the same programs run on this board. Blade builds
-them with Espressif's clang and `ld.lld` (`SOS_CLANG`, `SOS_LD`) and tags them
-with the image format's Xtensa tag, which `arch_tag()` answers.
+The smoke's cases are the ones of `tests/cases/xtensa/` for the `esp32s3` and
+the gate's that `tests/cases/smoke.toml` names for it; `--case` narrows it. The
+kernel-only ones are the gate's harness kernels of the same names on
+hand-assembled payloads from `tests/xtensa/`, and `irq_takeback`, which drives
+this HAL's CPU interrupt table directly, and images the loader must refuse
+(`code_in_dram`, `code_not_in_place`, `writable_in_flash`, `grant_past_image`,
+`rodata_in_ibus`, `code_in_dbus`, each a hand-assembled root image whose header
+says why). The process ones are the gate's own cases, named there, and the
+board's own: `irq_line_cycle` (more lines bound over a life than there are CPU
+interrupts), `frame_hold` (every register of the trap frame held across ticks,
+in `tests/frame-hold/`), `flash_region` (a region over flash is no destination
+and no donation), `image_rows_held_flash` (the gate's `image_rows_held` over a
+flash image), `slot_mismatch` (a root image linked for child 0's slot, which the
+build refuses), `launch_all` (root and three processes from a hand-written
+description, every address the image builder's) and `too_many_processes` (more
+processes than slots, refused). Their packages carry a
+`[sos.xtensa-esp-unknown-elf]` section naming `hal/xtensa-common/user/user.ld`
+(or a script of their own that INCLUDEs it) and, as native sources,
+`hal/xtensa-common/user/syscall.c` and `rt/common_c/support.c`, so the same
+programs run on this board. Blade builds them with Espressif's clang and
+`ld.lld` (`SOS_CLANG`, `SOS_LD`) and tags them with the image format's Xtensa
+tag, which `arch_tag()` answers.
 
 `support.c` is still linked for the arena accessors. Its word-atomic routines
 are not reached here: the compiler lowers word atomics to inline `s32c1i`, so

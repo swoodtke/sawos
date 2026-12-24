@@ -1,0 +1,806 @@
+# Message areas' lends that end (spec §2.1), when the sender lets go and by
+# forwarding: a launcher at the C altitude that gives its client a Process
+# handle onto the server, and the launcher of three processes for a forwarded
+# obligation. Both start the children of `child-area-ops`, through its trial,
+# and hold the status words every variant of the trial ends with.
+#
+# Each trial exists for one place a lend ends, and has a mutant that takes the
+# check out, red by the line of the first variant that no longer ends as it
+# should.
+format = 1
+
+[[case]]
+name = "area_sender_dead"
+root-pkg = "tests/area-ops-root"
+children = ["tests/child-area-ops", "tests/child-area-ops"]
+pool-destinations = [0, 1]
+inputs = { areatrial = "tests/child-area-ops/trials/sender_dead.saw" }
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={four}",
+  "SOS areaops: variant 0: client 65543 server 65543",
+  "SOS areaops: done",
+]
+
+[[case]]
+name = "area_sender_dead_mutant_alive"
+# The sender's record is not asked whether it is the sender's.
+like = "area_sender_dead"
+red-by = ["SOS areaops: variant 0: client 65543 server 65543"]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+    if not sender_alive(x) {
+        return op_status(SosStatus.Revoked)
+    }
+    let sender = ProcessIndex('''
+new = "    let sender = ProcessIndex("
+
+[[case]]
+name = "area_client_unmapped"
+root-pkg = "tests/area-ops-root"
+children = ["tests/child-area-ops", "tests/child-area-ops"]
+pool-destinations = [0, 1]
+inputs = { areatrial = "tests/child-area-ops/trials/client_unmapped.saw" }
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={four}",
+  "SOS areaops: variant 0: client 131083 server 65543",
+  "SOS areaops: variant 1: client 131083 server 65543",
+  "SOS areaops: variant 2: client 131083 server 65543",
+  "SOS areaops: variant 3: client 131083 server 65543",
+  "SOS areaops: variant 4: client 65543 server 131083",
+  "SOS areaops: done",
+]
+
+[[case]]
+name = "area_client_unmapped_mutant_spare"
+# `area_client_unmapped_mutant_spare` and `_mutant_blame_server`: the refusal
+# of the client's rows answers `NoArea` and ends no one, and ends the server.
+like = "area_client_unmapped"
+red-by = ["SOS areaops: variant 0: client 131083 server 65543"]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "            doom_process(sender, FaultReason.BadBuffer)\n"
+new = ""
+
+[[case]]
+name = "area_client_unmapped_mutant_blame_server"
+like = "area_client_unmapped"
+red-by = ["SOS areaops: variant 0: client 131083 server 65543"]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+            doom_process(sender, FaultReason.BadBuffer)
+            return op_status(SosStatus.NoArea)
+'''
+new = "            fault_process(p, FaultReason.BadBuffer)\n"
+
+[[case]]
+name = "area_remapped"
+root-pkg = "tests/area-ops-root"
+children = ["tests/child-area-ops", "tests/child-area-ops"]
+pool-destinations = [0, 1]
+inputs = { areatrial = "tests/child-area-ops/trials/remapped.saw" }
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={four}",
+  "SOS areaops: variant 0: client 65543 server 65543",
+  "SOS areaops: done",
+]
+
+[[case]]
+name = "area_remapped_mutant_stale"
+like = "area_remapped"
+red-by = ["SOS areaops: variant 0: client 65543 server 65543"]
+
+[[case.mutate]]
+file = "span.saw"
+old = "    /// The span as the process's rows stand now, in `grants`, the record of\n"
+new = '''
+    public(package) func as_held(&self) -> KernelSpan {
+        KernelSpan(addr: self.addr, bytes: self.bytes, perms: self.perms,
+                   align: self.align, user: self.user, gen: self.gen)
+    }
+
+    /// The span as the process's rows stand now, in `grants`, the record of
+'''
+
+[[case.mutate]]
+file = "objects.saw"
+old = '''
+    access: UInt8,
+}
+
+static_assert(PIPE_AREA_LEN_MAX <= 0xFFFF'''
+new = '''
+    access: UInt8,
+    held: HeldSpan,
+}
+
+static_assert(PIPE_AREA_LEN_MAX <= 0xFFFF'''
+
+[[case.mutate]]
+file = "objects.saw"
+old = "import kcore.span.{NO_USER_ADDR, UserAddr}"
+new = "import kcore.span.{NO_USER_ADDR, UserAddr, HeldSpan, NO_HELD_SPAN}"
+
+[[case.mutate]]
+file = "objects.saw"
+old = '''
+ExchangeArea(user: NO_USER_ADDR, len: 0,
+                                           access: 0); PIPE_MSG_AREAS],'''
+new = '''
+ExchangeArea(user: NO_USER_ADDR, len: 0,
+                                           access: 0, held: NO_HELD_SPAN); PIPE_MSG_AREAS],'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+        let theirs = try processes().at(sb).grants.checked(
+            lent_at.plus(offset), len, if read { SOURCE } else { DEST },
+            align: 1) catch {
+            doom_process(sender, FaultReason.BadBuffer)
+            return op_status(SosStatus.NoArea)
+        }
+'''
+new = '''
+        let theirs = stale_theirs(x, area, lent_at.plus(offset), len, read,
+                                  sb)
+'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "/// `ReadArea` (`read` set) and `WriteArea`:"
+new = '''
+func stale_theirs(x: ExchangeIndex, area: Int, at: UserAddr, len: UInt,
+                  read: Bool, sb: BodyIndex) unsafe -> KernelSpan {
+    let kept = exchanges().at(x).areas[area].held
+    if kept.is_set() {
+        return kept.as_held()
+    }
+    let fresh = try processes().at(sb).grants.checked(
+        at, len, if read { SOURCE } else { DEST },
+        align: 1) catch { fatal_kernel("mutant", 0)
+            return no_bytes(DEST) }
+    exchanges().at(x).areas[area].held = fresh.held()
+    move fresh
+}
+
+/// `ReadArea` (`read` set) and `WriteArea`:'''
+
+[[case]]
+name = "area_remapped_readonly"
+root-pkg = "tests/area-ops-root"
+children = ["tests/child-area-ops", "tests/child-area-ops"]
+pool-destinations = [0, 1]
+inputs = { areatrial = "tests/child-area-ops/trials/remapped_readonly.saw" }
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={four}",
+  "SOS areaops: variant 0: client 131083 server 65543",
+  "SOS areaops: done",
+]
+
+[[case]]
+name = "area_remapped_readonly_mutant_direction"
+# `area_remapped_readonly_mutant_direction` and
+# `area_remapped_alias_mutant_nowalk`: the client's rows are asked as a source
+# for a write, and the walk of executable rows is not made.
+like = "area_remapped_readonly"
+red-by = ["SOS areaops: variant 0: client 131083 server 65543"]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "lent_at.plus(offset), len, if read { SOURCE } else { DEST },"
+new = "lent_at.plus(offset), len, SOURCE,"
+
+[[case]]
+name = "area_remapped_alias"
+arches = ["arm64"]
+root-pkg = "tests/area-ops-root"
+children = ["tests/child-area-ops", "tests/child-area-ops"]
+pool-destinations = [0, 1]
+inputs = { areatrial = "tests/child-area-ops/trials/remapped_alias.saw" }
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={four}",
+  "SOS areaops: variant 0: client 131083 server 65543",
+  "SOS areaops: done",
+]
+
+[[case]]
+name = "area_remapped_alias_mutant_nowalk"
+like = "area_remapped_alias"
+red-by = ["SOS areaops: variant 0: client 131083 server 65543"]
+
+[[case.mutate]]
+file = "span.saw"
+old = '''
+if (self.rows[i].perms & EXECUTE) != 0 || self.exec_alias ||
+                   bytes == 0 {'''
+new = "if false {"
+
+[[case]]
+name = "area_regrant"
+root-pkg = "tests/area-ops-root"
+children = ["tests/child-area-ops", "tests/child-area-ops"]
+pool-destinations = [0, 1]
+inputs = { areatrial = "tests/child-area-ops/trials/regrant.saw" }
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={four}",
+  "SOS areaops: variant 0: client 131083 server 65543",
+  "SOS areaops: done",
+]
+
+[[case]]
+name = "area_regrant_mutant_stale"
+# The op keeps the translation its first op made: a held span on each area,
+# set by the first op that copies and used by every later one, through an
+# accessor that answers it as the span it was made as.
+# `area_regrant_mutant_stale_nogen` drops the generation test of the cross
+# door as well. The bytes of a memory mapped again at its address are the same
+# bytes, so `area_remapped`'s is red only where they have gone to another use.
+like = "area_regrant"
+red-by = ["SOS areaops: variant 0: client 131083 server 65543"]
+
+[[case.mutate]]
+file = "span.saw"
+old = "    /// The span as the process's rows stand now, in `grants`, the record of\n"
+new = '''
+    public(package) func as_held(&self) -> KernelSpan {
+        KernelSpan(addr: self.addr, bytes: self.bytes, perms: self.perms,
+                   align: self.align, user: self.user, gen: self.gen)
+    }
+
+    /// The span as the process's rows stand now, in `grants`, the record of
+'''
+
+[[case.mutate]]
+file = "objects.saw"
+old = '''
+    access: UInt8,
+}
+
+static_assert(PIPE_AREA_LEN_MAX <= 0xFFFF'''
+new = '''
+    access: UInt8,
+    held: HeldSpan,
+}
+
+static_assert(PIPE_AREA_LEN_MAX <= 0xFFFF'''
+
+[[case.mutate]]
+file = "objects.saw"
+old = "import kcore.span.{NO_USER_ADDR, UserAddr}"
+new = "import kcore.span.{NO_USER_ADDR, UserAddr, HeldSpan, NO_HELD_SPAN}"
+
+[[case.mutate]]
+file = "objects.saw"
+old = '''
+ExchangeArea(user: NO_USER_ADDR, len: 0,
+                                           access: 0); PIPE_MSG_AREAS],'''
+new = '''
+ExchangeArea(user: NO_USER_ADDR, len: 0,
+                                           access: 0, held: NO_HELD_SPAN); PIPE_MSG_AREAS],'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+        let theirs = try processes().at(sb).grants.checked(
+            lent_at.plus(offset), len, if read { SOURCE } else { DEST },
+            align: 1) catch {
+            doom_process(sender, FaultReason.BadBuffer)
+            return op_status(SosStatus.NoArea)
+        }
+'''
+new = '''
+        let theirs = stale_theirs(x, area, lent_at.plus(offset), len, read,
+                                  sb)
+'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "/// `ReadArea` (`read` set) and `WriteArea`:"
+new = '''
+func stale_theirs(x: ExchangeIndex, area: Int, at: UserAddr, len: UInt,
+                  read: Bool, sb: BodyIndex) unsafe -> KernelSpan {
+    let kept = exchanges().at(x).areas[area].held
+    if kept.is_set() {
+        return kept.as_held()
+    }
+    let fresh = try processes().at(sb).grants.checked(
+        at, len, if read { SOURCE } else { DEST },
+        align: 1) catch { fatal_kernel("mutant", 0)
+            return no_bytes(DEST) }
+    exchanges().at(x).areas[area].held = fresh.held()
+    move fresh
+}
+
+/// `ReadArea` (`read` set) and `WriteArea`:'''
+
+[[case]]
+name = "area_regrant_mutant_stale_nogen"
+like = "area_regrant"
+red-by = ["SOS areaops: variant 0: client 131083 server 65543"]
+
+[[case.mutate]]
+file = "span.saw"
+old = "    /// The span as the process's rows stand now, in `grants`, the record of\n"
+new = '''
+    public(package) func as_held(&self) -> KernelSpan {
+        KernelSpan(addr: self.addr, bytes: self.bytes, perms: self.perms,
+                   align: self.align, user: self.user, gen: self.gen)
+    }
+
+    /// The span as the process's rows stand now, in `grants`, the record of
+'''
+
+[[case.mutate]]
+file = "objects.saw"
+old = '''
+    access: UInt8,
+}
+
+static_assert(PIPE_AREA_LEN_MAX <= 0xFFFF'''
+new = '''
+    access: UInt8,
+    held: HeldSpan,
+}
+
+static_assert(PIPE_AREA_LEN_MAX <= 0xFFFF'''
+
+[[case.mutate]]
+file = "objects.saw"
+old = "import kcore.span.{NO_USER_ADDR, UserAddr}"
+new = "import kcore.span.{NO_USER_ADDR, UserAddr, HeldSpan, NO_HELD_SPAN}"
+
+[[case.mutate]]
+file = "objects.saw"
+old = '''
+ExchangeArea(user: NO_USER_ADDR, len: 0,
+                                           access: 0); PIPE_MSG_AREAS],'''
+new = '''
+ExchangeArea(user: NO_USER_ADDR, len: 0,
+                                           access: 0, held: NO_HELD_SPAN); PIPE_MSG_AREAS],'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+        let theirs = try processes().at(sb).grants.checked(
+            lent_at.plus(offset), len, if read { SOURCE } else { DEST },
+            align: 1) catch {
+            doom_process(sender, FaultReason.BadBuffer)
+            return op_status(SosStatus.NoArea)
+        }
+'''
+new = '''
+        let theirs = stale_theirs(x, area, lent_at.plus(offset), len, read,
+                                  sb)
+'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "/// `ReadArea` (`read` set) and `WriteArea`:"
+new = '''
+func stale_theirs(x: ExchangeIndex, area: Int, at: UserAddr, len: UInt,
+                  read: Bool, sb: BodyIndex) unsafe -> KernelSpan {
+    let kept = exchanges().at(x).areas[area].held
+    if kept.is_set() {
+        return kept.as_held()
+    }
+    let fresh = try processes().at(sb).grants.checked(
+        at, len, if read { SOURCE } else { DEST },
+        align: 1) catch { fatal_kernel("mutant", 0)
+            return no_bytes(DEST) }
+    exchanges().at(x).areas[area].held = fresh.held()
+    move fresh
+}
+
+/// `ReadArea` (`read` set) and `WriteArea`:'''
+
+[[case.mutate]]
+file = "span.saw"
+old = '''
+    if to.gen != to_gen {
+        fatal_kernel("a copy across into'''
+new = '''
+    if false && to.gen != to_gen {
+        fatal_kernel("a copy across into'''
+
+[[case.mutate]]
+file = "span.saw"
+old = '''
+    if from.gen != from_gen {
+        fatal_kernel("a copy across from'''
+new = '''
+    if false && from.gen != from_gen {
+        fatal_kernel("a copy across from'''
+
+[[case]]
+name = "area_root_unmapped"
+# Root lends an area and unmaps it, and the server's copy finds the
+# sender's rows without it: root's end is the machine's.
+#
+# Root as the sender of a request that lends an area it then unmaps.
+root-pkg = "tests/area-root-unmapped"
+children = ["tests/child-area-ops"]
+pool = true
+inputs = { areatrial = "tests/child-area-ops/trials/root_unmapped.saw" }
+expect-out = [
+  "{banner}",
+  "SOS arearoot: the area is unmapped, starting the server\n",
+  "SOS: process fault: buffer is outside the process's memory process={zero}",
+]
+expect-absent = ["SOS arearoot: the copy answered", "SOS arearoot: survived"]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "area_root_unmapped_mutant_spare"
+# `area_root_unmapped_mutant_spare` and `_mutant_noroot`: the refusal ends no
+# one, and the end of root is not the machine's.
+like = "area_root_unmapped"
+red-by = [
+  "SOS: process fault: buffer is outside the process's memory process=",
+]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "            doom_process(sender, FaultReason.BadBuffer)\n"
+new = ""
+
+[[case]]
+name = "area_root_unmapped_mutant_noroot"
+like = "area_root_unmapped"
+timeout-s = 10
+timeout-red = "root's end is the machine's, so with root's end not the machine's nothing is left to run: root's end tears down its children, the server that made the copy among them, and the machine idles with no process to print or stop it"
+red-by = [
+  "SOS: process fault: buffer is outside the process's memory process=",
+]
+
+[[case.mutate]]
+file = "sched.saw"
+old = "if owns_current_thread(r) || r == ROOT_PROCESS {"
+new = "if owns_current_thread(r) {"
+
+[[case]]
+name = "area_claim_given"
+root-pkg = "tests/area-give-root"
+children = ["tests/child-area-ops", "tests/child-area-ops"]
+pool-destinations = [0, 1]
+inputs = { areatrial = "tests/child-area-ops/trials/claim_given.saw" }
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={four}",
+  "SOS areaops: variant 0: client 65543 server 65543",
+  "SOS areaops: variant 1: client 65543 server 65543",
+  "SOS areaops: variant 2: client 65543 server 65543",
+  "SOS areaops: variant 3: client 65543 server 65543",
+  "SOS areaops: variant 4: client 65543 server 65543",
+  "SOS areaops: variant 5: client 65543 server 65543",
+  "SOS areaops: variant 6: client 65543 server 65543",
+  "SOS areaops: variant 7: client 65543 server 65543",
+  "SOS areaops: variant 8: client 65543 server 65543",
+  "SOS areaops: variant 9: client 65543 server 65543",
+  "SOS areaops: variant 10: client 65543 server 65543",
+  "SOS areaops: variant 11: client 65543 server 65543",
+  "SOS areaops: variant 12: client 65543 server 65543",
+  "SOS areaops: done",
+]
+
+[[case]]
+name = "area_claim_given_mutant_give"
+# `area_claim_given_mutant_give`, `_post`, `_call`, `_reply` and `_resume`: a
+# claim given away, carried in a `Post`, in a `Call` that stages, in a `Reply`
+# or `ReplyWait`, and in a `Call` that parked for room, does not end the lend.
+like = "area_claim_given"
+red-by = ["SOS areaops: variant 0: client 65543 server 65543"]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+    // A claim given away is one its sender can no longer let go of.
+    match entry.obj_type {
+        case PipeReply -> { end_lend(ExchangeIndex(entry.target)) },
+        case _ -> {},
+    }
+'''
+new = ""
+
+[[case]]
+name = "area_claim_given_mutant_post"
+like = "area_claim_given"
+red-by = ["SOS areaops: variant 1: client 65543 server 65543"]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+    end_carried_lends(p, &args.msg, slot)
+    hold_staged(p, x, &args.msg, slot)
+    // One column starts at one and the other at zero'''
+new = '''
+    hold_staged(p, x, &args.msg, slot)
+    // One column starts at one and the other at zero'''
+
+[[case]]
+name = "area_claim_given_mutant_call"
+like = "area_claim_given"
+red-by = ["SOS areaops: variant 12: client 65543 server 65543"]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+    end_carried_lends(p, &args.msg, slot)
+    hold_staged(p, x, &args.msg, slot)
+    // One column at one for a thread'''
+new = '''
+    hold_staged(p, x, &args.msg, slot)
+    // One column at one for a thread'''
+
+[[case]]
+name = "area_claim_given_mutant_reply"
+like = "area_claim_given"
+red-by = ["SOS areaops: variant 2: client 65543 server 65543"]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+            end_carried_lends(p, &args, NO_PIPE)
+            hold_staged(p, x, &args, NO_PIPE)'''
+new = "            hold_staged(p, x, &args, NO_PIPE)"
+
+[[case]]
+name = "area_claim_given_mutant_resume"
+like = "area_claim_given"
+red-by = ["SOS areaops: variant 4: client 65543 server 65543"]
+
+[[case.mutate]]
+file = "refs.saw"
+old = '''
+    end_carried_lends(p, &args.msg, c)
+    hold_staged(p, x, &args.msg, c)'''
+new = "    hold_staged(p, x, &args.msg, c)"
+
+[[case]]
+name = "area_claim_given_mutant_waiter"
+# The op does not ask whether the sender can still remove the claim's
+# attachment.
+like = "area_claim_given"
+red-by = ["SOS areaops: variant 5: client 65543 server 65543"]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "    if not was_ended && not sender_can_detach(x, sender) {\n"
+new = "    if false {\n"
+
+[[case]]
+name = "area_claim_given_mutant_keep_bind"
+# `area_claim_given_mutant_keep_bind` and `_mutant_keep_unbind`: a Waiter's
+# creator is not counted when an entry is bound, and not uncounted when one is
+# unbound.
+like = "area_claim_given"
+red-by = ["SOS areaops: variant 0: client 65543 server 65543"]
+
+[[case.mutate]]
+file = "objects.saw"
+old = "            w.keep_refs = w.keep_refs + 1\n"
+new = "            w.keep_refs = w.keep_refs\n"
+
+[[case]]
+name = "area_claim_given_mutant_keep_unbind"
+like = "area_claim_given"
+red-by = ["SOS areaops: variant 5: client 65543 server 65543"]
+
+[[case.mutate]]
+file = "objects.saw"
+old = "            w.keep_refs = w.keep_refs - 1\n"
+new = "            w.keep_refs = w.keep_refs\n"
+
+[[case]]
+name = "area_claim_given_mutant_creator"
+# A Waiter another process created carries a lend while its creator keeps an
+# entry.
+like = "area_claim_given"
+red-by = ["SOS areaops: variant 11: client 65543 server 65543"]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "waiter.process == (sender as Int) && waiter.keep_refs != 0"
+new = "waiter.keep_refs != 0"
+
+[[case]]
+name = "area_claim_given_mutant_forever"
+# The Waiter test answers `NoArea` and does not end the lend, so a Waiter
+# handed back revives it.
+like = "area_claim_given"
+red-by = ["SOS areaops: variant 6: client 65543 server 65543"]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+        end_lend(x)
+        return op_status(SosStatus.NoArea)
+'''
+new = "        return op_status(SosStatus.NoArea)\n"
+
+[[case]]
+name = "area_claim_given_mutant_shared"
+# A Waiter another process also names carries no lend, though the sender keeps
+# its entry.
+like = "area_claim_given"
+red-by = ["SOS areaops: variant 9: client 65543 server 65543"]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "waiter.process == (sender as Int) && waiter.keep_refs != 0"
+new = "waiter.process == (sender as Int) && waiter.keep_refs != 0 && waiter.refs <= 1"
+
+[[case]]
+name = "area_stale_lend"
+root-pkg = "tests/area-give-root"
+children = ["tests/child-area-ops", "tests/child-area-ops"]
+pool-destinations = [0, 1]
+inputs = { areatrial = "tests/child-area-ops/trials/stale_lend.saw" }
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={four}",
+  "SOS areaops: variant 0: client 65543 server 65543",
+  "SOS areaops: done",
+]
+
+[[case]]
+name = "area_stale_lend_mutant_stage"
+# The stage does not make the lend live.
+like = "area_stale_lend"
+red-by = ["SOS areaops: variant 0: client 65543 server 65543"]
+
+[[case.mutate]]
+file = "refs.saw"
+old = "        e.lend_ended = false\n"
+new = ""
+
+[[case]]
+name = "area_sender_reused"
+root-pkg = "tests/area-give-root"
+children = ["tests/child-area-ops", "tests/child-area-ops"]
+pool-destinations = [0, 1]
+inputs = { areatrial = "tests/child-area-ops/trials/sender_reused.saw" }
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={four}",
+  "SOS areaops: variant 0: client 65613 server 65543",
+  "SOS areaops: variant 0: reused 65543",
+  "SOS areaops: variant 1: client 65613 server 65543",
+  "SOS areaops: variant 1: reused 65543",
+  "SOS areaops: done",
+]
+
+[[case]]
+name = "area_sender_reused_mutant_alive"
+# `area_sender_reused_mutant_alive`, `_mutant_lend` and `_mutant_unmapped`:
+# the sender's record is not asked whether it is the sender's, nor is the lend
+# ended at a give, and the new process holds the address or does not.
+like = "area_sender_reused"
+red-by = ["SOS areaops: variant 0: client 65613 server 65543"]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+    if not sender_alive(x) {
+        return op_status(SosStatus.Revoked)
+    }
+    let sender = ProcessIndex('''
+new = "    let sender = ProcessIndex("
+
+[[case]]
+name = "area_sender_reused_mutant_lend"
+like = "area_sender_reused"
+red-by = ["SOS areaops: variant 0: client 65613 server 65543"]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+    if not sender_alive(x) {
+        return op_status(SosStatus.Revoked)
+    }
+    let sender = ProcessIndex('''
+new = "    let sender = ProcessIndex("
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+    // A claim given away is one its sender can no longer let go of.
+    match entry.obj_type {
+        case PipeReply -> { end_lend(ExchangeIndex(entry.target)) },
+        case _ -> {},
+    }
+'''
+new = ""
+
+[[case]]
+name = "area_sender_reused_mutant_unmapped"
+like = "area_sender_reused"
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={four}",
+  "SOS areaops: variant 0: client 65613 server 65543",
+  "SOS areaops: variant 0: reused 65543",
+  "SOS areaops: done",
+]
+red-by = ["SOS areaops: variant 0: client 65613 server 65543"]
+
+[case.inputs]
+areatrial = "tests/child-area-ops/trials/sender_reused_unmapped.saw"
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+    if not sender_alive(x) {
+        return op_status(SosStatus.Revoked)
+    }
+    let sender = ProcessIndex('''
+new = "    let sender = ProcessIndex("
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+    // A claim given away is one its sender can no longer let go of.
+    match entry.obj_type {
+        case PipeReply -> { end_lend(ExchangeIndex(entry.target)) },
+        case _ -> {},
+    }
+'''
+new = ""
+
+[[case]]
+name = "area_forward"
+# Three children and root are four processes, one past the floor.
+root-pkg = "tests/area-forward-root"
+children = [
+  "tests/child-area-ops",
+  "tests/child-area-ops",
+  "tests/child-area-ops",
+]
+pool-destinations = [0, 1, 2]
+inputs = { areatrial = "tests/child-area-ops/trials/forward.saw" }
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={six}",
+  "SOS areaops: variant 0: client 65543 middle 131073 far 65543",
+  "SOS areaops: done",
+]
+limits = { slabs = { processes = 1 } }
+
+[[case]]
+name = "area_access_denied_forwarded"
+root-pkg = "tests/area-forward-root"
+children = [
+  "tests/child-area-ops",
+  "tests/child-area-ops",
+  "tests/child-area-ops",
+]
+pool-destinations = [0, 1, 2]
+inputs = { areatrial = "tests/child-area-ops/trials/forward_denied.saw" }
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={six}",
+  "SOS areaops: variant 0: client 65543 middle 131073 far 65543",
+  "SOS areaops: done",
+]
+limits = { slabs = { processes = 1 } }
+
+[[case]]
+name = "area_access_denied_forwarded_mutant_cap"
+# A message's handles are capped by the receiver's ceilings at the mint.
+like = "area_access_denied_forwarded"
+red-by = ["SOS areaops: variant 0: client 65543 middle 131073 far 65543"]
+
+[[case.mutate]]
+file = "refs.saw"
+old = "let given = mint_handle(p, ref.obj_type, ref.rights, ref.target)"
+new = "let given = mint_capped(p, ref.obj_type, ref.rights, ref.target)"

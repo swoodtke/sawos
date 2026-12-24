@@ -1,0 +1,465 @@
+# The driver as a service. The driver is per chip and its clients and
+# launchers are arch-free: a driver names its device, a launcher moves a
+# capability, and a capability has no datasheet. `uartproto` is the one
+# declaration of the protocol they all compile against, and `uartpipe` the
+# client's transport over a pipe.
+#
+# The echo cases type `Zq7#`: four bytes that avoid the emulator's escape
+# character (a control byte) and appear in no other transcript, so finding
+# them in the output means the driver put them there; nothing echoes them on
+# the way in, since the guest's serial input is a pipe and no terminal. A
+# `uart_service_*` case types half once root has posted its read and the rest
+# once the client has started, each step waiting on a line the guest printed.
+format = 1
+
+[[case]]
+name = "uart_echo_ns16550"
+# The Interrupt object + the userspace UART echo.
+#
+# The harness types four bytes at the guest's serial port and asserts they
+# come back out of it after the kernel's handover marker. For that to
+# happen: the driver's device window was mapped (or its first register
+# read faults), the line was bound and unmasked (or nothing ever fires),
+# the kernel's idle path noticed an interrupt with no thread runnable (or
+# the kernel reports a deadlock in microseconds), the wait answer carried
+# the right key and line, the driver reached the receiver through the
+# window, and the ack unmasked so the next byte could arrive. A missing
+# byte leaves the driver parked and the case fails on the emulator's
+# timeout rather than quietly.
+#
+# One case per device. A driver names its device, so each profile gets a
+# package named for the chip; the line number in the last line is the
+# board's, and is asserted because it came back through the wait record's
+# payload rather than from the program's own constant.
+#
+# The device window is a device row of the build's region table, minted as
+# an `IoMemory`, drained from the boot set and mapped into the driver by
+# the driver (spec §2.5). So the transcript shows three segments (code,
+# read-only data and data), one boot region, and the driver saying it
+# obtained the window.
+#
+# These two stay alongside the child versions (`child_echo_ns16550` /
+# `child_echo_pl011`, launched by `driver-child`): the same driver body
+# running as root and as a child, in two transcripts, shows that the
+# difference is the launcher rather than the driver.
+# Also `riscv32-flat`, which is the same machine. An `arches` list
+# names the profiles a case applies to, and nothing about why each of
+# these cases is riscv32-only (a per-device driver package; a
+# `PROT_GRAIN` arithmetic) distinguishes the two riscv32 profiles: they
+# share the device, the grain and the triple. Naming both keeps the
+# variant from silently running fewer cases than the board it varies.
+arches = ["riscv32", "riscv32-flat"]
+root-pkg = "tests/uart-echo-ns16550"
+device = true
+stdin = "Zq7#"
+expect-out = [
+  "{banner}",
+  # Three segments: code, read-only data and data. The
+  # device window is a region row, not a segment.
+  "root image ok segments={three}",
+  # One boot region: the device row. The kernel minted
+  # an IoMemory for it and queued the record the driver
+  # drains.
+  "SOS: boot regions={one}",
+  "SOS: console handover",
+  # The obtained path, said out loud: the driver drained an
+  # IoMemory and installed it in itself.
+  "SOS echo: window mapped",
+  "SOS echo: driver up",
+  "Zq7#",
+  "SOS echo: done 4 bytes on line 10",
+]
+
+[[case]]
+name = "uart_echo_pl011"
+arches = ["arm64"]
+root-pkg = "tests/uart-echo-pl011"
+device = true
+stdin = "Zq7#"
+expect-out = [
+  "{banner}",
+  "root image ok segments={three}",
+  "SOS: boot regions={one}",
+  "SOS: console handover",
+  "SOS echo: window mapped",
+  "SOS echo: driver up",
+  "Zq7#",
+  "SOS echo: done 4 bytes on line 33",
+]
+
+[[case]]
+name = "uart_service_ns16550"
+# The money shot on riscv32. Read the transcript as an order:
+#
+#   read posted      root's `Read` is staged before the client process
+#                    exists, so it is first in the connection's FIFO
+#                    ring by construction rather than by timing, which
+#                    pins the order of the two outstanding reads before
+#                    a single input byte has arrived.
+#   client started   and now there are two, on one connection, from two
+#                    processes, through two sibling inlets.
+#   Zq7#             the harness's phrase, echoed: the first byte by
+#                    root through its own claim and the rest by the
+#                    client through its own. Two claims, two tables, one
+#                    driver, and each reply landed at the claim that
+#                    asked for it.
+#   root wrote ...   root's own round, after the client is dead: two
+#                    TELLs and a `Sync`, so a launcher's prose comes out
+#                    of a transmitter it does not own.
+#   console returned the driver held the console claim from its first
+#                    run to its release, so the kernel held back its
+#                    two lines about the client's end, and root's own
+#                    lines after its first park wait for the release.
+#   served=13 ...    the driver's own accounting, and every number in it
+#                    is deterministic: nothing abandoned, nothing
+#                    dropped.
+#   after the mark   the measured window: `Mark` opens it and the
+#                    loop's end closes it. The driver serves at `Rt0`,
+#                    above root, so it takes each message as it is
+#                    posted and parks only once the device has taken
+#                    every byte: the four messages are answered at
+#                    their take, a tell's answer landing before the
+#                    claim is dropped, and none is held.
+#   accounted for    every trap in the window is one of the loop's
+#                    acts, counted as it is made: two per message
+#                    answered at its take (the take and the
+#                    `reply_wait`), two per transmit interrupt (the
+#                    acknowledgement and the wait). How many
+#                    interrupts the window holds is the emulator's
+#                    transmitter's, so they and the traps are printed,
+#                    and the accounting, which holds whatever they
+#                    are, is asserted.
+#
+# `Zq7#` rules out everything at once: the give, the map, the bind, an
+# IRQ waking a process that is not root, a request crossing a process
+# boundary, a one-shot reply pair carrying the answer back, and the
+# whole thing again through a second client's inlet. There is no way to
+# fake it on a machine with no translation and no driver in the kernel.
+arches = ["riscv32", "riscv32-flat"]
+root-pkg = "tests/uart-service"
+children = ["drivers/svc-uart-ns16550", "tests/svc-client"]
+inputs = { uartconfig = "drivers/svc-uart-ns16550/config/default.saw" }
+device = true
+dialogue = [
+  { after = "SOS uartsvc: read posted", type = "Zq" },
+  { after = "SOS uartsvc: client started", type = "7#" },
+]
+expect-out = [
+  "{banner}",
+  "root image ok segments={three}",
+  # Five rows: two image blobs, two destinations, the
+  # device window.
+  "SOS: boot regions={five}",
+  "SOS: console handover",
+  "SOS uartsvc: created",
+  "SOS uartsvc: driver started",
+  "SOS uartsvc: read posted",
+  "SOS uartsvc: client started",
+  "Zq7#",
+  "SOS uartsvc: root wrote this line through the driver",
+  "SOS uartsvc: and root does not hold the device",
+  "SOS: console returned, lines held={two}, debug bytes refused={zero}",
+  "SOS uartsvc drv: served=13 abandoned=0 dropped=0",
+  "SOS uartsvc drv: after the mark answered=4 discarded=0 held=0 later=0 attaches=0 abandons=0 releases=0",
+  "SOS uartsvc drv: every trap after the mark accounted for: two per answered message, three per discarded, two per held and per interrupt, one per other act",
+  # 0x5A is 'Z', the first byte of the phrase, which is
+  # the one root's own claim was answered with.
+  "SOS uartsvc: root's claim answered byte 90",
+  "SOS uartsvc: client traps=13 for 3 reads and 3 writes",
+  "SOS uartsvc: the driver served two clients and ended clean",
+  "SOS uartsvc: done",
+]
+
+[[case]]
+name = "uart_service_pl011"
+# The same money shot on the other machine and the other chip. The
+# launcher, the client and the protocol are byte-identical packages;
+# what differs between the two driver children is a datasheet.
+arches = ["arm64"]
+root-pkg = "tests/uart-service"
+children = ["drivers/svc-uart-pl011", "tests/svc-client"]
+inputs = { uartconfig = "drivers/svc-uart-pl011/config/default.saw" }
+device = true
+dialogue = [
+  { after = "SOS uartsvc: read posted", type = "Zq" },
+  { after = "SOS uartsvc: client started", type = "7#" },
+]
+expect-out = [
+  "{banner}",
+  "root image ok segments={three}",
+  "SOS: boot regions={five}",
+  "SOS: console handover",
+  "SOS uartsvc: created",
+  "SOS uartsvc: driver started",
+  "SOS uartsvc: read posted",
+  "SOS uartsvc: client started",
+  "Zq7#",
+  "SOS uartsvc: root wrote this line through the driver",
+  "SOS uartsvc: and root does not hold the device",
+  "SOS: console returned, lines held={two}, debug bytes refused={zero}",
+  "SOS uartsvc drv: served=13 abandoned=0 dropped=0",
+  "SOS uartsvc drv: after the mark answered=4 discarded=0 held=0 later=0 attaches=0 abandons=0 releases=0",
+  "SOS uartsvc drv: every trap after the mark accounted for: two per answered message, three per discarded, two per held and per interrupt, one per other act",
+  "SOS uartsvc: root's claim answered byte 90",
+  "SOS uartsvc: client traps=13 for 3 reads and 3 writes",
+  "SOS uartsvc: the driver served two clients and ended clean",
+  "SOS uartsvc: done",
+]
+
+[[case]]
+name = "uart_cancel_ns16550"
+# One dead read cannot wedge a driver, and there is no stdin in this
+# case. The device raises its line only for its transmitter.
+#
+# Root asks for a byte nobody will type, times out on its own Waiter
+# with its own Timer (the kernel still does not know what a timeout is)
+# and drops its claim. That release is the entire cancellation: no op,
+# no message, no correlation. The driver learns through the
+# request-abandoned level it was already watching because it was
+# already holding the obligation, and `abandoned=1` is that arm firing.
+#
+# The order is forced. Root yields after posting, and this image arms
+# no tick, so the driver has taken the request and parked in `wait`
+# before the timer is looked at, and root's release wakes it there with
+# that record, before root's next message is even posted.
+#
+# `served=7` is the read, root's two lines about the timeout and the
+# drop (the driver holds the console claim, so root says them through
+# it), the mark, two writes and the sync, and the window's accounting
+# is the money shot's, from the same driver program, which makes it
+# about the loop rather than about a case.
+arches = ["riscv32", "riscv32-flat"]
+root-pkg = "tests/uart-cancel"
+children = ["drivers/svc-uart-ns16550"]
+inputs = { uartconfig = "drivers/svc-uart-ns16550/config/default.saw" }
+device = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS: console handover",
+  "SOS uartcancel: driver started",
+  "SOS uartcancel: read posted",
+  # The timer, not the claim: on a console nobody is
+  # typing at, a claim that answered would mean the driver
+  # invented a byte.
+  "SOS uartcancel: timed out",
+  "SOS uartcancel: claim dropped",
+  "SOS uartcancel: root wrote this line through the driver",
+  "SOS uartcancel: one dead read did not wedge it",
+  "SOS uartsvc drv: served=7 abandoned=1 dropped=0",
+  "SOS uartsvc drv: after the mark answered=4 discarded=0 held=0 later=0 attaches=0 abandons=0 releases=0",
+  "SOS uartsvc drv: every trap after the mark accounted for: two per answered message, three per discarded, two per held and per interrupt, one per other act",
+  "SOS uartcancel: done",
+]
+
+[[case]]
+name = "uart_cancel_pl011"
+# The same cancellation against the other chip's driver.
+arches = ["arm64"]
+root-pkg = "tests/uart-cancel"
+children = ["drivers/svc-uart-pl011"]
+inputs = { uartconfig = "drivers/svc-uart-pl011/config/default.saw" }
+device = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS: console handover",
+  "SOS uartcancel: driver started",
+  "SOS uartcancel: read posted",
+  "SOS uartcancel: timed out",
+  "SOS uartcancel: claim dropped",
+  "SOS uartcancel: root wrote this line through the driver",
+  "SOS uartcancel: one dead read did not wedge it",
+  "SOS uartsvc drv: served=7 abandoned=1 dropped=0",
+  "SOS uartsvc drv: after the mark answered=4 discarded=0 held=0 later=0 attaches=0 abandons=0 releases=0",
+  "SOS uartsvc drv: every trap after the mark accounted for: two per answered message, three per discarded, two per held and per interrupt, one per other act",
+  "SOS uartcancel: done",
+]
+
+[[case]]
+name = "uart_missing_record_ns16550"
+# The UART driver given two of its three records
+# (`tests/uart-missing`), launched once without each: it ends with its
+# own line naming the record it lacks, then the kernel's exit line,
+# status 1, before root's account of the round. A driver that went on
+# without the record would panic or fault instead.
+arches = ["riscv32", "riscv32-flat"]
+root-pkg = "tests/uart-missing"
+children = ["drivers/svc-uart-ns16550"]
+inputs = { uartconfig = "drivers/svc-uart-ns16550/config/default.saw" }
+device = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS: console handover",
+  '''
+SOS uartsvc drv: no IoMemory under tag 22
+
+SOS: process exit: code={one} process={one}
+''',
+  "SOS uartmissing: no window ended status=65537\n",
+  '''
+SOS uartsvc drv: no PipeOutlet under tag 23
+
+SOS: process exit: code={one} process={one}
+''',
+  "SOS uartmissing: no server end ended status=65537\n",
+  '''
+SOS uartsvc drv: no Interrupt under tag 24
+
+SOS: process exit: code={one} process={one}
+''',
+  "SOS uartmissing: no line ended status=65537\n",
+  "SOS uartmissing: done",
+]
+
+[[case]]
+name = "uart_missing_record_pl011"
+arches = ["arm64"]
+root-pkg = "tests/uart-missing"
+children = ["drivers/svc-uart-pl011"]
+inputs = { uartconfig = "drivers/svc-uart-pl011/config/default.saw" }
+device = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS: console handover",
+  '''
+SOS uartsvc drv: no IoMemory under tag 22
+
+SOS: process exit: code={one} process={one}
+''',
+  "SOS uartmissing: no window ended status=65537\n",
+  '''
+SOS uartsvc drv: no PipeOutlet under tag 23
+
+SOS: process exit: code={one} process={one}
+''',
+  "SOS uartmissing: no server end ended status=65537\n",
+  '''
+SOS uartsvc drv: no Interrupt under tag 24
+
+SOS: process exit: code={one} process={one}
+''',
+  "SOS uartmissing: no line ended status=65537\n",
+  "SOS uartmissing: done",
+]
+
+[[case]]
+name = "uart_dropped_read"
+# A UART driver answers a `Read` from bytes it holds, and the reader
+# has dropped its claim (`tests/images/uart_dropped_read*.toml`): the
+# byte goes back to the front of the buffer, so the next reader gets
+# it. A UART holds one byte until its driver enables a FIFO, and the
+# emulator hands the device the next typed byte some time after the
+# driver has read the one before, so when a byte reaches the driver's
+# buffer is the host's. The client therefore reads one byte and then
+# asks the driver, by `Pending`, until it holds another: it is the
+# only reader, so that byte is still buffered when it tells the
+# dropped `Read`, from a thread above the driver's band, so the claim
+# is gone before the driver takes the read. The driver answers that
+# read from its buffer and the reply goes nowhere, so none is held,
+# none abandoned, and one byte is put back. How many times the client
+# asked is the host's speed, so `served` and the counts after the mark
+# are printed and not asserted. A `Sync` orders the rest, not a clock.
+stdin = "Zq7#"
+stdin-at-once = true
+expect-out = [
+  "{banner}",
+  "SOS uartdrop: after a dropped read, Zq7#",
+  "root: client ended status=65536",
+  "abandoned=0 dropped=0",
+  "SOS uartsvc drv: bytes put back=1",
+  "root: console ended status=65536",
+]
+
+[case.image-file]
+riscv32 = "uart_dropped_read.toml"
+riscv32-flat = "uart_dropped_read_flat.toml"
+arm64 = "uart_dropped_read_arm64.toml"
+
+[[case]]
+name = "uart_hold"
+# A `Write` the driver's transmit ring has no room for is held
+# (`tests/images/uart_hold_*.toml`): the driver is built with a
+# 16-byte ring, and every line the client prints, and root's line
+# about it, is longer, so every `Write` is held by construction and
+# its remainder goes into the ring as the device takes bytes. While
+# one is held the driver takes nothing, so the lines come out whole
+# and in order. The driver's fixed line is printed only when it held
+# a `Write` and sent every byte it queued.
+arches = ["riscv32", "arm64"]
+expect-out = [
+  "{banner}",
+  "SOS uartlines: line 1 =============================================================================",
+  "SOS uartlines: line 2 =============================================================================",
+  "SOS uartlines: line 3 =============================================================================",
+  "SOS uartlines: line 4 =============================================================================",
+  "SOS uartlines: after the sync queued=400 sent=400",
+  "SOS uartlines: the sync was answered once every byte before it had left",
+  "root: client ended status=65536",
+  "SOS: console returned, lines held={two}, debug bytes refused={one}",
+  # The lines, the client's two after them and root's:
+  # seven `Write`s, each longer than the ring.
+  "SOS uartsvc drv: queued=554 sent=554 writes held=7",
+  "SOS uartsvc drv: every write that did not fit was held, every byte sent",
+  "root: console ended status=65536",
+]
+
+[case.image-file]
+riscv32 = "uart_hold_ns16550.toml"
+arm64 = "uart_hold_pl011_arm64.toml"
+
+[[case]]
+name = "uart_sync"
+# A `Sync` is answered only once every byte queued before it has left
+# the device (`tests/images/uart_sync_*.toml`). The client prints its
+# lines, then `Sync`s and asks for the driver's `Stats`, from a thread
+# at `High`, above the driver's `Normal`: the `Sync`'s answer runs the
+# thread at once, so its `Stats` is posted before the driver takes
+# another turn, and a `Sync` answered with bytes still to send would
+# find fewer sent than queued. Every count is the bytes written, not a
+# measurement.
+arches = ["riscv32", "arm64"]
+expect-out = [
+  "{banner}",
+  "SOS uartlines: line 1 =============================================================================",
+  "SOS uartlines: line 2 =============================================================================",
+  "SOS uartlines: line 3 =============================================================================",
+  "SOS uartlines: line 4 =============================================================================",
+  "SOS uartlines: after the sync queued=400 sent=400",
+  "SOS uartlines: the sync was answered once every byte before it had left",
+  "root: client ended status=65536",
+  "SOS: console returned, lines held={two}, debug bytes refused={one}",
+  "SOS uartsvc drv: queued=554 sent=554 writes held=0",
+  "root: console ended status=65536",
+]
+
+[case.image-file]
+riscv32 = "uart_sync_ns16550.toml"
+arm64 = "uart_sync_pl011_arm64.toml"
+
+[[case]]
+name = "uart_claimed_death"
+# The driver dies holding the console claim, with its transmitter
+# busy (`tests/images/uart_claimed_death_*.toml`): it is built to
+# panic once it has served three messages, the client's first three
+# lines, of which the device has taken some. Its teardown ends the
+# claim, and the kernel's lines about its own death are printed on the
+# console the driver left, its transmit interrupt still enabled: the
+# kernel's polled write needs nothing put back. Root's lines go
+# through the debug print once the driver is gone, and the client,
+# whose `Sync` finds the driver gone, ends with status 1.
+arches = ["riscv32", "arm64"]
+expect-out = [
+  "{banner}",
+  "SOS: process fault: the program panicked process={one} text=panic at main.saw:",
+  "the driver was built to die after 3 messages\nSOS: process teardown handles=",
+  "SOS: process exit: code={one} process={two}",
+  "root: console ended status=131086",
+  "root: client ended status=65537",
+]
+
+[case.image-file]
+riscv32 = "uart_claimed_death_ns16550.toml"
+arm64 = "uart_claimed_death_pl011_arm64.toml"

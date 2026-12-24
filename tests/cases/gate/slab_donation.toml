@@ -1,0 +1,144 @@
+# `slab-donate-mapped` covers the `maps == 0` half of the donation safety
+# condition; `slab-donate-free-nodes` composes donation with the node slab,
+# which needs a Memories donation before the pool can be fragmented far enough
+# to reach the node slab's wall.
+format = 1
+
+[[case]]
+name = "donate_rows_held"
+# An allocation a child's rows grant is no donation. Root creates a
+# child in its destination, a boot allocation, and leaves it
+# unstarted; then it donates the destination, whose only handle it
+# holds, to the kernel's slabs. The child's copied segments and stack
+# are rows counted on it, so the donation is a `BadState` fault (the
+# bytes are a child's), the case's last line.
+root-pkg = "tests/donate-rows-held"
+children = ["tests/child-live-data"]
+expect-out = [
+  "{banner}",
+  "SOS donaterows: a child created in the destination, unstarted",
+  "SOS: process fault: object in the wrong state process={zero}",
+  "SOS: process teardown handles=",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "slab_donate"
+# Slab donation: capacity becomes policy.
+#
+# The case asserts that the ceiling moved and never what it moved to. A
+# donated extent holds `page / sizeof(WaiterSlot)` slots and that divisor
+# is per-profile, so the new ceiling is arch-dependent while every line
+# below is not; see the package's own header.
+root-pkg = "tests/slab-donate"
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS slabdonate: floor=4 fifth refused: no room for what was asked",
+  "SOS slabdonate: donated a page of waiters",
+  "SOS slabdonate: fifth waiter created",
+  "SOS slabdonate: extent waiter woke key=77 word=4",
+  "SOS slabdonate: done",
+]
+
+[[case]]
+name = "slab_donate_shared"
+# The negative, and it is a fault case: the safety condition's `refs == 1`
+# half. Root mints a sibling onto the region it then tries to donate, and the
+# kernel ends it; "object in the wrong state" is `FaultReason.BadState`, the
+# same wording `process_doublestart` asserts. The `maps == 0` half is
+# `slab_donate_mapped`.
+#
+# The negative half: a region with a sibling handle is refused, by ending the
+# caller. See the package header for why that is a fault and not a status.
+root-pkg = "tests/slab-donate-shared"
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS slabshared: minted a sibling",
+  "SOS: process fault: object in the wrong state process={zero}",
+  "SOS: process teardown handles=",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "slab_donate_mapped"
+# The `maps == 0` half of the donation safety condition.
+#
+# The donor is the child, which is what makes the second half observable.
+# The refusal is a fault, so the donor dies, and "the region was not
+# absorbed" cannot be read out of a dead process. So root maps the page
+# into its own space, stamps a witness byte through the mapping, hands the
+# region to a child carrying `SlabDonate`, and reads the witness back after
+# the child has faulted. A donation that had been accepted would have
+# zeroed those bytes before installing them.
+root-pkg = "tests/slab-donate-mapped"
+children = ["tests/child-donor"]
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS slabmapped: stamped witness=165",
+  "SOS donor: donating a mapped region",
+  "SOS: process fault: object in the wrong state process={one}",
+  "SOS: process teardown handles={three} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={one}",
+  # Faulted(2) << 16 | BadState(5): the child died of the
+  # `maps` leg specifically, which is the claim.
+  "SOS slabmapped: child faulted status=131077",
+  "SOS slabmapped: witness still 165",
+  "SOS slabmapped: done",
+]
+
+[[case]]
+name = "slab_donate_free_nodes"
+# The node-slab composition: a two-stage donation, and the first stage is
+# the very op under test. A free-range node is only ever spent on a hole,
+# so exhausting the node slab needs more non-adjacent free ranges than
+# `MAX_MEMORIES` can hold live regions to make; the pool physically cannot
+# be fragmented that far on a stock image. Donating to `Memories` first
+# lifts that wall.
+# riscv32 only, and the package header carries the arithmetic: the
+# construction needs strictly growing cuts (first fit would otherwise
+# serve them out of the holes it just made), the step is one
+# `hal.PROT_GRAIN`, and at the other profile's grain the holes alone
+# would not fit in a pool that cannot exceed the grant window.
+arches = ["riscv32", "riscv32-flat"]
+root-pkg = "tests/slab-donate-free-nodes"
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS slabnodes: pool trimmed to the construction",
+  "SOS slabnodes: fragmented holes=32",
+  "SOS slabnodes: released one more past the node slab",
+  "SOS slabnodes: donated a page of free ranges",
+  "SOS slabnodes: the range came back",
+  # The assertion. R2's range came home and R1's did not,
+  # so the second ask of the pair cannot be served:
+  # `PoolOp.Allocate`'s `NoMemory`.
+  "SOS slabnodes: the leaked range is gone: this pool has no free range that long",
+]
+
+[[case]]
+name = "donate_empty"
+# An empty region donated is a status with the region handed back, as
+# for any region too small for a slot; the region rule asks only of a
+# region with bytes (spec §2.8). The pool row is three bytes long
+# (`pool-bytes`) and begins one byte past the grain (`pool-skew`), so
+# it reaches no grain boundary on any profile and the kernel mints a
+# pool of no bytes.
+root-pkg = "tests/donate-empty"
+pool = true
+pool-skew = 1
+pool-bytes = 3
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={one}",
+  "SOS donateempty: the pool holds total=0 largest=0",
+  "SOS donateempty: an empty pool is refused: no room for what was asked",
+  "SOS donateempty: done",
+]

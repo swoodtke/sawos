@@ -1,0 +1,296 @@
+# A launcher giving a child three records beside its System handle, and the
+# two children that drain them with `BootSet`: one with no heap at all, one
+# that takes a single record and lets the set release the rest.
+#
+# Programs written with `main`, whose `_start` is `sosmain`'s. `main-start`
+# launches `child-main` once per role and per refusal of its start-up.
+# `child-main-no-heap` is `child-no-heap`'s twin written with `main`, under
+# `boot-set-launch`. `start-print` launches `child-start-print`, a `_start`
+# package, on a System without `Debug` and on an Event.
+#
+# `main-bare` starts a `main` program with no tag: `child-main-bare`, which
+# prints and returns, or one of `child-main-lend-*`, which asks for a lent
+# handle.
+format = 1
+
+[[case]]
+name = "start_bad_tag"
+# A boot tag that names no given record is a fault. There is no honest
+# word to put in the child's first argument register, and a zero would
+# be indistinguishable from the deliberate no-tag form, so a typo'd tag
+# would silently produce a sandboxed process instead of a diagnosis.
+#
+# The give above it makes the case sharp: tag 3 is in the set, so
+# "resolved to nothing" cannot be confused with "nothing to resolve
+# against".
+root-pkg = "tests/start-bad-tag"
+children = ["tests/child-fault"]
+expect-out = [
+  "{banner}",
+  "SOS badtag: gave tag 3",
+  "SOS: process fault: argument outside its domain process={zero}",
+  "SOS: process teardown handles=",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "start_no_heap"
+# Start-up allocates nothing. The child links no arena, so any
+# allocation ends it with `sos: out of arena memory`; it adopts its
+# System, derives its Process, drains a boot set of three records,
+# lists them, takes each by tag and exits 0. Kinds 8 and 13 are
+# `BootHandleKind.Event` and `Pool`. A second take of a taken tag
+# answers no handle.
+root-pkg = "tests/boot-set-launch"
+children = ["tests/child-no-heap"]
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS bootlaunch: started",
+  "SOS noheap: drained 3 records",
+  "SOS noheap: record 2 kind 8",
+  "SOS noheap: record 3 kind 13",
+  "SOS noheap: record 4 kind 8",
+  "SOS noheap: took an Event, a pool and an Event",
+  "SOS noheap: a second take of tag 2 answered 0 handles",
+  "SOS: process exit: code={zero} process={one}",
+  "SOS bootlaunch: child status=65536",
+  "SOS bootlaunch: done",
+]
+
+[[case]]
+name = "main_start"
+# A program written with `main` (`rt/main`): `sosmain`'s start-up
+# adopts the boot word, derives the Process handle and the main
+# thread's own Thread handle, drains the boot set, runs `main` and
+# exits with its status. `main-start` launches `child-main` once per
+# role and once per refusal of its start-up, printing each status
+# word: `Exited` (65536 | code), or `Faulted (Panic)` (131086) with
+# the runtime's text on the kernel's fault line.
+#
+#   seven, error, range  `main` returning 7, an `Err` (written as
+#     `error: ...`, status 1) and 300 (the entry's panic);
+#   exit  `sosmain.exit` with a word wider than 16 bits, whose low 16
+#     the status word carries;
+#   context  the lent System's and Process's rights, a record taken by
+#     tag twice, then a second `take_boot_set()`, which panics;
+#   hold  the child's `Handle` row, read by root with its boot set held
+#     and after it dropped the set with two records untaken: its
+#     System, Process and main thread's Thread, the two Events it took
+#     and a Waiter, and the two spares while the set holds them;
+#   entry  a thread made at the image entry, which panics there;
+#   no debug  a `main` program whose System lacks `Debug` prints and
+#     exits 0: its line is dropped, so nothing lies between the last
+#     round's line and its exit line;
+#   memory, no process self, no thread self, no boot handles, no exit
+#     each refusal of the start-up, by name: a boot word that names a
+#     Memory, a System without `ProcessSelf`, and a Process ceiling
+#     without `ThreadSelf`, `BootHandles` or `Exit` (`main` returns 0,
+#     and the line carries it);
+#   no control  a Thread ceiling without `Control`, which the main
+#     thread's handle needs to yield through, refused by name;
+#   no room for a process, no room for a thread  a `Handle` row with
+#     room for the System alone, then for it and the Process handle:
+#     the start-up's mint past it answers `QuotaExceeded`, named;
+#   no tag  a child started with no tag, whose `take_boot_set()`
+#     panics: it has no System.
+#
+# The drain's own refusal is not reached: `BootHandleNext` answers a
+# record or `Drained`, and faults on everything else.
+#
+# This image arms no tick, so root parks in each wait and the death,
+# or the child's signal, brings it back.
+#
+# The child's start-up is held to the boot set's bound from its image before
+# it boots (`startup-frame`): `entry` runs `_start`'s frame on a thread stack
+# of `STACK_WORDS`, and the frame is printed under the row.
+root-pkg = "tests/main-start"
+children = ["tests/child-main"]
+startup-frame = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS: process exit: code={seven} process={one}",
+  "SOS mainstart: seven ended status=65543\n",
+  "error: not a loadable process image\nSOS: process exit: code={one} process={one}",
+  "SOS mainstart: error ended status=65537\n",
+  "SOS: process fault: the program panicked process={one} text=panic at main.saw:",
+  ": main returned exit status 300, which is outside 0...255\nSOS: process teardown handles=",
+  " process={one}\n",
+  "SOS mainstart: range ended status=131086\n",
+  "SOS: process exit: code=0x",
+  { lines = '''
+00020009 process={one}
+SOS mainstart: exit ended status=65545
+SOS mainchild: the System's rights 5377, the Process's 33553155
+SOS mainchild: took the Event under tag 43; a second take found nothing
+''' },
+  "SOS: process fault: the program panicked process={one} text=panic at lib.saw:",
+  ": sos: the boot set was taken already\nSOS: process teardown handles=",
+  " process={one}\n",
+  "SOS mainstart: context ended status=131086\n",
+  "SOS mainstart: hold: handles 8 with the set, 6 after it dropped\n",
+  "SOS: process exit: code={zero} process={one}",
+  "SOS mainstart: hold ended status=65536\n",
+  "SOS: process fault: the program panicked process={one} text=panic at lib.saw:",
+  ": sos: a thread entered the image entry; make threads with thread_create(run:)\nSOS: process teardown handles=",
+  " process={one}\n",
+  "SOS mainstart: entry ended status=131086\nSOS: process exit: code={zero} process={one}",
+  "SOS mainstart: no debug ended status=65536\n",
+  "SOS: process fault: the program panicked process={one} text=panic at lib.saw:",
+  ": sos: the boot word names a Memory, not a System\nSOS: process teardown handles=",
+  " process={one}\n",
+  "SOS mainstart: memory ended status=131086\n",
+  "SOS: process fault: the program panicked process={one} text=panic at lib.saw:",
+  ": sos: the System handle lacks ProcessSelf\nSOS: process teardown handles=",
+  " process={one}\n",
+  "SOS mainstart: no process self ended status=131086\n",
+  "SOS: process fault: the program panicked process={one} text=panic at lib.saw:",
+  ": sos: a main program needs ThreadSelf\nSOS: process teardown handles=",
+  " process={one}\n",
+  "SOS mainstart: no thread self ended status=131086\n",
+  "SOS: process fault: the program panicked process={one} text=panic at lib.saw:",
+  ": sos: the Process handle lacks BootHandles\nSOS: process teardown handles=",
+  " process={one}\n",
+  "SOS mainstart: no boot handles ended status=131086\n",
+  "SOS: process fault: the program panicked process={one} text=panic at lib.saw:",
+  ": sos: main returned 0 and the Process handle lacks Exit\nSOS: process teardown handles=",
+  " process={one}\n",
+  "SOS mainstart: no exit ended status=131086\n",
+  "SOS: process fault: the program panicked process={one} text=panic at lib.saw:",
+  ": sos: a main program's thread handle needs Control\nSOS: process teardown handles=",
+  " process={one}\n",
+  "SOS mainstart: no control ended status=131086\n",
+  "SOS: process fault: the program panicked process={one} text=panic at lib.saw:",
+  ": sos: no process handle: this process is at its quota\nSOS: process teardown handles=",
+  " process={one}\n",
+  "SOS mainstart: no room for a process ended status=131086\n",
+  "SOS: process fault: the program panicked process={one} text=panic at lib.saw:",
+  ": sos: no thread handle: this process is at its quota\nSOS: process teardown handles=",
+  " process={one}\n",
+  "SOS mainstart: no room for a thread ended status=131086\n",
+  "SOS: process fault: the program panicked process={one} text=panic at lib.saw:",
+  ": sos: no boot set: the process was started with no System\nSOS: process teardown handles=",
+  " process={one}\n",
+  "SOS mainstart: no tag ended status=131086\n",
+  "SOS mainstart: done",
+]
+
+[[case]]
+name = "main_no_system"
+# A program written with `main` started with no tag: the start-up has
+# no System, no Process and no boot set. `main` prints, which with no
+# handle parked is dropped without a call to the kernel, so nothing
+# lies between root's console line and the child's fault line; it
+# touches nothing else and returns 3, and with no Process handle to
+# exit through the start-up panics, naming the status.
+root-pkg = "tests/main-bare"
+children = ["tests/child-main-bare"]
+expect-out = [
+  "{banner}",
+  '''
+SOS: boot regions={two}
+SOS: console handover
+SOS: process fault: the program panicked process={one} text=panic at lib.saw:''',
+  ": sos: main returned 3 with no Process handle to exit through\nSOS: process teardown handles=",
+  " process={one}\n",
+  "SOS mainbare: ended status=131086\n",
+  "SOS mainbare: done",
+]
+
+[[case]]
+name = "main_no_system_lend_system"
+# The boot context's lent System, asked for in a process started with
+# no tag: the accessor panics, naming the cause.
+root-pkg = "tests/main-bare"
+children = ["tests/child-main-lend-system"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS: process fault: the program panicked process={one} text=panic at lib.saw:",
+  ": sos: no System: the process was started with no boot handle\nSOS: process teardown handles=",
+  " process={one}\n",
+  "SOS mainbare: ended status=131086\n",
+  "SOS mainbare: done",
+]
+
+[[case]]
+name = "main_no_system_lend_process"
+# The same for the boot context's lent Process.
+root-pkg = "tests/main-bare"
+children = ["tests/child-main-lend-process"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS: process fault: the program panicked process={one} text=panic at lib.saw:",
+  ": sos: no Process handle: the process was started with no System\nSOS: process teardown handles=",
+  " process={one}\n",
+  "SOS mainbare: ended status=131086\n",
+  "SOS mainbare: done",
+]
+
+[[case]]
+name = "main_not_imported"
+# A program written with `main` that depends on `sosmain` and never
+# imports it: its link has no `_start`, which `ld.lld` alone only
+# warns about, and the user script's assertion refuses it, naming
+# the fix.
+root-pkg = "tests/main-unimported"
+expect-build-error = "no _start: a main program imports sosmain"
+expect-out = []
+expect-clean-exit = false
+
+[[case]]
+name = "start_print"
+# The debug path's rights check, in a `_start` package: `start-print`
+# launches `child-start-print`, which adopts its boot word as a System
+# and prints. On a System without `Debug` the line is dropped and the
+# child exits 0, so nothing lies between root's banner lines and the
+# child's exit line. On an Event's word, whose rights word is no
+# System's, the line is dropped too, and the child then panics, having
+# no Process handle to exit through: had its rights been read as a
+# System's, the print would have signalled the Event, the debug
+# print's op number being the Event's `Signal`, and root reads it
+# back as 0.
+root-pkg = "tests/start-print"
+children = ["tests/child-start-print"]
+expect-out = [
+  "{banner}",
+  '''
+SOS: boot regions={two}
+SOS: console handover
+SOS: process exit: code={zero} process={one}''',
+  "SOS printlaunch: no debug ended status=65536\nSOS: process fault: the program panicked process={one} text=panic at main.saw:",
+  ": SOS startprint: printed on a word that is no System\n",
+  "SOS printlaunch: on an event ended status=131086\n",
+  "SOS printlaunch: the Event reads 0\n",
+  "SOS printlaunch: done",
+]
+
+[[case]]
+name = "main_no_heap"
+# `start_no_heap`'s twin written with `main`: the start-up allocates
+# nothing. The child links no arena, so any allocation is refused;
+# `sosmain`'s start-up adopts its System, derives its Process and its
+# main thread's handle and drains a boot set of three records, and
+# `main` is reached, lists the set, takes each record by tag and
+# returns, so the start-up exits 0. Kinds 8 and 13 are
+# `BootHandleKind.Event` and `Pool`.
+root-pkg = "tests/boot-set-launch"
+children = ["tests/child-main-no-heap"]
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS bootlaunch: started",
+  "SOS mainnoheap: main reached, 3 records",
+  "SOS mainnoheap: record 2 kind 8",
+  "SOS mainnoheap: record 3 kind 13",
+  "SOS mainnoheap: record 4 kind 8",
+  "SOS mainnoheap: took an Event, a pool and an Event",
+  "SOS: process exit: code={zero} process={one}",
+  "SOS bootlaunch: child status=65536",
+  "SOS bootlaunch: done",
+]

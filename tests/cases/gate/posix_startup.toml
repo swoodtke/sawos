@@ -1,0 +1,566 @@
+# The backend's start-up on the test spawner, a root that launches one POSIX
+# program as `procd` does (`posix/tests/spawner`). The pool a case gives the
+# spawner is the user pool the program allocates its stack from: it holds the
+# stack (256 KiB, and the arguments on it) of a run with 120 KiB of arguments,
+# and the record, twice over.
+format = 1
+
+[[case]]
+name = "c_hello"
+# A freestanding C child, end to end. This case spawns a C image:
+# `tests/c-child/` is a `main.c`, a `crt0.c` and a hand-rolled
+# `syscall.c` compiled by the same clang that builds `sink.c` and
+# `support.c`, linked by the same `ld.lld` against the same user linker
+# script, emitted as the same sosimg and loaded by the same loader. It
+# has no `sos` dependency, so it links no `sosrt` and reserves no
+# arena; its `src/main.saw` is an empty file Blade's
+# `find_source_file()` demands, and all that survives it is a
+# retain-marked backtrace table.
+#
+# The launcher cannot tell, and that is the claim.
+# `tests/c-hello/src/main.saw` is `death-notify`'s program with the
+# strings changed: two Memory capabilities into `process_create`, a
+# masked System handle given under a tag, a Waiter on the child's
+# Process handle, and the §8 status word read out of the wake. Nothing
+# in it names C, and nothing in the kernel does either.
+#
+# The three assertions are the three things "a C process really ran"
+# means, and each rules out a different way of passing by accident:
+#
+#   hello line   the image loaded: `.rodata` reached its link address
+#                and the console op works.
+#   wrote 38     the image computed: 38 is counted by a loop, held in a
+#                stack frame the kernel's initial sp provides, and
+#                rendered by an integer division. A replay of a
+#                constant string cannot produce it.
+#   status       the image ended properly: `Exited`(1) << 16 | 55 =
+#                65591, a word no fault could produce, carrying
+#                `main`'s own return value through the crt0 into
+#                `Process.exit`.
+#
+# It runs on every profile. Nothing about a C image is tiered: the
+# entry contract, the initial stack pointer and the segment copy are
+# the same on a flat platform as on an isolated one.
+#
+# `c-child` is a `main.c`, a `crt0.c` and a hand-rolled `syscall.c`, with no
+# `sos` dependency, no `sosrt` and no arena; `c-hello` is a Saw launcher that
+# spawns it and asserts its lines and exit code. A C package reaches the
+# process image through the same `[sos] native` line the HAL's stubs use, so
+# nothing here builds it apart. Its stub `src/main.saw` is what Blade asks of
+# a package.
+root-pkg = "tests/c-hello"
+children = ["tests/c-child"]
+expect-out = [
+  "{banner}",
+  # One child, no pool: the blob row and the destination
+  # row, and nothing else.
+  "SOS: boot regions={two}",
+  "SOS chello: started",
+  # The C image's own words.
+  "SOS cchild: hello from freestanding C",
+  "SOS cchild: wrote 38 bytes",
+  "SOS chello: woke status=65591",
+  "SOS chello: done",
+]
+
+[[case]]
+name = "musl_smoke"
+# musl, vendored and built for SOS (`posix/musl`), under a C program
+# that calls four of its families and prints what they computed:
+# `strlen`, `qsort`, `snprintf` of integers and `strtol`, on the stub
+# that answers every Linux syscall `-ENOSYS`, through the raw console.
+# `c-hello` launches it as it does `c-child`.
+#
+# Each line is a value worked out by hand, so a library that linked and
+# ran and computed wrongly (a wrong `snprintf` conversion, an unsorted
+# array) shows in the transcript, and the status is `Exited` << 16 |
+# 55, which the program returns only when every check inside it held;
+# a failed check prints its own `FAIL` line and returns another code.
+#
+# arm64 alone: musl is built for aarch64 only.
+#
+# The musl package (`posix/musl`) under a C program: `c-hello` launches it, as
+# it does `c-child`, and reads its exit back.
+arches = ["arm64"]
+root-pkg = "tests/c-hello"
+children = ["posix/tests/musl-smoke"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS chello: started",
+  "SOS musl: strlen 11",
+  "SOS musl: qsort 1 2 3 3 5 7 8 9 ",
+  "SOS musl: snprintf -42|42|beef|    7|7    |00007|1234567890123",
+  "SOS musl: strtol -1234 rest=abc",
+  "SOS musl: long double 2.500 1500",
+  "SOS musl: done",
+  "SOS chello: woke status=65591",
+  "SOS chello: done",
+]
+
+[[case]]
+name = "posix_start"
+# The POSIX backend's start-up. The test spawner (`posix/tests/spawner`,
+# a root) writes the program's spawn record and gives its handles as
+# `procd` will, starts the program (`posix/tests/start`) and prints how
+# it ended; the case reads the program's status, and nothing else.
+#
+# `start` is the program's whole list of checks of what musl's start-up
+# was given: its arguments and environment, the auxiliary vector, the
+# thread-local variables, the constructors' order, `atexit`, and a
+# native export answering through `cabi.c_ret`. It exits 55 only when
+# each held, and each check that fails exits with a code of its own.
+#
+# arm64 alone: the backend and musl are built for aarch64 only.
+arches = ["arm64"]
+root-pkg = "posix/tests/spawner"
+children = ["posix/tests/start"]
+pool = true
+pool-bytes = 0x00100000
+inputs = { spawnconfig = "posix/tests/spawner/config/start.saw" }
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS spawner: exited 55\n",
+  "SOS spawner: done",
+]
+
+[[case]]
+name = "posix_start_mutant_errno"
+# Two rows of the errno table in `glue/cabi.c` swapped, so `ENOENT` reaches C
+# as `EPERM`'s number.
+like = "posix_start"
+red-by = ["missing expected output 'SOS spawner: exited 55\\n'"]
+
+[[case.mutate]]
+package = "posix/rt"
+file = "glue/cabi.c"
+old = "\tEPERM, ENOENT, ESRCH,"
+new = "\tENOENT, EPERM, ESRCH,"
+
+[[case]]
+name = "posix_start_mutant_aux"
+# The room after envp lowered in the core, which the C of the hand-off holds
+# against what it writes there and traps.
+like = "posix_start"
+red-by = ["missing expected output 'SOS spawner: exited 55\\n'"]
+
+[[case.mutate]]
+package = "posix/rt"
+file = "src/core/start.saw"
+old = "public static AUX_BYTES: Int = 512"
+new = "public static AUX_BYTES: Int = 64"
+
+[[case]]
+name = "posix_hello"
+# The backend's first write. The test spawner launches a C program
+# (`posix/tests/hello`) whose fds 1 and 2 are the spawner's sinks, each
+# printing the lines written to it as `SOS fdN: LINE`. The program
+# prints through `stdio` (a `writev` at its flush), writes 10 KiB with
+# one `write`, forty-one numbered lines of 250 bytes, one of which
+# straddles the 8 KiB boundary of a request, writes a line on fd 2 and
+# exits 3. The sinks' lines are also held as one exact run
+# (`expect-regex`), so a line that is missing, repeated or extra, or
+# out of place, is red.
+arches = ["arm64"]
+root-pkg = "posix/tests/spawner"
+children = ["posix/tests/hello"]
+pool = true
+pool-bytes = 0x00100000
+inputs = { spawnconfig = "posix/tests/spawner/config/hello.saw" }
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  { lines = '''
+SOS fd1: hello argc=2 argv1=arg one
+SOS fd1: env HELLO=world
+SOS fd1: long double 1.500000
+SOS fd1: line 00 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+SOS fd1: line 01 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+SOS fd1: line 02 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+SOS fd1: line 03 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+SOS fd1: line 04 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+SOS fd1: line 05 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+SOS fd1: line 06 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+SOS fd1: line 07 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+SOS fd1: line 08 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+SOS fd1: line 09 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+SOS fd1: line 10 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+SOS fd1: line 11 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+SOS fd1: line 12 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+SOS fd1: line 13 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+SOS fd1: line 14 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+SOS fd1: line 15 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+SOS fd1: line 16 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+SOS fd1: line 17 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+SOS fd1: line 18 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+SOS fd1: line 19 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+SOS fd1: line 20 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+SOS fd1: line 21 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+SOS fd1: line 22 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+SOS fd1: line 23 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+SOS fd1: line 24 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+SOS fd1: line 25 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+SOS fd1: line 26 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+SOS fd1: line 27 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+SOS fd1: line 28 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+SOS fd1: line 29 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+SOS fd1: line 30 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+SOS fd1: line 31 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+SOS fd1: line 32 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+SOS fd1: line 33 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+SOS fd1: line 34 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+SOS fd1: line 35 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+SOS fd1: line 36 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+SOS fd1: line 37 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+SOS fd1: line 38 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+SOS fd1: line 39 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+SOS fd1: line 40 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+SOS fd2: to stderr
+SOS spawner: exited 3
+''' },
+  "SOS spawner: done",
+]
+expect-regex = [
+  '''
+SOS\ fd1:\ hello\ argc=2\ argv1=arg\ one\
+SOS\ fd1:\ env\ HELLO=world\
+SOS\ fd1:\ long\ double\ 1\.500000\
+SOS\ fd1:\ line\ 00\ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+SOS\ fd1:\ line\ 01\ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+SOS\ fd1:\ line\ 02\ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+SOS\ fd1:\ line\ 03\ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+SOS\ fd1:\ line\ 04\ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+SOS\ fd1:\ line\ 05\ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+SOS\ fd1:\ line\ 06\ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+SOS\ fd1:\ line\ 07\ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+SOS\ fd1:\ line\ 08\ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+SOS\ fd1:\ line\ 09\ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+SOS\ fd1:\ line\ 10\ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+SOS\ fd1:\ line\ 11\ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+SOS\ fd1:\ line\ 12\ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+SOS\ fd1:\ line\ 13\ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+SOS\ fd1:\ line\ 14\ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+SOS\ fd1:\ line\ 15\ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+SOS\ fd1:\ line\ 16\ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+SOS\ fd1:\ line\ 17\ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+SOS\ fd1:\ line\ 18\ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+SOS\ fd1:\ line\ 19\ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+SOS\ fd1:\ line\ 20\ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+SOS\ fd1:\ line\ 21\ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+SOS\ fd1:\ line\ 22\ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+SOS\ fd1:\ line\ 23\ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+SOS\ fd1:\ line\ 24\ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+SOS\ fd1:\ line\ 25\ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+SOS\ fd1:\ line\ 26\ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+SOS\ fd1:\ line\ 27\ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+SOS\ fd1:\ line\ 28\ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+SOS\ fd1:\ line\ 29\ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+SOS\ fd1:\ line\ 30\ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+SOS\ fd1:\ line\ 31\ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+SOS\ fd1:\ line\ 32\ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+SOS\ fd1:\ line\ 33\ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+SOS\ fd1:\ line\ 34\ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+SOS\ fd1:\ line\ 35\ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+SOS\ fd1:\ line\ 36\ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+SOS\ fd1:\ line\ 37\ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+SOS\ fd1:\ line\ 38\ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+SOS\ fd1:\ line\ 39\ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+SOS\ fd1:\ line\ 40\ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\
+SOS\ fd2:\ to\ stderr\
+''',
+]
+
+[[case]]
+name = "posix_hello_mutant_one_area"
+# A write over 4 KiB that lends one area only, so the sink finds the request's
+# bytes short and the 10 KiB `write` fails.
+like = "posix_hello"
+red-by = ["missing expected output 'SOS fd1: line 00 "]
+
+[[case.mutate]]
+package = "posix/rt"
+file = "src/core/io.saw"
+old = "            while slot < AREAS && lent < n {\n"
+new = "            while slot < 1 && lent < n {\n"
+
+[[case]]
+name = "posix_malloc"
+# The backend's memory. The test spawner launches a C program
+# (`posix/tests/malloc`) that holds `mallocng` over the chunk
+# allocator: a thread-local array larger than musl's built-in room
+# (mapped by the start-up), a break that never moves, many sizes kept
+# and freed, a 3 MiB block whose chunk goes back to the pool (the
+# pool's free bytes, read through `sysinfo`, are the same after its
+# free), `mremap` refused with `realloc` going on by copy, anonymous
+# maps reading zero after an `munmap` and a map again, executable
+# memory refused and a map of a file `ENODEV`, and a 64 KiB `memset`
+# misaligned at both ends. A check that fails ends the program with
+# its number, so the status is 55 only when each held.
+#
+# The pool has room for a 3 MiB block beside the stack and the first chunks.
+arches = ["arm64"]
+root-pkg = "posix/tests/spawner"
+children = ["posix/tests/malloc"]
+pool = true
+pool-bytes = 0x00800000
+inputs = { spawnconfig = "posix/tests/spawner/config/malloc.saw" }
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  { lines = '''
+SOS fd1: tls 12000 bytes
+SOS fd1: brk fixed
+SOS fd1: malloc sizes ok
+SOS fd1: chunk returned to the pool
+SOS fd1: realloc by copy
+SOS fd1: mmap refusals
+SOS fd1: memset ok
+SOS fd1: done
+SOS spawner: exited 55
+''' },
+  "SOS spawner: done",
+]
+expect-regex = [
+  '''
+SOS\ fd1:\ tls\ 12000\ bytes\
+SOS\ fd1:\ brk\ fixed\
+SOS\ fd1:\ malloc\ sizes\ ok\
+SOS\ fd1:\ chunk\ returned\ to\ the\ pool\
+SOS\ fd1:\ realloc\ by\ copy\
+SOS\ fd1:\ mmap\ refusals\
+SOS\ fd1:\ memset\ ok\
+SOS\ fd1:\ done\
+''',
+]
+
+[[case]]
+name = "posix_malloc_mutant_noclear"
+# A run handed out again inside a kept chunk not cleared, so `mallocng` reads
+# its old metadata from the memory and faults.
+like = "posix_malloc"
+red-by = ["missing expected output 'SOS fd1: brk fixed"]
+
+[[case.mutate]]
+package = "posix/rt"
+file = "src/core/memory.saw"
+old = "    if at < dirty_end {\n"
+new = "    if false {\n"
+
+[[case]]
+name = "posix_malloc_mutant_keepfree"
+# A wholly free chunk never released, so the pool's free bytes do not come
+# back.
+like = "posix_malloc"
+red-by = ["missing expected output 'SOS fd1: chunk returned"]
+
+[[case.mutate]]
+package = "posix/rt"
+file = "src/core/memory.saw"
+old = "        if base < end && top > at && not holds_run(base, top) {\n"
+new = "        if false {\n"
+
+[[case]]
+name = "posix_malloc_mutant_exec"
+# Executable memory handed out.
+like = "posix_malloc"
+red-by = ["missing expected output 'SOS fd1: mmap refusals"]
+
+[[case.mutate]]
+package = "posix/rt"
+file = "src/core/memory.saw"
+old = "    if prot.exec {\n"
+new = "    if false {\n"
+
+[[case]]
+name = "posix_malloc_mutant_tls"
+# `mmap` answering `ENOSYS`, so a program whose TLS is past musl's built-in
+# room dies at start-up.
+like = "posix_malloc"
+red-by = ["missing expected output 'SOS fd1: tls"]
+
+[[case.mutate]]
+package = "posix/rt"
+file = "src/linux/decode.saw"
+old = "        case Mmap -> mmap(b, c, d, e, f),\n"
+new = "        case Mmap -> ret_errno(Errno.ENOSYS),\n"
+
+[[case]]
+name = "posix_link_depth"
+# A POSIX package five directories below `posix/` links and runs: the
+# link script finds the board script by name, from the linker's search
+# path, wherever the package is. The program returns 55.
+arches = ["arm64"]
+root-pkg = "posix/tests/spawner"
+children = ["posix/tests/depth/one/two/prog"]
+pool = true
+pool-bytes = 0x00100000
+inputs = { spawnconfig = "posix/tests/spawner/config/default.saw" }
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS spawner: exited 55\n",
+  "SOS spawner: done",
+]
+
+[[case]]
+name = "posix_stack_guard"
+# After its start-up a process maps four pages (a hole below its stack
+# is what they would fill), then recurses 8 KiB past the stack's end.
+# The page below the stack is mapped read-only for the process's life,
+# so nothing takes its place and the store faults on it (class 0x24).
+arches = ["arm64"]
+root-pkg = "posix/tests/spawner"
+children = ["posix/tests/start"]
+pool = true
+pool-bytes = 0x00100000
+inputs = { spawnconfig = "posix/tests/spawner/config/guard.saw" }
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS spawner: faulted cause=Trap class=0x24",
+  "SOS spawner: done",
+]
+expect-absent = ["SOS spawner: exited"]
+
+[[case]]
+name = "posix_stack_guard_mutant_unmapped"
+# The page below the stack unmapped after the start-up, so mappings the
+# process makes fill the hole and the overflow runs on into them.
+like = "posix_stack_guard"
+red-by = ["missing expected output 'SOS spawner: faulted cause=Trap"]
+
+[[case.mutate]]
+package = "posix/port"
+file = "src/lib.saw"
+old = "    kept.guard_map = move guard_map\n"
+new = "    try guard_map.unmap() catch { panic(\"unmap\") }\n"
+
+[[case]]
+name = "posix_boot_set"
+# The handles under tags nothing names (two connections here) are
+# released with the boot set: the process holds only what its start-up
+# keeps.
+arches = ["arm64"]
+root-pkg = "posix/tests/spawner"
+children = ["posix/tests/start"]
+pool = true
+pool-bytes = 0x00100000
+inputs = { spawnconfig = "posix/tests/spawner/config/handles.saw" }
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS spawner: exited 55\n",
+  "SOS spawner: done",
+]
+
+[[case]]
+name = "posix_boot_set_mutant_kept"
+# The boot set not released, so the connections nothing names stay held.
+like = "posix_boot_set"
+red-by = ["missing expected output 'SOS spawner: exited 55\\n'"]
+
+[[case.mutate]]
+package = "posix/port"
+file = "src/lib.saw"
+old = "    release_rest()\n"
+new = ""
+
+[[case]]
+name = "posix_exit_mask"
+# `_exit(258)` reads back as exited 2: the backend masks a status with
+# 0xff before the kernel's exit, so only a signal's end can be 256 or
+# more.
+arches = ["arm64"]
+root-pkg = "posix/tests/spawner"
+children = ["posix/tests/start"]
+pool = true
+pool-bytes = 0x00100000
+inputs = { spawnconfig = "posix/tests/spawner/config/exit258.saw" }
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS spawner: exited 2\n",
+  "SOS spawner: done",
+]
+expect-absent = ["SOS spawner: exited 258"]
+
+[[case]]
+name = "posix_exit_mask_mutant"
+# `exit` without the `0xff` mask, so `_exit(258)` reads back as exited 258.
+like = "posix_exit_mask"
+red-by = ["missing expected output 'SOS spawner: exited 2\\n'"]
+
+[[case.mutate]]
+package = "posix/rt"
+file = "src/core/ops.saw"
+old = "port().exit(UInt.from(truncating: code) & EXIT_MASK)"
+new = "port().exit(UInt.from(truncating: code))"
+
+[[case]]
+name = "posix_thread_word"
+# A lock of the Saw runtime taken from a constructor of the program
+# (priority 101) and from `main` records one owner word, and not zero:
+# the backend's thread word is readable and set before any constructor
+# of the program runs.
+arches = ["arm64"]
+root-pkg = "posix/tests/spawner"
+children = ["posix/tests/start"]
+pool = true
+pool-bytes = 0x00100000
+inputs = { spawnconfig = "posix/tests/spawner/config/word.saw" }
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS spawner: exited 55\n",
+  "SOS spawner: done",
+]
+
+[[case]]
+name = "posix_thread_word_mutant_late"
+# `sosposix_init` in the `.init_array` with no priority, so the program's
+# constructor, at 101, runs before it and takes a lock before the thread word
+# is the backend's.
+like = "posix_thread_word"
+red-by = ["missing expected output 'SOS spawner: exited 55\\n'"]
+
+[[case.mutate]]
+package = "posix/rt"
+file = "linux/start.c"
+old = '__attribute__((section(".init_array.00100"), used))'
+new = '__attribute__((section(".init_array"), used))'
+
+[[case]]
+name = "posix_stack_overflow"
+# The main stack's end is a page no row grants. The first run
+# recurses without end and ends at it: the spawner reads a data abort
+# (a hardware fault, class 0x24), and the case holds no address of
+# the fault. The second run has 120 KiB of arguments and recurses
+# through 240 KiB of stack, which only holds if the arguments are
+# laid in addition to the program's 256 KiB: it returns and exits 0.
+arches = ["arm64"]
+root-pkg = "posix/tests/spawner"
+children = ["posix/tests/start"]
+pool = true
+pool-bytes = 0x00100000
+inputs = { spawnconfig = "posix/tests/spawner/config/overflow.saw" }
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS spawner: faulted cause=Trap class=0x24",
+  "SOS spawner: exited 0\n",
+  "SOS spawner: done",
+]
+
+[[case]]
+name = "posix_stack_overflow_mutant_fixed"
+# The stack sized at `POSIX_STACK_LEN` alone, so the arguments are on it in
+# place of the program's own room, and the second run's recursion faults.
+like = "posix_stack_overflow"
+red-by = ["missing expected output 'SOS spawner: exited 0\\n'"]
+
+[[case.mutate]]
+package = "posix/rt"
+file = "src/core/start.saw"
+old = "stack_len: POSIX_STACK_LEN + page_up(arg_len))"
+new = "stack_len: POSIX_STACK_LEN)"

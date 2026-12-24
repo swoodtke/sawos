@@ -1,0 +1,469 @@
+# The shared stats region: the launcher, and the child that reads its own row
+# out of the same page. The read-only proof is its own package because a
+# program that dies cannot go on to assert anything.
+format = 1
+
+[[case]]
+name = "panic_seam"
+src = "tests/panic.saw"
+expect-out = ["SOS M0: deliberate panic"]
+# __saw_rt_panic → console + abort
+expect-clean-exit = false
+
+[[case]]
+name = "panic_from_check"
+# The panic-recursion pin. The message comes from the compiler's bounds
+# check, so the reporter is entered from the trap path, the one that
+# would recurse if the writer under it could panic. Asserting the
+# prefix and the reason catches a garbled report; asserting a non-zero
+# exit catches a hung one. The location is the trapping expression's
+# own, which for an indexed accessor is inside std, so this asserts
+# `vector.saw` and not the test's file. Three independent pieces
+# (prefix, location, reason) all arriving means nothing re-entered the
+# writer mid-report.
+src = "tests/panic_from_check.saw"
+expect-out = ["panic at ", "vector.saw:", "Vector.[]: index out of range"]
+expect-clean-exit = false
+
+[[case]]
+name = "stack_guard"
+# The hardware guard under a child's stack (spec §8): the bytes below
+# the stack grant lie in no row, so the first store that runs past the
+# bottom is the hardware's denial, and the kernel names it `stack
+# overflow` from the address, which the line carries and which lies in
+# the guard's page (`{guard_page}`). The same child as
+# `stack_overflow`; on a flat board the sampled guard band is what
+# ends it, and here the band is never reached.
+#
+# The child's first store into the guard ends it with the named fault and the
+# address (`{guard_page}` is the page it lies in), and the hardware's own
+# line, which a fault the kernel did not name prints, is never written. Each
+# mutant holds the same, which must be red.
+root-pkg = "tests/process-lifecycle"
+children = ["tests/child-stack-overflow"]
+tier = "isolated"
+tier-reason = "the hardware guard is a denial of access, which the flat tier disclaims; its sampled guard band is `stack_overflow`"
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS lifecycle: boot regions tag0=0 tag1=1",
+  "SOS lifecycle: created",
+  "SOS lifecycle: started",
+  "SOS: process fault: stack overflow process={one} tval=0x{guard_page}",
+  "SOS: process teardown handles={zero} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={one}",
+  "SOS lifecycle: root survived child status=131089",
+  "SOS lifecycle: done",
+]
+expect-absent = ["SOS: fault "]
+# The line carries the registers every fault line does.
+expect-regex = [
+  'stack overflow process=\S+ tval=0x[0-9a-f]+ ra=0x[0-9a-f]+ sp=0x[0-9a-f]+(?: caller=0x[0-9a-f]+)?\n',
+]
+
+[[case]]
+name = "stack_overflow"
+# A child's stack runs past its bottom and the process ends with the
+# named fault instead of going on over its arena (spec §8). The
+# child makes a call that would be a bad-handle fault; the kernel
+# reads the stack's canary first, so the line says `stack overflow`
+# and the status word is `Faulted` (2) with `StackOverflow` (17):
+# 2 * 65536 + 17. Without the check the child ends as
+# `process_lifecycle`'s does, with `bad handle` and 131073.
+root-pkg = "tests/process-lifecycle"
+children = ["tests/child-stack-overflow"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS lifecycle: boot regions tag0=0 tag1=1",
+  "SOS lifecycle: created",
+  "SOS lifecycle: started",
+  "SOS: process fault: stack overflow process={one}",
+  "SOS: process teardown handles={zero} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={one}",
+  "SOS lifecycle: root survived child status=131089",
+  "SOS lifecycle: done",
+]
+
+[[case]]
+name = "stack_overflow_exit"
+# A child overwrites guard words the traps' samples do not read and
+# exits normally with code 5. Its exit trap passes the samples; the
+# read of the whole guard when a process ends names the overflow, so
+# the child dies `stack overflow` (status `Faulted` << 16 | 17 =
+# 131089, not `Exited` 65541) and prints no exit line.
+root-pkg = "tests/death-notify"
+children = ["tests/child-stack-exit"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS deathnotify: started",
+  "SOS stackexit: exiting",
+  "SOS: process fault: stack overflow process={one}",
+  "SOS: process teardown handles={two} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={one}",
+  "SOS deathnotify: woke key=44 status=131089",
+  "SOS deathnotify: done",
+]
+expect-regex = ['\A(?![\s\S]*SOS: process exit: code)']
+
+[[case]]
+name = "stack_overflow_panic"
+# A child overwrites guard words the traps' samples do not read and
+# panics. The panic op's trap passes the samples; the op reads the
+# whole guard before it takes the panic as the process's own, so the
+# child dies `stack overflow` (131089, not the panic's word) and no
+# panic line is printed.
+root-pkg = "tests/death-notify"
+children = ["tests/child-stack-panic"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS deathnotify: started",
+  "SOS stackpanic: panicking",
+  "SOS: process fault: stack overflow process={one}",
+  "SOS: process teardown handles={one} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={one}",
+  "SOS deathnotify: woke key=44 status=131089",
+  "SOS deathnotify: done",
+]
+expect-regex = ['\A(?![\s\S]*the program panicked)']
+
+[[case]]
+name = "panic_op"
+# The panic op (spec §8), from both sides. Root launches
+# `child-panic-op` in one region once per round, waits out its death
+# and prints its status word: `Faulted (Panic)`, 131086, every time
+# the child ends through the op, whatever it held. The kernel's fault
+# line carries the text and the teardown line follows it at once.
+#
+# - A Saw `panic`: with a System that has `Debug`, with no word at all
+#   (started with no tag), on a Memory's word, and with a System
+#   without `Debug`. The text is the compiler's message, its trailing
+#   line break dropped.
+# - A request no arena holds, where std has an error channel: the
+#   arena answers null, std hands the child an `AllocError`, and the
+#   child panics with it.
+# - Allocations std makes with no error channel, past the arena: an
+#   interpolation doubling a `String`, whose text is std's from
+#   whichever of its allocations is refused (the String's block, or
+#   the builder's growth under `Printable`'s `try!`, by profile), and
+#   `String.replace` doubling one, whose text is the String layer's
+#   `String: allocation of N bytes (align A) failed`.
+# - A Saw `panic` past `PANIC_TEXT_BYTES`: the runtime's copy cuts it
+#   and ends it in `...`. The child's line number has three digits,
+#   so the cut lands 37 bytes into the message's fourth part.
+# - Texts of the child's own through `sos_panic`: one with line
+#   breaks, an escape byte, `~` and the bytes above it (DEL, then `é`
+#   in UTF-8), ending in a line break, which reads as one line with a
+#   `?` for each and the last break dropped; 300 bytes, cut by the
+#   kernel at 256, whose 256th, a line break, is not the text's last
+#   and reads as `?`; a length of zero at an address that is neither
+#   aligned nor the child's; and the door's two refusals, each read
+#   as `text unreadable:` and still a panic.
+# - The op with a handle word: on the child's live System handle,
+#   the `BadOp` fault (131074), and on a word it released, the
+#   `BadHandle` fault (131073).
+#
+# This image arms no tick, so root parks in each wait and the death
+# brings it back: the kernel's lines precede root's by construction.
+#
+# The kernel's panic op (spec §8): `child-panic-op` ends through it in the way
+# its role names, and `panic-op` launches it once per way and prints each
+# status word.
+#
+# The part `child-panic-op`'s `CUT` repeats past the bound, and the 300 bytes
+# its `LONG` hands the kernel, as far as the kernel's 256-byte cut: its
+# opening, then the alphabet, the byte at offset `i` being `'a' + i % 26`, but
+# for the line break at the last byte the kernel reads, which is no trailing
+# break of the text and reads as `?`.
+root-pkg = "tests/panic-op"
+children = ["tests/child-panic-op"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS: process fault: the program panicked process={one} text=panic at main.saw:",
+  ": SOS panicop: the child gives up\nSOS: process teardown handles=",
+  " process={one}\n",
+  "SOS panicop: panic ended status=131086\n",
+  "SOS: process fault: the program panicked process={one} text=panic at main.saw:",
+  ": SOS panicop: started with no boot word\nSOS: process teardown handles=",
+  " process={one}\n",
+  "SOS panicop: no tag ended status=131086\n",
+  "SOS: process fault: the program panicked process={one} text=panic at main.saw:",
+  ": SOS panicop: started on a word that is not a System\nSOS: process teardown handles=",
+  " process={one}\n",
+  "SOS panicop: memory ended status=131086\n",
+  "SOS: process fault: the program panicked process={one} text=panic at main.saw:",
+  ": SOS panicop: the child gives up\nSOS: process teardown handles=",
+  " process={one}\n",
+  "SOS panicop: no debug ended status=131086\n",
+  "SOS: process fault: the program panicked process={one} text=panic at main.saw:",
+  ": SOS panicop: the arena refused as a status: allocation of 16777216 bytes (align 4) failed\nSOS: process teardown handles=",
+  " process={one}\n",
+  "SOS panicop: arena ended status=131086\n",
+  "SOS: process fault: the program panicked process={one} text=panic at string.saw:",
+  "allocation of ",
+  " failed\nSOS: process teardown handles=",
+  " process={one}\n",
+  "SOS panicop: string ended status=131086\n",
+  "SOS: process fault: the program panicked process={one} text=panic at string.saw:",
+  ": String: allocation of ",
+  " failed\nSOS: process teardown handles=",
+  " process={one}\n",
+  "SOS panicop: grown ended status=131086\n",
+  "SOS: process fault: the program panicked process={one} text=panic at main.saw:",
+  ": SOS panicop: abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXabcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXabcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWX",
+  "abcdefghijklmnopqrstuvwxyz0123456789A...\nSOS: process teardown handles=",
+  " process={one}\n",
+  "SOS panicop: cut ended status=131086\n",
+  "SOS: process fault: the program panicked process={one} text=SOS panicop: ~ one?two?[0m three??? four\nSOS: process teardown handles=",
+  " process={one}\n",
+  "SOS panicop: lines ended status=131086\n",
+  "SOS: process fault: the program panicked process={one} text=SOS panicop: nopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstu?\nSOS: process teardown handles=",
+  " process={one}\n",
+  "SOS panicop: long ended status=131086\n",
+  "SOS: process fault: the program panicked process={one} text=\nSOS: process teardown handles=",
+  " process={one}\n",
+  "SOS panicop: empty ended status=131086\n",
+  "SOS: process fault: the program panicked process={one} text=text unreadable: buffer is outside the process's memory\nSOS: process teardown handles=",
+  " process={one}\n",
+  "SOS panicop: outside ended status=131086\n",
+  "SOS: process fault: the program panicked process={one} text=text unreadable: buffer is not word-aligned\nSOS: process teardown handles=",
+  " process={one}\n",
+  "SOS panicop: misaligned ended status=131086\n",
+  "SOS: process fault: bad op process={one}\nSOS: process teardown handles=",
+  " process={one}\n",
+  "SOS panicop: live ended status=131074\n",
+  "SOS: process fault: bad handle process={one}\nSOS: process teardown handles=",
+  " process={one}\n",
+  "SOS panicop: stale ended status=131073\n",
+  "SOS panicop: done",
+]
+
+[[case]]
+name = "stack_guard_mutant_mapped"
+# The guard is granted with the stack (a page mapped on arm64, the gap covered
+# by the region on riscv32), so the overrun is no fault of the hardware's and
+# the sampled band names it later, without an address.
+root-pkg = "tests/process-lifecycle"
+children = ["tests/child-stack-overflow"]
+tier = "isolated"
+tier-reason = "the hardware guard is a denial of access, which the flat tier disclaims"
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS lifecycle: boot regions tag0=0 tag1=1",
+  "SOS lifecycle: created",
+  "SOS lifecycle: started",
+  "SOS: process fault: stack overflow process={one} tval=0x{guard_page}",
+  "SOS: process teardown handles={zero} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={one}",
+  "SOS lifecycle: root survived child status=131089",
+  "SOS lifecycle: done",
+]
+expect-absent = ["SOS: fault "]
+red-by = ['SOS: process fault: stack overflow process={one}\n']
+
+[[case.mutate]]
+file = "loader.saw"
+old = "let usable = dest.stack_len - gap"
+new = "let usable = dest.stack_len"
+
+[[case]]
+name = "stack_guard_mutant_unnamed"
+# The hardware denies the access and the kernel does not name it, so the
+# process ends with the plain access fault.
+root-pkg = "tests/process-lifecycle"
+children = ["tests/child-stack-overflow"]
+tier = "isolated"
+tier-reason = "the hardware guard is a denial of access, which the flat tier disclaims"
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS lifecycle: boot regions tag0=0 tag1=1",
+  "SOS lifecycle: created",
+  "SOS lifecycle: started",
+  "SOS: process fault: stack overflow process={one} tval=0x{guard_page}",
+  "SOS: process teardown handles={zero} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={one}",
+  "SOS lifecycle: root survived child status=131089",
+  "SOS lifecycle: done",
+]
+expect-absent = ["SOS: fault "]
+red-by = ["SOS: fault "]
+
+[[case.mutate]]
+file = "sched.saw"
+old = "names_an_address(tag) && in_stack_guard(p, tval) {"
+new = "names_an_address(tag) && in_stack_guard(p, tval) && false {"
+
+[[case]]
+name = "stats_region"
+# The shared stats region.
+#
+# The trap counters live in one kernel-owned page, a process maps it
+# read-only, and a `top` costs no syscalls at all.
+#
+# Four claims, and each row below is one of them.
+#
+#   1. The op tells a caller which row is its own. Rows are indexed by
+#      process body and body numbering is kernel-internal, so without
+#      this number a caller holds a table it cannot find itself in.
+#      Root is the first process, so the answer is zero, and root
+#      asserting that is what makes the child's read of row zero sound.
+#   2. The region's numbers are the kernel's real ones. Root makes
+#      exactly eight syscalls between two reads of its own row and the
+#      column moves by exactly eight. `syscalls` is the deterministic
+#      column (`sosabi`'s record block), so this is an equality and not
+#      a range, and neither bracket costs a trap, which is the property
+#      the whole feature exists for.
+#   3. The v1 op is still the floor. `Process.stats()` reads the same
+#      storage, so it answers one higher (its own trap, charged before
+#      the answer is assembled), and the program asserts the `+ 1`.
+#   4. Cross-process visibility, the `top` shape. A child with the
+#      right maps the same page and reads its launcher's row: another
+#      process's state, with no handle onto that process and no syscall
+#      per sample. A child minted without `SystemRight.StatsRegionMap`
+#      could not have made the call.
+#
+# The region is unmapped at the end, which says the access can be
+# handed back even though nothing about it was ever owned.
+#
+# No pool: the page is the kernel's, granted by the op rather than
+# carved out of memory root possesses (access without possession),
+# which is why this case's boot set is two rows (the child's blob and
+# its destination) rather than three.
+#
+# It runs on every profile. Nothing it asserts is a hardware denial (mapping,
+# counting and reading are the kernel's own work), so the flat tier witnesses
+# it exactly as the isolated ones do. The read-only half is `stats_region_ro`,
+# and that one is tiered.
+root-pkg = "tests/stats-region"
+children = ["tests/stats-reader"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  # Claim 1. These row numbers are printed by the program
+  # and are therefore plain decimals; the `{zero}` and
+  # `{one}` placeholders are for words the kernel prints,
+  # which are fixed-width hex and word-width-sensitive.
+  "SOS statsregion: self row 0",
+  # Claim 2. Eight traps in, eight counted.
+  "SOS statsregion: region delta 8",
+  # Claim 3.
+  "SOS statsregion: op agrees",
+  # Claim 4: the child's own voice, from a page it was
+  # granted rather than given.
+  "SOS statsreader: my row 1",
+  "SOS statsreader: launcher busier",
+  # The round trip through the §8 status word, read by
+  # root through the Process handle it never gave away:
+  # `Exited` in the high half and the child's mark (42) in
+  # the low. The kernel's own exit line is not asserted
+  # beside it: it renders the code as a word-width hex
+  # word, so it would differ per profile for no gain here.
+  "SOS statsregion: child exit 65578",
+  "SOS statsregion: unmapped",
+  "SOS statsregion: done",
+]
+
+[[case]]
+name = "stats_region_ro"
+# The read-only half, its own case because it ends the process. A
+# program that dies proving a denial cannot go on to assert anything
+# else, which is why `map_basics` and `map_unmap` are separate cases
+# and why these are.
+#
+# The program maps the region, reads a column first (so that the fault
+# below is a statement about the access bits rather than about an
+# address that was never granted at all) and then stores into it.
+root-pkg = "tests/stats-region-ro"
+# Isolated-only. The assertion is denial by the hardware: the columns
+# are the kernel's account of what every process has cost the machine,
+# and a process that could write them could lie to every supervisor on
+# it. A flat platform lets the store land, the program runs on and
+# prints its UNREACHABLE line, so the case would fail by omission
+# rather than say anything true.
+tier = "isolated"
+tier-reason = "a store into the kernel's read-only counter page must FAULT; a flat platform lets the write land"
+expect-out = [
+  "{banner}",
+  # The row really is installed; without this the fault
+  # below would prove nothing.
+  "SOS statsro: read ok",
+  "SOS statsro: writing",
+  "SOS: fault ",
+]
+expect-clean-exit = false
+
+[[case]]
+name = "stack_row_held"
+# A destination held by nothing but its child's stack row (spec §2.5,
+# §5.6, §2.10). The child is used in place in its blob, so its only
+# row in its destination is the stack grant. Root allocates the
+# destination off the destination row, typed as a pool, creates the
+# child in it and releases its only handle before the start: the pool
+# reports what it did while the allocation was out (`held=1`), the
+# row being a reference on it. After the child's death the pool is
+# whole again. Used in place only where the board does that.
+arches = ["riscv32", "riscv32-flat"]
+root-pkg = "tests/stack-row-held"
+child-asm = "child_inplace.S"
+pool-destinations = [0]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS stackheld: a child in its destination, the handle released",
+  "SOS stackheld: while the child lives, its destination held=1",
+  "SOS-H",
+  "SOS stackheld: the child exited from its image",
+  "SOS stackheld: after its death the destination came home=1",
+  "SOS stackheld: done",
+]
+
+[[case]]
+name = "rows_short"
+# An image that lengthens one row of a server and not the row that must go
+# with it. Each server stops at its start and says which; `_mutant_unchecked`
+# has them go on.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+# Each stops on its own, so their lines come in any order.
+expect-out = ["{banner}"]
+expect-groups = [
+  ["SOS namespaced: its rows: the handles row is 72 and needs 116\n"],
+  ["SOS nsserver server: FAILED: its rows: the attachments row is 24 and needs 39\n"],
+]
+
+[case.image-file]
+riscv32 = "rows_short.toml"
+riscv32-flat = "rows_short_flat.toml"
+arm64 = "rows_short_arm64.toml"
+
+[[case]]
+name = "rows_short_mutant_unchecked"
+like = "rows_short"
+arches = ["arm64"]
+red-by = ["the handles row is 72 and needs 116"]
+
+[[case.mutate]]
+package = "drivers/nsport"
+file = "src/rows.saw"
+old = "    if limit < needs {"
+new = "    if false {"
+
+[[case]]
+name = "stack_scan"
+# The stack scan pinned exactly and the overflow stop driven once
+# (`tests/stack_scan.saw`): a buffer the harness owns is painted and written
+# to known depths, `used` must answer each exactly, and `check_peak` handed a
+# peak equal to its size must stop with the kernel-bug report (exit 6).
+src = "tests/stack_scan.saw"
+expect-out = [
+  "SOS stack: scan check on",
+  { lines = '''
+SOS stack: nothing written reads 0
+SOS stack: one word reads 4
+SOS stack: forty bytes read 40
+SOS stack: all but the last word reads 252
+SOS stack: the whole buffer reads 256
+''' },
+  "SOS: kernel stack peak=",
+  "SOS: kernel bug: kernel stack overflow",
+]
+expect-clean-exit = false
+expect-status = 6

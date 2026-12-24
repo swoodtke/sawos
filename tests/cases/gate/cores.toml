@@ -1,0 +1,943 @@
+# The second core (spec §7): roots that place processes and threads on the
+# cores, and the child they launch, whose role says what it does.
+#
+# Across the cores (spec §7, §8): ends, kills and removals made on one core
+# while the process they end or narrow runs on the other. `tests/corekit`
+# holds every round; each root calls one, and `core-across` is their child.
+format = 1
+
+[[case]]
+name = "smp_up"
+# The second core (spec §7).
+#
+# riscv32 and arm64 run on two cores, and the gate's flat profile has one, so
+# these cases boot on those two alone; the ESP32-S3 smoke runs them too. Each
+# ordering between the cores waits on what the other side does, never on the
+# clock, and the kernels arm no tick but `core_tick`'s, so a thread that spins
+# keeps its core: on one core the case times out.
+#
+# Core 0 releases core 1 before root is loaded and waits for it to say
+# it is up; a core that never comes up hangs the boot.
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/thread-basics"
+expect-out = [
+  "{banner}",
+  '''
+
+SOS: core 1 up
+SOS: root image ok''',
+  "SOS: console handover",
+]
+
+[[case]]
+name = "core_place"
+# A launcher's set and main core place a child's main thread, and a
+# child placed nowhere runs on the core of the thread that starts it:
+# `tests/core-place` says what each line rules out.
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/core-place"
+children = ["tests/core-child"]
+expect-out = [
+  "{banner}",
+  "SOS coreplace: set {{0}}\nSOS corechild: main on core 0\n",
+  "SOS coreplace: set {{0}} ended status=65536\n",
+  "SOS coreplace: set {{1}}\nSOS corechild: main on core 1\n",
+  "SOS coreplace: set {{1}} ended status=65536\n",
+  "SOS coreplace: unplaced, launched from core 1\nSOS corechild: main on core 1\n",
+  "SOS coreplace: unplaced, launched from core 1 ended status=65536\n",
+  "SOS coreplace: set {{0, 1}}, main 1\nSOS corechild: main on core 1\n",
+  "SOS coreplace: set {{0, 1}}, main 1 ended status=65536\n",
+  "SOS coreplace: done\n",
+]
+
+[[case]]
+name = "core_refused"
+# `ProcessOp.Cores`' refusals in their order, and `ThreadOp.Start`'s
+# two: a core outside the set, and none named by a starter outside it,
+# which is root's own and stops the machine. `tests/core-refused` says
+# how each is made.
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/core-refused"
+children = ["tests/core-child", "tests/core-child"]
+expect-out = [
+  "{banner}",
+  '''
+SOS corerefused: denied
+SOS corechild: denied: asking without the right
+SOS: process fault: access denied process={one}
+''',
+  "SOS corerefused: denied ended status=131075\n",
+  '''
+SOS corerefused: state
+SOS corechild: state: asking of a started process
+SOS: process fault: object in the wrong state process={one}
+''',
+  "SOS corerefused: state ended status=131077\n",
+  '''
+SOS corerefused: empty
+SOS corechild: empty: asking for no core
+SOS: process fault: argument outside its domain process={one}
+''',
+  "SOS corerefused: empty ended status=131081\n",
+  '''
+SOS corerefused: past
+SOS corechild: past: asking for core 7
+SOS: process fault: argument outside its domain process={one}
+''',
+  "SOS corerefused: past ended status=131081\n",
+  '''
+SOS corerefused: outside
+SOS corechild: outside: main on core 1, the set {{0}}
+SOS: process fault: argument outside its domain process={one}
+''',
+  "SOS corerefused: outside ended status=131081\n",
+  '''
+SOS corerefused: astray
+SOS corechild: astray: a thread on core 1, the set {{0}}
+SOS: process fault: argument outside its domain process={one}
+''',
+  "SOS corerefused: astray ended status=131081\n",
+  '''
+SOS corerefused: unplaced start
+SOS corerefused: from core 0, a thread of a child on {{1}}
+SOS: process fault: argument outside its domain process={zero}
+''',
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "core_threads"
+# Two threads of one process run at once on two cores: each counts
+# until the other's count moves, with no tick (`tests/core-threads`).
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/core-threads"
+expect-out = [
+  "{banner}",
+  "SOS corethreads: A on core 0 and B on core 1 saw each other count\n",
+]
+
+[[case]]
+name = "core_thread_default"
+# A thread started with no core runs on its starter's core, in a
+# process whose set holds both (`tests/core-default`).
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/core-default"
+expect-out = [
+  "{banner}",
+  "SOS coredefault: started from core 0, ran on core 0\n",
+  "SOS coredefault: started from core 1, ran on core 1\n",
+]
+
+[[case]]
+name = "core_parallel"
+# Two children on two cores, each spinning until the other's signal
+# lands, with no tick (`tests/core-parallel`).
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/core-parallel"
+children = ["tests/core-child", "tests/core-child"]
+expect-out = ["{banner}", "SOS coreparallel: both children ended\n"]
+
+[[case]]
+name = "core_wake"
+# A wake made on core 0 for a thread on core 1, whose core is running
+# a lower thread and then idle: the reschedule interrupt
+# (`tests/core-wake`).
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/core-wake"
+children = ["tests/core-child"]
+expect-out = [
+  "{banner}",
+  '''
+SOS corewake: busy: root signals from core 0
+SOS corechild: H woke on core 1
+SOS corechild: busy: the spinner saw H run on core 1
+''',
+  "SOS corewake: busy ended status=65536\n",
+  "SOS corewake: idle: root answers from core 0\nSOS corechild: idle: the answer woke core 1\n",
+  "SOS corewake: idle ended status=65536\n",
+]
+
+[[case]]
+name = "core_wake_mutant_no_sgi"
+# The reschedule interrupt is never raised, so the core that waits for a wake
+# across cores waits for ever.
+like = "core_wake"
+arches = ["arm64"]
+timeout-s = 20
+timeout-red = "the rule is that a wake reaches a core that has gone to sleep; without the interrupt that core never runs again, and anything that bounded the wait would bound it by the clock"
+red-by = ["QEMU hung"]
+
+[[case.mutate]]
+module = "hal"
+file = "lib.saw"
+old = "    Gic().send(c as UInt, SGI_IPI)\n"
+new = "    let _ = c\n"
+
+[[case]]
+name = "core_inherit"
+# The inheritance lock's raise of a holder ready on the other core
+# reaches that core, with no tick (`tests/core-inherit`).
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/core-inherit"
+expect-out = [
+  "{banner}",
+  "SOS coreinherit: W took the lock from H, raised on core 1\n",
+]
+
+[[case]]
+name = "core_timer"
+# A Timer armed on core 1 fires through core 0's comparator and wakes
+# its thread across the cores (`tests/core-timer`).
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/core-timer"
+children = ["tests/core-child"]
+expect-out = [
+  "{banner}",
+  "SOS corechild: timer: woke on core 1\n",
+  "SOS coretimer: the child ended status=65536\n",
+]
+
+[[case]]
+name = "core_tick"
+# Core 1's own tick: two threads of root on core 1 at one level, each
+# spinning until the other's count moves, take turns by that tick
+# alone (`tests/core-tick`). The one case of these that arms a tick.
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/core-tick"
+tick = true
+expect-out = [
+  "{banner}",
+  "SOS coretick: A on core 1 and B on core 1 saw each other count\n",
+]
+
+[[case]]
+name = "core_deadlock"
+# A deadlock is the machine's: one line once both cores' threads have
+# parked (`tests/core-deadlock`).
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/core-deadlock"
+expect-out = [
+  "{banner}",
+  "SOS coredeadlock: both cores' threads park\n",
+  "SOS: deadlock: every thread is blocked and nothing can wake one\n",
+]
+expect-tail = "SOS: deadlock: every thread is blocked and nothing can wake one"
+expect-clean-exit = false
+expect-status = 7
+
+[[case]]
+name = "core_not_deadlock"
+# No deadlock while core 1 still runs a thread: core 0 idles with its
+# only thread parked, and the thread's exit wakes it
+# (`tests/core-busy`).
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/core-busy"
+expect-out = [
+  "{banner}",
+  "SOS corebusy: root joins T on core 1\nSOS corebusy: T ended with code 7, and no deadlock was called\n",
+]
+
+[[case]]
+name = "core_heap"
+# The runtime's arena and its pool heap with two threads of one
+# process allocating, filling, checking and freeing each other's
+# blocks on two cores at once, the pool heap growing on one core while
+# the other allocates (`tests/child-core-heap`). The contention counts
+# are printed and not asserted.
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/core-heap"
+children = ["tests/child-core-heap"]
+heap-pools = [0x00020000]
+expect-out = [
+  "{banner}",
+  "SOS coreheap: cores 0 and 1, 300 blocks each, 0 refused, 0 lost\nSOS coreheap: half the heap came back, its size unchanged\n",
+  "SOS heaplaunch: arena ended status=65536\n",
+  "SOS coreheap: cores 0 and 1, 300 blocks each, 0 refused, 0 lost\nSOS coreheap: half the heap came back, its size unchanged\n",
+  "SOS heaplaunch: pool heap ended status=65536\n",
+  "SOS heaplaunch: done",
+]
+
+[[case]]
+name = "core_stop"
+# Across the cores (spec §7, §8).
+#
+# An end, a kill or a removal made on one core while the process it ends
+# or narrows runs user code on the other. `tests/corekit` says how each
+# round is made and what turns it red. A status word is `Exited` (1),
+# `Faulted` (2) or `Killed` (3) << 16, with the code in the low half; a
+# kill passes 42.
+#
+# The stop of the machine across the cores (spec §9), from harness
+# kernels: core 0 stops it holding the lock while core 1 spins for
+# the lock, masked (`tests/core_stop.saw`); core 1 stops it from its
+# lock spin while core 0 holds the lock (`core_stop_unlocked.saw`);
+# and core 1 stops it as it goes idle while core 0 sleeps idle, which
+# finds the lock free and parks at its take rather than run on
+# (`core_stop_idle.saw`). Each says where every core stopped, then
+# reports the stacks' peaks, which fails the run if a stop path
+# reached a stack's far end; the peaks are printed and not matched.
+arches = ["riscv32", "arm64"]
+src = "tests/core_stop.saw"
+stack-peak = true
+expect-out = [
+  "{banner}",
+  "SOS: core 1 up\n",
+  "SOS: core 0 stops the machine, holding the kernel lock\nSOS: core 1 stopped, not holding the kernel lock\n",
+  "SOS: kernel stack peak=",
+  "SOS: entry stack peak=",
+  "SOS: entry stack peak=",
+]
+
+[[case]]
+name = "core_stop_unlocked"
+arches = ["riscv32", "arm64"]
+src = "tests/core_stop_unlocked.saw"
+stack-peak = true
+expect-out = [
+  "{banner}",
+  "SOS: core 1 up\n",
+  "SOS: core 1 stops the machine, not holding the kernel lock\nSOS: core 0 stopped, holding the kernel lock\n",
+  "SOS: kernel stack peak=",
+  "SOS: entry stack peak=",
+  "SOS: entry stack peak=",
+]
+
+[[case]]
+name = "core_stop_idle"
+arches = ["riscv32", "arm64"]
+src = "tests/core_stop_idle.saw"
+stack-peak = true
+expect-out = [
+  "{banner}",
+  "SOS: core 1 up\n",
+  "SOS: core 1 stops the machine, not holding the kernel lock\nSOS: core 0 stopped, not holding the kernel lock\n",
+  "SOS: kernel stack peak=",
+  "SOS: entry stack peak=",
+  "SOS: entry stack peak=",
+]
+
+[[case]]
+name = "doom_first_stands"
+# Two faults owed to one process in one trap (spec §8): two of its
+# calls parked for room have had their records rewritten, one to a
+# length past a message (`BadArg`, 9) and one to a body in no row
+# (`BadBuffer`, 11), and root drops the ring's server end, which
+# resumes both. The first owed stands: the fault line and the status
+# word both name `BadArg`. A later doom that replaced the first would
+# end the process with `BadBuffer`.
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/core-doom-first"
+children = ["tests/child-two-deliveries"]
+expect-out = [
+  "{banner}",
+  "SOS: process fault: argument outside its domain process={one}\n",
+  "SOS doomfirst: the child ended status=131081\n",
+]
+
+[[case]]
+name = "core_kill"
+# A child on {1} spinning in user mode, killed from core 0: the kill
+# dooms it and answers once core 1 has ended it.
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/core-kill"
+children = ["tests/core-across"]
+expect-out = [
+  "{banner}",
+  "SOS corekill: the kill answered Ok\n",
+  "SOS corekill: a second kill answered Revoked\n",
+  "SOS corekill: the child ended status=196650\n",
+]
+
+[[case]]
+name = "core_kill_trap"
+# Kills landing while the victim's thread is between its trap and the
+# kernel lock: each answers `Ok`, and no core runs a freed slot.
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/core-kill-trap"
+children = ["tests/core-across"]
+expect-out = [
+  "{banner}",
+  "SOS corekilltrap: 64 kills answered Ok, and each child ended Killed\n",
+]
+
+[[case]]
+name = "core_kill_busy"
+# A kill of a child whose thread traps and returns in a tight loop.
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/core-kill-busy"
+children = ["tests/core-across"]
+expect-out = [
+  "{banner}",
+  "SOS corekillbusy: the kill answered Ok\n",
+  "SOS corekillbusy: the child ended status=196650\n",
+]
+
+[[case]]
+name = "core_kill_exit"
+# A kill racing its victim's own exit: whichever comes first, the
+# process ends once, and the kill's answer and the status name the
+# same end. Which end won is printed and not asserted.
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/core-kill-exit"
+children = ["tests/core-across"]
+expect-out = [
+  "{banner}",
+  "SOS corekillexit: the answer and the status name one end\n",
+]
+expect-regex = [
+  '\A(?![\s\S]*SOS: process teardown[^\n]*process=0x0*1\n[\s\S]*SOS: process teardown[^\n]*process=0x0*1\n)',
+]
+
+[[case]]
+name = "core_exit_sibling"
+# A child's thread on core 0 exits it while its sibling stores a
+# pattern on core 1: the process ends once, with the exit's code, and
+# a second child in the same memory never reads the pattern.
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/core-exit-sibling"
+children = ["tests/core-across"]
+expect-out = [
+  "{banner}",
+  { lines = '''
+SOS: process exit: code={five} process={one}
+SOS coreexitsibling: the first child ended status=65541
+SOS coreacross: the second child never read the first's pattern
+SOS coreexitsibling: the second child ended status=65536
+''' },
+]
+
+[[case]]
+name = "core_fault_sibling"
+# The same with a fault on core 0 for the exit.
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/core-fault-sibling"
+children = ["tests/core-across"]
+expect-out = [
+  "{banner}",
+  "SOS: fault ",
+  "SOS corefaultsibling: the first child ended status=131072\n",
+  "SOS coreacross: the second child never read the first's pattern\n",
+  "SOS corefaultsibling: the second child ended status=65536\n",
+]
+
+[[case]]
+name = "core_two_ends"
+# A child's two threads, one on each core, end it with codes 1 and 2
+# at once: one exit line, and the status names the same code. Which
+# code won is printed and not asserted.
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/core-two-ends"
+children = ["tests/core-across"]
+expect-out = [
+  "{banner}",
+  "SOS: process exit: code=0x",
+  "SOS coretwoends: the child ended status=6553",
+]
+expect-regex = [
+  '\A(?![\s\S]*SOS: process exit[\s\S]*SOS: process exit)',
+  'SOS: process exit: code=0x0*1 [\s\S]*SOS coretwoends: the child ended status=65537\n|SOS: process exit: code=0x0*2 [\s\S]*SOS coretwoends: the child ended status=65538\n',
+]
+
+[[case]]
+name = "core_map_grow"
+# Growths of a row made on core 0, each touched on core 1 before
+# core 1 has entered the kernel: the stale domain's fault is retried
+# after the replay and charged to nobody.
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/core-map-grow"
+children = ["tests/core-across"]
+heap-pools = ["growth pool"]
+expect-out = [
+  "{banner}",
+  "SOS coreacross: core 1 touched 32 growths with no fault\n",
+  "SOS coremapgrow: the child ended status=65536\n",
+]
+
+[[case]]
+name = "core_unmap"
+# Root unmaps a row a child on {1} spins reading: the unmap answers
+# once core 1 has replayed, the range comes back, and the reader
+# faults rather than read root's pattern.
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/core-unmap"
+children = ["tests/core-across"]
+heap-pools = [8192]
+expect-out = [
+  "{banner}",
+  "SOS coreunmap: the unmap answered Ok\n",
+  "SOS coreunmap: the range came back, and root stores its pattern\n",
+  "SOS coreunmap: the reader ended status=131072\n",
+]
+
+[[case]]
+name = "core_unmap_remap"
+# A row unmapped on core 0 while the sibling on core 1 maps its
+# memory again and again until it lands at the same address: the unmap
+# answers `Ok`, and the new row stays mapped. The sibling has tried
+# once before the unmap is called. Whether the map landed between the
+# unmap's two passes is printed and not asserted.
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/core-unmap-remap"
+children = ["tests/core-across"]
+heap-pools = [8192]
+expect-out = [
+  "{banner}",
+  "SOS coreacross: the unmap answered Ok\nSOS coreacross: the new row stayed mapped: true\n",
+  "SOS coreunmapremap: the child ended status=65536\n",
+]
+
+[[case]]
+name = "core_unmap_remap_mutant_early"
+# The sibling takes a map at another address for the second row's. On a board
+# with pages the first try, made before the unmap is called, is always one.
+like = "core_unmap_remap"
+arches = ["arm64"]
+red-by = ["the second row is at another address"]
+
+[[case.mutate]]
+package = "tests/corekit"
+file = "src/lib.saw"
+old = "            try again.unmap() catch {\n"
+new = '''
+            panic("SOS coreacross: the second row is at another address")
+            try again.unmap() catch {
+'''
+
+[[case]]
+name = "core_unmap_device"
+# Root on {0, 1} unmaps its own device window and then the stats row
+# while its thread on core 1 spins in user mode: a row that names no
+# Memory still waits for core 1 and answers Ok.
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/core-unmap-device"
+device = true
+expect-out = [
+  "{banner}",
+  "SOS coreunmapdevice: the window unmap answered Ok\nSOS coreunmapdevice: the stats row unmap answered Ok\n",
+]
+
+[[case]]
+name = "core_unmap_device_mutant_plus_one"
+# The removal word as one more than the region, which reads a row
+# that names no Memory as nothing held: the retry decides the unmap
+# again, finds the row gone and faults the caller.
+#
+# - `area_regrant_mutant_stale` and `_mutant_stale_nogen`, and the first
+#   of them on `area_remapped`: the op keeps the translation its first op
+#   made, and the generation test of the cross door is dropped as well (the
+#   bytes of a memory mapped again at its address are the same bytes, so
+#   the second is red only where they have gone to another use).
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/core-unmap-device"
+device = true
+expect-out = [
+  "{banner}",
+  "SOS coreunmapdevice: the window unmap answered Ok\nSOS coreunmapdevice: the stats row unmap answered Ok\n",
+]
+red-by = ["SOS: process fault: object in the wrong state process="]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "removal = region + 2"
+new = "removal = region + 1"
+
+[[case.mutate]]
+file = "sched.saw"
+old = "MemoryIndex(held - 2)"
+new = "MemoryIndex(held - 1)"
+
+[[case]]
+name = "core_unmap_own"
+# A child on {0, 1} unmaps its own row on core 0 after its sibling on
+# core 1 has read it, so core 1 holds the row's translation. The
+# sibling waits on the word the unmap's answer sets, then reads the row
+# again: the read faults and ends the process, and a read that
+# succeeds ends it with a code of its own instead. Where a core keeps
+# translations (arm64), the unmap must reach core 1's.
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/core-unmap-own"
+children = ["tests/core-across"]
+heap-pools = [8192]
+expect-out = [
+  "{banner}",
+  "SOS coreunmapown: the unmap answered Ok\n",
+  "SOS coreunmapown: the child ended status=131072\n",
+]
+
+[[case]]
+name = "core_asid_reuse"
+# A child on {0, 1} reads a row root mapped for it from a thread on
+# core 1, which ends, while its main thread waits on core 0; root
+# kills it from core 0, which makes its end. A second child on {1}
+# takes its process body and reads the same address with no row
+# there. It faults: core 1 holds no translation of the first child's.
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/core-asid-reuse"
+children = ["tests/core-across"]
+heap-pools = [8192]
+expect-out = [
+  "{banner}",
+  "SOS coreasid: the kill answered Ok\n",
+  "SOS coreasid: the first child ended status=196650\n",
+  "SOS coreasid: the second child ended status=131072\n",
+]
+
+[[case]]
+name = "core_fp_mirror"
+# Each core keeps its own floating-point enable. Core 1 runs a thread
+# that fills the vector registers and parks, then one that has never
+# used floating point, between core 0's switches to a thread without
+# and to one with it: the second must see zeros on its first use, and
+# the first, resumed, must keep its pattern and not trap for good
+# (`tests/core-fp-mirror` says how each is made).
+arches = ["arm64"]
+root-pkg = "tests/core-fp-mirror"
+expect-out = [
+  "{banner}",
+  "SOS corefpmirror: B first used the registers with 0 nonzero\n",
+  "SOS corefpmirror: A lost 0 registers across its park\n",
+]
+
+[[case]]
+name = "core_timer_race"
+# Core 0 arms a short Timer and waits on it, round after round, while
+# core 1 arms and disarms Timers an hour out. A request core 1 made of
+# core 0's comparator and core 0 has not yet applied must not outlive
+# core 0's own programming of it: a wait parked for good times the
+# case out (`tests/core-timer-race`).
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/core-timer-race"
+expect-out = ["{banner}", "SOS coretimerrace: 500 waits returned\n"]
+
+[[case]]
+name = "core_lock_churn"
+# Both cores make, signal, drain and drop Events at once, for a fixed
+# count: every count exact.
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/core-lock-churn"
+expect-out = [
+  "{banner}",
+  "SOS corelockchurn: A on core 0, B on core 1, the shared sum=2000\n",
+  "SOS corelockchurn: the Event and handle quota came back\n",
+]
+
+[[case]]
+name = "core_section"
+# A thread's section is its own across the cores: a sibling on the
+# other core parks and runs while it is held.
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/core-section"
+expect-out = [
+  "{banner}",
+  "SOS coresection: B parked and ran 32 times on core 1\nSOS coresection: A held its section on core 0, depth=1\n",
+]
+
+[[case]]
+name = "core_lock"
+# One inheritance lock taken from both cores: every count exact.
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/core-lock"
+expect-out = [
+  "{banner}",
+  "SOS corelock: A on core 0, B on core 1, count=4000\n",
+]
+
+[[case]]
+name = "pktring"
+# A packet ring between two processes on two cores, root on core 0
+# and a child on {1}, each spinning on it with no doorbell: every
+# packet and every echo in order.
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/core-pktring"
+children = ["tests/core-across"]
+heap-pools = [8192]
+expect-out = [
+  "{banner}",
+  "SOS pktring: the server ended status=65536\nSOS pktring: root, on core 0, took 2000 echoes in order\n",
+]
+
+[[case]]
+name = "core_area_unmap"
+# A copy into an area on one core while a thread of the client unmaps it on
+# the other. Each copy that answers `Ok` is made before the unmap's first
+# pass, and the first one after the flag the unmap's thread sets answers
+# `NoArea`.
+#
+# The pool holds two pieces for each of the rounds that map a second page, two
+# pages a piece.
+#
+# The cross-core cases of message areas: the client's end and its
+# unmap, made on one core while root copies on the other
+# (`tests/areakit` says how each round is made and what turns it red).
+# They boot on every board with two cores, and wait on what the other core
+# does, never on the clock.
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/core-area-unmap"
+children = ["tests/child-area-core"]
+heap-pools = [24576]
+inputs = { areacase = "tests/child-area-core/cases/unmap.saw" }
+expect-out = [
+  "{banner}",
+  { lines = '''
+SOS coreareaunmap: no copy was made after the unmap
+SOS coreareaunmap: the copies ended at NoArea
+SOS coreareaunmap: the page holds the last copy's number
+SOS coreareaunmap: the client ended status=131083
+''' },
+  "SOS areakit: done",
+]
+
+[[case]]
+name = "core_area_unmap_mutant_stale"
+# `core_area_unmap_mutant_stale` and `_mutant_stale_nogen`: the op keeps the
+# translation its first op made, which the cross door's generation test stops,
+# and with that test dropped too the copy after the unmap lands in memory that
+# has gone elsewhere.
+like = "core_area_unmap"
+red-by = ["SOS coreareaunmap: no copy was made after the unmap"]
+
+[[case.mutate]]
+file = "span.saw"
+old = "    /// The span as the process's rows stand now, in `grants`, the record of\n"
+new = '''
+    public(package) func as_held(&self) -> KernelSpan {
+        KernelSpan(addr: self.addr, bytes: self.bytes, perms: self.perms,
+                   align: self.align, user: self.user, gen: self.gen)
+    }
+
+    /// The span as the process's rows stand now, in `grants`, the record of
+'''
+
+[[case.mutate]]
+file = "objects.saw"
+old = '''
+    access: UInt8,
+}
+
+static_assert(PIPE_AREA_LEN_MAX <= 0xFFFF'''
+new = '''
+    access: UInt8,
+    held: HeldSpan,
+}
+
+static_assert(PIPE_AREA_LEN_MAX <= 0xFFFF'''
+
+[[case.mutate]]
+file = "objects.saw"
+old = "import kcore.span.{NO_USER_ADDR, UserAddr}"
+new = "import kcore.span.{NO_USER_ADDR, UserAddr, HeldSpan, NO_HELD_SPAN}"
+
+[[case.mutate]]
+file = "objects.saw"
+old = '''
+ExchangeArea(user: NO_USER_ADDR, len: 0,
+                                           access: 0); PIPE_MSG_AREAS],'''
+new = '''
+ExchangeArea(user: NO_USER_ADDR, len: 0,
+                                           access: 0, held: NO_HELD_SPAN); PIPE_MSG_AREAS],'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+        let theirs = try processes().at(sb).grants.checked(
+            lent_at.plus(offset), len, if read { SOURCE } else { DEST },
+            align: 1) catch {
+            doom_process(sender, FaultReason.BadBuffer)
+            return op_status(SosStatus.NoArea)
+        }
+'''
+new = '''
+        let theirs = stale_theirs(x, area, lent_at.plus(offset), len, read,
+                                  sb)
+'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "/// `ReadArea` (`read` set) and `WriteArea`:"
+new = '''
+func stale_theirs(x: ExchangeIndex, area: Int, at: UserAddr, len: UInt,
+                  read: Bool, sb: BodyIndex) unsafe -> KernelSpan {
+    let kept = exchanges().at(x).areas[area].held
+    if kept.is_set() {
+        return kept.as_held()
+    }
+    let fresh = try processes().at(sb).grants.checked(
+        at, len, if read { SOURCE } else { DEST },
+        align: 1) catch { fatal_kernel("mutant", 0)
+            return no_bytes(DEST) }
+    exchanges().at(x).areas[area].held = fresh.held()
+    move fresh
+}
+
+/// `ReadArea` (`read` set) and `WriteArea`:'''
+
+[[case]]
+name = "core_area_unmap_mutant_stale_nogen"
+like = "core_area_unmap"
+red-by = ["SOS coreareaunmap: no copy was made after the unmap"]
+
+[[case.mutate]]
+file = "span.saw"
+old = "    /// The span as the process's rows stand now, in `grants`, the record of\n"
+new = '''
+    public(package) func as_held(&self) -> KernelSpan {
+        KernelSpan(addr: self.addr, bytes: self.bytes, perms: self.perms,
+                   align: self.align, user: self.user, gen: self.gen)
+    }
+
+    /// The span as the process's rows stand now, in `grants`, the record of
+'''
+
+[[case.mutate]]
+file = "objects.saw"
+old = '''
+    access: UInt8,
+}
+
+static_assert(PIPE_AREA_LEN_MAX <= 0xFFFF'''
+new = '''
+    access: UInt8,
+    held: HeldSpan,
+}
+
+static_assert(PIPE_AREA_LEN_MAX <= 0xFFFF'''
+
+[[case.mutate]]
+file = "objects.saw"
+old = "import kcore.span.{NO_USER_ADDR, UserAddr}"
+new = "import kcore.span.{NO_USER_ADDR, UserAddr, HeldSpan, NO_HELD_SPAN}"
+
+[[case.mutate]]
+file = "objects.saw"
+old = '''
+ExchangeArea(user: NO_USER_ADDR, len: 0,
+                                           access: 0); PIPE_MSG_AREAS],'''
+new = '''
+ExchangeArea(user: NO_USER_ADDR, len: 0,
+                                           access: 0, held: NO_HELD_SPAN); PIPE_MSG_AREAS],'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+        let theirs = try processes().at(sb).grants.checked(
+            lent_at.plus(offset), len, if read { SOURCE } else { DEST },
+            align: 1) catch {
+            doom_process(sender, FaultReason.BadBuffer)
+            return op_status(SosStatus.NoArea)
+        }
+'''
+new = '''
+        let theirs = stale_theirs(x, area, lent_at.plus(offset), len, read,
+                                  sb)
+'''
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "/// `ReadArea` (`read` set) and `WriteArea`:"
+new = '''
+func stale_theirs(x: ExchangeIndex, area: Int, at: UserAddr, len: UInt,
+                  read: Bool, sb: BodyIndex) unsafe -> KernelSpan {
+    let kept = exchanges().at(x).areas[area].held
+    if kept.is_set() {
+        return kept.as_held()
+    }
+    let fresh = try processes().at(sb).grants.checked(
+        at, len, if read { SOURCE } else { DEST },
+        align: 1) catch { fatal_kernel("mutant", 0)
+            return no_bytes(DEST) }
+    exchanges().at(x).areas[area].held = fresh.held()
+    move fresh
+}
+
+/// `ReadArea` (`read` set) and `WriteArea`:'''
+
+[[case.mutate]]
+file = "span.saw"
+old = '''
+    if to.gen != to_gen {
+        fatal_kernel("a copy across into'''
+new = '''
+    if false && to.gen != to_gen {
+        fatal_kernel("a copy across into'''
+
+[[case.mutate]]
+file = "span.saw"
+old = '''
+    if from.gen != from_gen {
+        fatal_kernel("a copy across from'''
+new = '''
+    if false && from.gen != from_gen {
+        fatal_kernel("a copy across from'''
+
+[[case]]
+name = "core_area_doom"
+# The client's end is owed while its thread runs on the other core: the end is
+# deferred and that core sent the reschedule interrupt, and until it is made
+# every op on the exchange answers something other than `Ok`.
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/core-area-doom"
+children = ["tests/child-area-core"]
+heap-pools = [24576]
+inputs = { areacase = "tests/child-area-core/cases/doom.saw" }
+expect-out = [
+  "{banner}",
+  { lines = '''
+SOS coreareadoom: the copy after the unmap answered NoArea
+SOS coreareadoom: the op of no bytes did not answer Ok
+SOS coreareadoom: the client ended status=131083
+SOS coreareadoom: the second child never read the first's pattern
+SOS coreareadoom: the second child ended status=65536
+''' },
+  "SOS areakit: done",
+]
+# The client's fault is reported once.
+expect-regex = ['\A(?![\s\S]*SOS: process fault[\s\S]*SOS: process fault)']
+
+[[case]]
+name = "core_area_doom_held"
+# `core_area_doom_held` and `core_area_doom_mutant_nodoomtest`: the same round
+# on an emulator that counts instructions (`-icount`), which runs the cores
+# one at a time. Core 1 takes the reschedule interrupt only when core 0's turn
+# ends, so the op of no bytes root makes at once after the copy meets the
+# client's end still owed, every time. The kernel answers `NoArea` there; one
+# without the doomed test answers `Ok`. With the cores running together
+# (`core_area_doom`) core 1 is nearly always quicker than that op, which finds
+# the client already gone (`PeerClosed`), so that case holds the end across
+# cores and not this test.
+like = "core_area_doom"
+qemu-args = ["-icount", "shift=0,align=off,sleep=off"]
+
+[[case]]
+name = "core_area_doom_mutant_nodefer"
+# The end is paid at once under the core that still runs the client (riscv32
+# alone: only there does the other core keep the client's protection entries).
+# It runs under `-icount` like `_held`, and is red by construction: the cores
+# run one at a time, so the client's thread on core 1 stays where it was until
+# core 0 blocks or its time slice ends, and the second child, which keeps
+# reading far more instructions than a slice holds (`CLEAN_READS`), is met by
+# that thread's store before it stops. Under real parallelism the thread's
+# stores could land before the child clears the word, which is why this case
+# does not run so.
+like = "core_area_doom_held"
+arches = ["riscv32"]
+red-by = ["SOS coreareadoom: the second child never read the first's pattern"]
+
+[[case.mutate]]
+file = "sched.saw"
+old = '''
+    if c >= 0 {
+        DOOM_DEFERRED = true'''
+new = '''
+    if c >= 0 && false {
+        DOOM_DEFERRED = true'''
+
+[[case]]
+name = "core_area_doom_mutant_nodoomtest"
+like = "core_area_doom_held"
+red-by = ["SOS coreareadoom: the op of no bytes did not answer Ok"]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "    if was_ended || doomed(sender) {"
+new = "    if was_ended {"

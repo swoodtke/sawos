@@ -1,0 +1,111 @@
+// Every case file of the tree, and every package's `mutants.toml`, read with
+// the `toml` package: the runner reads them with Python's reader, which takes
+// more than TOML 1.0, and a runner in Saw is to read the same files. A refusal
+// names the file, its line and its column. The names each file holds are
+// written, a line for each, to the file `SOS_CASE_NAMES` names, for the runner
+// to hold to what it found; without it they are only read.
+//
+// Its red cases are texts only Python's reader takes: an inline table over two
+// lines, one that ends with a comma, and the escapes `\e` and `\x`.
+//
+// The test runs in the package's directory, two below the tree's top.
+
+import std.data.{Data}
+import std.directory.{Directory}
+import std.env.{Env}
+import std.file.{File}
+import std.path.{Path}
+import toml.{TomlDoc}
+import sosimage.tool.{read_text, write_file}
+
+/// The names in the directory `dir`, sorted; none when there is none.
+func listed(dir: String) -> Vector<String> {
+    var out = Vector<String>()
+    if not File.exists(Path(s: dir)) {
+        return move out
+    }
+    let entries = try Directory.list(Path(s: dir)) catch {
+        panic("could not list {dir}: {error}")
+    }
+    for i in 0..entries.len() {
+        try! out.push((entries.get(i)!).file_name() ?? "")
+    }
+    out.sort()
+    move out
+}
+
+/// The document `text` is, or a panic that names the file and the place.
+func document(rel: String, text: String) -> TomlDoc {
+    match TomlDoc.parse(text) {
+        case Ok(doc) -> move doc,
+        case Err(e) -> panic("{rel}: {e}")
+    }
+}
+
+/// Reads the file `rel` of the tree and appends a line for each table of its
+/// array `what`: the file, then the table's `key`.
+func read(rel: String, what: String, key: String, names: &var StringBuilder) {
+    let text = try! read_text("../../{rel}")
+    let doc = document(rel, text)
+    if let entries = doc.root().array(what) {
+        for i in 0..entries.len() {
+            if let entry = entries.table(i) {
+                let name = try entry.string(key) catch {
+                    panic("{rel}: {error}")
+                }
+                try! names.append("{rel}\t{name}\n")
+            }
+        }
+    }
+}
+
+/// Reads the `.toml` files of the directory `dir` of the tree; answers how
+/// many there were.
+func read_all(dir: String, names: &var StringBuilder) -> Int {
+    let files = listed("../../{dir}")
+    for file in files {
+        read("{dir}/{file}", "case", "name", &var names)
+    }
+    files.len()
+}
+
+/// Whether the package refuses `text`.
+func refused(text: String) -> Bool {
+    match TomlDoc.parse(text) {
+        case Ok(_) -> false,
+        case Err(_) -> true
+    }
+}
+
+func main() {
+    var names = StringBuilder()
+    assert(read_all("tests/cases/gate", &var names) > 0, "the gate has case files")
+    assert(read_all("tests/cases/xtensa", &var names) > 0, "the Xtensa boards have case files")
+    read("tests/cases/smoke.toml", "smoke", "platform", &var names)
+
+    let tops = ["drivers", "posix", "rt", "tools"]
+    var packages = 0
+    for t in 0..tops.len() {
+        let top = tops[t]
+        let found = listed("../../{top}")
+        for package in found {
+            let rel = "{top}/{package}/mutants.toml"
+            if File.exists(Path(s: "../../{rel}")) {
+                read(rel, "mutant", "name", &var names)
+                packages = packages + 1
+            }
+        }
+    }
+    assert(packages > 0, "the packages have mutants")
+
+    assert(refused("a = \{ b = 1,\n  c = 2 }\n"), "an inline table over two lines")
+    assert(refused("a = \{ b = 1, }\n"), "an inline table that ends with a comma")
+    assert(refused("a = \"\\e[1m\"\n"), "the escape \\e")
+    assert(refused("a = \"\\x1b\"\n"), "the escape \\x")
+    assert(not refused("a = \{ b = 1, c = 2 }\n"), "an inline table on its line")
+
+    if Env.contains("SOS_CASE_NAMES") {
+        let bytes = try! names.build().to_data()
+        try! write_file(try! Env.get("SOS_CASE_NAMES"), bytes)
+    }
+}

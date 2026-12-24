@@ -1,0 +1,609 @@
+# A quota case needs a child: root is init, its policy cap is the machine, so
+# its ledger rows are unlimited and only the slab can refuse it. A budget
+# belongs to a launched process.
+#
+# The quota door (spec §2.7): one root per answer of `QuotaSet` and
+# `QuotaGet`, a launcher child for the answers only a capped caller meets, and
+# a child that counts what its limit lets it hold.
+format = 1
+
+[[case]]
+name = "quota_exceeded"
+# A process told "no" by policy rather than by the machine. The child
+# creates Events to its own limit, meets `QuotaExceeded`, releases one
+# and creates again successfully, which is the half `NoResource` can
+# never have, since a machine edge does not move because one process
+# let go of something.
+#
+# The slab is never the limit that trips, and the numbers say so: the
+# child's allowance is below `MAX_EVENTS` and root creates no events in
+# this case at all, so part of the slab was free at the moment of the
+# refusal. If the two were confused, the create after the allowance
+# would have succeeded and `made=` would read one higher.
+#
+# `events={three}` in the child's teardown is the ledger's other half
+# arriving as somebody else's count: five events made, one released,
+# one dropped, three still held at the end.
+#
+# `status=65540` is `Exited`(1)<<16 | 4, the child's own count, read
+# through the Process handle root kept.
+root-pkg = "tests/quota-exceeded"
+children = ["tests/child-quota"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS quotaex: created",
+  "SOS quotaex: started",
+  "SOS childquota: made=4 quota=1 resumed=1",
+  "SOS: process exit: code={four} process={one}",
+  # The child's estate: the System handle it printed
+  # through, the Process handle it derived from it, and the
+  # three events it was still holding. The one it released
+  # and the one it dropped after the credit are not among
+  # them: the same fact `events={three}` states from the
+  # slab's side.
+  "SOS: process teardown handles={five} threads={one} events={three} waiters={zero} interrupts={zero} timers={zero} process={one}",
+  "SOS quotaex: root observed child status=65540",
+  "SOS quotaex: done",
+]
+
+[[case]]
+name = "quota_vs_wall"
+# The row-budget check's ordering, observable; a clean run is the
+# proof. The kernel's half of this claim is a `fatal_kernel` at the
+# row-budget check, which by construction never appears in a passing
+# transcript, so what a case can show is that the policy refusal
+# arrives first, and that the machine is still standing to say so.
+#
+# `maps=2` is the same on every profile, which is why this is a child
+# and not root. A child's allowance is `DEFAULT_QUOTA_MAPPINGS`,
+# clamped to the rows its own domain has left after its image spent
+# its own: the same number on each machine, whatever the free rows
+# there. Root's allowance is its free row count, so a root-side
+# version would print a different number per machine.
+#
+# Each Mapping object is dropped and each row stays, which makes this a
+# ledger test: the Mapping slab is untouched at the refusal, so only a
+# quota that counts installed rows could have refused the third. Each
+# row is a page of its own, one per round, since two rows of one
+# process never overlap (spec §2.5).
+root-pkg = "tests/quota-vs-wall"
+children = ["tests/child-mapwall"]
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS quotawall: created",
+  "SOS quotawall: gave a page per round",
+  "SOS quotawall: started",
+  "SOS childmapwall: maps=2 quota=1",
+  "SOS: process exit: code={two} process={one}",
+  "SOS quotawall: root observed child status=65538",
+  "SOS quotawall: done",
+]
+
+[[case]]
+name = "quota_set_gate"
+# -------------------------------------------------------------------------
+# The quota door (spec §2.7): `QuotaSet`'s answers in the order they are
+# decided, one case each, then the limits it sets holding, then `QuotaGet`.
+# A fault case ends with the caller's fault line; an answer arriving in
+# its place prints a line no expectation contains.
+# -------------------------------------------------------------------------
+#
+# The right, and that bit alone: a sibling of the child's handle
+# carrying `QuotaSet` and nothing else sets a row, and one carrying
+# every right but `QuotaSet` is an `AccessDenied` fault on root.
+root-pkg = "tests/quota-set-gate"
+children = ["tests/child-bye"]
+expect-out = [
+  "{banner}",
+  "SOS quotagate: event limit set through QuotaSet alone, reads limit=3",
+  "SOS quotagate: setting it through every right but QuotaSet",
+  "SOS: process fault: access denied process={zero}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "quota_set_badkind"
+# The kind: one past the last `QuotaKind` is a `BadArg` fault, and
+# through root's own handle, a running process that any real kind
+# would answer `BadState` for, so the kind is decided first.
+root-pkg = "tests/quota-set-badkind"
+expect-out = [
+  "{banner}",
+  "SOS quotabadkind: the last kind reads limit=65535",
+  "SOS quotabadkind: setting a kind past the last on a running process",
+  "SOS: process fault: argument outside its domain process={zero}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "quota_set_started"
+# The state: a started child is a `BadState` fault, and asked with
+# the sentinel, itself a `BadArg` limit, so the state is decided
+# before the limit.
+root-pkg = "tests/quota-set-started"
+children = ["tests/child-bye"]
+expect-out = [
+  "{banner}",
+  "SOS quotastarted: started",
+  "SOS quotastarted: setting the sentinel on a started child",
+  "SOS: process fault: object in the wrong state process={zero}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "quota_set_gone"
+# The state, `Gone`: the same `BadState` fault, not `Revoked`.
+# `status=131073` is the child's own death, `Faulted` (2) << 16 |
+# `BadHandle` (1), read before the set.
+root-pkg = "tests/quota-set-gone"
+children = ["tests/child-fault"]
+expect-out = [
+  "{banner}",
+  "SOS: process fault: bad handle process={one}",
+  "SOS quotagone: child ended status=131073",
+  "SOS quotagone: setting a row of a gone child",
+  "SOS: process fault: object in the wrong state process={zero}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "quota_set_sentinel"
+# The limit, the sentinel: one below it is taken, the sentinel is a
+# `BadArg` fault. Root's own row has no cap and the Thread row has no
+# machine bound, so nothing else refuses either number.
+root-pkg = "tests/quota-set-sentinel"
+children = ["tests/child-bye"]
+expect-out = [
+  "{banner}",
+  "SOS quotasentinel: root's thread limit=65535",
+  "SOS quotasentinel: thread limit 65534 taken, reads limit=65534 used=0",
+  "SOS quotasentinel: setting the sentinel",
+  "SOS: process fault: argument outside its domain process={zero}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "quota_set_past_sentinel"
+# The limit, past the sentinel: a `Mapping` limit one above it is
+# the same `BadArg` fault, not the free-row `NoResource` and not a
+# row narrowed to zero.
+root-pkg = "tests/quota-set-past-sentinel"
+children = ["tests/child-bye"]
+expect-out = [
+  "{banner}",
+  "SOS quotapast: created",
+  "SOS quotapast: setting a mapping limit above the sentinel",
+  "SOS: process fault: argument outside its domain process={zero}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "quota_set_wide"
+# The limit is the whole register: on a 64-bit profile, a `Mapping`
+# limit of 2^32 + 3 is above the sentinel and the `BadArg` fault, not
+# a limit of 3. A 32-bit register cannot carry the number.
+arches = ["arm64"]
+root-pkg = "tests/quota-set-wide"
+children = ["tests/child-bye"]
+expect-out = [
+  "{banner}",
+  "SOS quotawide: mapping limit 3 status=0 reads limit=3 read=0",
+  "SOS quotawide: setting a mapping limit of 4294967299",
+  "SOS: process fault: argument outside its domain process={zero}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "quota_set_above_own"
+# The limit, above the caller's own: a launcher child sets its own
+# child's Mapping row above its own (taken: the free rows bound it),
+# its Event row at its own (taken) and one above (the fault, on the
+# launcher). `status=131081` is `Faulted` (2) << 16 | `BadArg` (9).
+root-pkg = "tests/quota-set-above-own"
+children = ["tests/child-bye", "tests/child-quota-launcher"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={four}",
+  "SOS quotalauncher: mapping limit 3 above its own 2: taken",
+  "SOS quotalauncher: event limit 4, its own: taken",
+  "SOS quotalauncher: setting event limit 5, one above its own",
+  "SOS: process fault: argument outside its domain process={one}",
+  "SOS quotaown: launcher ended status=131081",
+  "SOS quotaown: done",
+]
+
+[[case]]
+name = "quota_set_own_kinds"
+# The limit, above the caller's own, for every kind it bounds: the
+# launcher child sets one kind per launch, at its own limit (taken)
+# and one above (the fault). Every kind but `Mapping` (6) is asked.
+root-pkg = "tests/quota-set-own-kinds"
+children = ["tests/child-bye", "tests/child-quota-launcher"]
+expect-out = [
+  "{banner}",
+  "SOS quotalauncher: kind 0 at its own 4: taken",
+  "SOS quotalauncher: setting kind 0 one above its own",
+  "SOS: process fault: argument outside its domain process={one}",
+  "SOS quotaownkinds: kind 0 launcher ended status=131081",
+  "SOS quotalauncher: kind 1 at its own 4: taken",
+  "SOS quotalauncher: setting kind 1 one above its own",
+  "SOS: process fault: argument outside its domain process={one}",
+  "SOS quotaownkinds: kind 1 launcher ended status=131081",
+  "SOS quotalauncher: kind 2 at its own 2: taken",
+  "SOS quotalauncher: setting kind 2 one above its own",
+  "SOS: process fault: argument outside its domain process={one}",
+  "SOS quotaownkinds: kind 2 launcher ended status=131081",
+  "SOS quotalauncher: kind 3 at its own 4: taken",
+  "SOS quotalauncher: setting kind 3 one above its own",
+  "SOS: process fault: argument outside its domain process={one}",
+  "SOS quotaownkinds: kind 3 launcher ended status=131081",
+  "SOS quotalauncher: kind 4 at its own 4: taken",
+  "SOS quotalauncher: setting kind 4 one above its own",
+  "SOS: process fault: argument outside its domain process={one}",
+  "SOS quotaownkinds: kind 4 launcher ended status=131081",
+  "SOS quotalauncher: kind 5 at its own 2: taken",
+  "SOS quotalauncher: setting kind 5 one above its own",
+  "SOS: process fault: argument outside its domain process={one}",
+  "SOS quotaownkinds: kind 5 launcher ended status=131081",
+  "SOS quotalauncher: kind 7 at its own 16: taken",
+  "SOS quotalauncher: setting kind 7 one above its own",
+  "SOS: process fault: argument outside its domain process={one}",
+  "SOS quotaownkinds: kind 7 launcher ended status=131081",
+  "SOS quotalauncher: kind 8 at its own 2: taken",
+  "SOS quotalauncher: setting kind 8 one above its own",
+  "SOS: process fault: argument outside its domain process={one}",
+  "SOS quotaownkinds: kind 8 launcher ended status=131081",
+  "SOS quotalauncher: kind 9 at its own 16: taken",
+  "SOS quotalauncher: setting kind 9 one above its own",
+  "SOS: process fault: argument outside its domain process={one}",
+  "SOS quotaownkinds: kind 9 launcher ended status=131081",
+  "SOS quotaownkinds: done",
+]
+
+[[case]]
+name = "quota_set_below_held"
+# The limit, below what the child holds: two Events made through
+# the child's handle make a limit of two the least it takes.
+root-pkg = "tests/quota-set-below-held"
+children = ["tests/child-bye"]
+expect-out = [
+  "{banner}",
+  "SOS quotaheld: child event row limit=4 used=2",
+  "SOS quotaheld: limit 2, what it holds, taken",
+  "SOS quotaheld: setting limit 1, below what it holds",
+  "SOS: process fault: argument outside its domain process={zero}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "quota_set_rows"
+# The machine, the free rows: a `Mapping` limit of exactly the
+# child's free grant rows is taken and one more answers `NoResource`,
+# setting nothing. Root's own `Mapping` limit is the free-row count
+# of an image like the child's, which is how the case names the bound
+# without printing a board's number. A page root mapped into the child
+# first does not lower the bound: it is the rows the image left. Root's
+# limit is clamped to the Mapping slab's capacity too (§2.9), so the
+# image raises the slab past every board's free rows, and the rows
+# are what bind.
+root-pkg = "tests/quota-set-rows"
+children = ["tests/child-bye"]
+pool = true
+limits = { slabs = { mappings = 64 } }
+expect-out = [
+  "{banner}",
+  "SOS quotarows: child mapping row limit=2 used=1",
+  "SOS quotarows: root's own free rows taken",
+  "SOS quotarows: one row more: no room for what was asked",
+  "SOS quotarows: the row still reads root's own free rows",
+  "SOS quotarows: done",
+]
+
+[[case]]
+name = "quota_set_rows_child"
+# The free rows are the named child's, not the caller's: a child
+# whose image spends one row fewer than root's takes a `Mapping`
+# limit one above root's own, and one more answers `NoResource`. The
+# image raises the Mapping slab past every board's free rows, so
+# root's own limit is its free rows and not the slab's capacity.
+root-pkg = "tests/quota-set-rows-child"
+children = ["tests/child-quota-twoseg"]
+limits = { slabs = { mappings = 64 } }
+expect-out = [
+  "{banner}",
+  "SOS quotarowschild: one above root's own free rows: taken",
+  "SOS quotarowschild: two above root's own free rows: no room for what was asked",
+  "SOS quotarowschild: done",
+]
+
+[[case]]
+name = "quota_set_handles"
+# The machine, the handle blocks: a `Handle` limit of `MAX_HANDLES`
+# needs no block and is taken, and one more, on an image with no
+# block, answers `NoResource`, setting nothing.
+root-pkg = "tests/quota-set-handles"
+children = ["tests/child-bye"]
+expect-out = [
+  "{banner}",
+  "SOS quotahandles: child handle row limit=16 used=0",
+  "SOS quotahandles: limit 32, the body's entries, taken",
+  "SOS quotahandles: limit 33: no room for what was asked",
+  "SOS quotahandles: the row reads limit=32",
+  "SOS quotahandles: done",
+]
+
+[[case]]
+name = "quota_set_handles_block"
+# The same program on an image holding one handle block: the limit
+# one past `MAX_HANDLES` attaches it and is taken.
+root-pkg = "tests/quota-set-handles"
+children = ["tests/child-bye"]
+limits = { slabs = { handle-blocks = 1 } }
+expect-out = [
+  "{banner}",
+  "SOS: slab area kind={thirteen} slots={one}",
+  "SOS quotahandles: child handle row limit=16 used=0",
+  "SOS quotahandles: limit 32, the body's entries, taken",
+  "SOS quotahandles: limit 33: taken",
+  "SOS quotahandles: the row reads limit=33",
+  "SOS quotahandles: done",
+]
+
+[[case]]
+name = "quota_set_order"
+# Where two answers overlap: a `Handle` limit past both the launcher's
+# own row and the table is its `BadArg` fault, not the table's
+# `NoResource`, because the limit's faults are decided first.
+root-pkg = "tests/quota-set-order"
+children = ["tests/child-bye", "tests/child-quota-launcher"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={four}",
+  "SOS quotalauncher: own handle limit=16",
+  "SOS quotalauncher: setting handle limit 33, past own and table",
+  "SOS: process fault: argument outside its domain process={one}",
+  "SOS quotaorder: launcher ended status=131081",
+  "SOS quotaorder: done",
+]
+
+[[case]]
+name = "quota_set_held"
+# A limit set and then held: a child given an Event limit below its
+# default is refused one past it, and one given a limit above its
+# default makes more. Each count is the child's exit code, so it
+# arrives twice: on the child's line and in root's status word.
+root-pkg = "tests/quota-set-held"
+children = ["tests/child-quota-count"]
+expect-out = [
+  "{banner}",
+  "SOS quotalimit: lower: event limit 2, default 4",
+  "SOS quotacount: made=2, then over its quota",
+  "SOS quotalimit: lower ended status=65538",
+  "SOS quotalimit: higher: event limit 6, default 4",
+  "SOS quotacount: made=6, then over its quota",
+  "SOS quotalimit: higher ended status=65542",
+  "SOS quotalimit: done",
+]
+
+[[case]]
+name = "quota_set_zero"
+# A limit of zero, for a kind the child holds none of, is taken and
+# holds: the first Event made through the child's handle is refused
+# by the child's quota.
+root-pkg = "tests/quota-set-zero"
+children = ["tests/child-bye"]
+expect-out = [
+  "{banner}",
+  "SOS quotazero: event limit 0 taken, reads limit=0 used=0",
+  "SOS quotazero: an event through the child: this process is at its quota",
+  "SOS quotazero: done",
+]
+
+[[case]]
+name = "quota_get"
+# `QuotaGet` on root's own rows and a child's, limit and use, before
+# and after a use; through a sibling carrying `Stats` alone; and
+# `Revoked` through a `Gone` child's handle.
+root-pkg = "tests/quota-get"
+children = ["tests/child-fault"]
+expect-out = [
+  "{banner}",
+  "SOS quotaget: own event row limit=65535 used=0",
+  "SOS quotaget: own event row after a create limit=65535 used=1",
+  "SOS quotaget: child event row limit=4 used=0",
+  "SOS quotaget: child event row after a create through its handle limit=4 used=1",
+  "SOS quotaget: child handle row limit=16 used=0",
+  "SOS quotaget: child handle row after a give limit=16 used=1",
+  "SOS quotaget: through a sibling with Stats alone limit=16 used=1",
+  "SOS: process fault: bad handle process={one}",
+  "SOS quotaget: a gone child's row: what this call was waiting for is gone",
+  "SOS quotaget: done",
+]
+
+[[case]]
+name = "quota_peak"
+# `QuotaPeak` (spec §2.9): a child makes and frees three threads, then
+# one, then two, three Events, two Waiters and three Timers, and reads
+# its own peaks, which are the most it held at once (the main thread
+# counts) with its uses back at the floor. The kernel's end-of-process
+# line prints them against the limits, and root reads them again
+# through the dead child's handle, where `QuotaGet` is `Revoked`.
+root-pkg = "tests/quota-peak"
+children = ["tests/child-quota-peak"]
+pool = true
+device = true
+expect-out = [
+  "{banner}",
+  '''
+SOS quotapeak: own threads peak=4 used=1 limit=4
+SOS quotapeak: own events peak=3 used=0 limit=4
+SOS quotapeak: own waiters peak=2 used=0 limit=2
+SOS quotapeak: own timers peak=3 used=0 limit=4
+SOS quotapeak: own memories peak=4 used=0 limit=4
+SOS quotapeak: own iomemories peak=2 used=0 limit=2
+SOS quotapeak: own mappings peak=1 used=0 limit=2
+SOS quotapeak: own pipes peak=3 used=0 limit=3
+''',
+  # The light child runs in the record the heavy one
+  # died in, and its line starts from its own use.
+  "SOS: process teardown handles=",
+  '''
+ timers={zero} process={one}
+SOS: process peak threads=4/4 events=3/4 waiters=2/2 timers=3/4 memories=4/4 iomemories=2/2 mappings=1/2 handles=11/16 pipes=3/3 attachments=0/16 process={one}
+SOS quotapeak: dead child threads peak=4 used=0 limit=4
+SOS quotapeak: dead child events peak=3 used=0 limit=4
+SOS quotapeak: dead child waiters peak=2 used=0 limit=2
+SOS quotapeak: dead child timers peak=3 used=0 limit=4
+SOS quotapeak: dead child memories peak=4 used=0 limit=4
+SOS quotapeak: dead child iomemories peak=2 used=0 limit=2
+SOS quotapeak: dead child mappings peak=1 used=0 limit=2
+SOS quotapeak: dead child pipes peak=3 used=0 limit=3
+SOS quotapeak: a dead child's row: what this call was waiting for is gone
+''',
+  "SOS: process teardown handles=",
+  '''
+ timers={zero} process={one}
+SOS: process peak threads=1/4 events=0/4 waiters=0/2 timers=0/4 memories=0/4 iomemories=0/2 mappings=0/2 handles=4/16 pipes=0/2 attachments=0/16 process={one}
+SOS quotapeak: light child threads peak=1 used=0 limit=4
+SOS quotapeak: light child events peak=0 used=0 limit=4
+SOS quotapeak: light child waiters peak=0 used=0 limit=2
+SOS quotapeak: light child timers peak=0 used=0 limit=4
+SOS quotapeak: root's peaks never fall below its uses
+SOS quotapeak: done''',
+]
+
+[[case]]
+name = "quota_get_gate"
+# `QuotaGet` needs `Stats` on the handle used; `QuotaSet` on it is no
+# authority to read.
+root-pkg = "tests/quota-get-gate"
+expect-out = [
+  "{banner}",
+  "SOS quotaread: event row through the full handle limit=65535",
+  "SOS quotaread: reading through a sibling without Stats",
+  "SOS: process fault: access denied process={zero}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "quota_peak_denied"
+# `QuotaPeak` needs `Stats` on the handle used; `QuotaSet` on it is no
+# authority to read.
+root-pkg = "tests/quota-peak-denied"
+expect-out = [
+  "{banner}",
+  "SOS quotapeakdenied: the full handle reads threads peak=1",
+  "SOS quotapeakdenied: reading through a sibling without Stats",
+  "SOS: process fault: access denied process={zero}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "quota_get_badkind"
+# A kind past the last on the read is a `BadArg` fault too.
+root-pkg = "tests/quota-get-badkind"
+expect-out = [
+  "{banner}",
+  "SOS quotagetkind: the last kind reads limit=65535",
+  "SOS quotagetkind: reading a kind past the last",
+  "SOS: process fault: argument outside its domain process={zero}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "charge_disown"
+# A dying process disowns the shared objects charged to it (spec
+# §2.10's refund rule), so a refund at a later free reaches nobody,
+# never the dead process's slot's next occupant.
+#
+# One child image plays both parts. The charger makes a connection,
+# allocates two regions from a sibling of root's pool and carves a
+# window off a device view, posts all four to root and exits, disowning
+# them. Root drops the charger's Process handle and death attachment,
+# and record 1 is reclaimed although the four objects are live.
+#
+#   probe ... process={one}   the probe lands in the charger's record
+#   freed and donated         root gives the four objects back through
+#                             the four free paths: the connection's
+#                             free, a region's release, the other
+#                             region's donation, and the window's free
+#   pipes=2 regions=4         the probe's own allowances, untouched by
+#   windows=2 quota=1         those frees: every kind refuses at its
+#                             default with `QuotaExceeded`
+#   status=65544              `Exited` (1) << 16 | 8, the probe's total
+#
+# A free that credited a disowned object's original charge would credit
+# the probe, and that kind would count one more; one that indexed the
+# ledger with the no-owner value would stop the machine.
+#
+# A dying process disowns the shared objects charged to it. Each case has one
+# child image beside a pool and a device window: `child-disown` plays both the
+# charger and the probe.
+root-pkg = "tests/charge-disown"
+children = ["tests/child-disown"]
+pool = true
+device = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={four}",
+  "SOS chargedisown: started",
+  "SOS: process exit: code={charger_mark} process={one}",
+  "SOS: process teardown handles={two} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={one}",
+  "SOS chargedisown: the charger is gone",
+  "SOS chargedisown: freed and donated what it left",
+  "SOS probe: pipes=2 regions=4 windows=2 quota=1",
+  "SOS: process exit: code={eight} process={one}",
+  "SOS: process teardown handles={four} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={one}",
+  "SOS chargedisown: probe status=65544",
+  "SOS chargedisown: done",
+]
+
+[[case]]
+name = "charge_reap"
+# A process's own shared objects go with it. Root counts the
+# connections and windows it can make, launches the keeper with a pool
+# sibling and a device view, and hands the keeper's Process handle to a
+# Waiter as a one-shot subscription. The keeper makes two connections
+# (one with a message staged on it), allocates a region, carves a
+# window and exits holding all of it (`handles={nine}`).
+#
+#   connections back=1   the same counts as before: the teardown's
+#   windows back=1       close-all freed the idle connection with its
+#                        last end, the busy one by the cascade out of
+#                        settling its staged exchange, and the window
+#                        with its handle
+#   region back=1        root donates its pool whole, which a pool with
+#                        a piece on loan refuses (as a fault)
+#
+# This pins the no-leak path, not the disown: everything is charged to
+# the keeper and freed in its own teardown, so the case passes on a
+# kernel that never disowns, by design.
+root-pkg = "tests/charge-reap"
+children = ["tests/child-keeper"]
+pool = true
+device = true
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={four}",
+  "SOS chargereap: started",
+  "SOS keeper: holding",
+  "SOS: process exit: code={keeper_mark} process={one}",
+  "SOS: process teardown handles={nine} threads={one} events={zero} waiters={zero} interrupts={zero} timers={zero} process={one}",
+  "SOS chargereap: keeper status=65581",
+  "SOS chargereap: connections back=1 windows back=1 region back=1",
+  "SOS chargereap: done",
+]

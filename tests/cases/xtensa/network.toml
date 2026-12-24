@@ -1,0 +1,566 @@
+# The gate's network cases through the OpenCores driver on the PSRAM board:
+# `svc-net` (its arena in the PSRAM) with an application of
+# `tests/sock-client`, the DHCP client of `tests/net-client`, and the driver's
+# wire refusals, which `drivers/svc-openeth` has copied from the virtio
+# driver's code. Each is the gate's case with its image
+# (`tests/images/<case>_s3.toml`) and the transcript the driver says
+# differently: its own lines for the virtio driver's, and `rx_dropped` in its
+# closing counts. The peer's log is the gate's, but for the length of a short
+# frame, which the device pads to its 64-byte minimum. Not here:
+# `net_svc_driver_gone` stops the driver by a build input only the virtio
+# driver has; `net_svc_seed_late` boots no network; and `net_slow_client`
+# relies on the device holding its frames while the client has no slot free,
+# where this device drops them for want of a receive descriptor
+# (`rx_dropped`).
+format = 1
+
+[[case]]
+name = "openeth_irq"
+# Which matrix source the emulator's OpenCores Ethernet MAC raises
+# (`tests/xtensa/openeth_irq.saw`): one frame sent leaves its
+# transmit interrupt set, and each source in turn is routed to a
+# CPU interrupt while the device sends its level again. Exactly
+# one source makes it pending: 0 (ABI.md §22b).
+src = "tests/xtensa/openeth_irq.saw"
+nic = "user"
+expect-out = [
+  "{rom}",
+  "SOS openeth: INT_SOURCE after one frame: 0x00000001",
+  "SOS openeth: source 0x00000000\nSOS openeth: sources that raised it: 0x00000001",
+  "{hal} halt pass",
+]
+
+[[case]]
+name = "openeth_irq_no_device"
+# The same probe in a machine with no MAC at the window: nothing
+# is sent, no interrupt is set, and no source raises one.
+src = "tests/xtensa/openeth_irq.saw"
+nic = "none"
+expect-out = [
+  "{rom}",
+  "SOS openeth: INT_SOURCE after one frame: 0x00000000",
+  "SOS openeth: sources that raised it: 0x00000000",
+  "{hal} halt pass",
+]
+
+[[case]]
+name = "net_ping_r8"
+# The gate's `net_ping` on this board, over the emulator's OpenCores Ethernet
+# MAC (`tests/images/net_ping_s3.toml`): the driver (`drivers/svc-openeth`)
+# serves the pinger, whose arena is in the PSRAM, and the runner's peer
+# answers on the other end of the NIC's netdev , the machine paused until it
+# connects. The peer's log is the gate's, frame for frame.
+boards = ["esp32s3-r8"]
+image-file = { xtensa-esp32s3-r8 = "net_ping_s3.toml" }
+flash-commands = ["0xab"]
+net = { script = "ping" }
+expect-out = [
+  "{banner}",
+  "{hal} psram 8 MiB at 0x3d000000, MR0=0x28 MR1=0x0d MR2=0x93 MR3=0x20, read-back ok",
+  "SOS openeth: mac 52:54:00:12:34:56, link up, mtu 1500, descriptors 64 and 64",
+  "SOS netping: attached, mac 52:54:00:12:34:56, mtu 1500, slots 8 and 8",
+  "SOS netping: link up",
+  "SOS netping: 10.0.2.15 pinging 10.0.2.2",
+  "SOS netping: reply 1 from 10.0.2.2, 56 bytes",
+  "SOS netping: reply 2 from 10.0.2.2, 56 bytes",
+  "SOS netping: reply 3 from 10.0.2.2, 56 bytes",
+  "SOS netping: driver rx=4 rx_dropped=0 tx=5 tx_errors=0 ring_faults=0",
+  "SOS netping: stack drops=0",
+  "SOS: process exit: code={zero} process={two}",
+  "SOS openeth: client gone: device reset, ring unmapped",
+  "SOS openeth: rx=4 tx=5 tx_errors=0 rx_dropped=0 ring_faults=0 abandoned=0",
+  "SOS: process exit: code={zero} process={one}",
+  "root: net ended status=65536",
+]
+expect-peer = [
+  "peer: arp announce 10.0.2.15 at 52:54:00:12:34:56",
+  "peer: arp request for 10.0.2.2 from 10.0.2.15 at 52:54:00:12:34:56, answered",
+  "peer: echo request 1 from 10.0.2.15, 56 bytes, answered",
+  "peer: echo request 2 from 10.0.2.15, 56 bytes, answered",
+  "peer: echo request 3 from 10.0.2.15, 56 bytes, answered",
+  "peer: closed after 5 frames",
+]
+
+[[case]]
+name = "openeth_no_device"
+# The same image in a machine started with `-nic none`, so there is no MAC
+# at the window: it reads 0 and drops writes, and the driver, which holds
+# the window to what a reset leaves, refuses it and ends with its reset
+# unconfirmed, with nothing pinned to leave, so the pinger's `Attach`
+# meets the end of the connection.
+boards = ["esp32s3-r8"]
+image-file = { xtensa-esp32s3-r8 = "openeth_no_device.toml" }
+nic = "none"
+flash-commands = ["0xab"]
+expect-out = [
+  "{banner}",
+  "{hal} psram 8 MiB at 0x3d000000, MR0=0x28 MR1=0x0d MR2=0x93 MR3=0x20, read-back ok",
+  "SOS openeth: refused: the reset never completed",
+  "SOS openeth: the reset did not complete: left pinned: ring no",
+  "root: net ended status=65540",
+]
+
+[[case]]
+name = "net_svc_udp_r8"
+like = "net_svc_udp"
+boards = ["esp32s3-r8"]
+image-file = { xtensa-esp32s3-r8 = "net_svc_udp_s3.toml" }
+expect-out = [
+  "{banner}",
+  "{hal} psram 8 MiB at 0x3d000000, MR0=0x28 MR1=0x0d MR2=0x93 MR3=0x20, read-back ok",
+  "SOS openeth: mac 52:54:00:12:34:56, link up, mtu 1500, descriptors 64 and 64",
+  "SOS svcnet: driver attached, mac 52:54:00:12:34:56, mtu 1500",
+  "SOS svcnet: up 10.0.2.15 netmask 255.255.255.0 gateway 10.0.2.2 dns 10.0.2.3, by dhcp",
+  "SOS sockclient: attached, slots 4 and 4",
+  "SOS sockclient: interface 10.0.2.15 gateway 10.0.2.2 dns 10.0.2.3 mtu 1500",
+  "SOS sockclient: udp socket 0 on an ephemeral port",
+  "SOS sockclient: udp echo from 10.0.2.2:7: hello over udp",
+  "SOS sockclient: udp closed",
+  "SOS: process exit: code={zero} process={three}",
+  "SOS svcnet: connection 0 gone",
+  "SOS svcnet: idle: aborted=0 ring_faults=0 rings_refused=0 short=0 dropped=0",
+  "SOS: process exit: code={zero} process={two}",
+  "SOS openeth: client gone: device reset, ring unmapped",
+  "SOS: process exit: code={zero} process={one}",
+  "root: net ended status=65536",
+]
+flash-commands = ["0xab"]
+
+[[case]]
+name = "net_svc_ids_differ_r8"
+like = "net_svc_ids_differ"
+boards = ["esp32s3-r8"]
+image-file = { xtensa-esp32s3-r8 = "net_svc_ids_differ_s3.toml" }
+expect-out = [
+  "{banner}",
+  "{hal} psram 8 MiB at 0x3d000000, MR0=0x28 MR1=0x0d MR2=0x93 MR3=0x20, read-back ok",
+  "SOS openeth: mac 52:54:00:12:34:56, link up, mtu 1500, descriptors 64 and 64",
+  "SOS svcnet: driver attached, mac 52:54:00:12:34:56, mtu 1500",
+  "SOS svcnet: up 10.0.2.15 netmask 255.255.255.0 gateway 10.0.2.2 dns 10.0.2.3, by dhcp",
+  "SOS sockclient: attached, slots 4 and 4",
+  "SOS sockclient: interface 10.0.2.15 gateway 10.0.2.2 dns 10.0.2.3 mtu 1500",
+  "SOS sockclient: udp socket 0 on an ephemeral port",
+  "SOS sockclient: udp echo from 10.0.2.2:7: hello over udp",
+  "SOS sockclient: udp closed",
+  "SOS: process exit: code={zero} process={three}",
+  "SOS svcnet: connection 0 gone",
+  "SOS svcnet: idle: aborted=0 ring_faults=0 rings_refused=0 short=0 dropped=0",
+  "SOS: process exit: code={zero} process={two}",
+  "SOS openeth: client gone: device reset, ring unmapped",
+  "SOS: process exit: code={zero} process={one}",
+  "root: net ended status=65536",
+]
+flash-commands = ["0xab"]
+
+[[case]]
+name = "net_svc_tcp_r8"
+like = "net_svc_tcp"
+boards = ["esp32s3-r8"]
+image-file = { xtensa-esp32s3-r8 = "net_svc_tcp_s3.toml" }
+expect-out = [
+  "{banner}",
+  "{hal} psram 8 MiB at 0x3d000000, MR0=0x28 MR1=0x0d MR2=0x93 MR3=0x20, read-back ok",
+  "SOS openeth: mac 52:54:00:12:34:56, link up, mtu 1500, descriptors 64 and 64",
+  "SOS svcnet: driver attached, mac 52:54:00:12:34:56, mtu 1500",
+  "SOS svcnet: up 10.0.2.15 netmask 255.255.255.0 gateway 10.0.2.2 dns 10.0.2.2, static",
+  "SOS sockclient: attached, slots 4 and 4",
+  "SOS sockclient: tcp socket 0 on an ephemeral port",
+  "SOS sockclient: tcp keepalive on",
+  "SOS sockclient: tcp read back: hello over tcp",
+  "SOS sockclient: tcp closed",
+  "SOS: process exit: code={zero} process={three}",
+  "SOS svcnet: connection 0 gone",
+  "SOS svcnet: idle: aborted=0 ring_faults=0 rings_refused=0 short=0 dropped=0",
+  "SOS: process exit: code={zero} process={two}",
+  "SOS openeth: client gone: device reset, ring unmapped",
+  "SOS: process exit: code={zero} process={one}",
+  "root: net ended status=65536",
+]
+flash-commands = ["0xab"]
+
+[[case]]
+name = "net_svc_client_dies_r8"
+like = "net_svc_client_dies"
+boards = ["esp32s3-r8"]
+image-file = { xtensa-esp32s3-r8 = "net_svc_client_dies_s3.toml" }
+expect-out = [
+  "{banner}",
+  "{hal} psram 8 MiB at 0x3d000000, MR0=0x28 MR1=0x0d MR2=0x93 MR3=0x20, read-back ok",
+  "SOS openeth: mac 52:54:00:12:34:56, link up, mtu 1500, descriptors 64 and 64",
+  "SOS svcnet: driver attached, mac 52:54:00:12:34:56, mtu 1500",
+  "SOS svcnet: up 10.0.2.15 netmask 255.255.255.0 gateway 10.0.2.2 dns 10.0.2.2, static",
+  "SOS sockclient: attached, slots 4 and 4",
+  "SOS sockclient: tcp socket 0 on an ephemeral port",
+  "SOS sockclient: tcp keepalive on",
+  "SOS sockclient: tcp read back: hello over tcp",
+  "SOS sockclient: leaving with the connection open",
+  "SOS: process exit: code={zero} process={three}",
+  "SOS svcnet: connection 0 gone",
+  "SOS svcnet: idle: aborted=1 ring_faults=0 rings_refused=0 short=0 dropped=0",
+  "SOS: process exit: code={zero} process={two}",
+  "SOS openeth: client gone: device reset, ring unmapped",
+  "SOS: process exit: code={zero} process={one}",
+  "root: net ended status=65536",
+]
+flash-commands = ["0xab"]
+
+[[case]]
+name = "net_svc_refusals_r8"
+like = "net_svc_refusals"
+boards = ["esp32s3-r8"]
+image-file = { xtensa-esp32s3-r8 = "net_svc_refusals_s3.toml" }
+expect-out = [
+  "{banner}",
+  "{hal} psram 8 MiB at 0x3d000000, MR0=0x28 MR1=0x0d MR2=0x93 MR3=0x20, read-back ok",
+  "SOS openeth: mac 52:54:00:12:34:56, link up, mtu 1500, descriptors 64 and 64",
+  "SOS svcnet: driver attached, mac 52:54:00:12:34:56, mtu 1500",
+  "SOS svcnet: up 10.0.2.15 netmask 255.255.255.0 gateway 10.0.2.2 dns 10.0.2.2, static",
+  "SOS sockclient: if_status before attach: refused: NotAttached",
+  "SOS sockclient: an op that is none: refused: BadOp",
+  "SOS sockclient: attached, slots 4 and 4",
+  "SOS sockclient: a second attach: refused: Attached",
+  "SOS sockclient: recv on no socket: refused: NoSocket",
+  "SOS sockclient: udp socket 0 on port 5000",
+  "SOS sockclient: udp_open of a port bound: refused: InUse",
+  "SOS sockclient: accept on a udp socket: refused: WrongKind",
+  "SOS sockclient: tcp listener 1 on port 8080",
+  "SOS sockclient: recv on a listener: refused: WrongKind",
+  "SOS sockclient: keep_alive on a udp socket: refused: WrongKind",
+  "SOS sockclient: keep_alive on a listener: refused: WrongKind",
+  "SOS sockclient: a second recv: refused: Busy",
+  "SOS sockclient: close: accepted",
+  "SOS sockclient: the held recv after the close: refused: NoSocket",
+  "SOS sockclient: send of slots not published: refused: BadArg",
+  "SOS sockclient: tcp_connect to a closed port: refused: Refused",
+  "SOS sockclient: resolve sawos.test: 10.0.2.7",
+  "SOS sockclient: resolve nope.test: refused: NotFound",
+  "SOS svcnet: connection 1 ended",
+  "SOS sockclient: spare: attach of a short ring: refused: BadArg",
+  "SOS sockclient: spare: if_status after it: the other end of this connection is gone",
+  "SOS: process exit: code={zero} process={three}",
+  "SOS svcnet: connection 0 gone",
+  "SOS svcnet: idle: aborted=1 ring_faults=1 rings_refused=0 short=0 dropped=0",
+  "SOS: process exit: code={zero} process={two}",
+  "SOS openeth: client gone: device reset, ring unmapped",
+  "SOS: process exit: code={zero} process={one}",
+  "root: net ended status=65536",
+]
+flash-commands = ["0xab"]
+
+[[case]]
+name = "net_svc_accept_dropped_r8"
+like = "net_svc_accept_dropped"
+boards = ["esp32s3-r8"]
+image-file = { xtensa-esp32s3-r8 = "net_svc_accept_dropped_s3.toml" }
+expect-out = [
+  "{banner}",
+  "{hal} psram 8 MiB at 0x3d000000, MR0=0x28 MR1=0x0d MR2=0x93 MR3=0x20, read-back ok",
+  "SOS openeth: mac 52:54:00:12:34:56, link up, mtu 1500, descriptors 64 and 64",
+  "SOS svcnet: driver attached, mac 52:54:00:12:34:56, mtu 1500",
+  "SOS svcnet: up 10.0.2.15 netmask 255.255.255.0 gateway 10.0.2.2 dns 10.0.2.2, static",
+  "SOS sockclient: attached, slots 4 and 4",
+  "SOS sockclient: tcp listener 0 on port 8080",
+  "SOS sockclient: udp socket 1 on an ephemeral port",
+  "SOS sockclient: the peer dialed 8080",
+  "SOS sockclient: udp socket 2 on an ephemeral port, not socket 1's",
+  "SOS: process exit: code={zero} process={three}",
+  "SOS svcnet: connection 0 gone",
+  "SOS svcnet: idle: aborted=2 ring_faults=0 rings_refused=0 short=0 dropped=0",
+  "SOS: process exit: code={zero} process={two}",
+  "SOS openeth: client gone: device reset, ring unmapped",
+  "SOS: process exit: code={zero} process={one}",
+  "root: net ended status=65536",
+]
+flash-commands = ["0xab"]
+
+[[case]]
+name = "net_dhcp_r8"
+like = "net_dhcp"
+boards = ["esp32s3-r8"]
+image-file = { xtensa-esp32s3-r8 = "net_dhcp_s3.toml" }
+expect-out = [
+  "{banner}",
+  "{hal} psram 8 MiB at 0x3d000000, MR0=0x28 MR1=0x0d MR2=0x93 MR3=0x20, read-back ok",
+  "SOS openeth: mac 52:54:00:12:34:56, link up, mtu 1500, descriptors 64 and 64",
+  "SOS netclient: attached, mac 52:54:00:12:34:56, mtu 1500, slots 8 and 8",
+  "SOS netclient: link up",
+  "SOS netclient: dhcp lease 10.0.2.15 netmask 255.255.255.0 router 10.0.2.2 dns 10.0.2.3 server 10.0.2.2 for 3600 s",
+  "SOS netclient: 10.0.2.15 pinging 10.0.2.2",
+  "SOS netclient: reply 1 from 10.0.2.2, 56 bytes",
+  "SOS netclient: driver rx=4 rx_dropped=0 tx=5 tx_errors=0 ring_faults=0",
+  "SOS netclient: stack drops=0",
+  "SOS: process exit: code={zero} process={two}",
+  "SOS openeth: client gone: device reset, ring unmapped",
+  "SOS openeth: rx=4 tx=5 tx_errors=0 rx_dropped=0 ring_faults=0 abandoned=0",
+  "SOS: process exit: code={zero} process={one}",
+  "root: net ended status=65536",
+]
+flash-commands = ["0xab"]
+
+[[case]]
+name = "net_dhcp_retry_r8"
+like = "net_dhcp_retry"
+boards = ["esp32s3-r8"]
+image-file = { xtensa-esp32s3-r8 = "net_dhcp_retry_s3.toml" }
+expect-out = [
+  "{banner}",
+  "{hal} psram 8 MiB at 0x3d000000, MR0=0x28 MR1=0x0d MR2=0x93 MR3=0x20, read-back ok",
+  "SOS openeth: mac 52:54:00:12:34:56, link up, mtu 1500, descriptors 64 and 64",
+  "SOS netclient: attached, mac 52:54:00:12:34:56, mtu 1500, slots 8 and 8",
+  "SOS netclient: link up",
+  "SOS netclient: dhcp: no offer, discover sent again",
+  "SOS netclient: dhcp lease 10.0.2.15 netmask 255.255.255.0 router 10.0.2.2 dns 10.0.2.3 server 10.0.2.2 for 3600 s",
+  "SOS netclient: 10.0.2.15 pinging 10.0.2.2",
+  "SOS netclient: reply 1 from 10.0.2.2, 56 bytes",
+  "SOS netclient: driver rx=4 rx_dropped=0 tx=6 tx_errors=0 ring_faults=0",
+  "SOS netclient: stack drops=0",
+  "SOS: process exit: code={zero} process={two}",
+  "SOS openeth: client gone: device reset, ring unmapped",
+  "SOS openeth: rx=4 tx=6 tx_errors=0 rx_dropped=0 ring_faults=0 abandoned=0",
+  "SOS: process exit: code={zero} process={one}",
+  "root: net ended status=65536",
+]
+flash-commands = ["0xab"]
+
+[[case]]
+name = "net_attach_too_large_r8"
+like = "net_attach_too_large"
+boards = ["esp32s3-r8"]
+image-file = { xtensa-esp32s3-r8 = "net_attach_too_large_s3.toml" }
+expect-out = [
+  "{banner}",
+  "{hal} psram 8 MiB at 0x3d000000, MR0=0x28 MR1=0x0d MR2=0x93 MR3=0x20, read-back ok",
+  "SOS openeth: mac 52:54:00:12:34:56, link up, mtu 1500, descriptors 64 and 64",
+  "SOS netclient: attach of 256 and 256: refused: NoMemory",
+  "SOS netclient: attached, mac 52:54:00:12:34:56, mtu 1500, slots 8 and 8",
+  "SOS netclient: link up",
+  "SOS netclient: 10.0.2.15 pinging 10.0.2.2",
+  "SOS netclient: reply 1 from 10.0.2.2, 56 bytes",
+  "SOS netclient: driver rx=2 rx_dropped=0 tx=3 tx_errors=0 ring_faults=0",
+  "SOS netclient: stack drops=0",
+  "SOS: process exit: code={zero} process={two}",
+  "SOS openeth: client gone: device reset, ring unmapped",
+  "SOS openeth: rx=2 tx=3 tx_errors=0 rx_dropped=0 ring_faults=0 abandoned=0",
+  "SOS: process exit: code={zero} process={one}",
+  "root: net ended status=65536",
+]
+flash-commands = ["0xab"]
+
+[[case]]
+name = "net_attach_handle_r8"
+like = "net_attach_handle"
+boards = ["esp32s3-r8"]
+image-file = { xtensa-esp32s3-r8 = "net_attach_handle_s3.toml" }
+expect-out = [
+  "{banner}",
+  "{hal} psram 8 MiB at 0x3d000000, MR0=0x28 MR1=0x0d MR2=0x93 MR3=0x20, read-back ok",
+  "SOS openeth: mac 52:54:00:12:34:56, link up, mtu 1500, descriptors 64 and 64",
+  "SOS netclient: attach carrying a handle: refused: BadOp",
+  "SOS netclient: attached, mac 52:54:00:12:34:56, mtu 1500, slots 8 and 8",
+  "SOS: process exit: code={zero} process={two}",
+  "SOS openeth: client gone: device reset, ring unmapped",
+  "SOS openeth: rx=0 tx=0 tx_errors=0 rx_dropped=0 ring_faults=0 abandoned=0",
+  "SOS: process exit: code={zero} process={one}",
+  "root: net ended status=65536",
+]
+flash-commands = ["0xab"]
+
+[[case]]
+name = "net_ring_no_pin_r8"
+like = "net_ring_no_pin"
+boards = ["esp32s3-r8"]
+image-file = { xtensa-esp32s3-r8 = "net_ring_no_pin_s3.toml" }
+expect-out = [
+  "{banner}",
+  "{hal} psram 8 MiB at 0x3d000000, MR0=0x28 MR1=0x0d MR2=0x93 MR3=0x20, read-back ok",
+  "SOS openeth: mac 52:54:00:12:34:56, link up, mtu 1500, descriptors 64 and 64",
+  "SOS netclient: attached, mac 52:54:00:12:34:56, mtu 1500, slots 8 and 8",
+  "SOS netclient: link up",
+  "SOS netclient: pinning the ring",
+  "SOS: process fault: access denied process={two}",
+  "SOS openeth: client gone: device reset, ring unmapped",
+  "SOS openeth: rx=0 tx=0 tx_errors=0 rx_dropped=0 ring_faults=0 abandoned=0",
+  "SOS: process exit: code={zero} process={one}",
+  "root: net ended status=65536",
+]
+flash-commands = ["0xab"]
+
+[[case]]
+name = "net_ring_no_unpin_r8"
+like = "net_ring_no_unpin"
+boards = ["esp32s3-r8"]
+image-file = { xtensa-esp32s3-r8 = "net_ring_no_unpin_s3.toml" }
+expect-out = [
+  "{banner}",
+  "{hal} psram 8 MiB at 0x3d000000, MR0=0x28 MR1=0x0d MR2=0x93 MR3=0x20, read-back ok",
+  "SOS openeth: mac 52:54:00:12:34:56, link up, mtu 1500, descriptors 64 and 64",
+  "SOS netclient: attached, mac 52:54:00:12:34:56, mtu 1500, slots 8 and 8",
+  "SOS netclient: link up",
+  "SOS netclient: unpinning the ring",
+  "SOS: process fault: access denied process={two}",
+  "SOS openeth: client gone: device reset, ring unmapped",
+  "SOS openeth: rx=0 tx=0 tx_errors=0 rx_dropped=0 ring_faults=0 abandoned=0",
+  "SOS: process exit: code={zero} process={one}",
+  "root: net ended status=65536",
+]
+flash-commands = ["0xab"]
+
+[[case]]
+name = "net_protocol_states_r8"
+like = "net_protocol_states"
+boards = ["esp32s3-r8"]
+image-file = { xtensa-esp32s3-r8 = "net_protocol_states_s3.toml" }
+expect-out = [
+  "{banner}",
+  "{hal} psram 8 MiB at 0x3d000000, MR0=0x28 MR1=0x0d MR2=0x93 MR3=0x20, read-back ok",
+  "SOS openeth: mac 52:54:00:12:34:56, link up, mtu 1500, descriptors 64 and 64",
+  "SOS netclient: an op that is none: refused: BadOp",
+  "SOS netclient: tx before attach: refused: NotAttached",
+  "SOS netclient: rx_return before attach: refused: NotAttached",
+  "SOS netclient: wait_event before attach: refused: NotAttached",
+  "SOS netclient: stats before attach: refused: NotAttached",
+  "SOS netclient: attach of no slots: refused: BadArg",
+  "SOS netclient: attached, mac 52:54:00:12:34:56, mtu 1500, slots 8 and 8",
+  "SOS netclient: a second attach: refused: Attached",
+  "SOS netclient: link up",
+  "SOS netclient: wait_event while one is held: refused: Busy",
+  "SOS netclient: tx past the ring: refused: BadArg",
+  "SOS netclient: rx_return past the ring: refused: BadArg",
+  "SOS: process exit: code={zero} process={two}",
+  "SOS openeth: client gone: device reset, ring unmapped",
+  "SOS openeth: rx=0 tx=0 tx_errors=0 rx_dropped=0 ring_faults=0 abandoned=",
+  "SOS: process exit: code={zero} process={one}",
+  "root: net ended status=65536",
+]
+flash-commands = ["0xab"]
+
+[[case]]
+name = "net_ring_index_past_r8"
+like = "net_ring_index_past"
+boards = ["esp32s3-r8"]
+image-file = { xtensa-esp32s3-r8 = "net_ring_index_past_s3.toml" }
+expect-out = [
+  "{banner}",
+  "{hal} psram 8 MiB at 0x3d000000, MR0=0x28 MR1=0x0d MR2=0x93 MR3=0x20, read-back ok",
+  "SOS openeth: mac 52:54:00:12:34:56, link up, mtu 1500, descriptors 64 and 64",
+  "SOS netclient: attached, mac 52:54:00:12:34:56, mtu 1500, slots 8 and 8",
+  "SOS netclient: link up",
+  "SOS openeth: connection ended: an index past the slot count: 19, ring_faults=1",
+  "SOS openeth: rx=0 tx=0 tx_errors=0 rx_dropped=0 ring_faults=1 abandoned=0",
+  "SOS: process exit: code={two} process={one}",
+  "SOS netclient: stats after the fault: the other end of this connection is gone",
+  "root: net ended status=65538",
+]
+flash-commands = ["0xab"]
+
+[[case]]
+name = "net_ring_index_order_r8"
+like = "net_ring_index_order"
+boards = ["esp32s3-r8"]
+image-file = { xtensa-esp32s3-r8 = "net_ring_index_order_s3.toml" }
+expect-out = [
+  "{banner}",
+  "{hal} psram 8 MiB at 0x3d000000, MR0=0x28 MR1=0x0d MR2=0x93 MR3=0x20, read-back ok",
+  "SOS openeth: mac 52:54:00:12:34:56, link up, mtu 1500, descriptors 64 and 64",
+  "SOS netclient: attached, mac 52:54:00:12:34:56, mtu 1500, slots 8 and 8",
+  "SOS netclient: link up",
+  "SOS netclient: one frame sent",
+  "SOS openeth: connection ended: an index out of order: 0, ring_faults=1",
+  "SOS openeth: rx=0 tx=1 tx_errors=0 rx_dropped=0 ring_faults=1 abandoned=0",
+  "SOS: process exit: code={two} process={one}",
+  "SOS netclient: stats after the fault: the other end of this connection is gone",
+  "root: net ended status=65538",
+]
+flash-commands = ["0xab"]
+
+[[case]]
+name = "net_ring_length_past_r8"
+like = "net_ring_length_past"
+boards = ["esp32s3-r8"]
+image-file = { xtensa-esp32s3-r8 = "net_ring_length_past_s3.toml" }
+expect-out = [
+  "{banner}",
+  "{hal} psram 8 MiB at 0x3d000000, MR0=0x28 MR1=0x0d MR2=0x93 MR3=0x20, read-back ok",
+  "SOS openeth: mac 52:54:00:12:34:56, link up, mtu 1500, descriptors 64 and 64",
+  "SOS netclient: attached, mac 52:54:00:12:34:56, mtu 1500, slots 8 and 8",
+  "SOS netclient: link up",
+  "SOS openeth: connection ended: a length past the slot: 4096, ring_faults=1",
+  "SOS openeth: rx=0 tx=0 tx_errors=0 rx_dropped=0 ring_faults=1 abandoned=0",
+  "SOS: process exit: code={two} process={one}",
+  "SOS netclient: stats after the fault: the other end of this connection is gone",
+  "root: net ended status=65538",
+]
+flash-commands = ["0xab"]
+
+[[case]]
+name = "net_ring_tail_past_r8"
+like = "net_ring_tail_past"
+boards = ["esp32s3-r8"]
+image-file = { xtensa-esp32s3-r8 = "net_ring_tail_past_s3.toml" }
+expect-out = [
+  "{banner}",
+  "{hal} psram 8 MiB at 0x3d000000, MR0=0x28 MR1=0x0d MR2=0x93 MR3=0x20, read-back ok",
+  "SOS openeth: mac 52:54:00:12:34:56, link up, mtu 1500, descriptors 64 and 64",
+  "SOS netclient: attached, mac 52:54:00:12:34:56, mtu 1500, slots 8 and 8",
+  "SOS netclient: link up",
+  "SOS openeth: connection ended: an index past the slot count: 17, ring_faults=1",
+  "SOS openeth: rx=0 tx=0 tx_errors=0 rx_dropped=0 ring_faults=1 abandoned=0",
+  "SOS: process exit: code={two} process={one}",
+  "SOS netclient: stats after the fault: the other end of this connection is gone",
+  "root: net ended status=65538",
+]
+flash-commands = ["0xab"]
+
+[[case]]
+name = "net_tx_length_r8"
+# The device pads a frame to its 64-byte minimum, which the gate's device (60)
+# does not.
+like = "net_tx_length"
+boards = ["esp32s3-r8"]
+image-file = { xtensa-esp32s3-r8 = "net_tx_length_s3.toml" }
+expect-out = [
+  "{banner}",
+  "{hal} psram 8 MiB at 0x3d000000, MR0=0x28 MR1=0x0d MR2=0x93 MR3=0x20, read-back ok",
+  "SOS openeth: mac 52:54:00:12:34:56, link up, mtu 1500, descriptors 64 and 64",
+  "SOS netclient: attached, mac 52:54:00:12:34:56, mtu 1500, slots 8 and 8",
+  "SOS netclient: link up",
+  "SOS netclient: 10.0.2.15 pinging 10.0.2.2",
+  "SOS netclient: reply 1 from 10.0.2.2, 56 bytes",
+  "SOS netclient: driver rx=2 rx_dropped=0 tx=3 tx_errors=2 ring_faults=0",
+  "SOS netclient: stack drops=0",
+  "SOS: process exit: code={zero} process={two}",
+  "SOS openeth: client gone: device reset, ring unmapped",
+  "SOS openeth: rx=2 tx=3 tx_errors=2 rx_dropped=0 ring_faults=0 abandoned=0",
+  "SOS: process exit: code={zero} process={one}",
+  "root: net ended status=65536",
+]
+expect-peer = [
+  "peer: frame 64 bytes",
+  "peer: arp announce 10.0.2.15 at 52:54:00:12:34:56",
+  "peer: frame 64 bytes",
+  "peer: arp request for 10.0.2.2 from 10.0.2.15 at 52:54:00:12:34:56, answered",
+  "peer: frame 98 bytes",
+  "peer: echo request 1 from 10.0.2.15, 56 bytes, answered",
+  "peer: closed after 3 frames",
+]
+flash-commands = ["0xab"]
+
+[[case]]
+name = "net_client_dies_r8"
+like = "net_client_dies"
+boards = ["esp32s3-r8"]
+image-file = { xtensa-esp32s3-r8 = "net_client_dies_s3.toml" }
+expect-out = [
+  "{banner}",
+  "{hal} psram 8 MiB at 0x3d000000, MR0=0x28 MR1=0x0d MR2=0x93 MR3=0x20, read-back ok",
+  "SOS openeth: mac 52:54:00:12:34:56, link up, mtu 1500, descriptors 64 and 64",
+  "SOS netclient: attached, mac 52:54:00:12:34:56, mtu 1500, slots 8 and 8",
+  "SOS netclient: link up",
+  "SOS netclient: two frames sent, leaving with the receive buffers posted",
+  "SOS: process exit: code={zero} process={two}",
+  "SOS openeth: client gone: device reset, ring unmapped",
+  " tx=2 tx_errors=0 rx_dropped=0 ring_faults=0 abandoned=0",
+  "SOS: process exit: code={zero} process={one}",
+  "root: net ended status=65536",
+]
+flash-commands = ["0xab"]

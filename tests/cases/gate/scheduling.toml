@@ -1,0 +1,521 @@
+# The scheduler's levels (spec §7): a root with threads at its own bands and a
+# child it maps, launches and kills, the same against the tick, a process's
+# end against them, and the refusals only the C floor can spell.
+#
+# The section word (spec §7): a root with threads of its own and children it
+# launches into each rule, the same against the tick, a child at the C
+# altitude for the addresses the typed tier cannot name, and a root whose
+# threads' sections are each their own.
+format = 1
+
+[[case]]
+name = "preempt_tick"
+# Kernel interruptibility.
+#
+# `timer_masked_in_kernel` and `external_irq` show that an interrupt that
+# comes due while the kernel runs is not taken there. `preempt_tick` and
+# `preempt_extirq` invert those assertions rather than replacing them: the
+# kernel still takes no trap in kernel mode, but it asks at named points
+# inside long operations, so the same interrupt is serviced there.
+#
+# Both run the shipped mover (`kcore.preempt.long_zero`, which the loader
+# places a root image with) over a kernel scratch buffer. A test-only loop
+# with a point in it would prove that a point can work, not that the one
+# the kernel ships does.
+#
+# timer_mask's mirror, over the comparator. The exit condition is the
+# proof: the section runs until the tick counter moves, and in kernel
+# mode nothing but a preemption point can move it (a hardware delivery
+# here is each HAL's kernel-bug path). A broken poll is a timeout, not
+# a wrong number. The ticks-taken count is printed and not asserted:
+# ticks accrue with host time, and a delayed look at the counter can
+# find more than one.
+#
+# `at {one}` is `PREEMPT_PC`, the sentinel a tick taken at a point
+# reports (the idle poll's is zero, and a real interrupted PC is even
+# on every profile). Asserting it says which of the three deliveries
+# ran, for the first tick, which the loop's exit condition requires.
+src = "tests/preempt_tick.saw"
+asm = "payload_spin.S"
+expect-out = [
+  "SOS M3: kernel section begin",
+  "SOS: timer tick {one} at {one}",
+  "SOS M3: kernel section end, ticks taken=",
+  "SOS M3: entering U-mode",
+]
+
+[[case]]
+name = "thread_preempt"
+# Preemption. The same shape as thread_basics with the yields removed
+# and the timer armed: two workers that print a letter and then spin
+# until the other worker has printed its own, making no call that
+# could give the processor up. A worker's spin ends only when the
+# processor has gone to the other, so every round crosses between the
+# two threads, and that crossing is the scheduler taking the processor
+# away at a tick, which a cooperative test cannot show. The handoff is
+# forced rather than timed: no number of ticks, and no delay in
+# delivering them, changes which letters are printed, and a kernel that
+# never preempted would leave the case at the harness timeout.
+#
+# The root's own banner is deliberately not asserted: it is written a
+# byte per syscall while the kernel is still narrating its first
+# ticks, so the two interleave mid-word on the console. That is
+# harmless (a shared serial port with no locking) but not something a
+# substring can match.
+src = "tests/threads_timer.saw"
+root-pkg = "tests/thread-preempt"
+#
+# The alternation is asserted as direction changes, not as a fixed
+# sequence: which worker runs first depends on where the first tick
+# lands relative to the two `start` calls, so a sequence starting `A`
+# would fail half the time on a claim it was never making. `AB` then
+# `BA` then `AB` says the processor crossed between the two threads at
+# least three times, whoever went first.
+#
+# The interrupt column is printed and not asserted: a tick lands where
+# the host puts it, so asserting the number would be asserting the
+# weather. The tick count is unasserted for the same reason.
+#
+# The three claims are adjacency claims, and two matcher options make
+# them hold on a real run:
+#
+#   1. `strip-kernel-lines`: the kernel's own `SOS: timer tick …` lines
+#      go into the same serial stream the workers write letters into,
+#      and one can land between a `B` and an `A`, leaving no adjacent
+#      `BA`. The match runs against the letters-only projection
+#      instead. Nothing this case expects begins `SOS: `, so the
+#      projection drops the narration and keeps every claim.
+#   2. `overlapping-matches`: the three crossings can be consecutive
+#      (`…AB`, `BA`, `AB`), and a matcher that advances past each whole
+#      match would find `AB`, step over the `BA`, and weaken the claim
+#      to crossings arranged so as not to overlap. Advancing by one
+#      character is what "three direction changes" means when written
+#      as adjacent pairs.
+strip-kernel-lines = true
+overlapping-matches = true
+expect-out = [
+  "SOS M2: preemptive kernel up on",
+  "AB",
+  "BA",
+  "AB",
+  "SOS preempt: joined a=33 b=44",
+]
+
+[[case]]
+name = "tick_spinner"
+# The shipping kernel preempts a process that never yields. Root
+# starts a child that loops forever with no syscall and yields. Only
+# the scheduler tick running out the child's slice puts root back on
+# the processor, and root then requires the child's `interrupts`
+# column to be at least one; with no tick the child holds the machine
+# and the case runs into the harness timeout.
+#
+# `"tick": True` is the case key that leaves the image's boot flags
+# clear, which is what an image gets by default from the kernel. The
+# cases that boot the shipping kernel set the "no tick" flag; the
+# harness-kernel cases boot their own.
+root-pkg = "tests/tick-spinner"
+children = ["tests/child-spin"]
+tick = true
+expect-out = [
+  "{banner}",
+  "SOS tickspin: child started",
+  "SOS tickspin: the tick took the processor from the child",
+]
+
+[[case]]
+name = "levels"
+# The scheduler's levels (spec §7), with no tick: every switch is one
+# a round makes, so each round's order is the rule's. Root's `Normal`
+# is level 2, `Low` 1 and `High` 3. `tests/level-root` says what each
+# round does and `tests/level-child` what the child prints for it.
+#
+# A status word is the child's §8 status: `Exited` (1) << 16 for 0,
+# `Faulted` (2) << 16 with the reason (`BadState` 5, `AccessDenied` 3,
+# `Panic` 14) for a refused `BandMap` or a panic, and `Killed` (3) <<
+# 16 with the code 9.
+root-pkg = "tests/level-root"
+children = ["tests/level-child"]
+expect-out = [
+  "{banner}",
+  { lines = '''
+SOS levels: start: A
+SOS levels: start: B
+SOS levels: start: C
+SOS levels: lower: Y
+SOS levels: lower: L
+SOS levels: equal: A
+SOS levels: equal: B
+SOS levels: equal: C
+SOS levels: realtime: the Rt0 thread ran
+SOS levels: realtime: the Rt3 thread ran
+SOS levels: realtime: A
+SOS levels: head: H
+SOS levels: head: M
+SOS levels: head: P
+SOS levels: alone: H
+SOS levels: alone: M
+SOS levels: alone: W
+SOS levels: event: the signal woke H
+SOS levels: event: A
+SOS levels: irq: the fire woke H
+SOS levels: irq: M
+SOS levelchild: owner: started root's thread at Low
+SOS levels: owner: root's thread ran
+SOS levelchild: owner: joined
+SOS levels: owner ended status=65536
+SOS levelchild: full: main at Normal
+SOS levelchild: full: band 3 up
+SOS levelchild: full: band 4 up
+SOS levelchild: full: band 5 up
+SOS levelchild: full: band 6 up
+SOS levelchild: full: band 7 up
+SOS levelchild: full: band 7 started
+SOS levelchild: full: band 6 back
+SOS levelchild: full: band 6 started
+SOS levelchild: full: band 5 back
+SOS levelchild: full: band 5 started
+SOS levelchild: full: band 4 back
+SOS levelchild: full: band 4 started
+SOS levelchild: full: band 3 back
+SOS levelchild: full: band 3 started
+SOS levelchild: full: main back
+SOS levels: full ended status=65536
+SOS levels: kill ended status=196617
+SOS levels: kill: R1
+SOS levels: kill: R2
+SOS levelchild: simple: the High thread ran
+SOS levelchild: simple: High started
+SOS levelchild: simple: the Rt3 thread ran
+SOS levelchild: simple: Y
+SOS levelchild: simple: after the yield
+SOS levels: simple ended status=65536
+''' },
+  "SOS: process fault: the program panicked process={one} text=panic at main.saw:",
+  ": SOS levelchild: rtfault: the Rt3 thread panicked with a peer ready\nSOS: process teardown handles=",
+  " process={one}\n",
+  "SOS levels: rtfault ended status=131086\n",
+  "SOS: process fault: the program panicked process={one} text=panic at main.saw:",
+  ": SOS levelchild: fault: the child panicked\nSOS: process teardown handles=",
+  { lines = '''
+ process={one}
+SOS levels: after death: M
+SOS levels: after death: P
+SOS levels: after death ended status=131086
+SOS levelchild: started: mapping itself
+''' },
+  "SOS: process fault: object in the wrong state process={one}",
+  "SOS levels: started ended status=131077\n",
+  "SOS levelchild: denied: mapping without BandMap\n",
+  "SOS: process fault: access denied process={one}",
+  "SOS levels: denied ended status=131075\n",
+  "SOS levels: done\n",
+]
+
+[[case]]
+name = "levels_launch"
+# `BandMap`'s refusals that need a process the child launches, from
+# the root of `levels` given `child-bye`'s regions too: a `Gone`
+# grandchild (`BadState` 5); under the simple map, set after full
+# access or never set, a level above the launcher's own highest, 3
+# (`BadArg` 9); and
+# under full access a band at 8, in the first nibble and in the last
+# (`BadArg` 9). Each faults the launcher, `level-child`.
+#
+# Not on the ESP32-S3: its profile has one child RAM region, and a
+# second child's would begin at the pool's base and run past the top
+# of RAM.
+root-pkg = "tests/level-root"
+children = ["tests/child-bye", "tests/level-child"]
+expect-out = [
+  "{banner}",
+  "SOS bye: exiting\n",
+  "SOS levelchild: gone: mapping a process that has ended\n",
+  "SOS: process fault: object in the wrong state process={one}",
+  "SOS levels: gone ended status=131077\n",
+  "SOS levelchild: cap: the simple map, its own: taken\n",
+  "SOS levelchild: cap: mapping Rt0 at 4, above its own\n",
+  "SOS: process fault: argument outside its domain process={one}",
+  "SOS levels: cap ended status=131081\n",
+  "SOS levelchild: cap: the simple map, its own: taken\n",
+  "SOS levelchild: cap: mapping Rt0 at 4, above its own\n",
+  "SOS: process fault: argument outside its domain process={one}",
+  "SOS levels: defaultcap ended status=131081\n",
+  "SOS levelchild: nibble: full access, its own: taken\n",
+  "SOS levelchild: nibble: mapping a band at 8\n",
+  "SOS: process fault: argument outside its domain process={one}",
+  "SOS levels: nibble ended status=131081\n",
+  "SOS levelchild: nibble7: full access, its own: taken\n",
+  "SOS levelchild: nibble7: mapping Rt3 at 8\n",
+  "SOS: process fault: argument outside its domain process={one}",
+  "SOS levels: nibble7 ended status=131081\n",
+  "SOS levels: done\n",
+]
+
+[[case]]
+name = "levels_kill"
+# A process's end against the levels (spec §7): a teardown's wakes of
+# the ending process's own threads ask for no switch, whether a kill
+# or a delivery that found a buffer gone ended it, so the thread that
+# ended it keeps the processor over a peer at its level. The equal
+# round is the control: its wake is at root's level and asks for
+# nothing either way. Then a start through a handle without `Start`,
+# at band 8: the right is decided before the band.
+# `tests/level-kill` says how each round is made.
+#
+# A status word is the child's §8 status: `Killed` (3) << 16 with the
+# code 9, and `Faulted` (2) << 16 with `BadBuffer` (11) or
+# `AccessDenied` (3).
+root-pkg = "tests/level-kill"
+children = ["tests/level-raw"]
+pool = true
+expect-out = [
+  "{banner}",
+  { lines = '''
+SOS levelkill: kill above: M
+SOS levelkill: P
+SOS levelkill: kill above ended status=196617
+SOS levelkill: kill equal: M
+SOS levelkill: P
+SOS levelkill: kill equal ended status=196617
+''' },
+  "SOS: process fault: ",
+  "process={one}",
+  "SOS levelkill: doom: M\n",
+  "SOS levelkill: P\n",
+  "SOS levelkill: doom ended status=131083\nSOS levelkill: doom's record: cause=2 printed=1\n",
+  "SOS levelraw: denied: starting at band 8 without Start\n",
+  "SOS: process fault: access denied process={one}",
+  "SOS levelkill: denied ended status=131075\n",
+  "SOS levelkill: done\n",
+]
+
+[[case]]
+name = "levels_tick"
+# The tick against the levels (spec §7): it round-robins two threads
+# at one level, and a slice's end never runs a lower level while the
+# spinner is ready. `tests/level-tick` says how each round is made.
+root-pkg = "tests/level-tick"
+tick = true
+expect-out = [
+  "{banner}",
+  { lines = '''
+SOS levelstick: same level: each worker saw the other print
+SOS levelstick: not down: S
+SOS levelstick: not down: L
+SOS levelstick: done
+''' },
+]
+
+[[case]]
+name = "start_band_past"
+# A band past the last is a `BadArg` fault decided before the thread's
+# state: the thread is the caller's own and running, which the state
+# check would answer with `BadState`.
+root-pkg = "tests/start-band-past"
+expect-out = [
+  "{banner}",
+  "SOS startband: starting this thread at band 8\n",
+  "SOS: process fault: argument outside its domain process={zero}",
+]
+expect-clean-exit = false
+expect-status = 5
+
+[[case]]
+name = "section"
+# The section word (spec §7), with no tick: every switch is one a
+# round makes, and every ordering is made by what the other side has
+# done, never by the clock. `tests/section-root` says what each round
+# does and `tests/section-child` what the child does for it.
+#
+# A status word is the child's §8 status: `Exited` (1) << 16 for 0,
+# and `Faulted` (2) << 16 with the reason: `SectionHeld` 15,
+# `BadState` 5, `Panic` 14.
+root-pkg = "tests/section-root"
+children = ["tests/section-child"]
+expect-out = [
+  "{banner}",
+  { lines = '''
+SOS section: defer: held pending=1
+SOS section: defer: H
+SOS section: defer: after pending=0
+SOS section: nested: N
+SOS section: nested: H
+SOS section: lower: held pending=0
+SOS section: lower: L
+SOS section: irq: D
+SOS section: irq: H
+SOS sectionchild: other: the child ran
+SOS section: other: R
+SOS section: other ended status=65536
+SOS sectionchild: away: A entered
+SOS section: away: Q ran above the holder
+SOS sectionchild: away: A resumed held
+SOS sectionchild: away: High thread 1 ran
+SOS sectionchild: away: High thread 2 ran
+SOS sectionchild: away: A left
+SOS section: away ended status=65536
+SOS section: yield: Q ran
+SOS sectionchild: yield: A resumed held
+SOS sectionchild: yield: S ran
+SOS sectionchild: yield: X ran
+SOS sectionchild: yield: Y ran
+SOS sectionchild: yield: A left
+SOS section: yield ended status=65536
+SOS section: yield: Q ran
+SOS sectionchild: yield: A resumed held
+SOS sectionchild: yield: S ran
+SOS sectionchild: yield: X ran
+SOS sectionchild: yield: A left
+SOS section: yield tail ended status=65536
+SOS sectionchild: between: A entered
+SOS section: between: M ran
+SOS sectionchild: between: A resumed held
+SOS sectionchild: between: H ran
+SOS section: between: M done
+SOS sectionchild: between: A left
+SOS section: between ended status=65536
+SOS sectionchild: park: waiting inside the section
+''' },
+  "SOS: process fault: parked inside its critical section process={one}",
+  "SOS section: park ended status=131087\n",
+  "SOS sectionchild: exit: ending inside the section\n",
+  "SOS: process fault: parked inside its critical section process={one}",
+  "SOS section: exit ended status=131087\n",
+  "SOS sectionchild: twice: pending after the registration=0\n",
+  "SOS sectionchild: twice: registering again\n",
+  "SOS: process fault: object in the wrong state process={one}",
+  "SOS section: twice ended status=131077\n",
+  "SOS sectionchild: unbalanced: leaving\n",
+  "SOS: process fault: the program panicked process={one} text=panic at lib.saw:",
+  ": sos: Section.leave: the section is not held\nSOS: process teardown handles=",
+  " process={one}\n",
+  "SOS section: unbalanced ended status=131086\n",
+  "SOS section: done\n",
+]
+
+[[case]]
+name = "section_raw"
+# The section word's registrations that need an address of the
+# child's own choosing, from the root of `section` given the pool too,
+# each a launch of `section-raw`, whose comment says what each
+# registers. A status word is the child's §8 status: `Faulted` (2) <<
+# 16 with `BadAlign` 10 or `BadArg` 9; `Exited` (1) << 16 for 0 for
+# `mapped`, whose pair is in a row `map` installed, for `wake timer`,
+# whose fire raised the depth while the child's thread was parked, and
+# for `unmapped`, whose park after the unmap of its pair's row is no
+# `SectionHeld` fault; and for `unregistered` the panic's.
+root-pkg = "tests/section-root"
+children = ["tests/section-raw"]
+pool = true
+expect-out = [
+  "{banner}",
+  "SOS sectionraw: unaligned: registering a pair at an odd address\n",
+  "SOS: process fault: buffer is not word-aligned process={one}",
+  { lines = '''
+SOS section: unaligned ended status=131082
+SOS sectionraw: mapped: registering a pair in a mapped row
+SOS section: mapped ended status=65536
+SOS sectionraw: odd mapped: registering one byte into a mapped row
+''' },
+  "SOS: process fault: buffer is not word-aligned process={one}",
+  "SOS section: odd mapped ended status=131082\n",
+  "SOS sectionraw: second readonly: registering a read-only pair again\n",
+  "SOS: process fault: argument outside its domain process={one}",
+  "SOS section: second readonly ended status=131081\n",
+  "SOS sectionraw: readonly: registering a pair in a string literal\n",
+  "SOS: process fault: argument outside its domain process={one}",
+  "SOS section: readonly ended status=131081\n",
+  "SOS sectionraw: straddle: registering a pair past its row's end\n",
+  "SOS: process fault: argument outside its domain process={one}",
+  { lines = '''
+SOS section: straddle ended status=131081
+SOS sectionraw: wake timer: woken depth=7
+SOS section: wake timer ended status=65536
+SOS sectionraw: unregistered: entering
+''' },
+  "SOS: process fault: the program panicked process={one} text=panic at lib.saw:",
+  ": sos: Section.enter: this thread has no section pair; a thread the runtime starts registers one\nSOS: process teardown handles=",
+  { lines = '''
+ process={one}
+SOS section: unregistered ended status=131086
+SOS sectionraw: unmapped: parked again with the pair's row gone
+SOS section: unmapped ended status=65536
+SOS section: done
+''' },
+]
+
+[[case]]
+name = "section_tick"
+# The section word against the tick (spec §7): a slice's end keeps
+# the holder on the processor over a sibling at its level, and never
+# over another process's thread, a thread queued behind a held-back
+# sibling included. `tests/section-tick` says how each round is made.
+# The child is killed with the code 9: `Killed` (3) << 16 | 9.
+root-pkg = "tests/section-tick"
+children = ["tests/section-child"]
+tick = true
+expect-out = [
+  "{banner}",
+  { lines = '''
+SOS sectiontick: sibling: H
+SOS sectiontick: sibling: S
+SOS sectiontick: confined: K
+SOS sectiontick: confined ended status=196617
+SOS sectiontick: confined peer: K
+SOS sectiontick: confined peer ended status=196617
+SOS sectiontick: confined low: K
+SOS sectiontick: confined low ended status=196617
+SOS sectiontick: done
+''' },
+]
+
+[[case]]
+name = "section_thread"
+# A thread's section is its own (spec §7), with no tick:
+# `tests/section-thread` says how each round is made. A park and an
+# exit, each made while a sibling is inside its section, are no
+# fault, and the sibling's section is left afterwards; a `High`
+# thread woken by a `Normal` sibling inside a spin lock's window in
+# its section is held back until the leave, and both take the lock;
+# and the same with the Normal thread's stack in a row root mapped,
+# unmapped after both have exited. A park or exit check that read
+# another thread's depth faults root, a deferral that let the woken
+# thread in leaves it spinning on the lock, and the case times out,
+# and a registration held to image rows faults root at the mapped
+# thread's start.
+root-pkg = "tests/section-thread"
+pool = true
+expect-out = [
+  "{banner}",
+  { lines = '''
+SOS sectionthread: park: A woke inside its section depth=1
+SOS sectionthread: park: root parked, unfaulted
+SOS sectionthread: exit: B exiting
+SOS sectionthread: exit: B exited, unfaulted
+SOS sectionthread: exit: A woke inside its section depth=1
+SOS sectionthread: window: H took the lock second, count=2
+SOS sectionthread: window: N took the lock first, count=1
+SOS sectionthread: mapped: H took the lock second, count=2
+SOS sectionthread: mapped: N took the lock first, count=1
+SOS sectionthread: mapped: the stack's row unmapped
+SOS sectionthread: done
+''' },
+]
+
+[[case]]
+name = "band_map_wide"
+# A band map is the whole register: on a 64-bit profile, the simple
+# map with bit 32 set is the `BadArg` fault, not the simple map. A
+# 32-bit register cannot carry the word.
+arches = ["arm64"]
+root-pkg = "tests/band-map-wide"
+children = ["tests/child-bye"]
+expect-out = [
+  "{banner}",
+  "SOS bandwide: the simple map status=0\n",
+  "SOS bandwide: setting the simple map with bit 32 set\n",
+  "SOS: process fault: argument outside its domain process={zero}",
+]
+expect-clean-exit = false
+expect-status = 5

@@ -9,6 +9,9 @@ a rule:
   root launches;
 - an image description, in a product's `images/` or in `tests/images/`.
 
+The test runner's cases are files of a format of their own, the last section
+here ([Case files](#case-files)).
+
 Every file starts with `format = 1`, the one version this builder reads. A key
 a format does not list is refused, as is a key of the wrong type. A size, an
 address, an offset, a stride or a length is a TOML integer in bytes
@@ -1152,3 +1155,730 @@ holds `len`, `ways` and `line` to the HAL's `ICACHE_BYTES`, `ICACHE_WAYS` and
 - `line` -- size, required, a power of two. Bytes per line.
 - `shared` -- boolean, required. Whether the cache also serves the flash data
   window.
+
+## Case files
+
+The cases `tools/sos_runner.py` runs, and the mutants of the hosted packages'
+tests, are TOML files it finds in the tree (`tools/casefiles.py` reads them,
+and `tools/casekinds.py` holds what each key takes):
+
+- `tests/cases/gate/FAMILY.toml`, the cases of `make sos-test`;
+- `tests/cases/xtensa/FAMILY.toml`, the cases the ESP32-S3 and ESP32 smokes
+  have of their own;
+- `tests/cases/smoke.toml`, what each smoke builds and boots;
+- `mutants.toml` beside a hosted package's `Saw.toml`, the mutants of its
+  tests.
+
+A file is one family of cases, named for what they test. To add a case, add a
+`[[case]]` to the file of its family:
+
+```toml
+[[case]]
+name = "timer_deadlock"
+# The idle rule's other branch: a Timer exists but is never armed, so it can
+# never fire and the system is as deadlocked as one with no Timer at all.
+root-pkg = "tests/timer-deadlock"
+expect-out = [
+  "{banner}",
+  "SOS timerdead: waiting on a timer nobody armed",
+  "SOS: deadlock: every thread is blocked and nothing can wake one",
+]
+expect-clean-exit = false
+expect-status = 7
+```
+
+A mutant is a case like another (`like`) with an edit in it and what goes red:
+
+```toml
+[[case]]
+name = "timer_cleared_mutant_arm"
+# `Arm` answers the count without the look.
+like = "timer_cleared"
+red-by = ["SOS cleared: oneshot rearm cleared={zero}"]
+
+[[case.mutate]]
+file = "time.saw"
+old = '''
+    let _ = catch_up_timer(slot, now)
+    let cleared = timers().at(slot).fires
+    timers().at(slot).arm('''
+new = '''
+    let cleared = timers().at(slot).fires
+    timers().at(slot).arm('''
+```
+
+A comment under a case's name says why the case is as it is, one above a key or
+an element is about that one, and one at the head of a file is about the
+family.
+
+A file or a directory entry that is not a case file, a table or a key the
+reader does not know, a value of the wrong type, a name used twice in a suite,
+a file with no case and a key without the ones it needs are each refused, by
+file and name. The report's order
+is the files by name, then each file's own order. An unnarrowed run prints how
+many cases it found, by family, and names each case and mutant that `main` has
+and the tree has not.
+
+A key's words are joined by `-`, and the runner's name for the same key joins
+them by `_`: `expect-out` here is `expect_out` in `tools/sos_runner.py`.
+
+TOML's rules for text hold: `'''` begins a text that is taken as it is written,
+less the first line break, and `"""` one with escapes, which a control byte
+needs (`\r`, `\u0000`). A file keeps to TOML 1.0, which is what the `toml`
+package reads: an inline table stays on its line but for a multi-line string
+inside it, and ends with no comma (`tools/sosimage/tests/case_files.saw` reads
+every case file with that package).
+
+A path is from the tree's top, with `/`, no `..` and no leading `/`. A profile
+is `riscv32`, `riscv32-flat`, `arm64`, `xtensa-esp32s3`, `xtensa-esp32s3-r8` or
+`xtensa-esp32`, and an Xtensa board `esp32s3`, `esp32s3-r8` or `esp32`. A flag
+is `true`, or is left out. A count is an integer from 0 up.
+
+A string holds something: an empty one is refused, since every transcript holds
+it. The ones that may be empty are what an edit puts in (`new`, the last text
+of `clock-registers`) and the value of a variable. A list may be empty unless
+its key says it is not, and asks for nothing: a case that is like another takes
+that one's list back with it.
+
+A `[[case]]` key that is *optional, with* others is refused of a case that
+lacks one of those, and one *in place of* another is refused beside it. It is
+the whole case that is held to this, with what it has from the one it is
+`like`, and again on each board that `on` changes it for.
+
+### `(top level)`
+
+- `format` -- integer, required, the first key. Always `1`.
+- `case` -- array of `[[case]]` tables, required, at least one.
+- `kernel` -- array of `[[kernel]]` tables, optional. The changed kernels more
+  than one case of the file boots.
+- `lists` -- table of arrays by name, optional. Elements several cases of the
+  file share: `{ list = "NAME" }` as an element of any array stands for them.
+  Each must be used.
+
+### `[[case]]`
+
+How the case is made:
+
+- `name` -- string, required. The case's name, used once in its suite. No two
+  cases of the ESP32-S3's two boards have one name there, nor two of the ESP32,
+  whether they are the board's own or the gate's.
+- `like` -- name of a case of the suite, optional. The case has every key of
+  that one but its name, `timeout-red`, `boards` and `on`, and each key it
+  states itself in place of that one's: a table or an array is replaced whole.
+  It may be in another file and be like a third. An Xtensa case may be like one
+  of the gate's, one of its own name included.
+- `without` -- list of keys, optional, with `like`. Keys of the other case that
+  this one does not have; it has the default of one that has a default. Not
+  `red-by`: a case that is no mutant is like the one the mutant is of.
+- `timeout-red` -- string, optional, with `red-by`. Why the case may be red by
+  running out its timeout, which is refused of any other mutant: the broken
+  rule leaves the program with no line to print and nothing it may wait on,
+  because the rule is that the wait never returns.
+
+What is built:
+
+- `src` -- path, or `"none"`. Default: `kernel/main.saw`. The kernel's entry.
+  `"none"` is a case that compiles no kernel.
+- `root-pkg` -- path, optional. The package of the root image.
+- `children` -- list of paths, optional. The packages of the child images, in
+  the order of their rows.
+- `asm` -- string, optional. A hand-assembled payload in place of `root-pkg`, a
+  file of the architecture's directory under `tests/`.
+- `asm-set` -- table from name to integer, optional. Symbols defined ahead of
+  `asm`.
+- `child-asm` -- string, optional, in place of `children`. A hand-assembled
+  child image, a file of the same directory.
+- `image-file` -- table from profile to string, optional, in place of `root-pkg`
+  and `children`. The description under `tests/images/` the case is built from,
+  on each profile it is for.
+- `arches` -- list of profiles, not empty, optional. Default: every profile of
+  the gate. The ones the gate runs the case on; one that names none of the
+  gate's is run by the smoke that builds it alone. What an Xtensa case runs on
+  is its `boards`.
+- `tier` -- `"isolated"` or `"flat"`, optional, with `tier-reason`. The
+  protection tier the case needs: its assertion is a denial by the hardware.
+- `tier-reason` -- string, required with `tier`. Why, for the report's list of
+  the cases a profile leaves out.
+- `cpu` -- table from profile to string, optional. The emulated core in place of
+  the profile's.
+- `inputs` -- table from input name to value, optional. The build inputs the
+  children declare, or a test root's own: a path, `"env"` for one the image
+  builder writes from the environment, or a table of paths by profile, with
+  `other` for the rest.
+- `devices` -- list of names, optional. Devices of the board, each a row of the
+  table, in this order.
+- `limits` -- table, or `"board"`, optional. The image's limits, passed to the
+  image builder as they are; `"board"` is the board's own defaults. A number
+  may be a table by profile, with `other`.
+- `root-plan` -- table, optional. The stock root's plan, written as its
+  `imageplan` unchecked.
+- `input-env` -- table from variable to string, optional. Variables of the
+  case's own build alone.
+- `ambient-env` -- table from variable to string, optional. Variables the runner
+  itself holds while the environment of its builds is made.
+- `sawc-cache` -- flag, optional. Build with compiler caches of the case's own.
+- `caches-on` -- flag, optional. Take back the builder's switching off of the
+  caches for a build that takes credentials.
+- `needs-espressif` -- flag, optional. The case reads Espressif's files.
+
+The boot region rows, after a blob and a destination for each child:
+
+- `tick` -- flag, optional. The scheduler's tick is on.
+- `pool` -- flag, optional. A pool row over the board's pool window.
+- `pool-bytes` -- count, optional. The pool row's length in place of the
+  window's.
+- `pool-head` -- count, optional. The pool's first bytes a second time, as an
+  allocation of that many.
+- `pool-skew` -- count, optional. How far the pool row's base is moved up, off
+  the grain, its top kept.
+- `pool-short-top` -- count, optional. How much of the pool row's top is left
+  out.
+- `pool-blobs` -- list of child indices, optional. The children whose image row
+  is typed as a pool.
+- `page-blobs` -- list of child indices, optional. The children whose image is
+  placed on a page and padded to one, for a root that maps it to copy it out.
+- `pool-destinations` -- list of child indices, optional. The children whose
+  destination row is typed as a pool.
+- `off-grain-destinations` -- flag, optional. Two allocations off the grain, in
+  the pool window's top half.
+- `heap-pools` -- list, optional, in place of `pool`. A pool row for each
+  element, cut in order from the window: a length, `"one growth"` (the fewest
+  bytes a growth of a heap takes) or `"growth pool"` (what `core_map_grow`
+  grows a row through).
+- `device` -- flag, optional. A device row over the console UART's page.
+- `spare-rows` -- count, optional. Rows of no bytes after the others.
+- `odd-regions` -- flag, optional. A row over no RAM and a window of no shape
+  the hardware grants.
+- `wrapping-region` -- flag, optional. A row whose length runs off the end of a
+  32-bit address space.
+- `empty-region` -- flag, optional. A row of no bytes.
+- `slab-block` -- table, optional. A hand-made slab block after the boot region
+  table. See `[case.slab-block]`.
+- `script-without-slab-gathering` -- flag, optional. Link with a board script
+  that does not gather the slab areas.
+
+What is broken in it:
+
+- `mutate` -- array of `[[case.mutate]]` tables, optional. The edits that make
+  the case a mutant.
+- `native-mutate` -- array of `[[case.native-mutate]]` tables, optional. Edits
+  of the HAL's C and assembly.
+- `mutant-kernel` -- name of a `[[kernel]]` of the file, optional, in place of
+  `mutate`. The case has that kernel's edits, and the cases that name one share
+  its compile.
+- `red-by` -- list of strings, optional. The case must fail, and the reason the
+  judge gives must hold each of these texts. An empty list takes any reason, for
+  a mutant that is red in a way no text can name.
+  The reason quotes the transcript as Python writes a string, so a line break of
+  it is the two characters `\n`.
+- `transcript-mutant` -- string, optional. A damage done to the transcript's
+  fault line, which the checks must then refuse.
+
+How it runs:
+
+- `timeout-s` -- integer from 1 up, optional. Default: the suite's deadline. The
+  emulator's deadline in seconds, which is the harness's end for a run that hung
+  and never an assertion: at least four times the case's slowest boot at twice
+  as many jobs as the host has cores.
+- `boots` -- integer from 1 up, optional. Default: 1. How many times it is
+  booted.
+- `qemu-args` -- list of strings, optional. More of the emulator's arguments.
+- `stdin` -- string, optional. What is typed at the console, a byte at a time.
+- `stdin-at-once` -- flag, optional, with `stdin` or `dialogue`. Type it, or
+  each step, all at once.
+- `dialogue` -- array of `[[case.dialogue]]` tables, optional, in place of
+  `stdin`. What is typed, each step once the console has printed a text.
+- `net` -- table, optional. The network peer of the boot. See `[case.net]`.
+- `net-bus` -- table from profile to count, optional. Default: the profile's.
+  The virtio-mmio bus the network device sits on.
+
+What the run must show:
+
+- `expect-out` -- list. Texts the transcript must hold, each after the one
+  before. See [Expected text](#expected-text). Every case that boots states it;
+  an empty list holds the transcript to none, and the case is held by how the
+  run ends and by its other keys. What the build must refuse
+  (`expect-build-error`) and a check that boots nothing may leave it out.
+- `expect-groups` -- list of lists of strings, optional. Each inner list is
+  matched in order on its own, from the transcript's start: for processes whose
+  order is the scheduler's.
+- `expect-absent` -- list of strings, or one, optional. Texts it must not hold.
+- `expect-regex` -- list of strings, optional. Regular expressions (Python's)
+  that must each match somewhere.
+- `expect-tail` -- string, optional. What it ends with, less trailing blank
+  space.
+- `expect-clean-exit` -- boolean, optional. Default: `true`. Whether the kernel
+  must end the run with status 0 or with another.
+- `expect-status` -- count, optional. That status exactly: an `ExitCode` of
+  `kernel/core/diag.saw`, or the program's own.
+- `expect-peer` -- list of strings, optional, with `net`. The peer's log, line
+  for line.
+- `differ` -- string, optional, with `boots`. The start of the one line of each
+  boot that no two boots may print alike.
+- `differ-peer` -- string, optional, with `boots` and `net`. The same of the
+  peer's log.
+- `strip-kernel-lines` -- flag, optional. Leave the kernel's own `SOS: ` lines
+  out of the transcript before it is matched.
+- `overlapping-matches` -- flag, optional. A text of `expect-out` may begin
+  inside the one before it.
+- `stack-peak` -- flag, optional. The kernel stack's peak must be reported.
+- `expect-stack-peak` -- table from process number to an array of a least and a
+  most, optional. The bytes each process's stack must peak at.
+- `expect-over-margin` -- flag, optional. A process's stack must be over the
+  runner's margin.
+- `startup-frame` -- flag, optional. Hold each process's `_start` to the stack
+  it runs on.
+- `fault-pc-in` -- array of three strings, optional. A child, a function of it
+  and the register of the fault line (`ra` or `caller`) that must hold an
+  address inside it.
+- `suite` -- table, optional. The case is a run of a suite of C tests. See
+  `[case.suite]`.
+
+What the build must show:
+
+- `expect-build-error` -- string, or a list of them that is not empty, optional.
+  The image must be refused, with these in the message; nothing is booted.
+- `expect-error-absent` -- list of strings, optional, with `expect-build-error`.
+  Texts that message must not hold.
+- `expect-builder-says` -- list of strings, optional. Lines the image builder
+  must print.
+- `secrets` -- list of strings, optional. Texts no file of the build may hold
+  but the input's module.
+- `wifi-module` -- string, optional, with `secrets`. The input whose module must
+  hold them.
+- `expect-leak` -- string, optional, with `secrets`. The leak the check of them
+  must find.
+- `process-symbols-absent` -- list of arrays of a process and a text, optional.
+  The process's ELF has no symbol that holds the text.
+- `split-check` -- flag, optional. The case is the check that the POSIX
+  backend's core names nothing of Linux, and boots nothing.
+- `split-fixture` -- string, optional, with `split-check` and `expect-text`. The
+  tree of `posix/tests/split-check/` it must refuse in place of the backend.
+- `split-floor` -- flag, optional, with `split-fixture`. The fixture holds
+  nothing to check, which is refused.
+- `expect-text` -- list of strings, not empty, optional. What the refusal of the
+  fixture must hold, all of them in one finding.
+
+### Expected text
+
+An element of `expect-out` is a string, or a table that stands for several:
+
+- a string is a text found after the one before it. It ends at a line's end
+  only when it ends with `\n`;
+- `{ lines = "..." }` is a text for each line, its line break included, so a
+  long transcript is written as it is read;
+- `{ list = "NAME" }` is the elements of that list;
+- `{ given = "board-areas" }` is the kernel's lines for the slab areas the
+  board's default limits come to, which the runner makes;
+- a table of arrays by profile, with `other` for the profiles it does not name
+  (`{ arm64 = ["SOS: word 4"], other = ["SOS: word 12"] }`), is the array of
+  the profile that runs, and nothing on one it does not name when it has no
+  `other`.
+
+A name in braces is the profile's word for a thing, which `expectations` in the
+runner lists: `{banner}`, `{one}` and the other numbers at the target's word
+width, `{tier}`. `{{` and `}}` are the braces themselves. On an Xtensa board
+`{rom}` is the ROM's first line, `{chip}` the part's name in the banner,
+`{hal}` the prefix of the HAL's own lines and `{irq_line}` the interrupt line
+the harness kernels raise.
+
+### `[[case.mutate]]`
+
+An edit of one file. `old` must match the file once.
+
+- `file` -- string, required. The file, from the package's directory, or a
+  source of the kernel module.
+- `package` -- path, optional. The package that holds the file. The case is
+  built in a copy of the tree with the edit in it.
+- `module` -- string, optional, `"hal"` or `"sosabi"`. The kernel module that
+  holds it. With neither `package` nor `module` the file is the kernel's core.
+- `old` -- string, required but with `whole`. The text the edit takes out.
+- `new` -- string, required but with `whole`. The text it puts there.
+- `whole` -- path, optional, with `package` and in place of `old` and `new`.
+  The file whose text becomes the whole of `file`.
+
+### `[[case.native-mutate]]`
+
+- `file` -- string, required. A source of the HAL's kernel directory.
+- `old` -- string, required. The text the edit takes out, which matches once.
+- `new` -- string, required. The text it puts there.
+
+### `[[kernel]]`
+
+- `name` -- string, required. What a case's `mutant-kernel` names.
+- `mutate` -- array of `[[kernel.mutate]]` tables, required, each as a
+  `[[case.mutate]]`.
+
+### `[[case.dialogue]]`
+
+- `after` -- string, required. The text the console must have printed, past the
+  last step's.
+- `type` -- string, required. What is typed then.
+
+### `[case.net]`
+
+- `script` -- string, required. The peer's script (`tools/netpeer`).
+- `device` -- string, optional. Default: the network device. QEMU's device on
+  the bus; `"none"` leaves it empty.
+- `props` -- string, optional. The device's QEMU properties.
+- `legacy` -- flag, optional. The transport is virtio-mmio's version 1.
+- `stall-ms` -- count, optional. How late the peer answers its first ARP request
+  and its first DNS query.
+- `before-cont` -- list of QMP commands, optional, each an array of its name and
+  its table of arguments. Sent before the guest runs.
+- `on-console` -- array of `[[case.net.on-console]]` tables, optional. What is
+  done once the console has printed a text.
+
+### `[[case.net.on-console]]`
+
+- `text` -- string, required. The text.
+- `qmp` -- QMP command, optional. Sent to QEMU then.
+- `peer` -- string, optional. Written to the peer's standard input then.
+
+### `[case.suite]`
+
+- `list` -- path, required. The shard: the tests, a line each.
+- `expected` -- path, required. The TOML of the tests that fail and why.
+- `only` -- list of strings, optional. Default: every test. The tests typed.
+- `unknown` -- list of strings, optional. Names typed that the shard lacks.
+- `cut` -- list of strings, optional. Tests whose output the runner cuts.
+- `errors` -- table from test to string, optional. Tests the runner must report
+  an error of, and which.
+
+### `[case.slab-block]`
+
+A slab block no builder writes, and the boot region table before it. A number
+marked "or a fact" may be the kernel's own: see `{ fact }`.
+
+- `version` -- count, optional. Default: the version this build writes. The
+  table's version.
+- `table-magic` -- count, optional. Default: the table's. Its magic.
+- `table-flags` -- count, optional. Default: the case's. Its boot flags.
+- `row-count` -- count, optional. Default: the number of rows. The count its
+  header states.
+- `table-bytes` -- count, optional. Default: the whole table and block. Write
+  this many bytes of the table's header and nothing after them.
+- `rows` -- count, or array of `[[case.slab-block.rows]]` tables, optional.
+  Default: 0. The table's rows; a count is that many `ram` rows of no bytes.
+- `quotas` -- table from quota name to count or a fact, optional. Default: the
+  compiled ones. The block's quota defaults.
+- `root-blocks` -- count or a fact, optional. Default: 0. The handle blocks the
+  header gives root's table.
+- `areas` -- array of `[[case.slab-block.areas]]` tables, optional. The slab
+  areas.
+- `count` -- count, optional. Default: the number of areas. The count the
+  block's header states.
+- `magic` -- count, optional. Default: the block's. Its magic.
+- `header-only` -- flag, optional. Write the block's first 8 bytes alone.
+- `tail` -- count, optional. Default: 0. Zero bytes after the last area.
+
+### `[[case.slab-block.rows]]`
+
+- `base` -- count, a fact or a symbol expression (`"_childimg_end - 16"`). The
+  region's first address.
+- `root-offset` -- integer, in place of `base`. The base from where root's
+  region begins.
+- `len` -- count or a fact, required. The region's length.
+- `kind` -- `"ram"`, `"device"`, `"pool"` or a count, optional. Default:
+  `"ram"`.
+- `times` -- integer from 1 up, optional. Default: 1. How many such rows there
+  are.
+
+### `[[case.slab-block.areas]]`
+
+- `kind` -- string, required but with `kind-raw`. The slab's name.
+- `kind-raw` -- count, in place of `kind`. Any number.
+- `slots` -- count or a fact, optional. Default: 1. The slots the area holds.
+- `len` -- count or a fact, in place of `slots`. Its length in bytes.
+- `extra` -- count, optional. Default: 0. Bytes added to the length.
+- `storage` -- count, optional. Default: the length. The bytes that are linked
+  for it.
+- `pad` -- count or a fact, optional. Default: 0. Bytes linked before its base.
+- `skew` -- count, optional. Default: 0. How far its base lies past its aligned
+  start.
+- `place` -- `"bss"` or `"data"`, optional. Default: the kernel's slab region.
+  The section it is linked in, outside that region.
+- `at` -- symbol expression, optional. Its base, with nothing linked. A fact in
+  braces is its number: `"_sos_hand0 - {slabs.free_ranges.unit}"`, `_sos_hand0`
+  being the first area's base.
+- `base` -- count, optional. Its base as a number, with nothing linked.
+- `reserve` -- count or a fact, optional, with `at` or `base`. Bytes of the slab
+  region to link all the same.
+
+### `{ fact }`
+
+A number the kernel decides, which the runner reads out of the compiled kernel:
+`{ fact = "limits.domains", times = 4, add = -12 }`. There is no more arithmetic
+than this: a case that needs a number of another kind needs a fact of its own.
+
+- `fact` -- string, required. `slabs.KIND.floor`, `slabs.KIND.unit`,
+  `quotas.KIND.default`, or a limit: `limits.` and `budget`, `image_rows`,
+  `handles`, `table_blocks`, `domains`, `capacity`, `thread_slab`, `inflight`,
+  `rows_left` (the grant rows an image's own leave), `thread_room` (the slots
+  that bring the thread slab to its last ID) or `pipe_room` (the slots that
+  bring the pipe slab to the last its exchanges allow).
+- `times` -- integer, optional. Default: 1. What the number is multiplied by.
+- `add` -- integer, optional. Default: 0. What is added then.
+- `at-least` -- integer, optional. The least it may come to.
+- `at-most` -- integer, optional. The most it may come to.
+
+### `[[case]] of an Xtensa board`
+
+Keys the cases of `tests/cases/xtensa/` have beside those of `[[case]]`. A
+store is an array of an address and a word, and a table of registers one whose
+keys are addresses.
+
+Which boards have it:
+
+- `boards` -- list of boards, optional. Default: `["esp32s3"]`. The boards the
+  case runs on. A case both S3 boards have is named `NAME_r8` on the
+  `esp32s3-r8`, where a shipping kernel prints the PSRAM's line after its
+  banner. A case the ESP32 has that states no `clock` has the switch's line of
+  that board's default key first.
+- `on` -- table from board to a table of keys, optional. What the case has of
+  its own on a board: keys in place of its other ones, and `without`. Not
+  `red-by`: a case is a mutant on every board it has or on none.
+
+The image's build keys and the machine:
+
+- `clock` -- string, optional. Default: the board's. The image's clock key.
+- `flash-key` -- string, optional. Default: `"rom"`. Its flash key.
+- `console` -- string, optional. Default: `"rom"`. Its console key.
+- `console-stall` -- `true` or `"diag"`, optional. Its stall key.
+- `prof` -- string, optional. Default: `"off"`. Its profile key.
+- `hot` -- string, optional. Default: the board's, or `"none"` for a harness
+  kernel. The groups of the hot path linked in IRAM.
+- `icount` -- flag, optional. The emulator's clock counts instructions.
+- `nic` -- string, optional. `"none"` for a machine with no MAC, or the backend
+  of its NIC.
+- `efuse` -- table of registers, a part's name (`"8M"`, `"16M"`, `"AP_1V8"`), or
+  `"none"`, optional. The words the eFuse reads.
+- `stdin-after` -- string, optional, with `stdin`. The text the console must
+  have printed before anything is typed.
+- `quiet-halt` -- flag, optional. The kernel's halt leaves the emulator running,
+  so the run ends at its deadline.
+- `hangs` -- flag, optional. The run never ends, by its nature: it asserts the
+  transcript up to there, and its deadline is its length.
+- `board-only` -- string, optional. Why the case is built for a part alone
+  (`--emit-flash`) and not booted here.
+- `board-image` -- flag, optional. Boot the image a part is given, which does
+  not end the emulator.
+- `root-link` -- string, optional. The role root's package is linked for in
+  place of root's.
+- `loader-fixture` -- flag, optional. Leave out the build's own checks, for an
+  image the loader must refuse.
+- `pure-modules` -- table from module name to path, optional, with
+  `read-only-probe`. Modules the probe may import.
+
+The PSRAM's and the flash's command layer:
+
+- `psram` -- table, optional. The case runs the PSRAM's bring-up through its
+  harness. See `[case.psram]`.
+- `flash` -- table, optional. The case runs the flash's reads through theirs.
+  See `[case.flash]`.
+- `flash-switch` -- table, optional. The case runs the flash switch through its
+  harness. See `[case.flash-switch]`.
+- `psram-fault` -- flag, optional. The command layer is its fault build, which
+  a `{ fault }` lies through.
+
+What the emulator's trace must show:
+
+- `flash-commands` -- list of strings, optional. The commands the flash
+  decoded, each in hexadecimal.
+- `flash-rom-commands` -- list of strings, optional. The ones of them the ROM
+  sent.
+- `device-writes` -- table of registers, optional. The last store to each.
+- `kernel-writes` -- table of registers, optional. The same, and one that the
+  kernel's own code made.
+- `device-stores` -- table of registers, optional. A word that is among the
+  stores to each.
+- `device-untouched` -- list of addresses, optional. Registers no store may
+  reach.
+- `expect-stores` -- list of stores, optional. Stores the run must make, in this
+  order, others between them.
+- `expect-spi1-stores` -- list of stores, optional. Every store the kernel makes
+  to SPI1.
+- `expect-switch-stores` -- list of stores, optional. Every store the kernel
+  makes to SPI0, the flash's pads and the caches' freeze.
+- `expect-uart-stores` -- list of stores, optional. Every store the kernel makes
+  to UART0 but its FIFO.
+- `expect-uart-drain` -- flag, optional. The divisor is stored only after the
+  transmitter is drained.
+- `expect-counter-span` -- table, optional. A wait the run must make. See
+  `[case.expect-counter-span]`.
+- `expect-number` -- array of tables, optional. Numbers the transcript must
+  hold. See `[[case.expect-number]]`.
+
+What the linked image must show:
+
+- `expect-root-region` -- boolean, optional. Root's region follows its need.
+- `expect-gap` -- flag, optional, with `expect-root-region`. The radio's guard's
+  gap lies after that region.
+- `read-only-probe` -- flag, optional. The kernel's source stores nothing.
+- `sampler-pc-in` -- array of three strings, optional. A child, the function it
+  spins in and the deepest that one calls: the sampler's `pc` lies in them.
+- `symbols-present` -- list of strings, optional. Symbols the kernel has.
+- `symbols-absent` -- list of strings, optional. Texts no symbol of it holds.
+- `iram-hot` -- flag, optional. The hot path's code lies in IRAM.
+
+The runner's checks that boot nothing:
+
+- `iram-mutant` -- string, optional. The slip added to the PSRAM's command
+  layer, or `NONE`, for the check that it lies in IRAM.
+- `clock-mutant` -- string, optional. The slip in the ESP32's PLL switch, or
+  `NONE`, for the same check of it.
+- `link` -- array of two addresses, optional, with `clock-mutant`. Where the
+  switch and its stub are linked.
+- `clock-registers` -- array of a path, a line of the file and the text in its
+  place, or `"none"`, optional. The check of who writes the clock registers, on
+  the tree with that change or as it is.
+- `isa-mutant` -- string, optional, with `isa-checks`. The fixture of one
+  opcode, or `NONE`.
+- `isa-checks` -- array of `[[case.isa-checks]]` tables, not empty, optional,
+  with `isa-mutant`. The checks of the core's instruction set it is put to.
+- `esptool-refusals` -- array of `[[case.esptool-refusals]]` tables, not empty,
+  optional. Changes of the profile the image builder must refuse.
+- `expect-finding` -- string, or `"none"`, optional. What such a check must
+  find.
+- `radio-link` -- `"s3"` or `"r8"`, optional. The check of the radio's link, on
+  that board's image, or one of the checks below.
+- `radio-mutant` -- string, optional, with `radio-link`, `expect-check` and
+  `expect-text`. The slip in the link's inputs.
+- `expect-check` -- string, optional, with `radio-mutant`. The check that must
+  find the slip.
+- `expect-text` -- string, optional, in the place of a `[[case]]`'s list. What
+  that check's finding, or the refusal of the ones below, must hold.
+- `radio-config` -- path, optional, with `radio-link` and `expect-text`. The
+  radio's configuration, which its build must refuse.
+- `radio-stage` -- path, optional, with `radio-link` and `expect-text`. Its
+  stage, likewise.
+- `radio-env` -- table from variable to string, optional, with `radio-link`. The
+  credentials the radio is built with, for the check that nothing leaks one.
+- `radio-efuse` -- flag, optional, with `radio-link`. The check of the radio's
+  eFuse window.
+- `espressif` -- string, optional, with `radio-link`. The check of the fetch of
+  Espressif's files, by its name. One that is a refusal has `expect-text`, which
+  the runner holds it to.
+
+### `[case.expect-counter-span]`
+
+- `after` -- store, required. The wait begins after it.
+- `before` -- store, required. It ends before this one.
+- `counter` -- address, required. The counter the wait loads.
+- `at-least` -- count, required. The counts its loads must span.
+- `step-at-most` -- count, required. The most from one load to the next.
+
+### `[[case.expect-number]]`
+
+- `after` -- string, required. The text the number follows.
+- `past` -- string, optional. A later text it follows, for a number further on.
+- `at-least` -- count, required.
+- `at-most` -- count, required.
+
+### `[case.psram]`
+
+- `fault` -- table, optional. The read that is lied to. See `{ fault }`.
+- `time-which` -- count, optional. The measurements the bring-up makes.
+- `expect` -- table, optional. Words of the description. See `{ expect }`.
+- `expect-at` -- address, optional. Where the description is said to be.
+- `record-at` -- address, optional. Where the record is.
+- `last-step` -- count, optional. The step the bring-up stops after.
+
+### `[case.flash]`
+
+- `misc` -- count, or `"none"`, optional. SPI1's MISC word set up first.
+- `jedec` -- count, optional. The part's ID the description names.
+- `opcode` -- count, optional. The read's command.
+- `address` -- count, optional. The read's address.
+- `sweep` -- count, optional. Ask for every command.
+- `record-at` -- address, optional. Where the record is.
+- `fault` -- table, optional. The read that is lied to. See `{ fault }`.
+
+### `[case.flash-switch]`
+
+- `mode` -- string, required. The flash key.
+- `part` -- boolean, optional. The description is the part's, not the
+  emulator's.
+- `misc` -- count, optional. SPI1's MISC word set up first.
+- `faults` -- array of tables, optional. The reads that are lied to. See
+  `{ fault }`.
+- `expect` -- table, optional. Words of the description. See `{ expect }`.
+- `expect-at` -- address, optional. Where the description is said to be.
+- `record-at` -- address, optional. Where the record is.
+
+### `{ fault }`
+
+- `step` -- count, required. The step whose read is lied to.
+- `value` -- count, required. What it reads.
+- `command` -- count, optional. Default: any. The command of the step, from 1.
+- `addr` -- address, optional. Default: any. The register, or `0xca0000NN` for
+  the byte NN of the flash switch's canary.
+- `count` -- count, optional. How many reads of it.
+
+### `{ expect }`
+
+- `divider` -- count, optional.
+- `sysclk` -- count, optional.
+- `cpu-per` -- count, optional.
+- `core-clk-sel` -- count, optional.
+- `jedec` -- count, optional.
+
+### `[[case.isa-checks]]`
+
+- `of` -- `"kernel"` or `"process"`, required. What the check is of.
+- `board` -- `"esp32"` or `"esp32s3"`, required of a process.
+- `says` -- string, optional. What it must find; without it, it must pass.
+
+### `[[case.esptool-refusals]]`
+
+- `what` -- string, required. The change, for the report.
+- `flash` -- table, required. The change of the profile's `flash`. See
+  `[case.esptool-refusals.flash]`.
+- `says` -- string, required. What the refusal must hold.
+
+### `[case.esptool-refusals.flash]`
+
+- `bytes` -- count, optional. The flash's length.
+- `boot` -- table, optional. The change of its `boot`. See
+  `[case.esptool-refusals.flash.boot]`.
+
+### `[case.esptool-refusals.flash.boot]`
+
+- `at` -- address, optional. Where the loader's image runs from.
+- `ram` -- list of tables of a `base` and a `len`, optional. The RAM the loader
+  may load.
+
+### `[[mutant]]`
+
+A table of a package's `mutants.toml`: one edit that breaks a rule the package's
+code keeps, and the test of the package that must go red under it.
+
+- `name` -- string, required. Used once in the tree; `--mutant NAME` runs it.
+- `why` -- string, required. What the edit breaks, for the report of a mutant no
+  test catches.
+- `test` -- string, required. The test's name.
+- `file` -- string, required. The file, from the package's directory.
+- `old` -- string, required. The text the edit takes out, which matches once.
+- `new` -- string, required. The text it puts there.
+
+### `[[smoke]]`
+
+A table of `tests/cases/smoke.toml`, one for each platform that boots a part of
+its cases.
+
+- `platform` -- string, required: `riscv32-flat`, `esp32s3`, `esp32s3-r8` or
+  `esp32`.
+- `builds` -- array of `[[smoke.builds]]` tables, optional, of an Xtensa board.
+  The gate's cases it builds; the profiles of the gate build them all.
+- `like` -- an Xtensa board, optional. Build what that one does too.
+- `without` -- list of names, optional, with `like`. The cases of it that are
+  not built.
+- `boots` -- array of `[[smoke.boots]]` tables, optional. The cases it boots of
+  those it would only build and link: the gate's, a case of its own that has
+  the name of one, and a `NAME_r8`. A board's other cases all boot, and the
+  `esp32` boots whatever it builds.
+
+### `[[smoke.builds]] and [[smoke.boots]]`
+
+- `why` -- string, required. What the cases are there for.
+- `cases` -- list of names, required.
