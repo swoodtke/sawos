@@ -11,7 +11,10 @@
 //!   - `held`: a `Wait` posted before the child ends is answered by its end;
 //!   - `faults`: a read outside its memory and a bad buffer are read as
 //!     SIGSEGV;
-//!   - `limit`: spawns until `procd` answers EAGAIN, then kills and reaps;
+//!   - `limit`: spawns children that stay until `procd` answers EAGAIN, at
+//!     the share one parent has, then kills and reaps;
+//!   - `share`: for pid 1: a line of `greedy` parents take every process they
+//!     can, and pid 1 still starts the children the last places are kept for;
 //!   - `nospawn`: the process was started without the spawn right;
 //!   - `stalled`: a spawn left half built, and the process parked;
 //!   - `waitcap`: one more `Wait` than a connection holds answers the oldest
@@ -67,7 +70,7 @@
 //!     the kernel ends it for.
 
 import sos.{MapAccess, PipeAreas, PipeHandles, PipeInlet, PipeOutlet, PipeReply, PipeRequest, Pool}
-import procproto.{FLAG_NOSPAWN, FLAG_SETPGROUP, PROCS_MAX, ProcOp, WAITS_HELD_MAX, ProcRequest, TAG_NAMESPACE, TAG_POOL,
+import procproto.{FLAG_NOSPAWN, FLAG_SETPGROUP, PROCS_KEPT, PROCS_MAX, ProcOp, WAITS_HELD_MAX, ProcRequest, TAG_NAMESPACE, TAG_POOL,
                   TAG_PROC, TAG_RECORD, TAG_SIGNALS, WNOHANG, fd_tag, read_record,
                   status_exited, status_signaled}
 import procdkit
@@ -305,30 +308,86 @@ func faults_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
                    "parent: a bad buffer is read as SIGSEGV")
 }
 
+/// How many children one parent may have beside `others` processes: as many
+/// as half of the places those leave, past the ones kept for pid 1's children.
+func share_beside(others: Int) -> Int {
+    (PROCS_MAX - PROCS_KEPT - others + 1) / 2
+}
+
 func limit_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
-    var count = 0
+    // Each child runs until it is killed, so every one counts.
+    var pids = Vector<Int>()
     var stopped = 0
     while stopped == 0 {
-        let (errno, _, _) = start(&ns, &proc, "exit", "0", false)
+        let (errno, pid, _) = start(&ns, &proc, "hang", "", false)
         if errno != 0 {
             stopped = errno
         } else {
-            count = count + 1
+            try! pids.push(pid)
         }
     }
     var line = StringBuilder()
-    try! line.append("parent: spawns end at the process cap with EAGAIN after ")
-    try! line.append(count)
-    procdkit.check(&fd, stopped == procdkit.EAGAIN && count == PROCS_MAX - 2, line.build())
-    var reaped = 0
-    while reaped < count {
-        let a = procdkit.wait(&proc, -1, 0)
-        if a.errno != 0 { break }
-        reaped = reaped + 1
+    try! line.append("parent: spawns end at a parent's share with EAGAIN after ")
+    try! line.append(pids.len())
+    // The others are this process and its driver.
+    procdkit.check(&fd, stopped == procdkit.EAGAIN && pids.len() == share_beside(2), line.build())
+    // One that has ended is no child running, whether it is waited for or not.
+    procdkit.check(&fd, procdkit.kill(&proc, pids[0], SIGKILL) == 0, "parent: one is killed")
+    let first = procdkit.wait(&proc, pids[0], 0)
+    procdkit.check(&fd, first.errno == 0 && first.id == pids[0], "parent: and waited for")
+    let (again, more, _) = start(&ns, &proc, "hang", "", false)
+    procdkit.check(&fd, again == 0, "parent: a spawn after it is answered Ok")
+    pids[0] = more
+    var i = 0
+    var ended = 0
+    while i < pids.len() {
+        if procdkit.kill(&proc, pids[i], SIGKILL) != 0 { break }
+        let a = procdkit.wait(&proc, pids[i], 0)
+        if a.errno == 0 && a.id == pids[i] && a.status == status_signaled(9) { ended = ended + 1 }
+        i = i + 1
     }
-    procdkit.check(&fd, reaped == count, "parent: every child is reaped")
-    let more = start(&ns, &proc, "exit", "0", false)
-    procdkit.check(&fd, more.0 == 0, "parent: a spawn after the reaps is answered Ok")
+    procdkit.check(&fd, ended == pids.len(), "parent: every child is reaped")
+}
+
+/// Children of this one's that stay, until a spawn is refused: how many, and
+/// the errno.
+@inline(never)
+func start_all(ns: &PipeInlet, proc: &PipeInlet) -> (Int, Int) {
+    var argv = Vector<String>()
+    try! argv.push(child_path())
+    try! argv.push("hang")
+    var started = 0
+    while {
+        let (errno, _) = procdkit.spawn(&ns, &proc, &argv, 0, 0, None)
+        if errno != 0 { return (started, errno) }
+        started = started + 1
+    }
+}
+
+/// `share`, which pid 1 runs: a line of parents take every process they can,
+/// one after another, and pid 1 can still start the children the last places
+/// are kept for, and no more.
+@inline(never)
+func share_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
+    let (head, sink, request) = start_held(&ns, &proc, &fd, "greedy", 0)
+    if head == 0 { return }
+    procdkit.answer_line(move request, "child: ready")
+    // Each parent of the line says how many children it has once it is
+    // refused; the last of them has none.
+    procdkit.check(&fd, procdkit.serve_up(&sink!.waiter, "child: took 0", &fd),
+                   "parent: the line has taken all it can")
+    let (started, errno) = start_all(&ns, &proc)
+    var line = StringBuilder()
+    try! line.append("parent: pid 1 has children beside them until the table is full: ")
+    try! line.append(started)
+    procdkit.check(&fd, errno == procdkit.EAGAIN && started == PROCS_KEPT, line.build())
+    procdkit.check(&fd, procdkit.kill(&proc, -1, SIGKILL) == 0, "parent: every other process is killed")
+    var last = 0
+    while last == 0 {
+        last = procdkit.wait(&proc, -1, 0).errno
+    }
+    procdkit.check(&fd, last == procdkit.ECHILD, "parent: and every child waited for")
+    procdkit.check(&fd, spawns_and_reaps(&ns, &proc), "parent: a spawn after them is answered Ok")
 }
 
 /// The members a chain has at least when the machine's process domains are
@@ -898,6 +957,8 @@ func main() unsafe -> Int {
         faults_scenario(&ns, &proc, &fd)
     } else if scenario.equals("limit") {
         limit_scenario(&ns, &proc, &fd)
+    } else if scenario.equals("share") {
+        share_scenario(&ns, &proc, &fd)
     } else if scenario.equals("caps") {
         caps_scenario(&ns, &proc, &fd)
     } else if scenario.equals("slab") {

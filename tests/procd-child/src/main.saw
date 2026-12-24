@@ -29,6 +29,10 @@
 //!     one says the machine's slab is full, says so, and stays until that
 //!     line is answered. A process that stays holds its attachments, and ends
 //!     when the line is abandoned, which is when its parent ends;
+//!   - `greedy`: a parent in a line of them: says it is ready, and once that
+//!     is answered spawns the next `greedy` and then `hang` programs until a
+//!     spawn is refused, says how many children it has, answers the next's
+//!     line, and says the lines the next says until it is ended;
 //!   - `deaf`: lets its signal pipe go, says it is ready, and stays until that
 //!     line is answered;
 //!   - `ceilings`: says whether each of its rights ceilings leaves out what a
@@ -67,6 +71,7 @@ import procproto.{FD_ROOM, FLAG_EXEC, PROCS_MAX, SPAWN_PENDING_MAX, WAITS_HELD_M
                   TAG_NAMESPACE, TAG_PIPED,
                   TAG_POOL, TAG_PROC, TAG_RECORD, TAG_SIGNALS, fd_tag, read_record}
 import procdkit
+import procdkit.{Sink}
 import sosmain
 
 static EXIT_OK: Int = 0
@@ -748,6 +753,77 @@ func mode_filler(set: &var BootSet, fd: &PipeInlet?) -> Int {
     return EXIT_OK
 }
 
+/// A child of this one's in mode `mode`, with `sink` as its fd 1: the errno of
+/// the first step to fail.
+@inline(never)
+func spawn_mode(ns: &PipeInlet, proc: &PipeInlet, mode: String, sink: PipeInlet?) -> Int {
+    var argv = Vector<String>()
+    try! argv.push("/bin/child")
+    try! argv.push(mode)
+    procdkit.spawn(&ns, &proc, &argv, 0, 0, move sink).0
+}
+
+/// Children of a `greedy` program's until a spawn is refused, the next of the
+/// line first, on `sink`: how many, the errno, and the next's line, held. Each
+/// step of the program has a frame of its own, so that none is on the stack
+/// under another's calls.
+@inline(never)
+func greedy_take(ns: &PipeInlet, proc: &PipeInlet, sink: &var Sink) -> (Int, Int, PipeRequest?) {
+    var next: PipeRequest? = None
+    var taken = 0
+    var errno = spawn_mode(&ns, &proc, "greedy", sink.inlet.take())
+    if errno == 0 {
+        next = procdkit.serve_hold(&sink.waiter).1
+    }
+    while errno == 0 {
+        taken = taken + 1
+        errno = spawn_mode(&ns, &proc, "hang", None)
+    }
+    (taken, errno, move next)
+}
+
+@inline(never)
+func greedy_say(fd: &PipeInlet?, taken: Int, errno: Int) {
+    procdkit.check(&fd, errno == procdkit.EAGAIN, "child: the spawns end with EAGAIN")
+    var line = StringBuilder()
+    try! line.append("child: took ")
+    try! line.append(taken)
+    procdkit.say(&fd, line.build())
+}
+
+/// The turn of a `greedy` program: whether it has a child. Its next's line is
+/// answered once it has said how many it has.
+@inline(never)
+func greedy_turn(ns: &PipeInlet, proc: &PipeInlet, sink: &var Sink, fd: &PipeInlet?) -> Bool {
+    let (taken, errno, next) = greedy_take(&ns, &proc, &var sink)
+    greedy_say(&fd, taken, errno)
+    procdkit.answer_line(move next, "child: ready")
+    taken > 0
+}
+
+/// Says the lines of the rest of the line as this program's own, for as long
+/// as there are any.
+@inline(never)
+func greedy_relay(sink: &Sink, fd: &PipeInlet?) {
+    let _ = procdkit.serve_up(&sink.waiter, "", &fd)
+}
+
+/// `greedy`: every process one parent may have, the next parent of the line
+/// the first of them, which has its turn once this one is refused.
+@inline(never)
+func mode_greedy(set: &var BootSet, fd: &PipeInlet?) -> Int {
+    guard let conns = filler_conns(&var set) else { return EXIT_FAILED }
+    let (ns, proc) = move conns
+    var sink = try procdkit.sink_make() catch {
+        procdkit.say(&fd, "FAILED: child: the sink is made")
+        return EXIT_FAILED
+    }
+    procdkit.say(&fd, "child: ready")
+    if not greedy_turn(&ns, &proc, &var sink, &fd) { return stall_park(&var set) }
+    greedy_relay(&sink, &fd)
+    return EXIT_OK
+}
+
 /// Waits for ever on the signal pipe, in a frame of its own so that the
 /// record it takes it from is not on the stack under the calls above.
 @inline(never)
@@ -900,6 +976,9 @@ func main() unsafe -> Int {
     }
     if facts.mode.equals("execdrain") {
         return mode_execdrain(&var set, &fd)
+    }
+    if facts.mode.equals("greedy") {
+        return mode_greedy(&var set, &fd)
     }
     if facts.mode.equals("filler") {
         return mode_filler(&var set, &fd)

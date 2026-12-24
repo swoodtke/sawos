@@ -5027,8 +5027,7 @@ TOYBOX_JOBS_OUT = (
     'jobs: past the wait, in the first file, in the second file\r\n'
     'jobs: two, one\r\n'
     'jobs: four, three\r\n'
-    'jobs: more substitutions than there are processes\r\n'
-    'jobs: the last says 64\r\n'
+    "jobs: a signal to a substitution's ended shell is 1\r\n"
     "jobs: a substitution's status is 6\r\n"
     "jobs: a plain assignment's after it is 0\r\n"
     'jobs: a job that ended during a substitution is 4\r\n'
@@ -27399,6 +27398,32 @@ TEST_CASES = [
         "expect_clean_exit": False,
         "expect_status": EXIT_ROOT_STOPPED,
     },
+    # A loop of more substitutions than `procd` holds processes, by a shell
+    # that waits for none of them until the loop ends: the patch's own wait for
+    # a substitution's shell is edited out, so each is a zombie until then, as
+    # a program that reaps late leaves its children.
+    {
+        "name": "toybox_zombies",
+        "arches": ["arm64"],
+        # As `toybox_script`'s: its boot makes more processes, one at a
+        # time.
+        "timeout_s": 160,
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"arm64": "toybox_shell_arm64.toml"},
+        "mutate": [("package", "posix/toybox", "patched/toys/pending/sh.c",
+                    "        if (!ss) TT.subexit = xwaitpid(pid);\n", "")],
+        "stdin_at_once": True,
+        "dialogue": [
+            {"after": "$ ",
+             "type": "for i in $(seq 1 200); do last=$(echo $i); done; "
+                     "echo the last says $last; exit 3\n"},
+        ],
+        "expect_out": ["{banner}", "the last says 200\r\n",
+                       "root: procd ended status=66304\n"],
+        "expect_absent": ["FAILED"],
+        "expect_clean_exit": False,
+        "expect_status": EXIT_ROOT_STOPPED,
+    },
     # A program the interactive shell spawns has `SIGINT` by default, though
     # the shell ignores it and a spawn keeps an ignored signal ignored.
     # `sigprobe` is no toybox command: toybox sets every signal to default
@@ -28809,16 +28834,26 @@ def _ns_mutants(cases):
              red_by=["missing expected output 'jobs: on the terminal\\r\\n'"],
              mutate=[("package", "posix/toybox", "patched/toys/pending/sh.c",
                       "  if (ff->pp) unredirect(&ff->pp->urd);\n", "")]),
-        # A substitution's shell left a zombie fills `procd`'s table; its
+        # A substitution's shell left a zombie is there to be signaled; its
         # status not taken leaves `$?` 0, and one kept past its own command is
         # the next plain assignment's; and a script's ended job dropped as
         # the shell reaps it leaves `jobs` nothing to list (the line it misses
         # is only the prompt's, before the script) and `wait` no status.
         dict(by["toybox_jobs"], name="toybox_jobs_mutant_reap",
              expect_red=True,
-             red_by=["missing expected output 'jobs: the last says 64\\r\\n'"],
+             red_by=["missing expected output \"jobs: a signal to a "
+                     "substitution's ended shell is 1\\r\\n\""],
              mutate=[("package", "posix/toybox", "patched/toys/pending/sh.c",
                       "        if (!ss) TT.subexit = xwaitpid(pid);\n", "")]),
+        # `procd` counting the zombies as processes, the loop ends early.
+        dict(by["toybox_zombies"], name="toybox_zombies_mutant_counted",
+             expect_red=True,
+             red_by=["missing expected output 'the last says 200\\r\\n'"],
+             mutate=by["toybox_zombies"]["mutate"] + [
+                 ("package", "drivers/procserve", "src/core.saw",
+                  "        self.process_count() + self.retired.len()\n",
+                  "        self.process_count() + self.zombies.len() "
+                  "+ self.retired.len()\n")]),
         dict(by["toybox_jobs"], name="toybox_jobs_mutant_subst_status",
              expect_red=True,
              red_by=["missing expected output "
@@ -30662,7 +30697,8 @@ def _procd_scenarios():
       not take the child's end from the next `Wait`.
     - `procd_faults`: a read outside the memory, and a bad buffer, are SIGSEGV.
     - `procd_nospawn`: a process started without the spawn right gets EPERM.
-    - `procd_limit`: spawns end at `PROCS_MAX` with EAGAIN, zombies counted.
+    - `procd_limit`: one parent's spawns end at its share of the processes
+      with EAGAIN, and a child that has ended is a place of its again.
     - `procd_killed_mid_spawn`: a parent killed with a spawn half built
       leaves no half-built spawn, handle or record.
     - `procd_unmapped`: a parent whose lent piece is unmapped before the
@@ -30769,9 +30805,10 @@ def _procd_scenarios():
             fd + "driver: nospawn ended with status 0"]),
         case("procd_limit", [
             fd + "driver: scenario limit",
-            fd + "parent: spawns end at the process cap with EAGAIN after 62",
+            fd + "parent: spawns end at a parent's share with EAGAIN after 29",
+            fd + "parent: and waited for",
+            fd + "parent: a spawn after it is answered Ok",
             fd + "parent: every child is reaped",
-            fd + "parent: a spawn after the reaps is answered Ok",
             fd + "driver: limit ended with status 0"]),
         case("procd_killed_mid_spawn", [
             fd + "driver: scenario stalled",
@@ -30854,12 +30891,12 @@ def _procd_mutants(cases):
         dict(by["procd_wait"], name="procd_wait_mutant_status", expect_red=True,
              red_by=["Wait answers the child's pid and its exit status"],
              mutate=[("package", "drivers/procserve", "src/core.saw",
-                      "let reply = Reply.waited(self.procs[found].pid, self.procs[found].status)",
-                      "let reply = Reply.waited(self.procs[found].pid, 0)")]),
+                      "let reply = Reply.waited(child.pid as Int, child.status as UInt32)",
+                      "let reply = Reply.waited(child.pid as Int, 0)")]),
         dict(by["procd_zombie"], name="procd_zombie_mutant_reap", expect_red=True,
              red_by=["after the reap the pid is gone"],
              mutate=[("package", "drivers/procserve", "src/core.saw",
-                      "if self.host.answer(w.ticket, &reply) { self.procs[found].live = false }",
+                      "if self.host.answer(w.ticket, &reply) { self.zombies.remove(found) }",
                       "let _ = self.host.answer(w.ticket, &reply)")]),
         dict(by["procd_kill"], name="procd_kill_mutant_sigkill", expect_red=True,
              red_by=["Wait reads the SIGKILL as signal 9"],
@@ -30937,10 +30974,10 @@ def _procd_mutants(cases):
                       "return idx >= 0 && self.procs[idx].may_spawn",
                       "return idx >= 0")]),
         dict(by["procd_limit"], name="procd_limit_mutant_cap", expect_red=True,
-             red_by=["spawns end at the process cap with EAGAIN after 62"],
+             red_by=["spawns end at a parent's share with EAGAIN after 29"],
              mutate=[("package", "drivers/procserve", "src/core.saw",
-                      "if self.procs_counted() >= PROCS_MAX {",
-                      "if self.procs_counted() >= PROCS_MAX + 1 {")]),
+                      "living >= left - PROCS_KEPT {",
+                      "living > left - PROCS_KEPT {")]),
         dict(by["procd_killed_mid_spawn"], name="procd_killed_mid_spawn_mutant_abandon",
              expect_red=True,
              red_by=["SOS procd: ended status=9 spawns=0 handles=0 records=0"],
@@ -31011,6 +31048,68 @@ def _procd_mutants(cases):
 TEST_CASES += _procd_mutants(TEST_CASES)
 
 
+def _procd_share(cases):
+    """`procd_share`: how `procd` shares out the processes it can hold, in an
+    image where the machine has room for more than those. Pid 1
+    (`tests/procd-parent`, run by the client before anything else) starts a
+    `greedy` program (`tests/procd-child`), which spawns the next of its kind
+    and then children that stay until a spawn is refused, says how many it
+    has, and gives the next its turn, until one can have none. Each takes half
+    of what the ones before it left. Pid 1 then starts as many children as
+    the table has places kept for them, and the next is refused.
+
+    - `procd_share_mutant_kept`: the last places are given to anyone, so the
+      line takes them and pid 1 can start nothing.
+    - `procd_share_mutant_cap`: the table takes one process too many.
+    """
+    fd = "SOS procdclient: fd1: "
+    base = dict({c["name"]: c for c in cases}["procd_wait"],
+                name="procd_share",
+                image_file={"arm64": "procd_share_arm64.toml"},
+                mutate=[("package", "tests/procd-client", "src/main.saw",
+                         "    refused(&ns)\n    narrowed(&ns, &proc)\n"
+                         "    no_map(&ns, &proc, &pool)\n"
+                         "    spawned(&ns, &proc)\n    misuse(&ns, &proc)\n"
+                         "    bigblock(&ns, &proc)\n    drive(&ns, &proc)\n",
+                         "    let _ = pool.rights()\n    drive(&ns, &proc)\n"),
+                        ("package", "tests/procd-client", "src/main.saw",
+                         '    try! argv.push("driver")\n',
+                         '    try! argv.push("share")\n')],
+                expect_out=["{banner}"] + [
+                    fd + f"child: took {n}" for n in (29, 15, 7, 4, 2, 1, 0)] + [
+                    fd + "parent: the line has taken all it can",
+                    fd + "parent: pid 1 has children beside them until the "
+                    "table is full: 4",
+                    fd + "parent: every other process is killed",
+                    fd + "parent: and every child waited for",
+                    fd + "parent: a spawn after them is answered Ok",
+                    "root: client ended status=65536"],
+                expect_absent=["FAILED", "stopped"])
+
+    def mutant(suffix, red_by, *edits):
+        return dict(base, name=f"procd_share_mutant_{suffix}", expect_red=True,
+                    red_by=[red_by],
+                    mutate=base["mutate"] + [
+                        ("package", "drivers/procserve", "src/core.saw", *e)
+                        for e in edits])
+
+    return [
+        base,
+        # The line's counts are others under this one, and are not what it is
+        # held to.
+        dict(mutant("kept", "beside them until the table is full: 4",
+                    ("living >= left - PROCS_KEPT {", "living >= left {")),
+             expect_out=[line for line in base["expect_out"]
+                         if "child: took" not in line]),
+        mutant("cap", "beside them until the table is full: 4",
+               ("        if left <= 0 { return false }\n",
+                "        if left < 0 { return false }\n")),
+    ]
+
+
+TEST_CASES += _procd_share(TEST_CASES)
+
+
 def _procd_stops(cases):
     """`procd` stops when a table or its `Attachment` row fills while serving.
     A declared row only raises the kernel's floor, and nobody sets a row
@@ -31051,14 +31150,13 @@ def _procd_stops(cases):
     half-built spawns, each of `FD_ROOM` inlets; and the processes the machine
     has domains for. The terms it cannot drive from a client to their sums:
 
-    - the process count: `PROCS_MAX` counts zombies, but the machine has
-      fewer process domains than that once the image's own processes have
-      theirs, so no chain holds `PROCS_MAX` processes alive and a dead one
-      is a zombie only until its death is read. What `procd` holds per
-      process (its Process handle, its signal inlet, a watch on each) goes
-      when the death is read, so every per-process term is at its worst with
-      the most processes alive, which is the chain; the cap itself is held
-      by `procd_limit`;
+    - the process count: the image's `processes` are fewer than `PROCS_MAX`
+      once its own have theirs, and the last `PROCS_KEPT` places are for the
+      children of pid 1, so no chain holds `PROCS_MAX` processes alive. What
+      `procd` holds per process (its Process handle, its signal inlet, a
+      watch on each) goes when the death is read, so every per-process term
+      is at its worst with the most processes alive, which is the chain; the
+      cap itself is held by `procd_share`;
     - a connection's serving end: `procd` holds one in its table for each
       open connection, the external one and each live process's, so the
       chain's peak counts one for each process it holds alive; the sum's
@@ -31791,6 +31889,9 @@ def _procd_life(cases):
                      ("package", "drivers/procproto", "src/wire.saw",
                       "public static PROCS_MAX: Int = 64\n",
                       "public static PROCS_MAX: Int = 2\n"),
+                     ("package", "drivers/procproto", "src/wire.saw",
+                      "public static PROCS_KEPT: Int = 4\n",
+                      "public static PROCS_KEPT: Int = 0\n"),
                      edit("static CHILD_BANDS: UInt32 = 0x1111_1100\n",
                           "static CHILD_BANDS: UInt32 = 0x3333_3210\n")]),
         dict(by["procd_wait"], name="procd_stop_post",
@@ -37073,10 +37174,41 @@ HOSTED_MUTANTS = [
          why='the table still names the old kernel process after an exec'),
     dict(name='procserve-zombie-orphans-kept', package=os.path.join(DRIVERS_DIR, 'procserve'),
          file='src/core.saw',
-         old='                if self.procs[j].zombie {\n                    self.procs[j].live = false\n',
-         new='                if self.procs[j].zombie {\n                    self.procs[j].parent = 1\n',
+         old='        self.zombies.drop_children(idx)\n',
+         new='',
          test='wait',
-         why='the zombies a dead parent leaves are handed to pid 1, not reaped'),
+         why='the zombies a dead parent leaves are not reaped, and are the '
+             'children of the process that takes its row'),
+    dict(name='procserve-wait-last-ended-first', package=os.path.join(DRIVERS_DIR, 'procserve'),
+         file='src/zombies.saw',
+         old='                if found < 0 || z.pid < self.rows[found].pid { found = i }',
+         new='                found = i',
+         test='wait',
+         why='a wait with several children ended answers another than the first born'),
+    dict(name='procserve-zombie-anyones', package=os.path.join(DRIVERS_DIR, 'procserve'),
+         file='src/zombies.saw',
+         old='            if (z.parent as Int) == parent && which.names(',
+         new='            if which.names(',
+         test='wait',
+         why="a wait answers another parent's child"),
+    dict(name='procserve-zombie-unnamed', package=os.path.join(DRIVERS_DIR, 'procserve'),
+         file='src/core.saw',
+         old='if targets.len() == 0 && not self.zombies.has(&self.which(sender, pid)) {',
+         new='if targets.len() == 0 {',
+         test='wait',
+         why='a signal to a zombie, or to a group of zombies, is ESRCH'),
+    dict(name='procserve-zombie-group-gone', package=os.path.join(DRIVERS_DIR, 'procserve'),
+         file='src/core.saw',
+         old='        return self.zombies.in_group(pgid, sid)\n',
+         new='        return false\n',
+         test='wait',
+         why="a pipeline's group is gone when its first command has ended"),
+    dict(name='procserve-zombie-session-unread', package=os.path.join(DRIVERS_DIR, 'procserve'),
+         file='src/zombies.saw',
+         old=' && (z.sid as Int) == sid {',
+         new=' {',
+         test='wait',
+         why="a zombie's group is joined from another session"),
     dict(name='procserve-orphans-not-reparented', package=os.path.join(DRIVERS_DIR, 'procserve'),
          file='src/core.saw',
          old='                } else {\n                    self.procs[j].parent = 1\n',
@@ -37085,8 +37217,8 @@ HOSTED_MUTANTS = [
          why="a dead parent's running children are not handed to pid 1"),
     dict(name='procserve-sigkill-posted', package=os.path.join(DRIVERS_DIR, 'procserve'),
          file='src/core.saw',
-         old='                if signal == SIGKILL {',
-         new='                if false {',
+         old='            if signal == SIGKILL {',
+         new='            if false {',
          test='signals',
          why='SIGKILL is posted to the signal pipe, not made ProcessOp.Kill'),
     dict(name='procserve-signals-overtake-kept', package=os.path.join(DRIVERS_DIR, 'procserve'),
@@ -37163,8 +37295,8 @@ HOSTED_MUTANTS = [
          why='a fence refused a second time is not watched for again'),
     dict(name='procserve-fence-dropped-with-the-exec', package=os.path.join(DRIVERS_DIR, 'procserve'),
          file='src/core.saw',
-         old='        self.procs[idx].holding = false\n        if self.procs[idx].zombie',
-         new='        self.procs[idx].holding = false\n        self.procs[idx].fence_due = false\n        if self.procs[idx].zombie',
+         old='        self.procs[idx].holding = false\n        if not self.procs[idx].live {',
+         new='        self.procs[idx].holding = false\n        self.procs[idx].fence_due = false\n        if not self.procs[idx].live {',
          test='exec',
          why='an exec evicted with its fence due is never posted it, and its caller waits for ever'),
     dict(name='procserve-fence-to-the-new-image', package=os.path.join(DRIVERS_DIR, 'procserve'),
@@ -37279,22 +37411,70 @@ HOSTED_MUTANTS = [
          why="a closed connection's slot stays named by its process, and the process's later end closes the slot's new connection"),
     dict(name='procserve-procs-cap-unchecked', package=os.path.join(DRIVERS_DIR, 'procserve'),
          file='src/core.saw',
-         old='        if self.procs_counted() >= PROCS_MAX {\n            self.abandon(c)',
-         new='        if false {\n            self.abandon(c)',
+         old='        if left <= 0 { return false }\n',
+         new='',
          test='budget',
-         why='a spawn or exec past PROCS_MAX is made'),
+         why='a child of pid 1 past PROCS_MAX is made'),
+    dict(name='procserve-exec-cap-unchecked', package=os.path.join(DRIVERS_DIR, 'procserve'),
+         file='src/core.saw',
+         old='        if self.spawns[conn].exec { return self.procs_counted() < PROCS_MAX }',
+         new='        if self.spawns[conn].exec { return true }',
+         test='budget',
+         why='an exec past PROCS_MAX is made'),
+    dict(name='procserve-exec-shared-out', package=os.path.join(DRIVERS_DIR, 'procserve'),
+         file='src/core.saw',
+         old='        if self.spawns[conn].exec { return self.procs_counted() < PROCS_MAX }\n',
+         new='',
+         test='shares',
+         why='an exec is refused for the share of a parent that may have no child more'),
     dict(name='procserve-procs-cap-keeps-spawn', package=os.path.join(DRIVERS_DIR, 'procserve'),
          file='src/core.saw',
-         old='        if self.procs_counted() >= PROCS_MAX {\n            self.abandon(c)\n',
-         new='        if self.procs_counted() >= PROCS_MAX {\n',
+         old='        if not self.has_room(c) {\n            self.abandon(c)\n',
+         new='        if not self.has_room(c) {\n',
          test='budget',
          why='a spawn refused at the cap stays half-built and holds its handles and record'),
-    dict(name='procserve-zombie-not-counted', package=os.path.join(DRIVERS_DIR, 'procserve'),
+    dict(name='procserve-zombie-counted', package=os.path.join(DRIVERS_DIR, 'procserve'),
          file='src/core.saw',
-         old='            if self.procs[i].live { n = n + 1 }',
-         new='            if self.procs[i].live && not self.procs[i].zombie { n = n + 1 }',
+         old='        self.process_count() + self.retired.len()\n',
+         new='        self.process_count() + self.zombies.len() + self.retired.len()\n',
          test='budget',
-         why='a zombie stops counting against PROCS_MAX before it is reaped'),
+         why='a zombie counts against PROCS_MAX until it is reaped'),
+    dict(name='procserve-kept-places-anyones', package=os.path.join(DRIVERS_DIR, 'procserve'),
+         file='src/core.saw',
+         old='        if parent > 1 && living >= left - PROCS_KEPT { return false }',
+         new='        if parent > 1 && living >= left { return false }',
+         test='shares',
+         why='the last places of the table are given to anyone'),
+    dict(name='procserve-children-not-shared', package=os.path.join(DRIVERS_DIR, 'procserve'),
+         file='src/core.saw',
+         old='        if parent > 1 && living >= left - PROCS_KEPT { return false }',
+         new='        if parent > 1 && left <= PROCS_KEPT { return false }',
+         test='shares',
+         why='one parent takes every place but the last ones'),
+    dict(name='procserve-pid-one-shared', package=os.path.join(DRIVERS_DIR, 'procserve'),
+         file='src/core.saw',
+         old='        if parent > 1 && living',
+         new='        if living',
+         test='shares',
+         why='the children of pid 1 are held to a share too'),
+    dict(name='procserve-zombies-not-shared', package=os.path.join(DRIVERS_DIR, 'procserve'),
+         file='src/core.saw',
+         old='        share(ZOMBIES_MAX, unclaimed, living + dead, FIRST_CHILD) == Share.Granted\n',
+         new='        unclaimed > 0\n',
+         test='shares',
+         why="one parent that never waits takes every zombie's place"),
+    dict(name='procserve-zombie-share-dead-alone', package=os.path.join(DRIVERS_DIR, 'procserve'),
+         file='src/core.saw',
+         old='        share(ZOMBIES_MAX, unclaimed, living + dead, FIRST_CHILD) == Share.Granted\n',
+         new='        share(ZOMBIES_MAX, unclaimed, dead, FIRST_CHILD) == Share.Granted\n',
+         test='shares',
+         why='a child running needs no place to end in, so a parent passes its share'),
+    dict(name='procserve-zombie-place-not-set-aside', package=os.path.join(DRIVERS_DIR, 'procserve'),
+         file='src/core.saw',
+         old='        let unclaimed = ZOMBIES_MAX - self.zombies.len() - self.process_count()\n',
+         new='        let unclaimed = ZOMBIES_MAX - self.zombies.len()\n',
+         test='shares',
+         why='the places the living will end in are given out'),
     dict(name='procserve-old-image-not-counted', package=os.path.join(DRIVERS_DIR, 'procserve'),
          file='src/core.saw',
          old='        try! self.retired.push(old_kpid)\n',
@@ -37333,14 +37513,14 @@ HOSTED_MUTANTS = [
          why='a held Wait whose claim is let go stays held and is answered'),
     dict(name='procserve-unlanded-status-reaps', package=os.path.join(DRIVERS_DIR, 'procserve'),
          file='src/core.saw',
-         old='            if self.host.answer(w.ticket, &reply) { self.procs[found].live = false }\n',
-         new='            let _ = self.host.answer(w.ticket, &reply)\n            self.procs[found].live = false\n',
+         old='            if self.host.answer(w.ticket, &reply) { self.zombies.remove(found) }\n',
+         new='            let _ = self.host.answer(w.ticket, &reply)\n            self.zombies.remove(found)\n',
          test='unlanded',
          why='a child is reaped though the reply with its status did not land'),
     dict(name='procserve-unlanded-wait-held', package=os.path.join(DRIVERS_DIR, 'procserve'),
          file='src/core.saw',
-         old='            return true\n        }\n        if any &&',
-         new='            return not self.procs[found].live\n        }\n        if any &&',
+         old='{ self.zombies.remove(found) }\n            return true\n',
+         new='{ self.zombies.remove(found) }\n            return self.zombies.find(child.pid as Int) < 0\n',
          test='unlanded',
          why='a Wait whose reply did not land is held again'),
     dict(name='procserve-spawn-right-unchecked', package=os.path.join(DRIVERS_DIR, 'procserve'),

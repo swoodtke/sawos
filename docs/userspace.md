@@ -146,6 +146,14 @@ Its build input `firstprograms` names programs it starts by itself. The first of
 them is pid 1. Each gets the terminal, `/dev/console`, as fds 0, 1 and 2 when
 the image has one, and when pid 1 ends `procd` ends with its status.
 
+It holds a fixed number of processes (`PROCS_MAX` in `procproto`), and a spawn
+it has no room for is `EAGAIN`. One program cannot take them all: a parent may
+have another child while it has fewer running than there are places left, and the
+last few places are for the children of pid 1, so a shell at the prompt can
+still start a command. A child that has ended and is not yet waited for is no
+longer one of them. It is kept in a table of its own (`ZOMBIES_MAX`), shared out
+by the rule that shares a file server's tables.
+
 ### The network
 
 The driver owns the device and moves frames through a ring it shares with

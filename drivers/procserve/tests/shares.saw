@@ -1,0 +1,227 @@
+// How procd shares out what it can hold: the processes, of which the last
+// PROCS_KEPT are for the children of pid 1, and the places a child that has
+// ended keeps until it is waited for.
+
+import procproto.{Errno, FLAG_EXEC, PROCS_KEPT, PROCS_MAX, ProcRequest, Reply, ZOMBIES_MAX,
+                  status_exited}
+import procserve.bench.{Plan, Rig}
+import procserve.core.{Served}
+import procserve.death.{DeathRecord}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+/// Spawns children of `parent` until one is refused, which is `EAGAIN` and
+/// changes nothing: how many there are, each running.
+func take_all(r: &var Rig, parent: Int) -> Int {
+    let c = r.conn_of(parent)
+    let plan = Plan.with_fds(2)
+    var taken = 0
+    while {
+        let made = r.core.host.made.len()
+        let events = r.core.host.events.len()
+        let counted = r.core.procs_counted()
+        let s = r.spawn(c, &plan, 0)
+        if r.is_ok(&s) {
+            taken = taken + 1
+            continue
+        }
+        check(r.errno(&s) == Errno.EAGAIN, "a spawn past the share is EAGAIN")
+        check(r.core.host.made.len() == made && r.core.host.events.len() == events,
+              "the host was asked for nothing")
+        check(r.core.host.handles_held() == 0 && r.core.host.charged == 0
+              && r.core.host.records_held() == 0, "nothing it carried is held")
+        check(r.core.spawns_pending() == 0 && r.core.procs_counted() == counted,
+              "and nothing of it is left")
+        break
+    }
+    taken
+}
+
+/// Pid 1 and a line of parents, each a child of the one before it, that take
+/// all they can one after another until one can have no child: the last of
+/// them, and how many children each has in `taken`.
+func fill_by_a_line(r: &var Rig, taken: &var Vector<Int>) -> Int {
+    let a = r.boot()
+    var parent = r.child_of(a)
+    while {
+        let first = r.core.next_pid
+        let n = take_all(&var r, parent)
+        try! taken.push(n)
+        if n == 0 { return parent }
+        parent = first
+    }
+}
+
+func parents_one_after_another_leave_places_for_pid_one() {
+    var r = Rig.new()
+    var taken = Vector<Int>()
+    let last = fill_by_a_line(&var r, &var taken)
+    let want = [29, 15, 7, 4, 2, 1, 0]
+    check(taken.len() == want.len(), "seven parents")
+    var i = 0
+    while i < want.len() {
+        check(taken[i] == want[i], "parent {i} has {taken[i]} children")
+        i = i + 1
+    }
+    check(r.core.procs_counted() == PROCS_MAX - PROCS_KEPT, "the last places are free")
+    // A refusal gives no pid: the next child has the next one.
+    let next = r.core.next_pid
+    check(next == PROCS_MAX - PROCS_KEPT + 1, "every pid given is a process's")
+    let ca = r.conn_of(1)
+    i = 0
+    while i < PROCS_KEPT {
+        check(r.spawn_pid(ca, &Plan.minimal()) == next + i, "a child of pid 1 starts")
+        i = i + 1
+    }
+    let s = r.spawn(ca, &Plan.minimal(), 0)
+    check(r.errno(&s) == Errno.EAGAIN, "until the table is full")
+    // A place that comes free among the last ones is not the line's.
+    r.exit(next, 0)
+    check(take_all(&var r, last) == 0, "the line gets none of them")
+    check(r.spawn_pid(ca, &Plan.minimal()) == next + PROCS_KEPT, "and pid 1 does")
+}
+
+func a_child_that_ends_is_a_place_of_its_parents_again() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let first = r.core.next_pid
+    let n = take_all(&var r, b)
+    r.exit(first, 0)
+    check(take_all(&var r, b) == 1, "one ended, unreaped, and one more")
+    check(r.core.living_children(b) == n && r.core.zombie_count() == 1, "as many living")
+    let c = r.conn_of(b)
+    let w = r.call(c, ProcRequest.Wait(first, 0))
+    check(r.reply(&w) == Reply.waited(first, status_exited(0)), "the first is waited for")
+    check(take_all(&var r, b) == 0, "which makes no room among the living")
+}
+
+func an_orphan_is_pid_ones_and_no_longer_its_parents() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let n = take_all(&var r, b)
+    r.exit(b, 0)
+    check(r.core.living_children(1) == n, "they are pid 1's")
+    // Pid 1 is held to the table, whatever it holds.
+    check(take_all(&var r, 1) == PROCS_MAX - 1 - n, "which goes on to the last place")
+}
+
+func a_connection_no_process_owns_is_held_as_pid_one_is() {
+    var r = Rig.new()
+    var taken = Vector<Int>()
+    let _ = fill_by_a_line(&var r, &var taken)
+    let outside = r.external()
+    var i = 0
+    while i < PROCS_KEPT {
+        let pid = r.spawn_pid(outside, &Plan.minimal())
+        check(r.core.process(pid)!.parent == 1, "a child of pid 1")
+        i = i + 1
+    }
+    let s = r.spawn(outside, &Plan.minimal(), 0)
+    check(r.errno(&s) == Errno.EAGAIN, "held to the table")
+}
+
+func an_exec_is_held_to_the_table_alone() {
+    var r = Rig.new()
+    var taken = Vector<Int>()
+    let last = fill_by_a_line(&var r, &var taken)
+    let old_kpid = r.kpid_of(last)
+    let c = r.conn_of(last)
+    let s = r.spawn(c, &Plan.minimal(), FLAG_EXEC)
+    check(s == Served.Silent, "a process that may have no child execs")
+    check(r.core.procs_counted() == PROCS_MAX - PROCS_KEPT + 1, "its old image has a place")
+    r.core.died(old_kpid, &DeathRecord.killed(9))
+    check(r.core.procs_counted() == PROCS_MAX - PROCS_KEPT, "until its death is read")
+}
+
+func room_is_told_before_the_request_is_served() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let first = r.core.next_pid
+    let _ = take_all(&var r, b)
+    let c = r.conn_of(b)
+    check(r.core.has_room(c), "a connection with no spawn half built")
+    let begun = r.begin(c, &Plan.minimal(), 0)
+    check(r.is_ok(&begun), "a spawn begun")
+    check(not r.core.has_room(c), "finds no room")
+    // What a host does that is told so: it reads the deaths there are.
+    r.exit(first, 0)
+    check(r.core.has_room(c), "a death read makes it")
+    let go = r.go(c, 0)
+    check(r.is_ok(&go), "and the spawn goes")
+}
+
+/// Spawns and ends children of `parent`, which waits for none, until a spawn
+/// is refused: how many.
+func litter(r: &var Rig, parent: Int) -> Int {
+    let c = r.conn_of(parent)
+    let plan = Plan.minimal()
+    var left = 0
+    while {
+        let next = r.core.next_pid
+        let s = r.spawn(c, &plan, 0)
+        if not r.is_ok(&s) {
+            check(r.errno(&s) == Errno.EAGAIN, "a spawn past the share is EAGAIN")
+            check(r.core.host.records_held() == 0 && r.core.spawns_pending() == 0
+                  && r.core.next_pid == next, "and nothing of it is left")
+            break
+        }
+        r.exit(next, UInt32.from(truncating: next & 0xFF))
+        left = left + 1
+        check(r.core.zombie_count() + r.core.process_count() <= ZOMBIES_MAX,
+              "every process has a place to end in")
+    }
+    left
+}
+
+func the_zombies_are_shared_out() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let c = r.child_of(a)
+    let d = r.child_of(a)
+    let first = r.core.next_pid
+    // The four living have a place each, so of what is left one parent takes
+    // while it has fewer than remain past the half that is kept.
+    let shared = ZOMBIES_MAX / 2 - 4
+    let one = litter(&var r, b)
+    check(one == shared / 2, "one parent leaves {one}")
+    // A child running and one ended are the same to the share.
+    let cb = r.conn_of(b)
+    let w = r.call(cb, ProcRequest.Wait(-1, 0))
+    check(r.reply(&w) == Reply.waited(first, status_exited(first as UInt32)),
+          "the first born is waited for")
+    let running = r.child_of(b)
+    let over = r.spawn(cb, &Plan.minimal(), 0)
+    check(r.errno(&over) == Errno.EAGAIN, "one waited for is room for one")
+    r.exit(running, 0)
+    let still = r.spawn(cb, &Plan.minimal(), 0)
+    check(r.errno(&still) == Errno.EAGAIN, "and its end makes none")
+    let two = litter(&var r, c)
+    check(two == (shared - one) / 2, "the next {two}")
+    check(r.core.zombie_count() == one + two, "every one of them is kept")
+    // One that has none has its first, whatever the others hold.
+    let e = r.child_of(d)
+    r.exit(e, 0)
+    check(r.core.zombie(e) != None, "and it ends")
+    // The end of a parent reaps what it left, and the next takes its share.
+    r.exit(b, 0)
+    check(r.core.zombie_count() == two + 2, "b's are gone, and b is pid 1's")
+}
+
+func main() {
+    parents_one_after_another_leave_places_for_pid_one()
+    a_child_that_ends_is_a_place_of_its_parents_again()
+    an_orphan_is_pid_ones_and_no_longer_its_parents()
+    a_connection_no_process_owns_is_held_as_pid_one_is()
+    an_exec_is_held_to_the_table_alone()
+    room_is_told_before_the_request_is_served()
+    the_zombies_are_shared_out()
+}

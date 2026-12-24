@@ -1,6 +1,6 @@
-// procd's budget: at most PROCS_MAX processes, a zombie counting until it is
-// reaped and an exec's old image until its death is read, and at most
-// WAITS_HELD_MAX held waits on a connection.
+// procd's budget: at most PROCS_MAX processes, each counting until its death is
+// read, an exec's old image among them, and at most WAITS_HELD_MAX held waits
+// on a connection. `shares` holds how the processes are shared out.
 
 import procproto.{Errno, FLAG_EXEC, PROCS_MAX, ProcRequest, Reply, WAITS_HELD_MAX, status_exited}
 import procserve.bench.{Plan, Rig}
@@ -59,18 +59,21 @@ func a_spawn_past_the_cap_is_eagain_before_the_host_is_asked() {
     check(r.spawn_pid(ca, &Plan.minimal()) == PROCS_MAX + 1, "the pid after the last given")
 }
 
-func a_zombie_counts_until_it_is_reaped() {
+func a_zombie_is_not_a_process() {
     var r = Rig.new()
     let a = fill(&var r, 0)
     let ca = r.conn_of(a)
     r.exit(5, 3)
-    check(r.core.process(5)!.zombie, "a zombie")
-    let s = r.spawn(ca, &Plan.minimal(), 0)
-    check(r.errno(&s) == Errno.EAGAIN, "a zombie still counts")
-    let w = r.call(ca, ProcRequest.Wait(5, 0))
-    check(r.reply(&w) == Reply.waited(5, status_exited(3)), "reaped")
+    check(r.core.zombie(5) != None, "a zombie")
+    check(r.core.procs_counted() == PROCS_MAX - 1, "which counts no more")
     let pid = r.spawn_pid(ca, &Plan.minimal())
-    check(pid == PROCS_MAX + 1, "and the room is given back")
+    check(pid == PROCS_MAX + 1, "its place is another's before it is reaped")
+    let s = r.spawn(ca, &Plan.minimal(), 0)
+    check(r.errno(&s) == Errno.EAGAIN, "and no more than its place")
+    let w = r.call(ca, ProcRequest.Wait(5, 0))
+    check(r.reply(&w) == Reply.waited(5, status_exited(3)), "its status is kept for its parent")
+    let more = r.spawn(ca, &Plan.minimal(), 0)
+    check(r.errno(&more) == Errno.EAGAIN, "and the reap makes no room")
     clean(&r, "zombie")
 }
 
@@ -220,7 +223,7 @@ func a_dropped_wait_makes_room_under_the_cap() {
 
 func main() {
     a_spawn_past_the_cap_is_eagain_before_the_host_is_asked()
-    a_zombie_counts_until_it_is_reaped()
+    a_zombie_is_not_a_process()
     an_exec_past_the_cap_is_eagain_and_leaves_the_caller()
     an_execs_old_image_counts_until_its_death_is_read()
     a_process_whose_start_failed_counts_until_its_death_is_read()

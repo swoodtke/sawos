@@ -30,11 +30,11 @@ test "$(cat /tmp/first)" = "in the first file" || exit 1
 echo one > /tmp/first & wait; echo "jobs: two, $(cat /tmp/first)"
 echo three > /tmp/first | cat; echo "jobs: four, $(cat /tmp/first)"
 
-# Each shell of a substitution is reaped as it ends: more of them than
-# `procd` has room for beside this one.
-echo "jobs: more substitutions than there are processes"
-for i in $(seq 1 64); do last=$(echo $i); done
-echo "jobs: the last says $last"
+# The shell of a substitution is reaped as it ends: its pid, the parent's of a
+# command it ran, is no process's after it.
+sub=$(sh -c 'echo $PPID')
+kill -0 $sub 2> /dev/null
+echo "jobs: a signal to a substitution's ended shell is $?"
 last=$(exit 6)
 echo "jobs: a substitution's status is $?"
 last=$(exit 6); last=1; echo "jobs: a plain assignment's after it is $?"

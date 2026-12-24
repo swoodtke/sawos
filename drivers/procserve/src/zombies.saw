@@ -1,0 +1,157 @@
+//! The children that have ended and that nobody has waited for yet.
+//!
+//! A process that ends leaves its row of the process table to the next one and
+//! keeps a place here until its parent's `Wait` reads its status. A place
+//! holds what can still be asked of it: its pid, its group and session, its
+//! parent and its status.
+//!
+//! Every zombie has a living parent, since those of a parent that ends are
+//! reaped with it (`drop_children`). So a zombie names its parent by the
+//! parent's row in the process table, which is the parent's for as long as it
+//! lives, an exec included.
+//!
+//! The table's memory is taken whole when it is made, so an end always finds
+//! room for its status: `Procd` lets no more children start than there are
+//! places for them to end in.
+
+import procproto.{ZOMBIES_MAX}
+
+/// A child that has ended.
+public struct Zombie {
+    pid: Int32,
+    pgid: Int32,
+    sid: Int32,
+    /// Its parent's row in the process table.
+    parent: UInt16,
+    /// Its status word, which has no bit past the sixteenth.
+    status: UInt16,
+}
+
+static_assert(sizeof<Zombie>() == 16, "a zombie is four words")
+
+/// Which processes a `Wait` or a `Kill` names.
+public enum Which {
+    case Any,
+    case One(pid: Int),
+    case Group(pgid: Int),
+}
+
+extension Which {
+    /// Whether it names the process `pid` of group `pgid`.
+    public func names(&self, pid: Int, pgid: Int) -> Bool {
+        match self {
+            case Any -> true,
+            case One(p) -> p == pid,
+            case Group(g) -> g == pgid,
+        }
+    }
+}
+
+/// The table.
+public struct Zombies {
+    private rows: Vector<Zombie>,
+}
+
+extension Zombies: NoCopy {}
+
+extension Zombies {
+    /// An empty table, with the memory of `ZOMBIES_MAX` places.
+    public static func empty() -> Zombies {
+        Zombies(rows: try! Vector<Zombie>(capacity: ZOMBIES_MAX))
+    }
+
+    /// How many there are.
+    public func len(&self) -> Int {
+        self.rows.len()
+    }
+
+    /// Adds the child `pid`, ended with `status`, of the parent in row
+    /// `parent`.
+    public func add(&var self, pid: Int, pgid: Int, sid: Int, parent: Int, status: UInt32) {
+        try! self.rows.push(Zombie(pid: pid as Int32, pgid: pgid as Int32, sid: sid as Int32,
+                                   parent: parent as UInt16, status: status as UInt16))
+    }
+
+    /// The zombie at `at`.
+    public func at(&self, at: Int) -> Zombie {
+        self.rows[at]
+    }
+
+    /// Takes the one at `at` out. The last one takes its place.
+    public func remove(&var self, at: Int) {
+        self.rows.swap(at, self.rows.len() - 1)
+        let _ = self.rows.pop()
+    }
+
+    /// Where the zombie `pid` is, or -1.
+    public func find(&self, pid: Int) -> Int {
+        var i = 0
+        while i < self.rows.len() {
+            if (self.rows[i].pid as Int) == pid { return i }
+            i = i + 1
+        }
+        return -1
+    }
+
+    /// Where the first born of the zombies `which` names is, among the
+    /// children of the parent in row `parent`; -1 when it names none. Pids are
+    /// given in order, so the first born has the lowest.
+    public func first_born(&self, parent: Int, which: &Which) -> Int {
+        var found = -1
+        var i = 0
+        while i < self.rows.len() {
+            let z = self.rows[i]
+            if (z.parent as Int) == parent && which.names(z.pid as Int, z.pgid as Int) {
+                if found < 0 || z.pid < self.rows[found].pid { found = i }
+            }
+            i = i + 1
+        }
+        return found
+    }
+
+    /// How many are children of the parent in row `parent`.
+    public func count_of(&self, parent: Int) -> Int {
+        var n = 0
+        var i = 0
+        while i < self.rows.len() {
+            if (self.rows[i].parent as Int) == parent { n = n + 1 }
+            i = i + 1
+        }
+        return n
+    }
+
+    /// Whether `which` names any of them, whoever its parent is.
+    public func has(&self, which: &Which) -> Bool {
+        var i = 0
+        while i < self.rows.len() {
+            if which.names(self.rows[i].pid as Int, self.rows[i].pgid as Int) { return true }
+            i = i + 1
+        }
+        return false
+    }
+
+    /// Whether one of them is in group `pgid` of session `sid`: a group lasts
+    /// until the last process in it is waited for.
+    public func in_group(&self, pgid: Int, sid: Int) -> Bool {
+        var i = 0
+        while i < self.rows.len() {
+            let z = self.rows[i]
+            if (z.pgid as Int) == pgid && (z.sid as Int) == sid { return true }
+            i = i + 1
+        }
+        return false
+    }
+
+    /// Reaps every child of the parent in row `parent`, which has ended:
+    /// nobody is left to wait for them.
+    public func drop_children(&var self, parent: Int) {
+        var i = 0
+        while i < self.rows.len() {
+            if (self.rows[i].parent as Int) == parent {
+                self.remove(i)
+            } else {
+                i = i + 1
+            }
+        }
+    }
+}

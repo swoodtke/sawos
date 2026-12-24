@@ -1,7 +1,7 @@
 // Wait: matching by pid, group and any, zombies, held waits and their
 // answers, WNOHANG, orphans re-parented to pid 1, and pid 1's end.
 
-import procproto.{Errno, ProcRequest, Reply, WNOHANG, status_exited,
+import procproto.{Errno, FLAG_SETPGROUP, ProcRequest, Reply, WNOHANG, status_exited,
                   status_signaled}
 import procserve.bench.{Plan, Rig}
 import procserve.core.{Served}
@@ -50,13 +50,13 @@ func a_zombie_is_waited_for_once() {
     let live = wait_as(&var r, a, b, WNOHANG)
     check(r.reply(&live) == Reply.waited(0, 0), "WNOHANG with a child still running answers 0")
     r.exit(b, 5)
-    check(r.core.process(b)!.zombie, "a zombie")
+    check(r.core.zombie(b) != None, "a zombie")
     let w = wait_as(&var r, a, b, 0)
     check(r.reply(&w) == Reply.waited(b, status_exited(5)), "its pid and status")
-    check(r.core.process(b) == None, "it is reaped")
+    check(r.core.zombie(b) == None, "it is reaped")
     let again = wait_as(&var r, a, b, 0)
     check(r.errno(&again) == Errno.ECHILD, "waited for once")
-    check(r.core.process_count() == 1, "gone from the table")
+    check(r.core.process_count() == 1 && r.core.zombie_count() == 0, "gone from the tables")
 }
 
 func a_held_wait_is_answered_at_the_childs_death() {
@@ -73,7 +73,7 @@ func a_held_wait_is_answered_at_the_childs_death() {
     check(answers.len() == 1, "one answer")
     check(answers[0].ticket == ticket && answers[0].reply == Reply.waited(b, status_exited(2)), "to that ticket")
     check(r.core.waits_held(r.conn_of(a)) == 0, "none held")
-    check(r.core.process(b) == None, "and the child is reaped")
+    check(r.core.zombie(b) == None, "and the child is reaped")
 }
 
 func wait_matches_by_pid_group_and_any() {
@@ -127,6 +127,88 @@ func held_waits_are_answered_in_order_and_a_reaped_child_is_echild() {
     check(answers[1].ticket == t2 && answers[1].reply == Reply.refused(Errno.ECHILD), "the second has no child left")
 }
 
+func the_first_born_is_waited_for_first() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let c = r.child_of(a)
+    let d = r.child_of(a)
+    let e = r.child_of(a)
+    // They end in another order than they were born in, one is reaped from
+    // among them, and the pid of a later child is higher than all of theirs.
+    r.exit(e, 4)
+    r.exit(c, 2)
+    r.exit(b, 1)
+    r.exit(d, 3)
+    let middle = wait_as(&var r, a, c, 0)
+    check(r.reply(&middle) == Reply.waited(c, status_exited(2)), "c, by its pid")
+    let late = r.child_of(a)
+    r.exit(late, 5)
+    let first = wait_as(&var r, a, -1, 0)
+    check(r.reply(&first) == Reply.waited(b, status_exited(1)), "b")
+    let second = wait_as(&var r, a, 0, 0)
+    check(r.reply(&second) == Reply.waited(d, status_exited(3)), "d, by the group")
+    let third = wait_as(&var r, a, -1, 0)
+    check(r.reply(&third) == Reply.waited(e, status_exited(4)), "e")
+    let last = wait_as(&var r, a, -1, 0)
+    check(r.reply(&last) == Reply.waited(late, status_exited(5)), "and the last born last")
+}
+
+func a_zombie_is_its_own_parents_alone() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let c = r.child_of(b)
+    r.exit(c, 1)
+    let not_a = wait_as(&var r, a, c, 0)
+    check(r.errno(&not_a) == Errno.ECHILD, "not its grandparent's")
+    // The row a dead parent leaves is another's: its zombies are not.
+    let d = r.child_of(b)
+    r.exit(d, 2)
+    r.exit(b, 0)
+    let e = r.child_of(a)
+    let none = wait_as(&var r, e, -1, 0)
+    check(r.errno(&none) == Errno.ECHILD, "nor those of the process whose row it has")
+}
+
+func a_zombie_is_there_to_be_named() {
+    var r = Rig.new()
+    let a = r.boot()
+    let ca = r.conn_of(a)
+    var plan = Plan.minimal()
+    // b leads a group and ends at once, as the first command of a pipeline
+    // may before the shell starts the second.
+    let s = r.spawn(ca, &plan, FLAG_SETPGROUP)
+    let b = r.reply(&s).id
+    r.exit(b, 0)
+    let there = r.call(ca, ProcRequest.Kill(b, 0))
+    check(r.is_ok(&there), "a signal to it finds it")
+    let killed = r.call(ca, ProcRequest.Kill(-b, 9))
+    check(r.is_ok(&killed), "and so does one to its group")
+    let group = r.call(ca, ProcRequest.GetPgid(b))
+    check(r.reply(&group).id == b, "its group is told")
+    let moved = r.call(ca, ProcRequest.SetPgid(b, 0))
+    check(r.errno(&moved) == Errno.ESRCH, "and not changed")
+    plan.pgroup = b
+    let joined = r.spawn(ca, &plan, FLAG_SETPGROUP)
+    check(r.is_ok(&joined), "a group with only a zombie in it is joined")
+    let c = r.reply(&joined).id
+    check(r.core.process(c)!.pgid == b, "by the next command")
+    // The same number in another session is no group of this one's.
+    let own = r.child_of(a)
+    let own_conn = r.conn_of(own)
+    let away = r.call(own_conn, ProcRequest.SetSid)
+    check(r.is_ok(&away), "a session of its own")
+    r.exit(own, 0)
+    plan.pgroup = own
+    let out = r.spawn(ca, &plan, FLAG_SETPGROUP)
+    check(r.errno(&out) == Errno.EPERM, "a zombie's group of another session is not joined")
+    let w = r.call(ca, ProcRequest.Wait(b, 0))
+    check(r.reply(&w).id == b, "waited for")
+    let gone = r.call(ca, ProcRequest.Kill(b, 0))
+    check(r.errno(&gone) == Errno.ESRCH, "and gone")
+}
+
 func options_are_checked() {
     var r = Rig.new()
     let a = r.boot()
@@ -144,17 +226,17 @@ func a_dying_parent_hands_its_children_to_pid_one_and_procd_reaps_the_zombies() 
     let c = r.child_of(b)
     let d = r.child_of(b)
     r.exit(d, 1)
-    check(r.core.process(d)!.zombie, "d is a zombie of b's")
+    check(r.core.zombie(d) != None, "d is a zombie of b's")
     r.exit(b, 0)
     check(r.core.process(c)!.parent == 1, "c is re-parented to pid 1")
-    check(r.core.process(d) == None, "d, a zombie no one can wait for, is reaped by procd")
-    check(r.core.process(b)!.zombie && r.core.process(b)!.parent == 1, "b is pid 1's zombie")
+    check(r.core.zombie(d) == None, "d, a zombie no one can wait for, is reaped by procd")
+    check(r.core.zombie(b) != None, "b is a zombie")
     r.exit(c, 9)
     let w1 = wait_as(&var r, a, -1, 0)
     check(r.reply(&w1) == Reply.waited(b, status_exited(0)), "pid 1 waits for b")
     let w2 = wait_as(&var r, a, -1, 0)
     check(r.reply(&w2) == Reply.waited(c, status_exited(9)), "and for the orphan c")
-    check(r.core.process_count() == 1, "only pid 1 is left")
+    check(r.core.process_count() == 1 && r.core.zombie_count() == 0, "only pid 1 is left")
 }
 
 func an_orphan_that_dies_later_signals_pid_one() {
@@ -186,7 +268,8 @@ func pid_one_ending_ends_procd_with_its_status() {
     check(r.core.ended() == None, "running")
     r.exit(a, 3)
     check(r.core.ended() == status_exited(3), "pid 1's status")
-    check(r.core.process(a) == None, "no one waits for pid 1: it is reaped")
+    check(r.core.process(a) == None && r.core.zombie(a) == None,
+          "no one waits for pid 1: it is reaped")
     check(r.core.process(b)!.parent == 0, "its children have no parent")
 }
 
@@ -220,6 +303,9 @@ func main() {
     a_held_wait_is_answered_at_the_childs_death()
     wait_matches_by_pid_group_and_any()
     held_waits_are_answered_in_order_and_a_reaped_child_is_echild()
+    the_first_born_is_waited_for_first()
+    a_zombie_is_its_own_parents_alone()
+    a_zombie_is_there_to_be_named()
     options_are_checked()
     a_dying_parent_hands_its_children_to_pid_one_and_procd_reaps_the_zombies()
     an_orphan_that_dies_later_signals_pid_one()

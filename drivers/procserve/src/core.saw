@@ -73,12 +73,34 @@
 //! # The budget
 //!
 //! The table answers for at most `PROCS_MAX` processes: each from its create
-//! until it is reaped, a zombie included, and an ended image (an exec's old
-//! one) until `died` reports its death. A `SpawnGo` that finds that many is
-//! `EAGAIN`, the spawn released and the host asked for nothing. A connection
-//! holds at most `WAITS_HELD_MAX` waits: one more answers the oldest `EINTR`
-//! and is held in its place, and `claim_let_go` drops a held wait whose client
-//! no longer waits on it, answering nothing.
+//! until `died` reports its death, and an ended image (an exec's old one)
+//! until its own is reported. A zombie is not one of them: it is in a table of
+//! `ZOMBIES_MAX` places (`zombies`) until it is waited for.
+//!
+//! A `SpawnGo` that finds no room for the child is `EAGAIN`, the spawn
+//! released, no pid given and the host asked for nothing. There is room
+//! (`has_room`) when:
+//!
+//!   - the table has a place left;
+//!   - for a parent other than pid 1, it has fewer children living than there
+//!     are places left beside the last `PROCS_KEPT`. So one parent alone stops
+//!     at half of what it finds, the next at half of what that left, and
+//!     however many take all they can, `PROCS_KEPT` places are left for the
+//!     children of pid 1, the shell at the prompt; and
+//!   - the parent's share of the zombies' table (`share`) has a place for the
+//!     child to end in. Every living process has one set aside, so what is
+//!     left is what neither the zombies nor the living need, and the parent
+//!     holds one for each child it has, living or not. An end therefore always
+//!     finds its place.
+//!
+//! A spawn on a connection no process owns makes a child of pid 1, or a
+//! process with no parent, and is held as pid 1 is. An exec makes no child: it
+//! needs a place only until its old image's death is read, and is held to the
+//! table alone.
+//!
+//! A connection holds at most `WAITS_HELD_MAX` waits: one more answers the
+//! oldest `EINTR` and is held in its place, and `claim_let_go` drops a held
+//! wait whose client no longer waits on it, answering nothing.
 //!
 //! # A reply that does not land
 //!
@@ -123,15 +145,21 @@
 
 import procproto.{ARG_MAX, Areas, BEGIN_HANDLES, BLOCK_HEADER_BYTES, BLOCK_MAX, Errno,
                   FD_RECORD_BYTES, FD_ROOM, FLAG_EXEC, FLAG_NOSPAWN, FLAG_SETPGROUP,
-                  FLAG_SETSID, PROCS_MAX, ProcRequest, RECORD_EXEC, RECORD_HEADER_BYTES,
-                  RECORD_NOSPAWN, RecordHeader, Reply, SIGNAL_MAX, SPAWN_PENDING_MAX,
-                  WAIT_IGNORED, WAITS_HELD_MAX, WNOHANG, piece_len, status_signaled}
+                  FLAG_SETSID, PROCS_KEPT, PROCS_MAX, ProcRequest, RECORD_EXEC,
+                  RECORD_HEADER_BYTES, RECORD_NOSPAWN, RecordHeader, Reply, SIGNAL_MAX,
+                  SPAWN_PENDING_MAX, WAIT_IGNORED, WAITS_HELD_MAX, WNOHANG, ZOMBIES_MAX,
+                  piece_len, status_signaled}
+import nscore.share.{Share, share}
 import procserve.host.{ChildSpec, Handle, HandleKind, Host}
 import procserve.sigset.{SIGCHLD, SIGCONT, SIGKILL, SIGSTOP, SIGTSTP, SigSet, bit}
 import procserve.death.{DeathRecord}
+import procserve.zombies.{Which, Zombie, Zombies}
 
 /// The most pids: the counter stops here rather than wrap.
 public static PID_LIMIT: Int = 0x7FFF_FFFF
+
+/// How many children every parent is promised a place to end in.
+static FIRST_CHILD: Int = 1
 
 /// What a request comes to.
 public enum Served {
@@ -149,21 +177,20 @@ public enum Served {
 @synthesize
 extension Served: Equatable {}
 
-/// A process the table holds.
+/// A process the table holds. One that has ended is not here: it is among the
+/// zombies until it is waited for.
 public struct Proc {
     pid: Int,
-    /// The kernel's pid for it; -1 once it has ended.
+    /// The kernel's pid for it; -1 in a row no process holds.
     kpid: Int,
     parent: Int,
     pgid: Int,
     sid: Int,
     /// The process's own `procproto` connection.
     conn: Int,
-    /// Whether the entry is in the table: false once reaped, or if the
-    /// process never started.
+    /// Whether a process holds the row: false once it has ended, or if it
+    /// never started.
     live: Bool,
-    zombie: Bool,
-    status: UInt32,
     /// Whether the process may spawn and exec.
     may_spawn: Bool,
     /// Whether an exec is half-built and signals are held.
@@ -261,6 +288,8 @@ public struct Procd<H: Host> {
     /// The kernel.
     host: H,
     procs: Vector<Proc>,
+    /// The processes that have ended and are not waited for.
+    zombies: Zombies,
     private conns: Vector<Conn>,
     private spawns: Vector<Spawn>,
     /// The kernel pids of images `procd` ended whose deaths are not yet read:
@@ -277,8 +306,8 @@ extension Procd<H: Host>: NoCopy {}
 extension Procd<H: Host> {
     /// A server with no process, over `host`.
     public static func new(host: H) -> Procd<H> {
-        Procd<H>(host: move host, procs: Vector<Proc>(), conns: Vector<Conn>(),
-                 spawns: Vector<Spawn>(), retired: Vector<Int>(),
+        Procd<H>(host: move host, procs: Vector<Proc>(), zombies: Zombies.empty(),
+                 conns: Vector<Conn>(), spawns: Vector<Spawn>(), retired: Vector<Int>(),
                  next_pid: 1, seq: 0, finished: false, finished_status: 0)
     }
 
@@ -350,7 +379,7 @@ extension Procd<H: Host> {
         return None
     }
 
-    /// The table's index of the process with this pid, or -1.
+    /// The table's index of the living process with this pid, or -1.
     public func find_pid(&self, pid: Int) -> Int {
         var i = 0
         while i < self.procs.len() {
@@ -364,15 +393,13 @@ extension Procd<H: Host> {
     public func find_kpid(&self, kpid: Int) -> Int {
         var i = 0
         while i < self.procs.len() {
-            if self.procs[i].live && not self.procs[i].zombie && self.procs[i].kpid == kpid {
-                return i
-            }
+            if self.procs[i].live && self.procs[i].kpid == kpid { return i }
             i = i + 1
         }
         return -1
     }
 
-    /// The index of a table row no process holds: the lowest reaped one, else
+    /// The index of a table row no process holds: the lowest empty one, else
     /// a new row, so the table is as long as the most processes there have
     /// been at once.
     func proc_slot(&var self) -> Int {
@@ -382,8 +409,7 @@ extension Procd<H: Host> {
             i = i + 1
         }
         try! self.procs.push(Proc(pid: 0, kpid: -1, parent: 0, pgid: 0, sid: 0, conn: -1,
-                                  live: false, zombie: false, status: 0, may_spawn: false,
-                                  holding: false,
+                                  live: false, may_spawn: false, holding: false,
                                   fence_due: false, held: SigSet.empty(),
                                   backlog: SigSet.empty()))
         self.procs.len() - 1
@@ -395,14 +421,26 @@ extension Procd<H: Host> {
         self.procs.len() + self.conns.len()
     }
 
-    /// The process with this pid, as the table holds it.
+    /// The living process with this pid, as the table holds it.
     public func process(&self, pid: Int) -> Proc? {
         let i = self.find_pid(pid)
         if i < 0 { return None }
         return self.procs[i]
     }
 
-    /// How many processes the table holds, zombies included.
+    /// The zombie with this pid.
+    public func zombie(&self, pid: Int) -> Zombie? {
+        let i = self.zombies.find(pid)
+        if i < 0 { return None }
+        return self.zombies.at(i)
+    }
+
+    /// How many zombies there are.
+    public func zombie_count(&self) -> Int {
+        self.zombies.len()
+    }
+
+    /// How many living processes the table holds.
     public func process_count(&self) -> Int {
         var n = 0
         var i = 0
@@ -413,10 +451,44 @@ extension Procd<H: Host> {
         return n
     }
 
-    /// How many processes `PROCS_MAX` counts: the table's, zombies included,
-    /// and the ended images whose deaths are not yet read.
+    /// How many processes `PROCS_MAX` counts: the table's, and the ended
+    /// images whose deaths are not yet read.
     public func procs_counted(&self) -> Int {
         self.process_count() + self.retired.len()
+    }
+
+    /// How many living children the process with this pid has.
+    public func living_children(&self, parent: Int) -> Int {
+        var n = 0
+        var i = 0
+        while i < self.procs.len() {
+            if self.procs[i].live && self.procs[i].parent == parent { n = n + 1 }
+            i = i + 1
+        }
+        return n
+    }
+
+    /// Whether `parent` (0 for none) may have one child more.
+    func child_fits(&self, parent: Int) -> Bool {
+        let left = PROCS_MAX - self.procs_counted()
+        if left <= 0 { return false }
+        let living = self.living_children(parent)
+        if parent > 1 && living >= left - PROCS_KEPT { return false }
+        let row = self.find_pid(parent)
+        let dead = if row < 0 { 0 } else { self.zombies.count_of(row) }
+        let unclaimed = ZOMBIES_MAX - self.zombies.len() - self.process_count()
+        share(ZOMBIES_MAX, unclaimed, living + dead, FIRST_CHILD) == Share.Granted
+    }
+
+    /// Whether a `SpawnGo` on the connection would find room for what its
+    /// half-built spawn makes; true when it has none, which is refused for
+    /// that. A death `procd` has not read still holds its place, so a host
+    /// that is told there is none reads the deaths there are and lets the
+    /// request go on.
+    public func has_room(&self, conn: Int) -> Bool {
+        if not self.has_spawn(conn) { return true }
+        if self.spawns[conn].exec { return self.procs_counted() < PROCS_MAX }
+        self.child_fits(self.parent_of_conn(conn))
     }
 
     /// How many half-built spawns there are.
@@ -571,7 +643,7 @@ extension Procd<H: Host> {
     /// started.
     func end_hold(&var self, idx: Int) {
         self.procs[idx].holding = false
-        if self.procs[idx].zombie || not self.procs[idx].live {
+        if not self.procs[idx].live {
             self.procs[idx].held.clear()
             return
         }
@@ -605,7 +677,7 @@ extension Procd<H: Host> {
             return refuse(Errno.EINVAL)
         }
         let owner = self.find_pid(self.conns[c].pid)
-        if exec && (self.conns[c].pid == 0 || owner < 0 || self.procs[owner].zombie) {
+        if exec && (self.conns[c].pid == 0 || owner < 0) {
             self.release_slice(&handles)
             return refuse(Errno.EINVAL)
         }
@@ -830,12 +902,12 @@ extension Procd<H: Host> {
         var caller = -1
         if exec {
             caller = self.find_pid(self.conns[c].pid)
-            if caller < 0 || self.procs[caller].zombie {
+            if caller < 0 {
                 self.abandon(c)
                 return refuse(Errno.ESRCH)
             }
         }
-        if self.procs_counted() >= PROCS_MAX {
+        if not self.has_room(c) {
             self.abandon(c)
             return refuse(Errno.EAGAIN)
         }
@@ -902,8 +974,8 @@ extension Procd<H: Host> {
         if not exec {
             let idx = self.proc_slot()
             self.procs[idx] = Proc(pid: pid, kpid: kpid, parent: parent, pgid: group.pgid,
-                                   sid: group.sid, conn: conn, live: true, zombie: false,
-                                   status: 0, may_spawn: may_spawn, holding: false,
+                                   sid: group.sid, conn: conn, live: true,
+                                   may_spawn: may_spawn, holding: false,
                                    fence_due: false, held: SigSet.empty(),
                                    backlog: SigSet.empty())
             try self.host.start(kpid) catch {
@@ -952,7 +1024,7 @@ extension Procd<H: Host> {
         let owner = self.conns[c].pid
         if owner != 0 { return owner }
         let first = self.find_pid(1)
-        if first >= 0 && not self.procs[first].zombie { return 1 }
+        if first >= 0 { return 1 }
         return 0
     }
 
@@ -981,40 +1053,43 @@ extension Procd<H: Host> {
             }
             i = i + 1
         }
-        return false
+        return self.zombies.in_group(pgid, sid)
     }
 
     // -- wait ----------------------------------------------------------------
 
-    func wait_matches(&self, i: Int, caller: Int, who: Int) -> Bool {
-        if who > 0 { return self.procs[i].pid == who }
-        if who == -1 { return true }
-        if who == 0 {
-            let me = self.find_pid(caller)
-            return me >= 0 && self.procs[i].pgid == self.procs[me].pgid
-        }
-        return self.procs[i].pgid == -who
+    /// Which processes `who` names, as a `Wait` or a `Kill` of the process
+    /// `caller` spells it: a pid, 0 for the caller's own group, -1 for any, or
+    /// a group's number negated.
+    func which(&self, caller: Int, who: Int) -> Which {
+        if who > 0 { return Which.One(who) }
+        if who == -1 { return Which.Any }
+        if who < 0 { return Which.Group(-who) }
+        let me = self.find_pid(caller)
+        return Which.Group(if me < 0 { -1 } else { self.procs[me].pgid })
     }
 
     /// Answers a wait of `caller`, when it can be; false when it must be held.
+    /// Of several children that have ended, the first born is answered.
     /// The child whose status the reply carries is reaped only once the reply
     /// has landed: one that does not was the only word of that child's end, so
     /// the child stays a zombie. The wait is over either way.
     func answer_wait(&var self, caller: Int, w: &HeldWait) -> Bool {
-        var found = -1
+        let which = self.which(caller, w.who)
+        let found = self.zombies.first_born(self.find_pid(caller), &which)
+        if found >= 0 {
+            let child = self.zombies.at(found)
+            let reply = Reply.waited(child.pid as Int, child.status as UInt32)
+            if self.host.answer(w.ticket, &reply) { self.zombies.remove(found) }
+            return true
+        }
         var any = false
         var i = 0
         while i < self.procs.len() {
-            if self.procs[i].live && self.procs[i].parent == caller && self.wait_matches(i, caller, w.who) {
-                any = true
-                if self.procs[i].zombie && found < 0 { found = i }
+            if self.procs[i].live && self.procs[i].parent == caller {
+                if which.names(self.procs[i].pid, self.procs[i].pgid) { any = true }
             }
             i = i + 1
-        }
-        if found >= 0 {
-            let reply = Reply.waited(self.procs[found].pid, self.procs[found].status)
-            if self.host.answer(w.ticket, &reply) { self.procs[found].live = false }
-            return true
         }
         if any && (w.options & WNOHANG) == 0 { return false }
         let none = if any { Reply.waited(0, 0) } else { Reply.refused(Errno.ECHILD) }
@@ -1044,12 +1119,14 @@ extension Procd<H: Host> {
         Served.Held
     }
 
-    /// Answers every held wait that a death or a reap has settled, the oldest
-    /// first: one whose reply does not land leaves its child to the next.
-    func settle_waits(&var self) {
+    /// Answers every held wait that the end of a child of `parent` has
+    /// settled, the oldest first: one whose reply does not land leaves its
+    /// child to the next. No other process's wait can be: a child's end is
+    /// told to its parent alone.
+    func settle_waits(&var self, parent: Int) {
         var c = 0
         while c < self.conns.len() {
-            if self.conns[c].open && self.conns[c].waits.len() > 0 {
+            if self.conns[c].open && self.conns[c].pid == parent && self.conns[c].waits.len() > 0 {
                 var keep = Vector<HeldWait>()
                 let n = self.conns[c].waits.len()
                 var i = 0
@@ -1085,17 +1162,18 @@ extension Procd<H: Host> {
             }
             i = i + 1
         }
-        if targets.len() == 0 { return refuse(Errno.ESRCH) }
+        // A zombie is there to be named, and takes no signal.
+        if targets.len() == 0 && not self.zombies.has(&self.which(sender, pid)) {
+            return refuse(Errno.ESRCH)
+        }
         if signal == 0 { return refuse_ok() }
         i = 0
         while i < targets.len() {
             let t = targets[i]
-            if not self.procs[t].zombie {
-                if signal == SIGKILL {
-                    self.host.kill(self.procs[t].kpid, SIGKILL)
-                } else {
-                    self.deliver(t, signal, sender)
-                }
+            if signal == SIGKILL {
+                self.host.kill(self.procs[t].kpid, SIGKILL)
+            } else {
+                self.deliver(t, signal, sender)
             }
             i = i + 1
         }
@@ -1107,7 +1185,7 @@ extension Procd<H: Host> {
     /// host is asked again to watch a full ring for each signal kept, since it
     /// may not have been able to before.
     func deliver(&var self, idx: Int, signal: Int, sender: Int) {
-        if not self.procs[idx].live || self.procs[idx].zombie { return }
+        if not self.procs[idx].live { return }
         if self.procs[idx].holding {
             self.procs[idx].held.add(signal, sender)
             if self.procs[idx].fence_due { self.host.watch_room(self.procs[idx].kpid) }
@@ -1158,7 +1236,6 @@ extension Procd<H: Host> {
             return refuse(Errno.ESRCH)
         }
         if pgid < 0 { return refuse(Errno.EINVAL) }
-        if self.procs[target].zombie { return refuse(Errno.ESRCH) }
         if self.procs[target].sid != self.procs[me].sid { return refuse(Errno.EPERM) }
         if self.procs[target].sid == self.procs[target].pid { return refuse(Errno.EPERM) }
         var group = pgid
@@ -1183,7 +1260,11 @@ extension Procd<H: Host> {
         var target = pid
         if pid == 0 { target = self.conns[c].pid }
         let idx = self.find_pid(target)
-        if target == 0 || idx < 0 { return refuse(Errno.ESRCH) }
+        if idx < 0 {
+            let ended = self.zombies.find(target)
+            if ended < 0 { return refuse(Errno.ESRCH) }
+            return Served.Now(Reply.with_id(self.zombies.at(ended).pgid as Int))
+        }
         Served.Now(Reply.with_id(self.procs[idx].pgid))
     }
 
@@ -1207,24 +1288,22 @@ extension Procd<H: Host> {
         self.end_process(idx, death.status_word())
     }
 
+    /// The process in row `idx` has ended with `status`: its row is free, its
+    /// zombies are reaped, its living children are pid 1's, and it is its
+    /// parent's zombie when it has one.
     func end_process(&var self, idx: Int, status: UInt32) {
-        let pid = self.procs[idx].pid
-        let parent = self.procs[idx].parent
-        self.procs[idx].zombie = true
-        self.procs[idx].status = status
+        let ended = self.procs[idx]
+        let pid = ended.pid
+        // The row is free before the connection closes, so that a half-built
+        // exec abandoned with it posts no signal to a pipe that is gone.
+        self.procs[idx].live = false
         self.procs[idx].kpid = -1
-        self.procs[idx].holding = false
-        self.procs[idx].fence_due = false
-        self.procs[idx].held.clear()
-        self.procs[idx].backlog.clear()
-        if self.procs[idx].conn >= 0 { self.close_conn(self.procs[idx].conn) }
-        // Children: zombies are reaped here, the rest go to pid 1.
+        if ended.conn >= 0 { self.close_conn(ended.conn) }
+        self.zombies.drop_children(idx)
         var j = 0
         while j < self.procs.len() {
-            if self.procs[j].live && self.procs[j].parent == pid && j != idx {
-                if self.procs[j].zombie {
-                    self.procs[j].live = false
-                } else if pid == 1 {
+            if self.procs[j].live && self.procs[j].parent == pid {
+                if pid == 1 {
                     self.procs[j].parent = 0
                 } else {
                     self.procs[j].parent = 1
@@ -1236,13 +1315,11 @@ extension Procd<H: Host> {
             self.finished = true
             self.finished_status = status
         }
-        let p = self.find_pid(parent)
-        if parent == 0 || p < 0 {
-            self.procs[idx].live = false
-        } else {
-            self.deliver(p, SIGCHLD, pid)
-        }
-        self.settle_waits()
+        let p = self.find_pid(ended.parent)
+        if p < 0 { return }
+        self.zombies.add(pid, ended.pgid, ended.sid, p, status)
+        self.deliver(p, SIGCHLD, pid)
+        self.settle_waits(ended.parent)
     }
 }
 

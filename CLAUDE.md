@@ -209,7 +209,8 @@ drivers/           # userspace device drivers and the protocol packages their
                    # process server's wire (the ops, errno values, the spawn's
                    # bounds, the spawn block's writer and parser, Linux's
                    # status words) and procserve/ its hosted core: pids, the
-                   # tree, half-built spawns, exec, wait and signal routing,
+                   # tree, half-built spawns, exec, wait, signal routing, the
+                   # zombies' table and each parent's share of the processes,
                    # over a `Host` trait of the kernel and a fake of it;
                    # svc-proc/ is `procd`, the process server around it;
                    # svc-tty/ is `ttyd`, the terminal: a UART client and a
