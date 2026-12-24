@@ -1114,6 +1114,9 @@ description or by path.
   offset, a `pwrite`'s explicit start, or on an `O_APPEND` description the
   file's end. A single-request write is atomic on its own, but it still
   takes the exclusive side, so it never lands inside a multi-request read.
+  An op that names the file by a path takes the lock of the file that the path
+  named when the request arrived, waits for that file and runs on it, whatever
+  the path names by then, as Linux's `open` finds the inode first.
 - **Neither.** Requests that touch no bytes, size or offset (`Chmod`,
   `Utimens`, `Rename`, `Unlink`, `Link`) are served at once. So is
   `Image`, because a spawn must never wait on another client's transfer:
