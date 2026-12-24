@@ -1,6 +1,6 @@
 /* Says whether SIGINT is ignored at start, then blocks reading fd 0; or, given
  * `spin`, says it is spinning and computes in memory for ever, making no system
- * call. */
+ * call; or, given `wait`, says it waits and does so until a signal ends it. */
 
 #define _GNU_SOURCE
 #include <signal.h>
@@ -28,6 +28,11 @@ int main(int argc, char **argv)
 		write(1, "sigprobe: spinning\n", 19);
 		for (;;)
 			n++;
+	}
+	if (argc > 1 && strcmp(argv[1], "wait") == 0) {
+		write(1, "sigprobe: waits\n", 16);
+		for (;;)
+			pause();
 	}
 	char c;
 	read(0, &c, 1);

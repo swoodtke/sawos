@@ -124,8 +124,19 @@
 //!   - an evicted spawn's `EAGAIN`: the spawn is gone, so a message that goes
 //!     on with it is refused all the same, `EINVAL`;
 //!   - `SetPgid` and `SetSid`: `GetPgid` reads what they set;
-//!   - `Kill`: the signal is on its way whoever hears of it;
+//!   - `Kill` and `KillGroup`: the signal is on its way whoever hears of it;
 //!   - every refusal, and a `Wait` that answers no child: nothing changed.
+//!
+//! # Signals and pid 1
+//!
+//! `Kill` spares pid 1 where it means everyone, and nowhere else: by its pid
+//! or its group pid 1 is posted a signal as any other process is, whoever
+//! sends it. What an arrival does is the process's own business, since it
+//! alone knows its handlers and what it blocks. The POSIX backend of pid 1
+//! drops a signal whose default action would end it (`sosposix`'s
+//! `sigstate`). A pid 1 that is no POSIX program finds the signal in its pipe
+//! and does what it does; one that never reads the pipe is never ended by a
+//! signal but `SIGKILL`, which is the kernel's kill for pid 1 too.
 //!
 //! # The spawn right
 //!
@@ -566,6 +577,7 @@ extension Procd<H: Host> {
             case SetPgid(pid, pgid) -> return self.set_pgid(conn, pid, pgid),
             case SetSid -> return self.set_sid(conn),
             case GetPgid(pid) -> return self.get_pgid(conn, pid),
+            case KillGroup(pgid, signal) -> return self.kill_group_op(conn, pgid, signal),
             case _ -> return refuse(Errno.EINVAL),
         }
     }
@@ -1142,8 +1154,7 @@ extension Procd<H: Host> {
     // -- signals -------------------------------------------------------------
 
     func kill_op(&var self, c: Int, pid: Int, signal: Int) -> Served {
-        if signal < 0 || signal > SIGNAL_MAX { return refuse(Errno.EINVAL) }
-        if signal == SIGCONT || signal == SIGSTOP || signal == SIGTSTP { return refuse(Errno.EINVAL) }
+        if not is_carried(signal) { return refuse(Errno.EINVAL) }
         let sender = self.conns[c].pid
         let me = self.find_pid(sender)
         if pid == 0 && me < 0 { return refuse(Errno.EINVAL) }
@@ -1164,8 +1175,29 @@ extension Procd<H: Host> {
         if targets.len() == 0 && not self.zombies.has(&self.which(sender, pid)) {
             return refuse(Errno.ESRCH)
         }
-        if signal == 0 { return refuse_ok() }
-        i = 0
+        self.signal_rows(&targets, signal, sender)
+        refuse_ok()
+    }
+
+    /// Signals every member of the group `pgid`, 1 to any, whoever asks.
+    func kill_group_op(&var self, c: Int, pgid: Int, signal: Int) -> Served {
+        if not is_carried(signal) || pgid < 1 { return refuse(Errno.EINVAL) }
+        var targets = Vector<Int>()
+        for i in 0..self.procs.len() {
+            if self.procs[i].live && self.procs[i].pgid == pgid { try! targets.push(i) }
+        }
+        if targets.len() == 0 && not self.zombies.has(&Which.Group(pgid)) {
+            return refuse(Errno.ESRCH)
+        }
+        self.signal_rows(&targets, signal, self.conns[c].pid)
+        refuse_ok()
+    }
+
+    /// Sends `signal` from `sender` to the processes in the rows `targets`;
+    /// signal 0 is sent to no one.
+    func signal_rows(&var self, targets: &Vector<Int>, signal: Int, sender: Int) {
+        if signal == 0 { return }
+        var i = 0
         while i < targets.len() {
             let t = targets[i]
             if signal == SIGKILL {
@@ -1175,7 +1207,6 @@ extension Procd<H: Host> {
             }
             i = i + 1
         }
-        refuse_ok()
     }
 
     /// Posts `signal` to the process at table index `idx`: held across an
@@ -1323,4 +1354,12 @@ extension Procd<H: Host> {
 
 func refuse_ok() -> Served {
     Served.Now(Reply.ok())
+}
+
+/// Whether a request may name `signal`: 0, which only asks whether there is
+/// a process to send to, or a signal `procd` carries. There is no job control,
+/// so the stop signals and `SIGCONT` are not among them.
+func is_carried(signal: Int) -> Bool {
+    if signal == SIGCONT || signal == SIGSTOP || signal == SIGTSTP { return false }
+    signal >= 0 && signal <= SIGNAL_MAX
 }

@@ -1,7 +1,8 @@
 // The core's signal operations over the signal state: `raise_self` of each
 // disposition, a handler that runs once at the operation's return, one that
 // waits for the unblock, the frame writer's mask round trip, `sigaction`'s old
-// action read back, and the signals no action or mask touches.
+// action read back, the signals no action or mask touches, and what a signal
+// does to pid 1.
 
 import sosposix.core.errno.{Errno}
 import sosposix.core.ops.{thread_id}
@@ -9,7 +10,8 @@ import sosposix.core.port.{Port, install}
 import sosposix.core.sigops.{SigHow, raise_self, sigaction, sigaction_of, sigmask}
 import sosposix.core.sigstate.{DEFAULT_ACTION, FLAG_NODEFER, FLAG_RESETHAND, FLAG_RESTART,
                               SIGCHLD, SIGCONT, SIGKILL, SIGSTOP, SIGTSTP, SIGNALED, SigAction, SigFlags,
-                              SigInfo, SigKind, SigSet, blocked, begin, pending}
+                              SigInfo, SigKind, SigSet, arrive_from, arrive_set, blocked, begin, deliverable,
+                              pending, sweep}
 
 static USR1: Int = 10
 static USR2: Int = 12
@@ -307,6 +309,49 @@ func record_state(writer: UInt) unsafe {
     check(blocked().bits == 0, "the state never blocks SIGKILL or SIGSTOP")
 }
 
+/// Pid 1: a signal it has not asked for does nothing to it, whoever sends it,
+/// one it has a handler for runs it, and `SIGKILL` ends it.
+func first_process(writer: UInt) unsafe {
+    fresh()
+    begin(0, 0, 0, first: true)
+    let _ = arrive_from(TERM, 7)
+    check(EXITED == -1, "a default signal from another process does not end pid 1")
+    check(pending().bits == 0, "and is dropped")
+    raised(USR1)
+    check(EXITED == -1 && pending().bits == 0, "nor does one it raises itself")
+    arrive_set(TERM)
+    check(not deliverable(), "one still pending ends no wait of it")
+    sweep()
+    check(EXITED == -1 && pending().bits == 0, "and is dropped by the main thread too")
+
+    let _ = masked(SigHow.Block, SigSet.of(TERM))
+    let _ = arrive_from(TERM, 7)
+    check(pending() == SigSet.of(TERM), "one it blocks stays pending")
+    installed(TERM, caught(writer, SigSet.empty(), 0))
+    let _ = masked(SigHow.Unblock, SigSet.of(TERM))
+    check(RUNS == 1 && LAST_SIGNAL == TERM, "for a handler installed before the unblock")
+    let _ = masked(SigHow.Block, SigSet.of(TERM))
+    let _ = arrive_from(TERM, 7)
+    check(pending() == SigSet.of(TERM), "a caught one that is blocked is pending")
+    installed(TERM, DEFAULT_ACTION)
+    check(pending().bits == 0, "and is not once the default, which drops it, is back")
+    let _ = masked(SigHow.Unblock, SigSet.of(TERM))
+    check(EXITED == -1 && RUNS == 1, "so the unblock does nothing")
+
+    installed(USR2, caught(writer, SigSet.empty(), FLAG_RESETHAND))
+    raised(USR2)
+    check(RUNS == 2, "a handler of pid 1 runs")
+    raised(USR2)
+    check(RUNS == 2 && EXITED == -1, "and once it is reset the signal does nothing again")
+
+    let _ = arrive_from(SIGKILL, 7)
+    check(EXITED == (SIGNALED as Int) + SIGKILL, "SIGKILL ends pid 1")
+
+    fresh()
+    let _ = arrive_from(TERM, 1)
+    check(EXITED == (SIGNALED as Int) + TERM, "a process that is not pid 1 is ended by a default signal")
+}
+
 /// The memory calls: this test maps nothing.
 func fake_chunk_new(_len: UInt) sync -> UInt {
     0
@@ -332,6 +377,7 @@ func main() {
     mask_round_trip(keeper.address(), widener.address(), clearer.address())
     actions_read_back(keeper.address())
     record_state(keeper.address())
+    first_process(keeper.address())
 }
 
 /// The connections this test releases are not tracked.

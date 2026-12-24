@@ -124,6 +124,90 @@ func a_pid_of_zero_and_a_negative_pid_reach_a_group() {
     check(kill_outside(&var r, outside, 0, 10) == Errno.EINVAL, "no group of one's own to signal")
 }
 
+func kill_group_from(r: &var Rig, conn: Int, pgid: Int, signal: Int) -> Errno {
+    let s = r.call(conn, ProcRequest.KillGroup(pgid, signal))
+    r.errno(&s)
+}
+
+func a_group_by_its_number_is_that_group_and_no_other() {
+    var r = Rig.new()
+    let a = r.boot()
+    let ca = r.conn_of(a)
+    let front = r.child_of(a)
+    let apart = r.child_of(a)
+    let session = r.call(r.conn_of(apart), ProcRequest.SetSid)
+    check(r.is_ok(&session), "one child leads a session of its own")
+    let under = r.child_of(apart)
+    let outside = r.external()
+    check(kill_group_from(&var r, outside, 1, 2) == Errno.Ok, "the terminal's ^C to group 1")
+    check(r.core.host.position(Event.Posted(r.kpid_of(front), 2, 0)) >= 0, "the child in front, from no pid")
+    check(r.core.host.posts(r.kpid_of(a), 2) == 1, "pid 1, which leads the group")
+    check(r.core.host.posts(r.kpid_of(apart), 2) == 0, "not the other session's leader")
+    check(r.core.host.posts(r.kpid_of(under), 2) == 0, "nor its child")
+    check(kill_group_from(&var r, outside, apart, 2) == Errno.Ok, "the other group by its number")
+    check(r.core.host.posts(r.kpid_of(apart), 2) == 1 && r.core.host.posts(r.kpid_of(under), 2) == 1,
+          "reaches its two")
+    check(r.core.host.posts(r.kpid_of(front), 2) == 1 && r.core.host.posts(r.kpid_of(a), 2) == 1,
+          "and no one else")
+    check(kill_group_from(&var r, ca, 1, 15) == Errno.Ok, "a member may name its own group")
+    check(r.core.host.position(Event.Posted(r.kpid_of(a), 15, a)) >= 0, "and is posted to")
+    check(r.core.host.posts(r.kpid_of(front), 15) == 1, "with the rest of it")
+    check(kill_from(&var r, a, 0, 12) == Errno.Ok, "kill(0, 12) by pid 1 names the same group")
+    check(r.core.host.posts(r.kpid_of(a), 12) == 1 && r.core.host.posts(r.kpid_of(front), 12) == 1,
+          "and reaches it whole")
+    check(r.core.host.posts(r.kpid_of(apart), 12) == 0, "and no other")
+}
+
+func a_group_with_no_member_is_esrch() {
+    var r = Rig.new()
+    let a = r.boot()
+    let ca = r.conn_of(a)
+    let b = r.child_of(a)
+    check(kill_group_from(&var r, ca, b, 15) == Errno.ESRCH, "a pid that leads no group")
+    check(kill_group_from(&var r, ca, 99, 0) == Errno.ESRCH, "signal 0 asks whether it has one")
+    check(kill_group_from(&var r, ca, 1, 0) == Errno.Ok, "and group 1 has")
+    check(r.core.host.posts(r.kpid_of(a), 0) == 0, "nothing is posted for signal 0")
+    let leads = r.call(r.conn_of(b), ProcRequest.SetPgid(0, 0))
+    check(r.is_ok(&leads), "b leads a group")
+    let gone = r.kpid_of(b)
+    r.exit(b, 0)
+    check(kill_group_from(&var r, ca, b, 15) == Errno.Ok, "a group whose one member is a zombie is there")
+    check(r.core.host.posts(gone, 15) == 0, "and the zombie is posted nothing")
+    let reaped = r.call(ca, ProcRequest.Wait(b, 0))
+    check(r.is_ok(&reaped), "it is waited for")
+    check(kill_group_from(&var r, ca, b, 9) == Errno.ESRCH, "and then the group is not there")
+    check(r.core.host.kills(gone) == 0, "whose kernel process, long gone, is not killed")
+    let outside = r.external()
+    check(kill_group_from(&var r, outside, 1, 15) == Errno.Ok, "group 1 with pid 1 alone in it")
+    check(r.core.host.posts(r.kpid_of(a), 15) == 1, "is pid 1")
+}
+
+func a_group_request_is_refused_as_a_kill_is() {
+    var r = Rig.new()
+    let a = r.boot()
+    let ca = r.conn_of(a)
+    let b = r.child_of(a)
+    check(kill_group_from(&var r, ca, 0, 15) == Errno.EINVAL, "0 is no group's number")
+    check(kill_group_from(&var r, ca, -1, 15) == Errno.EINVAL, "nor is -1")
+    check(kill_group_from(&var r, ca, 1, SIGNAL_MAX + 1) == Errno.EINVAL, "one past the last signal")
+    check(kill_group_from(&var r, ca, 1, 19) == Errno.EINVAL, "SIGSTOP")
+    check(r.core.host.posts(r.kpid_of(b), 15) == 0, "and nothing is posted")
+    check(kill_group_from(&var r, ca, 1, 9) == Errno.Ok, "SIGKILL")
+    check(r.core.host.kills(r.kpid_of(a)) == 1 && r.core.host.kills(r.kpid_of(b)) == 1,
+          "is the kernel's kill for each member, pid 1 too")
+}
+
+func sigkill_ends_pid_1_by_its_pid_and_not_as_one_of_everyone() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let c = r.child_of(a)
+    check(kill_from(&var r, b, -1, 9) == Errno.Ok, "kill(-1, 9)")
+    check(r.core.host.kills(r.kpid_of(c)) == 1 && r.core.host.kills(r.kpid_of(a)) == 0, "spares pid 1")
+    check(kill_from(&var r, b, 1, 9) == Errno.Ok, "kill(1, 9)")
+    check(r.core.host.kills(r.kpid_of(a)) == 1, "does not")
+}
+
 func a_full_ring_keeps_one_bit_a_signal_and_the_latest_sender() {
     var r = Rig.new()
     let a = r.boot()
@@ -223,6 +307,10 @@ func main() {
     a_pid_of_minus_one_reaches_everyone_but_the_caller()
     a_pid_of_minus_one_with_no_one_to_reach_is_esrch()
     a_pid_of_zero_and_a_negative_pid_reach_a_group()
+    a_group_by_its_number_is_that_group_and_no_other()
+    a_group_with_no_member_is_esrch()
+    a_group_request_is_refused_as_a_kill_is()
+    sigkill_ends_pid_1_by_its_pid_and_not_as_one_of_everyone()
     a_full_ring_keeps_one_bit_a_signal_and_the_latest_sender()
     a_ring_with_room_for_some_takes_them_lowest_first()
     a_signal_sent_while_one_is_kept_joins_it()

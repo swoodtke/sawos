@@ -1,11 +1,16 @@
 /* The terminal through musl, as the first program `procd` launches with the
  * terminal as fds 0, 1 and 2: `isatty`, `tcgetattr` and `tcsetattr` round
  * trip, `TIOCGWINSZ`, and a line typed at it, which the runner types after
- * "ttyp: ready" is printed. Then the keys, in a child, since `^C` is never the
- * first process's: `^C` at a `read` that waits for a key gives a prompt again at
- * once, by a handler that jumps to it, a key typed after is the next read's and
- * is not put where the first read's buffer was, and a key typed with a `^C` is
- * not lost.
+ * "ttyp: ready" is printed. Then the keys, in a child: `^C` at a `read` that
+ * waits for a key gives a prompt again at once, by a handler that jumps to
+ * it, a key typed after is the next read's and is not put where the first
+ * read's buffer was, and a key typed with a `^C` is not lost.
+ *
+ * Then what a signal reaches. `^C` ends a command of the terminal's group,
+ * which is the first process's, and not one in a session of its own. The
+ * first process, pid 1, lives on when it has no handler for a signal, whoever
+ * sends it and by whatever name, and runs the handler when it has one. The
+ * commands are this program again.
  *
  * Each line is "ttyp: WHAT", or "ttyp: FAILED WHAT" when the check did not
  * hold, written to fd 1, which is the terminal. The program ends with status
@@ -149,6 +154,110 @@ static void keys_in_child(void)
 	      "and each held in the child");
 }
 
+static volatile sig_atomic_t interrupted, marks;
+
+static void on_interrupted(int sig)
+{
+	(void)sig;
+	interrupted++;
+}
+
+static void on_mark(int sig)
+{
+	(void)sig;
+	marks++;
+}
+
+static void handle(int sig, void (*run)(int))
+{
+	struct sigaction sa;
+
+	memset(&sa, 0, sizeof sa);
+	sa.sa_handler = run;
+	sa.sa_flags = SA_RESTART;
+	sigemptyset(&sa.sa_mask);
+	sigaction(sig, &sa, 0);
+}
+
+/* Returns once this process has taken every signal sent to it before: they come
+ * in the order they were sent, and the one sent here is the last. */
+static void take_all(void)
+{
+	int before = marks;
+
+	kill(getpid(), SIGUSR1);
+	while (marks == before)
+		pause();
+}
+
+/* This program in `mode`, in this process's group or in a session of its
+ * own. */
+static pid_t command(char *mode, int apart)
+{
+	char *av[3] = { "/bin/ttyposix", mode, 0 };
+	posix_spawnattr_t attr;
+	pid_t pid = -1;
+
+	posix_spawnattr_init(&attr);
+	posix_spawnattr_setflags(&attr, apart ? POSIX_SPAWN_SETSID : 0);
+	if (posix_spawn(&pid, av[0], 0, &attr, av, environ) != 0)
+		pid = -1;
+	posix_spawnattr_destroy(&attr);
+	return pid;
+}
+
+/* Whether `sig` ended the child `pid`. */
+static int ended_by(pid_t pid, int sig)
+{
+	int st = 0;
+
+	return pid > 0 && waitpid(pid, &st, 0) == pid && WIFSIGNALED(st) && WTERMSIG(st) == sig;
+}
+
+static void first_process(void)
+{
+	pid_t front, apart;
+	int st = -1;
+
+	check(getpid() == 1, "the first process is pid 1");
+	handle(SIGUSR1, on_mark);
+
+	/* A command that a `^C` has not reached is ended by the next signal, so
+	 * the one that ended it says which came first. */
+	apart = command("wait", 1);
+	front = command("front", 0);
+	check(ended_by(front, SIGINT), "^C ends the command in front");
+	take_all();
+	check(1, "and not the first process, which has no handler for it");
+	kill(apart, SIGTERM);
+	check(ended_by(apart, SIGTERM), "nor a command in a session of its own");
+
+	kill(getpid(), SIGTERM);
+	raise(SIGTERM);
+	kill(0, SIGTERM);
+	killpg(1, SIGTERM);
+	take_all();
+	check(1, "a kill by its pid or its group does not end it");
+	front = command("kill", 0);
+	check(waitpid(front, &st, 0) == front && st == 0, "a command sends it a signal");
+	take_all();
+	check(1, "which does not end it");
+
+	apart = command("wait", 1);
+	front = command("wait", 0);
+	check(killpg(1, SIGTERM) == 0 && ended_by(front, SIGTERM), "killpg of group 1 ends a command of it");
+	check(kill(-1, SIGHUP) == 0 && ended_by(apart, SIGHUP), "and not one apart, which a kill of everyone does");
+
+	handle(SIGINT, on_interrupted);
+	front = command("front", 0);
+	check(ended_by(front, SIGINT), "^C ends the next command");
+	take_all();
+	check(interrupted == 1, "and runs the first process's handler");
+	kill(getpid(), SIGINT);
+	take_all();
+	check(interrupted == 2, "as a kill does");
+}
+
 int main(int argc, char **argv)
 {
 	struct termios t, u, v;
@@ -156,10 +265,17 @@ int main(int argc, char **argv)
 	char line[40];
 	int n;
 
-	(void)argv;
-	if (argc > 1) {
+	if (argc > 1 && strcmp(argv[1], "keys") == 0) {
 		keys();
 		return failures ? 1 : 0;
+	}
+	if (argc > 1 && strcmp(argv[1], "kill") == 0)
+		return kill(1, SIGTERM) == 0 ? 0 : 1;
+	if (argc > 1) {
+		if (strcmp(argv[1], "front") == 0)
+			say("ttyp: ", "$ a command in front");
+		for (;;)
+			pause();
 	}
 	check(isatty(0) == 1, "isatty of fd 0 is 1");
 	check(isatty(1) == 1 && isatty(2) == 1, "and of fds 1 and 2");
@@ -178,7 +294,11 @@ int main(int argc, char **argv)
 	say("ttyp: ", "ready");
 	n = read(0, line, sizeof line - 1);
 	check(n == 6 && memcmp(line, "hello\n", 6) == 0, "a typed line is read through musl");
-	if (!failures)
-		keys_in_child();
+	if (failures)
+		return 1;
+	keys_in_child();
+	/* The child left the terminal without echo. */
+	tcsetattr(0, TCSANOW, &t);
+	first_process();
 	return failures ? 1 : 0;
 }

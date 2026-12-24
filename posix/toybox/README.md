@@ -53,6 +53,12 @@ tree to it.
   on a program that is not one: `posix/tests/sigprobe`, which `toybox_sigint`
   runs.
 
+  That holds for a command in the background too (`command &`), which is in the
+  shell's own group: `^C` ends it with the one in front, where POSIX has a shell
+  without job control start it with `SIGINT` ignored
+  (`toybox_sigint_background`). A program in a session of its own is out of the
+  terminal's reach.
+
   The patch also mends faults of upstream's toysh, with no-MMU or without, that
   a script or a prompt meets:
   - A block in the background (`( ... ) &`) is a job with no words, which

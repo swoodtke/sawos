@@ -607,11 +607,11 @@ name = "toybox_sigint"
 # before it runs a command (`toy_exec_which`), so a command of it cannot
 # tell the shell's ignore from the default. `^C` then ends it.
 #
-# Then `^C` at a shell that waits for a key, a second one, since `^C` is
-# never the first process's. It takes the line typed so far away and no key
-# typed after it, though both are typed at once: with the signal ignored,
-# which ends no read, and with a trap, whose handler ends the shell's read.
-# The shell itself prints no new prompt for one: it reads on.
+# Then `^C` at a shell that waits for a key, a second one, since the first
+# process takes a signal by a rule of its own. It takes the line typed so far
+# away and no key typed after it, though both are typed at once: with the
+# signal ignored, which ends no read, and with a trap, whose handler ends the
+# shell's read. The shell itself prints no new prompt for one: it reads on.
 arches = ["arm64"]
 image-file = { arm64 = "toybox_shell_arm64.toml" }
 stdin-at-once = true
@@ -701,6 +701,100 @@ package = "posix/toybox"
 file = "patched/toys/pending/sh.c"
 old = "    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF);\n"
 new = ""
+
+[[case]]
+name = "toybox_sigint_background"
+# `^C` ends a command in the background too: toysh starts it in its own group,
+# which is the terminal's, with `SIGINT` at its default. `kill -0` finds it
+# until the shell has read its end, which it does after any command and says so.
+arches = ["arm64"]
+image-file = { arm64 = "toybox_shell_arm64.toml" }
+stdin-at-once = true
+dialogue = [
+  { after = "$ ", type = "/usr/bin/sigprobe wait & b=$!\n" },
+  { after = "sigprobe: waits\r\n", type = "/usr/bin/sigprobe; echo front $?; while kill -0 $b 2>/dev/null; do true; done; echo both en''ded\n" },
+  { after = "sigprobe: default\r\n", type = "\u0003" },
+  { after = "both ended\r\n", type = "exit 3\n" },
+]
+expect-out = [
+  "{banner}",
+  "sigprobe: default\r\n",
+  "sigprobe: waits\r\n",
+  "sigprobe: default\r\n",
+  "front 130\r\n",
+  "both ended\r\n",
+  "root: procd ended status=66304\n",
+]
+# The shell says it before `front` or after.
+expect-groups = [["[1]+  Kill  /usr/bin/sigprobe wait\r\n"]]
+expect-absent = ["FAILED"]
+expect-clean-exit = false
+expect-status = 1
+
+[[case]]
+name = "toybox_sigint_background_mutant_setsigdef"
+# The background command keeps the shell's ignored `SIGINT`.
+like = "toybox_sigint_background"
+dialogue = [
+  { after = "$ ", type = "/usr/bin/sigprobe wait & b=$!\n" },
+  { after = "sigprobe: waits\r\n", type = "exit 3\n" },
+]
+red-by = ["missing expected output 'sigprobe: default\\r\\n'"]
+
+[[case.mutate]]
+package = "posix/toybox"
+file = "patched/toys/pending/sh.c"
+old = "    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF);\n"
+new = ""
+
+[[case]]
+name = "toybox_kill_first"
+# The shell is pid 1. `kill` of it does nothing while it has no trap for the
+# signal, runs the trap once it has, and `kill -9` ends it, and the image.
+arches = ["arm64"]
+image-file = { arm64 = "toybox_shell_arm64.toml" }
+stdin-at-once = true
+dialogue = [
+  { after = "$ ", type = "kill $$\n" },
+  { after = "$ ", type = "trap 'echo caught' TERM\n" },
+  { after = "$ ", type = "kill $$\n" },
+  { after = "caught\r\n", type = "kill -9 $$; exit 3\n" },
+]
+expect-out = [
+  "{banner}",
+  "$ kill $$\r\n",
+  "$ trap 'echo caught' TERM\r\n",
+  "\ncaught\r\n",
+  "root: procd ended status=65545\n",
+]
+expect-absent = ["FAILED"]
+expect-clean-exit = false
+expect-status = 9
+
+[[case]]
+name = "toybox_kill_first_mutant_first"
+# Pid 1 takes a signal's default action as any other process does.
+like = "toybox_kill_first"
+dialogue = [{ after = "$ ", type = "kill $$\n" }]
+red-by = ["$ trap 'echo caught' TERM"]
+
+[[case.mutate]]
+package = "posix/rt"
+file = "src/core/sigstate.saw"
+old = "    if FIRST.load(order: .Relaxed) {"
+new = "    if false {"
+
+[[case]]
+name = "toybox_kill_first_mutant_nine"
+# `procd` does not end pid 1 for a `SIGKILL`.
+like = "toybox_kill_first"
+red-by = ["root: procd ended status=66304"]
+
+[[case.mutate]]
+package = "drivers/procserve"
+file = "src/core.saw"
+old = "self.host.kill(self.procs[t].kpid, SIGKILL)"
+new = "if self.procs[t].pid != 1 { self.host.kill(self.procs[t].kpid, SIGKILL) }"
 
 [[case]]
 name = "toybox_sigint_compute"

@@ -142,7 +142,9 @@ named in the same way.
 A UART driver is given its device's window and interrupt line, and knows bytes
 only. `ttyd` is its client, and knows lines: it echoes, edits, turns `^C` into a
 signal, and serves the result as a file. It asks `procd` to signal the
-terminal's foreground group.
+terminal's foreground group, which is group 1 until a program sets another. A
+program that leads a session of its own is in another group, and `^C` does not
+reach it.
 
 An image may also name one `uartproto` server as its console, with
 `[image] console`. Every other process of the image is then given a client end
@@ -166,6 +168,12 @@ take theirs from them too.
 Its build input `firstprograms` names programs it starts by itself. The first of
 them is pid 1. Each gets the terminal, `/dev/console`, as fds 0, 1 and 2 when
 the image has one, and when pid 1 ends `procd` ends with its status.
+
+A signal that pid 1 has no handler for does nothing to it, whoever sends it, so
+`^C` at a script that is pid 1 ends the command the script runs and not the
+image. `SIGKILL` still ends it. That is pid 1's own POSIX backend's rule: `procd`
+gives pid 1 a signal as it gives it to any process, and a pid 1 that is no
+POSIX program does with it what it is written to do.
 
 It holds a fixed number of processes (`PROCS_MAX` in `procproto`), and a spawn
 it has no room for is `EAGAIN`. One program cannot take them all: a parent may

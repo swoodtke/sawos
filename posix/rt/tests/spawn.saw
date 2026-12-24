@@ -1,8 +1,9 @@
-// The core's `spawn`, `exec`, `wait` and `kill` over a fake namespace and a
-// fake process server. The fake records every request: the namespace's opens,
-// and the server's ops with the fields of `SpawnBegin`, the pieces of the block
-// as they are lent, the connections each `SpawnFds` carries a sibling of, and
-// `SpawnGo`'s pending set. A block is held to `procproto`'s own reader.
+// The core's `spawn`, `exec`, `wait`, `kill` and `kill_group` over a fake
+// namespace and a fake process server. The fake records every request: the
+// namespace's opens, and the server's ops with the fields of `SpawnBegin`,
+// the pieces of the block as they are lent, the connections each `SpawnFds`
+// carries a sibling of, and `SpawnGo`'s pending set. A block is held to
+// `procproto`'s own reader.
 
 import nsproto.{FileKind, Frame, NsErr, NsOp, NsStat, OpenedFile, Reply as NsReply, Request}
 import procproto.{BlockView, Errno as ProcErrno, FLAG_EXEC, FLAG_NOSPAWN,
@@ -15,7 +16,7 @@ import sosposix.core.io.{CALL_ABSENT, CALL_FAILED, CALL_OK, CARRY_BEGIN, CARRY_F
                          CARRY_NONE, IoCall, NAMESPACE, NO_ADOPT, PROC}
 import sosposix.core.names.{cwd}
 import sosposix.core.port.{Port, SigPort, install, install_signals}
-import sosposix.core.procs.{kill, wait}
+import sosposix.core.procs.{kill, kill_group, wait}
 import sosposix.core.sigops.{sigaction, sigmask, SigHow, tkill}
 import sosposix.core.sigstate.{SigAction, SigFlags, SigInfo, SigKind, SigSet, arrive}
 import sosposix.core.sigthread.{SigWait, WAIT_FENCE, signal_step, thread_started}
@@ -27,6 +28,7 @@ import sosposix.core.files.{open_at, read, read_vec, write_at}
 import sosposix.core.ns.{Dir}
 import sosposix.core.table.{Access, Mode, OpenFlags, set_fd_cloexec}
 import sosposix.linux.decode.{sos_syscall}
+import sosposix.linux.signals.{sos_killpg}
 import sosposix.linux.spawn.{sos_posix_spawn}
 import sosposix.linux.syscall.{LinuxSyscall}
 
@@ -155,6 +157,7 @@ unsafe static var WAIT_ERRNO: UInt8 = 0
 unsafe static var LAST_WAIT_WHO: Int = 0
 unsafe static var LAST_WAIT_OPTIONS: UInt32 = 0
 unsafe static var LAST_KILL_PID: Int = 0
+unsafe static var LAST_KILL_GROUP: Int = 0
 unsafe static var LAST_KILL_SIGNAL: Int = 0
 unsafe static var PROC_ABSENT: Bool = false
 unsafe static var EXITED: Int = -1
@@ -417,6 +420,16 @@ func proc_call(c: UnsafePointer<IoCall>) unsafe {
                 proc_reply(c, ProcOp.Wait, &ProcReply.waited(0, 0x77))
             } else {
                 proc_reply(c, ProcOp.Wait, &ProcReply.waited(42, 0x0700))
+            }
+        },
+        case KillGroup(pgid, signal) -> {
+            check_nothing_carried(c)
+            LAST_KILL_GROUP = pgid
+            LAST_KILL_SIGNAL = signal
+            if WAIT_ERRNO != 0 {
+                proc_reply(c, ProcOp.KillGroup, &ProcReply.refused(proc_errno(WAIT_ERRNO)))
+            } else {
+                proc_reply(c, ProcOp.KillGroup, &ProcReply.ok())
             }
         },
         case Kill(pid, signal) -> {
@@ -1124,6 +1137,25 @@ func wait_and_kill() unsafe {
     check(fails(kill(7, 65), Errno.EINVAL) && fails(kill(7, 0 - 1), Errno.EINVAL), "a signal outside 0 to 64 is EINVAL")
     WAIT_ERRNO = 3
     check(fails(kill(7, 9), Errno.ESRCH), "ESRCH is the server's")
+    group_by_its_number()
+}
+
+/// `kill_group`, and the overlay's `killpg` over it.
+func group_by_its_number() unsafe {
+    WAIT_ERRNO = 0
+    LAST_KILL_PID = 0
+    check(kill_group(1, 2).is_ok(), "a signal to group 1")
+    check(LAST_KILL_GROUP == 1 && LAST_KILL_SIGNAL == 2, "sends the group's number and the signal")
+    check(LAST_KILL_PID == 0, "and is no kill of -1")
+    check(fails(kill_group(0, 2), Errno.EINVAL) && fails(kill_group(0 - 1, 2), Errno.EINVAL),
+          "0 and less are no group's number")
+    check(fails(kill_group(1, 65), Errno.EINVAL) && fails(kill_group(1, 0 - 1), Errno.EINVAL),
+          "a signal outside 0 to 64 is EINVAL")
+    LAST_KILL_GROUP = 0
+    check(sos_killpg(12, 15) == 0 && LAST_KILL_GROUP == 12 && LAST_KILL_SIGNAL == 15,
+          "killpg names the group by its number")
+    WAIT_ERRNO = 3
+    check(sos_killpg(12, 15) == 0 - 3, "and answers the server's ESRCH, negated")
 }
 
 func kill_pid(pid: Int, signal: Int) -> Int {
@@ -1902,8 +1934,11 @@ func wakeable_calls() unsafe {
     let first = P_COUNT
     let _ = kill(7, 0)
     let _ = wait(0 - 1, 0)
-    check(P_COUNT == first + 2 && not P_WAKEABLE[first] && P_WAKEABLE[first + 1],
-          "a kill is plain and a wait is wakeable")
+    let _ = write_at(Fd(number: 5), CBytes(addr: view.addr, len: 4), 0)
+    let _ = kill_group(1, 0)
+    check(P_COUNT == first + 3 && not P_WAKEABLE[first] && P_WAKEABLE[first + 1] &&
+              not P_WAKEABLE[first + 2],
+          "a kill is plain, a wait is wakeable, and a signal to a group is plain after it")
 }
 
 /// A start-up with a time left arms the Timer only when it can read a clock.

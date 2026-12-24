@@ -28,7 +28,9 @@ aarch64. `VENDOR.toml` is the pin; `tools/vendor` holds the tree to it.
   structs of `sos_spawn.h` and calls the backend's `__sos_posix_spawn`, and
   `posix_spawnattr_setflags.c` also admits `POSIX_SPAWN_NOSPAWN_NP` (declared in
   `sos_spawn.h`, which a program that spawns with it includes through the
-  `sos` directory). Each says what it does.
+  `sos` directory). `killpg.c` names a group to the backend's `__sos_killpg`
+  by its number, since `kill` reads the negative of group 1 as everyone. Each
+  says what it does.
 - `Saw.toml`: the sources, by directory, and by name in a directory where a
   patch changes one. The block between the `vendor:` marker lines is the tool's.
 - `src/lib.saw`: the Saw file a package has to have, empty.

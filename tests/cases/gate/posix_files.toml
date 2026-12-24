@@ -528,6 +528,11 @@ name = "posix_tty"
 # terminal as fds 0, 1 and 2: `isatty`, `tcgetattr` and `tcsetattr` round
 # trip, `TIOCGWINSZ` answers, a typed line is read through musl, and `^C`
 # at a read that waits for a key ends it at once, with no key lost.
+#
+# Then what a signal reaches, the program being pid 1. `^C` ends the command
+# in front and not one in a session of its own. A signal pid 1 has no handler
+# for does nothing to it, whether typed, sent by its pid, its group or another
+# program, and one it has a handler for runs it.
 arches = ["arm64"]
 image-file = { arm64 = "posix_tty_arm64.toml" }
 # A `^C` and the key with it are typed at once.
@@ -541,6 +546,8 @@ dialogue = [
   { after = "ttyp: $ waits for a key", type = "\u0003" },
   { after = "ttyp: waits for the next key", type = "a" },
   { after = "ttyp: $ waits for ^C and a key", type = "\u0003k" },
+  { after = "ttyp: $ a command in front", type = "\u0003" },
+  { after = "ttyp: $ a command in front", type = "\u0003" },
 ]
 expect-out = [
   "{banner}",
@@ -557,6 +564,18 @@ expect-out = [
   "ttyp: and is the next read's",
   "ttyp: a key typed with ^C is there",
   "ttyp: and each held in the child",
+  "ttyp: the first process is pid 1",
+  "ttyp: ^C ends the command in front",
+  "ttyp: and not the first process, which has no handler for it",
+  "ttyp: nor a command in a session of its own",
+  "ttyp: a kill by its pid or its group does not end it",
+  "ttyp: a command sends it a signal",
+  "ttyp: which does not end it",
+  "ttyp: killpg of group 1 ends a command of it",
+  "ttyp: and not one apart, which a kill of everyone does",
+  "ttyp: ^C ends the next command",
+  "ttyp: and runs the first process's handler",
+  "ttyp: as a kill does",
   "root: procd ended status=65536",
 ]
 expect-absent = ["FAILED", "no terminal"]
@@ -586,3 +605,44 @@ package = "posix/rt"
 file = "src/core/io.saw"
 old = "            let ended = port().resolve(call_at(), RESOLVE_OR_DROP)\n"
 new = "            let ended = CALL_PENDING\n"
+
+[[case]]
+name = "posix_tty_mutant_group_all"
+# The terminal signals its group 1 as everyone but pid 1.
+like = "posix_tty"
+red-by = ["ttyp: FAILED nor a command in a session of its own"]
+
+[[case.mutate]]
+package = "drivers/svc-tty"
+file = "src/main.saw"
+old = "ProcRequest.KillGroup(self.group, sig)"
+new = "ProcRequest.Kill(-self.group, sig)"
+
+[[case]]
+name = "posix_tty_mutant_killpg"
+# `killpg` as musl's own is: the `kill` of the group's negative.
+like = "posix_tty"
+red-by = ["ttyp: FAILED and not one apart, which a kill of everyone does"]
+
+[[case.mutate]]
+package = "posix/musl"
+file = "sos/killpg.c"
+old = "return __syscall_ret(__sos_killpg(pgid, sig));"
+new = "return kill(-pgid, sig);"
+
+[[case]]
+name = "posix_tty_mutant_first"
+# Pid 1 takes a signal's default action as any other process does, so the
+# first `^C`, which its child has a handler for, ends the image.
+like = "posix_tty"
+dialogue = [
+  { after = "ttyp: ready", type = "hello\n" },
+  { after = "ttyp: $ waits for a key", type = "\u0003" },
+]
+red-by = ["root: procd ended status=65538"]
+
+[[case.mutate]]
+package = "posix/rt"
+file = "src/core/sigstate.saw"
+old = "    if FIRST.load(order: .Relaxed) {"
+new = "    if false {"
