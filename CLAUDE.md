@@ -177,7 +177,9 @@ drivers/           # userspace device drivers and the protocol packages their
                    # line only once the reply has landed;
                    # nsport/ is a namespace server's access to the kernel
                    # (`nscore`'s `Port` over `sos`, the admission of a
-                   # delivered message, a host's mount handles, a mounted
+                   # delivered message, the processes' own connections
+                   # that `procd` hands over with `Serve`, a host's mount
+                   # handles, a mounted
                    # server's `Mount` and `Covers`, and `rows`, the lengths of a
                    # server's tables from its quota rows, which stops a server
                    # whose row is too short and names the row), and
@@ -293,7 +295,9 @@ posix/             # the POSIX userspace's C and its backend, arm64 only:
                    # the signals: `sig-` modes, and in jumps.c handlers that
                    # jump out of a call: `jump-` modes), nativeread (a
                    # native `read` in Saw, linked
-                   # ahead of musl's archive, beside `fread` on one fd);
+                   # ahead of musl's archive, beside `fread` on one fd),
+                   # beside (a program that opens, spawns and pipes beside
+                   # two that fill their connections);
                    # layouts.c, the layout check's C;
                    # core/, corefiles/, coreprocs/ and ipccosts/, Saw programs
                    # under musl's start-up that call the core's operations
@@ -334,7 +338,11 @@ tests/             # kernel entries, test packages, hand-assembled payloads
                    # its status word, for the `posix_files` family; hog/ is a
                    # client that takes every place a file server gives it,
                    # hog-neighbour/ the program beside it that must still be
-                   # served, and hogkit/ what the two share);
+                   # served, serve-client/ a client that hands
+                   # `namespaced` and `piped` connections of its own,
+                   # serve-refuser/ and serve-refused/ a service that
+                   # refuses `procd`'s and the launcher that meets it, and
+                   # hogkit/ what these share);
                    # images/ holds hand-written image descriptions (TOML,
                    # docs/formats.md); product/ the gate's
                    # product fixture; xtensa-esp32/probe/ the plain ESP32's

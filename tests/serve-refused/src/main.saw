@@ -1,0 +1,55 @@
+//! Spawns through a `procd` whose two services refuse the connections it hands
+//! them for the first `REFUSED` spawns, one or the other
+//! (`tests/serve-refuser`): each spawn is `EAGAIN` and starts nothing. There are more of them than the
+//! machine has process bodies, or `procd` handles and rows to spare, so a
+//! refusal that kept any of what its spawn had taken would end them early. The
+//! spawn after them starts, and its child is pid 1: no pid was given.
+
+import sos.{PipeInlet}
+import procdkit
+import sosmain
+
+static TAG_NS: UInt = 2
+static TAG_PROC: UInt = 3
+
+static REFUSED: Int = 100
+
+func failed(what: String, n: Int) -> Int {
+    print("SOS refused: FAILED: {}: {}", what, n)
+    1
+}
+
+func main() -> Int {
+    var set = sosmain.take_boot_set()
+    guard var ns_rec = set.take(TAG_NS) else { return failed("no namespace", 0) }
+    guard let ns = ns_rec.take_inlet() else { return failed("no namespace", 0) }
+    guard var proc_rec = set.take(TAG_PROC) else { return failed("no procd", 0) }
+    guard let proc = proc_rec.take_inlet() else { return failed("no procd", 0) }
+    var argv = Vector<String>()
+    try! argv.push("/bin/child")
+    try! argv.push("hello")
+    for n in 1..=REFUSED {
+        let (errno, _) = spawn(&ns, &proc, &argv)
+        if errno != procdkit.EAGAIN { return failed("spawn {n} is refused", errno) }
+    }
+    print("SOS refused: {} spawns are answered EAGAIN", REFUSED)
+    let (errno, pid) = spawn(&ns, &proc, &argv)
+    if errno != 0 { return failed("the spawn after them", errno) }
+    print("SOS refused: the one after them starts, as pid {}", pid)
+    // `procd` says what it still holds when it reads the child's end. This
+    // program runs above the child, which ends while it waits for another.
+    let (again, _) = spawn(&ns, &proc, &argv)
+    if again != 0 { return failed("a second spawn after them", again) }
+    let there = procdkit.kill(&proc, pid, 0)
+    if there != procdkit.ESRCH { return failed("the first is still there", there) }
+    print("SOS refused: and it is read ended, with nothing kept")
+    0
+}
+
+/// A spawn of the program, whose lines are printed here until it ends.
+func spawn(ns: &PipeInlet, proc: &PipeInlet, argv: &Vector<String>) -> (Int, Int) {
+    var sink = try procdkit.sink_make() catch { return (procdkit.NO_ANSWER, 0) }
+    let (errno, pid) = procdkit.spawn(&ns, &proc, &argv, 0, 0, sink.inlet.take())
+    if errno == 0 { let _ = procdkit.serve_sink(&sink.waiter, "refused", "") }
+    (errno, pid)
+}

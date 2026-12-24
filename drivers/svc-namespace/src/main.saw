@@ -9,9 +9,19 @@
 // # The loop
 //
 // One serving thread, and every delivery through the Waiter: a request on
-// the namespace connection, a request on a mount handle (`Mount`, `Covers`),
-// and a mount handle's far end gone. The namespace connection and each mount
-// handle's server end are given to the Waiter, which owns them.
+// the namespace connection or on a process's, a request on a mount handle
+// (`Mount`, `Covers`), a mount handle's far end gone, a process's connection
+// whose client is gone, and room on the connection to a mounted server. The
+// namespace connection, each process's and each mount handle's server end are
+// given to the Waiter, which owns them.
+//
+// # The connections
+//
+// The image makes the namespace connection, which the process server and the
+// image's own clients share. The process server hands over one more for each
+// process it starts, with a `Serve` on that one (`nsport.take_serve`), so what
+// a process leaves uncollected in its ring keeps no other process waiting. A
+// process's own connection takes no `Serve`.
 //
 // # Mounts
 //
@@ -24,14 +34,15 @@
 //
 // # The end
 //
-// The process ends, exit 0, when the namespace connection has no client end
-// left and every mount handle's far end is gone.
+// The process ends, exit 0, when neither the namespace connection nor any
+// process's has a client end left and every mount handle's far end is gone.
 
-import sos.{AttachMode, WaitResult}
+import sos.{AttachMode, PipeMsg, PipeRequest, WaitResult}
 import nscore.{MAX_MOUNTS, NsCore, Source}
 import nscore.notree.{NoTree}
 import nsport
-import nsport.{NO_DESCS, Own, SosPort}
+import nsport.{NO_DESCS, Own, Served, SosPort, take_serve}
+import nsproto.{SERVED_MAX}
 import sosmain
 import mountconfig
 
@@ -40,13 +51,17 @@ static TAG_NS: UInt = 2
 static KEY_NS: UInt = 1
 /// Mount `i`'s handle is attached under `KEY_MOUNT + i`.
 static KEY_MOUNT: UInt = 8
-/// The port's own keys, the last of the process's: its description
-/// connections', and past them one for each held request it watches.
-static KEY_CONN: UInt = 32
+/// The processes' connections are attached under the `SERVED_MAX` keys from
+/// this one.
+static KEY_SERVED: UInt = 32
+/// The port's own keys, the last of the process's: one for each connection to a
+/// mounted server, and past them one for each held request it watches.
+static KEY_PORT: UInt = KEY_SERVED + (SERVED_MAX as UInt)
 
 /// What of its rows the process itself takes, at its most, as `process.toml`
 /// lists it.
-static OWN: Own = Own(pipes: NO_DESCS, attachments: 9, handles: 15)
+static OWN: Own = Own(pipes: NO_DESCS, attachments: 1 + 2 * MAX_MOUNTS + SERVED_MAX, handles: 15,
+                      mounts: MAX_MOUNTS)
 
 static EXIT_OK: UInt = 0
 static EXIT_FAILED: UInt = 1
@@ -55,6 +70,8 @@ struct Shell {
     port: SosPort,
     core: NsCore,
     tree: NoTree,
+    /// The processes' connections.
+    served: Served,
     /// How many mount handles still have a far end.
     mounts_alive: Int,
 }
@@ -78,20 +95,41 @@ func kind_of(r: &WaitResult) -> Int {
 }
 
 extension Shell {
-    /// A request on the namespace connection, or a forward to it.
-    func ns_message(&var self, wake: WaitResult) {
+    /// A delivery on the namespace connection, a request or a forward to it.
+    func shared(&var self, wake: WaitResult) {
         let w = move wake
         let (_, what) = (move w).open()
         match what {
             case Message(m, r) -> {
-                guard let adm = self.port.admit(Source.Ns, move m, move r) else { return }
-                // An inlet a client sent is not a mount: it is released with
-                // the message, and the core refuses the op.
-                self.core.request(&var self.port, &var self.tree, &adm.inc)
-                nsport.watch_held(&var self.port, &var self.core, &var self.tree, adm.inc.ob)
+                let taken = take_serve(&var self.served, &self.port.waiter, move m, move r)
+                guard let (msg, request) = move taken else { return }
+                self.ns_message(move msg, move request)
             },
             case _ -> {},
         }
+    }
+
+    /// A delivery on the process's connection attached under `key`: a request,
+    /// or its client gone.
+    func process(&var self, key: UInt, wake: WaitResult) {
+        if kind_of(&wake) == KIND_GONE {
+            self.served.let_go(&self.port.waiter, key)
+            return
+        }
+        let w = move wake
+        let (_, what) = (move w).open()
+        match what {
+            case Message(m, r) -> self.ns_message(move m, move r),
+            case _ -> {},
+        }
+    }
+
+    func ns_message(&var self, m: PipeMsg, r: PipeRequest) {
+        guard let adm = self.port.admit(Source.Ns, move m, move r) else { return }
+        // An inlet a client sent is not a mount: it is released with the
+        // message, and the core refuses the op.
+        self.core.request(&var self.port, &var self.tree, &adm.inc)
+        nsport.watch_held(&var self.port, &var self.core, &var self.tree, adm.inc.ob)
     }
 
     /// Mount `i`'s handle has no far end left: whoever held it is gone.
@@ -153,7 +191,7 @@ func run() -> UInt {
         return failed("the Waiter", &error)
     }
     let limits = try nsport.limits(&OWN) catch { return failed("its rows", &error) }
-    let port = try SosPort.new(move waiter, KEY_CONN, &limits) catch {
+    let port = try SosPort.new(move waiter, KEY_PORT, &limits) catch {
         return failed("the port's tables", &error)
     }
     // Anyone may send on its connection, so it takes no one's word for whom a
@@ -161,7 +199,8 @@ func run() -> UInt {
     let core = try NsCore.new(false, false, &limits) catch {
         return failed("the core's tables", &error)
     }
-    var shell = Shell(port: move port, core: move core, tree: NoTree.new(), mounts_alive: 0)
+    var shell = Shell(port: move port, core: move core, tree: NoTree.new(),
+                      served: Served.new(KEY_SERVED), mounts_alive: 0)
     var i = 0
     while i < mountconfig.MOUNTS {
         // Mount `i` is the core's point `i`: the points are declared in the
@@ -186,8 +225,8 @@ func run() -> UInt {
     serve(&var shell)
 }
 
-/// Every delivery, until the namespace connection has no client left and every
-/// mount handle's far end is gone.
+/// Every delivery, until no connection has a client left and every mount
+/// handle's far end is gone.
 func serve(s: &var Shell) -> UInt {
     var ns_gone = false
     while {
@@ -199,8 +238,10 @@ func serve(s: &var Shell) -> UInt {
                 ns_gone = true
                 let _ = s.port.waiter.remove(KEY_NS)
             } else {
-                s.ns_message(move wake)
+                s.shared(move wake)
             }
+        } else if s.served.has(key) {
+            s.process(key, move wake)
         } else if key >= KEY_MOUNT && key < KEY_MOUNT + (MAX_MOUNTS as UInt) {
             let i = (key - KEY_MOUNT) as Int
             if kind == KIND_GONE {
@@ -218,8 +259,11 @@ func serve(s: &var Shell) -> UInt {
             }
         } else if s.port.is_watch(key) {
             nsport.abandoned(&var s.port, &var s.core, &var s.tree, key)
+        } else {
+            let i = s.port.room_of(key)
+            if i >= 0 { nsport.mount_room(&var s.port, &var s.core, i) }
         }
-        if ns_gone && s.mounts_alive == 0 { break }
+        if ns_gone && s.served.count == 0 && s.mounts_alive == 0 { break }
     }
     print("SOS namespaced: done, dropped={} refused={}", s.core.dropped, s.core.refused)
     EXIT_OK

@@ -72,15 +72,28 @@
 //!
 //! # Service ops
 //!
-//! Sent to a service's own connection, one that is no namespace's: the pipe
-//! service's, which no path reaches.
+//! Sent to a service's own connection: `MakePipe` to the pipe service's, which
+//! no path reaches, and `Serve` to that one and to the root namespace's.
 //!
 //! ```text
 //! op        words                              answers
 //! MakePipe  a flags (O_NONBLOCK)               status; the read end's and the
 //!                                              write end's connections,
 //!                                              carried in that order
+//! Serve     -; the outlet of a connection,     status
+//!           carried
 //! ```
+//!
+//! `Serve` asks the server to serve the connection it carries as it serves the
+//! one it came on, for as long as that connection has a client. It is how the
+//! process server gives each process a connection of its own to a service. A
+//! service takes it on the connection its image made and on no other: one that
+//! arrives on a connection `Serve` handed over is `EINVAL`, so a process that
+//! holds such a connection makes no others. `EINVAL` too is one that carries no
+//! outlet. A service keeps room for `SERVED_MAX` of them and answers `ENFILE`
+//! past that, `EBUSY` for a connection a Waiter has already, and `ENOMEM` when
+//! the machine has no room to watch it; whatever refuses it, the connection it
+//! carried is let go.
 //!
 //! # Mount handle ops
 //!
@@ -99,6 +112,14 @@
 
 /// The bytes of a message body: the kernel's `PIPE_BODY_BYTES`.
 public static BODY_BYTES: Int = 128
+
+/// How many connections `Serve` handed over a service keeps at once: two for
+/// each process the process server answers for. One is the living process's.
+/// The other is for one that has ended, whose connection the service lets go of
+/// once it has taken what the process left staged, a ring of messages, and then
+/// its end; a service takes one message from each connection in turn, so that
+/// many processes and one more can have started meanwhile.
+public static SERVED_MAX: Int = 128
 
 /// How many areas a request lends: the kernel's `PIPE_MSG_AREAS`.
 public static AREAS: Int = 2
@@ -174,6 +195,7 @@ public enum NsOp: UInt8 {
     case Covers = 33,
     case Unmount = 34,
     case MakePipe = 40,
+    case Serve = 41,
 }
 
 @synthesize
@@ -224,6 +246,7 @@ extension NsOp {
             case Covers -> OpClass.Mount,
             case Unmount -> OpClass.Mount,
             case MakePipe -> OpClass.Service,
+            case Serve -> OpClass.Service,
         }
     }
 
@@ -256,6 +279,7 @@ extension NsOp {
             case Covers -> 0,
             case Unmount -> 0,
             case MakePipe -> 1,
+            case Serve -> 0,
         }
     }
 
@@ -620,6 +644,9 @@ extension Request {
         r.a = flags as UInt64
         r
     }
+
+    /// The connection to serve rides the message as a carried handle.
+    public static func serve() -> Request { Request(op: NsOp.Serve) }
 
     /// The request with `skip` bytes of its path consumed.
     public func skipping(&self, skip: UInt32) -> Request {

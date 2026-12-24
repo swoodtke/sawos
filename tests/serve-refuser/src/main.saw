@@ -1,0 +1,90 @@
+//! A service that refuses to serve some of the connections it is handed, in
+//! place of `namespaced` or `piped` for `procd`: its build input
+//! `refuserscript` says which `Serve`, counted from 1, and how many it counts.
+//! It serves nothing on a connection it takes, and says, once each, when it has
+//! refused all it refuses and when every connection it took among those counted
+//! has no client end left.
+
+import sos.{AttachMode, PipeMsg, PipeRequest, WaitResult}
+import nsport.{Served, take_serve}
+import nsproto.{NsErr, Reply}
+import refuserscript
+import sosmain
+
+static TAG_SERVICE: UInt = 2
+
+static KEY_SERVICE: UInt = 1
+static KEY_SERVED: UInt = 16
+
+func failed<E: Printable>(what: String, why: &E) -> Int {
+    print("SOS refuser {}: FAILED: {}: {}", refuserscript.name(), what, why)
+    1
+}
+
+/// Whether the delivery says the connection has no client end left.
+func gone(wake: &WaitResult) -> Bool {
+    match wake.what {
+        case Readable(state) -> match state {
+            case PeerGone -> true,
+            case Msg -> false,
+        },
+        case _ -> false,
+    }
+}
+
+func message(wake: WaitResult) -> (PipeMsg, PipeRequest)? {
+    let w = move wake
+    let (_, what) = (move w).open()
+    match what {
+        case Message(m, r) -> { return (move m, move r) },
+        case _ -> { return None },
+    }
+}
+
+func main() -> Int {
+    var set = sosmain.take_boot_set()
+    guard var record = set.take(TAG_SERVICE) else { return failed("no service", &TAG_SERVICE) }
+    guard let outlet = record.take_outlet() else { return failed("no service", &TAG_SERVICE) }
+    let waiter = try sosmain.context().process().waiter_create() catch {
+        return failed("the Waiter", &error)
+    }
+    try waiter.give(outlet: move outlet, key: KEY_SERVICE, mode: AttachMode.Persistent) catch {
+        let (why, back) = move error
+        let _ = move back
+        return failed("the service's attach", &why)
+    }
+    var served = Served.new(KEY_SERVED)
+    var asked = 0
+    var refused = 0
+    var ended = 0
+    while {
+        let wake = try waiter.wait() catch { return failed("wait", &error) }
+        let key = wake.key
+        if gone(&wake) {
+            if key == KEY_SERVICE { return 0 }
+            served.let_go(&waiter, key)
+            ended = ended + 1
+            if ended == refuserscript.COUNTED - refuserscript.REFUSED {
+                print("SOS refuser {}: the {} it took of those have no client left",
+                      refuserscript.name(), ended)
+            }
+            continue
+        }
+        // What arrives on a connection it took is dropped.
+        guard let (m, r) = message(move wake) else { continue }
+        if key != KEY_SERVICE { continue }
+        asked = asked + 1
+        if refuserscript.refuses(asked) {
+            let f = Reply.status(NsErr.ENFILE)
+            let _ = move m
+            let _ = (move r).reply(&f.bytes, f.len)
+            refused = refused + 1
+            if refused == refuserscript.REFUSED {
+                print("SOS refuser {}: refused {} of {}", refuserscript.name(), refused,
+                      refuserscript.COUNTED)
+            }
+            continue
+        }
+        let _ = take_serve(&var served, &waiter, move m, move r)
+    }
+}

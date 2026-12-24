@@ -52,13 +52,26 @@
 // claim could not be watched is answered `EINTR`, and a watch for room in a
 // signal pipe is made again at the next signal to that process.
 //
+// # A process's connections
+//
+// A process has four, all charged to it: to this server, its signal pipe, and
+// one of its own to `namespaced` and to `piped`. The last two are made here and
+// their serving ends handed over with a `Serve` on the connection the image
+// gave this server (`connect`), so what a process leaves uncollected in a ring
+// of its own keeps no other process from either. The server answers before the
+// process is started; one that takes no more, or does not answer, fails the
+// spawn with `EAGAIN`, and what was made for the process goes with it: a
+// connection already handed over loses its client end. Neither ever waits for
+// this server, and only the image's own clients share the connection a `Serve`
+// goes on, so the call is one round of the other's turns.
+//
 // # The first programs
 //
 // A thread of its own launches each program of `firstprograms` as a client of
 // `procd`, over a connection no process owns that is made for it: it opens the
 // program through the `namespaced` inlet, asks its `Image`, and sends the
-// spawn as any client does, so the program starts with the spawn right and a
-// sibling of that inlet. The real external connection is attached to the
+// spawn as any client does, so the program starts with the spawn right. The
+// real external connection is attached to the
 // Waiter once the thread is done, so every first program's attachments are
 // older than it.
 //
@@ -113,10 +126,13 @@ import procserve
 import procserve.{ChildSpec, CopyError, DeathRecord, Handle, Host, Procd, Served}
 import procserve.host.{HandleKind}
 import sosmain
+import childpipes
 import procdlog.{per_death}
 import firstprograms.{COUNT, args, envs}
 
 static_assert(procproto.BODY_BYTES == PIPE_BODY_BYTES, "the wire's body is the kernel's")
+static_assert(nsproto.SERVED_MAX >= 2 * PROCS_MAX,
+              "a service has room for the connections of twice the processes")
 
 /// The tags `procd` finds its records under.
 static TAG_EXTERNAL: UInt = 2
@@ -159,13 +175,9 @@ static CHILD_SYSTEM: UInt32 = (SystemRight.ProcessSelf | SystemRight.ClockGet
 static CHILD_POOL: UInt32 = (PoolRight.Allocate | PoolRight.Map | PoolRight.MapWrite
                              | PoolRight.Transfer | PoolRight.Mint)
 
-/// What a child's sibling of the `piped` inlet may do.
-static CHILD_PIPED: UInt32 = (PipeInletRight.Post | PipeInletRight.Wait | PipeInletRight.Transfer
-                              | PipeInletRight.Mint)
-
-/// What a child keeps of the inlet of its own connection to `procd`, and of
-/// the outlet of its signal pipe.
-static KEEP_PROC: UInt32 = PipeInletRight.Post | PipeInletRight.Wait
+/// What a child keeps of the inlet of each connection of its own, to this
+/// server, `namespaced` and `piped`, and of the outlet of its signal pipe.
+static KEEP_CLIENT: UInt32 = PipeInletRight.Post | PipeInletRight.Wait
 static KEEP_SIGNALS: UInt32 = PipeOutletRight.Take | PipeOutletRight.Wait
 
 /// What a child keeps of its spawn record.
@@ -186,7 +198,10 @@ static QUOTA_TIMERS: UInt16 = 2
 static QUOTA_MEMORIES: UInt16 = 64
 static QUOTA_MAPPINGS: UInt16 = 32
 static QUOTA_HANDLES: UInt16 = 192
-static QUOTA_PIPES: UInt16 = 8
+/// Those this server makes for it, and the ones the image lets a process make
+/// for itself, which is none unless it says so: the servers' connections come
+/// from the same slab of the kernel's, and a program must not use it up.
+static QUOTA_PIPES: UInt16 = (4 + childpipes.OWN) as UInt16
 /// The signal thread's two, and a `poll` of every fd with its timer.
 static QUOTA_ATTACHMENTS: UInt16 = 131
 static_assert((QUOTA_ATTACHMENTS as Int) == 3 + FD_ROOM,
@@ -302,6 +317,9 @@ extension Kid: NoCopy {}
 struct KernelHost {
     waiter: Waiter,
     pool: Pool,
+    /// The inlets the image gave it, through which it hands a process's own
+    /// connections over.
+    ns: PipeInlet,
     piped: PipeInlet,
     slots: Vector<Slot>,
     /// The obligations taken and not yet answered, by ticket, and the op each
@@ -333,8 +351,8 @@ struct KernelHost {
 extension KernelHost: NoCopy {}
 
 extension KernelHost {
-    static func new(waiter: Waiter, pool: Pool, piped: PipeInlet, offset: Int64) -> KernelHost {
-        KernelHost(waiter: move waiter, pool: move pool, piped: move piped,
+    static func new(waiter: Waiter, pool: Pool, ns: PipeInlet, piped: PipeInlet, offset: Int64) -> KernelHost {
+        KernelHost(waiter: move waiter, pool: move pool, ns: move ns, piped: move piped,
                    slots: Vector<Slot>(), requests: Vector<PipeRequest?>(), ops: Vector<ProcOp>(),
                    ticket_conns: Vector<Int>(), watched: Vector<Bool>(),
                    records: Vector<RecordSlot>(), kids: Vector<Kid>(), next_kpid: 1,
@@ -918,7 +936,7 @@ extension KernelHost {
             self.note_quota("the Add of a connection's serving end", error)
             return errno_of(&error)
         }
-        try child.give(inlet: move conn_inlet, tag: TAG_PROC, keep: KEEP_PROC) catch {
+        try child.give(inlet: move conn_inlet, tag: TAG_PROC, keep: KEEP_CLIENT) catch {
             let (why, back) = move error
             let _ = move back
             return errno_of(&why)
@@ -943,20 +961,8 @@ extension KernelHost {
             let _ = move back
             return errno_of(&why)
         }
-        let piped = try self.piped.mint(CHILD_PIPED) catch { return errno_of(&error) }
-        try child.give(inlet: move piped, tag: TAG_PIPED) catch {
-            let (why, back) = move error
-            let _ = move back
-            return errno_of(&why)
-        }
-        guard let namespace = self.slots[spec.namespace.id].inlet.take() else {
-            return Errno.EINVAL
-        }
-        try child.give(inlet: move namespace, tag: TAG_NAMESPACE) catch {
-            let (why, back) = move error
-            let _ = move back
-            return errno_of(&why)
-        }
+        try connect(&child, &self.ns, TAG_NAMESPACE)
+        try connect(&child, &self.piped, TAG_PIPED)
         var i = 0
         while i < spec.inlets.len() {
             guard let fd = self.slots[spec.inlets[i].id].inlet.take() else { return Errno.EINVAL }
@@ -979,6 +985,24 @@ extension KernelHost {
         }
         return move signal_inlet
     }
+}
+
+/// Makes a connection of the child's own, has the server at the far end of
+/// `server` serve it, and gives the child its inlet under `tag`. A server that
+/// refuses, or is gone, is `EAGAIN`.
+func connect(child: &Process, server: &PipeInlet, tag: UInt) -> Result<Void, Errno> {
+    let (inlet, outlet) = try child.pipe_create() catch { return errno_of(&error) }
+    let f = nsproto.Request.serve().encode()
+    var handles = PipeHandles.none()
+    handles.put(0, move outlet)
+    let msg = try server.send_with(&f.bytes, f.len, &var handles) catch { return Errno.EAGAIN }
+    if msg.bytes[0] != nsproto.NsErr.Ok as UInt8 { return Errno.EAGAIN }
+    try child.give(inlet: move inlet, tag: tag, keep: KEEP_CLIENT) catch {
+        let (why, back) = move error
+        let _ = move back
+        return errno_of(&why)
+    }
+    return
 }
 
 // =============================================================================
@@ -1184,11 +1208,11 @@ func first_stack_top() unsafe -> UInt {
     base + (FIRST_STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
 }
 
-/// What the launching thread is given: the `namespaced` inlet, which the
-/// server keeps, and the inlet of the connection it spawns over, which the
-/// thread takes and lets go of at its end.
+/// What the launching thread is given, which it takes and lets go of at its
+/// end: a sibling of the `namespaced` inlet, and the inlet of the connection it
+/// spawns over.
 struct Launch {
-    ns: PipeInlet,
+    ns: PipeInlet?,
     proc: PipeInlet?,
 }
 
@@ -1304,7 +1328,6 @@ func launch_one(ns: &PipeInlet, proc: &PipeInlet, run: Int) unsafe -> Bool {
     let (_, _, file) = first_open(&ns, path, O_EXEC)
     guard var conn = move file else { return first_stop(path, "it cannot be opened") }
     guard let image = first_image(&conn) else { return first_stop(path, "its Image is refused") }
-    let sibling = try ns.mint() catch { return first_stop(path, "no sibling of its namespace") }
     // The terminal is the program's when it opens; a program without one
     // starts with no fds, and the reason is said.
     let (status, kind, console) = first_open(&ns, "/dev/console", O_RDWR)
@@ -1337,7 +1360,6 @@ func launch_one(ns: &PipeInlet, proc: &PipeInlet, run: Int) unsafe -> Bool {
     try block.write_into(&var FIRST_BLOCK[0..length]) catch { return first_stop(path, "its block") }
     var handles = PipeHandles.none()
     handles.put(0, move image)
-    handles.put(1, move sibling)
     var taken = 0
     while taken < length {
         let piece = piece_len(length, taken)
@@ -1377,9 +1399,10 @@ static FIRST_FAILED: Atomic<Int>
 func launch_thread(arg: UInt) unsafe sync -> UInt {
     borrow var held = (arg as UnsafePointer<Launch>)[0..1] {
         guard let proc = held[0].proc.take() else { return EXIT_FAILED }
+        guard let ns = held[0].ns.take() else { return EXIT_FAILED }
         var run = 0
         while run < COUNT {
-            if not launch_one(&held[0].ns, &proc, run) {
+            if not launch_one(&ns, &proc, run) {
                 FIRST_FAILED.store(1)
                 return EXIT_FAILED
             }
@@ -1401,8 +1424,8 @@ static ROW_WAITERS: Int = 4
 static ROW_TIMERS: Int = 1
 static ROW_MEMORIES: Int = 136
 static ROW_MAPPINGS: Int = 16
-static ROW_HANDLES: Int = 1522
-static ROW_PIPES: Int = 8
+static ROW_HANDLES: Int = 1514
+static ROW_PIPES: Int = 4 + childpipes.OWN
 static ROW_ATTACHMENTS: Int = 460
 
 /// The handles it holds once it has started, beyond the serving ends it
@@ -1455,7 +1478,7 @@ func rights_hold(held: Result<UInt32, SosStatus>, what: String, need: UInt32, ri
 
 /// The rights it holds over what it was given: its System handle can create
 /// processes and mint siblings, its pool allocate, map and mint, and its
-/// `namespaced` and `piped` inlets mint.
+/// `namespaced` and `piped` inlets send, the first mint the launching thread's.
 func rights_hold_all(pool: &Pool, piped: &PipeInlet, ns: &PipeInlet) -> Bool {
     let held = try sosmain.context().system().rights() catch { 0 }
     let system = Result<UInt32, SosStatus>.Ok(held)
@@ -1466,7 +1489,8 @@ func rights_hold_all(pool: &Pool, piped: &PipeInlet, ns: &PipeInlet) -> Bool {
         rights_hold(pool.rights(), "its pool", PoolRight.Map as UInt32, "Map") &&
         rights_hold(pool.rights(), "its pool", PoolRight.MapWrite as UInt32, "MapWrite") &&
         rights_hold(pool.rights(), "its pool", PoolRight.Mint as UInt32, "Mint") &&
-        rights_hold(piped.rights(), "its piped inlet", PipeInletRight.Mint as UInt32, "Mint") &&
+        rights_hold(piped.rights(), "its piped inlet", PipeInletRight.Post as UInt32, "Post") &&
+        rights_hold(ns.rights(), "its namespaced inlet", PipeInletRight.Post as UInt32, "Post") &&
         rights_hold(ns.rights(), "its namespaced inlet", PipeInletRight.Mint as UInt32, "Mint")
 }
 
@@ -1551,7 +1575,7 @@ func run() unsafe -> UInt {
         return failed("the Waiter", &error)
     }
     var shell = Shell(core: Procd<KernelHost>.new(KernelHost.new(move waiter, move pool,
-                                                                  move piped, offset)))
+                                                                  move ns, move piped, offset)))
     let conn = shell.core.connect_external()
     if not handles_at_rest(1) { return EXIT_FAILED }
     var pending: PipeOutlet? = move external
@@ -1570,7 +1594,10 @@ func run() unsafe -> UInt {
     try shell.core.host.watch(move outlet, launching) catch {
         return failed("the first programs' connection's attach", &error)
     }
-    var launch = Launch(ns: move ns, proc: move inlet)
+    let sibling = try shell.core.host.ns.mint() catch {
+        return failed("the first programs' namespace inlet", &error)
+    }
+    var launch = Launch(ns: move sibling, proc: move inlet)
     let arg = ((&var launch) as UnsafePointer<Launch>) as UInt
     let thread = try sosmain.context().process().thread_create(run: launch_thread, arg: arg,
                                                               stack_top: first_stack_top()) catch {

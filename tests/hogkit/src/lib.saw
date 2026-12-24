@@ -1,14 +1,16 @@
-//! What the `hog_*` cases' two programs do to tmpfs through `namespaced`: take
-//! every description, or every held request, that one client may have, and say
-//! how many that was.
+//! What the `hog_*` cases' programs do: take every description, or every held
+//! request, that one client may have of tmpfs, and say how many that was; fill
+//! a connection's ring with requests whose answers are not collected; and ask a
+//! service to serve a connection of the program's own.
 //!
 //! No step waits on a clock. A request is known to be held, and not merely on
 //! its way, once a later request on the same connection has been answered: a
 //! connection's messages are taken in the order they were posted.
 
-import sos.{PipeInlet, PipeMsg, PipeReply, SosStatus, PIPE_BODY_BYTES}
+import sos.{PipeAreas, PipeHandles, PipeInlet, PipeMsg, PipeOutlet, PipeReply, SosStatus,
+            PIPE_BODY_BYTES}
 import nsproto
-import nsproto.{Frame, Request}
+import nsproto.{Frame, MAX_INLINE_DATA, Request}
 import sosmain
 
 static_assert(nsproto.BODY_BYTES == PIPE_BODY_BYTES, "the wire's body is the kernel's")
@@ -18,6 +20,9 @@ public static MODE_OPEN: Int = 0
 public static MODE_HELD: Int = 1
 
 public static OK: Int = 0
+public static EBUSY: Int = 16
+public static EINVAL: Int = 22
+public static ENFILE: Int = 23
 public static ENOMEM: Int = 12
 public static EMFILE: Int = 24
 /// What a call that never got an answer reports.
@@ -65,6 +70,74 @@ public func status_of(r: &Result<PipeMsg, SosStatus>) -> Int {
         case Ok(msg) -> msg.bytes[0] as Int,
         case Err(_) -> NO_ANSWER,
     }
+}
+
+/// The status a `Serve` of `outlet` on `service` answers.
+public func serve_outlet(service: &PipeInlet, outlet: PipeOutlet) -> Int {
+    let f = Request.serve().encode()
+    var handles = PipeHandles.none()
+    handles.put(0, move outlet)
+    status_of(&service.send_with(&f.bytes, f.len, &var handles))
+}
+
+/// Asks the service behind `service` to serve a new connection of this
+/// process's: the answer's status, and with 0 the connection.
+public func serve_new(service: &PipeInlet) -> Opened {
+    let (inlet, outlet) = try sosmain.context().process().pipe_create() catch {
+        return Opened(status: NO_ANSWER, conn: None)
+    }
+    let status = serve_outlet(&service, move outlet)
+    if status != OK { return Opened(status: status, conn: None) }
+    Opened(status: status, conn: move inlet)
+}
+
+/// Posts a `Stat` of `path`, whose bytes are lent until it is answered.
+public func post_stat(ns: &PipeInlet, path: String) unsafe -> Result<PipeReply, SosStatus> {
+    for i in 0..path.len() { PATH[i] = path.byte_at(i) }
+    var areas = PipeAreas.none()
+    areas.lend_read(0, ((&var PATH) as UnsafePointer<UInt>) as UInt, path.len() as UInt)
+    var none = PipeHandles.none()
+    let f = Request.stat(0).encode()
+    ns.post_areas(&f.bytes, f.len, &var none, &areas)
+}
+
+/// The status a `Stat` of `path` answers.
+public func stat(ns: &PipeInlet, path: String) -> Int {
+    let claim = try post_stat(&ns, path) catch { return NO_ANSWER }
+    status_of(&(move claim).resolve())
+}
+
+/// The status a `Stat` of `path` answers that carries the path itself, and so
+/// leaves the bytes a posted one lends as they are.
+public func stat_inline(ns: &PipeInlet, path: String) -> Int {
+    var bytes: [UInt8; MAX_INLINE_DATA] = [0; MAX_INLINE_DATA]
+    for i in 0..path.len() { bytes[i] = path.byte_at(i) }
+    let f = Request.stat(0).with_inline(&bytes, path.len()).encode()
+    status_of(&ns.send(&f.bytes, f.len))
+}
+
+/// How many turns an answer is waited for that a server owes. The servers run
+/// above their clients, so one that can answer has done so within a few; the
+/// bound is for one that never will.
+static ANSWER_TURNS: Int = 10_000
+
+/// Waits, in turns, until every one of `claims` has its answer, which stays
+/// uncollected: how many have one.
+public func wait_answered(claims: &Vector<PipeReply>) -> Int {
+    var turns = 0
+    for i in 0..claims.len() {
+        while turns < ANSWER_TURNS {
+            let answered = try claims[i].ready() catch { true }
+            if answered { break }
+            yield_now()
+            turns = turns + 1
+        }
+    }
+    var n = 0
+    for i in 0..claims.len() {
+        if try claims[i].ready() catch { true } { n = n + 1 }
+    }
+    n
 }
 
 public func yield_now() {

@@ -7,7 +7,10 @@
 //! (`take` pops one as an `Incoming`). The server answers through `Net` as its
 //! `Port`: area ops, replies, forwards and connections. A forward moves the
 //! obligation to the far server's inbox, whose `Incoming` is marked forwarded
-//! and carries no meta, as in the kernel.
+//! and carries no meta, as in the kernel. An inbox is a connection's ring: a
+//! forward that finds `INBOX` requests not yet taken is refused for room, and
+//! `room_at` says when a server the core asked to be told of (`watch_room`) has
+//! some again.
 //!
 //! # Both outcomes of a bad area
 //!
@@ -28,7 +31,7 @@
 //! reports as `EIO`.
 
 import nscore.areas.{Incoming, Source}
-import nscore.port.{AreaAccess, AreaDir, AreaEnd, AreaMeta, Chunk, Conn, Link, Ob, Port}
+import nscore.port.{AreaAccess, AreaDir, AreaEnd, AreaMeta, Chunk, Conn, Link, Ob, Passed, Port}
 import nscore.tree.{Buf}
 import nsproto.{AREAS, AREA_BYTES, Frame, NsErr, Request}
 
@@ -133,6 +136,11 @@ public struct Net {
     head: [Int; MAX_SERVERS],
     count: [Int; MAX_SERVERS],
     dead: [Bool; MAX_SERVERS],
+    /// The servers whose inboxes are watched for room, how often one was asked
+    /// for, and whether asking is refused.
+    room_watched: [Bool; MAX_SERVERS],
+    room_asks: Int,
+    room_refused: Bool,
     /// Pids whose requests' areas answer `Gone`.
     ended: [UInt32; 8],
     ended_count: Int,
@@ -179,7 +187,8 @@ extension Net {
         var exch = Vector<Exch>()
         for _i in 0..exchanges { try! exch.push(blank_exch) }
         Net(exch: move exch, inbox: [blank_inc; 64], head: [0; MAX_SERVERS],
-            count: [0; MAX_SERVERS], dead: [false; MAX_SERVERS], ended: [0; 8],
+            count: [0; MAX_SERVERS], dead: [false; MAX_SERVERS],
+            room_watched: [false; MAX_SERVERS], room_asks: 0, room_refused: false, ended: [0; 8],
             ended_count: 0, violations: 0, conn_used: [false; MAX_CONNS], conns_made: 0,
             conns_closed: 0,
             conn_room: -1, area_ops: 0, forwards: 0, len_queries: 0, copied: 0,
@@ -278,6 +287,15 @@ extension Net {
     }
 
     public func pending(&self, server: Int) -> Int { self.count[server] }
+
+    /// Whether `server`'s inbox is watched and has room, or the server is dead:
+    /// the one delivery the watch makes, which ends it.
+    public func room_at(&var self, server: Int) -> Bool {
+        if not self.room_watched[server] { return false }
+        if not self.dead[server] && self.count[server] >= INBOX { return false }
+        self.room_watched[server] = false
+        true
+    }
 
     /// The client is done with request `e`: its slot is free for another.
     public func release(&var self, e: Int) { self.exch[e].used = false }
@@ -507,17 +525,25 @@ extension Net: Port {
         self.exch[ob.id].carried2 = second.id
     }
 
-    func forward(&var self, ob: Ob, to: Link, f: &Frame) -> Result<Void, AreaEnd> {
+    func forward(&var self, ob: Ob, to: Link, f: &Frame) -> Passed {
         if not self.live(ob) || to.id < 0 || to.id >= MAX_SERVERS {
             self.violations = self.violations + 1
-            return AreaEnd.Gone
+            return Passed.Gone
         }
-        if self.dead[to.id] { return AreaEnd.Gone }
+        if self.dead[to.id] { return Passed.Gone }
+        if self.count[to.id] >= INBOX { return Passed.Full }
         self.forwards = self.forwards + 1
         self.exch[ob.id].holder = to.id
         self.push(to.id, Incoming(ob: ob, source: Source.Ns, frame: f, pid: 0, forwarded: true,
                                   areas: [AreaMeta.none(); AREAS], carried: None))
-        return
+        Passed.Sent
+    }
+
+    func watch_room(&var self, to: Link) -> Bool {
+        self.room_asks = self.room_asks + 1
+        if self.room_refused { return false }
+        self.room_watched[to.id] = true
+        true
     }
 
     func open_conn(&var self) -> Result<Conn, NsErr> {

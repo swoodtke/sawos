@@ -3,7 +3,7 @@
 // one; `Covers` is not an op of a namespace connection, so a client holding
 // one cannot cover names.
 
-import nscore.{Chunk, Conn, Link, NsCore, Source}
+import nscore.{Chunk, Conn, Limits, Link, NsCore, Source}
 import nscore.fake.{Lent, Net}
 import nscore.harness.{check, open_at, serve, test_core}
 import nscore.notree.{NoTree}
@@ -149,7 +149,41 @@ func st(net: &Net, e: Int) -> NsErr {
     net.status(e)
 }
 
+/// A mounted server's second `Covers` has its mount's own place in the host's
+/// held table: clients that have filled the rest do not cost the server the
+/// names mounted over it later, nor does it take a place of theirs.
+func a_full_table() {
+    var none = NoTree.new()
+    var net = Net.new()
+    var host = try! NsCore.new(false, false, &Limits(descs: 0, held: 2, mounts: 2))
+    let root = try! host.declare("")
+    let late = try! host.declare("/late")
+    let made = net.call_mount(0, Source.Mount(root), 40, Link(id: 1))
+    let first = net.call(0, Source.Mount(root), &Request.covers(), 40, Lent.sink(100), Lent.absent())
+    for c in 0..2 {
+        let _ = net.call(0, Source.Ns, &Request.stat(0), (7 + c) as UInt32, Lent.text("/late/a"),
+                         Lent.absent())
+    }
+    serve(&var net, 0, &var host, &var none)
+    check(st(&net, first) == NsErr.Ok && host.held.count == 2, "clients have every place there is")
+    // The port gives an answered request's number to the next.
+    net.release(made)
+    net.release(first)
+    let over = net.call(0, Source.Ns, &Request.stat(0), 9, Lent.text("/late/a"), Lent.absent())
+    let second = net.call(0, Source.Mount(root), &Request.covers(), 40, Lent.sink(100), Lent.absent())
+    serve(&var net, 0, &var host, &var none)
+    check(st(&net, over) == NsErr.ENOMEM, "a third client is told there is none")
+    check(not net.answered(second), "the server's Covers is held all the same")
+    check(host.held.count == 2 && host.held.of_client(40) == 0, "and is not one of the clients' places")
+    net.call_mount(0, Source.Mount(late), 41, Link(id: 2))
+    serve(&var net, 0, &var host, &var none)
+    check(net.answered(second) && net.status(second) == NsErr.Ok, "and the Covers tells of the mount")
+    check(host.held.count == 0 && host.held.end == 0, "the table is empty")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
 func main() {
     let held = scenario()
     check(held == "", "covers: {held}")
+    a_full_table()
 }

@@ -1,0 +1,181 @@
+// The one connection to a mounted server, whose ring is full: every lookup of
+// every client under the mount goes over it, so one that finds no room waits in
+// the host's held table and goes on when room comes, and none is refused for
+// want of it or overtakes another. Under a mount that comes late the same holds
+// for all that waited. What waits is let go when its client gives up, answered
+// `ENXIO` when the server is gone, whichever way the host learns it, and
+// `ENOMEM` when the host cannot be told of room.
+
+import nscore.{Link, NsCore, Ob, Source}
+import nscore.fake.{INBOX, Lent, Net}
+import nscore.harness.{check, serve, tell_room, test_core}
+import nscore.notree.{NoTree}
+import nsproto.{NsErr, Reply, Request}
+
+static LOOKUPS: Int = 40
+
+func main() {
+    a_busy_server()
+    a_late_mount()
+    the_server_goes()
+    a_client_gives_up()
+    nothing_tells_of_room()
+}
+
+/// A host with one mount, `/tmp`, whose server is number 1.
+struct Host {
+    net: Net,
+    core: NsCore,
+    none: NoTree,
+    tmp: Int,
+}
+
+extension Host: NoCopy {}
+
+extension Host {
+    static func new(mounted: Bool) -> Host {
+        var h = Host(net: Net.sized(128), core: test_core(false), none: NoTree.new(), tmp: -1)
+        h.tmp = try! h.core.declare("/tmp")
+        if mounted { h.mount() }
+        move h
+    }
+
+    func mount(&var self) {
+        let m = self.net.call_mount(0, Source.Mount(self.tmp), 40, Link(id: 1))
+        self.serve()
+        check(self.net.status(m) == NsErr.Ok, "the mount is made")
+    }
+
+    func serve(&var self) { serve(&var self.net, 0, &var self.core, &var self.none) }
+
+    /// A `Stat` of `/tmp/` and a letter for `n`, by the client whose turn it
+    /// is of three.
+    func stat(&var self, n: Int) -> Int {
+        var path = Lent.text("/tmp/a")
+        path.bytes[5] = (0x30 + n) as UInt8
+        let e = self.net.call(0, Source.Ns, &Request.stat(0), (100 + n % 3) as UInt32, path,
+                              Lent.absent())
+        self.serve()
+        e
+    }
+
+    func stats(&var self, count: Int) -> Vector<Int> {
+        var claims = Vector<Int>()
+        for n in 0..count { try! claims.push(self.stat(n)) }
+        move claims
+    }
+
+    /// The mounted server takes one request and answers it: which it was.
+    func far_takes(&var self) -> Int {
+        guard let inc = self.net.take(1) else { return -1 }
+        self.net.reply(inc.ob, &Reply.status(NsErr.Ok))
+        inc.ob.id
+    }
+
+    /// The mounted server takes every request, each as it comes, and the host
+    /// is told of the room each leaves: each of `claims`, in their order.
+    func far_drains(&var self, claims: &Vector<Int>) {
+        for i in 0..claims.len() {
+            check(self.far_takes() == claims[i], "request {i} reaches the server in its turn")
+            tell_room(&var self.net, &var self.core, 1, self.tmp)
+        }
+        check(self.far_takes() < 0 && self.core.held.count == 0, "and that is all of them")
+        check(self.net.violations == 0, "nothing was sent or answered twice")
+    }
+}
+
+func a_busy_server() {
+    var h = Host.new(true)
+    var claims = h.stats(LOOKUPS)
+    check(h.net.pending(1) == INBOX, "the connection takes what its ring has room for")
+    check(h.core.held.count == LOOKUPS - INBOX, "and the rest wait")
+    for i in 0..LOOKUPS { check(not h.net.answered(claims[i]), "lookup {i} is refused nothing") }
+    check(h.net.room_asks == 1, "room is asked for once, however many wait for it")
+
+    // Room for one, which a lookup that comes now does not take from those
+    // before it.
+    check(h.far_takes() == claims[0], "the server takes the first")
+    let late = h.stat(LOOKUPS)
+    check(h.net.pending(1) == INBOX - 1, "a later lookup goes behind those that wait")
+    check(tell_room(&var h.net, &var h.core, 1, h.tmp), "the host is told of the room")
+    check(h.net.pending(1) == INBOX && h.core.held.count == LOOKUPS - INBOX, "one goes for it")
+
+    let _ = claims.remove(at: 0)
+    try! claims.push(late)
+    h.far_drains(&claims)
+    // With none waiting a lookup goes straight on, and nothing is watched.
+    let asks = h.net.room_asks
+    let last = h.stat(0)
+    check(h.far_takes() == last && h.net.room_asks == asks && not h.net.room_watched[1],
+          "with room and none waiting nothing is watched")
+}
+
+func a_late_mount() {
+    var h = Host.new(false)
+    let claims = h.stats(LOOKUPS)
+    check(h.core.held.count == LOOKUPS && h.net.forwards == 0, "all wait for the mount")
+    h.mount()
+    check(h.net.pending(1) == INBOX && h.core.held.count == LOOKUPS - INBOX,
+          "the mount releases what its connection has room for")
+    h.far_drains(&claims)
+}
+
+/// The mounted server goes while lookups wait for room: known by its mount
+/// handle, by the watch, or by the next lookup sent to it.
+func the_server_goes() {
+    for way in 0..2 {
+        var h = Host.new(true)
+        let claims = h.stats(LOOKUPS)
+        h.net.kill_server(1)
+        if way == 0 {
+            h.core.mount_gone(&var h.net, h.tmp)
+        } else {
+            check(tell_room(&var h.net, &var h.core, 1, h.tmp), "a server gone is told as room")
+        }
+        for i in INBOX..LOOKUPS {
+            check(h.net.status(claims[i]) == NsErr.ENXIO, "what waited is answered ENXIO")
+        }
+        check(h.core.held.count == 0, "and nothing waits")
+        let after = h.stat(0)
+        check(h.net.status(after) == NsErr.ENXIO, "nor will anything after it")
+        // Room told once the mount is dead moves nothing.
+        h.core.mount_room(&var h.net, h.tmp)
+        check(h.net.violations == 0, "nothing was answered twice")
+    }
+    // At the mount itself: a server that is gone before it takes what waited.
+    var h = Host.new(false)
+    let claims = h.stats(3)
+    h.net.kill_server(1)
+    h.mount()
+    for i in 0..3 { check(h.net.status(claims[i]) == NsErr.ENXIO, "ENXIO, each of them") }
+    check(h.core.held.count == 0 && h.net.violations == 0, "and nothing waits")
+}
+
+func a_client_gives_up() {
+    var h = Host.new(true)
+    var claims = h.stats(LOOKUPS)
+    let gone = claims.remove(at: INBOX)
+    h.net.drop_claim(gone)
+    h.core.abandoned(&var h.net, &var h.none, Ob(id: gone))
+    h.net.release(gone)
+    h.far_drains(&claims)
+}
+
+func nothing_tells_of_room() {
+    var h = Host.new(true)
+    let claims = h.stats(INBOX)
+    h.net.room_refused = true
+    let e = h.stat(1)
+    check(h.net.answered(e) && h.net.status(e) == NsErr.ENOMEM,
+          "a lookup that nothing would send on is told so")
+    check(h.core.held.count == 0, "and not kept")
+    // One that waited already is told when the next room cannot be asked for.
+    h.net.room_refused = false
+    let one = h.stat(1)
+    let two = h.stat(2)
+    check(h.far_takes() == claims[0], "the server takes one")
+    h.net.room_refused = true
+    check(tell_room(&var h.net, &var h.core, 1, h.tmp), "room for one of the two")
+    check(not h.net.answered(one) && h.net.status(two) == NsErr.ENOMEM, "the other is answered")
+    check(h.net.violations == 0, "nothing was answered twice")
+}

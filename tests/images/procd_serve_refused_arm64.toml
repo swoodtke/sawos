@@ -1,28 +1,29 @@
-# `procd_spawn`'s image with a ceiling on `procd`'s inlets that leaves out
-# `mint`: `procd` stops at its start, saying its `piped` inlet lacks it.
+# `procd` with two services of the test's in place of `namespaced` and `piped`
+# (`tests/serve-refuser`), which refuse the connections it hands them for a
+# hundred spawns, and a client (`tests/serve-refused`) that makes those spawns
+# and one more. The program it spawns is opened through a `namespaced` that only
+# the client uses. The gate's `procd_serve_refused` case builds it with
+# `sosimage build`.
 #
 # arm64 alone, as `procd_spawn` is.
 format = 1
 
 [image]
-name = "procd_budget_piped"
+name = "procd_serve_refused"
 board = "arm64-virt"
 tick = false
 spawner = "procd"
 arena = 0x20000
 
-# The kernel's slab holds as many connections as the quotas add up to.
-# The processes are the six of the image, the client's driver, its scenario
-# and the most `procd` makes at once; the kernel runs no more than the domain
-# pool holds.
 [limits]
 processes = 64
 threads = 128
-pipes = 128
+pipes = 416
 memories = 512
 mappings = 512
-attachments = 1024
-handle-blocks = 256
+attachments = 1344
+handle-blocks = 800
+waiters = 128
 
 [root]
 package = "stock"
@@ -37,11 +38,6 @@ len = 0x100000
 name = "users"
 len = 0x1800000
 
-# A pool for the raw client's own `Memory`.
-[[pool]]
-name = "scratch"
-len = 0x10000
-
 [[process]]
 name = "namespaced"
 package = "sawos:drivers/svc-namespace"
@@ -53,25 +49,31 @@ package = "sawos:drivers/svc-imagefs"
 on-exit = "shutdown"
 pools = { images = "images" }
 
+# The two services `procd` hands each process's connections to.
 [[process]]
-name = "piped"
-package = "sawos:drivers/svc-pipe"
+name = "refuserns"
+package = "sawos:tests/serve-refuser"
 on-exit = "shutdown"
+inputs = { refuserscript = "tests/images/serve/refuser_ns.saw" }
+
+[[process]]
+name = "refuserpipes"
+package = "sawos:tests/serve-refuser"
+on-exit = "shutdown"
+inputs = { refuserscript = "tests/images/serve/refuser_pipes.saw" }
 
 [[process]]
 name = "procd"
 package = "sawos:drivers/svc-proc"
 on-exit = "shutdown"
-clients = { pipes = "piped.pipes", ns = "namespaced.ns" }
+clients = { pipes = "refuserpipes.service", ns = "refuserns.service" }
 pools = { users = "users" }
 inputs = { procdlog = "tests/images/procdlog/loud.saw" }
-ceilings = { pipe-inlet = ["post", "wait", "transfer"] }
 
 [[process]]
 name = "client"
-package = "sawos:tests/procd-client"
+package = "sawos:tests/serve-refused"
 clients = { ns = "namespaced.ns", proc = "procd.proc" }
-pools = { scratch = "scratch" }
 on-exit = "shutdown"
 
 [[mount]]
@@ -82,5 +84,4 @@ server = "imagefs"
 [archive]
 files = [
   { path = "/bin/child", package = "sawos:tests/procd-child" },
-  { path = "/bin/parent", package = "sawos:tests/procd-parent" },
 ]

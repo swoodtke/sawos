@@ -70,7 +70,8 @@ first column are the usual ones; an image names its processes itself.
 ### Files and names
 
 The namespace is a tree of servers. `namespaced` has no files: it holds the
-image's mount table, and its clients hold the client end of its connection. The
+image's mount table, and its clients hold the client end of a connection to it:
+one the image makes, or for a process that `procd` started, one of its own. The
 image says what is mounted where, and the usual layout is:
 
 | path | server |
@@ -91,7 +92,9 @@ The file is closed when the last handle on that end is let go.
 A mounted server joins the namespace itself. Root gives it a mount handle, the
 client end of a connection its host serves, and it sends `Mount` with the client
 end of its own service. A path under a mount whose server has not arrived yet
-waits; one whose server is gone answers `ENXIO`.
+waits; one whose server is gone answers `ENXIO`. Everybody's requests for a mount
+go to its server over that one connection, and one that finds no room in it
+waits at `namespaced`, in the order it came, and goes on when there is some.
 
 What each file server holds:
 
@@ -112,7 +115,18 @@ one in its table of held requests. Half of each table is kept for processes
 that have nothing in it, and of the other half a process may take a place while
 it holds fewer than are left, so one process alone stops at a quarter. An open
 past that is `EMFILE`, a held request `ENOMEM`, and an open when the whole table
-is taken `ENFILE`. The rule is `drivers/nscore/src/share.saw`.
+is taken `ENFILE`. The pipes `piped` holds are shared out in the same way. The
+rule is `drivers/nscore/src/share.saw`.
+
+**A connection for each process.** A connection holds a few requests at once
+(`PIPE_INFLIGHT`), and each has its slot until its client has collected the
+answer. So a program that collects none fills a connection, and nobody can ask
+anything over it. `procd` therefore makes each process a connection of its own to
+`namespaced` and to `piped`, and hands the serving ends over with a `Serve`
+(`nsproto`) on the connection the image gave it; what a process does to its own
+stops no other. A process's connection takes no `Serve`, so it cannot be used to
+make more. A server that has no place for one more refuses it, and the spawn is
+`EAGAIN`.
 
 The tables are as long as the server's quota rows in the image make them:
 `pipes` for descriptions, and `attachments` for those and the held requests
@@ -140,7 +154,11 @@ parents, groups, sessions, zombies and who is waiting for whom. The image names
 it as its spawner (`[image] spawner`), which makes it the one process of the
 image that root gives the right to create processes. It also holds the pool that
 its children's memory comes from, and a client end of `piped` and of
-`namespaced`.
+`namespaced`, through which it hands each child's own connection to them over.
+
+A process may make no kernel connection for itself, unless the image's build
+input `childpipes` says how many: the kernel has a fixed number, and the servers
+take theirs from them too.
 
 Its build input `firstprograms` names programs it starts by itself. The first of
 them is pid 1. Each gets the terminal, `/dev/console`, as fds 0, 1 and 2 when
@@ -189,7 +207,8 @@ itself into a message to a server.
 - the spawn record, which holds its arguments, environment, pid, umask, working
   directory and signal state;
 - a handle on the pool its memory comes from;
-- a client end of `namespaced`, of `piped` and of `procd`;
+- the client end of a connection of its own to `namespaced`, to `piped` and to
+  `procd`;
 - the serving end of its signal pipe, on which `procd` posts its signals;
 - a client end of the open file behind each fd.
 

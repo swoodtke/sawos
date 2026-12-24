@@ -29,22 +29,25 @@
 //! would refuse the request where it has to hold it. A link whose far end is
 //! gone refuses, which the core takes for a dead mount; the kernel released the
 //! obligation the post carried, so that client's call answers `PeerClosed`, and
-//! the lookups after it `ENXIO`. A far ring with no room, or a table with no
-//! room for the post's claim, leaves the obligation in the carrier: the port
-//! answers the client `EAGAIN` itself and the link stays.
+//! the lookups after it `ENXIO`. A far ring with no room leaves the obligation
+//! in the carrier: the port keeps it, watched again if it was, and says `Full`,
+//! and the core holds the request until the link has room, which `watch_room`
+//! tells it under a key of the link's own. A table with no room for the post's
+//! claim is the machine's want and not the far server's: the port answers the
+//! client `ENOMEM` itself.
 //!
 //! # Held requests
 //!
 //! A request the core holds (a lookup under a point not mounted yet) is
-//! attached to the Waiter for its claim's drop, under a key of its own past
-//! the connections', never reused: `watch` attaches it and `by_key` finds it
-//! when the client has let go, so the core can forget it.
+//! attached to the Waiter for its claim's drop, under a key of its own past the
+//! connections' and the links', never reused: `watch` attaches it and `by_key`
+//! finds it when the client has let go, so the core can forget it.
 
 import sos.{AttachMode, MapAccess, Mapping, Memory, MemoryRight, PipeAreaInfo, PipeHandles,
             PipeInlet, PipeMsg, PipeRequest, Pool, SosStatus, Waiter, PIPE_BODY_BYTES,
             PIPE_MSG_AREAS, WaitResult}
 import nscore.{Buf, AreaAccess, AreaDir, AreaEnd, AreaMeta, Chunk, Conn, Incoming, Limits, Link,
-               Links, Ob, Port, Source}
+               Links, Ob, Passed, Port, Source}
 import nscore
 import nsproto
 import nsproto.{AREAS, Frame, NsErr, Reply}
@@ -81,6 +84,8 @@ public struct SosPort {
     conn_used: Vector<Bool>,
     /// The client end of each namespace connection forwarded over, by `Link`.
     links: Vector<PipeInlet?>,
+    /// Which links are watched for room.
+    rooms: [Bool; LINK_SLOTS],
     /// The key a held obligation's attachment answers under, by `Ob`, or 0.
     keys: Vector<UInt>,
     /// The last key a held obligation was watched under, at first the one
@@ -107,12 +112,14 @@ extension SosPort: NoCopy {}
 extension SosPort {
     /// A port over `waiter`, for a core of these `limits`. It attaches its
     /// connections' server ends under `conn_key` and a key for each of the
-    /// others after it, and the requests it watches under keys past those.
+    /// others after it, the links it watches for room under the `LINK_SLOTS`
+    /// keys after one more, and the requests it watches under keys past those.
     public static func new(waiter: Waiter, conn_key: UInt,
                            limits: &Limits) -> Result<SosPort, AllocError> {
-        var requests = try Vector<PipeRequest?>(capacity: limits.held + 1)
-        var keys = try Vector<UInt>(capacity: limits.held + 1)
-        for _i in 0..=limits.held {
+        let numbers = limits.held + limits.mounts + 1
+        var requests = try Vector<PipeRequest?>(capacity: numbers)
+        var keys = try Vector<UInt>(capacity: numbers)
+        for _i in 0..numbers {
             try requests.push(None)
             try keys.push(0)
         }
@@ -132,8 +139,9 @@ extension SosPort {
         }
         return SosPort(waiter: move waiter, conn_key: conn_key, requests: move requests,
                        inlets: move inlets, conn_used: move conn_used, links: move links,
-                       keys: move keys, last_key: conn_key + (limits.descs as UInt), book: Links.empty(),
-                       pool: None,
+                       rooms: [false; LINK_SLOTS], keys: move keys,
+                       last_key: conn_key + ((limits.descs + LINK_SLOTS) as UInt),
+                       book: Links.empty(), pool: None,
                        image_mem: move image_mem, image_map: move image_map,
                        image_file: [0; IMAGE_SLOTS], image_gen: [0; IMAGE_SLOTS],
                        image_seq: [0; IMAGE_SLOTS], image_used: [false; IMAGE_SLOTS],
@@ -238,6 +246,10 @@ extension SosPort {
     /// client.
     public func drop_link(&var self, at: Int) {
         if at < 0 || at >= LINK_SLOTS { return }
+        if self.rooms[at] {
+            self.rooms[at] = false
+            let _ = self.waiter.remove(self.room_key(at))
+        }
         let _ = self.links[at].take()
     }
 
@@ -249,10 +261,23 @@ extension SosPort {
         -1
     }
 
-    /// Whether `key` is one a held request is watched under.
-    public func is_watch(&self, key: UInt) -> Bool {
-        key > self.conn_key + (self.conn_used.len() as UInt)
+    /// The key link `at` is watched for room under.
+    func room_key(&self, at: Int) -> UInt {
+        self.conn_key + ((self.conn_used.len() + 1 + at) as UInt)
     }
+
+    /// Which link `key` tells of room on, or -1 when it is none's.
+    public func room_of(&self, key: UInt) -> Int {
+        let first = self.room_key(0)
+        if key >= first && key < first + (LINK_SLOTS as UInt) { return (key - first) as Int }
+        -1
+    }
+
+    /// The Waiter told of room on link `at`: that ended its attachment.
+    public func room_delivered(&var self, at: Int) { self.rooms[at] = false }
+
+    /// Whether `key` is one a held request is watched under.
+    public func is_watch(&self, key: UInt) -> Bool { key >= self.room_key(LINK_SLOTS) }
 
     /// The next delivery. One that hands over handles is refused while the
     /// process's `Handle` row has no room for all of them: `QuotaExceeded` with
@@ -354,12 +379,13 @@ extension SosPort: Port {
         let _ = answer(move request, &f, &var handles)
     }
 
-    func forward(&var self, ob: Ob, to: Link, f: &Frame) -> Result<Void, AreaEnd> {
-        if to.id < 0 || to.id >= LINK_SLOTS || self.links[to.id].is_none() {
-            return AreaEnd.Gone
+    func forward(&var self, ob: Ob, to: Link, f: &Frame) -> Passed {
+        if to.id < 0 || to.id >= LINK_SLOTS || self.links[to.id].is_none() || not self.live(ob) {
+            return Passed.Gone
         }
+        let watched = self.keys[ob.id] != 0
         self.unwatch(ob)
-        guard let request = self.take_request(ob) else { return AreaEnd.Gone }
+        guard let request = self.take_request(ob) else { return Passed.Gone }
         var handles = PipeHandles.none()
         handles.put(0, move request)
         let claim = try self.links[to.id]!.post_with(&f.bytes, f.len, &var handles) catch {
@@ -367,21 +393,30 @@ extension SosPort: Port {
                 // The far end is gone, and the kernel released what the post
                 // carried: the client's call answers `PeerClosed`, as a call
                 // does that was with the server when it ended.
-                case PeerClosed -> { return AreaEnd.Gone },
-                // A refusal for room leaves the obligation in the carrier:
-                // it is answered `EAGAIN` here, and the link stays.
+                case PeerClosed -> { return Passed.Gone },
+                // Any other refusal leaves the obligation in the carrier.
+                case WouldBlock -> {
+                    if let rq = handles.take_request(0) { self.requests[ob.id] = move rq }
+                    if not watched || self.watch(ob).is_ok() { return Passed.Full }
+                },
                 case _ -> {
-                    if let rq = handles.take_request(0) {
-                        self.requests[ob.id] = move rq
-                        self.reply(ob, &Reply.status(NsErr.EAGAIN))
-                    }
-                    return
+                    if let rq = handles.take_request(0) { self.requests[ob.id] = move rq }
                 },
             }
+            self.reply(ob, &Reply.status(NsErr.ENOMEM))
+            return Passed.Sent
         }
         // A tell: the claim is let go as the post returns.
         let _ = move claim
-        return
+        Passed.Sent
+    }
+
+    func watch_room(&var self, to: Link) -> Bool {
+        if self.rooms[to.id] { return true }
+        try self.waiter.add(inlet: &self.links[to.id]!, key: self.room_key(to.id),
+                            mode: AttachMode.OneShot) catch { return false }
+        self.rooms[to.id] = true
+        true
     }
 
     func open_conn(&var self) -> Result<Conn, NsErr> {

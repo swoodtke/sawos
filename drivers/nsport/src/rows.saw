@@ -6,14 +6,15 @@
 //!   - an open description is a connection the server makes: its `pipes`
 //!     row, less the connections of its own;
 //!   - a held request is watched, by an attachment: its `attachments` row, less
-//!     the attachments of its own and one for each description.
+//!     the attachments of its own and one for each description and for each
+//!     mount it hosts, whose server keeps one request held (`Covers`).
 //!
 //! A held request is a handle too, so the `handles` row must have room for
-//! every one of them, the request being served and a delivery in hand, beside
-//! the handles of its own. A row that leaves no room for one description, for
-//! the two requests every client is promised, or for those handles is an
-//! image's mistake that would show as a request refused much later, so the
-//! server says which row it is at its start and stops.
+//! every one of them, those `Covers`, the request being served and a delivery
+//! in hand, beside the handles of its own. A row that leaves no room for one
+//! description, for the two requests every client is promised, or for those
+//! handles is an image's mistake that would show as a request refused much
+//! later, so the server says which row it is at its start and stops.
 
 import sos.{PIPE_MSG_HANDLES, QuotaKind, SosStatus}
 import nscore.{FIRST_HELD, Limits}
@@ -26,6 +27,8 @@ public struct Own {
     pipes: Int,
     attachments: Int,
     handles: Int,
+    /// How many mounts it hosts.
+    mounts: Int,
 }
 
 /// `Own.pipes` of a server that opens nothing.
@@ -75,11 +78,12 @@ public func limits(own: &Own) -> Result<Limits, RowError> {
         descs = pipes - own.pipes
     }
     let attachments = try row_of(QuotaKind.Attachment, "attachments")
-    try at_least("attachments", attachments, own.attachments + descs + FIRST_HELD)
-    let held = attachments - own.attachments - descs
+    let taken = own.attachments + descs + own.mounts
+    try at_least("attachments", attachments, taken + FIRST_HELD)
+    let held = attachments - taken
     let handles = try row_of(QuotaKind.Handle, "handles")
-    try at_least("handles", handles, own.handles + held + 1 + DELIVERY_HANDLES)
-    return Limits(descs: descs, held: held)
+    try at_least("handles", handles, own.handles + own.mounts + held + 1 + DELIVERY_HANDLES)
+    return Limits(descs: descs, held: held, mounts: own.mounts)
 }
 
 func row_of(kind: QuotaKind, row: String) -> Result<Int, RowError> {
@@ -87,6 +91,14 @@ func row_of(kind: QuotaKind, row: String) -> Result<Int, RowError> {
         return RowError.Unreadable(row, error)
     }
     return r.limit as Int
+}
+
+/// Holds the process's `kind` row, which its image calls `row`, to `needs`: for
+/// a server whose tables are a fixed length.
+public func row_holds(kind: QuotaKind, row: String, needs: Int) -> Result<Void, RowError> {
+    let limit = try row_of(kind, row)
+    try at_least(row, limit, needs)
+    return
 }
 
 func at_least(row: String, limit: Int, needs: Int) -> Result<Void, RowError> {

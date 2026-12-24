@@ -1,0 +1,185 @@
+//! A client that hands a service connections of its own, as `procd` does for
+//! each process it starts (`nsproto`'s `Serve`). Its build input `servecase`
+//! names what it does:
+//!
+//!   - `serve`: to `namespaced` and to `piped` alike, what a `Serve` answers
+//!     that carries no outlet or one a Waiter has already, that a connection
+//!     handed over is served as the first is and takes no `Serve` itself, that
+//!     the service keeps `SERVED_MAX` of them and no more, and that one let go
+//!     makes room for another;
+//!   - `rooms`: `LOOKUPS` lookups at once, over three connections, under a
+//!     mount whose server is busy, and as many under one whose server comes
+//!     late: more than the one connection to that server has slots for, and each
+//!     is answered.
+//!
+//! No step waits on a clock: a lookup is known to have reached `namespaced`
+//! once a later one on the same connection has its answer.
+
+import sos.{AttachMode, PipeHandles, PipeInlet, PipeReply, Waiter}
+import hogkit.{EBUSY, EINVAL, ENFILE, OK, post_stat, serve_new, serve_outlet, stat, stat_inline,
+               status_of, wait_answered}
+import nsproto.{Request, SERVED_MAX}
+import servecase
+import sosmain
+
+/// The tag of its first connection; `namespaced`, `piped`, and the connections
+/// of the two servers that wait to be told follow one another.
+static TAG_FIRST: Int = 2
+static CONNECTIONS: Int = 4
+
+/// How many lookups are made at once, and how many on one connection: a ring
+/// less the slot of the one that is asked after them.
+static LOOKUPS: Int = 40
+static ON_EACH: Int = 15
+
+unsafe static var FAILS: Int = 0
+
+func say(ok: Bool, what: String) unsafe {
+    if ok {
+        print("SOS serve: {}", what)
+    } else {
+        FAILS = FAILS + 1
+        print("SOS serve: FAILED: {}", what)
+    }
+}
+
+func main() -> Int {
+    var set = sosmain.take_boot_set()
+    var inlets = Vector<PipeInlet>()
+    for i in 0..CONNECTIONS {
+        guard var record = set.take((TAG_FIRST + i) as UInt) else { return 1 }
+        guard let inlet = record.take_inlet() else { return 1 }
+        try! inlets.push(move inlet)
+    }
+    if servecase.rooms() {
+        rooms(&inlets[0], &inlets[2], &inlets[3])
+    } else {
+        serves(&inlets[0], "namespaced")
+        serves(&inlets[1], "piped")
+    }
+    outcome()
+}
+
+func outcome() unsafe -> Int { if FAILS == 0 { 0 } else { 1 } }
+
+/// Whether `conn` is served as the service's own connection is: a file's
+/// `Stat`, or a pipe made.
+func is_served(conn: &PipeInlet, who: String) -> Bool {
+    if who.equals("namespaced") { return stat(&conn, "/id") == OK }
+    let f = Request.make_pipe(0).encode()
+    match conn.send(&f.bytes, f.len) {
+        case Ok(msg) -> msg.bytes[0] == 0 && msg.handles[0].is_some() && msg.handles[1].is_some(),
+        case Err(_) -> false,
+    }
+}
+
+/// The status of a `Serve` that carries `handles`.
+func serve_with(service: &PipeInlet, handles: &var PipeHandles) -> Int {
+    let f = Request.serve().encode()
+    status_of(&service.send_with(&f.bytes, f.len, &var handles))
+}
+
+func serves(service: &PipeInlet, who: String) {
+    let waiter = try sosmain.context().process().waiter_create() catch {
+        return say(false, "a Waiter")
+    }
+    var none = PipeHandles.none()
+    let bare = serve_with(&service, &var none)
+    var wrong = PipeHandles.none()
+    if let inlet = try? service.mint() { wrong.put(0, move inlet) }
+    let end = serve_with(&service, &var wrong)
+    say(bare == EINVAL && end == EINVAL, "{who} refuses a Serve that carries no outlet: EINVAL")
+    say(taken_already(&service, &waiter) == EBUSY,
+        "{who} refuses a connection a Waiter has already: EBUSY")
+
+    var own = serve_new(&service)
+    guard let mine = own.conn.take() else { return say(false, "{who} serves a connection") }
+    say(is_served(&mine, who), "{who} serves a connection handed to it as it serves its first")
+    let (inlet, outlet) = try sosmain.context().process().pipe_create() catch {
+        return say(false, "a connection")
+    }
+    let refused = serve_outlet(&mine, move outlet)
+    let f = Request.fstat().encode()
+    say(refused == EINVAL && inlet.post(&f.bytes, f.len).is_err(),
+        "a Serve on that connection is EINVAL, and what it carried is let go")
+    say(is_served(&mine, who), "and the connection is served on")
+
+    // Each connection's client end is the Waiter's here, which holds it and
+    // costs no handle.
+    var kept = 1
+    var said = OK
+    while said == OK && kept <= SERVED_MAX {
+        var more = serve_new(&service)
+        said = more.status
+        guard let conn = more.conn.take() else { break }
+        if waiter.give(inlet: move conn, key: kept as UInt, mode: AttachMode.OneShot).is_err() {
+            return say(false, "the Waiter keeps a connection")
+        }
+        kept = kept + 1
+    }
+    say(said == ENFILE && kept == SERVED_MAX, "{who} serves {SERVED_MAX} of them and then answers ENFILE")
+    let _ = waiter.remove(1)
+    let again = serve_new(&service)
+    say(again.status == OK, "one let go makes room for another")
+    say(is_served(&mine, who), "and the first is served beside them")
+}
+
+/// What a `Serve` answers whose outlet this process's own Waiter has.
+func taken_already(service: &PipeInlet, waiter: &Waiter) -> Int {
+    let (inlet, outlet) = try sosmain.context().process().pipe_create() catch { return -1 }
+    if waiter.add(outlet: &outlet, key: 1).is_err() { return -1 }
+    let status = serve_outlet(&service, move outlet)
+    let _ = waiter.remove(1)
+    let _ = move inlet
+    status
+}
+
+/// The lookups made, each `namespaced` has taken: none of them can have its
+/// answer before the server it goes to is told to go on.
+func lookups(conns: &Vector<PipeInlet>, path: String) -> Vector<PipeReply> {
+    var claims = Vector<PipeReply>()
+    for i in 0..LOOKUPS {
+        let claim = try post_stat(&conns[i / ON_EACH], path) catch { break }
+        try! claims.push(move claim)
+    }
+    say(claims.len() == LOOKUPS, "{LOOKUPS} lookups at once under {path}")
+    move claims
+}
+
+func rooms(service: &PipeInlet, busy: &PipeInlet, late: &PipeInlet) {
+    var conns = Vector<PipeInlet>()
+    while conns.len() * ON_EACH < LOOKUPS {
+        var own = serve_new(&service)
+        guard let conn = own.conn.take() else { return say(false, "a connection of its own") }
+        try! conns.push(move conn)
+    }
+    all_answered(&conns, "/busy/id", "/id", &busy)
+    all_answered(&conns, "/late/id", "/busy/id", &late)
+}
+
+/// Makes the lookups under `path`, asks for `beside` on each connection, tells
+/// the server at `path` to go on, and holds every lookup to an answer.
+func all_answered(conns: &Vector<PipeInlet>, path: String, beside: String, go: &PipeInlet) {
+    let claims = lookups(&conns, path)
+    var asked = 0
+    for i in 0..conns.len() {
+        if stat_inline(&conns[i], beside) == OK { asked = asked + 1 }
+    }
+    say(asked == conns.len(), "and one elsewhere is answered on each connection")
+    var waiting = 0
+    for i in 0..claims.len() {
+        let ready = try claims[i].ready() catch { true }
+        if not ready { waiting = waiting + 1 }
+    }
+    say(waiting == LOOKUPS, "while every one of them waits")
+    let g = Request.fstat().encode()
+    say(status_of(&go.send(&g.bytes, g.len)) == OK, "its server is told to go on")
+    let answered = wait_answered(&claims)
+    if answered < LOOKUPS { return say(false, "and each is answered: {answered}") }
+    var ok = 0
+    var left = move claims
+    while let claim = left.pop() {
+        if status_of(&(move claim).resolve()) == OK { ok = ok + 1 }
+    }
+    say(ok == LOOKUPS, "and each is answered: {ok}")
+}

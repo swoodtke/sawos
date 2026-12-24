@@ -1,0 +1,102 @@
+//! The connections `Serve` hands a service: one for each process the process
+//! server started, beside the connection the service's image made.
+//!
+//! A `Serve` that arrives on the image's connection carries the serving end of
+//! a new one, which goes to the server's Waiter and is served like the first
+//! from then on (`take_serve`). The Waiter owns it, so it costs the server an
+//! attachment and no handle. When its client end is gone, which is when the
+//! process has ended and what it left staged has been taken, its place is free
+//! again (`let_go`).
+//!
+//! A server gives `take_serve` what arrives on the image's connection alone. A
+//! `Serve` on a connection that came by one goes to the server's core with
+//! every other request, and the core refuses it, so whoever holds such a
+//! connection cannot make more.
+
+import sos.{AttachMode, PipeMsg, PipeOutlet, PipeRequest, SosStatus, Waiter}
+import nsproto.{Frame, NsErr, NsOp, Reply, Request, SERVED_MAX}
+
+public struct Served {
+    /// The first of the `SERVED_MAX` keys the connections are attached under.
+    key: UInt,
+    used: [Bool; SERVED_MAX],
+    count: Int,
+}
+
+extension Served: NoCopy {}
+
+extension Served {
+    /// No connection yet; the ones to come are attached under `key` and the
+    /// keys after it.
+    public static func new(key: UInt) -> Served {
+        Served(key: key, used: [false; SERVED_MAX], count: 0)
+    }
+
+    /// Whether `key` is one of these connections'.
+    public func has(&self, key: UInt) -> Bool {
+        key >= self.key && key < self.key + (SERVED_MAX as UInt)
+    }
+
+    /// Serves the connection `outlet` ends, or says why not; it is let go then.
+    func add(&var self, waiter: &Waiter, outlet: PipeOutlet) -> NsErr {
+        var at = 0
+        while at < SERVED_MAX && self.used[at] { at = at + 1 }
+        if at == SERVED_MAX { return NsErr.ENFILE }
+        try waiter.give(outlet: move outlet, key: self.key + (at as UInt),
+                        mode: AttachMode.Persistent) catch {
+            let (why, back) = move error
+            let _ = move back
+            if why == SosStatus.AlreadyAttached { return NsErr.EBUSY }
+            return NsErr.ENOMEM
+        }
+        self.used[at] = true
+        self.count = self.count + 1
+        NsErr.Ok
+    }
+
+    /// The connection attached under `key` has no client left: its attachment
+    /// ends and its place is free.
+    public func let_go(&var self, waiter: &Waiter, key: UInt) {
+        let at = (key - self.key) as Int
+        if not self.used[at] { return }
+        let _ = waiter.remove(key)
+        self.used[at] = false
+        self.count = self.count - 1
+    }
+}
+
+/// Serves and answers a message on the image's connection when it is a `Serve`,
+/// and hands back any other. A forwarded one is another: the obligation it
+/// carries is the server's core's to refuse.
+public func take_serve(served: &var Served, waiter: &Waiter, m: PipeMsg,
+                       request: PipeRequest) -> (PipeMsg, PipeRequest)? {
+    if m.bytes[0] != NsOp.Serve as UInt8 || carries_request(&m) {
+        return (move m, move request)
+    }
+    var msg = move m
+    let f = Reply.status(serve(&var served, &waiter, &var msg))
+    let _ = (move request).reply(&f.bytes, f.len)
+    None
+}
+
+func serve(served: &var Served, waiter: &Waiter, msg: &var PipeMsg) -> NsErr {
+    let _ = try Request.decode(&Frame(len: msg.len, bytes: msg.bytes)) catch {
+        return error.status()
+    }
+    guard let h = msg.handles[0].take() else { return NsErr.EINVAL }
+    match h {
+        case Outlet(outlet) -> served.add(&waiter, move outlet),
+        case _ -> NsErr.EINVAL,
+    }
+}
+
+/// Whether the message carries an obligation, as a forwarded request does.
+func carries_request(m: &PipeMsg) -> Bool {
+    if let h = m.handles[0] {
+        match h {
+            case Request(_) -> { return true },
+            case _ -> {},
+        }
+    }
+    false
+}

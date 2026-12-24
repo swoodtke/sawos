@@ -5493,9 +5493,8 @@ POSIX_NATIVE_READ_OUT = [
 # (an `openat` of a mount point makes two calls), none for what the fd table
 # does alone. A spawn is a trap for the image's open, its `Image` and the
 # description's release, one for each message of the request and one to make
-# the sibling of each handle it carries (the namespace, each fd): `SpawnBegin`,
-# a `SpawnArgs` for each piece of the block past the first, a `SpawnFds` for
-# each four fds, and `SpawnGo`.
+# the sibling of each fd it carries: `SpawnBegin`, a `SpawnArgs` for each piece
+# of the block past the first, a `SpawnFds` for each four fds, and `SpawnGo`.
 POSIX_IPC_COSTS_OUT = [
     'SOS posixrun: fd1: ipccosts: open of an archive file 1\n',
     'SOS posixrun: fd1: ipccosts: open of a file in tmpfs 1\n',
@@ -5521,10 +5520,10 @@ POSIX_IPC_COSTS_OUT = [
     'SOS posixrun: fd1: ipccosts: ioctl of a file, which answers ENOTTY 1\n',
     'SOS posixrun: fd1: ipccosts: poll of a file 0\n',
     'SOS posixrun: fd1: ipccosts: pipe2 1\n',
-    'SOS posixrun: fd1: ipccosts: spawn with fd 1 alone 8\n',
+    'SOS posixrun: fd1: ipccosts: spawn with fd 1 alone 7\n',
     'SOS posixrun: fd1: ipccosts: wait for a child 1\n',
-    'SOS posixrun: fd1: ipccosts: spawn with five descriptors 13\n',
-    'SOS posixrun: fd1: ipccosts: spawn with a block of three pieces 10\n',
+    'SOS posixrun: fd1: ipccosts: spawn with five descriptors 12\n',
+    'SOS posixrun: fd1: ipccosts: spawn with a block of three pieces 9\n',
     'SOS posixrun: fd1: ipccosts: kill 1\n',
     'SOS posixrun: fd1: ipccosts: sigaction 0\n',
     'SOS posixrun: fd1: ipccosts: sigprocmask 0\n',
@@ -5672,12 +5671,16 @@ NS_PORT_OUT = [
     "SOS nsport: and with one left of the two it needs",
     "SOS nsport: and with room the message is delivered",
     "SOS nsport: a connection's ring takes posts until it is full",
-    'SOS nsport: a forward whose far ring is full is not a '
-    'refusal of the link',
-    'SOS nsport: and the client is answered EAGAIN',
-    'SOS nsport: once a slot is free the link takes the forward '
-    'again',
+    'SOS nsport: a forward whose far ring is full leaves the request '
+    'with the port, and its client waits',
+    "SOS nsport: one that was watched still is: its client's letting go is "
+    "told",
+    'SOS nsport: the port watches the link for room, once however often it '
+    'is asked',
+    'SOS nsport: and is told of it once a slot is free',
+    'SOS nsport: the link takes the forward then',
     'SOS nsport: and the far end answers the client directly',
+    'SOS nsport: a link whose far end goes is told of as room',
     'SOS nsport: a forward to a link whose far end is gone is '
     'refused',
     "SOS nsport: and the client's call answers PeerClosed, the "
@@ -28498,8 +28501,10 @@ def _ns_mutants(cases):
     - `ns_dead_mutant_never_dead`: a server namespaced mounted ends, and
       namespaced neither hears of it from the mount handle (the point and its
       link stay) nor from a refused forward, so its point is never dead.
-    - `ns_port_mutant_busy_dropped` and `ns_port_mutant_busy_gone`: a forward
-      refused for room loses the obligation, or ends the link.
+    - `ns_port_mutant_busy_dropped`, `ns_port_mutant_busy_refused` and
+      `ns_port_mutant_busy_unwatched`: a forward that finds no room loses the
+      obligation, answers the client `EAGAIN`, or keeps the request and no
+      longer watches its claim.
     - `ns_port_mutant_one_short`: the port has a number for each request the
       core may hold and none for the one that finds it full.
     - `ns_port_mutant_spent_ends` and `ns_port_mutant_too_few_ends`: `next`
@@ -28555,27 +28560,34 @@ def _ns_mutants(cases):
                      "server ended"],
              mutate=[(*hosting, "    core.mount_gone(&var port, i)\n", ""),
                      (*hosting, "    if port.book.gone(i) { port.drop_link(i) }\n", ""),
-                     (*port, "case PeerClosed -> { return AreaEnd.Gone },",
-                      "case PeerClosed -> { return },")]),
+                     (*port, "case PeerClosed -> { return Passed.Gone },",
+                      "case PeerClosed -> { return Passed.Sent },")]),
         dict(by["ns_port"], name="ns_port_mutant_busy_dropped",
              expect_red=True,
-             red_by=["SOS nsport: and the client is answered EAGAIN"],
+             red_by=["SOS nsport: a forward whose far ring is full leaves "
+                     "the request with the port, and its client waits"],
              mutate=[(*port,
-                      "                        self.requests[ob.id] = move rq\n"
-                      "                        self.reply(ob, &Reply.status(NsErr.EAGAIN))\n",
-                      "                        let _ = move rq\n")]),
-        dict(by["ns_port"], name="ns_port_mutant_busy_gone", expect_red=True,
-             red_by=["SOS nsport: a forward whose far ring is full is not a "
-                     "refusal of the link"],
-             mutate=[(*port,
-                      "                        self.reply(ob, &Reply.status(NsErr.EAGAIN))\n"
-                      "                    }\n                    return\n",
-                      "                        self.reply(ob, &Reply.status(NsErr.EAGAIN))\n"
-                      "                    }\n                    return AreaEnd.Gone\n")]),
+                      "{ self.requests[ob.id] = move rq }\n"
+                      "                    if not watched",
+                      "{ let _ = move rq }\n"
+                      "                    if not watched")]),
+        dict(by["ns_port"], name="ns_port_mutant_busy_refused",
+             expect_red=True,
+             red_by=["SOS nsport: a forward whose far ring is full leaves "
+                     "the request with the port, and its client waits"],
+             mutate=[(*port, "                    if not watched || "
+                      "self.watch(ob).is_ok() { return Passed.Full }\n",
+                      "                    self.reply(ob, &Reply.status(NsErr.EAGAIN))\n"
+                      "                    return Passed.Sent\n")]),
+        dict(by["ns_port"], name="ns_port_mutant_busy_unwatched",
+             expect_red=True,
+             red_by=["SOS nsport: one that was watched still is"],
+             mutate=[(*port, "if not watched || self.watch(ob).is_ok()",
+                      "if true")]),
         dict(by["ns_port"], name="ns_port_mutant_one_short", expect_red=True,
              red_by=["SOS nsport: and the one past them, to be told ENOMEM"],
-             mutate=[(*port, "for _i in 0..=limits.held {",
-                      "for _i in 0..limits.held {")]),
+             mutate=[(*port, "let numbers = limits.held + limits.mounts + 1",
+                      "let numbers = limits.held + limits.mounts")]),
         dict(by["ns_port"], name="ns_port_mutant_spent_ends", expect_red=True,
              red_by=["SOS nsport: with no handle left, the close behind a "
                      "message is delivered"],
@@ -29155,9 +29167,9 @@ def _attached_cases(by):
              mutate=[(*port,
                       "        self.unwatch(ob)\n"
                       "        guard let request = self.take_request(ob) "
-                      "else { return AreaEnd.Gone }\n",
+                      "else { return Passed.Gone }\n",
                       "        guard let request = self.take_request(ob) "
-                      "else { return AreaEnd.Gone }\n")]),
+                      "else { return Passed.Gone }\n")]),
         dict(names, name="ns_attached_mutant_fault", expect_red=True,
              arches=["riscv32", "arm64"],
              red_by=["SOS: process fault: object in the wrong state"],
@@ -29306,9 +29318,9 @@ def _unstopped_cases(cases):
              mutate=[("package", "drivers/nsport", "src/port.saw",
                       "        self.unwatch(ob)\n"
                       "        guard let request = self.take_request(ob) "
-                      "else { return AreaEnd.Gone }\n",
+                      "else { return Passed.Gone }\n",
                       "        guard let request = self.take_request(ob) "
-                      "else { return AreaEnd.Gone }\n")]),
+                      "else { return Passed.Gone }\n")]),
         dict(killed, name="ttyd_killed_mutant_commit", expect_red=True,
              red_by=["SOS ttykill: the line it did not get is still there"],
              mutate=[("package", "drivers/ttycore", "src/serve.saw",
@@ -29397,9 +29409,9 @@ def _shared_cases(cases):
              # Each stops on its own, so their lines come in any order.
              "expect_out": ["{banner}"],
              "expect_groups": [
-                 ["SOS namespaced: its rows: the handles row is 64 and needs 92\n"],
+                 ["SOS namespaced: its rows: the handles row is 72 and needs 116\n"],
                  ["SOS nsserver server: FAILED: its rows: the attachments row "
-                  "is 24 and needs 35\n"]],
+                  "is 24 and needs 39\n"]],
              "expect_clean_exit": True}
     unshared = [(*share, "held < promised || held < left - places / 2", "true")]
     return [
@@ -29416,7 +29428,7 @@ def _shared_cases(cases):
              mutate=unshared),
         dict(short, name="rows_short_mutant_unchecked", arches=["arm64"],
              expect_red=True,
-             red_by=["the handles row is 64 and needs 92"],
+             red_by=["the handles row is 72 and needs 116"],
              mutate=[("package", "drivers/nsport", "src/rows.saw",
                       "    if limit < needs {", "    if false {")]),
     ]
@@ -29515,9 +29527,9 @@ def _server_end_cases(cases):
 
     def pipes(does):
         return ("package", "drivers/svc-pipe", "src/main.saw",
-                "case Message(m, r) -> { s.message(&var store, Source.Ns, "
-                "move m, move r) },",
-                f"case Message(_, _) -> {{ {does} }},")
+                "            case Message(m, r) -> self.message(&var store, "
+                "Source.Ns, move m, move r),",
+                f"            case Message(_, _) -> {{ {does} }},")
 
     killed = dict(by["console_stall"], name="server_killed",
                   arches=["riscv32", "arm64"],
@@ -29547,7 +29559,7 @@ def _server_end_cases(cases):
                "        if not d.readable {\n"),
               panicked("ttyd")),
         *ends("server_exits_zero", "piped", "svc-pipe", "echo hi | cat\n",
-              pipes("return EXIT_OK"),
+              pipes("let _ = sosmain.exit(0)"),
               "root: piped ended status=65536\n"
               "root: piped ended while the image was running"),
         killed,
@@ -30440,7 +30452,7 @@ def _posix_start_mutants(cases):
              mutate=[('package', 'posix/rt', 'src/core/spawn.saw', '        if attrs.no_spawn {\n            flags = flags | FLAG_NOSPAWN\n        }\n', '')]),
         dict(by['posix_ipc_costs'], name='posix_ipc_costs_mutant_fds',
              expect_red=True,
-             red_by=["missing expected output 'SOS posixrun: fd1: ipccosts: spawn with five descriptors 13\\n'"],
+             red_by=["missing expected output 'SOS posixrun: fd1: ipccosts: spawn with five descriptors 12\\n'"],
              mutate=[('package', 'posix/rt', 'src/core/spawn.saw', '            if count == FDS_PER_MESSAGE {', '            if count == 1 {')]),
         dict(by['posix_bad_pointer'], name='posix_bad_pointer_mutant_spawnscan',
              expect_red=True,
@@ -30864,7 +30876,7 @@ def _procd_mutants(cases):
     """`procd_spawn`'s checks, each held to a package with one slip (a
     `("package", ...)` row of `mutate`), red when the case sees it:
 
-    - `procd_spawn_mutant_tag`: the child's sibling of `piped` is given under
+    - `procd_spawn_mutant_tag`: the child's connection to `piped` is given under
       a tag the record does not name, so the child finds none.
     - `procd_spawn_mutant_stack`: the destination is the segments' span alone,
       without the stack the kernel places at its top, so the create refuses
@@ -30882,8 +30894,8 @@ def _procd_mutants(cases):
         dict(by["procd_spawn"], name="procd_spawn_mutant_tag", expect_red=True,
              red_by=["child: tags"],
              mutate=[("package", "drivers/svc-proc", "src/main.saw",
-                      "child.give(inlet: move piped, tag: TAG_PIPED)",
-                      "child.give(inlet: move piped, tag: TAG_PIPED + 100)")]),
+                      "connect(&child, &self.piped, TAG_PIPED)",
+                      "connect(&child, &self.piped, TAG_PIPED + 100)")]),
         dict(by["procd_spawn"], name="procd_spawn_mutant_stack", expect_red=True,
              red_by=["SpawnGo answers pid 1"],
              mutate=[("package", "drivers/svc-proc", "src/main.saw",
@@ -30893,8 +30905,8 @@ def _procd_mutants(cases):
              expect_red=True,
              red_by=["is not a Memory with Map and Transfer is EINVAL"],
              mutate=[("package", "drivers/procserve", "src/core.saw",
-                      "handles.len() != BEGIN_HANDLES || not handles[0].is_image() || not handles[1].is_inlet()",
-                      "handles.len() != BEGIN_HANDLES || not handles[1].is_inlet()")]),
+                      "handles.len() != BEGIN_HANDLES || not handles[0].is_image()",
+                      "handles.len() != BEGIN_HANDLES")]),
         dict(by["procd_wait"], name="procd_wait_mutant_status", expect_red=True,
              red_by=["Wait answers the child's pid and its exit status"],
              mutate=[("package", "drivers/procserve", "src/core.saw",
@@ -30928,8 +30940,8 @@ def _procd_mutants(cases):
         dict(by["procd_grand"], name="procd_grand_mutant_namespace", expect_red=True,
              red_by=["driver: scenario grand"],
              mutate=[("package", "drivers/svc-proc", "src/main.saw",
-                      "        try child.give(inlet: move namespace, tag: TAG_NAMESPACE) catch {",
-                      "        try child.give(inlet: move namespace, tag: TAG_NAMESPACE + 100) catch {")]),
+                      "connect(&child, &self.ns, TAG_NAMESPACE)",
+                      "connect(&child, &self.ns, TAG_NAMESPACE + 100)")]),
         dict(by["procd_rtc"], name="procd_rtc_mutant_offset", expect_red=True,
              red_by=["FAILED: child: the record's clock offset"],
              mutate=[("package", "drivers/svc-proc", "src/main.saw",
@@ -31075,7 +31087,7 @@ def _procd_share(cases):
                 image_file={"arm64": "procd_share_arm64.toml"},
                 mutate=[("package", "tests/procd-client", "src/main.saw",
                          "    refused(&ns)\n    narrowed(&ns, &proc)\n"
-                         "    no_map(&ns, &proc, &pool)\n"
+                         "    no_map(&proc, &pool)\n"
                          "    spawned(&ns, &proc)\n    misuse(&ns, &proc)\n"
                          "    bigblock(&ns, &proc)\n    drive(&ns, &proc)\n",
                          "    let _ = pool.rights()\n    drive(&ns, &proc)\n"),
@@ -31246,14 +31258,15 @@ def _procd_stops(cases):
                        "the Add of a held request's claim answered this process is at its quota")
     # The rows at exactly the sums their terms make (`ROW_HANDLES`,
     # `ROW_ATTACHMENTS`; the declaration's `attachments` is that sum already).
-    exact = [("package", pkg, "process.toml", "handles = 1600", "handles = 1522"), unchecked]
-    # `procd_caps` holds the `Attachment` row to its last attachment and the
-    # `Handle` row to within a block of it, so a row at its peak is green and
-    # one below is red. A `Handle` row is a whole number of blocks and an
-    # `Attachment` row counts one by one.
+    exact = [("package", pkg, "process.toml", "handles = 1600", "handles = 1514"), unchecked]
+    # `procd_caps` holds the `Attachment` row to its last attachment, so a row
+    # at its peak is green and one below is red. A `Handle` row that is short
+    # ends the chain sooner, each member being several handles, and the chain is
+    # held to its shortest length (`CHAIN_MIN`), so the row here is short by
+    # more members than the chain may lose.
     reach_attach_ok = [
         ("package", pkg, "process.toml", "attachments = 460", "attachments = 341"), unchecked]
-    reach_handles = [("package", pkg, "process.toml", "handles = 1600", "handles = 1344"), unchecked]
+    reach_handles = [("package", pkg, "process.toml", "handles = 1600", "handles = 1312"), unchecked]
     reach_attach = [("package", pkg, "process.toml", "attachments = 460", "attachments = 340"), unchecked]
     # A client in the image whose attachment slab is no more than its rows add
     # up to, running `slab` as its first program.
@@ -31298,7 +31311,7 @@ def _procd_stops(cases):
              red_by=[stopped + "the Add of a held request's claim"], mutate=attach + direct),
         dict(caps, name="procd_caps_attach_peak", mutate=reach_attach_ok),
         dict(caps, name="procd_caps_reach_handles", expect_red=True,
-             red_by=["parent: spawns end with EAGAIN beside every other bound"],
+             red_by=["parent: every member of the chain holds Waits"],
              mutate=reach_handles),
         dict(caps, name="procd_caps_reach_attach", expect_red=True,
              red_by=["parent: every member of the chain holds Waits"], mutate=reach_attach),
@@ -31317,7 +31330,7 @@ def _procd_budget():
     - `procd_budget_rows`: a row below what the bounds need (a build whose
       constant is above the declaration's row).
     - `procd_budget_system`: a System handle without `Mint`.
-    - `procd_budget_piped`: a `piped` inlet without `Mint`.
+    - `procd_budget_piped`: a `piped` inlet without `Post`.
     - `procd_budget_ns`: a `namespaced` inlet without `Mint`.
     - `procd_budget_window`: the RTC's window is kept past the offset's read,
       so it holds more handles than it was budgeted.
@@ -31338,14 +31351,16 @@ def _procd_budget():
 
     rows = case("procd_budget_rows", "procd_spawn_arm64.toml",
                 "SOS procd: stopped: the handles row is 1600 and its bounds need 5000",
-                [("package", pkg, main, "static ROW_HANDLES: Int = 1522",
+                [("package", pkg, main, "static ROW_HANDLES: Int = 1514",
                   "static ROW_HANDLES: Int = 5000")])
     system = case("procd_budget_system", "procd_spawn_arm64.toml",
                   "SOS procd: stopped: its System handle lacks Mint",
                   [("package", pkg, "process.toml", '"process-create", "mint",',
                     '"process-create",')])
-    piped = case("procd_budget_piped", "procd_budget_piped_arm64.toml",
-                 "SOS procd: stopped: its piped inlet lacks Mint", [])
+    piped = case("procd_budget_piped", "procd_spawn_arm64.toml",
+                 "SOS procd: stopped: its piped inlet lacks Post",
+                 [("package", pkg, "process.toml", 'protocol = "nsproto"\ntag = 3',
+                   'protocol = "nsproto"\ntag = 3\nrights = ["wait", "transfer"]')])
     ns = case("procd_budget_ns", "procd_spawn_arm64.toml",
               "SOS procd: stopped: its namespaced inlet lacks Mint",
               [("package", pkg, "process.toml", 'protocol = "nsproto"\ntag = 6',
@@ -31366,7 +31381,8 @@ def _procd_budget():
                  ("package", pkg, main, "    if not rights_hold_all(&pool, &piped, &ns) { return EXIT_FAILED }\n", "")]),
         dict(piped, name="procd_budget_piped_mutant_check", expect_red=True,
              red_by=["procd: stopped"],
-             mutate=[("package", pkg, main, "    if not rights_hold_all(&pool, &piped, &ns) { return EXIT_FAILED }\n", "")]),
+             mutate=piped["mutate"] + [
+                 ("package", pkg, main, "    if not rights_hold_all(&pool, &piped, &ns) { return EXIT_FAILED }\n", "")]),
         dict(ns, name="procd_budget_ns_mutant_check", expect_red=True,
              red_by=["procd: stopped"],
              mutate=ns["mutate"] + [
@@ -32141,6 +32157,204 @@ def _procd_life(cases):
 
 
 TEST_CASES += _procd_life(TEST_CASES)
+
+
+def _own_connection_cases(cases):
+    """Each process's own connection to `namespaced` and to `piped`, which
+    `procd` makes and hands over with a `Serve`, and the one connection of
+    everybody's to a mounted server.
+
+    - `serve_own`: a client of the image hands the two connections of its own
+      and holds what each `Serve` answers. `_mutant_kept` keeps the place of a
+      connection whose client is gone, and `_mutant_passed_on` takes a `Serve`
+      on a process's own connection.
+    - `procd_serve_refused`: `procd` over two services that refuse a hundred
+      `Serve`s between them. Each is the spawn's `EAGAIN`; nothing of what the
+      spawn had taken is kept, and no pid was given. `_mutant_ignored` starts
+      the child all the same, and `_mutant_kept` keeps the refused child's
+      Process.
+    - `hog_ring`: a program that opens, spawns and pipes beside one that has
+      filled its connection to `namespaced` with answers it does not collect,
+      and one that has done so to `piped`. `_mutant_shared` gives every process
+      a sibling of `procd`'s own inlet to `namespaced`, so the second greedy
+      program cannot even be started, and `_mutant_piped` of the one to
+      `piped`; the greedy programs then leave the `Serve` they try out, since
+      the shared connection takes one. `_mutant_unshared_pipes`
+      gives `piped`'s pipes to whoever asks first, and has eight of them.
+    - `hog_room`: more lookups at once under a mount than its connection has
+      slots for, while its server is busy and before it is there, each answered.
+      `_mutant_refused` answers one that finds no room `EAGAIN`, and
+      `_mutant_untold` never asks to be told of room.
+    - `procd_churn_mutant_served`: `procd_churn`, whose children come and go
+      many times over what a service has room for, with a service that keeps the
+      place of a process that has ended.
+    - `pipe_basic_mutant_row`: `piped`'s declaration a row short, which it says
+      at its start.
+    """
+    by = {c["name"]: c for c in cases}
+    main = ("package", "drivers/svc-proc", "src/main.saw")
+    served = ("package", "drivers/nsport", "src/served.saw")
+    port = ("package", "drivers/nsport", "src/port.saw")
+    core = ("package", "drivers/nscore", "src/serve.saw")
+    child = ("package", "tests/procd-child", "src/main.saw")
+    base = {"src": os.path.join(KERNEL_DIR, "main.saw"),
+            "expect_absent": ["FAILED", "stopped"],
+            "expect_clean_exit": True}
+
+    def serves(who):
+        return [f"SOS serve: {line}" for line in (
+            f"{who} refuses a Serve that carries no outlet: EINVAL",
+            f"{who} refuses a connection a Waiter has already: EBUSY",
+            f"{who} serves a connection handed to it as it serves its first",
+            "a Serve on that connection is EINVAL, and what it carried is let "
+            "go",
+            "and the connection is served on",
+            f"{who} serves 128 of them and then answers ENFILE",
+            "one let go makes room for another",
+            "and the first is served beside them")]
+
+    own = dict(base, name="serve_own", arches=["riscv32", "riscv32-flat", "arm64"],
+               image_file={"riscv32": "serve_own.toml",
+                           "riscv32-flat": "serve_own_flat.toml",
+                           "arm64": "serve_own_arm64.toml"},
+               expect_out=["{banner}", *serves("namespaced"), *serves("piped"),
+                           "root: client ended status=65536"])
+    refused = dict(base, name="procd_serve_refused", arches=["arm64"],
+                   image_file={"arm64": "procd_serve_refused_arm64.toml"},
+                   expect_out=["{banner}",
+                               "SOS refused: 100 spawns are answered EAGAIN",
+                               "SOS refused: fd1: child: pid=1 ppid=0",
+                               "SOS refused: the one after them starts, as "
+                               "pid 1",
+                               "SOS refused: and it is read ended, with "
+                               "nothing kept",
+                               "root: client ended status=65536"],
+                   expect_groups=[
+                       ["SOS refuser pipes: refused 50 of 50"],
+                       ["SOS refuser ns: refused 50 of 100"],
+                       ["SOS refuser ns: the 50 it took of those have no "
+                        "client left"],
+                       ["SOS procd: ended status=0 spawns=0 handles=0 "
+                        "records=0"]])
+    fd1 = "SOS posixrun: fd1: beside: "
+
+    def work(when):
+        return [fd1 + line for line in (
+            when, "a file is opened and read", "and looked up by its path",
+            "a program is spawned and waited for", "bytes go through a pipe")]
+
+    ring = dict(base, name="hog_ring", arches=["arm64"],
+                image_file={"arm64": "hog_ring_arm64.toml"},
+                expect_out=["{banner}",
+                            fd1 + "hogstat: a Serve on its own connection is EINVAL",
+                            fd1 + "hogstat: its connection is full of 16 "
+                            "answers it does not collect",
+                            fd1 + "hogpipe: a Serve on its own connection is EINVAL",
+                            fd1 + "hogpipe: its connection is full of 16 "
+                            "answers it does not collect",
+                            *work("with both connections full:"),
+                            fd1 + "the two are killed",
+                            *work("and with them gone:"),
+                            "SOS posixrun: fd1: posixrun: /bin/beside status 0"])
+
+    def answered(path, beside):
+        return [f"SOS serve: {line}" for line in (
+            f"40 lookups at once under {path}",
+            "and one elsewhere is answered on each connection",
+            "while every one of them waits",
+            "its server is told to go on",
+            "and each is answered: 40")]
+
+    room = dict(base, name="hog_room", arches=["arm64"],
+                image_file={"arm64": "hog_room_arm64.toml"},
+                expect_out=["{banner}", *answered("/busy/id", "/id"),
+                            *answered("/late/id", "/busy/id"),
+                            "root: client ended status=65536"])
+    # The shared connection takes a `Serve`, which is another check's.
+    no_serve = (*child,
+                "hogkit.serve_new(&own).status == hogkit.EINVAL", "true")
+
+    def shared(which, tag):
+        return (*main, f"connect(&child, &self.{which}, {tag})",
+                f"give_shared(&child, &self.{which}, {tag})")
+
+    give_shared = (*main, "/// Makes a connection of the child's own,",
+                   "func give_shared(child: &Process, server: &PipeInlet, "
+                   "tag: UInt) -> Result<Void, Errno> {\n"
+                   "    let inlet = try server.mint() catch { return Errno.EAGAIN }\n"
+                   "    try child.give(inlet: move inlet, tag: tag) catch {\n"
+                   "        let (_, back) = move error\n"
+                   "        let _ = move back\n"
+                   "        return Errno.EAGAIN\n    }\n    return\n}\n\n"
+                   "/// Makes a connection of the child's own,")
+    return [
+        own, refused, ring, room,
+        dict(own, name="serve_own_mutant_kept", arches=["arm64"],
+             expect_red=True, red_by=["one let go makes room for another"],
+             mutate=[(*served, "        self.used[at] = false\n", "")]),
+        dict(own, name="serve_own_mutant_passed_on", arches=["arm64"],
+             expect_red=True,
+             red_by=["a Serve on that connection is EINVAL, and what it "
+                     "carried is let go"],
+             mutate=[("package", "drivers/svc-namespace", "src/main.saw",
+                      "            case Message(m, r) -> self.ns_message(move m, move r),\n",
+                      "            case Message(m, r) -> {\n"
+                      "                let taken = take_serve(&var self.served, &self.port.waiter, move m, move r)\n"
+                      "                guard let (msg, request) = move taken else { return }\n"
+                      "                self.ns_message(move msg, move request)\n"
+                      "            },\n")]),
+        dict(refused, name="procd_serve_refused_mutant_ignored",
+             expect_red=True, red_by=["spawn 1 is refused: 0"],
+             mutate=[(*main, "    if msg.bytes[0] != nsproto.NsErr.Ok as UInt8 "
+                      "{ return Errno.EAGAIN }\n",
+                      "    let _ = msg.bytes[0]\n")]),
+        dict(refused, name="procd_serve_refused_mutant_kept",
+             expect_red=True, red_by=["the spawn after them"],
+             mutate=[(*main, "        let signal = try self.hand_over(&child, &spec) catch {\n"
+                      "            return error\n",
+                      "        let signal = try self.hand_over(&child, &spec) catch {\n"
+                      "            let why = error\n"
+                      "            self.put_kid(self.kids.len(), Kid(kpid: -2, process: move child, signal: None,\n"
+                      "                                              dest: move dest, death_watched: false,\n"
+                      "                                              room_watched: false))\n"
+                      "            return why\n")]),
+        dict(ring, name="hog_ring_mutant_shared", expect_red=True,
+             red_by=["beside: hogpipe: a Serve on its own connection is EINVAL"],
+             mutate=[no_serve, give_shared, shared("ns", "TAG_NAMESPACE")]),
+        dict(ring, name="hog_ring_mutant_piped", expect_red=True,
+             red_by=["beside: bytes go through a pipe"],
+             mutate=[no_serve, give_shared, shared("piped", "TAG_PIPED")]),
+        dict(ring, name="hog_ring_mutant_unshared_pipes", expect_red=True,
+             red_by=["beside: bytes go through a pipe"],
+             mutate=[("package", "drivers/pipeserve", "src/core.saw",
+                      "share(MAX_PIPES, MAX_PIPES - open, mine, FIRST_PIPE)",
+                      "share(MAX_PIPES, MAX_PIPES - open, 0, FIRST_PIPE)"),
+                     ("package", "drivers/pipeserve", "src/ring.saw",
+                      "public static MAX_PIPES: Int = 32",
+                      "public static MAX_PIPES: Int = 8")]),
+        dict(room, name="hog_room_mutant_refused", expect_red=True,
+             red_by=["SOS serve: while every one of them waits"],
+             mutate=[(*port, "                    if not watched || "
+                      "self.watch(ob).is_ok() { return Passed.Full }\n",
+                      "                    self.reply(ob, &Reply.status(NsErr.EAGAIN))\n"
+                      "                    return Passed.Sent\n")]),
+        dict(room, name="hog_room_mutant_untold", expect_red=True,
+             red_by=["SOS serve: and each is answered: 40"],
+             mutate=[(*core, "        if port.watch_room(self.mounts.items[point].link) { return }\n",
+                      "        if true { return }\n")]),
+        dict(by["procd_churn"], name="procd_churn_mutant_served",
+             expect_red=True,
+             red_by=["root: procd ended status="],
+             mutate=[(*served, "        self.used[at] = false\n", "")]),
+        dict(by["pipe_basic"], name="pipe_basic_mutant_row", arches=["arm64"],
+             expect_red=True,
+             red_by=["SOS piped: its rows: the pipes row is 60 and needs 66"],
+             mutate=[("package", "drivers/svc-pipe", "process.toml",
+                      "pipes = 66", "pipes = 60")]),
+    ]
+
+
+TEST_CASES += _own_connection_cases(TEST_CASES)
 
 
 def _tmpfs_mutants(cases):
@@ -35841,7 +36055,7 @@ HOSTED_MUTANTS = [
     dict(name='share-held-unasked', package=os.path.join(DRIVERS_DIR, "nscore"),
          file='src/held.saw',
          old='if asked != Share.Granted {',
-         new='if self.count >= places {',
+         new='if self.count >= self.places {',
          test='shared_tables',
          why='a client may hold as many requests as the table has places'),
     dict(name='share-descs-unasked', package=os.path.join(DRIVERS_DIR, "nscore"),
@@ -35858,10 +36072,73 @@ HOSTED_MUTANTS = [
          why='a description closed still takes its place'),
     dict(name='held-place-kept', package=os.path.join(DRIVERS_DIR, "nscore"),
          file='src/held.saw',
-         old='        self.items[i].used = false\n        self.count = self.count - 1\n',
-         new='        self.items[i].used = false\n',
+         old='        if not self.is(i, HeldKind.Covers) { self.count = self.count - 1 }\n',
+         new='',
          test='shared_tables',
          why='a request let go still takes its place'),
+    dict(name='covers-in-share', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/held.saw',
+         old='        if r.kind != HeldKind.Covers {\n',
+         new='        if true {\n',
+         test='covers',
+         why='a mounted server\'s Covers asks for a place among the clients\''),
+    dict(name='mount-full-refused', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/serve.saw',
+         old='                    case Full -> {\n',
+         new='                    case Full -> self.refuse(&var port, inc.ob, NsErr.EAGAIN),\n'
+             '                    case Full if m.index < 0 -> {\n',
+         test='mount_full',
+         why='a lookup that finds the mount\'s connection full is refused'),
+    dict(name='mount-full-overtaken', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/serve.saw',
+         old='                if self.held.first_on(HeldKind.Lookup, m.index) >= 0 {\n',
+         new='                if false {\n',
+         test='mount_full',
+         why='a lookup goes ahead of those that wait for room'),
+    dict(name='mount-late-seventeenth', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/serve.saw',
+         old='        while self.send_oldest(&var port, point) {}\n'
+             '        self.await_room(&var port, point)\n',
+         new='        while self.send_oldest(&var port, point) {}\n',
+         test='mount_full',
+         why='what a late mount\'s connection has no room for is never sent'),
+    dict(name='mount-room-once', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/serve.saw',
+         old='        let _ = self.send_oldest(&var port, point)\n'
+             '        self.await_room(&var port, point)\n',
+         new='        let _ = self.send_oldest(&var port, point)\n',
+         test='mount_full',
+         why='room is asked for once, and the rest wait for ever'),
+    dict(name='mount-gone-waiting', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/serve.saw',
+         old='                self.mount_dead(&var port, point)\n                false\n',
+         new='                false\n',
+         test='mount_full',
+         why='what waits for a server that is gone goes on waiting'),
+    dict(name='mount-untold-kept', package=os.path.join(DRIVERS_DIR, "nscore"),
+         file='src/serve.saw',
+         old='        self.refuse_waiting(&var port, HeldKind.Lookup, point, NsErr.ENOMEM)\n',
+         new='',
+         test='mount_full',
+         why='lookups that nothing will send on are held'),
+    dict(name='pipe-unshared', package=os.path.join(DRIVERS_DIR, "pipeserve"),
+         file='src/core.saw',
+         old='share(MAX_PIPES, MAX_PIPES - open, mine, FIRST_PIPE)',
+         new='share(MAX_PIPES, MAX_PIPES - open, 0, FIRST_PIPE)',
+         test='basic',
+         why='one client may have every pipe'),
+    dict(name='pipe-owner-last', package=os.path.join(DRIVERS_DIR, "pipeserve"),
+         file='src/core.saw',
+         old='        self.pipes[p].client = inc.pid\n',
+         new='',
+         test='basic',
+         why='a pipe is not counted as its maker\'s'),
+    dict(name='pipe-serve-taken', package=os.path.join(DRIVERS_DIR, "pipeserve"),
+         file='src/core.saw',
+         old='                if req.op == NsOp.MakePipe {\n',
+         new='                if class == OpClass.Service {\n',
+         test='basic',
+         why='a Serve that reaches the core makes a pipe'),
     dict(name='client-believed-anywhere', package=os.path.join(DRIVERS_DIR, "nscore"),
          file='src/serve.saw',
          old='if self.hosted && inc.forwarded',
@@ -40101,18 +40378,6 @@ HOSTED_MUTANTS = [
          new='    if status == CALL_ABSENT {\n        return Errno.EIO',
          test='spawn',
          why='a process with no server answers EIO and not ENOSYS'),
-    dict(name='posix-start-namespace-mint', package=os.path.join(POSIX_DIR, "rt"),
-         file='src/core/start.saw',
-         old='    if (rights & INLET_MINT) == 0 {',
-         new='    if false {',
-         test='start',
-         why='a namespace inlet without Mint is taken'),
-    dict(name='posix-start-namespace-transfer', package=os.path.join(POSIX_DIR, "rt"),
-         file='src/core/start.saw',
-         old='    if (rights & INLET_TRANSFER) == 0 {',
-         new='    if false {',
-         test='start',
-         why='a namespace inlet without Transfer is taken'),
     dict(name='posix-start-fd-flags', package=os.path.join(POSIX_DIR, "rt"),
          file='src/core/start.saw',
          old='        flags[number] = record_at.flags\n',

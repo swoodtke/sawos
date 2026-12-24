@@ -11,6 +11,7 @@
 //! a held request's claim dropped:    core.abandoned(port, tree, ob)
 //! a description's connection closed: core.desc_closed(port, tree, slot)
 //! a mount handle's peer gone:        core.mount_gone(port, point)
+//! a mount's connection has room:     core.mount_room(port, point)
 //! ```
 //!
 //! # A path op
@@ -25,15 +26,25 @@
 //! one whose holder is gone answers `ENXIO`; two paths that no one mount
 //! holds answer `EXDEV`.
 //!
+//! Every client's lookups under a mount go over the one connection to its
+//! server, whose ring is a client's too: it holds so many requests not yet
+//! answered. One that finds the ring full waits here, in the held table, and
+//! those for that mount that come after it wait behind it, so none overtakes.
+//! The port watches the connection for room (`mount_room`), and as room comes
+//! they go on, the oldest first. So a busy server delays a lookup and does not
+//! fail it, and one client, whose own connection's ring bounds what it has
+//! waiting, delays another by that much at most.
+//!
 //! # Mounts and covers
 //!
 //! A mount handle (`Source.Mount`) takes `Mount`, which carries the mounted
 //! server's namespace inlet and releases the lookups held under the point, and
 //! `Covers`, the mounted server's request for the names mounted over its tree:
 //! the first is answered at once with every point below this one, the second
-//! held and answered with each mount made below later. `Covers` on a
-//! namespace connection is refused, so a client that holds one cannot cover
-//! names. A server's `Lookup` of a covered name answers `EXDEV`.
+//! held, in a place of its own (`held`), and answered with each mount made
+//! below later. `Covers` on a namespace connection is refused, so a client that
+//! holds one cannot cover names. A server's `Lookup` of a covered name answers
+//! `EXDEV`.
 //!
 //! # What a server holds, and for whom
 //!
@@ -132,10 +143,10 @@ import nscore.held.{Held, HeldKind, HeldReq}
 import nscore.locks
 import nscore.mounts.{Covered, MAX_MOUNTS, MountMatch, MountState, Mounts, POINT_MAX, Point}
 import nscore.path.{Path}
-import nscore.port.{AreaAccess, AreaDir, Chunk, Conn, Ob, Port}
+import nscore.port.{AreaAccess, AreaDir, Chunk, Conn, Ob, Passed, Port}
 import nscore.share.{Limits}
 import nscore.tree.{Buf, FileId, Found, NsTree, Opening}
-import nsproto.{AREA_BYTES, DirRead, FileKind, MAX_INLINE_DATA, MAX_REPLY_INLINE,
+import nsproto.{AREA_BYTES, DirRead, FileKind, Frame, MAX_INLINE_DATA, MAX_REPLY_INLINE,
                 NAME_MAX, NsErr, NsOp, OpClass, OpenedFile, PATH_MAX, PIECE_BYTES, Reply, Request}
 
 public struct NsCore {
@@ -161,12 +172,13 @@ extension NsCore: NoCopy {}
 
 extension NsCore {
     /// A core whose tables are as long as `limits` says. The port it serves
-    /// through numbers a request from 0 up to `limits.held`, one number more
-    /// than are held, and a connection below `limits.descs`.
+    /// through numbers a request from 0 up to `limits.held` and `limits.mounts`
+    /// together, one number more than are held, and a connection below
+    /// `limits.descs`.
     public static func new(hosted: Bool, tree_mounts: Bool,
                            limits: &Limits) -> Result<NsCore, AllocError> {
         let descs = try Descs.new(limits.descs)
-        let held = try Held.new(limits.held)
+        let held = try Held.new(limits.held, limits.mounts)
         return NsCore(hosted: hosted, tree_mounts: tree_mounts, mounts: Mounts.empty(),
                       covered: Covered.empty(), aliases: Aliases.empty(), descs: move descs,
                       held: move held, dropped: 0, refused: 0)
@@ -506,26 +518,67 @@ extension NsCore {
         // The kernel stamps the next message with this process.
         let client = self.client_of(&inc, &req)
         next = next.for_client(client)
-        let state = self.mounts.items[m.index].state
-        match state {
+        let f = next.encode()
+        match self.mounts.items[m.index].state {
             case Mounted -> {
-                let f = next.encode()
-                let link = self.mounts.items[m.index].link
-                try port.forward(inc.ob, link, &f) catch {
-                    // The far end is gone: the mount is dead.
-                    self.mounts.items[m.index].state = MountState.Dead
-                    self.refuse(&var port, inc.ob, NsErr.ENXIO)
+                // Behind those that already wait for room, if any do.
+                if self.held.first_on(HeldKind.Lookup, m.index) >= 0 {
+                    self.await_mount(&var port, &inc, client, &f, m.index)
                     return
                 }
+                match port.forward(inc.ob, self.mounts.items[m.index].link, &f) {
+                    case Sent -> {},
+                    case Full -> {
+                        self.await_mount(&var port, &inc, client, &f, m.index)
+                        self.await_room(&var port, m.index)
+                    },
+                    case Gone -> {
+                        self.refuse(&var port, inc.ob, NsErr.ENXIO)
+                        self.mount_dead(&var port, m.index)
+                    },
+                }
             },
-            case Declared -> {
-                var h = HeldReq.of(HeldKind.Lookup, client, &inc)
-                h.on = m.index
-                h.inc.frame = next.encode()
-                try self.held.hold(&h) catch { self.refuse(&var port, inc.ob, error) }
-            },
+            case Declared -> self.await_mount(&var port, &inc, client, &f, m.index),
             case Dead -> self.refuse(&var port, inc.ob, NsErr.ENXIO),
         }
+    }
+
+    /// Holds a request that is to go on to the mount at `point` as `f`, once
+    /// it can.
+    func await_mount<P: Port>(&var self, port: &var P, inc: &Incoming, client: UInt32, f: &Frame,
+                              point: Int) {
+        var h = HeldReq.of(HeldKind.Lookup, client, &inc)
+        h.on = point
+        h.inc.frame = f
+        try self.held.hold(&h) catch { self.refuse(&var port, inc.ob, error) }
+    }
+
+    /// Asks to be told when the mount at `point` can take a request, while any
+    /// wait to go there. When nothing will tell, they would wait for ever, so
+    /// they are answered `ENOMEM`: the machine has no room to watch one more
+    /// thing.
+    func await_room<P: Port>(&var self, port: &var P, point: Int) {
+        if self.held.first_on(HeldKind.Lookup, point) < 0 { return }
+        if port.watch_room(self.mounts.items[point].link) { return }
+        self.refuse_waiting(&var port, HeldKind.Lookup, point, NsErr.ENOMEM)
+    }
+
+    /// Answers `why` to every request of `kind` that waits on `point`.
+    func refuse_waiting<P: Port>(&var self, port: &var P, kind: HeldKind, point: Int, why: NsErr) {
+        while {
+            let at = self.held.first_on(kind, point)
+            if at < 0 { return }
+            let ob = self.held.items[at].inc.ob
+            self.held.free(at)
+            self.refuse(&var port, ob, why)
+        }
+    }
+
+    /// The server mounted at `point` is gone: `ENXIO` from now on, and to
+    /// whatever waits to go there.
+    func mount_dead<P: Port>(&var self, port: &var P, point: Int) {
+        self.mounts.items[point].state = MountState.Dead
+        self.refuse_waiting(&var port, HeldKind.Lookup, point, NsErr.ENXIO)
     }
 
     // Mount handles.
@@ -560,28 +613,44 @@ extension NsCore {
         self.mounts.items[point].link = link
         port.reply(inc.ob, &Reply.status(NsErr.Ok))
         // The lookups held under the point go through now, in the order they
-        // came.
-        self.release_holds(&var port, point)
+        // came, as many as its connection has room for.
+        while self.send_oldest(&var port, point) {}
+        self.await_room(&var port, point)
         // A mount below another is a name covered over that mount's tree.
         self.announce_cover(&var port, point)
     }
 
-    /// Forwards every request held under `point`, oldest first.
-    func release_holds<P: Port>(&var self, port: &var P, point: Int) {
-        let link = self.mounts.items[point].link
-        while {
-            // Oldest first, by arrival number: an entry's index says nothing
-            // of when it came.
-            let at = self.held.first_on(HeldKind.Lookup, point)
-            if at < 0 { return }
-            let ob = self.held.items[at].inc.ob
-            let f = self.held.items[at].inc.frame
-            self.held.free(at)
-            try port.forward(ob, link, &f) catch {
-                self.mounts.items[point].state = MountState.Dead
-                self.refuse(&var port, ob, NsErr.ENXIO)
-            }
+    /// Forwards the request that has waited longest for the mount at `point`:
+    /// false when none waits or its connection has no room.
+    func send_oldest<P: Port>(&var self, port: &var P, point: Int) -> Bool {
+        // By arrival number: an entry's index says nothing of when it came.
+        let at = self.held.first_on(HeldKind.Lookup, point)
+        if at < 0 { return false }
+        let ob = self.held.items[at].inc.ob
+        let f = self.held.items[at].inc.frame
+        match port.forward(ob, self.mounts.items[point].link, &f) {
+            case Sent -> {
+                self.held.free(at)
+                true
+            },
+            case Full -> false,
+            case Gone -> {
+                self.mount_dead(&var port, point)
+                false
+            },
         }
+    }
+
+    /// The connection of the mount at `point` has room, or its far end is gone:
+    /// the request that has waited longest for it goes on, and if more wait the
+    /// next room is asked for. One goes for each room there is, since a server
+    /// that was busy most often makes room for one.
+    public func mount_room<P: Port>(&var self, port: &var P, point: Int) {
+        if point < 0 || point >= MAX_MOUNTS || self.mounts.items[point].state != MountState.Mounted {
+            return
+        }
+        let _ = self.send_oldest(&var port, point)
+        self.await_room(&var port, point)
     }
 
     /// The names a mount at `point` covers in the tree of the mount above
@@ -689,15 +758,8 @@ extension NsCore {
     /// it.
     public func mount_gone<P: Port>(&var self, port: &var P, point: Int) {
         if point < 0 || point >= MAX_MOUNTS || not self.mounts.items[point].used { return }
-        self.mounts.items[point].state = MountState.Dead
-        while {
-            var at = self.held.first_on(HeldKind.Lookup, point)
-            if at < 0 { at = self.held.first_on(HeldKind.Covers, point) }
-            if at < 0 { return }
-            let ob = self.held.items[at].inc.ob
-            self.held.free(at)
-            self.refuse(&var port, ob, NsErr.ENXIO)
-        }
+        self.mount_dead(&var port, point)
+        self.refuse_waiting(&var port, HeldKind.Covers, point, NsErr.ENXIO)
     }
 }
 

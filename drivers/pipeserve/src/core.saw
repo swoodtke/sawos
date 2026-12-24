@@ -13,14 +13,17 @@
 //! an end's connection closed:        core.end_closed(port, store, slot)
 //! ```
 //!
-//! A request that arrived on the service's own connection (`Source.Ns`) is a
-//! `MakePipe`; one that arrived on an end's connection (`Source.Desc`) is a
-//! description op, and the slot is the end's.
+//! A request that arrived on the service's own connection, or on one a process
+//! was given to it (`Source.Ns`), is a `MakePipe`; one that arrived on an end's
+//! connection (`Source.Desc`) is a description op, and the slot is the end's.
 //!
 //! # A pipe
 //!
 //! `MakePipe` makes two connections, the read end's and the write end's,
-//! and answers with both inlets. A pipe is gone when both ends are. The
+//! and answers with both inlets. A pipe is its maker's until it is gone,
+//! whoever holds its ends, and `nscore`'s `share` says how many one client may
+//! have made: `EMFILE` at its share, and `ENFILE` when no pipe is left for
+//! anyone. A pipe is gone when both ends are. The
 //! first end to close makes the other's requests answer as POSIX says: when
 //! every holder of the write end has closed, a read answers what is left and
 //! then 0; when every holder of the read end has, a write answers `EPIPE`.
@@ -62,6 +65,7 @@
 
 import nscore.areas.{Incoming, Source, gather, lent_bytes, scatter}
 import nscore.port.{AreaAccess, AreaMeta, Conn, Ob, Port}
+import nscore.share.{Share, share}
 import nscore.tree.{Buf}
 import nsproto.{AREAS, FileKind, Frame, MAX_REPLY_INLINE, NsErr, NsOp, NsStat, OpClass,
                 PIECE_BYTES, Reply, Request}
@@ -75,6 +79,9 @@ public static MAX_ENDS: Int = MAX_PIPES * 2
 
 /// How many requests are held at once, across every pipe.
 public static MAX_HELD: Int = 32
+
+/// How many pipes every client is promised.
+static FIRST_PIPE: Int = 1
 
 /// `open` flags: `O_NONBLOCK` is the only one a pipe takes.
 public static O_NONBLOCK: UInt32 = 0x800
@@ -105,6 +112,8 @@ public struct End {
 
 public struct Pipe {
     used: Bool,
+    /// The process that made it.
+    client: UInt32,
     ring: Ring,
     /// The ends' slots, or -1 once an end has closed.
     read_end: Int,
@@ -148,7 +157,7 @@ extension PipeCore {
         assert(cap > 0 && cap <= RING_BYTES, "a pipe holds between 1 and RING_BYTES bytes")
         let blank_end = End(used: false, conn: Conn(id: -1), pipe: -1, is_read: false,
                             nonblock: false)
-        let blank_pipe = Pipe(used: false, ring: Ring.at(0, cap), read_end: -1, write_end: -1)
+        let blank_pipe = Pipe(used: false, client: 0, ring: Ring.at(0, cap), read_end: -1, write_end: -1)
         let blank_inc = Incoming(ob: Ob(id: -1), source: Source.Ns, frame: Frame.zeroed(0),
                                  pid: 0, forwarded: false,
                                  areas: [AreaMeta.none(); AREAS], carried: None)
@@ -195,7 +204,7 @@ extension PipeCore {
         let class = req.op.class()
         match inc.source {
             case Ns -> {
-                if class == OpClass.Service {
+                if req.op == NsOp.MakePipe {
                     self.make_pipe(&var port, &inc, &req)
                 } else {
                     self.refuse(&var port, inc.ob, NsErr.EINVAL)
@@ -278,11 +287,27 @@ extension PipeCore {
             self.refuse(&var port, inc.ob, NsErr.EINVAL)
             return
         }
-        var p = 0
-        while p < MAX_PIPES && self.pipes[p].used { p = p + 1 }
-        if p == MAX_PIPES {
-            self.refuse(&var port, inc.ob, NsErr.EMFILE)
-            return
+        var p = -1
+        var open = 0
+        var mine = 0
+        for i in 0..MAX_PIPES {
+            if self.pipes[i].used {
+                open = open + 1
+                if self.pipes[i].client == inc.pid { mine = mine + 1 }
+            } else if p < 0 {
+                p = i
+            }
+        }
+        match share(MAX_PIPES, MAX_PIPES - open, mine, FIRST_PIPE) {
+            case Granted -> {},
+            case ClientFull -> {
+                self.refuse(&var port, inc.ob, NsErr.EMFILE)
+                return
+            },
+            case TableFull -> {
+                self.refuse(&var port, inc.ob, NsErr.ENFILE)
+                return
+            },
         }
         let rconn = try port.open_conn() catch {
             self.refuse(&var port, inc.ob, error)
@@ -301,10 +326,11 @@ extension PipeCore {
             if w >= 0 { self.ends[w].used = false }
             port.close_conn(rconn)
             port.close_conn(wconn)
-            self.refuse(&var port, inc.ob, NsErr.EMFILE)
+            self.refuse(&var port, inc.ob, NsErr.ENFILE)
             return
         }
         self.pipes[p].used = true
+        self.pipes[p].client = inc.pid
         self.pipes[p].ring = Ring.at(p * RING_BYTES, self.cap)
         self.pipes[p].read_end = r
         self.pipes[p].write_end = w

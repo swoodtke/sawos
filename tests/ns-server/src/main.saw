@@ -26,7 +26,6 @@ static TAG_MOUNT: UInt = 2
 static TAG_GO: UInt = 5
 
 static KEY_NS: UInt = 1
-static KEY_GO: UInt = 2
 static KEY_COVERS: UInt = 3
 /// Mount `i`'s handle is attached under `KEY_MOUNT + i`.
 static KEY_MOUNT: UInt = 8
@@ -36,7 +35,7 @@ static KEY_CONN: UInt = 32
 
 /// What of its rows the process itself takes, at its most, as `process.toml`
 /// lists it.
-static OWN: Own = Own(pipes: 1, attachments: 4, handles: 17)
+static OWN: Own = Own(pipes: 1, attachments: 6, handles: 17, mounts: 2)
 
 static EXIT_OK: UInt = 0
 static EXIT_FAILED: UInt = 1
@@ -44,6 +43,7 @@ static EXIT_FAILED: UInt = 1
 static MODE_EXIT: Int = 1
 static MODE_GO: Int = 2
 static MODE_GO_EXIT: Int = 3
+static MODE_MOUNT_GO: Int = 4
 
 struct Shell {
     port: SosPort,
@@ -165,10 +165,10 @@ func run() -> UInt {
     }
     var shell = Shell(port: move port, core: move core, tree: ScriptTree.new())
     nsscript.populate(&var shell.tree.fs)
-    // Before the mounts it hosts are attached: the first message is then the
-    // one that says go, and a server mounting on this one waits in its ring.
+    // Before the mounts it hosts are attached, so that a server mounting on
+    // this one waits in its handle's ring.
     if nsscript.mode() == MODE_GO || nsscript.mode() == MODE_GO_EXIT {
-        let code = wait_for_go(&var shell, &var set)
+        let code = wait_for_go(&var set)
         if code != EXIT_OK { return code }
     }
     if nsscript.mode() == MODE_GO_EXIT {
@@ -212,24 +212,31 @@ func run() -> UInt {
     try nsport.hold_covers(&handle, &shell.port.waiter, KEY_COVERS) catch {
         return failed("the held Covers", &error)
     }
+    // Mounted, and busy until it is told to go on.
+    if nsscript.mode() == MODE_MOUNT_GO {
+        let code = wait_for_go(&var set)
+        if code != EXIT_OK { return code }
+    }
     if nsscript.remount() {
         remount(&var shell, &handle)
     }
     serve(&var shell, &handle)
 }
 
-/// Waits for the message on the `go` connection and answers it, before the
-/// server mounts.
-func wait_for_go(shell: &var Shell, set: &var BootSet) -> UInt {
+/// Waits for the message on the `go` connection and answers it, on a Waiter of
+/// its own, so that nothing the server is asked meanwhile ends the wait.
+func wait_for_go(set: &var BootSet) -> UInt {
     guard var rec = set.take(TAG_GO) else { return no_record("go connection", TAG_GO) }
     guard let outlet = rec.take_outlet() else { return no_record("go connection", TAG_GO) }
-    try shell.port.waiter.give(outlet: move outlet, key: KEY_GO,
-                               mode: AttachMode.Persistent) catch {
+    let waiter = try sosmain.context().process().waiter_create() catch {
+        return failed("the go connection's Waiter", &error)
+    }
+    try waiter.give(outlet: move outlet, key: 1, mode: AttachMode.Persistent) catch {
         let (why, back) = move error
         let _ = move back
         return failed("the go connection's attach", &why)
     }
-    let wake = try shell.port.waiter.wait() catch { return failed("wait for go", &error) }
+    let wake = try waiter.wait() catch { return failed("wait for go", &error) }
     let w = move wake
     let (_, what) = (move w).open()
     match what {
@@ -240,7 +247,6 @@ func wait_for_go(shell: &var Shell, set: &var BootSet) -> UInt {
         },
         case _ -> { return failed("go", &"not a message") },
     }
-    let _ = shell.port.waiter.remove(KEY_GO)
     EXIT_OK
 }
 
@@ -301,7 +307,9 @@ func serve(s: &var Shell, handle: &PipeInlet) -> UInt {
             nsport.abandoned(&var s.port, &var s.core, &var s.tree, key)
         } else {
             let c = s.port.conn_of(key)
+            let i = s.port.room_of(key)
             if c >= 0 { s.conn(c, move wake) }
+            if i >= 0 { nsport.mount_room(&var s.port, &var s.core, i) }
         }
     }
 }

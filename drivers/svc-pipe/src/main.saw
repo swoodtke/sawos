@@ -8,11 +8,11 @@
 // # The loop
 //
 // One serving thread, and every delivery through the Waiter: a request on the
-// service's connection (`MakePipe`) or on an end's, an end's connection gone
-// (its last inlet released), and a held request's claim dropped. The service's
-// connection and each end's server end are given to the Waiter, which owns
-// them: removing the attachment ends the connection, and its clients answer
-// `PeerClosed`.
+// service's connection or on a process's (`MakePipe`) or on an end's, a
+// process's or an end's connection gone (its last inlet released), and a held
+// request's claim dropped. The server end of each connection is given to the
+// Waiter, which owns them: removing the attachment ends the connection, and its
+// clients answer `PeerClosed`.
 //
 // A request is taken with its obligation, which is kept in a table under the
 // number the core knows it by (`Ob`) until the core answers it. One the core
@@ -20,16 +20,24 @@
 // its client drops is a delivery; the key is never reused, so a delivery that
 // crosses the answer finds nothing to act on.
 //
+// # The connections
+//
+// The image makes the service's connection. The process server hands over one
+// more for each process it starts, with a `Serve` on that one
+// (`nsport.take_serve`), and a process's own takes no `Serve`.
+//
 // # The end
 //
-// The process ends, exit 0, when the service's connection has no client end
-// left and every pipe's ends are closed.
+// The process ends, exit 0, when neither the service's connection nor any
+// process's has a client end left and every pipe's ends are closed.
 
-import sos.{AttachMode, PipeAreaInfo, PipeHandles, PipeInlet, PipeMsg, PipeRequest, SosStatus,
-            WaitResult, Waiter, PIPE_BODY_BYTES, PIPE_MSG_AREAS}
-import nscore.{AreaAccess, AreaDir, AreaEnd, AreaMeta, Chunk, Conn, Incoming, Link, Ob, Port, Source}
+import sos.{AttachMode, PipeAreaInfo, PipeHandles, PipeInlet, PipeMsg, PipeRequest, QuotaKind,
+            SosStatus, WaitResult, Waiter, PIPE_BODY_BYTES, PIPE_MSG_AREAS, PIPE_MSG_HANDLES}
+import nscore.{AreaAccess, AreaDir, AreaEnd, AreaMeta, Chunk, Conn, Incoming, Link, Ob,
+               Passed, Port, Source}
 import nsproto
-import nsproto.{AREAS, Frame, NsErr}
+import nsport.{RowError, Served, row_holds, take_serve}
+import nsproto.{AREAS, Frame, NsErr, SERVED_MAX}
 import pipeserve.{MAX_ENDS, MAX_HELD, PipeCore, RING_BYTES, Store, STORE_BYTES}
 import sosmain
 
@@ -41,6 +49,9 @@ static TAG_PIPES: UInt = 2
 static KEY_SERVICE: UInt = 1
 /// End connection `c`'s server end is attached under `KEY_CONN + c`.
 static KEY_CONN: UInt = 16
+/// The processes' connections are attached under the `SERVED_MAX` keys from
+/// this one.
+static KEY_SERVED: UInt = 256
 /// Each held obligation under a key of its own, from this one.
 static KEY_HELD: UInt = 1024
 
@@ -51,6 +62,18 @@ static OB_SLOTS: Int = MAX_HELD + 4
 /// The connections the table holds: every end's, and the two a `MakePipe` is
 /// making.
 static CONN_SLOTS: Int = MAX_ENDS + 2
+
+static_assert(KEY_CONN + (CONN_SLOTS as UInt) <= KEY_SERVED &&
+              KEY_SERVED + (SERVED_MAX as UInt) <= KEY_HELD, "each kind of key has its own range")
+
+/// What its tables need of each of its quota rows, as `process.toml` lists it:
+/// an attachment for the service's connection, each it makes, each process's
+/// and each held request; and a handle for each held request and the one being
+/// served, the two ends a `MakePipe` hands over, what a message carries and the
+/// process's own five.
+static ROW_PIPES: Int = CONN_SLOTS
+static ROW_ATTACHMENTS: Int = 1 + CONN_SLOTS + SERVED_MAX + MAX_HELD
+static ROW_HANDLES: Int = MAX_HELD + 1 + 2 + PIPE_MSG_HANDLES + 5
 
 static EXIT_OK: UInt = 0
 static EXIT_FAILED: UInt = 1
@@ -216,9 +239,7 @@ extension SosPort: Port {
     }
 
     /// Nothing forwards from the pipe service.
-    func forward(&var self, ob: Ob, to: Link, f: &Frame) -> Result<Void, AreaEnd> {
-        AreaEnd.Gone
-    }
+    func forward(&var self, ob: Ob, to: Link, f: &Frame) -> Passed { Passed.Gone }
 
     func open_conn(&var self) -> Result<Conn, NsErr> {
         var id = -1
@@ -227,15 +248,15 @@ extension SosPort: Port {
             if not self.conn_used[i] { id = i }
             i = i + 1
         }
-        if id < 0 { return NsErr.EMFILE }
+        if id < 0 { return NsErr.ENFILE }
         let (inlet, outlet) = try sosmain.context().process().pipe_create() catch {
-            return NsErr.EMFILE
+            return NsErr.ENFILE
         }
         try self.waiter.give(outlet: move outlet, key: KEY_CONN + (id as UInt),
                              mode: AttachMode.Persistent) catch {
             let (_, back) = move error
             let _ = move back
-            return NsErr.EMFILE
+            return NsErr.ENFILE
         }
         self.conn_used[id] = true
         self.inlets[id] = move inlet
@@ -257,6 +278,8 @@ extension SosPort: Port {
 struct Shell {
     port: SosPort,
     core: PipeCore,
+    /// The processes' connections.
+    served: Served,
 }
 
 extension Shell: NoCopy {}
@@ -298,6 +321,35 @@ extension Shell {
             try self.port.watch(ob) catch {
                 self.core.unwatched(&var self.port, &var store, ob)
             }
+        }
+    }
+
+    /// A delivery on the service's connection.
+    func shared(&var self, store: &var Store, wake: WaitResult) {
+        let w = move wake
+        let (_, what) = (move w).open()
+        match what {
+            case Message(m, r) -> {
+                let taken = take_serve(&var self.served, &self.port.waiter, move m, move r)
+                guard let (msg, request) = move taken else { return }
+                self.message(&var store, Source.Ns, move msg, move request)
+            },
+            case _ -> {},
+        }
+    }
+
+    /// A delivery on the process's connection attached under `key`: a request,
+    /// or its client gone.
+    func process(&var self, store: &var Store, key: UInt, wake: WaitResult) {
+        if kind_of(&wake) == KIND_GONE {
+            self.served.let_go(&self.port.waiter, key)
+            return
+        }
+        let w = move wake
+        let (_, what) = (move w).open()
+        match what {
+            case Message(m, r) -> self.message(&var store, Source.Ns, move m, move r),
+            case _ -> {},
         }
     }
 
@@ -401,10 +453,12 @@ func run(store: &var Store) -> UInt {
     var set = sosmain.take_boot_set()
     guard var record = set.take(TAG_PIPES) else { return no_record("PipeOutlet", TAG_PIPES) }
     guard let outlet = record.take_outlet() else { return no_record("PipeOutlet", TAG_PIPES) }
+    try rows_hold() catch { return failed("its rows", &error) }
     let waiter = try sosmain.context().process().waiter_create() catch {
         return failed("the Waiter", &error)
     }
-    var shell = Shell(port: SosPort.new(move waiter), core: PipeCore.new(RING_BYTES))
+    var shell = Shell(port: SosPort.new(move waiter), core: PipeCore.new(RING_BYTES),
+                      served: Served.new(KEY_SERVED))
     try shell.port.waiter.give(outlet: move outlet, key: KEY_SERVICE,
                                mode: AttachMode.Persistent) catch {
         let (why, back) = move error
@@ -412,6 +466,14 @@ func run(store: &var Store) -> UInt {
         return failed("the service's attach", &why)
     }
     serve(&var shell, &var store)
+}
+
+/// Whether each row is as long as the tables are.
+func rows_hold() -> Result<Void, RowError> {
+    try row_holds(QuotaKind.Pipe, "pipes", ROW_PIPES)
+    try row_holds(QuotaKind.Attachment, "attachments", ROW_ATTACHMENTS)
+    try row_holds(QuotaKind.Handle, "handles", ROW_HANDLES)
+    return
 }
 
 /// The next delivery. One that hands over handles is refused while the
@@ -435,7 +497,7 @@ func next(waiter: &Waiter) -> Result<WaitResult, SosStatus> {
     }
 }
 
-/// Every delivery, until the service has no client left and no pipe is open.
+/// Every delivery, until no connection has a client left and no pipe is open.
 func serve(s: &var Shell, store: &var Store) -> UInt {
     var service_gone = false
     while {
@@ -446,19 +508,16 @@ func serve(s: &var Shell, store: &var Store) -> UInt {
                 service_gone = true
                 let _ = s.port.waiter.remove(KEY_SERVICE)
             } else {
-                let w = move wake
-                let (_, what) = (move w).open()
-                match what {
-                    case Message(m, r) -> { s.message(&var store, Source.Ns, move m, move r) },
-                    case _ -> {},
-                }
+                s.shared(&var store, move wake)
             }
+        } else if s.served.has(key) {
+            s.process(&var store, key, move wake)
         } else if key >= KEY_CONN && key < KEY_CONN + (CONN_SLOTS as UInt) {
             s.conn(&var store, (key - KEY_CONN) as Int, move wake)
         } else if key >= KEY_HELD {
             s.abandoned(&var store, key)
         }
-        if service_gone && s.core.ends_open() == 0 { break }
+        if service_gone && s.served.count == 0 && s.core.ends_open() == 0 { break }
     }
     report_done(&s.core)
     EXIT_OK

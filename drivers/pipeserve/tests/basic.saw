@@ -7,8 +7,8 @@ import nscore.fake.{Lent, Net}
 import nscore.port.{Conn}
 import nsproto.{FileKind, Frame, NsErr, Reply, Request}
 import pipeserve.core.{PipeCore, PIPE_BUF}
-import pipeserve.harness.{check, count_of, counting_is, make_pipe, send_read, send_write, serve}
-import pipeserve.ring.{Store}
+import pipeserve.harness.{Ends, check, count_of, counting_is, make_pipe, send_read, send_write, serve}
+import pipeserve.ring.{MAX_PIPES, Store}
 
 func status(net: &Net, e: Int) -> NsErr {
     if not net.answered(e) {
@@ -52,17 +52,11 @@ func make_and_flags() {
     check(status(&net, bad) == NsErr.EINVAL, "another flag is EINVAL")
     check(core.pipes_open() == 2, "and makes no pipe")
 
-    // A full table: EMFILE, and no connection is made for it.
-    var k = 0
-    while k < 6 {
-        make_pipe(&var net, &var core, &var store, 7, 0)
-        k = k + 1
-    }
-    check(core.pipes_open() == 8, "the table is full")
-    let made = net.conns_made
-    let full = net.call(0, Source.Ns, &Request.make_pipe(0), 7, Lent.absent(), Lent.absent())
+    // `Serve` is the driver's on the service's connection, and refused here.
+    let more = net.call(0, Source.Ns, &Request.serve(), 7, Lent.absent(), Lent.absent())
     serve(&var net, 0, &var core, &var store)
-    check(status(&net, full) == NsErr.EMFILE && net.conns_made == made, "a full table: EMFILE")
+    check(status(&net, more) == NsErr.EINVAL && core.pipes_open() == 2, "a Serve is EINVAL")
+    shared_out()
 
     // A kernel that cannot make a connection: the port's refusal, and the one
     // made is given back.
@@ -80,6 +74,57 @@ func make_and_flags() {
     check(status(&net2, none) == NsErr.ENFILE && core2.pipes_open() == 0,
           "no connection: ENFILE")
     check(net.violations == 0 && net2.violations == 0, "nothing outside the lends")
+}
+
+/// The pipes are shared out by the process that made each: a client has a
+/// quarter of them alone, and one that has none always gets its first while
+/// there is one. A refused `MakePipe` makes no connection.
+func shared_out() {
+    var net = Net.new()
+    var store = Store.new()
+    var core = PipeCore.new(64)
+    let greedy = pipes_until_refused(&var net, &var core, &var store, 7, NsErr.EMFILE)
+    check(greedy.len() == MAX_PIPES / 4, "a client alone has a quarter of the pipes")
+    // Another client closes and makes its own, whatever the first holds.
+    let other = make_pipe(&var net, &var core, &var store, 8, 0)
+    core.end_closed(&var net, &var store, other.read)
+    core.end_closed(&var net, &var store, other.write)
+    // Clients that have none, until there is none.
+    var pid: UInt32 = 100
+    while core.pipes_open() < MAX_PIPES {
+        make_pipe(&var net, &var core, &var store, pid, 0)
+        pid = pid + 1
+    }
+    let made = net.conns_made
+    let full = net.call(0, Source.Ns, &Request.make_pipe(0), pid, Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var core, &var store)
+    check(status(&net, full) == NsErr.ENFILE, "with none left it is ENFILE")
+    check(net.conns_made == made, "and no connection is made to find it out")
+    // The greedy client's pipes are its own until both ends of one are closed.
+    for i in 0..greedy.len() {
+        core.end_closed(&var net, &var store, greedy[i].read)
+        core.end_closed(&var net, &var store, greedy[i].write)
+    }
+    make_pipe(&var net, &var core, &var store, 7, 0)
+    check(net.violations == 0, "nothing outside the lends")
+}
+
+/// Client `pid` makes pipes until one is refused, which is for `why`.
+func pipes_until_refused(net: &var Net, core: &var PipeCore, store: &var Store, pid: UInt32,
+                         why: NsErr) -> Vector<Ends> {
+    var made = Vector<Ends>()
+    while {
+        let e = net.call(0, Source.Ns, &Request.make_pipe(0), pid, Lent.absent(), Lent.absent())
+        serve(&var net, 0, &var core, &var store)
+        let said = status(&net, e)
+        if said != NsErr.Ok {
+            check(said == why, "the refusal of a client that has its share")
+            break
+        }
+        try! made.push(Ends(read: core.end_of(Conn(id: net.carried(e))),
+                            write: core.end_of(Conn(id: net.carried2(e)))))
+    }
+    move made
 }
 
 func read_write() {

@@ -5,9 +5,9 @@
 //! server (`C2`), whose inlet is the port's link. It holds the obligation of a
 //! request from `C1` and forwards it over the link:
 //!
-//!   - with the link's ring full, the post is refused for room: the port
-//!     answers the client `EAGAIN`, and the link stays, so the same forward
-//!     goes through once a slot is free and the far end gets the obligation;
+//!   - with the link's ring full, the port keeps the request, watched if it
+//!     was, and its client waits; the port is told once a slot is free, and
+//!     then the same forward goes through and the far end gets the obligation;
 //!   - with the link's far end gone, the forward refuses and the client's call
 //!     answers `PeerClosed`, since the kernel released the obligation the
 //!     post carried.
@@ -30,7 +30,7 @@
 
 import sos.{AttachMode, MapAccess, Memory, MemoryRight, PipeHandles, PipeInlet, PipeOutlet,
             PipeReply, Pool}
-import nscore.{Buf, Limits, Link, Ob, Source}
+import nscore.{Buf, Limits, Link, Ob, Passed, Source}
 import nsport
 import nsport.{Own, SosPort}
 import nsproto
@@ -55,7 +55,6 @@ static HANDLES: Int = 96
 static EXIT_OK: Int = 0
 static EXIT_FAILED: Int = 1
 
-static EAGAIN: UInt8 = 11
 static EIO: UInt8 = 5
 static ENOMEM: UInt8 = 12
 
@@ -98,7 +97,7 @@ func main() -> Int {
     }
     unsafe_rows()
     // No description.
-    var port = try SosPort.new(move waiter, CONN_KEY, &Limits(descs: 0, held: HELD)) catch {
+    var port = try SosPort.new(move waiter, CONN_KEY, &Limits(descs: 0, held: HELD, mounts: 0)) catch {
         print("SOS nsport: FAILED: the port's tables")
         return EXIT_FAILED
     }
@@ -140,17 +139,22 @@ func unsafe_fails() unsafe -> Int { FAILS }
 /// connections, 20 attachments and 96 handles.
 func unsafe_rows() {
     var ok = false
-    match nsport.limits(&Own(pipes: 1, attachments: 3, handles: 80)) {
-        case Ok(l) -> { ok = l.descs == 7 && l.held == 10 },
+    match nsport.limits(&Own(pipes: 1, attachments: 2, handles: 79, mounts: 1)) {
+        case Ok(l) -> { ok = l.descs == 7 && l.held == 10 && l.mounts == 1 },
         case Err(_) -> {},
     }
     say(ok, "rows with room are the tables' lengths")
     var named = false
-    match nsport.limits(&Own(pipes: 8, attachments: 3, handles: 80)) {
+    match nsport.limits(&Own(pipes: 8, attachments: 3, handles: 80, mounts: 0)) {
         case Ok(_) -> {},
         case Err(why) -> { named = why.to_string().equals("the pipes row is 8 and needs 9") },
     }
     say(named, "a pipes row with room for no description is refused by name")
+}
+
+/// Whether `claim` has its answer.
+func answered_yet(claim: &PipeReply) -> Bool {
+    try claim.ready() catch { true }
 }
 
 /// What a call the port answers `ENOMEM` is told, or 255 for one it has no
@@ -258,23 +262,29 @@ func unsafe_run(client: &PipeInlet, served: &PipeOutlet, poster: &PipeInlet,
     }
     say(claims.len() > 0, "a connection's ring takes posts until it is full")
 
-    // 1. Refused for room.
+    // 1. No room.
     let (claim1, ob1) = try call(&client, &served, &var port) catch {
         say(false, "a request to forward")
         return
     }
     let f = Request.stat(0).encode()
-    let sent = port.forward(ob1, Link(id: 0), &f)
-    var kept = true
-    match sent {
-        case Ok(_) -> {},
-        case Err(_) -> { kept = false },
+    say(port.forward(ob1, Link(id: 0), &f) == Passed.Full && not answered_yet(&claim1),
+        "a forward whose far ring is full leaves the request with the port, and its client waits")
+    let (claim2, ob2) = try call(&client, &served, &var port) catch {
+        say(false, "a second request to forward")
+        return
     }
-    say(kept, "a forward whose far ring is full is not a refusal of the link")
-    say(status_of(move claim1) == (EAGAIN as Int),
-        "and the client is answered EAGAIN")
+    var kept = port.watch(ob2).is_ok() && port.forward(ob2, Link(id: 0), &f) == Passed.Full
+    let _ = move claim2
+    let (let_go, _) = next_key(&port)
+    kept = kept && port.is_watch(let_go) && port.by_key(let_go) == ob2.id
+    port.release(ob2)
+    say(kept, "one that was watched still is: its client's letting go is told")
 
-    // 2. The link stays: a slot freed, the same forward goes through.
+    // 2. Room: a slot is freed, the port is told, and the same forward goes
+    // through.
+    say(port.watch_room(Link(id: 0)) && port.watch_room(Link(id: 0)),
+        "the port watches the link for room, once however often it is asked")
     let (fm, fr) = try far.take() catch {
         say(false, "the far end takes a post")
         return
@@ -283,17 +293,11 @@ func unsafe_run(client: &PipeInlet, served: &PipeOutlet, poster: &PipeInlet,
     let nothing = Reply.status(NsErr.Ok)
     let _ = (move fr).reply(&nothing.bytes, nothing.len)
     let _ = claims[0].take()
-    let (claim2, ob2) = try call(&client, &served, &var port) catch {
-        say(false, "a second request to forward")
-        return
-    }
-    let again = port.forward(ob2, Link(id: 0), &f)
-    var through = true
-    match again {
-        case Ok(_) -> {},
-        case Err(_) -> { through = false },
-    }
-    say(through, "once a slot is free the link takes the forward again")
+    let (told, _) = next_key(&port)
+    say(port.room_of(told) == 0, "and is told of it once a slot is free")
+    port.room_delivered(0)
+    let through = port.forward(ob1, Link(id: 0), &f) == Passed.Sent
+    say(through, "the link takes the forward then")
     // The far end takes posts until it finds the one that carries the
     // obligation, and answers it: the answer goes to the client.
     var answered = false
@@ -315,7 +319,7 @@ func unsafe_run(client: &PipeInlet, served: &PipeOutlet, poster: &PipeInlet,
         }
         let _ = move r
     }
-    say(answered && status_of(move claim2) == 0,
+    say(answered && status_of(move claim1) == 0,
         "and the far end answers the client directly")
 
     // 3. The far end gone.
@@ -324,12 +328,11 @@ func unsafe_run(client: &PipeInlet, served: &PipeOutlet, poster: &PipeInlet,
         return
     }
     let _ = move far
-    var gone = false
-    let last = port.forward(ob3, Link(id: 0), &f)
-    match last {
-        case Ok(_) -> {},
-        case Err(_) -> { gone = true },
-    }
+    let watched = port.watch_room(Link(id: 0))
+    let (ended, _) = next_key(&port)
+    say(watched && port.room_of(ended) == 0, "a link whose far end goes is told of as room")
+    port.room_delivered(0)
+    let gone = port.forward(ob3, Link(id: 0), &f) == Passed.Gone
     say(gone, "a forward to a link whose far end is gone is refused")
     say(status_of(move claim3) == 255,
         "and the client's call answers PeerClosed, the obligation being the kernel's")

@@ -8,6 +8,11 @@
 //! request is found without a search, and no table inside the server can fill
 //! before the one the share rule watches.
 //!
+//! A mounted server's `Covers` is not one of the clients' and takes none of
+//! their places: each mount has a place for its own. It is held for the mount's
+//! life and posted once, so one refused because clients had filled the table
+//! would leave that server without the names mounted over it later.
+//!
 //! The table has one entry more than its places, because a port that has every
 //! place's obligation still takes the request being served, whose number may
 //! be any of them.
@@ -24,7 +29,8 @@ import nsproto.{AREAS, Frame, NsErr}
 
 /// Why a request is held.
 public enum HeldKind {
-    /// A path op under a point not mounted yet. Its frame is the one it is
+    /// A path op that waits to be forwarded to a mount: the mount has not
+    /// come, or its connection had no room. Its frame is the one it is
     /// forwarded as.
     case Lookup,
     /// A mounted server's `Covers`, answered with the next name.
@@ -88,7 +94,9 @@ extension HeldReq {
 
 public struct Held {
     items: Vector<HeldReq>,
-    /// How many are held, and one past the last of them.
+    /// The places the clients share, how many of them are taken, and one past
+    /// the last request held.
+    places: Int,
     count: Int,
     end: Int,
     next_seq: UInt64,
@@ -97,30 +105,26 @@ public struct Held {
 extension Held: NoCopy {}
 
 extension Held {
-    /// A table of `places`.
-    public static func new(places: Int) -> Result<Held, AllocError> {
+    /// A table of `places` for the clients, and one beside them for the
+    /// `Covers` of each of `mounts`.
+    public static func new(places: Int, mounts: Int) -> Result<Held, AllocError> {
         let inc = Incoming(ob: Ob(id: -1), source: Source.Ns, frame: Frame.zeroed(0), pid: 0,
                            forwarded: false, areas: [AreaMeta.none(); AREAS], carried: None)
         var blank = HeldReq.of(HeldKind.Single, 0, &inc)
         blank.used = false
-        var items = try Vector<HeldReq>(capacity: places + 1)
-        var i = 0
-        while i <= places {
-            try items.push(blank)
-            i = i + 1
-        }
-        return Held(items: move items, count: 0, end: 0, next_seq: 0)
+        let entries = places + mounts + 1
+        var items = try Vector<HeldReq>(capacity: entries)
+        for _i in 0..entries { try items.push(blank) }
+        return Held(items: move items, places: places, count: 0, end: 0, next_seq: 0)
     }
 
-    public func places(&self) -> Int { self.items.len() - 1 }
-
-    /// How many requests are held for `client`.
+    /// How many of the clients' places `client` has.
     public func of_client(&self, client: UInt32) -> Int {
         var n = 0
         var i = 0
         while i < self.end {
             borrow let h = self.items[i] {
-                if h.used && h.client == client { n = n + 1 }
+                if h.used && h.client == client && h.kind != HeldKind.Covers { n = n + 1 }
             }
             i = i + 1
         }
@@ -128,19 +132,21 @@ extension Held {
     }
 
     /// Holds `r`, or refuses it when its client has its share: `ENOMEM`, and
-    /// nothing is kept.
+    /// nothing is kept. A `Covers` has its mount's place, and is not refused.
     public func hold(&var self, r: &HeldReq) -> Result<Void, NsErr> {
         let i = r.inc.ob.id
         assert(i >= 0 && i < self.items.len() && not self.used(i),
                "a held request is the port's obligation, held once")
-        let places = self.places()
-        let asked = share(places, places - self.count, self.of_client(r.client), FIRST_HELD)
-        if asked != Share.Granted { return NsErr.ENOMEM }
+        if r.kind != HeldKind.Covers {
+            let asked = share(self.places, self.places - self.count, self.of_client(r.client),
+                              FIRST_HELD)
+            if asked != Share.Granted { return NsErr.ENOMEM }
+            self.count = self.count + 1
+        }
         self.items[i] = r
         self.items[i].used = true
         self.items[i].seq = self.next_seq
         self.next_seq = self.next_seq + 1
-        self.count = self.count + 1
         if i >= self.end { self.end = i + 1 }
         return
     }
@@ -149,8 +155,8 @@ extension Held {
     /// run, or its client is gone.
     public func free(&var self, i: Int) {
         if not self.used(i) { return }
+        if not self.is(i, HeldKind.Covers) { self.count = self.count - 1 }
         self.items[i].used = false
-        self.count = self.count - 1
         while self.end > 0 && not self.used(self.end - 1) { self.end = self.end - 1 }
     }
 

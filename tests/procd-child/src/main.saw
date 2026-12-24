@@ -33,6 +33,10 @@
 //!     is answered spawns the next `greedy` and then `hang` programs until a
 //!     spawn is refused, says how many children it has, answers the next's
 //!     line, and says the lines the next says until it is ended;
+//!   - `hogstat` and `hogpipe`: says that a `Serve` on its own connection to
+//!     `namespaced`, or to `piped`, is `EINVAL`; then fills that connection's
+//!     ring with `Stat`s, or `MakePipe`s, whose answers it does not collect,
+//!     says so, and stays until it is killed;
 //!   - `deaf`: lets its signal pipe go, says it is ready, and stays until that
 //!     line is answered;
 //!   - `ceilings`: says whether each of its rights ceilings leaves out what a
@@ -70,6 +74,8 @@ import sos.{AttachMode, BootHandle, BootHandleKind, BootSet, MapAccess, MemoryRi
 import procproto.{FD_ROOM, FLAG_EXEC, PROCS_MAX, SPAWN_PENDING_MAX, WAITS_HELD_MAX, ProcRequest, RECORD_EXEC, SignalMessage, status_exited,
                   TAG_NAMESPACE, TAG_PIPED,
                   TAG_POOL, TAG_PROC, TAG_RECORD, TAG_SIGNALS, fd_tag, read_record}
+import hogkit
+import nsproto.{Request}
 import procdkit
 import procdkit.{Sink}
 import sosmain
@@ -89,6 +95,9 @@ static POLLS_MAX: Int = 100_000
 /// Questions kept staged at once, so the connection has one ready whenever
 /// `procd` looks.
 static STAGED: Int = 4
+
+/// The requests a connection's ring holds: the kernel's `PIPE_INFLIGHT`.
+static RING: Int = 16
 
 static POLL_STACK_WORDS: Int = 4096
 unsafe static var POLL_STACK: [UInt; POLL_STACK_WORDS] = [0; POLL_STACK_WORDS]
@@ -824,6 +833,34 @@ func mode_greedy(set: &var BootSet, fd: &PipeInlet?) -> Int {
     return EXIT_OK
 }
 
+/// `hogstat` and `hogpipe`: all of one connection's ring, for as long as it
+/// runs.
+@inline(never)
+func mode_hog(facts: &Facts, set: &var BootSet, fd: &PipeInlet?) -> Int {
+    let stats = facts.mode.equals("hogstat")
+    guard var rec = set.take(if stats { TAG_NAMESPACE } else { TAG_PIPED }) else { return EXIT_FAILED }
+    guard let own = rec.take_inlet() else { return EXIT_FAILED }
+    procdkit.check(&fd, hogkit.serve_new(&own).status == hogkit.EINVAL,
+                   "{facts.mode}: a Serve on its own connection is EINVAL\n")
+    var claims = Vector<PipeReply>()
+    let make = Request.make_pipe(0).encode()
+    while claims.len() <= RING {
+        if stats {
+            let claim = try hogkit.post_stat(&own, "/etc/motd") catch { break }
+            try! claims.push(move claim)
+        } else {
+            let claim = try own.post(&make.bytes, make.len) catch { break }
+            try! claims.push(move claim)
+        }
+    }
+    // A slot is a request's until its answer is collected.
+    let answered = hogkit.wait_answered(&claims)
+    let full = own.post(&make.bytes, make.len).is_err()
+    procdkit.check(&fd, claims.len() == RING && answered == RING && full,
+                   "{facts.mode}: its connection is full of {claims.len()} answers it does not collect\n")
+    stall_park(&var set)
+}
+
 /// Waits for ever on the signal pipe, in a frame of its own so that the
 /// record it takes it from is not on the stack under the calls above.
 @inline(never)
@@ -979,6 +1016,9 @@ func main() unsafe -> Int {
     }
     if facts.mode.equals("greedy") {
         return mode_greedy(&var set, &fd)
+    }
+    if facts.mode.equals("hogstat") || facts.mode.equals("hogpipe") {
+        return mode_hog(&facts, &var set, &fd)
     }
     if facts.mode.equals("filler") {
         return mode_filler(&var set, &fd)
