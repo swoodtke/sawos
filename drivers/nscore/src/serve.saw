@@ -85,6 +85,24 @@
 //! offset moves only after the area copy that delivers or takes the bytes
 //! has succeeded.
 //!
+//! # A path is read once
+//!
+//! A client's memory is its own while its request is served, so its path can
+//! change between two reads of it, and what a name means can change while a
+//! request waits. So a request that names a file by its path, a path `Stat` or an
+//! `Open` or `Lookup` with `O_TRUNC`, reads the path when it arrives, finds its
+//! file there, and is that file's request from then on: it asks that file's
+//! lock, waits in that file's queue and runs on that file (`run_named`). A
+//! rename meanwhile gives the name to another file and takes nothing from this
+//! one, so no renames move a request to another queue or make it wait again.
+//! In a chain of servers each reads the path for itself: a host to find the
+//! mount, and the last the rest of it, which is what it checks and opens.
+//!
+//! The file is there when the request runs, linked or not. A request is queued
+//! on a file only while an admitted transfer holds a side of its lock, a
+//! transfer has a description of its file, and a description that closes ends
+//! its transfers and runs what waited for them before it lets the file go.
+//!
 //! # A transfer
 //!
 //! A `Read` or `Write` of more than 8 KiB on a regular file is a `Begin` and
@@ -116,7 +134,7 @@ import nscore.mounts.{Covered, MAX_MOUNTS, MountMatch, MountState, Mounts, POINT
 import nscore.path.{Path}
 import nscore.port.{AreaAccess, AreaDir, Chunk, Conn, Ob, Port}
 import nscore.share.{Limits}
-import nscore.tree.{Buf, FileId, NsTree, Opening}
+import nscore.tree.{Buf, FileId, Found, NsTree, Opening}
 import nsproto.{AREA_BYTES, DirRead, FileKind, MAX_INLINE_DATA, MAX_REPLY_INLINE,
                 NAME_MAX, NsErr, NsOp, OpClass, OpenedFile, PATH_MAX, PIECE_BYTES, Reply, Request}
 
@@ -215,7 +233,7 @@ extension NsCore {
         match inc.source {
             case Ns -> {
                 if class == OpClass.Path {
-                    self.path_request(&var port, &var tree, &inc, &req, false)
+                    self.path_request(&var port, &var tree, &inc, &req)
                 } else {
                     self.refuse(&var port, inc.ob, NsErr.EINVAL)
                 }
@@ -242,13 +260,10 @@ extension NsCore {
 
     // Path ops.
 
-    /// A path op. `admitted` is set when the file's lock has admitted it: a
-    /// path `Stat` takes the shared side of the file's lock, an `Open` with
-    /// `O_TRUNC` the exclusive side, and one the lock does not admit is held
-    /// and runs again from here when it is.
+    /// A path op.
     @inline(never)
     func path_request<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T,
-                                         inc: &Incoming, req: &Request, admitted: Bool) {
+                                         inc: &Incoming, req: &Request) {
         // A rewritten path carries no skip: there is nothing it counts.
         if req.is_inline() && req.skip != 0 {
             self.refuse(&var port, inc.ob, NsErr.EINVAL)
@@ -303,7 +318,7 @@ extension NsCore {
                 if let m = self.mounts.best(&t) {
                     self.through_mount(&var port, &inc, &rewritten, &t, m)
                 } else {
-                    self.path_tail(&var port, &var tree, &inc, &rewritten, &t, &b, admitted)
+                    self.path_tail(&var port, &var tree, &inc, &rewritten, &t, &b)
                 }
                 return
             }
@@ -327,37 +342,38 @@ extension NsCore {
             self.through_mount(&var port, &inc, &req, &a, m)
             return
         }
-        self.path_tail(&var port, &var tree, &inc, &req, &a, &b, admitted)
+        self.path_tail(&var port, &var tree, &inc, &req, &a, &b)
     }
 
-    /// A path op on this server's own tree, once its paths are read.
+    /// A path op on this server's own tree, once its paths are read. A `Stat`
+    /// takes the shared side of its file's lock and an `Open` with `O_TRUNC` the
+    /// exclusive side, and one the lock does not admit is held for its file.
     func path_tail<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T,
-                                      inc: &Incoming, req: &Request, a: &Path, b: &Path,
-                                      admitted: Bool) {
+                                      inc: &Incoming, req: &Request, a: &Path, b: &Path) {
         let client = self.client_of(&inc, &req)
-        let truncating = req.op == NsOp.Open && ((req.a as UInt32) & O_TRUNC) != 0
         if req.op == NsOp.Open {
             try self.descs.room(client) catch {
                 self.refuse(&var port, inc.ob, error)
                 return
             }
-        }
-        if not admitted && (truncating || req.op == NsOp.Stat) {
-            if let there = tree.file_at(&a) {
-                if there.kind == FileKind.Regular &&
-                   not self.held.admit_arrival(there.file, truncating) {
-                    self.queue(&var port, &inc, client, -1, there.file, truncating)
-                    return
-                }
-            }
-        }
-        if req.op == NsOp.Open {
             let o = try tree.find_open(&a, req.a as UInt32) catch {
                 self.refuse(&var port, inc.ob, error)
                 return
             }
+            if self.must_wait(&o, &req) {
+                self.queue(&var port, &inc, client, -1, o.found.file, true)
+                return
+            }
             self.finish_open(&var port, &var tree, &inc, client, &o, &req, &a, &a)
             return
+        }
+        if req.op == NsOp.Stat {
+            if let there = tree.file_at(&a) {
+                if there.kind == FileKind.Regular && not self.held.admit_arrival(there.file, false) {
+                    self.queue(&var port, &inc, client, -1, there.file, false)
+                    return
+                }
+            }
         }
         let reply = try tree.path_op(&req, &a, &b) catch {
             self.refuse(&var port, inc.ob, error)
@@ -374,6 +390,46 @@ extension NsCore {
         }
     }
 
+    /// Whether the open of `o` empties a file whose lock does not admit it now.
+    func must_wait(&self, o: &Opening, req: &Request) -> Bool {
+        ((req.a as UInt32) & O_TRUNC) != 0 && not o.creates &&
+            o.found.kind == FileKind.Regular && not self.held.admit_arrival(o.found.file, true)
+    }
+
+    /// Runs a request that named `file` by a path when it arrived, now that
+    /// the file's lock has admitted it: a `Stat`, or an `Open` or a `Lookup`
+    /// that empties the file. Its path is not read again. `client` is whose
+    /// description an open's is, which may have its share of them by now. An
+    /// open whose client no longer waits for it empties nothing.
+    @inline(never)
+    func run_named<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T, inc: &Incoming,
+                                       req: &Request, client: UInt32, file: FileId) {
+        if req.op == NsOp.Stat {
+            let st = try tree.fstat(file) catch {
+                self.refuse(&var port, inc.ob, error)
+                return
+            }
+            port.reply(inc.ob, &Reply.stat(&st))
+            return
+        }
+        // A client that let its claim go while it waited, or that has ended, has
+        // its file left as it is. An op of no bytes on the area of its path says
+        // so; a request that carries its path lends none to ask about.
+        if not req.is_inline() {
+            let _ = try port.area_len(inc.ob, 0, AreaDir.Read) catch {
+                self.drop(&var port, inc.ob)
+                return
+            }
+        }
+        try self.descs.room(client) catch {
+            self.refuse(&var port, inc.ob, error)
+            return
+        }
+        let o = Opening.of(Found(file: file, kind: FileKind.Regular, size: tree.size(file)))
+        let root = Path.root()
+        self.finish_open(&var port, &var tree, &inc, client, &o, &req, &root, &root)
+    }
+
     /// Holds a request whose side of `file`'s lock is not free, in the file's
     /// queue. `desc` is the description it arrived on, or -1.
     func queue<P: Port>(&var self, port: &var P, inc: &Incoming, client: UInt32, desc: Int,
@@ -388,8 +444,9 @@ extension NsCore {
     /// Opens what an `Open` or a `Lookup` of `client`'s found, with a place
     /// among the descriptions already granted: makes the connection, then has
     /// the tree make or empty the file, and answers with the connection.
-    /// `path` is the one `o` was found by, and `full` the file's own. A server
-    /// that has no descriptions refuses here.
+    /// `path` is the one `o` was found by, asked for a file to be made, and
+    /// `full` the file's own, asked for a directory. A server that has no
+    /// descriptions refuses here.
     func finish_open<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T,
                                          inc: &Incoming, client: UInt32, o: &Opening,
                                          req: &Request, path: &Path, full: &Path) {
@@ -714,7 +771,7 @@ extension NsCore {
     func desc_request<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T,
                                          inc: &Incoming, req: &Request, slot: Int) {
         match req.op {
-            case Lookup -> self.do_lookup(&var port, &var tree, &inc, &req, slot, false),
+            case Lookup -> self.do_lookup(&var port, &var tree, &inc, &req, slot),
             case Read -> {
                 if req.has_token() {
                     self.piece(&var port, &var tree, &inc, &req, slot)
@@ -817,14 +874,12 @@ extension NsCore {
 
     // Lookup.
 
-    /// `Lookup`. `admitted` is set when the file's lock has admitted it: an
-    /// `O_TRUNC` lookup of a file that is there takes the exclusive side, as
-    /// the path `Open` does, and one the lock does not admit is held and runs
-    /// again from here when it is.
+    /// `Lookup`. An `O_TRUNC` lookup of a file that is there takes the
+    /// exclusive side of its lock, as the path `Open` does, and one the lock
+    /// does not admit is held for its file.
     @inline(never)
     func do_lookup<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T,
-                                      inc: &Incoming, req: &Request, slot: Int,
-                                      admitted: Bool) {
+                                      inc: &Incoming, req: &Request, slot: Int) {
         let d = self.descs.items[slot]
         if d.kind != FileKind.Directory {
             self.refuse(&var port, inc.ob, NsErr.ENOTDIR)
@@ -876,16 +931,12 @@ extension NsCore {
             self.refuse(&var port, inc.ob, NsErr.EXDEV)
             return
         }
-        if not admitted && ((req.a as UInt32) & O_TRUNC) != 0 {
-            if let there = tree.file_at(&target) {
-                if there.kind == FileKind.Regular && not self.held.admit_arrival(there.file, true) {
-                    self.queue(&var port, &inc, inc.pid, slot, there.file, true)
-                    return
-                }
-            }
-        }
         let o = try tree.find_lookup(d.file, &name, req.a as UInt32) catch {
             self.refuse(&var port, inc.ob, error)
+            return
+        }
+        if self.must_wait(&o, &req) {
+            self.queue(&var port, &inc, inc.pid, slot, o.found.file, true)
             return
         }
         self.finish_open(&var port, &var tree, &inc, inc.pid, &o, &req, &name, &target)
@@ -1300,15 +1351,14 @@ extension NsCore {
             }
             let inc = self.held.items[h].inc
             let slot = self.held.items[h].desc
+            let client = self.held.items[h].client
             self.held.free(h)
             let req = try checked_request(&inc) catch {
                 self.refuse(&var port, inc.ob, error)
                 continue
             }
-            if slot < 0 {
-                self.path_request(&var port, &var tree, &inc, &req, true)
-            } else if req.op == NsOp.Lookup {
-                self.do_lookup(&var port, &var tree, &inc, &req, slot, true)
+            if slot < 0 || req.op == NsOp.Lookup {
+                self.run_named(&var port, &var tree, &inc, &req, client, file)
             } else {
                 self.exec_single(&var port, &var tree, &inc, &req, slot)
             }

@@ -310,6 +310,7 @@ func scenario(ns: &PipeInlet) unsafe {
     truncated(&ns)
     appended(&ns)
     transfers(&ns)
+    named_once(&ns)
     images(&ns)
     counts(&ns)
 }
@@ -395,6 +396,90 @@ func transfers(ns: &PipeInlet) unsafe {
     fill_out(0, 8192, 0x50, true)
     say(write_at(&big, 0, 0, 8192) == 8192 && read_at(&big, 0, 8192) == 8192 &&
         in_is(0, 8192, 0x50, true), "8 KiB moves in two areas each way")
+}
+
+/// One piece of `conn`'s read transfer into `IN`, whether it is `n` bytes of
+/// `b`.
+func piece_is(conn: &PipeInlet, n: Int, b: UInt8) unsafe -> Bool {
+    let f = Request.read_piece(n as UInt32, 0).encode()
+    let r = conn.send_writing(&f.bytes, f.len, &var IN[0..n])
+    count_in(&r) == n && in_is(0, n, b, false)
+}
+
+/// The count a reply carries, or -1.
+func count_in(r: &Result<PipeMsg, SosStatus>) -> Int {
+    match r {
+        case Ok(msg) -> {
+            if msg.bytes[0] != 0 { return -1 }
+            Frame(len: msg.len, bytes: msg.bytes).word(8) as Int
+        },
+        case Err(_) -> -1,
+    }
+}
+
+/// An open that empties `/tmp/na` waits for a write of it, and its path is
+/// `/tmp/nb` when the write ends, because this program changed the memory it
+/// lent. A read of `/tmp/nb` runs meanwhile.
+///
+/// The open is known to be held, or answered, once a `Stat` sent after it on the
+/// same connection is answered: both servers take the two in that order.
+func named_once(ns: &PipeInlet) unsafe {
+    guard let na = opened(&ns, "/tmp/na", O_CREAT | O_RDWR) else {
+        say(false, "a file to write")
+        return
+    }
+    guard let nb = opened(&ns, "/tmp/nb", O_CREAT | O_RDWR) else {
+        say(false, "a file to read")
+        return
+    }
+    fill_out(0, 100, 0x61, false)
+    let _ = write_at(&na, 0, 0, 100)
+    fill_out(0, 8192, 0x62, false)
+    let _ = write_at(&nb, 0, 0, 8192)
+    let wb = Request.begin(true, 4, 0).encode()
+    let writing = try na.post(&wb.bytes, wb.len) catch { say(false, "a write begins"); return }
+    let rb = Request.begin_at(false, 8192, 0, 0).encode()
+    let reading = try nb.post(&rb.bytes, rb.len) catch { say(false, "a read begins"); return }
+    var whole = piece_is(&nb, 4096, 0x62)
+
+    let n = put_text(&var PATH1, "/tmp/na")
+    var lent = PipeAreas.none()
+    lent.lend_read(0, ((&PATH1) as UnsafeConstPointer<UInt>) as UInt, n as UInt)
+    var none = PipeHandles.none()
+    let f = Request.open(O_RDWR | O_TRUNC, 0).encode()
+    let opening = try ns.post_areas(&f.bytes, f.len, &var none, &lent) catch {
+        say(false, "an open is posted")
+        return
+    }
+    let _ = stat(&ns, "/tmp")
+    let early = try opening.ready() catch { true }
+    say(not early, "an O_TRUNC open waits for the write of its file")
+
+    let _ = put_text(&var PATH1, "/tmp/nb")
+    let p = Request.write_piece(4, 0).encode()
+    let piece = na.send_reading(&p.bytes, p.len, &OUT[0..4])
+    let _ = stat(&ns, "/tmp")
+    let done = try opening.ready() catch { false }
+    say(count_in(&piece) == 4 && count_in(&(move writing).resolve()) == 4 && done,
+        "and opens when it ends, whatever its path says by then")
+    if not done { return }
+    let msg = try (move opening).resolve() catch { say(false, "the open is answered"); return }
+    let got = carried_inlet(move msg)
+    say(got.is_some() && size_of(&na) == 0 && write_at(&got!, 0, 0, 10) == 10 && size_of(&na) == 10,
+        "the file it named when it was sent is the one emptied")
+    whole = piece_is(&nb, 4096, 0x62) && whole
+    say(whole && count_in(&(move reading).resolve()) == 8192 && size_of(&nb) == 8192,
+        "and the one its path names now is read whole")
+}
+
+/// The connection an open's answer carries.
+func carried_inlet(m: PipeMsg) -> PipeInlet? {
+    var msg = move m
+    guard let h = msg.handles[0].take() else { return None }
+    match h {
+        case Inlet(i) -> { return move i },
+        case _ -> { return None },
+    }
 }
 
 func images(ns: &PipeInlet) unsafe {

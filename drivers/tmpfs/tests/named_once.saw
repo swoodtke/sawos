@@ -1,0 +1,296 @@
+// A request that names a file by its path is that file's request from when it
+// arrives. It waits for that file's lock and runs on that file, whatever its
+// path names by then: another file renamed over it, nothing, a directory, or
+// what the client wrote into its lent memory meanwhile. What is at the path is
+// untouched, the file that lost its name is opened and works, and its room comes
+// back when its last description closes. Driven step by step and ordered by
+// what each side does, never by time.
+
+import nscore.areas.{Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{check, count_of, send_begin, send_read_piece, send_write_piece, serve,
+                       sink_is, test_core}
+import nscore.port.{Conn}
+import nscore.serve.{NsCore}
+import nscore.share.{Limits}
+import nsproto.{NsErr, Reply, Request}
+import tmpfs.harness.{open_status, read_at, read_is, stat, status_of, status_of2, write_at}
+import tmpfs.tree.{TmpTree}
+
+static MAKES: UInt32 = 0x42
+static EMPTIES: UInt32 = 0x202
+
+func main() {
+    renamed_over()
+    renamed_again_and_again()
+    unlinked()
+    its_writer_closes()
+    a_directory_by_then()
+    area_rewritten()
+    a_lookup_too()
+    a_stat_too()
+    its_share_used_up()
+    given_up(false)
+    given_up(true)
+}
+
+/// tmpfs with `/a`, 4 KiB of `a`, on which a write transfer runs, and `/b`,
+/// 8 KiB of `b`, on which a read transfer runs.
+struct Busy {
+    net: Net,
+    tree: TmpTree,
+    core: NsCore,
+    /// The descriptions the transfers run on.
+    a: Int,
+    b: Int,
+    write: Int,
+    read: Int,
+    /// The blocks free with the two files there.
+    free: Int,
+}
+
+extension Busy: NoCopy {}
+
+extension Busy {
+    static func new(core: NsCore) -> Busy {
+        var s = Busy(net: Net.new(), tree: TmpTree.new(), core: move core, a: -1, b: -1,
+                     write: -1, read: -1, free: 0)
+        s.a = s.made("/a", 1, 0x61)
+        s.b = s.made("/b", 2, 0x62)
+        s.free = s.tree.blocks_free()
+        s.write = send_begin(&var s.net, 0, s.a, 1, 0, true, 4)
+        s.read = send_begin(&var s.net, 0, s.b, 2, 0, false, 8192)
+        s.serve()
+        move s
+    }
+
+    /// A file of `n` blocks, each byte `fill`: its open description.
+    func made(&var self, path: String, n: Int, fill: UInt8) -> Int {
+        let (st, d) = open_status(&var self.net, &var self.core, &var self.tree, path, MAKES)
+        check(st == NsErr.Ok, "{path} is made")
+        for i in 0..n {
+            let _ = write_at(&var self.net, &var self.core, &var self.tree, d, (i * 4096) as UInt64,
+                             4096, fill)
+        }
+        d
+    }
+
+    func serve(&var self) { let _ = serve(&var self.net, 0, &var self.core, &var self.tree) }
+
+    /// An open that empties `path`, sent and waiting.
+    func opens(&var self, path: String) -> Int {
+        let e = self.net.call(0, Source.Ns, &Request.open(EMPTIES, 0), 3, Lent.text(path),
+                              Lent.absent())
+        self.serve()
+        check(not self.net.answered(e), "it waits for the write")
+        e
+    }
+
+    /// The write ends, and `e` is answered in the same turn: the slot of the
+    /// description it opened.
+    func opened(&var self, e: Int) -> Int {
+        self.write_ends()
+        check(self.net.answered(e) && self.net.status(e) == NsErr.Ok, "it opens when the write ends")
+        self.core.descs.slot_of(Conn(id: self.net.carried(e)))
+    }
+
+    func write_ends(&var self) {
+        let _ = send_write_piece(&var self.net, 0, self.a, 1, 0, 4, 0x41)
+        self.serve()
+        check(count_of(&self.net, self.write) == 4, "the write ends whole")
+    }
+
+    /// `d` is `/a`'s file, emptied: the description its write ran on reads no
+    /// byte, and `d` is written to and read back through it.
+    func is_old_a(&var self, d: Int) {
+        check(self.core.descs.items[d].file == self.core.descs.items[self.a].file, "it is the old file")
+        check(self.tree.size(self.core.descs.items[d].file) == 0, "which it emptied")
+        check(write_at(&var self.net, &var self.core, &var self.tree, d, 0, 10, 0x7A) == 10,
+              "its description is written to")
+        let r = read_at(&var self.net, &var self.core, &var self.tree, self.a, 0, 10)
+        check(read_is(&var self.net, r, 10, 0x7A), "and the file's other one reads it")
+    }
+
+    /// The read of `/b`'s file goes on to its end, every byte there.
+    func read_is_whole(&var self) {
+        for _i in 0..2 {
+            let p = send_read_piece(&var self.net, 0, self.b, 2, 0, 4096)
+            self.serve()
+            check(count_of(&self.net, p) == 4096 && sink_is(&self.net, p, 4096, 0x62),
+                  "the read of the other file is whole")
+        }
+        check(count_of(&self.net, self.read) == 8192, "and ends")
+        check(self.net.violations == 0, "no area op outside what was lent")
+    }
+
+    /// Closes `d` and the description the write ran on: the file has no name,
+    /// so `blocks` are free from the last close on and not before.
+    func closes_unnamed(&var self, d: Int, blocks: Int) {
+        let inodes = self.tree.inodes_free()
+        self.core.desc_closed(&var self.net, &var self.tree, self.a)
+        check(self.tree.inodes_free() == inodes, "a file that is open keeps its place")
+        self.core.desc_closed(&var self.net, &var self.tree, d)
+        check(self.tree.inodes_free() == inodes + 1, "and gives it back at its last close")
+        check(self.tree.blocks_free() == blocks, "its blocks with it")
+    }
+
+    func rename(&var self, a: String, b: String) {
+        check(status_of2(&var self.net, &var self.core, &var self.tree, &Request.rename(), a, b)
+              == NsErr.Ok, "{a} is renamed to {b}")
+    }
+}
+
+func renamed_over() {
+    var s = Busy.new(test_core(false))
+    let e = s.opens("/a")
+    s.rename("/b", "/a")
+    let d = s.opened(e)
+    s.is_old_a(d)
+    check(stat(&var s.net, &var s.core, &var s.tree, "/a").size == 8192, "the file at the path is untouched")
+    s.read_is_whole()
+    let free = s.free
+    s.closes_unnamed(d, free + 1)
+}
+
+/// Each file that takes the name has a write transfer of its own running, so a
+/// request that asked again by its path would wait for one after another.
+func renamed_again_and_again() {
+    var s = Busy.new(test_core(false))
+    let e = s.opens("/a")
+    for i in 0..8 {
+        let next = s.made("/next", 1, 0x6E)
+        let w = send_begin(&var s.net, 0, next, (10 + i) as UInt32, 0, true, 4096)
+        s.serve()
+        check(not s.net.answered(w), "the new file is being written")
+        s.rename("/next", "/a")
+    }
+    let d = s.opened(e)
+    s.is_old_a(d)
+    check(s.core.held.of_client(3) == 0, "and holds no place any more")
+}
+
+func unlinked() {
+    var s = Busy.new(test_core(false))
+    let e = s.opens("/a")
+    check(status_of(&var s.net, &var s.core, &var s.tree, &Request.unlink(0), "/a") == NsErr.Ok,
+          "/a is unlinked")
+    let d = s.opened(e)
+    s.is_old_a(d)
+    check(status_of(&var s.net, &var s.core, &var s.tree, &Request.stat(0), "/a") == NsErr.ENOENT,
+          "the name is not made again")
+    let free = s.free
+    s.closes_unnamed(d, free + 1)
+}
+
+/// The description the write runs on is the file's last, and the file has no
+/// name: it closes, and the open that waited has the file before it could go.
+func its_writer_closes() {
+    var s = Busy.new(test_core(false))
+    let e = s.opens("/a")
+    check(status_of(&var s.net, &var s.core, &var s.tree, &Request.unlink(0), "/a") == NsErr.Ok,
+          "/a is unlinked")
+    let file = s.core.descs.items[s.a].file
+    let inodes = s.tree.inodes_free()
+    s.core.desc_closed(&var s.net, &var s.tree, s.a)
+    check(s.net.answered(e) && s.net.status(e) == NsErr.Ok, "it opens when the writer closes")
+    let d = s.core.descs.slot_of(Conn(id: s.net.carried(e)))
+    check(s.core.descs.items[d].file == file && s.tree.inodes_free() == inodes, "the file is there")
+    check(write_at(&var s.net, &var s.core, &var s.tree, d, 0, 10, 0x7A) == 10 && s.tree.size(file) == 10,
+          "emptied, and written to")
+    s.core.desc_closed(&var s.net, &var s.tree, d)
+    check(s.tree.inodes_free() == inodes + 1, "and goes when that closes")
+}
+
+/// It was no directory when it was looked at, and the file is none now.
+func a_directory_by_then() {
+    var s = Busy.new(test_core(false))
+    let e = s.opens("/a")
+    check(status_of(&var s.net, &var s.core, &var s.tree, &Request.unlink(0), "/a") == NsErr.Ok,
+          "/a is unlinked")
+    check(status_of(&var s.net, &var s.core, &var s.tree, &Request.mkdir(0x1ED), "/a") == NsErr.Ok,
+          "and is a directory")
+    let d = s.opened(e)
+    s.is_old_a(d)
+    // A transfer may be made on it.
+    let b = send_begin(&var s.net, 0, d, 3, 0, true, 8192)
+    let _ = send_write_piece(&var s.net, 0, d, 3, 0, 8192, 0x59)
+    s.serve()
+    check(count_of(&s.net, b) == 8192, "a transfer runs on its description")
+}
+
+func area_rewritten() {
+    var s = Busy.new(test_core(false))
+    let e = s.opens("/a")
+    s.net.rewrite(e, 0, "/b")
+    let d = s.opened(e)
+    s.is_old_a(d)
+    check(stat(&var s.net, &var s.core, &var s.tree, "/b").size == 8192, "the file it names now is untouched")
+    s.read_is_whole()
+}
+
+func a_lookup_too() {
+    var s = Busy.new(test_core(false))
+    let (_, root) = open_status(&var s.net, &var s.core, &var s.tree, "/", 0)
+    let e = s.net.call(0, Source.Desc(root), &Request.lookup(EMPTIES, 0), 3, Lent.text("a"),
+                       Lent.absent())
+    s.serve()
+    check(not s.net.answered(e), "a Lookup waits for the write")
+    s.rename("/b", "/a")
+    s.net.rewrite(e, 0, "b")
+    let d = s.opened(e)
+    s.is_old_a(d)
+    s.read_is_whole()
+}
+
+func a_stat_too() {
+    var s = Busy.new(test_core(false))
+    let ino = stat(&var s.net, &var s.core, &var s.tree, "/b").ino
+    let e = s.net.call(0, Source.Ns, &Request.stat(0), 3, Lent.text("/a"), Lent.absent())
+    s.serve()
+    check(not s.net.answered(e), "a Stat waits for the write")
+    s.rename("/b", "/a")
+    s.write_ends()
+    check(s.net.answered(e) && s.net.status(e) == NsErr.Ok, "it is answered when the write ends")
+    let st = try! Reply.stat_of(&s.net.reply(e))
+    check(st.size == 4096 && st.ino != ino && st.nlink == 0, "with the file it waited for")
+}
+
+/// A description's place is asked for again when the open runs, since the
+/// client may have taken its share while it waited, and one refused then leaves
+/// the file as it was.
+func its_share_used_up() {
+    // Two for each of the others, and a share of one alone past them.
+    var s = Busy.new(try! NsCore.new(true, false, &Limits(descs: 8, held: 32)))
+    let e = s.opens("/a")
+    let mine = s.net.call(0, Source.Ns, &Request.open(0, 0), 3, Lent.text("/b"), Lent.absent())
+    s.serve()
+    check(s.net.status(mine) == NsErr.Ok, "the client opens another file")
+    var refused = false
+    while not refused {
+        let more = s.net.call(0, Source.Ns, &Request.open(0, 0), 3, Lent.text("/b"), Lent.absent())
+        s.serve()
+        refused = s.net.status(more) == NsErr.EMFILE
+    }
+    s.write_ends()
+    check(s.net.answered(e) && s.net.status(e) == NsErr.EMFILE, "it has its share by now")
+    check(s.tree.size(s.core.descs.items[s.a].file) == 4096, "and empties nothing")
+}
+
+/// The client lets its claim go while its open waits, and the write ends before
+/// the server has heard of it: nobody asked for the file to be emptied.
+func given_up(by_lookup: Bool) {
+    var s = Busy.new(test_core(false))
+    let (_, root) = open_status(&var s.net, &var s.core, &var s.tree, "/", 0)
+    let e = if by_lookup {
+        s.net.call(0, Source.Desc(root), &Request.lookup(EMPTIES, 0), 3, Lent.text("a"),
+                   Lent.absent())
+    } else {
+        s.net.call(0, Source.Ns, &Request.open(EMPTIES, 0), 3, Lent.text("/a"), Lent.absent())
+    }
+    s.serve()
+    check(not s.net.answered(e), "it waits for the write")
+    s.net.drop_claim(e)
+    s.write_ends()
+    check(s.tree.size(s.core.descs.items[s.a].file) == 4096, "the file is whole")
+    check(s.core.descs.of_client(3) == 0 && s.core.held.of_client(3) == 0, "and nothing is held")
+}

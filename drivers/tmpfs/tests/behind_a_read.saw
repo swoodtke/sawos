@@ -1,0 +1,64 @@
+// An open that empties a file waits for a read of it that runs, and one queued
+// behind a read waits for that read too; a Stat queued there does not.
+
+import nscore.areas.{Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{check, count_of, send_begin, send_read_piece, send_write_piece, serve,
+                       sink_is, test_core}
+import nsproto.{NsErr, Request}
+import tmpfs.harness.{open_status, write_at}
+import tmpfs.tree.{TmpTree}
+
+func main() {
+    arrives_during_a_read()
+    queued_behind_a_read()
+}
+
+func arrives_during_a_read() {
+    var tree = TmpTree.new()
+    var net = Net.new()
+    var core = test_core(false)
+    let (_, a) = open_status(&var net, &var core, &var tree, "/a", 0x42)
+    for i in 0..2 {
+        let _ = write_at(&var net, &var core, &var tree, a, (i * 4096) as UInt64, 4096, 0x61)
+    }
+    let r = send_begin(&var net, 0, a, 1, 0, false, 8192)
+    let _p = send_read_piece(&var net, 0, a, 1, 0, 4096)
+    let o = net.call(0, Source.Ns, &Request.open(0x202, 0), 3, Lent.text("/a"), Lent.absent())
+    let _ = serve(&var net, 0, &var core, &var tree)
+    check(not net.answered(o), "an O_TRUNC open waits for the running read")
+    let p = send_read_piece(&var net, 0, a, 1, 0, 4096)
+    let _ = serve(&var net, 0, &var core, &var tree)
+    check(count_of(&net, p) == 4096 && sink_is(&net, p, 4096, 0x61) &&
+              count_of(&net, r) == 8192, "which is whole")
+    check(net.answered(o) && net.status(o) == NsErr.Ok, "and opens when it ends")
+}
+
+func queued_behind_a_read() {
+    var tree = TmpTree.new()
+    var net = Net.new()
+    var core = test_core(false)
+    let (_, a) = open_status(&var net, &var core, &var tree, "/a", 0x42)
+    let (_, b) = open_status(&var net, &var core, &var tree, "/a", 0x2)
+    for i in 0..2 {
+        let _ = write_at(&var net, &var core, &var tree, a, (i * 4096) as UInt64, 4096, 0x61)
+    }
+    let _w = send_begin(&var net, 0, a, 1, 0, true, 4)
+    let r = send_begin(&var net, 0, b, 2, 0, false, 8192)
+    let s = net.call(0, Source.Ns, &Request.stat(0), 4, Lent.text("/a"), Lent.absent())
+    let o = net.call(0, Source.Ns, &Request.open(0x202, 0), 3, Lent.text("/a"), Lent.absent())
+    let _ = serve(&var net, 0, &var core, &var tree)
+    check(not net.answered(s) && not net.answered(o),
+          "a Stat and an open wait behind a read that waits")
+    let _ = send_write_piece(&var net, 0, a, 1, 0, 4, 0x61)
+    let _ = serve(&var net, 0, &var core, &var tree)
+    check(net.answered(s), "the Stat is answered beside the read")
+    check(not net.answered(o), "and the open waits for it")
+    for _i in 0..2 {
+        let p = send_read_piece(&var net, 0, b, 2, 0, 4096)
+        let _ = serve(&var net, 0, &var core, &var tree)
+        check(count_of(&net, p) == 4096, "the read is whole")
+    }
+    check(count_of(&net, r) == 8192 && net.answered(o) && net.status(o) == NsErr.Ok,
+          "and it opens when the read ends")
+}

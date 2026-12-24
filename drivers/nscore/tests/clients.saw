@@ -7,7 +7,7 @@
 
 import nscore.{Limits, Link, NsCore, Source}
 import nscore.fake.{Lent, Net}
-import nscore.harness.{check, serve}
+import nscore.harness.{check, send_begin, send_write_piece, serve}
 import nscore.notree.{NoTree}
 import nscore.testfs.{TestFs}
 import nsproto.{NsErr, Request}
@@ -17,6 +17,7 @@ func main() {
     a_name_nobody_vouches_for()
     a_forged_name_on_the_way()
     a_lookup_is_its_senders()
+    after_a_wait()
 }
 
 func core_of(hosted: Bool) -> NsCore {
@@ -100,4 +101,26 @@ func a_lookup_is_its_senders() {
     serve(&var net, 0, &var core, &var fs)
     check(net.status(l) == NsErr.Ok && core.descs.of_client(9) == 1 && core.descs.of_client(10) == 1,
           "a lookup counts against the process that sent it")
+}
+
+/// An open that waited for its file's lock is still for the client its
+/// forwarder named.
+func after_a_wait() {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = core_of(true)
+    fs.add_file("/f", "x")
+    let w = net.call(0, Source.Ns, &Request.open(1, 0), 7, Lent.text("/f"), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    let d = net.carried(w)
+    let _ = send_begin(&var net, 0, d, 7, 0, true, 4)
+    let e = net.call_forwarded(0, &Request.open(0x202, 0).for_client(9), 66, Lent.text("/f"),
+                               Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(not net.answered(e) && core.held.of_client(9) == 1, "it waits in its client's name")
+    let _ = send_write_piece(&var net, 0, d, 7, 0, 4, 0x41)
+    serve(&var net, 0, &var core, &var fs)
+    check(net.status(e) == NsErr.Ok && core.descs.of_client(9) == 1 && core.descs.of_client(66) == 0,
+          "and opens in it")
+    check(core.held.count == 0, "and holds nothing after")
 }
