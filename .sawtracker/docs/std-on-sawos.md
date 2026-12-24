@@ -49,6 +49,9 @@ main thread. Here I propose 1 MB, and an image can state more for a program that
 needs it. A program between the two runs on the Mac and is ended here. `procd`
 then says so on the console, by the program's name.
 
+**Ruled, Dec 24:** the owner approved all seven as recommended, with a main
+stack of 1 MB by default and 128 MB of pool for an image that runs sawbox.
+
 **Yours to decide**
 
 1. **Over the servers directly, or over the POSIX backend's core?**
