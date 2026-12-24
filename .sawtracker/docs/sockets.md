@@ -1,8 +1,16 @@
 # Sockets for the programs that run on sawos
 
 A design for the owner's decision (SO-346). Nothing in the tree is built or
-changed. Written against sawos main at `88402295f` and sawlang v0.36.0
+changed. Written against sawos main at `2b42cdeb3` and sawlang v0.36.0
 (`dd1ee54c`).
+
+*Revision 2* answers the review. New: what happens after the last `close`, after
+a reset and after a lost address (question 10); no byte goes to TCP before its
+answer has landed (question 1); a listener's places are promised, so the shell
+can still be reached when other programs have gone wrong (question 4); the way
+out of the guest is closed while the way in is open (question 4); a segment
+waits for the driver's room (question 9). The units are split and ordered again,
+and keep their names.
 
 ## For the owner
 
@@ -21,10 +29,10 @@ files. A socket is then what a file, a pipe and the terminal are: a connection
 that speaks `nsproto`. So `read`, `write`, `dup`, `poll`, close-on-exec and a
 child's inherited descriptors work with the code that is there.
 
-**What it costs.** The kernel does not change. It is eight patches to the
-shell above, and five more for names, sizes, Saw programs, local pairs and the
-end of the old protocol. A TCP socket holds about 11.5 KB on arm64 with today's
-buffers, and 38 KB with the buffers I propose.
+**What it costs.** The kernel does not change. It is eleven patches to the shell
+above, beside SO-395, and five more for names, sizes, Saw programs, local pairs
+and the end of the old protocol. A TCP socket holds about 11.5 KB on arm64 with
+today's buffers, and 38 KB with the buffers I propose.
 
 **Yours to decide**
 
@@ -39,8 +47,12 @@ buffers, and 38 KB with the buffers I propose.
    does not mount the server there has no network.
 4. **`netcat` for the first shell, or a listener of our own?** *`netcat`, with
    one more change in toybox's patch.* Two other things are needed. `^C` at the
-   console must stop ending every program, which it does today. And the command
-   needs `-E`, or errors go to the console, and `setsid`, or `^C` ends it.
+   console must stop ending every program, which it does today (SO-395). And the
+   command needs `-E`, or errors go to the console, and `setsid`, or `^C` ends
+   it. The way in has no password, so **the guest's way out is closed while it
+   is open,** unless a second option says otherwise. If it were not, whoever
+   gets the shell would also reach everything that listens on the Mac's
+   `127.0.0.1`.
 5. **Who looks names up?** *musl for C programs, the server for Saw programs.*
 6. **Does `127.0.0.1` work?** *Yes, and a listener there cannot be reached from
    outside.* Saw's listeners use it unless told otherwise.
@@ -67,26 +79,32 @@ What I built, in a scratch directory, all of it hosted on the Mac:
   binds, listens, holds a `poll` until a peer connects, accepts, holds two
   reads of one socket (a shell's and its child's), writes 8 KiB to a slow peer
   in order, shuts down its sending side, goes on reading, and closes. All of
-  that passes (ran). It has no UDP, no share rule and no process around it.
+  that passes (ran). It has no UDP, no share rule and no process around it, and
+  it takes and gives bytes before its answer has landed, which question 1 now
+  forbids.
 - **A timing of 8 KiB** through the ring and through lent areas (question 1).
 - **musl's address ordering**, its own `lookup_name.c` over stand-ins for three
   system calls (question 5).
+- **Today's `netstack` against itself,** for what the review found: what comes
+  after a close, a table of closed connections, the order of `accept`, a reset,
+  and larger buffers over eight slots (questions 9 and 10). Each finding holds.
 
 What reading showed, which the rest rests on:
 
 - **`^C` at the console reaches every process but the shell at the prompt.**
   ttyd's foreground group is 1, and `Kill` spells group 1 as -1, which means
-  "everyone" (`kill_group` in `drivers/svc-tty`, `kill_op` in `procserve`). A
-  listener in the background dies with the first `^C`, in its own session or
-  not. It cannot ignore the signal, since every toybox command sets all signals
-  to their default as it starts (`main.c`).
+  "everyone" (`kill_group` in `drivers/svc-tty`, `kill_op` in `procserve`). This
+  is SO-395 now. A listener in the background dies with the first `^C`, in its
+  own session or not. It cannot ignore the signal, since every toybox command
+  sets all signals to their default as it starts (`main.c`).
 - **`netcat -L sh` leaves the shell's standard error where it was.** Only `-E`
   sends it to the socket. The comment on SO-346 has it otherwise.
 - **`netcat` starts its child with `vfork`,** which our toybox patch does not
   cover there, and it never waits for a child.
-- **netstack is short of five things** a socket needs (unit N1). The worst: a
-  connection that has closed its sending side is dropped after 60 seconds
-  (`FIN_WAIT_2_MS`), whatever is still arriving.
+- **netstack is short of a dozen things** a socket needs (units N1a and N1b).
+  Two of the worst: a connection that has closed its sending side is dropped
+  after 60 seconds (`FIN_WAIT_2_MS`), whatever is still arriving; and one whose
+  owner is gone can stay for ever (question 10).
 - **`svc-net` serves nobody until the interface has an address.** With no DHCP
   server a program would wait in `socket()` for good.
 
@@ -168,19 +186,39 @@ A is the smaller for a process with up to about seven sockets.
 
 **Recommended: A.**
 
-**Three rules that go with it.** Writing the prototype led to them, and it has
-the first:
+**Four rules that go with it:**
 
+- **Nothing moves until the answer has landed.** For a `Write` or a `Send` the
+  server copies the bytes to a buffer of its own, answers with the count, and
+  gives them to TCP only if the answer landed. For a `Read` it looks at the
+  bytes without taking them, copies them out, answers, and takes them only then.
+  Otherwise a signal that wakes the client just before the answer leaves the
+  bytes sent and the call unanswered, and under `SA_RESTART` the backend sends
+  the same write again. I ran that against `pipeserve`: one write of 1,000 bytes
+  left 2,000 in the pipe. Pipes are safe only because no signal wakes their
+  writes, and a socket's must be woken.
 - **A write that waits has taken nothing.** When there is room it takes what
-  fits and says how much, and the backend sends the rest. So a signal that cuts
-  a waiting write short loses no count, and a write can at last be cut short.
-  Writes to pipes are not, today. In the prototype 8 KiB into a send buffer of
-  2 KiB took five calls.
+  fits and says how much, and the backend sends the rest. In the prototype 8 KiB
+  into a send buffer of 2 KiB took five calls.
 - **An accepted connection whose answer does not land goes back** to the head of
   the queue. `sockproto` resets it instead. A listener with an alarm would
-  otherwise lose a client now and then.
+  otherwise lose a client now and then. There is no queue today: `accept` takes
+  the lowest place in the table, and gave me the later of two clients first
+  (ran). N1a makes one, in the order the handshakes ended.
 - **A cut-short `connect` goes on by itself,** as POSIX has it, and a second
   `connect` waits for the same one.
+
+**How the server knows.** `reply` itself says so. It answers `Ok`, or
+`PeerClosed` when the client had let its claim go. The client that gives up
+looks and lets go in one step (`Resolve` with `GiveUp`), so an answer is either
+delivered to it or refused to the server, and never both (read, spec §2.1).
+`pipeserve`'s reads rest on this already (`reply_landed`). **It costs no kernel
+call**, and no copy, since the bytes pass through a buffer of the server's in
+any case. What must be decided before the answer is whether TCP will take the
+bytes: the room, the state and, for a datagram, its address and length. One
+thread serves everything, so nothing changes between the look and the taking. A
+datagram the driver then has no room for is lost and counted, as datagrams may
+be.
 
 **To change later:** the protocol's words are ours alone, and can change with
 one patch. The form cannot. From A to B, every server of descriptors, the spawn
@@ -190,11 +228,13 @@ socket with nobody could be added beside A and nothing taken back.
 ### 2. What becomes of `sockproto`
 
 You ruled on Nov 24 that an application has one `sockproto` connection with its
-sockets named inside, because a connection costs kernel memory that the
-ESP32-S3 is short of. The table above does not bear that out for a program with
-a few sockets. On that part a connection is 3.7 KB, where a ring of four slots
-each way is 16 KB of the process's own memory, and `svc-net` keeps some 10 KB
-beside.
+sockets named inside, because a connection costs kernel memory that the ESP32-S3
+is short of. **That reason holds.** There a connection is 3.7 KB of the kernel's
+own memory. Eight sockets are one connection by `sockproto`, and 30 KB as open
+files, and use up most of that board's pipes. What the new form saves is other
+memory: 16 KB of ring in the program and some 10 KB in `svc-net`, which can lie
+in PSRAM. So for that board the question is which memory is the scarcer, and
+whether its programs want eight sockets or two.
 
 **The options**
 
@@ -260,10 +300,16 @@ listens, `127.0.0.1` works, and a `connect` elsewhere says `ENETUNREACH`.
 ### 4. The first shell
 
 **The listener.** *Recommended: `netcat`, as you named it.* It needs one more
-piece in `posix/toybox/patches/spawn.patch`, of about 15 lines (supposed):
-where it forks, a `posix_spawn` with the socket as fds 0, 1 and, with `-E`, 2,
-and a look for children that have ended. The other way, a listener of our own in
-Saw, waits for `std` on sawos and would come with sawbox.
+piece in `posix/toybox/patches/spawn.patch`, of about 25 lines (supposed):
+
+- where it forks, a `posix_spawn` with the socket as fds 0, 1 and, with `-E`, 2,
+  and a look for children that have ended;
+- after an `accept` or a spawn that fails, a line and the next turn. Today any
+  error there ends `netcat` (`perror_exit`, read), and with it the way in;
+- keep-alive on each connection.
+
+The other way, a listener of our own in Saw, waits for `std` on sawos and would
+come with sawbox.
 
 **The command.** `setsid netcat -E -L -p 2323 sh &`
 
@@ -274,10 +320,17 @@ Saw, waits for `std` on sawos and would come with sawbox.
   change here, since a background command leads no group (read).
 - **`&`**: the prompt comes back.
 
-**`^C` must reach one group.** `procproto` gains a request that names a group by
-its number, which `Kill` cannot do for group 1, and ttyd uses it. Then
-`setsid` keeps the listener out. SO-366 touches the same lines, and whichever is
-built first can carry this.
+**`^C` must reach one group.** That is SO-395: a request that names a group by
+its number, which `Kill` cannot do for group 1. Then `setsid` keeps the listener
+out.
+
+**And pid 1, which leads group 1?** Today it is spared by name. *Recommended,
+for SO-395 to settle: as on Linux, a signal that pid 1 has not asked for does
+nothing to it.* It gets the signals it has a handler for, and one whose default
+would end it is dropped by its own backend, which knows both facts. Then `^C` at
+a script or a program that is the first process does not end the machine's
+session, a shell there still sees it, and `kill -9 1` still ends it. The case:
+`^C` at a first process with a handler, and at one without, which lives on.
 
 **What the shell needs once it is there:** `svc-net`, the driver, `procd`,
 `namespaced` and imagefs. Not the console, ttyd or its ring. `kill` is one of
@@ -285,16 +338,45 @@ the commands toysh runs itself (`TOYFLAG_MAYFORK`, read), so a shell that is
 already connected can end a program even when no process can be made. A new
 connection needs one.
 
+**The way in must hold when a few programs have gone wrong,** since that is what
+it is for. By the share rule alone it would not. Four programs that take all
+they are granted hold 30 of 64 places, and the listener is then refused its next
+connection (counted with the rule). So:
+
+- **A listener takes two places when it is made:** its own, and one set aside
+  for the next connection, with an open socket for it. `listen` says so if it
+  cannot.
+- **A process that listens is promised four places,** and as many open sockets,
+  while any are left: the listener, the one set aside and two connections. The
+  others can then no longer shut it out by taking more. It would need some
+  thirty processes with a socket each.
+- **An `accept` that finds no place waits** for one, as it waits for a client.
+  Only one that asked not to wait is told `EAGAIN`.
+- **A connection whose peer has vanished ends in a minute.** Keep-alive is two
+  hours by default. `netcat` sets 30 seconds, then three probes 10 seconds apart
+  (`TCP_KEEPIDLE` and its two companions, which N1b adds).
+
+What it does not cover: a full process table or no memory left, where the spawn
+of the new shell is refused. SO-369 keeps four places for the children of pid 1,
+and these are `netcat`'s children. A shell opened beforehand can still `kill`.
+
 **What it does not have:** a prompt (use `sh -i`), line editing, `^C`, and an
 end to what runs there when the connection drops. Those are SO-373's.
 
-**Who can reach it.** No image starts it. The driver of an emulator sees only
-what QEMU passes on, and I propose that a product's `run` gains an option,
-`--forward 2323`. It passes one port of the Mac's `127.0.0.1` to the guest and
-nothing else. Without the option the image has no way in. While it is on, any
-program on the Mac can use that shell, a web page's request included, if the
-browser lets it reach that port (supposed). There is no password. The guest has
-nothing of yours in it, but this is the reason that it stays off by default.
+**Who can reach it.** No image starts it. The guest sees only what QEMU passes
+on, and I propose two options for a product's `run`:
+
+- **`--forward 2323`** passes one port of the Mac's `127.0.0.1` to the guest.
+  Without it the image has no way in. The guest's own way out is closed: QEMU's
+  `restrict=on`, which by its manual leaves a forwarded port open (not run).
+- **`--outward`** opens the way out, for a guest that is to call a server. With
+  both, the shell is reachable and can call out, and you have said so twice.
+
+While the way in is open, any program on the Mac can use that shell, a web
+page's request included, if the browser lets it reach that port (supposed).
+There is no password. The guest holds nothing of yours. But with its way out
+open it reaches, at `10.0.2.2`, everything that listens on the Mac's
+`127.0.0.1`, and the local network beyond. That is why the two are apart.
 
 **To change later:** nothing depends on `netcat`.
 
@@ -355,14 +437,14 @@ listener would have a public one, and nothing would show it.
 | `socket` | `AF_INET` with `SOCK_STREAM` or `SOCK_DGRAM`, `SOCK_CLOEXEC`, `SOCK_NONBLOCK`. `AF_INET6`, `AF_UNIX` and the rest `EAFNOSUPPORT`. Raw and ICMP sockets `EPROTONOSUPPORT` |
 | `bind` | an address of ours, `127.0.0.1` or any; port 0 chooses one. `EADDRINUSE`, `EADDRNOTAVAIL` |
 | `listen` | the backlog, at most what the table can hold; past it a SYN is dropped |
-| `accept`, `accept4` | held until there is one. It can be cut short by a signal, and gives the peer's address |
-| `connect` | held until it is made or fails: `ECONNREFUSED`, `ETIMEDOUT`, `ENETUNREACH`. Non-blocking: `EINPROGRESS`, then `POLLOUT`. On UDP it sets the peer |
-| `read`, `write`, `readv`, `writev` | as a pipe's. 0 at the peer's end; `EPIPE` and `SIGPIPE` once we have closed our side |
+| `accept`, `accept4` | the client that has waited longest; held until there is one and a place for it. It can be cut short by a signal, and gives the peer's address |
+| `connect` | held until it is made or fails: `ECONNREFUSED`, `EHOSTUNREACH`, `ETIMEDOUT`, `ENETUNREACH`, or `ENOBUFS` with no place left. Non-blocking: `EINPROGRESS`, then `POLLOUT`. On UDP it sets the peer |
+| `read`, `write`, `readv`, `writev` | as a pipe's. 0 at the peer's end; `EPIPE` and `SIGPIPE` once we have closed our side. After a reset, question 10 |
 | `send`, `recv`, `sendto`, `recvfrom`, `sendmsg`, `recvmsg` | `MSG_PEEK`, `MSG_DONTWAIT`, `MSG_NOSIGNAL`, `MSG_TRUNC`, `MSG_WAITALL`. Another flag, or control data to send, `EOPNOTSUPP` |
 | `shutdown` | sending, receiving, or both |
 | `getsockname`, `getpeername` | from the server |
 | `getsockopt` | `SO_ERROR` (read and cleared), `SO_TYPE`, `SO_ACCEPTCONN`, buffer sizes, and what can be set |
-| `setsockopt` | acts: `SO_KEEPALIVE`, `TCP_NODELAY`, `SO_RCVTIMEO`, `SO_SNDTIMEO`. Accepted, since it is always so here: `SO_REUSEADDR`. Another: `ENOPROTOOPT` |
+| `setsockopt` | acts: `SO_KEEPALIVE`, `TCP_NODELAY`, `SO_RCVTIMEO`, `SO_SNDTIMEO`, `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, `TCP_KEEPCNT`. Accepted, since it is always so here: `SO_REUSEADDR`. Another: `ENOPROTOOPT` |
 | `poll`, `ppoll` | with pipes and the terminal in one call |
 | `select`, `pselect6` | new, over the same `poll`. Dropbear uses it |
 | `fcntl`, `dup`, `close` | the code that is there |
@@ -397,7 +479,9 @@ and never a read (its questions 1 and 2).
 connection, and the server's answer marks the task. That document expected
 sockets to have a ring of their own. They have none, so they count against
 `svc-net`'s table of held requests: a task that reads and one that writes hold
-one each.
+one each. A cancelled wait leaves its question at the server until something
+comes or the socket is closed, so a socket can hold two with nobody waiting.
+Question 9's table has room for that.
 
 | seam | here |
 |---|---|
@@ -422,7 +506,8 @@ with no change in the server.
 
 **The agent (SO-374)** then needs nothing more for its first step. A program in
 QEMU reaches a server on the Mac at `10.0.2.2` (supposed, from QEMU's user
-network), and a slow model's answer is a held `Poll`. TLS is its own matter.
+network) once the image is run with `--outward`, and a slow model's answer is a
+held `Poll`. TLS is its own matter.
 
 ### 9. Limits
 
@@ -436,21 +521,97 @@ before anything has changed.
 | TCP connections, listeners among them | 8 | 64 | the pool `buffers` |
 | receive and send buffers for each | 4 KiB and 2 KiB | 16 KiB and 16 KiB | the build input that sets the timing |
 | UDP sockets | 16 | 32 | the arena |
-| calls that wait | 4 for a connection | 256 | the `attachments` row |
+| calls that wait | 4 for a connection | 512 | the `attachments` and `handles` rows |
+| slots to and from the driver | 8 | 32 | the same build input |
 
 (the proposed numbers are supposed)
 
-That is 2 MB for the buffers and about 0.6 MB in the kernel. One program alone
-may have 16 connections, and one that opens sockets in a loop is refused
-`EMFILE` while others still get theirs. A connection that waits to be accepted
-counts against the process whose listener it is.
+That is 2 MB for the buffers, about 0.6 MB in the kernel, 0.2 MB for the waiting
+calls and 128 KB for the driver's ring. One program alone may have 16 places for
+connections, two of them for a listener, and 32 sockets. One that opens sockets
+in a loop is refused `EMFILE` while others still get theirs. A connection that
+waits to be accepted counts against the process whose listener it is.
+
+**Calls that wait** are 512 and not 256, since a Saw program can leave two
+questions with each socket. All 128 sockets could do so and half the table be
+left. One program with its 32 sockets then holds 64 of the 128 it may have.
 
 **Why larger buffers.** With 2 KiB to send from, the second segment is a short
 one, and TCP holds a short one back until the first is acknowledged. A peer that
 delays its acknowledgment then sets the pace. The window goes to 64 KiB at most
 until netstack learns window scaling, which I leave out.
 
+**Larger buffers alone would be slower.** A burst of 16 KiB is 11 segments, the
+driver has 8 slots, a frame that finds none is dropped, and TCP waits a second
+to send it again. I ran the review's model, 800,000 bytes asked for 16,000 at a
+time, with the driver taking one turn a millisecond:
+
+| buffers | slots | time | dropped |
+|---|---|---|---|
+| today's | 8 | 0.5 s | 0 |
+| 16 KiB | 8 | 10.2 s | 20 |
+| 16 KiB | 32 | 0.15 s | 0 |
+| 16 KiB, a segment waits for a slot | 8 | 0.15 s | 0 |
+
+So a segment that has no slot stays with its connection until the driver gives
+one back. It is a few lines, since netstack keeps what its outbox refuses
+already. The ring grows as well, for what arrives: there it is the driver that
+drops, and the peer that waits.
+
 **A small board** keeps today's numbers by stating them.
+
+### 10. How a connection ends
+
+**After the last `close`.** Today (ran): bytes that come then are acknowledged
+into a buffer nobody can read, so the sender believes they arrived. A connection
+closed with bytes unsent, to a peer whose window stays shut, is still there a
+day later. And seven connects, each closed at once, to a peer that does not
+close fill the table beside one listener. No program holds these, so the share
+rule does not see them. Instead:
+
+- **Bytes that come after the last close are answered with a reset,** and so is
+  a close that leaves bytes unread. The sender learns that nobody took them.
+- **A closed connection has 60 seconds in all** to send what is left and be
+  acknowledged, whatever its peer does. Then it is reset. Only 16 KiB can be
+  left, so a peer that takes them at all has time. Shutting down one direction
+  is no close: that connection lives as long as its socket.
+- **It counts against nobody, and it is in nobody's way.** Its place counts as
+  free, and a new connection that finds no other takes the one closed longest
+  ago: first of those in TIME-WAIT, then of those whose every byte is
+  acknowledged, for which nothing is lost, and last of those with bytes unsent.
+  That last one can lose data, and is counted in `/net/status`. Linux does the
+  same past a limit (supposed).
+
+*The other way* was to count a closed connection against the process that closed
+it. But a loop in a shell is a new process each time, which is gone by then, and
+one program would be refused for a peer's slowness.
+
+**After a reset.** What had arrived can still be read, as on Linux and the Mac
+(supposed). Today it is lost (ran). Then the reset is told once, as
+`ECONNRESET`, to whichever comes first: a read, a write or `SO_ERROR`. After
+that a read answers 0, and a write `EPIPE` with `SIGPIPE`. So `yes` in a shell
+whose connection is gone ends. A connection given up for want of an answer does
+the same with `ETIMEDOUT`. An error is spent only by an answer that landed. The
+socket keeps the error itself and gives its place back, once nothing is left to
+read.
+
+**A `connect` that nobody answers.** Neither a machine that is off nor an ICMP
+"unreachable" reaches TCP today, so it is the whole limit, three minutes.
+Instead: an address on the local network that does not answer ARP is
+`EHOSTUNREACH` after the three seconds that netstack asks for. An ICMP
+"unreachable" ends a connection that is not made yet, a closed port's as
+`ECONNREFUSED`. Once made, a connection is not ended by one, since anyone can
+send it. A machine that is off beyond the router still takes the three minutes,
+as it takes about two on Linux (supposed).
+
+**When the interface loses its address,** or its driver, `svc-net` today aborts
+every connection and every listener (`abort_all`, read). The listener of the
+shell would end with a lease. Instead only the connections from the lost address
+end, with `ENETDOWN`. Listeners stay, a held `accept` goes on waiting, and what
+runs on `127.0.0.1` is not touched.
+
+**To change later:** each is a rule inside netstack or `sockserve`. The numbers
+are constants.
 
 ## 3. How the pieces fit
 
@@ -478,139 +639,186 @@ answers for paths and descriptions, and the process answers `Read`, `Write` and
 **The wire.** `nsproto` gains nine ops on a description: `Bind`, `Listen`,
 `Accept`, `Connect`, `Shutdown`, `SockName`, `SockOpt`, `Send` and `Recv` (the
 two with an address), and `Resolve` on `/net/dns`. It gains the network's error
-numbers, by Linux's values, and a kind, `Socket`, which `procproto` takes too.
-The backend keeps nothing of a socket but its kind and its flags, so a child is
-told nothing more.
+numbers, by Linux's values, a kind, `Socket`, which `procproto` takes too, and
+the pipe service's `MakePair`. The backend keeps nothing of a socket but its
+kind and its flags, so a child is told nothing more.
 
 **In the backend** three things are new beside the calls: `connect` and `accept`
 must be waits that a signal can end, and today such a wait cannot also take the
 connection an answer carries (`call_wakeable_conn`, read); a write to a socket
-goes on after a short count; and `select`.
+can be ended by a signal, and goes on after a short count; and `select`.
 
 ## 4. The units
 
-In order. Each is one patch that one person builds and one reviewer reads.
-"Red" is a change to the code that a test must notice. N1 to N8 lead to the
-shell. No case reaches a network: the peer is the runner's own
-(`tools/netpeer`).
+In the order to build them. The names are those of the first revision, since
+other documents use them. Each is one patch that one person builds and one
+reviewer reads. "Red" is a change to the code that a test must notice. The first
+eleven, with SO-395, lead to the shell.
 
-**N1. netstack: what a socket asks of TCP.** A listener with an address, a
-backlog and a chosen port; a connection whose sending side is closed lives
-until its owner closes it; a finished connection with bytes unread, or that a
-socket still holds, keeps its place in the table; an accepted connection handed
-back; no-delay; a look without taking.
+**N1a. netstack: how a connection begins.** A listener with an address, a
+backlog that counts half-made connections, a chosen port, and a queue in order
+of arrival; an accepted connection handed back to its head; `EHOSTUNREACH` from
+ARP and from ICMP.
 *Tests:* hosted, against a second stack, with the clock given.
-*Red:* a SYN from outside to a listener on `127.0.0.1` answered; the 60 seconds
-counted from `shutdown`; a place in TIME-WAIT taken over unread bytes; a SYN
-past the backlog taken.
+*Red:* a SYN from outside to a listener on `127.0.0.1` answered; the later of
+two clients first, once a lower place is free; a SYN past the backlog taken; an
+ICMP that ends a connection already made.
 *Rests on:* nothing.
+
+**N1b. netstack: how it goes on and ends.** Question 10's rules for a close, a
+reset and a lost address; a look at received bytes without taking them;
+no-delay; the times of keep-alive.
+*Tests:* hosted: bytes after the last close; a window that stays shut; a loop of
+connect and close beside a listener, and a peer that never closes; a reset with
+bytes unread; an address taken away under a listener.
+*Red:* the 60 seconds counted from `shutdown`; a closed connection's place
+refused to a new one; one with bytes unsent given up before one with none; bytes
+lost with a reset.
+*Rests on:* N1a.
+
+**N3. The wire.** The ops, `MakePair` among them, the address record, the errors
+and the kind, in `nsproto` and `procproto`. A new kind and new errors do not
+build without arms in the backend, which are here too: `stat_of`, `dtype_of`,
+`errno_of`, the core's `Errno`, and its two tables of C numbers.
+*Tests:* hosted: each op both ways, each malformed shape, a kind that crosses a
+spawn, each new error to its Linux number.
+*Red:* an address record cut short that decodes; a port in the wrong byte order.
+*Rests on:* nothing. S5 of `SO:std-on-sawos` also edits `nsproto`, and whichever
+comes second rebases.
+
+**N4a. `sockserve`: TCP.** The hosted core: the ops, held calls, the share rule
+with a listener's promise.
+*Tests:* hosted, over `nscore`'s fake: my prototype's scene; every call with its
+claim dropped before, at and after the answer; two clients that read one socket;
+each op in each state of a connection; four greedy clients and then a listener's
+first two connections; a reset while a read, a write and a poll are held.
+*Red:* **a write that found room, whose answer did not land, sent all the
+same;** the same of a held one; a read that took bytes nobody got; an accepted
+connection lost with its answer; a `connect` that a dropped claim aborts; an
+error told twice or never; an `accept` with no place that answers an error.
+*Rests on:* N1b, N3.
+
+**N5. `svc-net` serves `/net`.** The mount, `status` and `resolv.conf`, serving
+before there is an address and after it is lost. `sockproto` as before.
+*Tests:* a native client on riscv32, arm64 and the flat profile that listens
+while the peer connects; the same in an image whose peer never answers DHCP, and
+in one whose peer refuses to renew a short lease while an `accept` is held,
+which the peer connects to after a new one; the stacks and arena measured. The
+network cases there are, unchanged.
+*Red:* a server that waits for its address; a lost lease that ends the listener;
+the process that ends while the mount stands.
+*Rests on:* N4a.
+
+**N10. Sizes.** Tables by rows, buffers from a pool, the driver's slots, and the
+segment that waits for one (question 9). It comes before any POSIX program: with
+today's 8 places the share rule grants one program 2, and a listener with its
+place and a client need 3.
+*Tests:* hosted at 8 and at 64 connections; an image whose row is too short
+stops by its name; the model of question 9, with **no frame dropped for want of
+a slot**, by netstack's own count (`TxFull`) and not by time.
+*Red:* the buffer length assumed in one place; a segment dropped where it could
+wait; one that waits and is never sent, when the driver's slot comes back with
+nothing else to do.
+*Rests on:* N5.
+
+**N6a. The backend: TCP and signals.** `socket` to `getpeername`, `read` and
+`write`, `poll`, the options; the wakeable `connect`, `accept` and `write`.
+*Tests:* hosted over the fake server. In a guest a C program, `posix/tests/net`,
+against the peer: a client, a listener, a socket passed to a child and used by
+both, `dup`, close-on-exec, a `poll` of a socket and a pipe where either may
+come first, an alarm that cuts each waiting call short, with and without
+`SA_RESTART`, `shutdown` and the rest read to its end. The trap counts in
+`posix_ipc_costs`.
+*Red:* a write sent twice under `SA_RESTART`; a signal that loses an accepted
+connection; the listener left open in a child; a `poll` that asks only the pipe.
+*Rests on:* N5, N10.
+
+**N4b. `sockserve`: UDP.** Its ops, and a queue for each socket.
+*Tests:* hosted, as N4a.
+*Red:* a UDP `connect` to `0.0.0.0` refused; a datagram too long answered with a
+count.
+*Rests on:* N4a.
+
+**N6b. The backend: UDP, the message calls and `select`.** `sendto`, `recvfrom`,
+`sendmsg`, `recvmsg`, their flags, and `select`.
+*Tests:* as N6a. musl's order for a listener's two addresses.
+*Red:* `SIGPIPE` with `MSG_NOSIGNAL`; a cut datagram not said to be cut.
+*Rests on:* N4b, N6a.
+
+**N14. The runner's way in.** `tools/netpeer` serves one connection, dials one
+and never sends a segment again. To teach it more would be to write a second
+TCP. So a case can be given QEMU's user network in place of the peer, its way
+out closed, with one port of `127.0.0.1` forwarded: the runner is the client,
+over the Mac's own TCP. QEMU here has that backend (`-netdev help`, ran).
+`product.py run` gains `--forward` and `--outward` on the same code. The peer
+stays for what a well-behaved TCP never does: a refused lease, a reset at a
+chosen moment, silence.
+*Tests:* a native listener that echoes, two clients at once, and 1 MB each way,
+its digest compared. The guest cannot reach a port the runner listens on, and
+with `--outward` it can.
+*Red:* the way out left open; a client that takes the first answer for the
+whole.
+*Rests on:* N10.
+
+**N7** is SO-395, which carries it. It rests on nothing.
+
+**N8. The shell over the network.** The change to `netcat`, and `netcat` and
+`setsid` in an image.
+*Tests:* **the owner's case.** A script starts the listener, says its pid and
+becomes a program that reads the console for ever and refuses `SIGINT`. The
+runner connects, runs `echo`, a pipeline and a missing command whose error it
+must see, and then `kill -9`. The case ends when `procd` says that program has
+ended. Others: two connections at once; forty, one after another, with no zombie
+left at the end but the last; four programs that take every socket they can, and
+then a connection; `^C` at the console, and then a connection.
+*Red:* `-E` left out; the child's `posix_spawn` that keeps the listener; a
+refused `accept` that ends `netcat`; the promise to a listener taken out.
+*By hand:* the command of the first page from the Mac's `nc`.
+*Rests on:* N6b, N14, SO-395.
 
 **N2. netstack: loopback.** `127.0.0.0/8` and the stack's own address, with and
 without an interface.
 *Tests:* hosted: TCP and UDP to itself, both ends in one table, a full table, a
-large transfer both ways that does not grow the queue without end.
+large transfer both ways that does not grow the queue without end, a lease lost
+under a local connection.
 *Red:* a loopback datagram put on the wire; one from the wire that claims
 `127.0.0.1` taken.
-*Rests on:* N1.
-
-**N3. The wire.** The ops, the address record, the errors and the kind, in
-`nsproto` and `procproto`.
-*Tests:* hosted: each op both ways, each malformed shape, a kind that crosses a
-spawn.
-*Red:* an address record cut short that decodes; a port in the wrong byte order.
-*Rests on:* nothing.
-
-**N4. `sockserve`.** The hosted core: every op, held calls, the share rule, UDP
-with its queue for each socket.
-*Tests:* hosted, over `nscore`'s fake: my prototype's scene; every held call
-with its claim dropped before, at and after the answer; two clients that read
-one socket; each op in each state of a connection; a greedy client beside a new
-one; a reset while a read, a write and a poll are held.
-*Red:* a held write that took bytes and was dropped; an accepted connection
-lost with its answer; a `connect` that a dropped claim aborts; an error reported
-twice or never; a UDP `connect` to `0.0.0.0` refused.
-*Rests on:* N1, N3.
-
-**N5. `svc-net` serves `/net`.** The mount, `status` and `resolv.conf`, and
-serving before there is an address. `sockproto` as before.
-*Tests:* a native client on riscv32, arm64 and the flat profile that listens
-while the peer connects, in an image whose peer never answers DHCP too; the
-stacks and arena measured. The network cases there are, unchanged.
-*Red:* a server that waits for its address; the process that ends while the
-mount stands.
-*Rests on:* N4.
-
-**N6. The backend.** The calls of question 7, the wakeable `connect` and
-`accept`, `select`.
-*Tests:* hosted over the fake server. In a guest a C program, `posix/tests/net`,
-against the peer: a client, a listener, a socket passed to a child and used by
-both, `dup`, close-on-exec, a `poll` of a socket and a pipe where either may
-come first, an alarm that cuts each waiting call short, `shutdown` and the rest
-read to its end. The trap counts in `posix_ipc_costs`.
-*Red:* a signal that loses an accepted connection; the listener left open in a
-child; `SIGPIPE` with `MSG_NOSIGNAL`; a `poll` that asks only the pipe.
-*Rests on:* N5.
-
-**N7. A signal to one group.** The request in `procproto`, `procd` and ttyd.
-*Tests:* hosted in `procserve`. In a guest: `^C` ends the front command and not
-one in another session; the terminal's cases as before.
-*Red:* the group read as everyone.
-*Rests on:* nothing.
-
-**N8. The shell over the network.** The change to `netcat`, the two commands in
-an image, `--forward` for `product.py run`, and a peer script that connects to
-the guest, types lines and logs what comes back, whatever segments it came in.
-*Tests:* **the owner's case.** A script starts the listener, says its pid and
-becomes a program that reads the console for ever and refuses `SIGINT`. The peer
-connects, runs `echo`, a pipeline and a missing command whose error it must
-see, and then `kill -9`. The case ends when `procd` says that program has ended.
-A second case makes two connections at once, and one makes forty, one after
-another, with no zombie left at the end but the last.
-*Red:* `-E` left out; the child's `posix_spawn` that keeps the listener; `^C`
-that reaches the listener.
-*By hand:* the command of the first page from the Mac's `nc`.
-*Rests on:* N6, N7.
+*Rests on:* N1b.
 
 **N9. Names.** The overlay of `resolvconf.c`, `/net/dns`, `/etc/hosts` in the
 image, `wget` and `host` as tests.
 *Tests:* the peer's DNS server: a name, one that does not exist, one in
-`/etc/hosts`, a server that never answers. musl's order for a listener's two
-addresses. `functional.socket` turns green.
+`/etc/hosts`, a server that never answers. `functional.socket` turns green.
 *Red:* the static address used after DHCP gave another.
-*Rests on:* N2, N6.
-
-**N10. Sizes.** Tables by rows and buffers from a pool (question 9).
-*Tests:* hosted at 8 and at 64 connections; an image whose row is too short
-stops by its name; a greedy program beside another in a guest. 1 MB each way
-through the peer.
-*Red:* the buffer length assumed in one place.
-*Rests on:* N5.
-
-**N11. `std.net`.** The seams of question 8 in `sosstd`.
-*Tests:* one program built for the host and for arm64, with the same output:
-two tasks on two connections, a cancelled read whose byte the next one gets, a
-connect that times out. sawlang's network tests in the shard on demand.
-*Red:* a refused `Poll` reported as ready; a cancelled connect left open.
-*Rests on:* N2, N9, and units S6 and S8 of `SO:std-on-sawos`.
+*Rests on:* N2, N6b.
 
 **N12. Local pairs.** `MakePair` in `piped`: two ends, each both read and
 written. For `socketpair` and `TcpStream.pair`, which 53 files of sawlang's
 tests use.
 *Tests:* hosted in `pipeserve`; the pair across a spawn.
 *Red:* an end that reads its own bytes; the end of one direction that ends both.
-*Rests on:* nothing. It needs no network.
+*Rests on:* N3. It needs no network.
+
+**N11. `std.net`.** The seams of question 8 in `sosstd`.
+*Tests:* one program built for the host and for arm64, with the same output:
+two tasks on two connections, a cancelled read whose byte the next one gets, a
+connect that times out; every one of a program's sockets with two questions left
+at the server, and then one more wait. sawlang's network tests in the shard on
+demand.
+*Red:* a refused `Poll` reported as ready; a cancelled connect left open.
+*Rests on:* N9, N12, and units S5, S6 and S8 of `SO:std-on-sawos`.
 
 **N13. `sockproto` retired,** if you decide so. The test clients move, and the
-ESP32-S3's memory and speed are measured before and after. If they are worse,
-the unit ends there.
-*Rests on:* N5, N10.
+ESP32-S3's memory, the kernel's and the processes' apart, and its speed are
+measured before and after. If they are worse, the unit ends there.
+*Rests on:* N10.
 
-**At once:** N1, N3, N7 and N12 rest on nothing and touch different files. N2
-can come at any time before N9.
+**Side by side:** N1a, N3 and SO-395 can start at once, in different files. N12
+follows N3, and N2 follows N1b, at any time.
 
 ## 5. By hand, on a real network
 
-What the gate's peer cannot show, to be run once after N9 and again after N10:
+What the gate cannot show, to be run once after N9, with `--outward`:
 
 - the Mac's `nc` and a browser against the guest, by QEMU's user network;
 - `wget` of a file of some megabytes from the Mac, its checksum compared;
@@ -637,6 +845,11 @@ What the gate's peer cannot show, to be run once after N9 and again after N10:
   TCP speaks to the runner's peer, for short exchanges. It has met the real
   internet once that I found: a small HTTP request over the ESP32-S3's radio
   (SO-250). I found no long transfer, and none through QEMU's user network.
+- **The rules of question 10 are not built.** That today's stack does what they
+  mend was run, and of the mending only the segment that waits for a slot. N1b
+  is where our TCP can be made worse, and its tests need the most care.
+- **QEMU's `restrict=on` was not run.** N14's test that the guest cannot call
+  out is what says it does what its manual says.
 - **`netcat` was read and not run here.** So were toysh reading its script from
   a socket, and `setsid` under it. I expect one or two more surprises such as
   that of question 5.
@@ -650,14 +863,13 @@ What the gate's peer cannot show, to be run once after N9 and again after N10:
 - **`svc-net` grows** by the namespace code and `sockserve`, some 35 KB
   (supposed: 25 KB is ttyd's, and the prototype's core is 6 KB without UDP). On
   the ESP32-S3 that is flash, and it stays unused until a mount or N13.
-- **N4 is the largest unit.** If it cannot be read in one sitting, UDP is the
-  part to take out into a patch of its own.
-- **The order with `SO:std-on-sawos`.** Its S5 and N3 both add to `nsproto`.
-  Whichever comes second rebases.
+- **N1b, N4a and N6a are the large units.** If one cannot be read in one
+  sitting, the options and the keep-alive times are what to take out.
 
 ## Appendix A. How the numbers were made
 
-- **Compiler:** the tree's pin, sawc 0.32.4 (`6151c447`), hosted, on this Mac.
+- **Compiler:** sawc 0.32.4 (`6151c447`), the tree's pin at the first revision,
+  and 0.36.0 for what the second one ran. Hosted, on this Mac.
   The packages are copies of the tree's. netstack has one function added, which
   says whether a listener has a connection waiting, and `nsproto` has the ops.
 - **8 KiB:** 20,000 rounds, three runs. *Ring:* four slots of 2,048 bytes
@@ -675,6 +887,13 @@ What the gate's peer cannot show, to be run once after N9 and again after N10:
 - **Code** at `-Oz` for arm64: `sockcore` 5,696 bytes, `netstack` 26,964,
   `netserve`'s server, `sockproto`'s front end included, 17,168. `nscore` is
   25,060 in ttyd's linked image.
+- **The stack's faults:** two of our stacks, frames carried between them in
+  turns of a millisecond, each send of the driver's bounded by its slots. The
+  larger buffers are the two constants changed to 16,384. For the segment that
+  waits, the sink says how many frames it has room for, and `send_tcp` leaves
+  its outbox alone when there is none.
+- **The write sent twice:** `pipeserve`'s core over `nscore`'s fake, the claim
+  dropped as the server replies, and the same request again.
 - **musl's order:** `lookup_name.c` with `socket` refusing IPv6 and `connect` to
   `0.0.0.0` first refused and then allowed. Refused, IPv6 comes first; allowed,
   IPv4.
