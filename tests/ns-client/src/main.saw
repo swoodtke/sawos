@@ -11,6 +11,9 @@
 //!     client that holds no mount handle may not do;
 //!   - `late`: a lookup held until its server mounts, and one under a point
 //!     whose server ends without mounting;
+//!   - `attached`: a lookup that is to be held, sent on with an obligation
+//!     attached to a Waiter of this program's own, and one held at two servers
+//!     in turn;
 //!   - `dead`: a server that ends in the middle of a lookup;
 //!   - `devfs`: devfs mounted at `/dev`, with a server of the test's mounted on
 //!     it at `/term`: its devices, the aliases that forward to the server at
@@ -22,7 +25,8 @@
 //! retry of one until the answer is the one a server's death makes; nothing
 //! here reads the clock.
 
-import sos.{PipeAreas, PipeHandles, PipeInlet, PipeMsg, PipeReply, SosStatus, PIPE_BODY_BYTES}
+import sos.{AttachMode, PipeAreas, PipeHandles, PipeInlet, PipeMsg, PipeReply, SosStatus,
+            PIPE_BODY_BYTES}
 import nsproto
 import nsproto.{FileKind, Frame, Request}
 import sosmain
@@ -427,6 +431,61 @@ func late(ns: &PipeInlet, go: &PipeInlet, go2: &PipeInlet) {
 }
 
 // =============================================================================
+// attached
+// =============================================================================
+
+/// The status of the exchange `claim` is on, waited for in turns: `NO_ANSWER`
+/// when it ends with none, or has not ended after `WAIT_TURNS`.
+func ended_with(claim: PipeReply) -> Int {
+    let c = move claim
+    if not answered(&c) { return NO_ANSWER }
+    let reply = (move c).resolve()
+    status_of(&reply)
+}
+
+/// Sends `ns` a `Stat` of `path` as a forwarder does, on an exchange of this
+/// program's own, whose obligation is attached to a Waiter of this program's
+/// first: the status the exchange ends with. The Waiter stands until it has.
+func stat_attached(ns: &PipeInlet, path: String) -> Result<Int, SosStatus> {
+    let (inlet, outlet) = try sosmain.context().process().pipe_create()
+    let claim = try post_stat(&inlet, path)
+    let (m, request) = try outlet.take()
+    let _ = move m
+    let waiter = try sosmain.context().process().waiter_create()
+    try waiter.add(request: &request, key: 1, mode: AttachMode.OneShot)
+    var handles = PipeHandles.none()
+    handles.put(0, move request)
+    let f = Request.stat(0).encode()
+    let _ = try ns.post_with(&f.bytes, f.len, &var handles)
+    let status = ended_with(move claim)
+    let _ = move waiter
+    return status
+}
+
+func attached(ns: &PipeInlet, go: &PipeInlet) {
+    let refused = try stat_attached(&ns, "/late/b/id") catch {
+        return say(false, "a lookup is sent on")
+    }
+    print("SOS nsclient: a lookup to be held, its obligation attached already, ends with {}", refused)
+    say(reads(&ns, "/id", "root"), "the server that refused it answers on")
+    // Held at the root namespace, whose /late is not mounted, and then at the
+    // server mounted there, whose own /b is not served before the lookup.
+    let before = try ns.taken() catch { return say(false, "the inlet's count") }
+    let held = try post_stat(&ns, "/late/b/id") catch { return say(false, "the lookup posts") }
+    if not wait_taken(&ns, before) { return say(false, "the inlet's count") }
+    let ready = try held.ready() catch { return say(false, "the claim's state") }
+    say(not ready, "a lookup under a point not yet mounted is held")
+    let g = Request.stat(0).encode()
+    let sent = go.send(&g.bytes, g.len)
+    say(status_of(&sent) == OK, "the server is told to mount")
+    print("SOS nsclient: the lookup held there and then at the server it was forwarded to ends with {}",
+          ended_with(move held))
+    say(reads(&ns, "/late/b/id", "b") && reads(&ns, "/late/id", "late") &&
+        reads(&ns, "/id", "root"),
+        "every server on the way answers on")
+}
+
+// =============================================================================
 // dead
 // =============================================================================
 
@@ -664,6 +723,8 @@ func run(ns: &PipeInlet, go: &PipeInlet, go2: &PipeInlet) unsafe -> Int {
         mounts(&ns)
     } else if which.equals("late") {
         late(&ns, &go, &go2)
+    } else if which.equals("attached") {
+        attached(&ns, &go)
     } else if which.equals("dead") {
         dead(&ns)
     } else if which.equals("devfs") {

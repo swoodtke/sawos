@@ -16,6 +16,9 @@
 //!     for everything said and the child's fd 1;
 //!   - `hostile`: sends each namespace server a request that carries another's
 //!     obligation and requests whose words are too wide, and spawns `served`;
+//!   - `attached`: sends tmpfs, ttyd and `piped` each a request they would
+//!     hold that carries an obligation attached to a Waiter of this program's
+//!     own, and then uses each of them;
 //!   - `served`: opens a file of each namespace server and works it;
 //!   - `reader`: posts a read that lends no area on fd 1, says so by the
 //!     terminal's size, and waits for it until `tests/ttyd-killer` kills it;
@@ -25,11 +28,11 @@
 //! A line it reads is said as `ttyc: line N is TEXT`.
 
 import sos.{AttachMode, BootSet, MapAccess, PipeAreas, PipeHandles, PipeInlet, PipeOutlet,
-            PipeReply}
+            PipeReply, SosStatus, Waiter}
 import nsproto
 import nsproto.{Frame, Reply, Request}
-import procproto.{SignalMessage, TAG_NAMESPACE, TAG_PROC, TAG_RECORD, TAG_SIGNALS, WNOHANG,
-                  fd_tag, read_record, status_exited}
+import procproto.{SignalMessage, TAG_NAMESPACE, TAG_PIPED, TAG_PROC, TAG_RECORD, TAG_SIGNALS,
+                  WNOHANG, fd_tag, read_record, status_exited}
 import procdkit
 import sosmain
 
@@ -274,6 +277,21 @@ func ask(conn: &PipeInlet?, f: &Frame) -> Int {
     while n < POLLS {
         let done = try claim.ready() catch { true }
         if done { return settle(move claim) }
+        let me = try sosmain.context().process().thread_self() catch { return NO_ANSWER }
+        let _ = me.yield_now()
+        n = n + 1
+    }
+    NO_ANSWER
+}
+
+/// The status of the exchange `claim` is on, waited for in turns: `NO_ANSWER`
+/// when it ends with none, or has not ended after `POLLS`.
+func settle_in_turns(claim: PipeReply) -> Int {
+    let c = move claim
+    var n = 0
+    while n < POLLS {
+        let done = try c.ready() catch { true }
+        if done { return settle(move c) }
         let me = try sosmain.context().process().thread_self() catch { return NO_ANSWER }
         let _ = me.yield_now()
         n = n + 1
@@ -636,6 +654,126 @@ func wide_path(ns: &PipeInlet, req: Request) unsafe -> Int {
     msg.bytes[0] as Int
 }
 
+// =============================================================================
+// A request sent on with its obligation attached
+// =============================================================================
+
+/// Posts `f` on `conn` as a forwarder that watched a request and did not let go
+/// of it: the message carries the obligation of an exchange of this program's
+/// own, which lends `/tmp/f`, and the obligation is attached to a Waiter of
+/// this program's. Answers that Waiter, the exchange's claim and the
+/// message's.
+@inline(never)
+func post_watched(conn: &PipeInlet,
+                  f: &Frame) -> Result<(Waiter, PipeReply, PipeReply), SosStatus> {
+    let (inlet, outlet) = try sosmain.context().process().pipe_create()
+    let claim = try post_path(&inlet, &Request.stat(0).encode())
+    let (m, request) = try outlet.take()
+    let _ = move m
+    let waiter = try sosmain.context().process().waiter_create()
+    try waiter.add(request: &request, key: 1, mode: AttachMode.OneShot)
+    var handles = PipeHandles.none()
+    handles.put(0, move request)
+    let sent = try conn.post_with(&f.bytes, f.len, &var handles)
+    return (move waiter, move claim, move sent)
+}
+
+/// Posts `f` on `conn`, lending the path `/tmp/f`.
+func post_path(conn: &PipeInlet, f: &Frame) unsafe -> Result<PipeReply, SosStatus> {
+    let path = "/tmp/f"
+    var i = 0
+    while i < path.len() {
+        LENT[i] = path.byte_at(i)
+        i = i + 1
+    }
+    var areas = PipeAreas.none()
+    areas.lend_read(0, ((&var LENT) as UnsafePointer<UInt>) as UInt, path.len() as UInt)
+    var none = PipeHandles.none()
+    conn.post_areas(&f.bytes, f.len, &var none, &areas)
+}
+
+/// tmpfs, with a write transfer running: a `Stat` of the file waits for it.
+@inline(never)
+func attached_tmpfs(ns: &PipeInlet, term: &PipeInlet?) -> Result<Void, SosStatus> {
+    let file = open_terminal_with(&ns, "/tmp/f", O_RDWR | O_CREAT)
+    if file.is_none() { return SosStatus.Unknown }
+    let begin = Request.begin(true, 100, 1).encode()
+    let transfer = try file!.post(&begin.bytes, begin.len)
+    let stat = Request.stat(0).encode()
+    let (waiter, claim, _) = try post_watched(&ns, &stat)
+    let ended = settle_in_turns(move claim)
+    let _ = move waiter
+    tell(&term, "ttyc: a Stat for tmpfs to hold, its obligation attached already, ends with {ended}")
+    // One sent as it should be is held while the transfer runs, and answered
+    // once this program lets go of it. tmpfs has taken it by the time it
+    // answers the open behind it.
+    let held = try post_path(&ns, &stat)
+    let root = open_terminal_with(&ns, "/tmp", O_RDONLY)
+    if root.is_none() { return SosStatus.Unknown }
+    let ready = try held.ready()
+    let _ = move transfer
+    check(&term, not ready && settle_in_turns(move held) == 0,
+          "tmpfs holds the next Stat, and answers it")
+    return
+}
+
+/// ttyd, with nothing typed: a `Read` of the terminal waits for a line.
+@inline(never)
+func attached_ttyd(term: &PipeInlet?) -> Result<Void, SosStatus> {
+    let (waiter, claim, _) = try post_watched(&term!, &Request.read(64).encode())
+    let ended = settle_in_turns(move claim)
+    let _ = move waiter
+    tell(&term, "ttyc: a Read for ttyd to hold, its obligation attached already, ends with {ended}")
+    let (st, _) = ioc(&term, TIOCGWINSZ, &noarg(), 0)
+    check(&term, st == 0, "ttyd answers the next request")
+    return
+}
+
+/// `piped`, with the pipe empty: a `Read` waits for a write. The service
+/// forwards nothing and takes no request but the message's own, so the
+/// message is held, and the obligation it carries is only let go: it is the
+/// Waiter's alone then, and ends with it.
+@inline(never)
+func attached_piped(piped: &PipeInlet, term: &PipeInlet?) -> Result<Void, SosStatus> {
+    let make = Request.make_pipe(0).encode()
+    var made = try piped.send(&make.bytes, make.len)
+    guard let a = made.handles[0].take() else { return SosStatus.Unknown }
+    guard let b = made.handles[1].take() else { return SosStatus.Unknown }
+    let input = match a {
+        case Inlet(i) -> move i,
+        case _ -> { return SosStatus.Unknown },
+    }
+    let output = match b {
+        case Inlet(i) -> move i,
+        case _ -> { return SosStatus.Unknown },
+    }
+    let (waiter, claim, sent) = try post_watched(&input, &Request.read(8).encode())
+    let w = Request.write(5).with_inline(&noarg(), 5).encode()
+    let wrote = try output.send(&w.bytes, w.len)
+    let message = settle_in_turns(move sent)
+    let _ = move waiter
+    let carried = settle_in_turns(move claim)
+    tell(&term, "ttyc: a Read for piped to hold ends with {message}, and the exchange it carried with {carried}")
+    let again = try output.send(&w.bytes, w.len)
+    check(&term, wrote.bytes[0] == 0 && again.bytes[0] == 0, "piped answers the next request")
+    return
+}
+
+@inline(never)
+func mode_attached(ns: &PipeInlet, piped: &PipeInlet) -> Int {
+    let term = open_terminal(&ns, "/dev/term/0")
+    if term.is_none() { return EXIT_FAILED }
+    try attached_tmpfs(&ns, &term) catch { return stopped(&term, "tmpfs", error) }
+    try attached_ttyd(&term) catch { return stopped(&term, "ttyd", error) }
+    try attached_piped(&piped, &term) catch { return stopped(&term, "piped", error) }
+    EXIT_OK
+}
+
+func stopped(term: &PipeInlet?, what: String, why: SosStatus) -> Int {
+    tell(&term, "ttyc: FAILED: {what}: {why}")
+    EXIT_FAILED
+}
+
 /// The client that comes after `hostile`.
 @inline(never)
 func mode_served(ns: &PipeInlet, out: &PipeInlet?) -> Int {
@@ -770,6 +908,11 @@ func main() unsafe -> Int {
     if mode.equals("refuse") { return mode_refuse(&ns) }
     if mode.equals("abandon") { return mode_abandon(&ns) }
     if mode.equals("served") { return mode_served(&ns, &fd) }
+    if mode.equals("attached") {
+        guard var piped_rec = set.take(TAG_PIPED) else { return EXIT_FAILED }
+        guard let piped = piped_rec.take_inlet() else { return EXIT_FAILED }
+        return mode_attached(&ns, &piped)
+    }
     guard var proc_rec = set.take(TAG_PROC) else { return EXIT_FAILED }
     guard let proc = proc_rec.take_inlet() else { return EXIT_FAILED }
     if mode.equals("intr") { return mode_intr(&ns, &proc) }

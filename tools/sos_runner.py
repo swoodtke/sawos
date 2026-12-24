@@ -1170,6 +1170,9 @@ CHILD_ATTACH_LENDER_PKG = os.path.join(TESTS_DIR, "attach-lender")
 ATTACH_SHARE_ROOT_PKG = os.path.join(TESTS_DIR, "attach-share-root")
 CHILD_ATTACH_SHARER_PKG = os.path.join(TESTS_DIR, "attach-sharer")
 CHILD_ATTACH_REFILL_PKG = os.path.join(TESTS_DIR, "attach-refill")
+# An attach of an object that is attached already (spec §2.2), for each
+# waitable kind.
+ATTACH_AGAIN_PKG = os.path.join(TESTS_DIR, "attach-again")
 # An image that raises what the machine boots with (spec §2.8, §12).
 IMAGE_LIMITS_PKG = os.path.join(TESTS_DIR, "image-limits")
 CHILD_IMAGE_QUOTA_PKG = os.path.join(TESTS_DIR, "child-image-quota")
@@ -4610,6 +4613,21 @@ NS_LATE_OUT = [
     'answers ENXIO',
     'SOS nsclient: the rest of the namespace is untouched',
 ]
+def ns_attached_out(twice):
+    """What `tests/ns-client`'s `attached` scenario prints when the lookup held
+    at two servers in turn ends with status `twice`; 12 is `ENOMEM`."""
+    return [
+        'SOS nsclient: a lookup to be held, its obligation attached already, '
+        'ends with 12\n',
+        'SOS nsclient: the server that refused it answers on',
+        'SOS nsclient: a lookup under a point not yet mounted is held',
+        'SOS nsclient: the server is told to mount',
+        'SOS nsclient: the lookup held there and then at the server it was '
+        f'forwarded to ends with {twice}\n',
+        'SOS nsclient: every server on the way answers on',
+    ]
+
+
 NS_DEAD_OUT = [
     'SOS nsclient: a server the root namespace mounted answers '
     'while it is up',
@@ -8251,6 +8269,93 @@ _attach_case("attach_quota_disown", {
     "root_pkg": ATTACH_DISOWN_ROOT_PKG,
     "children": [CHILD_ATTACH_GIVER_PKG, CHILD_ATTACH_COUNTER_PKG],
     "expect_out": _ATTACH_DISOWN_OUT})
+
+_ATTACHED = "already attached to a Waiter"
+
+
+def _attach_again_out():
+    """What `attach_again` prints: for each kind the four attempts, root's
+    `Attachment` row around them (the second Waiter's Event and the object's
+    first attachment) and the first attachment's delivery."""
+    kinds = ["Event", "Timer", "Interrupt", "Process", "PipeOutlet",
+             "PipeInlet", "PipeReply", "PipeRequest"]
+    out = ["{banner}"]
+    for kind in kinds:
+        given = ("" if kind == "Interrupt" else
+                 f", given to the same: {_ATTACHED}, to another: {_ATTACHED}")
+        out += [f"SOS attachagain: {kind}: added to the same Waiter: "
+                f"{_ATTACHED}, to another: {_ATTACHED}{given}\n",
+                f"SOS attachagain: {kind}: attachments charged before=2 "
+                "after=2"]
+        if kind == "Event":
+            out.append(f"SOS attachagain: under a key in use: {_ATTACHED}")
+        out.append(f"SOS attachagain: {kind}: the first attachment delivers "
+                   "under key 7")
+    return out + [
+        f"SOS attachagain: an Event an attachment owns: {_ATTACHED}",
+        "SOS attachagain: a sibling of it: the first attachment delivers "
+        "under key 7",
+        "SOS attachagain: the second Waiter delivers its own Event and "
+        "nothing else"]
+
+
+# An object of each waitable kind, attached and then attached again
+# (`tests/attach-again`): to the same Waiter and to another, borrowing and
+# consuming. Each attempt answers `AlreadyAttached` and changes nothing: the
+# caller keeps the handle and is charged nothing, the first attachment
+# delivers, and the second Waiter has nothing of it.
+_attach_case("attach_again", {
+    "root_pkg": ATTACH_AGAIN_PKG,
+    "children": [CHILD_BYE_PKG],
+    "expect_out": _attach_again_out()})
+
+
+def _attach_again_mutants():
+    """`attach_again` on a kernel with one slip in the refusal of an attached
+    target, each red by what the first attempts then print or end with:
+
+    - `_fault`: it ends the caller, as a mistake it could have checked would;
+    - `_second`: it is not asked, so the object is attached a second time;
+    - `_charged`: the refused caller is charged for an attachment;
+    - `_consumed`: a refused `give` takes the caller's handle all the same, so
+      the next op through it is the bad handle;
+    - `_after_key`: it is asked after the key's own check, which ends the
+      caller for a key that nothing would have been attached under.
+    """
+    asked = ("    if waitable_attachment(target.kind, target.slot) != 0 {\n"
+             "        return op_status(SosStatus.AlreadyAttached)\n    }\n")
+    answer = "        return op_status(SosStatus.AlreadyAttached)\n"
+    paid = ("    // The caller pays, whoever holds the Waiter and whoever owns "
+            "the target:\n")
+
+    def mutant(name, red, edits, arches=("riscv32",)):
+        return dict(_ATTACH_CASES["attach_again"],
+                    name=f"attach_again_mutant_{name}", arches=list(arches),
+                    mutate=[("dispatch.saw", *e) for e in edits],
+                    expect_red=True, red_by=[red])
+
+    return [
+        mutant("fault", "SOS: process fault: object in the wrong state",
+               [(asked, asked.replace(
+                   answer, "        fault_process(p, FaultReason.BadState)\n"))],
+               ("riscv32", "arm64")),
+        mutant("second", "SOS attachagain: an Event attached already was "
+               "given a second time", [(asked, "")], ("riscv32", "arm64")),
+        mutant("charged", "SOS attachagain: Event: attachments charged "
+               "before=2 after=2",
+               [(asked, asked.replace(
+                   answer, "        quota_charge(p, QuotaKind.Attachment)\n"
+                   + answer))]),
+        mutant("consumed", "SOS: process fault: bad handle",
+               [(asked, asked.replace(
+                   answer,
+                   "        if (flags & WAITER_ADD_CONSUMING) != 0 {\n"
+                   "            unbind_handle(p, handle_word_index(handle))\n"
+                   "            unref_object(waitable_obj_of(target.kind), "
+                   "target.slot)\n        }\n" + answer))]),
+        mutant("after_key", "SOS: process fault: an attachment already uses "
+               "that key", [(asked, ""), (paid, asked + paid)]),
+    ]
 
 
 TEST_CASES = [
@@ -15737,6 +15842,7 @@ TEST_CASES = [
                   "    detach_attachment(waiter, attachment)\n")],
          expect_red=True,
          red_by=[f"SOS attachend: {_CHILD_LIMITS['attachments'] + 2} exchanges"]),
+    *_attach_again_mutants(),
     dict(_ATTACH_CASES["attach_quota_waiter_end"],
          name="attach_quota_waiter_end_mutant_invalidated",
          mutate=[("sched.saw",
@@ -18974,6 +19080,8 @@ TEST_CASES = [
                        "SOS waiteroutlive: a later mint answered: what this "
                        "call was waiting for is gone",
                        "SOS waiteroutlive: the Event moved to another Waiter: 3",
+                       "SOS waiteroutlive: an add of it through the dead Waiter "
+                       "answered: what this call was waiting for is gone",
                        "SOS waiteroutlive: capacity held=3",
                        "SOS: process exit: code={two} process={one}",
                        "SOS waiteroutlive: probe spent 2",
@@ -26569,6 +26677,23 @@ TEST_CASES = [
         "expect_tail": "root: client ended status=65536",
         "expect_clean_exit": True,
     },
+    # A lookup sent on with an obligation that is attached already, under a
+    # point `namespaced` holds it for: it cannot watch the request, so it
+    # refuses it and serves on. Then a lookup held at `namespaced` and, once
+    # forwarded, at the server mounted there.
+    {
+        "name": "ns_attached",
+        "arches": ["riscv32", "riscv32-flat", "arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"riscv32": "ns_attached.toml",
+                       "riscv32-flat": "ns_attached_flat.toml",
+                       "arm64": "ns_attached_arm64.toml"},
+        "expect_out": ["{banner}"] + ns_attached_out(0) +
+                      ["root: client ended status=65536"],
+        "expect_absent": ["FAILED"],
+        "expect_tail": "root: client ended status=65536",
+        "expect_clean_exit": True,
+    },
     {
         "name": "ns_dead",
         "arches": ["riscv32", "riscv32-flat", "arm64"],
@@ -28234,18 +28359,39 @@ def _timer_outlive_mutants(cases):
 TEST_CASES += _timer_outlive_mutants(TEST_CASES)
 
 
+def _waiter_outlive_mutants(cases):
+    """`waiter_outlive_mutant_attached_first`: an attach asks whether its
+    target is attached before whether its Waiter is invalid, so root's attached
+    Event is `AlreadyAttached` through the dead Waiter and not `Revoked`."""
+    by = {c["name"]: c for c in cases}
+    asked = ("    if waitable_attachment(target.kind, target.slot) != 0 {\n"
+             "        return op_status(SosStatus.AlreadyAttached)\n    }\n")
+    invalid = ("    // Nothing is attached, consumed or woken: the caller keeps "
+               "its handle, as\n")
+    return [
+        dict(by["waiter_outlive"], name="waiter_outlive_mutant_attached_first",
+             arches=["riscv32"], expect_red=True,
+             red_by=["SOS waiteroutlive: an add of it through the dead Waiter "
+                     f"answered: {_ATTACHED}"],
+             mutate=[("dispatch.saw", asked, ""),
+                     ("dispatch.saw", invalid, asked + invalid)]),
+    ]
+
+
+TEST_CASES += _waiter_outlive_mutants(TEST_CASES)
+
+
 def _stock_attach_mutants(cases):
     """`stock_self_attach_mutant_self_wait` puts `ProcessRight.Wait` back in the
     set a process's own Process handle is minted from (`sosabi`'s
-    `process_rights()`), so the child's attach of its own Process succeeds:
-    root's attach, made first, then makes the child's the `BadState` fault, and
-    the case's `AccessDenied` lines are not what it sees."""
+    `process_rights()`), so the child's attach of its own Process is no
+    `AccessDenied` fault: root's attachment, made first, stands, and the child
+    says its own was refused."""
     by = {c["name"]: c for c in cases}
     return [
         dict(by["stock_self_attach"], name="stock_self_attach_mutant_self_wait",
              expect_red=True,
-             red_by=["SOS: process fault: object in the wrong state "
-                     "process={one}"],
+             red_by=[f"SOS selfattach: refused: {_ATTACHED}"],
              mutate=[("sosabi", "rights.saw",
                       "     | (ProcessRight.Exit as UInt32)\n"
                       "     | (ProcessRight.EventCreate as UInt32)\n",
@@ -28870,6 +29016,118 @@ def _ns_mutants(cases):
 TEST_CASES += _ns_mutants(TEST_CASES)
 
 
+def _attached_cases(by):
+    """A server handed a request to hold whose obligation is attached to a
+    Waiter already, which it cannot watch for its client's end.
+
+    - `ttyd_attached`: tmpfs, with a transfer running on the file, is sent a
+      `Stat` that carries the obligation of the client's own exchange, on a
+      Waiter of the client's. It answers that exchange `ENOMEM` (12) and
+      serves the next `Stat`. ttyd is sent such a `Read` on a description,
+      where nothing forwards, so it is `EINVAL` (22) before it is held, and
+      `piped` holds the message and lets go of what it carried (255, no
+      answer): neither watches an obligation a client sent it. arm64 alone, as
+      `procd_first` is. `_mutant_fault` is a kernel that ends the caller of
+      the attach, and tmpfs with it. `_mutant_dropped` lets go of a request it
+      cannot watch and does not answer it, which leaves the client waiting for
+      as long as its own attachment stands. `_mutant_piped` has `piped` hold
+      the carried obligation in place of the message's own.
+    - `ttyd_attached_forwarded`: the same with ttyd's `EINVAL` taken out, so
+      that its `Read` is held and cannot be watched: ttyd answers it `ENOMEM`
+      and serves on.
+    - `ns_attached_still_watched`: `ns_attached` with a port that forwards a
+      held request still attached to its own Waiter. The second server refuses
+      the lookup, and both serve on.
+    - `ns_attached_mutant_fault` and `ns_attached_mutant_dropped`: as
+      `ttyd_attached`'s, at `namespaced`. `_mutant_kept` answers the request
+      and leaves its entry in the held table, which the next request held
+      under its number meets.
+    """
+    port = ("package", "drivers/nsport", "src/port.saw")
+    fault = ("dispatch.saw",
+             "        return op_status(SosStatus.AlreadyAttached)\n",
+             "        fault_process(p, FaultReason.BadState)\n")
+    dropped = ("package", "drivers/nsport", "src/hosting.saw",
+               "        port.reply(ob, &Reply.status(NsErr.ENOMEM))\n",
+               "        port.release(ob)\n")
+    forwarded = ("package", "drivers/nscore", "src/serve.saw",
+                 "case Desc(_) -> { return NsErr.EINVAL },", "case Desc(_) -> {},")
+
+    def ttyc(read):
+        return [
+            "ttyc: a Stat for tmpfs to hold, its obligation attached already, "
+            "ends with 12\n",
+            "ttyc: tmpfs holds the next Stat, and answers it",
+            "ttyc: a Read for ttyd to hold, its obligation attached already, "
+            f"ends with {read}\n",
+            "ttyc: ttyd answers the next request",
+            "ttyc: a Read for piped to hold ends with 0, and the exchange it "
+            "carried with 255\n",
+            "ttyc: piped answers the next request"]
+
+    held = {
+        "name": "ttyd_attached",
+        "arches": ["arm64"],
+        "src": os.path.join(KERNEL_DIR, "main.saw"),
+        "image_file": {"arm64": "ttyd_attached_arm64.toml"},
+        "expect_out": ["{banner}", *ttyc(22),
+                       "root: procd ended status=65536"],
+        "expect_absent": ["FAILED"],
+        "expect_clean_exit": True,
+    }
+    names = by["ns_attached"]
+    refused = ns_attached_out(12)
+    return [
+        held,
+        dict(held, name="ttyd_attached_mutant_fault", expect_red=True,
+             red_by=["root: tmpfs ended status=131077"],
+             mutate=[fault]),
+        dict(held, name="ttyd_attached_mutant_dropped", expect_red=True,
+             red_by=[ttyc(22)[0][:-1]], mutate=[dropped]),
+        dict(held, name="ttyd_attached_mutant_piped", expect_red=True,
+             red_by=[ttyc(22)[4][:-1]],
+             mutate=[("package", "drivers/svc-pipe", "src/main.saw",
+                      "        let msg = move m\n        let len = msg.len\n",
+                      "        var msg = move m\n"
+                      "        var mine = move request\n"
+                      "        if let h = msg.handles[0].take() {\n"
+                      "            match h {\n"
+                      "                case Request(rq) -> { mine = move rq },\n"
+                      "                case _ -> {},\n"
+                      "            }\n        }\n"
+                      "        let len = msg.len\n"),
+                     ("package", "drivers/svc-pipe", "src/main.saw",
+                      "        let at = self.port.put_request(move request)\n",
+                      "        let at = self.port.put_request(move mine)\n")]),
+        dict(held, name="ttyd_attached_forwarded",
+             expect_out=["{banner}", *ttyc(12),
+                         "root: procd ended status=65536"],
+             mutate=[forwarded]),
+        dict(names, name="ns_attached_still_watched",
+             expect_out=["{banner}", *refused,
+                         "root: client ended status=65536"],
+             mutate=[(*port,
+                      "        self.unwatch(ob)\n"
+                      "        guard let request = self.take_request(ob) "
+                      "else { return AreaEnd.Gone }\n",
+                      "        guard let request = self.take_request(ob) "
+                      "else { return AreaEnd.Gone }\n")]),
+        dict(names, name="ns_attached_mutant_fault", expect_red=True,
+             arches=["riscv32", "arm64"],
+             red_by=["SOS: process fault: object in the wrong state"],
+             mutate=[fault]),
+        dict(names, name="ns_attached_mutant_dropped", expect_red=True,
+             arches=["riscv32"], red_by=[refused[0][:-1]], mutate=[dropped]),
+        dict(names, name="ns_attached_mutant_kept", expect_red=True,
+             arches=["riscv32"],
+             red_by=["a held request is the port's obligation, held once"],
+             mutate=[("package", "drivers/nsport", "src/hosting.saw",
+                      "    try port.watch(ob) catch {\n"
+                      "        core.abandoned(&var port, &var tree, ob)\n",
+                      "    try port.watch(ob) catch {\n")]),
+    ]
+
+
 def _unstopped_cases(cases):
     """The namespace servers and the terminal against what a client that
     writes its own requests can send, and against a `procd` that serves the
@@ -28892,7 +29150,7 @@ def _unstopped_cases(cases):
       program is held twice on its way, at `namespaced` and then at the server
       it is forwarded to, whose own mount has yet to be served;
       `_mutant_watched` forwards it still attached to `namespaced`'s Waiter,
-      which ends the second server when it watches the request.
+      so the second server cannot watch the request and refuses it.
     - `ttyd_killed`: a reader is killed as the line its read waits for becomes
       readable (`tests/ttyd-killer`), and the next reader gets the line.
       `_mutant_commit` takes the line before the reply is known to have
@@ -28970,6 +29228,7 @@ def _unstopped_cases(cases):
     }
     return [
         hostile, launch, killed,
+        *_attached_cases(by),
         dict(hostile, name="ttyd_hostile_mutant_forged", expect_red=True,
              red_by=["ttyc: tmpfs refuses a write and a read that carry "
                      "another's obligation"],
@@ -28992,11 +29251,12 @@ def _unstopped_cases(cases):
              red_by=["QEMU hung", "the first program is yet to be launched"],
              mutate=[(*ttyd, "try self.proc.post(&body.bytes, n)",
                       "try self.proc.send(&body.bytes, n)")]),
-        # The gate server ends when the launch is let go, so the first program
-        # never prints the line the last step waits for.
+        # The gate server refuses the open once it is forwarded there, so the
+        # first program never prints the line the last step waits for.
         dict(launch, name="ttyd_launch_mutant_watched", expect_red=True,
              dialogue=launch["dialogue"][:2],
-             red_by=["root: gate ended status=131077"],
+             red_by=["SOS procd: stopped: the first program "
+                     "/a/bin/ttyc: it cannot be opened"],
              mutate=[("package", "drivers/nsport", "src/port.saw",
                       "        self.unwatch(ob)\n"
                       "        guard let request = self.take_request(ob) "
@@ -31774,6 +32034,10 @@ class _Fault(str):
     """What a later check ends a row's caller with, in place of an answer."""
 
 
+class _Status(str):
+    """What a row's call is refused with, in place of a fault."""
+
+
 _DENIED = "access denied"
 _BAD_OP = "bad op"
 _BAD_ARG = "argument outside its domain"
@@ -31782,6 +32046,7 @@ _BAD_STATE = "object in the wrong state"
 _NOT_WAITABLE = "not a waitable"
 _NOT_SELF = "not the caller"
 _ELSEWHERE = "buffer is outside the process's memory"
+_KEY_IN_USE = "an attachment already uses that key"
 
 # The two edits of a carried handle's checks, which every sending op shares.
 _CARRY_ANY_RIGHTS = ("dispatch.saw",
@@ -31845,13 +32110,14 @@ def _any_record(after):
 
 
 # The rows of `tests/child-refusals`, in its order: the name it prints, the
-# fault the kernel ends it with, the edit that takes the check out (or several,
-# or None where the note beside it says why there is none), and what the call
-# answers without it, as root spells the status, or the fault a later check
-# then ends it with. No Clock handle has `Transfer`, so a message that carries
-# one is refused for that, and the kind's check, which would refuse it too, is
-# never asked: its row goes on only with both checks out. A dead word has no
-# rights, so a message that carries one goes on likewise.
+# fault the kernel ends it with (or the status it is refused with, for the one
+# row that is no mistake of the caller's), the edit that takes the check out (or
+# several, or None where the note beside it says why there is none), and what
+# the call answers without it, as root spells the status, or the fault a later
+# check then ends it with. No Clock handle has `Transfer`, so a message that
+# carries one is refused for that, and the kind's check, which would refuse it
+# too, is never asked: its row goes on only with both checks out. A dead word
+# has no rights, so a message that carries one goes on likewise.
 _REFUSALS = [
     ("DebugPrint without Debug", _DENIED, _no_right("SystemRight.Debug"), "ok"),
     ("ProcessSelf without ProcessSelf", _DENIED,
@@ -32059,10 +32325,14 @@ _REFUSALS = [
      _answers("            if target == e.thread {\n"
               "                fault_process(p, FaultReason.BadState)",
               "fault_process(p, FaultReason.BadState)"), "ok"),
-    ("attach an Event twice", _BAD_STATE,
+    ("attach an Event twice", _Status(_ATTACHED),
      _answers("    if waitable_attachment(target.kind, target.slot) != 0 {\n"
-              "        fault_process(p, FaultReason.BadState)",
-              "fault_process(p, FaultReason.BadState)"), "ok"),
+              "        return op_status(SosStatus.AlreadyAttached)",
+              "return op_status(SosStatus.AlreadyAttached)"), "ok"),
+    ("attach an Event under a key in use", _KEY_IN_USE,
+     _answers("    if attached_by_key(w, key) != NO_ATTACHMENT {\n"
+              "        fault_process(p, FaultReason.DuplicateKey)",
+              "fault_process(p, FaultReason.DuplicateKey)"), "ok"),
     ("Remove of a key nothing has", _BAD_STATE,
      _answers("    if a == NO_ATTACHMENT {\n"
               "        fault_process(p, FaultReason.BadState)",
@@ -32123,8 +32393,8 @@ def _edit_rows(edit):
 def _refusal_cases():
     """The mistakes a caller of `dispatch.saw`'s ops is ended for
     (`tests/refusals-root`): a child for each row of `_REFUSALS`, whose name is
-    followed at once by the kernel's fault line. Everything else about each
-    call is in order.
+    followed at once by the kernel's fault line, or by the status the call was
+    refused with. Everything else about each call is in order.
 
     `kernel_refusals_mutant` is a kernel without any of the checks. One row's
     mistake is one thing, a missing right, a carried handle, a word or a
@@ -32132,6 +32402,13 @@ def _refusal_cases():
     the two messages the table's comment names. So each row goes on for want of
     its own check, and root names every one.
     """
+    def row(i, name, fault):
+        if isinstance(fault, _Status):
+            return [f"SOS refusals: {name}\nSOS: process exit: ",
+                    f"SOS refusals: row {i} went on: {fault}\n"]
+        return [f"SOS refusals: {name}\nSOS: process fault: {fault} "
+                "process={one}\n"]
+
     clean = {
         "name": "kernel_refusals",
         "src": os.path.join(KERNEL_DIR, "main.saw"),
@@ -32141,8 +32418,8 @@ def _refusal_cases():
         "device": True,
         "odd_regions": True,
         "expect_out": ["{banner}", *(
-            f"SOS refusals: {name}\nSOS: process fault: {fault} "
-            "process={one}\n" for name, fault, _edit, _answer in _REFUSALS),
+            line for i, (name, fault, _edit, _answer) in enumerate(_REFUSALS)
+            for line in row(i, name, fault)),
             f"SOS refusals: ran {len(_REFUSALS)} rows"],
         "expect_clean_exit": True,
     }

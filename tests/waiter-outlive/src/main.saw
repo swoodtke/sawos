@@ -13,6 +13,7 @@
 //   SOS waiteroutlive: a later remove answered: <Revoked>
 //   SOS waiteroutlive: a later mint answered: <Revoked>
 //   SOS waiteroutlive: the Event moved to another Waiter: 3
+//   SOS waiteroutlive: an add of it through the dead Waiter answered: <Revoked>
 //   SOS waiteroutlive: capacity held=3
 //   SOS: process exit: code=2 process=1         <- the probe, same record
 //   SOS waiteroutlive: probe spent 2
@@ -27,10 +28,12 @@
 // root's parked wait with `Revoked`: the object it waited on was destroyed by
 // somebody else. Every later op through root's handle answers `Revoked` too.
 // The Event that was attached to it is attached to it no longer, so root
-// attaches it to a Waiter of its own, which would fault if the dead Waiter
+// attaches it to a Waiter of its own, which would be refused if the dead Waiter
 // still held it (an object is attached to at most one Waiter), and the Event
-// delivers there. The owner's teardown line counts no Waiter: the one it made
-// was invalidated, not freed.
+// delivers there. While it is attached there, an add of it through the dead
+// Waiter still answers `Revoked`, which is decided before whether the object is
+// attached. The owner's teardown line counts no Waiter: the one it made was
+// invalidated, not freed.
 //
 // Capacity shows the slot is held. Root's Waiter quota is unlimited, so the
 // number it can make is the slab's free slots: one fewer while the invalid
@@ -219,13 +222,15 @@ func outlive(system: &System, proc: &Process, image: &Memory, ram: &Memory,
         },
     }
 
-    try move_event(&proc, &event)
+    try move_event(&proc, &event, &waiter)
     return move waiter
 }
 
 /// Attach `event` to a Waiter of root's own, signal it and wait for it there.
-/// The Waiter lives only as long as this call.
-func move_event(proc: &Process, event: &Event) -> Result<Void, SosStatus> {
+/// The Waiter lives only as long as this call, and `event` is tried through
+/// `dead`, whose owner is gone, while it does.
+func move_event(proc: &Process, event: &Event,
+                dead: &Waiter) -> Result<Void, SosStatus> {
     let mine = try proc.waiter_create()
     try mine.add(event: &event, key: KEY_EVENT)
     try event.signal(BITS)
@@ -240,7 +245,8 @@ func move_event(proc: &Process, event: &Event) -> Result<Void, SosStatus> {
         },
         case _ -> { return BUG },
     }
-    return
+    revoked(dead.add(event: &event, key: KEY_EVENT),
+            "an add of it through the dead Waiter")
 }
 
 /// `answer` must be `Err(Revoked)`; say what it was.

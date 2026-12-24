@@ -1,0 +1,408 @@
+// Attaching an object that is attached already (spec §2.2).
+//
+// Root makes an object of each kind it can attach, attaches it to a Waiter of
+// its own under `KEY_FIRST`, and then tries to attach it again: to the same
+// Waiter and to a second one, borrowing (`add`) and consuming (`give`). Every
+// attempt is refused with `AlreadyAttached`, and changes nothing:
+//
+//   SOS attachagain: Event: added to the same Waiter: already attached to a
+//   Waiter, to another: ..., given to the same: ..., to another: ...
+//   SOS attachagain: Event: attachments charged before=2 after=2
+//   SOS attachagain: Event: the first attachment delivers under key 7
+//
+// The second line is root's own `Attachment` row around the attempts. The
+// third follows from an op through the handle the attempts left with root,
+// which is what makes the object ready: a signal of the Event, an `Arm` of the
+// Timer, the start of the child whose Process it is, a post through the inlet
+// of a watched outlet, a drop of a claim. An Interrupt is not given, since its
+// handle is its one name; its handle is released, which its attachment
+// reports.
+//
+// An inlet with room is ready when it is attached, so the attempts on it are
+// attempts on an object that is ready. A refused one leaves nothing on the
+// second Waiter: that Waiter hands over what is ready in the order it became
+// so, and at the end its first delivery is the Event root signals last.
+//
+//   SOS attachagain: the second Waiter delivers its own Event and nothing else
+//
+// Two lines are the order of the answers and the other owner of an attachment:
+//
+//   SOS attachagain: under a key in use: already attached to a Waiter
+//   SOS attachagain: an Event an attachment owns: already attached to a Waiter
+//
+// The image arms no tick, and root waits only for what it made ready.
+
+import sos.{System, Process, Waiter, Event, Timer, PipeInlet,
+            PipeOutlet, PipeReply, PipeRequest, AttachMode, QuotaKind,
+            SosStatus, PIPE_BODY_BYTES}
+
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+
+/// A status no arm of this case can produce honestly.
+static BUG: SosStatus = SosStatus.Unknown
+
+/// The key an object is first attached under, and the ones an `add` and a
+/// `give` try after it.
+static KEY_FIRST: UInt = 7
+static KEY_AGAIN: UInt = 8
+static KEY_GIVEN: UInt = 10
+/// The second Waiter's own Event.
+static KEY_MARK: UInt = 9
+
+/// The tag the child's System handle travels under.
+static TAG_BOOT: UInt = 1
+
+/// A line every board wires and none asserts unasked.
+static LINE: UInt = 5
+
+/// What every kind's attempts are made with.
+struct Kit {
+    system: System,
+    proc: Process,
+    /// The second Waiter, and the Event attached to it.
+    other: Waiter,
+    mark: Event,
+}
+
+extension Kit: NoCopy {}
+
+@export("_start")
+func _start(boot_handle: UInt) {
+    let system = System(boot_handle: boot_handle)
+    let proc = try system.process_self() catch {
+        let _ = system.debug_print("SOS attachagain: no process handle\n")
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    try run(&system, &proc) catch {
+        print("SOS attachagain: stopped: {}\n", error)
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    let _ = system.shutdown(EXIT_OK)
+}
+
+func run(system: &System, proc: &Process) -> Result<Void, SosStatus> {
+    let other = try proc.waiter_create()
+    let mark = try proc.event_create()
+    try other.add(event: &mark, key: KEY_MARK)
+    let kit = Kit(system: try system.mint(), proc: try system.process_self(),
+                  other: move other, mark: move mark)
+    try events(&kit)
+    try timers(&kit)
+    try interrupts(&kit)
+    try processes(&kit)
+    try outlets(&kit)
+    try inlets(&kit)
+    try replies(&kit)
+    try requests(&kit)
+    try owned(&kit)
+
+    try kit.mark.signal(1)
+    let woke = try kit.other.wait()
+    if woke.key != KEY_MARK {
+        print("SOS attachagain: the second Waiter delivered key {}\n", woke.key)
+        return BUG
+    }
+    let _ = system.debug_print("SOS attachagain: the second Waiter delivers its own Event and nothing else\n")
+    return
+}
+
+// =============================================================================
+// What an attempt answered
+// =============================================================================
+
+/// What the four attempts on an object answered.
+struct Answers {
+    same: SosStatus,
+    other: SosStatus,
+    given_same: SosStatus,
+    given_other: SosStatus,
+}
+
+/// How an `add` came out.
+func outcome(r: Result<Void, SosStatus>) -> SosStatus {
+    match r {
+        case Ok(_) -> SosStatus.Ok,
+        case Err(why) -> why,
+    }
+}
+
+func refused(status: SosStatus) -> Bool {
+    match status {
+        case AlreadyAttached -> true,
+        case _ -> false,
+    }
+}
+
+/// How many attachments this process is charged for.
+func charged(kit: &Kit) -> Result<UInt, SosStatus> {
+    let row = try kit.proc.quota_get(QuotaKind.Attachment)
+    return row.used
+}
+
+/// Say what the attempts on a `kind` answered, and what they were charged. An
+/// attempt that was not refused ends the case.
+func say(kit: &Kit, kind: String, a: &Answers, before: UInt) -> Result<Void, SosStatus> {
+    print("SOS attachagain: {}: added to the same Waiter: {}, to another: {}, given to the same: {}, to another: {}\n",
+          kind, a.same, a.other, a.given_same, a.given_other)
+    print("SOS attachagain: {}: attachments charged before={} after={}\n",
+          kind, before, try charged(&kit))
+    if not refused(a.same) || not refused(a.other) || not refused(a.given_same) ||
+       not refused(a.given_other) {
+        return BUG
+    }
+    return
+}
+
+/// Wait on `first`, whose one attachment is the one made before the attempts.
+func delivers(first: &Waiter, kind: String) -> Result<Void, SosStatus> {
+    let woke = try first.wait()
+    print("SOS attachagain: {}: the first attachment delivers under key {}\n",
+          kind, woke.key)
+    return
+}
+
+// =============================================================================
+// The kinds
+// =============================================================================
+
+func events(kit: &Kit) -> Result<Void, SosStatus> {
+    let first = try kit.proc.waiter_create()
+    let event = try kit.proc.event_create()
+    try first.add(event: &event, key: KEY_FIRST)
+    let before = try charged(&kit)
+    var a = Answers(same: outcome(first.add(event: &event, key: KEY_AGAIN)),
+                    other: outcome(kit.other.add(event: &event, key: KEY_AGAIN)),
+                    given_same: SosStatus.Ok, given_other: SosStatus.Ok)
+    let (why, back) = try give_event(&first, move event)
+    a.given_same = why
+    let (last, held) = try give_event(&kit.other, move back)
+    a.given_other = last
+    try say(&kit, "Event", &a, before)
+    print("SOS attachagain: under a key in use: {}\n",
+          outcome(kit.other.add(event: &held, key: KEY_MARK)))
+    try held.signal(1)
+    try delivers(&first, "Event")
+    return
+}
+
+/// Give `event` to `waiter`: what was answered and the Event handed back. One
+/// the Waiter took ends the case.
+func give_event(waiter: &Waiter, event: Event) -> Result<(SosStatus, Event), SosStatus> {
+    try waiter.give(event: move event, key: KEY_GIVEN) catch {
+        return move error
+    }
+    return taken("an Event")
+}
+
+/// A Waiter took what is attached already.
+func taken(what: String) -> SosStatus {
+    print("SOS attachagain: {} attached already was given a second time\n", what)
+    BUG
+}
+
+func timers(kit: &Kit) -> Result<Void, SosStatus> {
+    let first = try kit.proc.waiter_create()
+    let clock = try kit.system.clock_get()
+    let timer = try clock.timer_create()
+    try first.add(timer: &timer, key: KEY_FIRST)
+    let before = try charged(&kit)
+    var a = Answers(same: outcome(first.add(timer: &timer, key: KEY_AGAIN)),
+                    other: outcome(kit.other.add(timer: &timer, key: KEY_AGAIN)),
+                    given_same: SosStatus.Ok, given_other: SosStatus.Ok)
+    let (why, back) = try give_timer(&first, move timer)
+    a.given_same = why
+    let (last, held) = try give_timer(&kit.other, move back)
+    a.given_other = last
+    try say(&kit, "Timer", &a, before)
+    try held.arm(after_ns: 1)
+    try delivers(&first, "Timer")
+    return
+}
+
+func give_timer(waiter: &Waiter, timer: Timer) -> Result<(SosStatus, Timer), SosStatus> {
+    try waiter.give(timer: move timer, key: KEY_GIVEN) catch {
+        return move error
+    }
+    return taken("a Timer")
+}
+
+func interrupts(kit: &Kit) -> Result<Void, SosStatus> {
+    let first = try kit.proc.waiter_create()
+    let irq = try kit.system.interrupt_bind(line: LINE)
+    try first.add(interrupt: &irq, key: KEY_FIRST)
+    let before = try charged(&kit)
+    let same = outcome(first.add(interrupt: &irq, key: KEY_AGAIN))
+    let other = outcome(kit.other.add(interrupt: &irq, key: KEY_AGAIN))
+    print("SOS attachagain: Interrupt: added to the same Waiter: {}, to another: {}\n",
+          same, other)
+    print("SOS attachagain: Interrupt: attachments charged before={} after={}\n",
+          before, try charged(&kit))
+    let _ = move irq
+    try delivers(&first, "Interrupt")
+    return
+}
+
+func processes(kit: &Kit) -> Result<Void, SosStatus> {
+    let first = try kit.proc.waiter_create()
+    var image_rec = try kit.proc.boot_handle_next()
+    var dest_rec = try kit.proc.boot_handle_next()
+    guard let image = image_rec.take_memory() else { return BUG }
+    guard let dest = dest_rec.take_memory() else { return BUG }
+    let child = try kit.system.process_create(image: &image, memory: &dest)
+    try first.add(process: &child, key: KEY_FIRST)
+    let before = try charged(&kit)
+    var a = Answers(same: outcome(first.add(process: &child, key: KEY_AGAIN)),
+                    other: outcome(kit.other.add(process: &child, key: KEY_AGAIN)),
+                    given_same: SosStatus.Ok, given_other: SosStatus.Ok)
+    let (why, back) = try give_process(&first, move child)
+    a.given_same = why
+    let (last, held) = try give_process(&kit.other, move back)
+    a.given_other = last
+    try say(&kit, "Process", &a, before)
+    let boot = try kit.system.mint()
+    try held.give(system: move boot, tag: TAG_BOOT) catch {
+        return error.0
+    }
+    try held.start(boot_tag: TAG_BOOT)
+    try delivers(&first, "Process")
+    return
+}
+
+func give_process(waiter: &Waiter, child: Process) -> Result<(SosStatus, Process), SosStatus> {
+    try waiter.give(process: move child, key: KEY_GIVEN) catch {
+        return move error
+    }
+    return taken("a Process")
+}
+
+func outlets(kit: &Kit) -> Result<Void, SosStatus> {
+    let first = try kit.proc.waiter_create()
+    let (inlet, outlet) = try kit.proc.pipe_create()
+    try first.add(outlet: &outlet, key: KEY_FIRST)
+    let before = try charged(&kit)
+    var a = Answers(same: outcome(first.add(outlet: &outlet, key: KEY_AGAIN)),
+                    other: outcome(kit.other.add(outlet: &outlet, key: KEY_AGAIN)),
+                    given_same: SosStatus.Ok, given_other: SosStatus.Ok)
+    let (why, back) = try give_outlet(&first, move outlet)
+    a.given_same = why
+    let (last, held) = try give_outlet(&kit.other, move back)
+    a.given_other = last
+    try say(&kit, "PipeOutlet", &a, before)
+    let claim = try inlet.post(body: &no_body(), len: 0)
+    try delivers(&first, "PipeOutlet")
+    // The first attachment borrows, so the message is still the outlet's.
+    let (_, request) = try held.take()
+    try (move request).reply(body: &no_body(), len: 0)
+    let _ = try (move claim).resolve()
+    return
+}
+
+func give_outlet(waiter: &Waiter, outlet: PipeOutlet) -> Result<(SosStatus, PipeOutlet), SosStatus> {
+    try waiter.give(outlet: move outlet, key: KEY_GIVEN) catch {
+        return move error
+    }
+    return taken("a PipeOutlet")
+}
+
+func inlets(kit: &Kit) -> Result<Void, SosStatus> {
+    let first = try kit.proc.waiter_create()
+    let (inlet, outlet) = try kit.proc.pipe_create()
+    try first.add(inlet: &inlet, key: KEY_FIRST)
+    let before = try charged(&kit)
+    var a = Answers(same: outcome(first.add(inlet: &inlet, key: KEY_AGAIN)),
+                    other: outcome(kit.other.add(inlet: &inlet, key: KEY_AGAIN)),
+                    given_same: SosStatus.Ok, given_other: SosStatus.Ok)
+    let (why, back) = try give_inlet(&first, move inlet)
+    a.given_same = why
+    let (last, held) = try give_inlet(&kit.other, move back)
+    a.given_other = last
+    try say(&kit, "PipeInlet", &a, before)
+    try delivers(&first, "PipeInlet")
+    let _ = try held.taken()
+    let _ = move outlet
+    return
+}
+
+func give_inlet(waiter: &Waiter, inlet: PipeInlet) -> Result<(SosStatus, PipeInlet), SosStatus> {
+    try waiter.give(inlet: move inlet, key: KEY_GIVEN) catch {
+        return move error
+    }
+    return taken("a PipeInlet")
+}
+
+func no_body() -> [UInt8; PIPE_BODY_BYTES] { [0; PIPE_BODY_BYTES] }
+
+func replies(kit: &Kit) -> Result<Void, SosStatus> {
+    let first = try kit.proc.waiter_create()
+    let (inlet, outlet) = try kit.proc.pipe_create()
+    let claim = try inlet.post(body: &no_body(), len: 0)
+    try first.add(reply: &claim, key: KEY_FIRST)
+    let before = try charged(&kit)
+    var a = Answers(same: outcome(first.add(reply: &claim, key: KEY_AGAIN)),
+                    other: outcome(kit.other.add(reply: &claim, key: KEY_AGAIN)),
+                    given_same: SosStatus.Ok, given_other: SosStatus.Ok)
+    let (why, back) = try give_reply(&first, move claim)
+    a.given_same = why
+    let (last, held) = try give_reply(&kit.other, move back)
+    a.given_other = last
+    try say(&kit, "PipeReply", &a, before)
+    let (_, request) = try outlet.take()
+    try (move request).reply(body: &no_body(), len: 0)
+    if not (try held.ready()) { return BUG }
+    try delivers(&first, "PipeReply")
+    return
+}
+
+func give_reply(waiter: &Waiter, claim: PipeReply) -> Result<(SosStatus, PipeReply), SosStatus> {
+    try waiter.give(reply: move claim, key: KEY_GIVEN) catch {
+        return move error
+    }
+    return taken("a PipeReply")
+}
+
+func requests(kit: &Kit) -> Result<Void, SosStatus> {
+    let first = try kit.proc.waiter_create()
+    let (inlet, outlet) = try kit.proc.pipe_create()
+    let claim = try inlet.post(body: &no_body(), len: 0)
+    let (_, request) = try outlet.take()
+    try first.add(request: &request, key: KEY_FIRST)
+    let before = try charged(&kit)
+    var a = Answers(same: outcome(first.add(request: &request, key: KEY_AGAIN)),
+                    other: outcome(kit.other.add(request: &request, key: KEY_AGAIN)),
+                    given_same: SosStatus.Ok, given_other: SosStatus.Ok)
+    let (why, back) = try give_request(&first, move request)
+    a.given_same = why
+    let (last, held) = try give_request(&kit.other, move back)
+    a.given_other = last
+    try say(&kit, "PipeRequest", &a, before)
+    let _ = move claim
+    try delivers(&first, "PipeRequest")
+    let _ = try held.rights()
+    return
+}
+
+func give_request(waiter: &Waiter, request: PipeRequest) -> Result<(SosStatus, PipeRequest), SosStatus> {
+    try waiter.give(request: move request, key: KEY_GIVEN) catch {
+        return move error
+    }
+    return taken("a PipeRequest")
+}
+
+/// An attachment that owns its object refuses a second as one that borrows it
+/// does. A sibling is what the second attach is tried through.
+func owned(kit: &Kit) -> Result<Void, SosStatus> {
+    let first = try kit.proc.waiter_create()
+    let event = try kit.proc.event_create()
+    let sibling = try event.mint()
+    try first.give(event: move event, key: KEY_FIRST, mode: AttachMode.Persistent) catch {
+        return error.0
+    }
+    print("SOS attachagain: an Event an attachment owns: {}\n",
+          outcome(kit.other.add(event: &sibling, key: KEY_AGAIN)))
+    try sibling.signal(1)
+    try delivers(&first, "a sibling of it")
+    return
+}

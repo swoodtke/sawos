@@ -472,9 +472,11 @@ would, and leaves the exchange as follows.
     nor transferred while the park holds it: attaching it to a Waiter,
     borrowing (`Waiter.add`) or consuming (`Waiter.give`), giving it
     (`ProcessOp.Give`) and carrying it in a message are each the `BadState`
-    fault that attaching an object already attached is (§2.2, §3), since the
-    parked thread's answer would otherwise land on a handle another process,
-    or an attachment, now holds;
+    fault (§2.2, §3), since the parked thread's answer would otherwise land on
+    a handle another process, or an attachment, now holds. It is a fault where
+    attaching an object already attached is a status (§2.2): only a thread of
+    the holder's own process parks on the claim, so the process could have
+    known;
   - another thread may release it, which drops only the handle's reference.
     The parked thread's reference keeps the exchange alive, and an answer
     finds the handle gone and is delivered all the same. An early end after
@@ -1173,10 +1175,14 @@ a reply delivery carries, which is why there is one type and not two — and
   handle); an object is attached to **at most one Waiter**, whichever handle
   names it, but **multiple threads/tasks may wait on the same Waiter** (a
   ready handle goes to one waiter — the shared readiness-queue shape). Attaching
-  an object that is already attached faults the caller (`BadState`), through
-  any holder's handle: the rule binds every holder of the object, so holders
-  must agree which of them attaches it, and a giver that attaches an object
-  itself withholds `Wait` when it gives the object on. A Process is the case
+  an object that is already attached, to the same Waiter or another, through any
+  holder's handle, borrowing or consuming, answers `AlreadyAttached` and changes
+  nothing. It is a status and not a fault because the first attach may be
+  another holder's act, which the caller could not have checked: a server that
+  watches the requests its clients hand it must not end for one its client
+  attached first. The rule still binds every holder of the object, so holders
+  agree which of them attaches it, and a giver that attaches an object itself
+  withholds `Wait` when it gives the object on. A Process is the case
   that rule is built for: `ProcessRight.Wait` is on exactly one mint, the
   handle `ProcessCreate` answers its creator, so the creator alone attaches
   the process, and the process's own handles (`ProcessSelf`'s and root's) and
@@ -1184,16 +1190,17 @@ a reply delivery carries, which is why there is one type and not two — and
   `AccessDenied`, as is any handle derived from one of them. A creator that
   wants another process to wait gives its handle on or mints a sibling that
   keeps `Wait`, and the holders agree by that act. A claim a wakeable
-  park holds (§2.1) is refused the same way, `BadState`, whether attached
-  borrowing or consuming. `WaiterOp.Add` takes a target, a key and a flags
-  word (§5.7). Its answers are decided in this order: the faults (a Waiter
-  handle without `WaiterRight.Attach`, a flags word outside the published
-  set, a target that names nothing, is not waitable or lacks its `Wait`
-  right, a consuming flag on an Interrupt, a target already attached or a
-  claim a wakeable park holds, a duplicate key; through an invalid Waiter,
-  `Revoked` comes before the last three), then `QuotaExceeded` for a caller
-  at its `Attachment` row (§2.9), then `NoResource` for a full attachment
-  slab. A refusal attaches nothing and consumes nothing.
+  park holds (§2.1) is the `BadState` fault, whether attached borrowing or
+  consuming. `WaiterOp.Add` takes a target, a key and a flags word (§5.7). Its
+  answers are decided in this order: the faults that ask nothing of the
+  Waiter's attachments (a Waiter handle without `WaiterRight.Attach`, a flags
+  word outside the published set, a target that names nothing, is not waitable
+  or lacks its `Wait` right, a consuming flag on an Interrupt), then `Revoked`
+  through an invalid Waiter, then `AlreadyAttached` for a target already
+  attached, then the last two faults (a claim a wakeable park holds, a
+  duplicate key), then `QuotaExceeded` for a caller at its `Attachment` row
+  (§2.9), then `NoResource` for a full attachment slab. A refusal attaches
+  nothing, consumes nothing and charges nothing.
 - **One-shot is an opt-in property of the attachment.** `AttachMode.OneShot`
   detaches at delivery — when the record for its key is copied out, never at
   mere readiness — and the delivery is otherwise identical. It is the
@@ -1217,8 +1224,9 @@ a reply delivery carries, which is why there is one type and not two — and
   consuming is an effect change and a runtime flag may not make one — the reason
   §2.1 has no send-mode enum. The two axes are orthogonal: `add`/`give` crossed
   with `Persistent`/`OneShot` is a 2x2. A refused `give` hands the object back
-  in its error payload, because a full attachment table is a resource condition
-  and the caller keeps what it had. An Interrupt is the one waitable that cannot
+  in its error payload, because a full attachment table is a resource condition,
+  and an object already attached another holder's act, and the caller keeps what
+  it had. An Interrupt is the one waitable that cannot
   be given to a Waiter: its handle is its one name and the only thing that can
   `Ack` it (§2.10), so a consuming attach of an Interrupt is a `BadArg` fault,
   the flags word asking for something the target's kind excludes, and
@@ -3871,13 +3879,14 @@ what it had.
     flags word outside the published set or a consuming flag on an Interrupt
     target (`BadArg`, §2.2), a target that names
     nothing (`BadHandle`), is not waitable (`NotWaitable`) or lacks its `Wait`
-    right (`AccessDenied`), a target already attached to a Waiter or a claim
-    a wakeable park holds (`BadState`, §2.1) and a duplicate key
-    (`DuplicateKey`), and answers `QuotaExceeded` when the caller is at its
-    `Attachment` row and `NoResource` when the attachment slab is full,
-    having consumed nothing.
+    right (`AccessDenied`), a claim a wakeable park holds (`BadState`, §2.1)
+    and a duplicate key (`DuplicateKey`), and answers `Revoked` through an
+    invalid Waiter, `AlreadyAttached` when the target is attached to a Waiter
+    already (§2.2), `QuotaExceeded` when the caller is at its `Attachment` row
+    and `NoResource` when the attachment slab is full, having consumed nothing.
   - **What the typed tier does on a status.** A status refusal (`NoResource`,
-    `QuotaExceeded`) is a resource condition, and the caller keeps what it had:
+    `QuotaExceeded`, and an attach's `AlreadyAttached`) is a condition and not a
+    mistake, and the caller keeps what it had:
     the funnel disarms first, so no path can leave two owners of one word, and
     the refusal arm builds a fresh wrapper around the word the kernel provably
     did not consume and hands it back in the error payload. So no path leaves a
@@ -3999,7 +4008,8 @@ userspace's.
 
 Decided by §2.2: the `Waiter` aggregator with word-sized keys. Attach
 semantics: level-triggered, persistent by default with `remove` (and an
-opt-in `AttachMode.OneShot`), one Waiter per object, many waiters per Waiter.
+opt-in `AttachMode.OneShot`), one Waiter per object, a second attach answering
+`AlreadyAttached`, many waiters per Waiter.
 
 ### 5.5 Memory hardware and the address story
 
@@ -4232,9 +4242,10 @@ had passed at the op, §7), `Woken` (13: another thread of the process ended
 a wakeable park, or a wake was latched at the op, §7) and `Claimed` (14: the
 console held by a process, answering the debug print while a claim stands and
 a second claimant, §2.8, §9a), `Unseeded` (15: the kernel's generator has no
-seed yet, answering a `RandomFill`, §2.8) and `NoArea` (16: the request no
+seed yet, answering a `RandomFill`, §2.8), `NoArea` (16: the request no
 longer lends its areas, because its sender can no longer end the lend or is
-owed an end, §2.1) — with
+owed an end, §2.1) and `AlreadyAttached` (17: an attach of an object a Waiter
+already watches, which another holder may have attached, §2.2) — with
 `Unknown` the userspace mapping artifact.
 A dynamic resource condition answers with a status; broken code faults.
 `TimedOut` and `Woken` are statuses because the clock or another thread
