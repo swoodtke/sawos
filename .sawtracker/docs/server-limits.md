@@ -441,12 +441,12 @@ when it runs it asks step 1 again, since its client may have its share by then.
   newcomers here, since every child is itself a process that may want a
   child. So the last four places are kept for the children of pid 1, the
   shell at the prompt. Any other parent may have another child while it has
-  fewer living than are left beyond those four, so one stops at 30. pid 1 is
-  held only to the table. A tree of processes can take the sixty, and other
+  fewer living than are left beyond those four, so one stops at 29, since pid 1
+  and it hold places themselves. pid 1 is held only to the table. A tree of processes can take the sixty, and other
   scripts then get `EAGAIN`, but the shell can still run `kill`, if it can
   still open it (4.1, question 7).
-- **Zombies move to a table of their own**: pid, parent, group and status, 16
-  bytes. Today a zombie keeps a whole row of the process table, 1,112 bytes,
+- **Zombies move to a table of their own**: pid, parent, group, session and
+  status, 16 bytes. Today a zombie keeps a whole row of the process table, 1,112 bytes,
   most of it signal state. `ZOMBIES_MAX` is 16,384, 256 KiB of `procd`'s
   heap. A spawn also asks the share rule of this table, counting the parent's
   children living and dead, since each may come to need a place. A shell can
@@ -470,7 +470,7 @@ For the POSIX images on arm64.
 | held requests, the file servers and ttyd | 40 and 8 | 256 each | 64 | 86 KB each |
 | held lookups, `namespaced` | 16 | 128 | 16, its ring | 43 KB |
 | processes' connections, `namespaced` and `piped` | shared | one each | 1 | 9.2 KB a process |
-| living processes | 64, of which 55 can exist | 64 | 30 children | 2.3 MiB (K9) |
+| living processes | 64, of which 55 can exist | 64 | 29 children | 2.3 MiB (K9) |
 | zombies | counted in the 64 | 16,384 | 4096 | 256 KiB |
 | space in `/tmp` | 1 MiB | 16 MiB | all | itself |
 | files and directories in `/tmp` | 128 | 1024 | all | in the 16 MiB |
@@ -488,7 +488,7 @@ nothing there waits), `procd`'s four `Wait`s a connection and eight half-built
 spawns, and a file's longest length (1 MiB; the longest file measured was 0.2).
 
 **Processes.** With K9 the 64 are real. The measured work had 15 alive, and
-twenty background commands with their shells would make 22, under the 30 one
+twenty background commands with their shells would make 22, under the 29 one
 parent may have and well under what the shell at the prompt may.
 
 ## 6. Where a limit lives
