@@ -206,9 +206,14 @@ source".
   `SO:server-limits`), so 15 MB of the pool of 64. With 64 programs the pool
   would be gone, so an image that runs sawbox should give it 128 MB, of the 480
   that processes have.
-- *A guard below it.* The first page under the stack is mapped read-only for the
-  process's life, as the POSIX start does. A page left unmapped would not stay
-  a guard, since a later mapping may be placed there (read, spec §2.5).
+- *A guard below it: addresses that nothing may touch, next to the stack.* A page
+  mapped read-only for the process's life holds the place, with a `room` above
+  it, 64 KB, which no later mapping may take (read, spec §2.5). The room lies
+  unmapped between that page and the stack, so a load faults there as a store
+  does. The read-only page alone is not enough: `clang` probes a large frame
+  with a load, which such a page lets pass, and the frame then writes below it
+  (ran by sawlang, `SL:programs-on-sawos`). Addresses left unmapped without a
+  row would not stay a guard, since a later mapping may be placed there.
 - *An overflow is said aloud.* On a Mac the program itself prints one line.
   Here it cannot, since no code of a process runs after a fault. The kernel's
   own line is held back while a driver has the console. But the death record
@@ -445,16 +450,15 @@ small:
   `thread_create`. A thread cannot unmap the stack it runs on, so a finished
   detached thread leaves its stack on a list, and the next spawn takes it from
   there. A stack is 512 KB, as on a Mac. It is one constant.
-- **Its guard** is a page mapped read-only below it and never unmapped, like the
-  main stack's. It is one page of memory for the whole process, mapped again for
+- **Its guard** is like the main stack's, a page mapped read-only and never
+  unmapped, with a `room` between it and the stack. It is one page of memory for the whole process, mapped again for
   each stack, which arm64 allows (read, spec §2.5). Mapped with a `room`, the
   addresses between it and the stack stay free as well, so the guard is 64 KB
-  wide for the price of one row. That matters while there are no stack probes
-  (ask 2). So a stack takes two mappings and one memory.
+  wide for the price of one row. So a stack takes two mappings and one memory.
   The kernel places each at the first gap that holds it, so once the heap has
   given something back, the two need not meet (ran by the reviewer, on the
-  kernel's own function). `sosstd` compares their addresses. When they do not
-  meet it keeps that guard where it is, maps another and tries again, and at the
+  kernel's own function). `sosstd` compares their addresses. When the
+  stack does not begin where the room ends it keeps that guard where it is, maps another and tries again, and at the
   end unmaps the ones it kept.
 - **`join`** is the kernel's. **`detach`** is the ABI's handshake on one word,
   which `sos` can write in Saw.
@@ -867,7 +871,8 @@ with a pipe there that nobody reads. A program that uses 700 KB of stack, at the
 default and at 256 KB, where it is ended and the program beside it runs on. The
 size of a one-line program is printed.
 *Red:* a lost argument; an exit code of 256 that reads as a signal; the
-description's `stack` not used; the guard unmapped; a panic that looks its
+description's `stack` not used; the guard unmapped; the guard with no room, so
+that a frame of 120 KB steps over it; a panic that looks its
 descriptor up while the table's lock is held, which a test takes first.
 *Rests on:* S0, S1, S2, S3, S7a.
 
