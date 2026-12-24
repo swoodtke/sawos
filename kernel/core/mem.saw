@@ -43,7 +43,8 @@ public(package) func word_bytes() -> UInt {
 // one stride, so they use these directly. A bulk move would need a pointed
 // door, and that belongs above `preempt`.
 
-/// Copy `len` bytes from `src` to `dst`, one byte at a time and without pause.
+/// Copy `len` bytes from `src` to `dst`, without pause: by the word when both
+/// addresses are word-aligned, else by the byte.
 ///
 /// A caller moving more than a stride's worth uses `preempt.long_copy` instead.
 /// Using this one claims that the copy is short or that the caller cannot be
@@ -92,14 +93,36 @@ public(package) func copy_bytes_down(dst: UInt, src: UInt, len: UInt) unsafe {
     }
 }
 
-/// Clear `len` bytes at `dst`, one byte at a time and without pause.
+/// Clear `len` bytes at `dst`, without pause: bytes up to the first word
+/// boundary, whole words, then the bytes that are left.
+///
+/// A clearing has one address, so a start that is off the boundary still
+/// reaches the word loop. No step writes outside `[dst, dst + len)`: the lead
+/// is at most `len`, a word is written only while `len - i >= word`, and `i`
+/// stays at or below `len`, so nothing overflows for a range that ends at the
+/// top of the address space. The writes are `UnsafeMemory` accesses, as the
+/// copies' are, so the loops are not recognised as a `memset`, which is itself
+/// these loops.
 ///
 /// `preempt.long_zero` is the bulk spelling for a caller that may take a
 /// preemption point. The boot's slab areas (`kcore.areas`) call this directly:
 /// they are zeroed before any process exists, when there is nothing to
 /// preempt for.
 public(package) func zero_bytes(dst: UInt, len: UInt) unsafe {
+    let word = word_bytes()
     var i: UInt = 0
+    var lead = (word - (dst & (word - 1))) & (word - 1)
+    if lead > len {
+        lead = len
+    }
+    while i < lead {
+        UnsafeMemory<UInt8, Normal>(dst + i).write(0)
+        i = i + 1
+    }
+    while len - i >= word {
+        UnsafeMemory<UInt, Normal>(dst + i).write(0)
+        i = i + word
+    }
     while i < len {
         UnsafeMemory<UInt8, Normal>(dst + i).write(0)
         i = i + 1

@@ -1,0 +1,123 @@
+// The kernel's clearing, over every start and length about a word.
+//
+// A buffer is filled with 0xA5, a range inside it is cleared through
+// `long_zero` (the mover the loader and the pools clear with, which calls
+// `zero_bytes` for each stride), and every byte of the buffer is read back:
+// the bytes of the range are zero and those before and after it are still
+// 0xA5. The kinds of range are the small ones (each start from 0 to two words
+// and each length from 0 to four), a page, and ones longer than a stride, at
+// a few starts off the word boundary.
+//
+// A failure prints the first byte that is wrong, with the start and length of
+// its range, and stops the machine with a failing status.
+
+import kcore.{console, long_zero}
+import hal
+
+/// What the buffer is filled with, and what a byte the clearing must not
+/// touch still holds.
+static FILL: UInt8 = 0xA5
+
+/// The bytes of the window before the first start, which show a write that
+/// lands before it.
+static LEAD: UInt = 16
+
+/// The window's length: the longest range with its start's offset, the lead and
+/// the bytes beyond its end, and the 63 the base is rounded up by.
+static WINDOW_BYTES: Int = 8400
+
+unsafe static var WINDOW: [UInt8; WINDOW_BYTES] = [0; WINDOW_BYTES]
+
+/// The window's address, rounded up to 64 so that a start's offset from it is
+/// its offset from a word boundary.
+func window_base() unsafe -> UInt {
+    let a = ((&var WINDOW) as UnsafePointer<UInt8>) as UInt
+    (a + 63) & ~63
+}
+
+func fill(base: UInt, n: UInt) unsafe {
+    var i: UInt = 0
+    while i < n {
+        UnsafeMemory<UInt8, Normal>(base + i).write(FILL)
+        i = i + 1
+    }
+}
+
+/// Clear `len` bytes at `LEAD + start` of the window through `long_zero` and
+/// check the `window` bytes round it. True when every byte is as it must be.
+func clear_and_check(start: UInt, len: UInt, window: UInt) unsafe -> Bool {
+    let uart = console()
+    let base = window_base()
+    fill(base, window)
+    let from = LEAD + start
+    long_zero(base + from, len)
+    var i: UInt = 0
+    while i < window {
+        let b = UnsafeMemory<UInt8, Normal>(base + i).read()
+        let inside = i >= from && i < from + len
+        if inside && b != 0 {
+            uart.write_str("SOS zero: not cleared at ")
+        } else if not inside && b != FILL {
+            if i < from {
+                uart.write_str("SOS zero: written before the start at ")
+            } else {
+                uart.write_str("SOS zero: written past the end at ")
+            }
+        } else {
+            i = i + 1
+            continue
+        }
+        uart.write_dec(i)
+        uart.write_str(" of the window, start=")
+        uart.write_dec(start)
+        uart.write_str(" len=")
+        uart.write_dec(len)
+        uart.write_str("\n")
+        return false
+    }
+    true
+}
+
+@export("kmain")
+func kmain() unsafe {
+    let uart = console()
+    uart.write_str("SOS zero: on ")
+    uart.write_str(hal.arch_name())
+    uart.write_str("\n")
+    let word = sizeof<UInt>() as UInt
+    // Every start from 0 to two words, every length from 0 to four.
+    var start: UInt = 0
+    while start <= 2 * word {
+        var len: UInt = 0
+        while len <= 4 * word {
+            if not clear_and_check(start, len, LEAD + 2 * word + len + 32) {
+                hal.exit_fail(1)
+            }
+            len = len + 1
+        }
+        start = start + 1
+    }
+    uart.write_str("SOS zero: small ranges ok\n")
+
+    // A page, at the starts that fall on a word and off it.
+    var s: UInt = 0
+    while s < word + 1 {
+        if not clear_and_check(s, 4096, LEAD + word + 4096 + 32) {
+            hal.exit_fail(1)
+        }
+        s = s + 1
+    }
+    uart.write_str("SOS zero: page ranges ok\n")
+
+    // Longer than a stride, so the mover calls the clearing again.
+    var t: UInt = 0
+    while t < word + 1 {
+        if not clear_and_check(t, 8192 + 5, LEAD + word + 8192 + 5 + 32) {
+            hal.exit_fail(1)
+        }
+        t = t + 1
+    }
+    uart.write_str("SOS zero: long ranges ok\n")
+    uart.write_str("SOS zero: all ok\n")
+    hal.exit_pass()
+}
