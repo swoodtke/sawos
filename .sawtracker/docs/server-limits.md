@@ -431,6 +431,10 @@ kernel's slab as long as the rows of every process together, so an image whose
 `[limits]` counts `procd`'s children (Section 6) never sees it. The order costs
 nothing but a changed split of `NsTree.open` into finding and changing.
 
+An open with `O_TRUNC` of a file in use waits for its lock between steps 2 and
+3. It keeps the file that step 2 found and does not read its path again, and
+when it runs it asks step 1 again, since its client may have its share by then.
+
 ### 4.6 `procd`
 
 - **Living processes** stay at most `PROCS_MAX` (64). Half cannot be kept for
