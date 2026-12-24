@@ -5,8 +5,8 @@
 #   tools/suite_lock.sh python3 tools/sos_runner.py --case x
 #
 # Every run that boots QEMU takes the lock, so two suites never share the
-# machine's cores: the server's run (`.sawtracker/tests.json`) and a local one
-# queue alike.
+# machine's cores: the server's run (`tools/gate.py`) and a local one queue
+# alike.
 #
 # The lock is a directory; its `owner` file holds this script's own pid, which
 # lives until the command ends. A lock is cleared only when no process has its

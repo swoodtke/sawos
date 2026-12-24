@@ -18,6 +18,12 @@ sos-test:
 sos-test-full:
 	@python3 tools/sos_runner.py --full
 
+# The tests that read documents: all that the server runs for a patch that
+# changes documents alone (tools/gate.py). It boots nothing.
+.PHONY: sos-docs
+sos-docs:
+	@python3 tools/sos_runner.py --mutant documents
+
 # Not gating: the ESP32-C3 board smoke — bringup + memory config only. Its
 # cases are `c3_cases` in tools/sos_runner.py. The C3 has no atomic
 # instructions, which the runtime's locks need, so the gate does not run it;

@@ -360,7 +360,9 @@ tools/             # sos_runner.py (the harness: how a case is built, booted
                    # keys and what each takes) + buildstore.py (the run's
                    # build store: what Blade and sawc are run through, each
                    # distinct build once) + toolchain.py (the sawlang
-                   # resolver) +
+                   # resolver) + gate.py (the server's run of a patch: the
+                   # short run for documents alone, else the whole suite)
+                   # and gatecheck.py (its check) +
                    # product.py (a product's commands, run through its
                    # `.sawos` link, and `new`) + sosimg_dump.py +
                    # espressif.py (the fetch of Espressif's files by
@@ -880,10 +882,31 @@ SAWLANG_ROOT=/path/to/sawlang python3 tools/sos_runner.py \
 A `SAWLANG_ROOT` run skips the pin's version check, so it builds with whatever
 compiler that checkout holds, which may not be the one the server's `fetch` run
 uses.
-The sawtracker server runs the suite. `.sawtracker/tests.json` runs
-`make sos-test sos-smoke-esp32s3 sos-smoke-esp32` on every SO patch, through
-`tools/suite_lock.sh`, and a merge needs a green run. The server rebases a
-patch onto current main before its run.
+The sawtracker server runs the suite, and a merge needs a green run. The
+server rebases a patch onto current main before its run.
+`.sawtracker/tests.json` runs `tools/gate.py` on every SO patch, which chooses
+the run and makes it through `tools/suite_lock.sh`:
+- **The short run**, `make sos-docs`, when documents alone differ from main. It
+  runs the tests that read documents: the image builder's own tests and the
+  case files' check, which hold `docs/formats.md` to its readers, and the
+  check of the choice, since a patch runs its own `tools/gate.py`. It boots
+  nothing. No test reads the other documents, `spec.md` and this file among
+  them; the reviewer does.
+- **The whole run**, `make sos-test sos-smoke-esp32s3 sos-smoke-esp32`, for
+  anything else, for no difference and for one that cannot be read.
+
+A document is a Markdown file at the tree's top or in `docs/`, or a `README.md`
+or `ABI.md` beside code (`document` in `tools/gate.py`). One that is shipped,
+copied or compared is none: `templates/`, `tests/product/`, the case files'
+fixtures, the vendored trees and `.sawtracker/`. The files are those that
+differ from the commit the patch left `main` at, so the tracker's own commits
+on `main` are not among them. The log's first lines say which run it is, why,
+and which files differ. **A new test that reads a document goes into `make
+sos-docs` too** (`_check_documents`, and `READERS` in `tools/gatecheck.py`,
+which names every program that reads one). `--mutant gate_choice` holds the
+choice to scenes in repositories it makes (`tools/gatecheck.py`), with a script
+broken in each rule as its red cases.
+
 `sawtracker patch log PATCH` prints the run's transcript; the header's
 `sawlang:` line names the resolution step that answered, and a run at the pin
 reads `fetch`.
@@ -1135,10 +1158,8 @@ not signal, as a sandboxed shell may not the server's, is alive. A lock with no
 `owner` is waited on, and a person clears it once it is verified dead.
 `_check_suite_lock` holds these rules on a lock of its own (`--lock DIR`), with
 a script broken in each of two ways as its red cases (`--mutant suite_lock`).
-The server's run goes through it
-(`.sawtracker/tests.json`'s command is `tools/suite_lock.sh make sos-test
-sos-smoke-esp32s3 sos-smoke-esp32`), so a local run and the server's queue on
-one lock.
+The server's run goes through it, the short one too (`tools/gate.py`), so a
+local run and the server's queue on one lock.
 
 ## Workflow
 - Each unit is a sawtracker issue that says what to change and how: the

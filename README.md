@@ -4,9 +4,9 @@ SawOS (SOS) is a capability-based microkernel for embedded systems. It runs
 on three architectures: riscv32 and arm64, on QEMU's `virt` boards, and Xtensa,
 on the ESP32-S3 and the plain ESP32, under Espressif's emulator and on the
 parts. The two ESP32s run on the flat tier, since neither has protection
-hardware the kernel uses. Every change is gated on `make sos-test`, which runs
-the `virt` boards and a flat build profile of the riscv32 one that turns its
-protection off, and on a smoke suite for each of the two ESP32s.
+hardware the kernel uses. Every change of the code is gated on `make sos-test`,
+which runs the `virt` boards and a flat build profile of the riscv32 one that
+turns its protection off, and on a smoke suite for each of the two ESP32s.
 
 The runs of `make sos-test` are the system's protection tiers, one story told on
 each: arm64 translates (per-process page tables, and a mapping's address is the

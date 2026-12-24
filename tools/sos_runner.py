@@ -114,6 +114,7 @@ import buildstore
 import casefiles
 import casekinds
 import espressif
+import gatecheck
 import libctest
 import posixsuite
 import radiolink
@@ -7694,6 +7695,36 @@ def _check_suite_lock_red():
                         f"{old!r}")
 
 
+def _check_gate_choice():
+    """`tools/gate.py`, the server's run of a patch: the run it chooses in
+    each scene of `gatecheck`, a script with each rule broken choosing the
+    wrong one, and the files of the tree it goes by."""
+    with tempfile.TemporaryDirectory() as scratch:
+        wrong = (gatecheck.check(REPO_ROOT, os.path.join(scratch, "green"))
+                 + gatecheck.check_red(REPO_ROOT, os.path.join(scratch, "red"))
+                 + gatecheck.check_tree(REPO_ROOT,
+                                        os.path.join(scratch, "tree")))
+    if wrong:
+        raise ToolError("the gate's choice of a run: " + "; ".join(wrong))
+
+
+def _check_documents(blade_bin):
+    """The tests that read documents: the image builder's own, which hold
+    `docs/formats.md` to its readers, and the case files' check, which holds
+    the document's part about them to theirs. `make sos-docs` runs these, all
+    that a patch of documents alone gets, and with them the check of the
+    choice itself: a patch runs its own `tools/gate.py`, and one that chose
+    the short run for everything would otherwise pass by it."""
+    _check_gate_choice()
+    env = _environ()
+    env["SAWC"] = tc().sawc_env_value()
+    _run([blade_bin, "test"], cwd=SOSIMAGE_DIR, env=env,
+         timeout=HOSTED_TEST_TIMEOUT_S)
+    _check_case_files()
+    print(f"{GREEN}{BOLD}THE DOCUMENTS' TESTS PASSED{RESET} (the image "
+          "builder's own, the case files' check and the gate's choice)")
+
+
 def _check_stage_compiler(use=None):
     """Hold `_use_stage_compiler`'s rules on fake checkouts: a fetched checkout
     whose shim leaves a stage-2 binary runs that binary; a checkout the
@@ -15168,9 +15199,11 @@ def main():
                              "lists and header tests, `zone_file` that of "
                              "the seam suite's time zone, `build_store` "
                              "the build store's checks, `suite_lock` "
-                             "those of `tools/suite_lock.sh`, and "
+                             "those of `tools/suite_lock.sh`, "
                              "`case_files` those of the case files' "
-                             "reader. A "
+                             "reader, `gate_choice` those of "
+                             "`tools/gate.py`, and `documents`, which `all` "
+                             "leaves out, all that `make sos-docs` runs. A "
                              "DEVELOPMENT convenience: the GATE runs them "
                              "all, with the hosted tests")
     parser.add_argument("--full", action="store_true",
@@ -15883,19 +15916,24 @@ def main():
                                "vendored_compilerrt", "vendored_toybox",
                                "vendored_libctest", "libctest", "zone_file",
                                "suite_parser", "suite_parser_red",
-                               "build_store", "suite_lock", "case_files")]
+                               "build_store", "suite_lock", "case_files",
+                               "gate_choice", "documents")]
             if "all" in wanted:
                 checks = ["layouts", "layouts_mutant", "vendored_musl",
                           "vendored_compilerrt", "vendored_toybox",
                           "vendored_libctest", "libctest", "zone_file",
                           "suite_parser", "suite_parser_red", "build_store",
-                          "suite_lock", "case_files"]
+                          "suite_lock", "case_files", "gate_choice"]
             if "suite_lock" in checks:
                 _check_suite_lock()
                 _check_suite_lock_red()
+            if "gate_choice" in checks:
+                _check_gate_choice()
             wanted = [n for n in wanted if n not in checks]
             if "case_files" in checks:
                 _check_case_files()
+            if "documents" in checks:
+                _check_documents(blade_bin)
             if "suite_parser" in checks:
                 _check_suite_parser()
             if "suite_parser_red" in checks:
@@ -15982,6 +16020,7 @@ def main():
                     _check_signal_reaches_children_red()
                     _check_suite_lock()
                     _check_suite_lock_red()
+                    _check_gate_choice()
                     _check_seed_refusal()
                     _check_timeout_guard()
                     _check_timeout_guard_red()

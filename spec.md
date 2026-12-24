@@ -4570,7 +4570,8 @@ and on the flat build profile of §5b.1 it boots a smoke list of those that appl
 there and builds and links the others; any run failing is red.
 `make sos-test-full` boots those others too. The two Espressif parts have a
 smoke each (§5b.1's table). A patch merges only when `sos-test` and both smokes
-are green (`.sawtracker/tests.json`).
+are green, or, when it changes documents alone, the tests that read documents
+(`tools/gate.py`).
 
 - **The kernel has no architecture in it.** `kernel/core/` names no register,
   no trap cause, no protection hardware and no board; it reaches all of it
