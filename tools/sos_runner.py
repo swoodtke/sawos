@@ -4028,6 +4028,8 @@ def _with_raw_bytes(plain, elf):
         if current is not None and (_DISASM_SYMBOL.match(text)
                                     or _DISASM_ADDRESS.match(text)):
             starts[current].append(int(text.split()[0].rstrip(":"), 16))
+    for found in starts.values():
+        found.sort()
     for text in plain_lines:
         m = _DISASM_SECTION.match(text)
         if m:
@@ -4042,8 +4044,9 @@ def _with_raw_bytes(plain, elf):
         base, offset, size = sections[section]
         first = data[offset + at - base]
         if mnemonic == "<unknown>":
-            ends = [b for b in starts[section] if b > at] + [base + size]
-            length = min(ends) - at
+            after = bisect.bisect_right(starts[section], at)
+            length = min([*starts[section][after:after + 1],
+                          base + size]) - at
         else:
             length = 2 if (first & 15) >= 8 else 3
         raw = data[offset + at - base:offset + at - base + length]
@@ -4103,25 +4106,27 @@ def _s3_disasm_lines(disassembly):
     `data` is the set of data symbols' names."""
     def parse(data):
         lines = []
-        section, symbol, root = None, None, False
+        symbol, root = None, False
+        read = False                    # whether the section is the kernel's
         for text in disassembly.splitlines():
+            # Nearly every line is an instruction, and none of those is a
+            # symbol's or a section's line.
+            m = _S3_DISASM_INSN.match(text)
+            if m:
+                if read:
+                    at, raw, mnemonic, operands = m.groups()
+                    lines.append((int(at, 16), bytes.fromhex(raw), mnemonic,
+                                  operands, symbol, text.strip(), root))
+                    root = False
+                continue
             m = _DISASM_SECTION.match(text)
             if m:
                 section, symbol = m.group(1), None
+                read = not section.startswith(".payload")
                 continue
-            if section is None or section.startswith(".payload"):
-                continue
-            m = _DISASM_SYMBOL.match(text)
+            m = _DISASM_SYMBOL.match(text) if read else None
             if m:
                 symbol, root = m.group(1), m.group(1) not in data
-                continue
-            m = _S3_DISASM_INSN.match(text)
-            if not m:
-                continue
-            raw = bytes(int(b, 16) for b in m.group(2).split())
-            lines.append((int(m.group(1), 16), raw, m.group(3), m.group(4),
-                          symbol, text.strip(), root))
-            root = False
         return lines
     return parse
 
@@ -4131,12 +4136,13 @@ def _s3_kernel_fp_findings(disassembly, esp32s3, symbols, refusal=None,
     """Each line of an S3 kernel image's code that executes an FP or PIE
     instruction outside `S3_FP_ALLOWED_SYMBOLS`, that cannot be decoded, or
     that the check cannot place, as (symbol, finding, line). `disassembly` is
-    the image's by the disassembler's generic Xtensa table and `esp32s3` by
-    its table for this core; `symbols` is `_elf32_code_symbols`' answer.
-    `refusal(mnemonic, operands)` says what an instruction is refused for
-    (`_s3_kernel_refusal` unless it is given), and `lenient` leaves out the
-    findings about what the check cannot read or place, for an image that is
-    held only to what `refusal` names.
+    the image's by the disassembler's generic Xtensa table, and `esp32s3()`
+    answers the one by its table for this core, which is asked for only when
+    the generic table leaves an instruction of the code undecoded; `symbols`
+    is `_elf32_code_symbols`' answer. `refusal(mnemonic, operands)` says what
+    an instruction is refused for (`_s3_kernel_refusal` unless it is given),
+    and `lenient` leaves out the findings about what the check cannot read or
+    place, for an image that is held only to what `refusal` names.
 
     The generic table is the one read, because the core's table lacks
     special registers the kernel uses (CCOUNT, MISC0..MISC3): it prints
@@ -4176,7 +4182,7 @@ def _s3_kernel_fp_findings(disassembly, esp32s3, symbols, refusal=None,
     functions, allowed, objects, data = symbols
     refusal = refusal or _s3_kernel_refusal
     lines = _s3_disasm_lines(disassembly)(data)
-    core = {ln[0]: ln for ln in _s3_disasm_lines(esp32s3)(data)}
+    core = None
 
     def within(ranges, at, raw):
         i = bisect.bisect_right(ranges, (at, float("inf"))) - 1
@@ -4226,6 +4232,9 @@ def _s3_kernel_fp_findings(disassembly, esp32s3, symbols, refusal=None,
         # data in a text section, under a label of its own.
         if code[i] and (sized[i] or not overlaps(at, raw)):
             if mnemonic == "<unknown>":
+                if core is None:
+                    core = {ln[0]: ln
+                            for ln in _s3_disasm_lines(esp32s3())(data)}
                 again = core.get(at)
                 if again is None or again[2] == "<unknown>":
                     if not lenient:
@@ -4312,7 +4321,7 @@ def _check_s3_kernel_fp_free(elf, clang, name):
     what = "the S3 kernel's FP-free check"
     bad = list(_s3_kernel_fp_findings(
         _disassemble(elf, clang, what, raw=True),
-        _disassemble(elf, clang, what, raw=True, mcpu="esp32s3"),
+        lambda: _disassemble(elf, clang, what, raw=True, mcpu="esp32s3"),
         _elf32_code_symbols(elf)))
     allowed = ", ".join(S3_FP_ALLOWED_SYMBOLS)
     if bad:
@@ -4331,7 +4340,7 @@ def _check_xtensa_process_isa(elf, clang, name, esp32):
     functions, _allowed, held, objects = _elf32_code_symbols(elf)
     bad = list(_s3_kernel_fp_findings(
         _disassemble(elf, clang, what, raw=True),
-        _disassemble(elf, clang, what, raw=True, mcpu="esp32s3"),
+        lambda: _disassemble(elf, clang, what, raw=True, mcpu="esp32s3"),
         (functions, [], held, objects),
         refusal=_xtensa_process_refusal(esp32), lenient=True))
     if bad:
