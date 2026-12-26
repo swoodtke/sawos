@@ -39,12 +39,29 @@ func make_release(dir: String) {
     put("{dir}/aarch64/fp_mode.c", "mode\n")
 }
 
+/// The SHA-256 of the file at `path`.
+func digest(path: String) -> String {
+    let argv: Vector<String> = ["shasum", "-a", "256", path]
+    (try! tool_stdout(&argv)).substring(0, 64)
+}
+
+/// The patch that changes the fourth line.
+func patch_four() -> String {
+    "--- a/addtf3.c\n+++ b/addtf3.c\n@@ -2,5 +2,5 @@\n two\n three\n-four\n+FOUR\n five\n six\n"
+}
+
+/// The package's pin, with the digest of the patch as it stands and `touches`
+/// as the files the patch changes.
+func write_pin(dir: String, touches: String) {
+    put("{dir}/VENDOR.toml", "[release]\nname = \"fake\"\ntag = \"v1\"\nfiles = [\"LICENSE.TXT\", \"addtf3.c\", \"aarch64/fp_mode.c\"]\n\n[[patch]]\npath = \"patches/0001.patch\"\nsha256 = \"{digest("{dir}/patches/0001.patch")}\"\nreason = \"changes the fourth line\"\ntouches = [{touches}]\n")
+}
+
 /// A package at `dir` that takes the three files of the release and patches
 /// the first.
 func make_package(dir: String) {
     ran(["rm", "-rf", dir])
-    put("{dir}/VENDOR.toml", "[release]\nname = \"fake\"\ntag = \"v1\"\nfiles = [\"LICENSE.TXT\", \"addtf3.c\", \"aarch64/fp_mode.c\"]\n\n[[patch]]\npath = \"patches/0001.patch\"\nreason = \"changes the fourth line\"\n")
-    put("{dir}/patches/0001.patch", "--- a/addtf3.c\n+++ b/addtf3.c\n@@ -2,5 +2,5 @@\n two\n three\n-four\n+FOUR\n five\n six\n")
+    put("{dir}/patches/0001.patch", patch_four())
+    write_pin(dir, "\"addtf3.c\"")
 }
 
 func main() {
@@ -117,14 +134,30 @@ func main() {
     check(unnamed.contains("patches/0002.patch is no patch VENDOR.toml names"), "a patch not listed: {unnamed}")
     ran(["rm", "{package}/patches/0002.patch"])
     put("{package}/patches/0001.patch", "--- a/addtf3.c\n+++ b/addtf3.c\n@@ -2,5 +2,5 @@\n two\n three\n-FOUR\n+four\n five\n six\n")
+    let digested = said(check_crt(package))
+    check(digested.contains("patches/0001.patch is not the patch VENDOR.toml pins"), "an edited patch: {digested}")
+    write_pin(package, "\"addtf3.c\"")
     let context = said(check_crt(package))
     check(context.contains("patches/0001.patch") && context.contains("does not apply"), "a patch that does not apply: {context}")
     let again = said(import_crt(release, package))
     check(again.contains("patches/0001.patch") && again.contains("does not apply"), "the import refuses it too: {again}")
 
     // The files VENDOR.toml lists are the files the digests are for.
-    put("{package}/patches/0001.patch", "--- a/addtf3.c\n+++ b/addtf3.c\n@@ -2,5 +2,5 @@\n two\n three\n-four\n+FOUR\n five\n six\n")
+    put("{package}/patches/0001.patch", patch_four())
+    write_pin(package, "\"addtf3.c\"")
     check(said(import_crt(release, package)).is_empty(), "the patch restored imports again")
+
+    // A patch is held to the files its `touches` lists, both ways.
+    put("{package}/patches/0001.patch", "{patch_four()}--- a/aarch64/fp_mode.c\n+++ b/aarch64/fp_mode.c\n@@ -1 +1 @@\n-mode\n+MODE\n")
+    write_pin(package, "\"addtf3.c\"")
+    let more = said(check_crt(package))
+    check(more.contains("patches/0001.patch changes aarch64/fp_mode.c") && more.contains("touches does not list"), "a patch that changes another file: {more}")
+    write_pin(package, "\"addtf3.c\", \"aarch64/fp_mode.c\"")
+    put("{package}/patches/0001.patch", patch_four())
+    write_pin(package, "\"addtf3.c\", \"aarch64/fp_mode.c\"")
+    let less = said(check_crt(package))
+    check(less.contains("touches lists aarch64/fp_mode.c") && less.contains("does not change"), "a file the patch does not change: {less}")
+    write_pin(package, "\"addtf3.c\"")
     let manifest = try! read_text("{package}/VENDOR.toml")
     put("{package}/VENDOR.toml", manifest.replace("\"aarch64/fp_mode.c\"", "\"aarch64/fp_mode.c\", \"other.c\""))
     let listed = said(check_crt(package))
@@ -132,7 +165,7 @@ func main() {
     put("{package}/VENDOR.toml", manifest)
 
     // A pin that is not a pin.
-    put("{package}/VENDOR.toml", "[release]\ntag = \"v1\"\nfiles = [\"addtf3.c\"]\n\n[[patch]]\npath = \"patches/0001.patch\"\n")
+    put("{package}/VENDOR.toml", "[release]\ntag = \"v1\"\nfiles = [\"addtf3.c\"]\n\n[[patch]]\npath = \"patches/0001.patch\"\nsha256 = \"x\"\n")
     let reasonless = said(check_crt(package))
     check(reasonless.contains("states no reason"), "a patch with no reason: {reasonless}")
     put("{package}/VENDOR.toml", "[other]\n")

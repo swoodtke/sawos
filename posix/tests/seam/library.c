@@ -5,12 +5,16 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fnmatch.h>
+#include <iconv.h>
+#include <langinfo.h>
 #include <locale.h>
 #include <math.h>
+#include <nl_types.h>
 #include <regex.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <wchar.h>
 #include "seam.h"
 
 /* A back-reference names a group that has ended. One inside its own group is
@@ -89,4 +93,59 @@ void library_numbers(void)
 	CHECK(d == 0x1p-1060 && errno == ERANGE, "%a: %s", d, strerror(errno));
 	d = acosh(low);
 	CHECK(isnan(d), "acosh(%g) is %g", low, d);
+}
+
+/* Text the library decodes and measures by tables of its own. The last
+ * characters of the tag and variation-selector ranges have no width, the
+ * categories a locale's mask leaves out are the C locale's, and the four-byte
+ * codes of GB18030 are the characters they number, whichever plane. */
+void library_text(void)
+{
+	static const struct {
+		unsigned char gb[4];
+		const char *utf8;
+	} codes[] = {
+		{ { 0x90, 0x30, 0x81, 0x30 }, "\xf0\x90\x80\x80" },
+		{ { 0xe3, 0x32, 0x9a, 0x35 }, "\xf4\x8f\xbf\xbf" },
+	};
+	const char *codeset;
+	iconv_t cd;
+	locale_t loc;
+	size_t i;
+
+	CHECK(wcwidth(0xe0001) == 0 && wcwidth(0xe007f) == 0 && wcwidth(0xe0080) == 1, "%d, %d, %d", wcwidth(0xe0001),
+	      wcwidth(0xe007f), wcwidth(0xe0080));
+	CHECK(wcwidth(0xe0100) == 0 && wcwidth(0xe01ef) == 0 && wcwidth(0xe01f0) == 1, "%d, %d, %d", wcwidth(0xe0100),
+	      wcwidth(0xe01ef), wcwidth(0xe01f0));
+
+	loc = newlocale(LC_COLLATE_MASK, "C", 0);
+	NEED(loc, "%s", strerror(errno));
+	codeset = nl_langinfo_l(CODESET, loc);
+	CHECK(strcmp(codeset, "UTF-8"), "a category outside the mask has the codeset %s", codeset);
+	freelocale(loc);
+
+	cd = iconv_open("UTF-8", "GB18030");
+	NEED(cd != (iconv_t)-1, "%s", strerror(errno));
+	for (i = 0; i < sizeof codes / sizeof codes[0]; i++) {
+		char in[4], out[8], *ip = in, *op = out;
+		size_t il = 4, ol = sizeof out, r;
+
+		memcpy(in, codes[i].gb, 4);
+		r = iconv(cd, &ip, &il, &op, &ol);
+		CHECK(r != (size_t)-1 && il == 0 && ol == sizeof out - 4 && !memcmp(out, codes[i].utf8, 4),
+		      "row %zu: %zd, %zu left, %02x %02x %02x %02x", i, (ssize_t)r, il, (unsigned char)out[0],
+		      (unsigned char)out[1], (unsigned char)out[2], (unsigned char)out[3]);
+	}
+	iconv_close(cd);
+}
+
+/* The descriptor `catopen` gives for a catalog it did not find is not one to
+ * read through: `catgets` of it answers the text it was given. */
+void library_catgets(void)
+{
+	char *s;
+
+	errno = 0;
+	s = catgets((nl_catd)-1, 1, 1, "given");
+	CHECK(s && !strcmp(s, "given") && errno == EBADF, "%s, %s", s ? s : "null", strerror(errno));
 }

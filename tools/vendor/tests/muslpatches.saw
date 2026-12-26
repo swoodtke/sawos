@@ -57,6 +57,8 @@ func make_release(dir: String) {
     put("{dir}/src/regex/impl.h", "h1\nh2\nh3\n")
     put("{dir}/src/regex/read.c", "#include \"impl.h\"\n")
     put("{dir}/src/string/strlen.c", "int strlen_;\n")
+    put("{dir}/include/pub.h", "p1\np2\np3\n")
+    put("{dir}/src/inc/pub.h", "#include \"../../include/pub.h\"\n")
 }
 
 /// The first patch, as `git format-patch` writes the commit `c0`.
@@ -69,17 +71,30 @@ func patch_both() -> String {
     "--- a/src/regex/exec.c\n+++ b/src/regex/exec.c\n@@ -1,4 +1,4 @@\n one\n TWO\n-three\n+THREE\n four\n--- a/src/regex/impl.h\n+++ b/src/regex/impl.h\n@@ -1,3 +1,3 @@\n h1\n-h2\n+H2\n h3\n"
 }
 
+/// The third patch, which makes a header the release has not.
+func patch_new() -> String {
+    "--- /dev/null\n+++ b/src/regex/gen.h\n@@ -0,0 +1 @@\n+g1\n"
+}
+
+/// The fourth patch, which changes a header of the directory every source reads
+/// through the manifest's `include-dirs`.
+func patch_pub() -> String {
+    "--- a/include/pub.h\n+++ b/include/pub.h\n@@ -1,3 +1,3 @@\n p1\n-p2\n+P2\n p3\n"
+}
+
 /// The package's pin, with the digests of the patches as they stand.
 func write_pin(dir: String) {
-    put("{dir}/VENDOR.toml", "[release]\nversion = \"9.9.9\"\n\n[[patch]]\npath = \"patches/a.patch\"\nsha256 = \"{digest("{dir}/patches/a.patch")}\"\nsource = \"git/commit/?id=c0\"\nmerged = true\nreason = \"the second line\"\ntouches = [\"src/regex/exec.c\"]\n\n[[patch]]\npath = \"patches/b.patch\"\nsha256 = \"{digest("{dir}/patches/b.patch")}\"\nsource = \"a list\"\nmerged = false\nreason = \"the third\"\ntouches = [\"src/regex/exec.c\", \"src/regex/impl.h\"]\nbeside = [\"src/regex/read.c\"]\n")
+    put("{dir}/VENDOR.toml", "[release]\nversion = \"9.9.9\"\n\n[[patch]]\npath = \"patches/a.patch\"\nsha256 = \"{digest("{dir}/patches/a.patch")}\"\nsource = \"git/commit/?id=c0\"\nmerged = true\nreason = \"the second line\"\ntouches = [\"src/regex/exec.c\"]\n\n[[patch]]\npath = \"patches/b.patch\"\nsha256 = \"{digest("{dir}/patches/b.patch")}\"\nsource = \"a list\"\nmerged = false\nreason = \"the third\"\ntouches = [\"src/regex/exec.c\", \"src/regex/impl.h\"]\nbeside = [\"src/regex/read.c\"]\n\n[[patch]]\npath = \"patches/n.patch\"\nsha256 = \"{digest("{dir}/patches/n.patch")}\"\nsource = \"a list\"\nmerged = false\nreason = \"a header\"\ntouches = [\"src/regex/gen.h\"]\ncreates = [\"src/regex/gen.h\"]\n\n[[patch]]\npath = \"patches/p.patch\"\nsha256 = \"{digest("{dir}/patches/p.patch")}\"\nsource = \"a list\"\nmerged = false\nreason = \"a header read by every source\"\ntouches = [\"include/pub.h\"]\n")
 }
 
 func make_package(dir: String) {
     ran(["rm", "-rf", dir])
     put("{dir}/patches/a.patch", patch_exec())
     put("{dir}/patches/b.patch", patch_both())
+    put("{dir}/patches/n.patch", patch_new())
+    put("{dir}/patches/p.patch", patch_pub())
     write_pin(dir)
-    put("{dir}/Saw.toml", "c-sources = [\n    \"sos/clone.c\",\n    # vendor: begin\n    # vendor: end\n]\n")
+    put("{dir}/Saw.toml", "c-sources = [\n    \"sos/clone.c\",\n    # vendor: begin\n    # vendor: end\n]\n\n[native.aarch64-unknown-none-elf]\ninclude-dirs = [\"patched/include\", \"upstream/include\", \"patched/src/regex\", \"upstream/src/regex\"]\n")
 }
 
 /// Holds that `text`, what a command said, holds each of `words`.
@@ -117,8 +132,9 @@ func test_import(release: String, package: String) {
     let imported = vendor("import", [release, package])
     check(imported.is_empty(), "the import: {imported}")
     let patched = (try! files_under("{package}/patched")).join(" ")
-    check(patched.equals("src/regex/exec.c src/regex/impl.h src/regex/read.c"),
+    check(patched.equals("include/pub.h src/regex/exec.c src/regex/gen.h src/regex/impl.h src/regex/read.c"),
           "only the files a patch changes and the one beside them: {patched}")
+    check((try! read_text("{package}/patched/src/regex/gen.h")).equals("g1\n"), "a file a patch makes is there")
     check((try! read_text("{package}/patched/src/regex/read.c")).equals("#include \"impl.h\"\n"), "which is the release's")
     check((try! read_text("{package}/patched/src/regex/exec.c")).equals("one\nTWO\nTHREE\nfour\n"), "both patches, in order")
     check((try! read_text("{package}/upstream/src/regex/exec.c")).equals("one\ntwo\nthree\nfour\n"), "upstream keeps the release's file")
@@ -186,7 +202,63 @@ func test_touches(package: String) {
                  ["beside lists src/regex/none.c", "the package does not take"])
     refused_edit(package, pin, beside, "beside = [\"src/regex/exec.c\"]",
                  ["beside lists src/regex/exec.c", "which a patch changes"])
-    refused_edit(package, pin, beside, "", ["patched/src/regex/read.c", "is no file the patches make"])
+    refused_edit(package, pin, beside, "", ["src/regex/read.c includes src/regex/impl.h", "patches/b.patch changes", "its unread"])
+}
+
+/// Holds that the check passes while `old` is `new` in the file at `path`.
+func accepted_edit(dir: String, path: String, old: String, new: String, what: String) {
+    let text = try! read_text("{dir}/{path}")
+    check(text.contains(old), "{path} has {old}")
+    put("{dir}/{path}", text.replace(old, new))
+    let said = vendor("check", [dir])
+    put("{dir}/{path}", text)
+    check(said.is_empty(), "{what}: {said}")
+}
+
+/// A header every source reads through `include-dirs` is read as the patch
+/// makes it only where `patched/` has its directory ahead of the release's, or
+/// the patch says that the sources need not read it; one a wrapper in another
+/// directory includes by a path is read as the release has it whatever the
+/// order.
+func test_search(package: String) {
+    let manifest = "Saw.toml"
+    let both = "include-dirs = [\"patched/include\", \"upstream/include\", \"patched/src/regex\", \"upstream/src/regex\"]"
+    let ahead: Vector<String> = ["include/pub.h", "put patched/include ahead of upstream/include"]
+    refused_edit(package, manifest, both,
+                 "include-dirs = [\"upstream/include\", \"patched/include\", \"patched/src/regex\", \"upstream/src/regex\"]", ahead.copy())
+    refused_edit(package, manifest, both,
+                 "include-dirs = [\"upstream/include\", \"patched/src/regex\", \"upstream/src/regex\"]", move ahead)
+    refused_edit(package, manifest, both,
+                 "include-dirs = [\"patched/include\", \"upstream/include\", \"upstream/src/regex\"]",
+                 ["src/regex/impl.h", "put patched/src/regex ahead of upstream/src/regex"])
+    refused_edit(package, manifest, both,
+                 "include-dirs = [\"patched/include\", \"upstream/src/inc\", \"upstream/include\", \"patched/src/regex\", \"upstream/src/regex\"]",
+                 ["src/inc/pub.h includes include/pub.h", "by a path", "whatever the order"])
+    // Said to need no reading, the header passes with no directory of
+    // `patched/` at all, and with the wrapper before it.
+    let pin = "VENDOR.toml"
+    let touched = "touches = [\"include/pub.h\"]\n"
+    let unread = "touches = [\"include/pub.h\"]\nunread = [\"include/pub.h\"]\nunread_reason = \"no source needs it\"\n"
+    let at = try! read_text("{package}/{manifest}")
+    put("{package}/{manifest}", at.replace(both, "include-dirs = [\"upstream/src/inc\", \"upstream/include\", \"patched/src/regex\", \"upstream/src/regex\"]"))
+    accepted_edit(package, pin, touched, unread, "unread include/pub.h")
+    put("{package}/{manifest}", at)
+}
+
+/// A header the sources beside it need not read is named `unread`, with a
+/// reason, and one a patch makes is named `creates`.
+func test_readers(package: String) {
+    let pin = "VENDOR.toml"
+    let beside = "beside = [\"src/regex/read.c\"]"
+    let unread = "unread = [\"src/regex/impl.h\"]\nunread_reason = \"no reader needs it\"\n"
+    refused_edit(package, pin, beside, unread, ["patched/src/regex/read.c", "is no file the patches make"])
+    refused_edit(package, pin, beside, "unread = [\"src/regex/impl.h\"]\n", ["patches/b.patch", "states no unread_reason"])
+    refused_edit(package, pin, beside, "unread = [\"src/regex/comp.c\"]\nunread_reason = \"x\"\n",
+                 ["unread lists src/regex/comp.c", "does not change"])
+    let created = "creates = [\"src/regex/gen.h\"]\n"
+    refused_edit(package, pin, created, "", ["touches lists src/regex/gen.h", "the package does not take"])
+    refused_edit(package, pin, created, "creates = [\"src/regex/exec.c\"]\n",
+                 ["creates lists src/regex/exec.c", "does not change"])
 }
 
 func test_pin(release: String, package: String) {
@@ -194,12 +266,14 @@ func test_pin(release: String, package: String) {
     refused_edit(package, "VENDOR.toml", "reason = \"the third\"\n", "", ["patches/b.patch", "states no reason"])
     test_merged(package)
     test_touches(package)
+    test_readers(package)
+    test_search(package)
     // A pin with no patch, and a `patched/` that is still there.
     let pin = try! read_text("{package}/VENDOR.toml")
     put("{package}/VENDOR.toml", "[release]\nversion = \"9.9.9\"\n")
     says(vendor("check", [package]), ["patches/a.patch", "is no patch VENDOR.toml names"], "patches/ with no patch pinned")
     ran(["rm", "-rf", "{package}/patches"])
-    says(vendor("check", [package]), ["patched/src/regex/exec.c", "is no file the patches make"], "patched/ with no patch")
+    says(vendor("check", [package]), ["patched/include/pub.h", "is no file the patches make"], "patched/ with no patch")
     check(vendor("import", [release, package]).is_empty(), "the import with no patch")
     let none = vendor("check", [package])
     check(none.is_empty(), "takes patched/ away: {none}")
@@ -207,6 +281,8 @@ func test_pin(release: String, package: String) {
     put("{package}/VENDOR.toml", pin)
     put("{package}/patches/a.patch", patch_exec().replace(" one\n", " ONE\n"))
     put("{package}/patches/b.patch", patch_both())
+    put("{package}/patches/n.patch", patch_new())
+    put("{package}/patches/p.patch", patch_pub())
     write_pin(package)
     says(vendor("import", [release, package]), ["patches/a.patch", "does not apply"], "another context")
     check((try! read_text("{package}/upstream/src/regex/exec.c")).contains("two"), "and upstream/ is still there")

@@ -315,7 +315,9 @@ posix/             # the POSIX userspace's C and its backend, arm64 only:
                    # prints what the program writes to fds 1 and 2;
                    # depth/, a program at another depth in the tree, for the
                    # link's paths; split-check/, the fixture trees of
-                   # `posix_split`'s red cases; suite/, the small suite
+                   # `posix_split`'s red cases; regcomp-alloc/, the host
+                   # program that fails each allocation of musl's regcomp in
+                   # turn (`_check_regcomp_alloc`); suite/, the small suite
                    # the single-boot runner's own case runs, with its list and
                    # `expected.toml`; and seam/, the seam suite: C programs
                    # against the POSIX API alone that hold the C library where
@@ -589,9 +591,11 @@ edited upstream file, patch or patched file, a patch the pin does not name, a
 patched file no patch makes, or a source gone from the lists must be refused by
 name.
 `_check_vendored_compilerrt` does the same
-for compiler-rt (`vendor compilerrt check`: upstream/ to its digests, builtins/
-to what the patches make, with an edited upstream file, an edited patched file
-and a patch whose context is not the file's each refused by name),
+for compiler-rt (`vendor compilerrt check`: upstream/ to its digests, each patch
+to its digest and the files it changes, builtins/ to what the patches make, with
+an edited upstream file, an edited patched file, an edited patch, a patch whose
+context is not the file's, one that changes a file its `touches` does not list
+and a `touches` that lists a file it does not change each refused by name),
 `_check_vendored_toybox` for toybox (`vendor toybox check`: upstream/ to its
 digests, the patch to its digest and the files it changes, patched/ to what the
 patch makes and generated/ to what toybox's scripts make on the host, with an
@@ -643,6 +647,13 @@ its `_Static_assert`s holding every struct's size and every field's offset and
 width; `layouts_mutant` is the same check on a copy with one field of
 `LinuxStat` moved, which must stop at the assertion that names it. Both run
 with the hosted tests, and `--mutant layouts,layouts_mutant` runs them alone.
+`_check_regcomp_alloc` compiles musl's `regcomp.c` and `tre-mem.c` on the host
+against musl's headers with the allocator renamed to `oom.c`'s, which fails one
+numbered call, and runs `regcomp` over a set of patterns once for each of their
+allocations failing: each compile must say `REG_ESPACE` or succeed.
+`regcomp_alloc_mutant` is the same on the release's own `regcomp.c`, which must
+end the program by a signal; `--mutant regcomp_alloc,regcomp_alloc_mutant` runs
+them alone. (The host's `clang` is the one `sawc tools` names.)
 Per profile it writes
 a profile description (JSON) and calls `sosimage native`, then `sosimage board`
 on the profile's `hal/<profile>/board.toml`,

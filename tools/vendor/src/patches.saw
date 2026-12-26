@@ -11,12 +11,26 @@
 //! A source finds a header it includes in quotes beside itself first, so a
 //! header in `patched/` is read by the sources there and by no other of its
 //! directory. A patch that changes a header names in `beside` the files that
-//! must read it: `patched/` has those too, as the release has them.
+//! must read it: `patched/` has those too, as the release has them. One whose
+//! header the other sources of its directory need not read says so, in
+//! `unread` with its `unread_reason`, and the check refuses a header that a
+//! source beside it includes and the patch names neither way. A file a patch
+//! makes, which the release has not, is in `creates` and in `touches`.
+//!
+//! A header is also found through the manifest's `include-dirs`, which name
+//! directories of `upstream/` and read by every source. A header a patch
+//! changes, in a directory `include-dirs` names under `upstream/`, is read as
+//! the patch makes it only where `patched/` has the directory ahead of each
+//! `upstream/` directory that holds a file of that name; else the patch says
+//! in `unread` that the others need not read it. A header that another
+//! directory's file of the same name includes by a path (musl's own wrappers
+//! of its public headers) is read as the release has it whatever the order,
+//! unless the wrapper is patched too.
 
-import toml.{TomlTable}
+import toml.{TomlDoc, TomlTable}
 import vendor.failure.{VendorError}
 import vendor.musl.{contains}
-import vendor.tool.{copy_file, files_under, is_directory, read_text, sha256_of, tool_stdout}
+import vendor.tool.{copy_file, files_under, is_directory, read_file, read_text, sha256_of, tool_stdout}
 
 /// The strings of the array `key` of `table`, in order.
 public func strings(table: &TomlTable, key: String, file: String) -> Result<Vector<String>, VendorError> {
@@ -43,6 +57,7 @@ public struct Patch {
     path: String
     sha: String
     touches: Vector<String>
+    unread: Vector<String>
     source: String
     merged: Bool
 }
@@ -55,6 +70,7 @@ extension Patch: NoCopy {}
 public struct Patches {
     list: Vector<Patch>
     touches: Vector<String>
+    creates: Vector<String>
     files: Vector<String>
 }
 
@@ -76,6 +92,7 @@ public func read_patches(root: &TomlTable, file: String, sourced: Bool) -> Resul
     var out = Vector<Patch>()
     var all_touched = Vector<String>()
     var all_beside = Vector<String>()
+    var all_created = Vector<String>()
     if let list = root.array("patch") {
         var i = 0
         while i < list.len() {
@@ -105,7 +122,28 @@ public func read_patches(root: &TomlTable, file: String, sourced: Bool) -> Resul
                     let beside = try strings(&entry, "beside", file)
                     add_new(&var all_beside, &beside)
                 }
-                try! out.push(Patch(path: path, sha: sha, touches: move touches, source: source, merged: merged))
+                var unread = Vector<String>()
+                if entry.contains("unread") {
+                    unread = try strings(&entry, "unread", file)
+                    let _ = try entry.string("unread_reason") catch {
+                        return VendorError(message: "{file}: patch {i} ({path}) lists unread files and states no unread_reason: {error}")
+                    }
+                    for name in unread {
+                        if not contains(&touches, name) {
+                            return VendorError(message: "{file}: patch {i} ({path}): unread lists {name}, which the patch does not change")
+                        }
+                    }
+                }
+                if entry.contains("creates") {
+                    let created = try strings(&entry, "creates", file)
+                    for name in created {
+                        if not contains(&touches, name) {
+                            return VendorError(message: "{file}: patch {i} ({path}): creates lists {name}, which the patch does not change")
+                        }
+                    }
+                    add_new(&var all_created, &created)
+                }
+                try! out.push(Patch(path: path, sha: sha, touches: move touches, unread: move unread, source: source, merged: merged))
             } else {
                 return VendorError(message: "{file}: `patch` is an array of tables: write each as [[patch]]")
             }
@@ -119,7 +157,7 @@ public func read_patches(root: &TomlTable, file: String, sourced: Bool) -> Resul
     }
     var files = all_touched.copy()
     add_new(&var files, &all_beside)
-    return Patches(list: move out, touches: move all_touched, files: move files)
+    return Patches(list: move out, touches: move all_touched, creates: move all_created, files: move files)
 }
 
 /// The paths of the patches of the package at `package`.
@@ -209,13 +247,33 @@ public func check_patches(package: String, patches: &Patches) -> Result<Void, Ve
 /// own `touches` lists.
 public func make_patched(source: String, names: &Vector<String>, package: String, patches: &Patches, into: String) -> Result<Void, VendorError> {
     for name in patches.files {
+        if contains(&patches.creates, name) {
+            continue
+        }
         if not contains(&names, name) {
             let key = if contains(&patches.touches, name) { "touches" } else { "beside" }
             return VendorError(message: "VENDOR.toml's {key} lists {name}, which the package does not take")
         }
     }
+    try check_readers(source, &names, &patches)
+    try check_search(source, &names, package, &patches)
     try ensure_empty(into)
-    try copy_files(&patches.files, source, into)
+    var existing = Vector<String>()
+    for name in patches.files {
+        if not contains(&patches.creates, name) {
+            try! existing.push(name)
+        }
+    }
+    try copy_files(&existing, source, into)
+    try apply_patches(package, &patches, into)
+    return
+}
+
+/// Applies each patch of `patches`, whose files are in the package at
+/// `package`, to the tree `into` in order with no fuzz, refused by its name
+/// when a hunk does not fit, when its change is there already (`-N`), or when
+/// the files it changes are not the ones its `touches` lists.
+public func apply_patches(package: String, patches: &Patches, into: String) -> Result<Void, VendorError> {
     var before = try tree_of(into)
     let here = try absolute(package)
     for patch in patches.list {
@@ -228,6 +286,156 @@ public func make_patched(source: String, names: &Vector<String>, package: String
         let touched = differing(&before, &after)
         try check_touches("{package}/{patch.path}", &patch.touches, &touched)
         before = move after
+    }
+    return
+}
+
+/// Holds each header a patch changes to its readers: a source of the release
+/// beside the header that includes it in quotes reads the release's header
+/// unless `patched/` has the source too, so the patch must name it, in
+/// `beside` or by a patch of its own, or say in `unread` that the sources
+/// need not read the change. `names` are the files the package takes, from
+/// `source`.
+func check_readers(source: String, names: &Vector<String>, patches: &Patches) -> Result<Void, VendorError> {
+    for patch in patches.list {
+        for header in patch.touches {
+            if not header.ends_with(".h") || contains(&patch.unread, header) || contains(&patches.creates, header) {
+                continue
+            }
+            let slash = header.last_index_of(47) ?? -1
+            let dir = header.substring(0, slash + 1)
+            let needle = "#include \"{header.substring(slash + 1, header.len())}\""
+            for name in names {
+                if not name.starts_with(dir) || name.substring(dir.len(), name.len()).contains("/") {
+                    continue
+                }
+                if not (name.ends_with(".c") || name.ends_with(".h")) || contains(&patches.files, name) {
+                    continue
+                }
+                let text = try read_text("{source}/{name}")
+                if text.contains(needle) {
+                    return VendorError(message: "{name} includes {header}, which {patch.path} changes, and reads the release's: name {name} in the patch's beside, or {header} in its unread with the reason")
+                }
+            }
+        }
+    }
+    return
+}
+
+/// Whether the file at `path` can be read.
+func has_file(path: String) -> Bool {
+    let _ = try read_file(path) catch {
+        return false
+    }
+    true
+}
+
+/// The `include-dirs` of the package's manifest, from the package's top, in
+/// order; none for a package with no manifest or none of its own.
+func include_dirs(package: String) -> Result<Vector<String>, VendorError> {
+    let path = "{package}/Saw.toml"
+    var out = Vector<String>()
+    if not has_file(path) {
+        return move out
+    }
+    let doc = try TomlDoc.parse(try read_text(path)) catch {
+        return VendorError(message: "{path}: {error}")
+    }
+    borrow let root = doc.root() {
+        if let native = root.table("native") {
+            if let target = native.table("aarch64-unknown-none-elf") {
+                if target.contains("include-dirs") {
+                    out = try strings(&target, "include-dirs", path)
+                }
+            }
+        }
+    }
+    return move out
+}
+
+/// `path` with its `..` and `.` parts folded, and `base`, a directory, put
+/// before it: the file an `#include "path"` in a file of `base` names.
+func resolved(base: String, path: String) -> String {
+    var parts = Vector<String>()
+    for part in try! "{base}/{path}".split("/") {
+        if part.equals("..") {
+            let _ = parts.pop()
+        } else if not part.is_empty() && not part.equals(".") {
+            try! parts.push(part)
+        }
+    }
+    return parts.join("/")
+}
+
+/// Whether `text`, the file `file` of the directory `dir`, includes in quotes
+/// the file `target` by a path.
+func includes_by_path(text: String, dir: String, target: String) -> Bool {
+    for line in text.lines() {
+        let at = line.index_of("#include \"") ?? -1
+        if at < 0 {
+            continue
+        }
+        let rest = line.substring(at + 10, line.len())
+        let end = rest.index_of("\"") ?? -1
+        if end > 0 && resolved(dir, rest.substring(0, end)).equals(target) {
+            return true
+        }
+    }
+    return false
+}
+
+/// Holds each header a patch changes to the manifest's `include-dirs`: where
+/// one names the header's directory under `upstream/`, `patched/`'s directory
+/// stands ahead of it and of every other `upstream/` directory it names that
+/// has a file of that name, or the patch says in `unread` that the sources
+/// need not read the change; and a file of another of those directories that
+/// includes the header by a path is patched too, or the same word is said.
+/// `names` are the files the package takes, from `source`.
+func check_search(source: String, names: &Vector<String>, package: String, patches: &Patches) -> Result<Void, VendorError> {
+    let dirs = try include_dirs(package)
+    for patch in patches.list {
+        for header in patch.touches {
+            if not header.ends_with(".h") || contains(&patch.unread, header) || contains(&patches.creates, header) {
+                continue
+            }
+            var i = 0
+            while i < dirs.len() {
+                let found = dirs.get(i) ?? ""
+                i = i + 1
+                if not found.starts_with("upstream/") {
+                    continue
+                }
+                let top = found.substring(9, found.len())
+                if not header.starts_with("{top}/") {
+                    continue
+                }
+                let name = header.substring(top.len() + 1, header.len())
+                let first = position(&dirs, "patched/{top}")
+                var j = 0
+                while j < dirs.len() {
+                    let other = dirs.get(j) ?? ""
+                    let at = j
+                    j = j + 1
+                    if not other.starts_with("upstream/") {
+                        continue
+                    }
+                    let there = other.substring(9, other.len())
+                    let file = "{there}/{name}"
+                    if not contains(&names, file) {
+                        continue
+                    }
+                    if not there.equals(top) && not contains(&patches.files, file) {
+                        let text = try read_text("{source}/{file}")
+                        if includes_by_path(text, there, header) {
+                            return VendorError(message: "{file} includes {header}, which {patch.path} changes, by a path, and reads the release's whatever the order of include-dirs: patch {file} too, or name {header} in the patch's unread with the reason")
+                        }
+                    }
+                    if first < 0 || at < first {
+                        return VendorError(message: "{header}, which {patch.path} changes, is found through include-dirs in upstream/{there}, and the sources of other directories read the release's: put patched/{top} ahead of upstream/{there} in include-dirs, or name {header} in the patch's unread with the reason")
+                    }
+                }
+            }
+        }
     }
     return
 }

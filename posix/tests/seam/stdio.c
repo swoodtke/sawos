@@ -337,6 +337,13 @@ void stdio_seek(void)
 	CHECK(fseek(f, 8190, SEEK_SET) == 0 && fread(in, 1, 5, f) == 5, "%s", strerror(errno));
 	CHECK(in[0] == out[8190] && !memcmp(in + 1, "XYZ", 3) && in[4] == out[8194], "%.5s", in);
 
+	/* A seek back from here by more than any offset holds is refused where
+	 * the stream has read ahead, and the stream stays where it was. */
+	at = ftell(f);
+	errno = 0;
+	CHECK(fseeko(f, LLONG_MIN, SEEK_CUR) == -1 && errno == EOVERFLOW && ftell(f) == at, "%s, at %ld, not %ld",
+	      strerror(errno), ftell(f), at);
+
 	/* A write past the end leaves zeros between. */
 	CHECK(fseek(f, 24000, SEEK_SET) == 0 && fputc('!', f) == '!', "%s", strerror(errno));
 	CHECK(fseek(f, 19998, SEEK_SET) == 0, "%s", strerror(errno));
@@ -576,6 +583,9 @@ void stdio_format(void)
 	errno = 0;
 	r = swprintf(wide, 8, L"%*d", width, 1);
 	CHECK(r == -1 && errno == EOVERFLOW, "swprintf is %d: %s", r, strerror(errno));
+	errno = 0;
+	r = swprintf(wide, 3, L"abcdef");
+	CHECK(r == -1 && errno == EOVERFLOW, "a truncated swprintf is %d: %s", r, strerror(errno));
 	errno = 0;
 	r = asprintf(&made, "%ls", none);
 	CHECK(r == -1 && errno == EILSEQ, "asprintf is %d: %s", r, strerror(errno));

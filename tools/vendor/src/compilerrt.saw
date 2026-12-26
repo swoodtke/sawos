@@ -15,7 +15,7 @@
 import toml.{TomlDoc}
 import vendor.failure.{VendorError}
 import vendor.musl.{contains}
-import vendor.patches.{check_named, strings}
+import vendor.patches.{Patches, apply_patches, check_patches, read_patches, strings}
 import vendor.pin.{digests_text, read_digests}
 import vendor.terms.{fitting_terms}
 import vendor.tool.{copy_file, files_under, read_file, read_text, sha256_of,
@@ -33,8 +33,9 @@ public struct CrtPin {
     tag: String
     /// The release's files the package takes, as paths from its top.
     files: Vector<String>
-    /// The patch files, from the package's top, in the order they apply.
-    patches: Vector<String>
+    /// The patches in the order they apply: each file from the package's top,
+    /// its digest and the files it changes.
+    patches: Patches
 }
 
 extension CrtPin: NoCopy {}
@@ -50,24 +51,7 @@ public func read_crt_pin(path: String) -> Result<CrtPin, VendorError> {
                 return VendorError(message: "{path}: {error}")
             }
             let files = try strings(&release, "files", path)
-            var patches = Vector<String>()
-            if let list = root.array("patch") {
-                var i = 0
-                while i < list.len() {
-                    if let entry = list.table(i) {
-                        let at = try entry.string("path") catch {
-                            return VendorError(message: "{path}: patch {i}: {error}")
-                        }
-                        let _ = try entry.string("reason") catch {
-                            return VendorError(message: "{path}: patch {i} ({at}) states no reason: {error}")
-                        }
-                        try! patches.push(at)
-                    } else {
-                        return VendorError(message: "{path}: `patch` is an array of tables: write each as [[patch]]")
-                    }
-                    i = i + 1
-                }
-            }
+            let patches = try read_patches(&root, path, false)
             return CrtPin(tag: tag, files: move files, patches: move patches)
         } else {
             return VendorError(message: "{path} has no [release]")
@@ -112,9 +96,10 @@ func is_file(path: String) -> Bool {
 /// tolerance beyond `patch`'s own line shift, which a refusal reports by the
 /// patch's name. A patch already applied is refused (`-N`), and `patch` never
 /// asks a question (`-t`), which would stop a run that has a terminal. A file
-/// of `patches/` that `pin` does not name is refused.
+/// of `patches/` that `pin` does not name is refused, a patch is held to its
+/// digest, and each changes the files its `touches` lists and no other.
 func make_builtins(package: String, pin: &CrtPin, into: String) -> Result<Void, VendorError> {
-    try check_named(package, &pin.patches)
+    try check_patches(package, &pin.patches)
     let names = try files_under("{package}/upstream")
     var i = 0
     while i < names.len() {
@@ -124,20 +109,7 @@ func make_builtins(package: String, pin: &CrtPin, into: String) -> Result<Void, 
             try copy_file("{package}/upstream/{name}", "{into}/{name}")
         }
     }
-    // `patch` runs in the tree it patches, so the patches are named by
-    // absolute paths.
-    let where_is: Vector<String> = ["sh", "-c", "cd \"$0\" && pwd", package]
-    let here = (try tool_stdout(&where_is)).trim()
-    i = 0
-    while i < pin.patches.len() {
-        let patch = pin.patches.get(i) ?? ""
-        i = i + 1
-        let argv: Vector<String> = ["patch", "-p1", "-F", "0", "-N", "-t", "--no-backup-if-mismatch", "-s", "-d", into,
-                                   "-i", "{here}/{patch}"]
-        let _ = try tool_stdout(&argv) catch {
-            return VendorError(message: "{patch} does not apply to the files it patches: {error.message}")
-        }
-    }
+    try apply_patches(package, &pin.patches, into)
     return
 }
 
@@ -170,7 +142,7 @@ public func import_crt(release: String, package: String) -> Result<Void, VendorE
         i = i + 1
     }
     try make_builtins(package, &pin, "{package}/builtins")
-    print("imported {names.len()} files of compiler-rt {pin.tag}, with {pin.patches.len()} patches")
+    print("imported {names.len()} files of compiler-rt {pin.tag}, with {pin.patches.list.len()} patches")
     return
 }
 
@@ -199,7 +171,7 @@ public func check_crt(package: String) -> Result<Void, VendorError> {
     let remove: Vector<String> = ["rm", "-rf", scratch]
     let _ = try tool_stdout(&remove)
     try result
-    print("compiler-rt {pin.tag}: {found.len()} files as pinned, {pin.patches.len()} patches, builtins/ as they make it")
+    print("compiler-rt {pin.tag}: {found.len()} files as pinned, {pin.patches.list.len()} patches, builtins/ as they make it")
     return
 }
 

@@ -5190,6 +5190,75 @@ def _check_layouts(blade_bin, mutant=None):
         shutil.rmtree(scratch, ignore_errors=True)
 
 
+REGCOMP_ALLOC_DIR = os.path.join(POSIX_DIR, "tests", "regcomp-alloc")
+
+# What the allocation test of `regcomp` runs against: the files of musl's
+# regex directory it compiles, and each place the file `regcomp.c` is taken
+# from, the patched file and (for the red case) the release's.
+REGCOMP_ALLOC_SOURCES = ("regcomp.c", "tre-mem.c")
+
+
+def _check_regcomp_alloc(mutant=False):
+    """Hold that `regcomp` meets every failed allocation as REG_ESPACE.
+
+    `posix/tests/regcomp-alloc` compiles musl's `regcomp.c` and `tre-mem.c` on
+    the host, against musl's own headers, with the allocator renamed to a
+    stand-in that fails one numbered call (`oom.c`), and runs a few hundred
+    patterns once for each of their allocations failing. The program ends 0
+    when each compile has said REG_ESPACE or succeeded, and by a signal when
+    one went on to read through the null pointer.
+
+    With `mutant`, the same on the release's own `regcomp.c`, which has no
+    check of its allocations, and which must end the program by a signal."""
+    base = os.path.join(REPO_ROOT, ".build", "regcomp-alloc")
+    os.makedirs(base, exist_ok=True)
+    scratch = tempfile.mkdtemp(prefix="regcomp-", dir=base)
+    try:
+        clang = _split_sawc_clang()
+        regex = os.path.join(MUSL_DIR, "upstream", "src", "regex")
+        patched = os.path.join(MUSL_DIR, "patched", "src", "regex")
+        compile_flags = [
+            "-std=c99", "-O1", "-fno-builtin", "-w", "-nostdinc",
+            "-D_XOPEN_SOURCE=700",
+            *(f"-I{os.path.join(MUSL_DIR, d)}" for d in (
+                "upstream/arch/aarch64", "upstream/arch/generic", "generated",
+                "upstream/src/include", "upstream/src/internal",
+                "upstream/include", "upstream/src/regex")),
+            "-Dmalloc=oom_malloc", "-Dcalloc=oom_calloc",
+            "-Drealloc=oom_realloc", "-Dfree=oom_free",
+            "-Dregcomp=musl_regcomp", "-Dregfree=musl_regfree",
+            "-Dregerror=musl_regerror"]
+        taken = {"regcomp.c": os.path.join(regex if mutant else patched,
+                                           "regcomp.c"),
+                 "tre-mem.c": os.path.join(regex, "tre-mem.c")}
+        objects = []
+        for name in (*REGCOMP_ALLOC_SOURCES, "regcomp_alloc.c"):
+            source = taken.get(name) or os.path.join(REGCOMP_ALLOC_DIR, name)
+            out = os.path.join(scratch, name[:-2] + ".o")
+            _run([clang, *compile_flags, "-c", source, "-o", out])
+            objects.append(out)
+        # The stand-in allocator is the host's own C, with the host's headers.
+        out = os.path.join(scratch, "oom.o")
+        _run([clang, "-O1", "-c", os.path.join(REGCOMP_ALLOC_DIR, "oom.c"),
+              "-o", out])
+        objects.append(out)
+        program = os.path.join(scratch, "regcomp_alloc")
+        _run([clang, "-o", program, *objects])
+        proc = _run_no_stdin([program], memory=HOSTED_TEST_MEMORY_BYTES,
+                             timeout=HOSTED_MUTANT_TIMEOUT_S)
+        said = (proc.stdout or "") + (proc.stderr or "")
+        if mutant:
+            if proc.returncode >= 0:
+                raise ToolError("regcomp of the release's file survived every "
+                                "failed allocation: the test does not show "
+                                f"the null pointer ({proc.returncode})\n{said}")
+        elif proc.returncode != 0:
+            raise ToolError("regcomp does not meet a failed allocation as "
+                            f"REG_ESPACE ({proc.returncode})\n{said}")
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
 POSIX_SPLIT_DIR = os.path.join(POSIX_DIR, "tests", "split-check")
 
 # What the split check reads of the backend: the Saw trees, and the glue and
@@ -7383,7 +7452,8 @@ def _check_vendored_musl(blade_bin):
     import would write them. Then a copy of the package with one slip must be
     refused, naming the file: a vendored header, a patch and a patched file
     edited, a patch the pin does not name, a patched file that no patch makes,
-    and a source gone from the lists. A check that passed one would hold
+    a source gone from the lists, and a header that a source beside it reads
+    which its patch does not name. A check that passed one would hold
     nothing.
     """
     import shutil
@@ -7403,6 +7473,13 @@ def _check_vendored_musl(blade_bin):
         return text + "/* edited */\n"
 
     listed = '    "upstream/src/regex/glob.c",\n'
+
+    def unread_out(body):
+        # The header of the strptime patch, which the other sources of
+        # src/time include and need not read, now claimed by none.
+        out = re.sub(r'unread = \["src/time/time_impl\.h"\]\n'
+                     r'unread_reason = "[^"]*"\n', "", body)
+        return out
     with tempfile.TemporaryDirectory() as tmp:
         copy = os.path.join(tmp, "musl")
         shutil.copytree(MUSL_DIR, copy,
@@ -7419,7 +7496,13 @@ def _check_vendored_musl(blade_bin):
                 ("patched/src/regex/glob.c", edited, None,
                  "is no file the patches make"),
                 ("Saw.toml", lambda body: body.replace(listed, ""),
-                 "upstream/src/regex/glob.c", "Saw.toml compiles no")):
+                 "upstream/src/regex/glob.c", "Saw.toml compiles no"),
+                ("VENDOR.toml", unread_out, "src/time/time_impl.h",
+                 "which patches/0005-strptime-zone.patch changes, and reads"),
+                ("Saw.toml", lambda body: body.replace(
+                    '    "patched/src/malloc/mallocng",\n', ""),
+                 "src/malloc/mallocng/meta.h",
+                 "ahead of upstream/src/malloc/mallocng")):
             path = os.path.join(copy, rel)
             was = None
             if os.path.exists(path):
@@ -7443,6 +7526,45 @@ def _check_vendored_musl(blade_bin):
             else:
                 with open(path, "w") as f:
                     f.write(was)
+        _check_vendored_musl_public(vendor, copy)
+
+
+def _check_vendored_musl_public(vendor, copy):
+    """The last slip of `_check_vendored_musl`: a patch of `include/regex.h`,
+    a header the sources of every directory read through `include-dirs`, whose
+    `patched/` directory is in no `include-dirs` ahead of the release's. The
+    copy gets the patch, its pin and the patched header, all in step, so that
+    only the search is wrong; `vendor musl check` must name the header."""
+    import hashlib
+
+    with open(os.path.join(copy, "upstream", "include", "regex.h")) as f:
+        lines = f.read().split("\n")
+    last = len(lines) - 2
+    patch = ("one more line\n\n--- a/include/regex.h\n+++ b/include/regex.h\n"
+             f"@@ -{last} +{last},2 @@\n {lines[last - 1]}\n+int slip;\n")
+    with open(os.path.join(copy, "patches", "0054-slip.patch"), "w") as f:
+        f.write(patch)
+    os.makedirs(os.path.join(copy, "patched", "include"), exist_ok=True)
+    with open(os.path.join(copy, "patched", "include", "regex.h"), "w") as f:
+        f.write("\n".join(lines[:last]) + "\nint slip;\n" + lines[last] + "\n")
+    pin = os.path.join(copy, "VENDOR.toml")
+    with open(pin) as f:
+        was = f.read()
+    digest = hashlib.sha256(patch.encode()).hexdigest()
+    with open(pin, "w") as f:
+        f.write(was + '\n[[patch]]\npath = "patches/0054-slip.patch"\n'
+                f'sha256 = "{digest}"\n'
+                'source = "https://www.openwall.com/lists/musl/2026/11/29/14/1"\n'
+                'merged = false\nreason = "a slip"\n'
+                'touches = ["include/regex.h"]\n')
+    proc = subprocess.run([vendor, "musl", "check", copy, LINUX_SYSCALL_FILE],
+                          capture_output=True, text=True, env=_environ())
+    said = proc.stdout + proc.stderr
+    if proc.returncode == 0 or "include/regex.h" not in said or \
+            "include-dirs" not in said:
+        raise ToolError("`vendor musl check` did not refuse a patch of "
+                        f"include/regex.h that include-dirs reads the "
+                        f"release's: {proc.returncode}, {said}")
 
 
 COMPILERRT_DIR = os.path.join(POSIX_DIR, "compiler-rt")
@@ -7482,11 +7604,16 @@ def _check_zone_file(blade_bin):
 
 def _check_vendored_compilerrt(blade_bin):
     """Hold the vendored compiler-rt to its pin: `vendor compilerrt check`
-    finds every file of `upstream/` as `upstream.sha256` states it and
+    finds every file of `upstream/` as `upstream.sha256` states it, each patch
+    as `VENDOR.toml` pins it (its digest and the files it changes) and
     `builtins/` as the patches make it from them. Then a copy of the package
-    with one slip must be refused, naming the file: an upstream file edited,
-    a patched one edited, and a patch whose context is not the file's.
+    with one slip must be refused, naming the file: an upstream file edited, a
+    patched one edited, a patch edited, a patch whose context is not the
+    file's (with its digest kept in step, so that only the hunk is wrong), a
+    patch that changes a file its `touches` does not list, and a `touches`
+    that lists a file the patch does not change.
     """
+    import hashlib
     import shutil
     import tempfile
 
@@ -7504,10 +7631,7 @@ def _check_vendored_compilerrt(blade_bin):
         with tempfile.TemporaryDirectory() as tmp:
             copy = os.path.join(tmp, "compiler-rt")
             shutil.copytree(COMPILERRT_DIR, copy)
-            with open(os.path.join(copy, rel)) as f:
-                body = f.read()
-            with open(os.path.join(copy, rel), "w") as f:
-                f.write(edit(body))
+            edit(copy, os.path.join(copy, rel))
             proc = subprocess.run([vendor, "compilerrt", "check", copy],
                                   capture_output=True, text=True,
                                   env=_environ())
@@ -7516,15 +7640,70 @@ def _check_vendored_compilerrt(blade_bin):
             raise ToolError("`vendor compilerrt check` did not refuse "
                             f"{what} ({rel}): {proc.returncode}, {said}")
 
-    refused("upstream/fp_lib.h", lambda body: body + "/* edited */\n",
+    def append(copy, path):
+        with open(path) as f:
+            body = f.read()
+        with open(path, "w") as f:
+            f.write(body + "/* edited */\n")
+
+    def pinned(copy, path, body, touches=None):
+        """Writes `body` as the patch at `path`, with its digest in the pin
+        (and its `touches`, where given) in step."""
+        manifest = os.path.join(copy, "VENDOR.toml")
+        with open(path, "rb") as f:
+            was = hashlib.sha256(f.read()).hexdigest()
+        with open(path, "w") as f:
+            f.write(body)
+        now = hashlib.sha256(body.encode()).hexdigest()
+        with open(manifest) as f:
+            pin = f.read()
+        if was not in pin:
+            raise ToolError(f"{manifest} does not pin the digest of {path}")
+        pin = pin.replace(was, now)
+        if touches:
+            if pin.count(touches[0]) != 1:
+                raise ToolError(f"{manifest} does not list {touches[0]} once")
+            pin = pin.replace(*touches)
+        with open(manifest, "w") as f:
+            f.write(pin)
+
+    def other_context(copy, path):
+        with open(path) as f:
+            body = f.read()
+        old = "     const rep_t bAbs = toRep(b) & absMask;"
+        if old not in body:
+            raise ToolError(f"{path} has no line {old!r}")
+        pinned(copy, path, body.replace(old, old + " ", 1))
+
+    def other_file(copy, path):
+        with open(path) as f:
+            body = f.read()
+        with open(os.path.join(copy, "upstream", "int_lib.h")) as f:
+            first = f.readline().rstrip("\n")
+        pinned(copy, path, body + "--- a/int_lib.h\n+++ b/int_lib.h\n"
+               f"@@ -1 +1 @@\n-{first}\n+{first} \n")
+
+    def not_changed(copy, path):
+        with open(path) as f:
+            body = f.read()
+        pinned(copy, path, body, touches=(
+            'touches = ["fp_mul_impl.inc"]',
+            'touches = ["fp_mul_impl.inc", "int_lib.h"]'))
+
+    refused("upstream/fp_lib.h", append,
             "not the file the pin names", "an upstream file edited")
-    refused("builtins/fp_lib.h", lambda body: body + "/* edited */\n",
+    refused("builtins/fp_lib.h", append,
             "not what the patches make", "a patched file edited")
-    refused("patches/0003-mul.patch",
-            lambda body: body.replace(
-                "     const rep_t bAbs = toRep(b) & absMask;",
-                "     const rep_t bAbs = toRep(b) & absMask; ", 1),
+    refused("patches/0003-mul.patch", append,
+            "is not the patch VENDOR.toml pins", "a patch edited")
+    refused("patches/0003-mul.patch", other_context,
             "does not apply", "a patch whose context is not the file's")
+    refused("patches/0003-mul.patch", other_file,
+            "changes int_lib.h, which VENDOR.toml's touches does not list",
+            "a patch that changes a file its touches does not list")
+    refused("patches/0003-mul.patch", not_changed,
+            "touches lists int_lib.h, which",
+            "a touches that lists a file the patch does not change")
 
 
 TOYBOX_DIR = os.path.join(POSIX_DIR, "toybox")
@@ -16195,6 +16374,8 @@ def main():
                              "each package). "
                              "`layouts` and `layouts_mutant` are the "
                              "layout check and its red case, "
+                             "`regcomp_alloc` and `regcomp_alloc_mutant` "
+                             "regcomp's failed allocations and its red case, "
                              "`vendored_musl`, `vendored_compilerrt`, "
                              "`vendored_toybox` and `vendored_libctest` the "
                              "checks of the vendored packages and their "
@@ -16924,7 +17105,8 @@ def main():
             _link_sawlang()
             blade_bin = _build_blade(shared_build)
             checks = [n for n in wanted
-                      if n in ("layouts", "layouts_mutant", "vendored_musl",
+                      if n in ("layouts", "layouts_mutant", "regcomp_alloc",
+                               "regcomp_alloc_mutant", "vendored_musl",
                                "vendored_compilerrt", "vendored_toybox",
                                "vendored_libctest", "libctest", "zone_file",
                                "suite_parser", "suite_parser_red",
@@ -16936,7 +17118,8 @@ def main():
                                "signal_reaches_children",
                                "signal_reaches_children_red")]
             if "all" in wanted:
-                checks = ["layouts", "layouts_mutant", "vendored_musl",
+                checks = ["layouts", "layouts_mutant", "regcomp_alloc",
+                          "regcomp_alloc_mutant", "vendored_musl",
                           "vendored_compilerrt", "vendored_toybox",
                           "vendored_libctest", "libctest", "zone_file",
                           "suite_parser", "suite_parser_red", "build_store",
@@ -16978,6 +17161,10 @@ def main():
                 _check_layouts(blade_bin)
             if "layouts_mutant" in checks:
                 _check_layouts(blade_bin, mutant=LAYOUTS_MUTANT)
+            if "regcomp_alloc" in checks:
+                _check_regcomp_alloc()
+            if "regcomp_alloc_mutant" in checks:
+                _check_regcomp_alloc(mutant=True)
             if "vendored_musl" in checks:
                 _check_vendored_musl(blade_bin)
             if "vendored_compilerrt" in checks:
@@ -17041,6 +17228,8 @@ def main():
                     _test_hosted(blade_bin, packager, args.jobs)
                     _check_layouts(blade_bin)
                     _check_layouts(blade_bin, mutant=LAYOUTS_MUTANT)
+                    _check_regcomp_alloc()
+                    _check_regcomp_alloc(mutant=True)
                     _check_wipe_volatile()
                     _check_vendored_musl(blade_bin)
                     _check_vendored_compilerrt(blade_bin)

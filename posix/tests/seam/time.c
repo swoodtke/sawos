@@ -106,6 +106,18 @@ static const unsigned char first_version[] = {
 	'O', 'N', 'E', 0, 'T', 'W', 'O', 0,
 };
 
+/* The same, with one transition: ONE at +1:30 before 100000 seconds, TWO at
+ * +5:45 from then on. */
+static const unsigned char one_transition[] = {
+	'T', 'Z', 'i', 'f', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 8,
+	0x00, 0x01, 0x86, 0xa0,
+	1,
+	0x00, 0x00, 0x15, 0x18, 0, 0,
+	0x00, 0x00, 0x50, 0xdc, 0, 4,
+	'O', 'N', 'E', 0, 'T', 'W', 'O', 0,
+};
+
 void time_version(void)
 {
 	char zone[300] = ":";
@@ -122,6 +134,26 @@ void time_version(void)
 	text = local_text(1000000000, &tm);
 	CHECK(!strcmp(text, "2001-09-09 07:31:40 TWO +0545"), "%s", text);
 	unlink("first");
+}
+
+void time_single(void)
+{
+	char zone[300] = ":";
+	struct tm tm;
+	const char *text;
+	FILE *f;
+
+	/* A file with one transition: the first type holds before it. */
+	f = fopen("single", "w");
+	NEED(f && fwrite(one_transition, 1, sizeof one_transition, f) == sizeof one_transition && fclose(f) == 0, "%s",
+	     strerror(errno));
+	NEED(getcwd(zone + 1, sizeof zone - 10), "%s", strerror(errno));
+	set_zone(strcat(zone, "/single"));
+	text = local_text(0, &tm);
+	CHECK(!strcmp(text, "1970-01-01 01:30:00 ONE +0130"), "%s", text);
+	text = local_text(99999, &tm);
+	CHECK(!strcmp(text, "1970-01-02 05:16:39 ONE +0130"), "%s", text);
+	unlink("single");
 }
 
 void time_format(void)

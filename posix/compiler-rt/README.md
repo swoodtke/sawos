@@ -16,7 +16,8 @@ by `FPCR` and raises IEEE-754's flags in `FPSR`. `VENDOR.toml` is the pin;
   the floating-point environment: the release rounds to nearest in every
   operation but add and subtract, overflows an add to infinity whatever the
   mode, and raises Inexact from add and subtract alone. `VENDOR.toml` says what
-  each patch does and the order they apply in.
+  each patch does, its SHA-256, the files it changes (`touches`) and the order
+  they apply in.
 - `builtins/`: `upstream/` with the patches applied, which the package
   compiles. Never edit it: change a patch and run the import.
 - `overlay/`: the part that is ours. `fp_ieee.h` is the rounding and the flags
@@ -63,6 +64,7 @@ name. For a new release, change `[release]` in `VENDOR.toml`, run
 `vendor compilerrt pin release posix/compiler-rt` first, which writes
 `upstream.sha256`, then rework the patches and review the diff.
 
-`vendor compilerrt check posix/compiler-rt` holds `upstream/` to the digests and
-`builtins/` to what the patches make; the runner runs it. The expected answers
+`vendor compilerrt check posix/compiler-rt` holds `upstream/` to the digests,
+each patch to its digest and to the files its `touches` lists, and `builtins/`
+to what the patches make; the runner runs it. The expected answers
 of the tests are written by `tools/binary128_vectors.py`.

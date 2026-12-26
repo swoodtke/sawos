@@ -17,7 +17,19 @@ aarch64. `VENDOR.toml` is the pin; `tools/vendor` holds the tree to it.
   the build compiles the one in `patched/`. A source finds a header it includes
   in quotes beside itself first, so a patched header is read by the sources in
   `patched/` alone: where the others of its directory must read it too, the
-  patch names them (`beside`), and `patched/` has them as the release does.
+  patch names them (`beside`), and `patched/` has them as the release does. A
+  header whose change the other sources of its directory need not read is named
+  `unread` with the reason, and the tool refuses a header that a source beside
+  it includes in quotes which the patch names neither way. A header is also
+  found through the manifest's `include-dirs`, which name directories of
+  `upstream/`: one a patch changes, in such a directory, is read as the patch
+  makes it only where `patched/`'s directory stands ahead of each `upstream/`
+  directory of `include-dirs` that has a file of that name (the manifest says
+  so), or when the patch names it `unread`; one that a file of another of
+  those directories includes by a path (musl's wrappers of its public headers)
+  is read as the release has it whatever the order, unless that file is patched
+  too. A patch that makes a file the release has not (`creates`) puts it in
+  `patched/` alone.
 - `generated/`: the headers musl's build writes (`bits/alltypes.h`,
   `bits/syscall.h`, `version.h`), written by `tools/vendor` by musl's own rules.
 - `sos/`: the overlay. `syscall_arch.h` makes musl's `__syscall0` to

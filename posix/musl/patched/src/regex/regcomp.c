@@ -1045,6 +1045,8 @@ static reg_errcode_t tre_parse(tre_parse_ctx_t *ctx)
 		}
 
 		nbranch = tre_ast_new_catenation(ctx->mem, nbranch, ctx->n);
+		if (!nbranch)
+			return REG_ESPACE;
 		if ((ere && *s == '|') ||
 		    (ere && *s == ')' && depth) ||
 		    (!ere && *s == '\\' && s[1] == ')') ||
@@ -1055,6 +1057,8 @@ static reg_errcode_t tre_parse(tre_parse_ctx_t *ctx)
 			   here they are not rejected but match on empty string */
 			int c = *s;
 			nunion = tre_ast_new_union(ctx->mem, nunion, nbranch);
+			if (!nunion)
+				return REG_ESPACE;
 			nbranch = 0;
 
 			if (c == '\\' && s[1] == '|') {
