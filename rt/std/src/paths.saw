@@ -1,0 +1,95 @@
+//! Paths are bytes, not text: a name is any bytes but NUL and `/`, and nothing
+//! here reads one as UTF-8.
+//!
+//! Every server takes a canonical absolute path, so a path is made one before
+//! it is sent: a relative path is joined to the working directory, and its `.`
+//! and `..` components are resolved lexically, which is sound because no name
+//! is a symbolic link. A `..` at the root stays there, a repeated `/` is one,
+//! and a trailing `/` is dropped. A component over `NAME_MAX` bytes or a result
+//! over `PATH_MAX - 1` bytes is `ENAMETOOLONG`; an empty path is `ENOENT`; a
+//! NUL is `EINVAL`.
+
+import nsproto.{NAME_MAX, NsErr, PATH_MAX}
+import sosstd.errors.{IoError}
+
+static SLASH: UInt8 = 0x2F
+static DOT: UInt8 = 0x2E
+
+/// The most bytes of a canonical path, the one a server is sent.
+public static ABSOLUTE_MAX: Int = PATH_MAX - 1
+
+/// The canonical absolute path of `rel`, taken from the canonical directory
+/// `cwd` when `rel` does not begin with `/`. The directory is one this function
+/// answered before, which is no longer than `ABSOLUTE_MAX`: the working
+/// directory is only ever set from such an answer, so its length is not asked
+/// again.
+public func absolute(cwd: &[UInt8], rel: &[UInt8]) -> Result<Vector<UInt8>, IoError> {
+    if rel.len() == 0 {
+        return IoError.of(NsErr.ENOENT)
+    }
+    var i = 0
+    while i < rel.len() {
+        if rel[i] == 0 {
+            return IoError.of(NsErr.EINVAL)
+        }
+        i = i + 1
+    }
+    var out = Vector<UInt8>()
+    if rel[0] != SLASH && cwd.len() > 1 {
+        // The root is the empty prefix: every component adds its own slash.
+        var k = 0
+        while k < cwd.len() {
+            try out.push(cwd[k]) catch {
+                return IoError.of(NsErr.ENOMEM)
+            }
+            k = k + 1
+        }
+    }
+    i = 0
+    while i < rel.len() {
+        while i < rel.len() && rel[i] == SLASH {
+            i = i + 1
+        }
+        if i >= rel.len() {
+            break
+        }
+        var j = i
+        while j < rel.len() && rel[j] != SLASH {
+            j = j + 1
+        }
+        let n = j - i
+        if n == 1 && rel[i] == DOT {
+            // The directory itself.
+        } else if n == 2 && rel[i] == DOT && rel[i + 1] == DOT {
+            var at = out.len()
+            while at > 0 && out[at - 1] != SLASH {
+                at = at - 1
+            }
+            if at > 0 {
+                at = at - 1
+            }
+            out.truncate(to: at)
+        } else {
+            if n > NAME_MAX || out.len() + 1 + n > ABSOLUTE_MAX {
+                return IoError.of(NsErr.ENAMETOOLONG)
+            }
+            try out.push(SLASH) catch {
+                return IoError.of(NsErr.ENOMEM)
+            }
+            var k = i
+            while k < j {
+                try out.push(rel[k]) catch {
+                    return IoError.of(NsErr.ENOMEM)
+                }
+                k = k + 1
+            }
+        }
+        i = j
+    }
+    if out.len() == 0 {
+        try out.push(SLASH) catch {
+            return IoError.of(NsErr.ENOMEM)
+        }
+    }
+    return move out
+}

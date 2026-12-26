@@ -1,0 +1,137 @@
+// The table of descriptors: the lowest free number, `close` and a second
+// `close`, `dup` sharing the offset, `adopt` at a number, `lease` keeping a
+// connection open past its descriptor's `close`, `peek` with the lock taken,
+// the table full before the server is asked, and connections released once.
+
+import nscore.testfs.{TestFs}
+import nsproto.{FileKind}
+import sosstd.core.{Peek}
+import sosstd.harness.{bytes, check, code_of, core_over, core_for, filled}
+import sosstd.kernel.{Conn}
+import sosstd.meta.{Access, OpenFlags}
+
+func main() {
+    lowest_free()
+    closes()
+    dups()
+    adopts()
+    leases()
+    peeks()
+    full_table()
+}
+
+func tree() -> TestFs {
+    var t = TestFs.new()
+    let _ = t.add_file("/a", "hello")
+    let _ = t.add_file("/b", "world")
+    t
+}
+
+func lowest_free() {
+    let core = core_for(tree())
+    let a = bytes("/a")
+    let ro = OpenFlags.of(Access.ReadOnly)
+    check(try! core.open(&a[..], ro, 0) == 0, "the first open is descriptor 0")
+    check(try! core.open(&a[..], ro, 0) == 1, "the second is 1")
+    try! core.close(0)
+    check(try! core.open(&a[..], ro, 0) == 0, "a closed number is the lowest free again")
+    let missing = bytes("/nope")
+    check(code_of(&core.open(&missing[..], ro, 0)) == 2, "ENOENT is the server's own")
+    check(try! core.open(&a[..], ro, 0) == 2, "a refused open takes no descriptor")
+    check(core.kernel.open_conns() == 3, "three connections are open")
+}
+
+func closes() {
+    let core = core_for(tree())
+    let a = bytes("/a")
+    let ro = OpenFlags.of(Access.ReadOnly)
+    let fd = try! core.open(&a[..], ro, 0)
+    let other = try! core.dup(fd)
+    try! core.close(fd)
+    check(core.kernel.released() == 0, "a dup keeps the connection open")
+    check(code_of(&core.close(fd)) == 9, "a second close is EBADF")
+    check(core.kernel.released() == 0, "and closes nothing of the dup's")
+    var buf = filled(5, 0)
+    check(try! core.read(other, &var buf[..]) == 5, "the dup still reads")
+    try! core.close(other)
+    check(core.kernel.released() == 1, "the last close releases once")
+    check(code_of(&core.close(-1)) == 9, "a negative number is EBADF")
+    check(code_of(&core.close(1000)) == 9, "a number past the table is EBADF")
+}
+
+func dups() {
+    let core = core_for(tree())
+    let a = bytes("/a")
+    let fd = try! core.open(&a[..], OpenFlags.of(Access.ReadOnly), 0)
+    let twin = try! core.dup(fd)
+    check(twin == 1, "dup takes the lowest free")
+    var buf = filled(2, 0)
+    check(try! core.read(fd, &var buf[..]) == 2, "two bytes")
+    check(buf[0] == 0x68 && buf[1] == 0x65, "he")
+    check(try! core.read(twin, &var buf[..]) == 2, "two more through the dup")
+    check(buf[0] == 0x6C && buf[1] == 0x6C, "ll: the offset is shared, and the server's")
+    check(code_of(&core.dup(9)) == 9, "dup of a closed number is EBADF")
+}
+
+func adopts() {
+    let core = core_for(tree())
+    check(code_of(&core.adopt(1, Conn(id: 77), FileKind.Pipe, 0)) == 0, "adopt at 1")
+    check(try! core.kind(1) == FileKind.Pipe, "its kind is the caller's")
+    check(code_of(&core.adopt(1, Conn(id: 78), FileKind.Pipe, 0)) == 17, "adopt over an open number is EEXIST")
+    check(code_of(&core.adopt(99, Conn(id: 78), FileKind.Pipe, 0)) == 9, "adopt past the table is EBADF")
+    let a = bytes("/a")
+    check(try! core.open(&a[..], OpenFlags.of(Access.ReadOnly), 0) == 0, "open goes around it")
+}
+
+func leases() {
+    let core = core_for(tree())
+    let a = bytes("/a")
+    let fd = try! core.open(&a[..], OpenFlags.of(Access.ReadOnly), 0)
+    let lease = try! core.lease(fd)
+    try! core.close(fd)
+    check(core.kernel.released() == 0, "a leased connection outlives its descriptor")
+    core.end_lease(&lease)
+    check(core.kernel.released() == 1, "and goes with the lease's end, once")
+    check(code_of(&core.lease(fd)) == 9, "a closed number cannot be leased")
+}
+
+func peeks() {
+    let shared = try! Arc(value: core_for(tree()))
+    let other = shared
+    let a = bytes("/a")
+    borrow let core = shared.value() {
+        let fd = try! core.open(&a[..], OpenFlags.of(Access.ReadOnly), 0)
+        match core.peek(fd) {
+            case Found(_) -> {},
+            case _ -> check(false, "an open descriptor is found"),
+        }
+        match core.peek(fd + 1) {
+            case Closed -> {},
+            case _ -> check(false, "a closed one is closed"),
+        }
+        borrow var s = other.value().state.lock() {
+            match core.peek(fd) {
+                case NotNow -> {},
+                case _ -> check(false, "with the lock taken the answer is not now"),
+            }
+        }
+        match core.peek(fd) {
+            case Found(_) -> {},
+            case _ -> check(false, "and found again once it is let go"),
+        }
+    }
+}
+
+func full_table() {
+    let core = core_over(tree(), 2, 4096)
+    let a = bytes("/a")
+    let ro = OpenFlags.of(Access.ReadOnly)
+    let _ = try! core.open(&a[..], ro, 0)
+    let _ = try! core.open(&a[..], ro, 0)
+    let before = core.kernel.calls()
+    let fresh = bytes("/fresh")
+    var make = OpenFlags.of(Access.WriteOnly)
+    make.create = true
+    check(code_of(&core.open(&fresh[..], make, 0o644)) == 24, "a full table is EMFILE")
+    check(core.kernel.calls() == before, "before the server is asked, so no file is made")
+}

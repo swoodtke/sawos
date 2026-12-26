@@ -4854,7 +4854,8 @@ HOSTED_TESTS = [os.path.join(DRIVERS_DIR, "esp32s3io"),
                 os.path.join(DRIVERS_DIR, "imagefs"),
                 os.path.join(DRIVERS_DIR, "tmpfs"),
                 NETPEER_DIR,
-                os.path.dirname(SOSRT_DIR)]
+                os.path.dirname(SOSRT_DIR),
+                os.path.join(REPO_ROOT, "rt", "std")]
 
 # The link the builder's manifest reaches the sawlang checkout's packages
 # through: `imgformat = { path = "../../.sawlang/libs/imgformat" }`.

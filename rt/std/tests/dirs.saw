@@ -1,0 +1,112 @@
+// Directories: a listing in several answers is all of them, in the server's
+// order, to the empty answer that ends it; it can be rewound; and a name is
+// bytes, which need not be text.
+
+import nscore.testfs.{TestFs}
+import nsproto.{FileKind}
+import sosstd.core.{Core}
+import sosstd.fake.{FakeKernel}
+import sosstd.harness.{bytes, check, code_of, core_over}
+import sosstd.meta.{Access, DirEntry, OpenFlags, Whence}
+
+func main() {
+    several_answers()
+    rewind()
+    names_are_bytes()
+    not_a_directory()
+}
+
+/// A name of 100 bytes: `lead`, then `x`.
+func name_of(lead: UInt8) -> String {
+    var b = StringBuilder()
+    try! b.append(Byte(lead))
+    var i = 1
+    while i < 100 {
+        try! b.append(Byte(0x78))
+        i = i + 1
+    }
+    b.build()
+}
+
+func tree() -> TestFs {
+    var t = TestFs.new()
+    let _ = t.add_dir("/d")
+    var lead: UInt8 = 0x61
+    while lead < 0x66 {
+        let _ = t.add_file("/d/{name_of(lead)}", "")
+        lead = lead + 1
+    }
+    t
+}
+
+func opened(core: &Core<FakeKernel>) -> Int {
+    var dir = OpenFlags.of(Access.ReadOnly)
+    dir.directory = true
+    try! core.open(&bytes("/d")[..], dir, 0)
+}
+
+/// Every entry of the listing, and how many answers it took.
+func listing(core: &Core<FakeKernel>, fd: Int) -> (Vector<DirEntry>, Int) {
+    var all = Vector<DirEntry>()
+    var answers = 0
+    while {
+        var batch = try! core.read_dir(fd)
+        if batch.len() == 0 {
+            break
+        }
+        answers = answers + 1
+        check(answers < 20, "the listing ends")
+        try! all.append(&batch)
+    }
+    (move all, answers)
+}
+
+func several_answers() {
+    // An answer of 257 bytes holds two of these entries, not three.
+    let core = core_over(tree(), 8, 257)
+    let fd = opened(&core)
+    let (all, answers) = listing(&core, fd)
+    check(all.len() == 5, "all five entries, not the first answer's")
+    check(answers == 3, "in three answers")
+    check(core.kernel.last_room() == 257, "the server was given the room there is")
+    check(all[0].kind == FileKind.Regular, "regular files")
+    check(all[0].name.len() == 100 && all[0].name[0] == 0x61, "the first name")
+    check(all[4].name[0] == 0x65, "the last name")
+    check((try! core.read_dir(fd)).len() == 0, "and the end stays the end")
+}
+
+func rewind() {
+    let core = core_over(tree(), 8, 257)
+    let fd = opened(&core)
+    let (first, _) = listing(&core, fd)
+    check(try! core.seek(fd, 0, Whence.Set) == 0, "rewound")
+    let (again, _) = listing(&core, fd)
+    check(first.len() == 5 && again.len() == 5, "listed again in full")
+    check(code_of(&core.seek(fd, 1, Whence.Set)) == 22, "rewound to nothing else")
+}
+
+func names_are_bytes() {
+    var t = TestFs.new()
+    let _ = t.add_dir("/d")
+    let core = core_over(t, 8, 4096)
+    var make = OpenFlags.of(Access.WriteOnly)
+    make.create = true
+    var odd = bytes("/d/")
+    try! odd.push(0xFF)
+    try! odd.push(0xFE)
+    let fd = try! core.open(&odd[..], make, 0o644)
+    try! core.close(fd)
+    let dfd = opened(&core)
+    let batch = try! core.read_dir(dfd)
+    check(batch.len() == 1, "one entry")
+    check(batch[0].name.len() == 2 && batch[0].name[0] == 0xFF && batch[0].name[1] == 0xFE,
+          "its name is the bytes, not text")
+}
+
+func not_a_directory() {
+    var t = TestFs.new()
+    let _ = t.add_file("/a", "x")
+    let core = core_over(t, 8, 4096)
+    let fd = try! core.open(&bytes("/a")[..], OpenFlags.of(Access.ReadOnly), 0)
+    check(code_of(&core.read_dir(fd)) == 20, "a file is not listed: ENOTDIR")
+}

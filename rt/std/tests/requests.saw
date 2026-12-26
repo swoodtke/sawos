@@ -1,0 +1,156 @@
+// The requests that reach the server for each operation: a write or a read of
+// each size is the requests its pieces are and no more, a transfer is its
+// `Begin` and its pieces, and every other operation is one, or none when the
+// table answers it alone. A request sent twice, or one that is not needed,
+// shows here and nowhere else, since the server drops what it refuses.
+
+import nscore.testfs.{TestFs}
+import nsproto.{MAX_INLINE_DATA, PIECE_BYTES}
+import sosstd.core.{Core}
+import sosstd.fake.{FakeKernel}
+import sosstd.harness.{bytes, check, core_for, filled}
+import sosstd.meta.{Access, OpenFlags, TimeSpec, Whence}
+
+func tree() -> TestFs {
+    var t = TestFs.new()
+    let _ = t.add_filled("/big", 30000, 0x5A)
+    let _ = t.add_dir("/d")
+    let _ = t.add_file("/d/x", "")
+    t
+}
+
+/// How many requests reached the server since `before`.
+func since(core: &Core<FakeKernel>, before: Int) -> Int {
+    core.kernel.calls() - before
+}
+
+func main() {
+    inline_and_lent()
+    writes()
+    reads()
+    others()
+}
+
+/// Each size, and the requests it costs: none for nothing, one for a piece,
+/// a `Begin` and each piece for a transfer.
+func sizes() -> [Int; 7] {
+    [0, 1, MAX_INLINE_DATA, MAX_INLINE_DATA + 1, PIECE_BYTES, PIECE_BYTES + 1, 3 * PIECE_BYTES - 100]
+}
+
+func requests() -> [Int; 7] {
+    [0, 1, 1, 1, 1, 3, 4]
+}
+
+func writes() {
+    let core = core_for(tree())
+    let fd = try! core.open(&bytes("/big")[..], OpenFlags.of(Access.ReadWrite), 0)
+    var i = 0
+    while i < 7 {
+        let data = filled(sizes()[i], 0x22)
+        let before = core.kernel.calls()
+        check(try! core.write_at(fd, &data[..], 0) == sizes()[i], "a write of {sizes()[i]} bytes")
+        check(since(&core, before) == requests()[i], "is {requests()[i]} requests, not {since(&core, before)}")
+        i = i + 1
+    }
+    // At the server's offset too.
+    let data = filled(MAX_INLINE_DATA + 1, 0x22)
+    let before = core.kernel.calls()
+    check(try! core.write(fd, &data[..]) == MAX_INLINE_DATA + 1, "a lent write")
+    check(since(&core, before) == 1, "is one request")
+}
+
+func reads() {
+    let core = core_for(tree())
+    let fd = try! core.open(&bytes("/big")[..], OpenFlags.of(Access.ReadOnly), 0)
+    var i = 0
+    while i < 7 {
+        var buf = filled(sizes()[i], 0)
+        let before = core.kernel.calls()
+        check(try! core.read_at(fd, &var buf[..], 0) == sizes()[i], "a read of {sizes()[i]} bytes")
+        check(since(&core, before) == requests()[i], "is {requests()[i]} requests, not {since(&core, before)}")
+        i = i + 1
+    }
+}
+
+func others() {
+    let core = core_for(tree())
+    let a = bytes("/big")
+    let rw = OpenFlags.of(Access.ReadWrite)
+    var before = core.kernel.calls()
+    let fd = try! core.open(&a[..], rw, 0)
+    check(since(&core, before) == 1, "open is one request")
+    before = core.kernel.calls()
+    let _ = try! core.stat(&a[..], true)
+    check(since(&core, before) == 1, "stat")
+    before = core.kernel.calls()
+    let _ = try! core.stat_fd(fd)
+    check(since(&core, before) == 1, "stat_fd")
+    before = core.kernel.calls()
+    let _ = try! core.seek(fd, 0, Whence.End)
+    check(since(&core, before) == 1, "seek")
+    before = core.kernel.calls()
+    try! core.truncate(fd, 10)
+    check(since(&core, before) == 1, "truncate")
+    before = core.kernel.calls()
+    try! core.mkdir(&bytes("/m")[..], 0o755)
+    check(since(&core, before) == 1, "mkdir")
+    before = core.kernel.calls()
+    try! core.unlink(&bytes("/m")[..])
+    check(since(&core, before) == 1, "unlink")
+    before = core.kernel.calls()
+    try! core.rmdir(&bytes("/m")[..])
+    check(since(&core, before) == 1, "rmdir")
+    before = core.kernel.calls()
+    try! core.rename(&bytes("/x")[..], &bytes("/y")[..])
+    check(since(&core, before) == 1, "rename")
+    before = core.kernel.calls()
+    try! core.link(&bytes("/x")[..], &bytes("/y")[..])
+    check(since(&core, before) == 1, "link")
+    before = core.kernel.calls()
+    try! core.access(&a[..], 4)
+    check(since(&core, before) == 1, "access")
+    before = core.kernel.calls()
+    try! core.chmod(&a[..], 0o600)
+    check(since(&core, before) == 1, "chmod")
+    before = core.kernel.calls()
+    try! core.set_times(&a[..], TimeSpec(sec: 1, nsec: 0), TimeSpec(sec: 1, nsec: 0))
+    check(since(&core, before) == 1, "set_times")
+    before = core.kernel.calls()
+    let _ = try! core.canonical(&a[..])
+    check(since(&core, before) == 1, "canonical")
+    before = core.kernel.calls()
+    try! core.chdir(&bytes("/d")[..])
+    check(since(&core, before) == 1, "chdir")
+    var dir = OpenFlags.of(Access.ReadOnly)
+    dir.directory = true
+    let d = try! core.open(&bytes("/d")[..], dir, 0)
+    before = core.kernel.calls()
+    let _ = try! core.read_dir(d)
+    check(since(&core, before) == 1, "read_dir")
+    // What the table answers alone asks nothing.
+    before = core.kernel.calls()
+    let twin = try! core.dup(fd)
+    let _ = try! core.kind(fd)
+    let lease = try! core.lease(fd)
+    core.end_lease(&lease)
+    let _ = core.getcwd()
+    let _ = core.set_umask(0)
+    let _ = core.peek(fd)
+    try! core.close(twin)
+    try! core.close(d)
+    check(since(&core, before) == 0, "dup, kind, lease, getcwd, umask, peek and close ask nothing")
+}
+
+/// Bytes up to `MAX_INLINE_DATA` ride in the request, more are lent.
+func inline_and_lent() {
+    let core = core_for(tree())
+    let fd = try! core.open(&bytes("/big")[..], OpenFlags.of(Access.ReadWrite), 0)
+    let inline = filled(MAX_INLINE_DATA, 0x22)
+    try! core.write_at(fd, &inline[..], 0)
+    check((core.kernel.last_flags() & 4) != 0, "the most that rides inline does")
+    check(core.kernel.last_lent() == 0, "and lends nothing")
+    let lent = filled(MAX_INLINE_DATA + 1, 0x22)
+    try! core.write_at(fd, &lent[..], 0)
+    check((core.kernel.last_flags() & 4) == 0, "one more byte is lent")
+    check(core.kernel.last_lent() == MAX_INLINE_DATA + 1, "all of it")
+}

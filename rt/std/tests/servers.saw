@@ -1,0 +1,100 @@
+// A server that refuses, one that is gone and one the process has no
+// connection to: each operation answers an error at once, whole, and never
+// waits.
+
+import nscore.testfs.{MAX_NODES, TestFs}
+import nsproto.{NsErr}
+import sosstd.errors.{IoError}
+import sosstd.harness.{bytes, check, code_of, core_for, filled}
+import sosstd.meta.{Access, OpenFlags, TimeSpec, Whence}
+
+func main() {
+    refusals()
+    gone()
+    absent()
+}
+
+func tree() -> TestFs {
+    var t = TestFs.new()
+    let _ = t.add_file("/a", "hello")
+    let _ = t.add_dir("/d")
+    t
+}
+
+func refusals() {
+    let core = core_for(tree())
+    let missing = bytes("/missing")
+    let ro = OpenFlags.of(Access.ReadOnly)
+    check(code_of(&core.open(&missing[..], ro, 0)) == 2, "open: ENOENT")
+    check(code_of(&core.stat(&missing[..], true)) == 2, "stat: ENOENT")
+    check(code_of(&core.canonical(&missing[..])) == 2, "canonical: ENOENT")
+    check(code_of(&core.chdir(&missing[..])) == 2, "chdir: ENOENT")
+    match core.open(&missing[..], ro, 0) {
+        case Err(e) -> check(e.is_status(NsErr.ENOENT), "the status is the server's, whole"),
+        case Ok(_) -> check(false, "opened"),
+    }
+    // The tree has room for six nodes: a full one refuses a file to make.
+    var make = OpenFlags.of(Access.WriteOnly)
+    make.create = true
+    var n = 0
+    while n < MAX_NODES - 2 {
+        let name = bytes("/n{n}")
+        let fd = try! core.open(&name[..], make, 0o644)
+        try! core.close(fd)
+        n = n + 1
+    }
+    let last = bytes("/last")
+    check(code_of(&core.open(&last[..], make, 0o644)) == 28, "ENOSPC from a full tree")
+    check(core.kernel.open_conns() == 0, "and no connection stays open")
+}
+
+func is_gone<T>(r: &Result<T, IoError>) -> Bool {
+    match r {
+        case Err(e) -> e == IoError.Gone,
+        case Ok(_) -> false,
+    }
+}
+
+func gone() {
+    let core = core_for(tree())
+    let a = bytes("/a")
+    let fd = try! core.open(&a[..], OpenFlags.of(Access.ReadWrite), 0)
+    core.kernel.set_gone(true)
+    var buf = filled(5, 0)
+    var big = filled(20000, 0)
+    let data = bytes("x")
+    check(is_gone(&core.open(&a[..], OpenFlags.of(Access.ReadOnly), 0)), "open")
+    check(is_gone(&core.read(fd, &var buf[..])), "read")
+    check(is_gone(&core.read(fd, &var big[..])), "a read that is a transfer")
+    check(is_gone(&core.write(fd, &data[..])), "write")
+    check(is_gone(&core.write(fd, &filled(20000, 1)[..])), "a write that is a transfer")
+    check(is_gone(&core.seek(fd, 0, Whence.Set)), "seek")
+    check(is_gone(&core.stat_fd(fd)), "stat_fd")
+    check(is_gone(&core.stat(&a[..], true)), "stat")
+    check(is_gone(&core.mkdir(&bytes("/m")[..], 0o755)), "mkdir")
+    check(is_gone(&core.unlink(&a[..])), "unlink")
+    check(is_gone(&core.rmdir(&bytes("/d")[..])), "rmdir")
+    check(is_gone(&core.rename(&a[..], &bytes("/b")[..])), "rename")
+    check(is_gone(&core.link(&a[..], &bytes("/b")[..])), "link")
+    check(is_gone(&core.access(&a[..], 0)), "access")
+    check(is_gone(&core.chmod(&a[..], 0o600)), "chmod")
+    check(is_gone(&core.set_times(&a[..], TimeSpec(sec: 1, nsec: 0), TimeSpec(sec: 1, nsec: 0))), "set_times")
+    check(is_gone(&core.truncate(fd, 0)), "truncate")
+    check(is_gone(&core.chdir(&bytes("/d")[..])), "chdir")
+    check(is_gone(&core.canonical(&a[..])), "canonical")
+    check(code_of(&core.read(fd, &var buf[..])) == 5, "its raw code is EIO")
+    check(code_of(&core.close(fd)) == 0, "close needs no answer")
+}
+
+func absent() {
+    let core = core_for(tree())
+    core.kernel.set_absent(true)
+    let a = bytes("/a")
+    let r = core.open(&a[..], OpenFlags.of(Access.ReadOnly), 0)
+    check(code_of(&r) == 38, "no connection is ENOSYS, not a missing file")
+    match r {
+        case Err(e) -> check(e == IoError.NoServer, "and its own error"),
+        case Ok(_) -> check(false, "opened"),
+    }
+    check(code_of(&core.stat(&a[..], true)) == 38, "stat")
+}

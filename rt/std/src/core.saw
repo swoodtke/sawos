@@ -1,0 +1,1132 @@
+//! The table of descriptors and the operations on it.
+//!
+//! # Threads
+//!
+//! One lock, `Core.state`, covers the table, the descriptions, the working
+//! directory, the umask and the transfer tokens. It is held for a few
+//! instructions at a time and never across a call of the `Kernel`: the
+//! compiler refuses such a call inside the lock's window, since a method of a
+//! trait may suspend.
+//!
+//! An operation on a descriptor takes the description for the length of its
+//! calls (`hold`: it counts a call in flight, under the lock), makes the calls
+//! with the lock let go, and gives it back (`unhold`). A description is
+//! released to the kernel by whoever makes it unused last: a `close` that finds
+//! no call in flight, or the last call to end after its descriptors are
+//! closed. So a `close` beside a `read` of the same descriptor returns at once
+//! and does not end the read, which finishes on a connection that stays open
+//! until then; and two reads of one description are two calls at the server,
+//! which orders them and keeps the offset.
+//!
+//! A description that only calls in flight keep alive has no descriptor, so the
+//! table of descriptions grows when an `open` finds none free. An `open` takes
+//! its descriptor and its description before it asks the server, and so cannot
+//! fail after the server has made a file.
+//!
+//! # Errors
+//!
+//! A server's refusal is the error, whole. A server that has gone, a call the
+//! kernel could not make and a process with no connection are `IoError`s of
+//! their own. A request that moved some bytes and then failed answers the
+//! bytes.
+//!
+//! # Transfers
+//!
+//! A read or write of a regular file of more than `PIECE_BYTES` is a transfer:
+//! a `Begin` is posted and its claim kept, the pieces are sent as the requests
+//! they would have been but for the token they carry, and the claim is
+//! resolved at the end. The server holds the file against every other request
+//! from the `Begin` to that end. The token names the transfer to the server, so
+//! each transfer in flight in the process has one of its own, taken from a pool
+//! of `TOKENS`. When none is free the request goes as plain pieces, which are
+//! not one unit against another client's write.
+
+import nsproto.{AREA_BYTES, FileKind, Frame, MAX_INLINE_DATA, NAME_MAX, NsErr, NsStat,
+                PIECE_BYTES, Reply, Request}
+import sosstd.errors.{IoError}
+import sosstd.gate.{Gate}
+import sosstd.kernel.{Claim, Conn, Failure, Kernel, Opened, Resolve, Target}
+import sosstd.meta.{Access, DirEntry, Metadata, OpenFlags, PERM_BITS, TimeSpec, Whence}
+import sosstd.paths.{absolute}
+
+/// The bits the wire's `Open` flags and `SetFlags` carry.
+static W_WRONLY: UInt32 = 1
+static W_RDWR: UInt32 = 2
+static W_ACCMODE: UInt32 = 3
+static W_CREAT: UInt32 = 0x40
+static W_EXCL: UInt32 = 0x80
+static W_TRUNC: UInt32 = 0x200
+static W_APPEND: UInt32 = 0x400
+static W_NONBLOCK: UInt32 = 0x800
+static W_DIRECTORY: UInt32 = 0x4000
+static W_REMOVEDIR: UInt32 = 0x200
+static AT_NOFOLLOW: UInt32 = 0x100
+
+/// How many transfers one process has in flight at once.
+public static TOKENS: Int = 256
+
+/// A slot of the table with no descriptor, and one an `open` has taken and not
+/// yet filled.
+static FREE: Int = -1
+static RESERVED: Int = -2
+
+/// What a `Core` is made with.
+public struct Settings {
+    /// How many descriptors there may be: the table's length.
+    descriptors: Int,
+    /// The bytes one `Readdir` asks for: at least `NAME_MAX + 2`.
+    list_bytes: Int,
+    /// How many transfers may be in flight at once: 1 to `TOKENS`, a token
+    /// being a byte of the wire. A request that finds none free goes as plain
+    /// pieces.
+    tokens: Int,
+}
+
+/// An open description, shared by the descriptors that name it.
+struct Desc {
+    used: Bool,
+    /// The descriptors that name it.
+    refs: Int,
+    /// The calls in flight that use it.
+    busy: Int,
+    conn: Conn,
+    kind: FileKind,
+    /// The status flags the description was opened with.
+    flags: UInt32,
+    /// Where a listing of a directory goes on, and whether one is being asked.
+    cookie: UInt64,
+    listing: Bool,
+}
+
+/// The table and what goes with it.
+public struct State: NoCopy {
+    /// Each descriptor's description: an index of `descs`, `FREE` or
+    /// `RESERVED`.
+    private slots: Vector<Int>,
+    private descs: Vector<Desc>,
+    /// The working directory, a canonical absolute path.
+    private cwd: Vector<UInt8>,
+    private umask: UInt32,
+    private tokens: Vector<Bool>,
+}
+
+/// A description held for the length of a call: while it is held its
+/// connection stays open, whatever becomes of the descriptors that named it.
+public struct Lease {
+    private desc: Int,
+    conn: Conn,
+    kind: FileKind,
+    flags: UInt32,
+}
+
+/// What a look at a descriptor without waiting finds.
+public enum Peek {
+    /// The descriptor's connection.
+    case Found(conn: Conn),
+    /// The table's lock is taken: nothing is known.
+    case NotNow,
+    /// The descriptor is not open.
+    case Closed,
+}
+
+/// A descriptor and its description, both taken.
+struct Taken {
+    fd: Int,
+    desc: Int,
+}
+
+/// What an `open` needs of the state, read in one look.
+struct Prepared: NoCopy {
+    path: Vector<UInt8>,
+    mode: UInt32,
+}
+
+/// An opened description, before it has a descriptor.
+struct Made {
+    conn: Conn,
+    kind: FileKind,
+    flags: UInt32,
+}
+
+/// How far a loop of requests got, and what stopped it, if anything did.
+struct Progress {
+    done: Int,
+    failure: IoError?,
+}
+
+/// The process's descriptors and the operations on them, over a kernel.
+public struct Core<K: Kernel>: NoCopy {
+    kernel: K,
+    state: Gate<State>,
+    list_bytes: Int,
+}
+
+static BLANK: Desc = Desc(used: false, refs: 0, busy: 0, conn: Conn(id: 0),
+                          kind: FileKind.Regular, flags: 0, cookie: 0, listing: false)
+
+extension State {
+    /// A free description, growing the table when there is none.
+    func free_desc(&var self) -> Result<Int, IoError> {
+        var d = 0
+        while d < self.descs.len() {
+            if not self.descs[d].used {
+                self.descs[d].used = true
+                return d
+            }
+            d = d + 1
+        }
+        try self.descs.push(BLANK) catch {
+            return IoError.of(NsErr.ENOMEM)
+        }
+        self.descs[d].used = true
+        return d
+    }
+
+    /// The lowest free descriptor at or above `from`, and a description.
+    func reserve(&var self, from: Int) -> Result<Taken, IoError> {
+        var n = from
+        while n < self.slots.len() {
+            if self.slots[n] == FREE {
+                let d = try self.free_desc()
+                self.slots[n] = RESERVED
+                return Taken(fd: n, desc: d)
+            }
+            n = n + 1
+        }
+        return IoError.of(NsErr.EMFILE)
+    }
+
+    /// Make descriptor `fd` itself, which must be free, name a new description.
+    func adopt(&var self, fd: Int, made: &Made) -> Result<Void, IoError> {
+        if fd < 0 || fd >= self.slots.len() {
+            return IoError.of(NsErr.EBADF)
+        }
+        if self.slots[fd] != FREE {
+            return IoError.of(NsErr.EEXIST)
+        }
+        let taken = Taken(fd: fd, desc: try self.free_desc())
+        self.install(&taken, &made)
+        return
+    }
+
+    func unreserve(&var self, taken: &Taken) {
+        self.slots[taken.fd] = FREE
+        self.descs[taken.desc].used = false
+    }
+
+    /// Fill what was taken with a new description.
+    func install(&var self, taken: &Taken, made: &Made) {
+        self.descs[taken.desc] = Desc(used: true, refs: 1, busy: 0, conn: made.conn,
+                                      kind: made.kind, flags: made.flags, cookie: 0,
+                                      listing: false)
+        self.slots[taken.fd] = taken.desc
+    }
+
+    func hold(&var self, fd: Int) -> Result<Lease, IoError> {
+        if fd < 0 || fd >= self.slots.len() {
+            return IoError.of(NsErr.EBADF)
+        }
+        let d = self.slots[fd]
+        if d < 0 {
+            return IoError.of(NsErr.EBADF)
+        }
+        self.descs[d].busy = self.descs[d].busy + 1
+        Lease(desc: d, conn: self.descs[d].conn, kind: self.descs[d].kind,
+              flags: self.descs[d].flags)
+    }
+
+    /// Whether the description `d` is unused, which frees it.
+    func retire(&var self, d: Int) -> Bool {
+        if self.descs[d].refs == 0 && self.descs[d].busy == 0 {
+            self.descs[d].used = false
+            return true
+        }
+        false
+    }
+
+    func unhold(&var self, lease: &Lease) -> Bool {
+        self.descs[lease.desc].busy = self.descs[lease.desc].busy - 1
+        self.retire(lease.desc)
+    }
+
+    /// Close descriptor `fd`: the connection to release now, if there is one.
+    func close(&var self, fd: Int) -> Result<Conn?, IoError> {
+        if fd < 0 || fd >= self.slots.len() || self.slots[fd] < 0 {
+            return IoError.of(NsErr.EBADF)
+        }
+        let d = self.slots[fd]
+        self.slots[fd] = FREE
+        self.descs[d].refs = self.descs[d].refs - 1
+        if self.retire(d) {
+            return self.descs[d].conn
+        }
+        let none: Conn? = None
+        none
+    }
+
+    func dup(&var self, fd: Int) -> Result<Int, IoError> {
+        if fd < 0 || fd >= self.slots.len() || self.slots[fd] < 0 {
+            return IoError.of(NsErr.EBADF)
+        }
+        var n = 0
+        while n < self.slots.len() {
+            if self.slots[n] == FREE {
+                let d = self.slots[fd]
+                self.slots[n] = d
+                self.descs[d].refs = self.descs[d].refs + 1
+                return n
+            }
+            n = n + 1
+        }
+        return IoError.of(NsErr.EMFILE)
+    }
+
+    func peek(&self, fd: Int) -> Peek {
+        if fd < 0 || fd >= self.slots.len() || self.slots[fd] < 0 {
+            return Peek.Closed
+        }
+        Peek.Found(self.descs[self.slots[fd]].conn)
+    }
+
+    func prepare(&self, rel: &[UInt8], mode: UInt32) -> Result<Prepared, IoError> {
+        let path = try absolute(&self.cwd[..], &rel)
+        Prepared(path: move path, mode: (mode & ~self.umask) & PERM_BITS)
+    }
+
+    func path_of(&self, rel: &[UInt8]) -> Result<Vector<UInt8>, IoError> {
+        absolute(&self.cwd[..], &rel)
+    }
+
+    func desc_count(&self) -> Int {
+        self.descs.len()
+    }
+
+    func take_token(&var self) -> Int {
+        var t = 0
+        while t < self.tokens.len() {
+            if not self.tokens[t] {
+                self.tokens[t] = true
+                return t
+            }
+            t = t + 1
+        }
+        -1
+    }
+
+    func give_token(&var self, token: Int) {
+        self.tokens[token] = false
+    }
+
+    /// Begin listing the directory `d`: where to go on, or `EBUSY` when
+    /// another listing of the description is under way.
+    func begin_listing(&var self, d: Int) -> Result<UInt64, IoError> {
+        if self.descs[d].listing {
+            return IoError.of(NsErr.EBUSY)
+        }
+        self.descs[d].listing = true
+        self.descs[d].cookie
+    }
+
+    func end_listing(&var self, d: Int, cookie: UInt64) {
+        self.descs[d].listing = false
+        self.descs[d].cookie = cookie
+    }
+
+    /// Rewind the directory `d`.
+    func rewind(&var self, d: Int) -> Result<Void, IoError> {
+        if self.descs[d].listing {
+            return IoError.of(NsErr.EBUSY)
+        }
+        self.descs[d].cookie = 0
+        return
+    }
+
+    func set_cwd(&var self, path: &Vector<UInt8>) {
+        self.cwd = path.copy()
+    }
+
+    func cwd_copy(&self) -> Vector<UInt8> {
+        self.cwd.copy()
+    }
+
+    func swap_umask(&var self, mask: UInt32) -> UInt32 {
+        let old = self.umask
+        self.umask = mask & 0o777
+        old
+    }
+}
+
+/// The wire's flag word for `flags`.
+func wire_flags(flags: &OpenFlags) -> UInt32 {
+    var w: UInt32 = 0
+    match flags.access {
+        case ReadOnly -> {},
+        case WriteOnly -> { w = W_WRONLY },
+        case ReadWrite -> { w = W_RDWR },
+    }
+    if flags.create { w = w | W_CREAT }
+    if flags.excl { w = w | W_EXCL }
+    if flags.trunc { w = w | W_TRUNC }
+    if flags.append { w = w | W_APPEND }
+    if flags.nonblock { w = w | W_NONBLOCK }
+    if flags.directory { w = w | W_DIRECTORY }
+    w
+}
+
+extension IoError {
+    /// The error of a call the kernel did not answer.
+    public static func failed(f: &Failure) -> IoError {
+        match f {
+            case Gone -> IoError.Gone,
+            case Broken -> IoError.Failed,
+            case Absent -> IoError.NoServer,
+            case Pending -> IoError.Failed,
+        }
+    }
+}
+
+/// The reply, once its status is `Ok`; the server's own status otherwise.
+func said(reply: &Frame) -> Result<Void, IoError> {
+    let status = try reply.status() catch {
+        return IoError.Failed
+    }
+    if status != NsErr.Ok {
+        return IoError.Errno(status)
+    }
+    return
+}
+
+/// The count of a reply to a request that asked `asked` bytes: a server cannot
+/// have moved more.
+func moved(reply: &Frame, asked: Int) -> Result<Int, IoError> {
+    try said(&reply)
+    let count = try Reply.counted(&reply) catch {
+        return IoError.Failed
+    }
+    if count > (asked as UInt64) {
+        return IoError.Failed
+    }
+    return Int.from(truncating: count)
+}
+
+/// What a loop of requests answers: the bytes it moved, or, when it moved
+/// none, the failure that stopped it.
+func outcome(p: &Progress) -> Result<Int, IoError> {
+    if p.done > 0 {
+        return p.done
+    }
+    if let e = p.failure {
+        return e
+    }
+    return 0
+}
+
+extension Core<K> {
+    /// A core over `kernel`: `settings.descriptors` descriptors, none open, the
+    /// working directory the root and the umask 0.
+    public static func new(kernel: K, settings: &Settings) -> Result<Core<K>, IoError> {
+        let bad = settings.descriptors < 1 || settings.list_bytes < NAME_MAX + 2 ||
+                  settings.tokens < 1 || settings.tokens > TOKENS
+        if bad {
+            return IoError.of(NsErr.EINVAL)
+        }
+        var table = Vector<Int>()
+        var descs = Vector<Desc>()
+        var root = Vector<UInt8>()
+        var pool = Vector<Bool>()
+        var n = 0
+        while n < settings.tokens {
+            try pool.push(false) catch { return IoError.of(NsErr.ENOMEM) }
+            n = n + 1
+        }
+        n = 0
+        while n < settings.descriptors {
+            try table.push(FREE) catch { return IoError.of(NsErr.ENOMEM) }
+            n = n + 1
+        }
+        try root.push(0x2F) catch { return IoError.of(NsErr.ENOMEM) }
+        let state = State(slots: move table, descs: move descs, cwd: move root, umask: 0,
+                          tokens: move pool)
+        Core(kernel: move kernel, state: Gate.new(move state), list_bytes: settings.list_bytes)
+    }
+
+    // The table, one window each.
+
+    func reserve(&self, from: Int) -> Result<Taken, IoError> {
+        let got = borrow var s = self.state.lock() { s.reserve(from) }
+        return got
+    }
+
+    func unreserve(&self, taken: &Taken) {
+        borrow var s = self.state.lock() { s.unreserve(&taken) }
+    }
+
+    func install(&self, taken: &Taken, made: &Made) {
+        borrow var s = self.state.lock() { s.install(&taken, &made) }
+    }
+
+    func prepare(&self, rel: &[UInt8], mode: UInt32) -> Result<Prepared, IoError> {
+        let got = borrow var s = self.state.lock() { s.prepare(&rel, mode) }
+        return move got
+    }
+
+    /// `rel` as an absolute path, taken from the working directory.
+    func path_of(&self, rel: &[UInt8]) -> Result<Vector<UInt8>, IoError> {
+        let got = borrow var s = self.state.lock() { s.path_of(&rel) }
+        return move got
+    }
+
+    /// Hold the description of `fd` for a call: its connection stays open until
+    /// `unhold`, whatever becomes of the descriptor.
+    func hold(&self, fd: Int) -> Result<Lease, IoError> {
+        let got = borrow var s = self.state.lock() { s.hold(fd) }
+        return got
+    }
+
+    func unhold(&self, lease: &Lease) {
+        let last = borrow var s = self.state.lock() { s.unhold(&lease) }
+        if last {
+            self.kernel.release(lease.conn)
+        }
+    }
+
+    /// Hold the description of `fd` for as long as the caller wants it, and
+    /// answer its connection, kind and status flags: a child being given the
+    /// descriptor holds it so that a `close` meanwhile does not release it.
+    public func lease(&self, fd: Int) -> Result<Lease, IoError> {
+        self.hold(fd)
+    }
+
+    /// Give back a `lease`.
+    public func end_lease(&self, lease: &Lease) {
+        self.unhold(&lease)
+    }
+
+    /// The connection of descriptor `fd`, if it can be had without waiting for
+    /// a window that is open: the look of a panic's path, which may itself be
+    /// inside one. Nothing is held, so the answer is only as good as the
+    /// moment.
+    ///
+    /// A window that is open when the look is made is answered `NotNow`. One
+    /// that another thread opens between the look and the lock is waited for,
+    /// and a window is a few instructions with no call in it, so that wait is
+    /// short and cannot be for good: a thread that panics inside a window goes
+    /// on to the panic path on the same thread, which then asks here and is
+    /// told `NotNow`, and the process ends there.
+    public func peek(&self, fd: Int) -> Peek {
+        if self.state.is_held() {
+            return Peek.NotNow
+        }
+        borrow var s = self.state.lock() { s.peek(fd) }
+    }
+
+    /// Make `fd` open the description of `conn`, which the process was born
+    /// with or was given: its kind and status flags as the caller knows them.
+    /// `fd` must be free: `EEXIST`, or `EBADF` past the table.
+    public func adopt(&self, fd: Int, conn: Conn, kind: FileKind,
+                      flags: UInt32) -> Result<Void, IoError> {
+        let got = borrow var s = self.state.lock() {
+            s.adopt(fd, &Made(conn: conn, kind: kind, flags: flags))
+        }
+        return got
+    }
+
+    /// Open `path`, taken from the working directory when it is relative, and
+    /// answer the lowest free descriptor. The permission bits of a file made
+    /// are `mode` less the umask.
+    public func open(&self, path: &[UInt8], flags: OpenFlags, mode: UInt32) -> Result<Int, IoError> {
+        let taken = try self.reserve(0)
+        let made = try self.open_reserved(&path, &flags, mode) catch {
+            self.unreserve(&taken)
+            return error
+        }
+        self.install(&taken, &made)
+        return taken.fd
+    }
+
+    func open_reserved(&self, path: &[UInt8], flags: &OpenFlags,
+                       mode: UInt32) -> Result<Made, IoError> {
+        let looked = self.prepare(&path, mode)
+        let prepared = try move looked
+        let wire = wire_flags(&flags)
+        let req = Request.open(wire, prepared.mode)
+        let opened = try self.kernel.open(Target.Namespace, &req, &prepared.path[..]) catch {
+            return IoError.failed(&error)
+        }
+        match opened {
+            case Refused(reply) -> {
+                try said(&reply)
+                return IoError.Failed
+            },
+            case Made(reply, conn) -> {
+                try said(&reply) catch {
+                    self.kernel.release(conn)
+                    return error
+                }
+                let record = try Reply.opened_of(&reply) catch {
+                    self.kernel.release(conn)
+                    return IoError.Failed
+                }
+                // Not every server holds `O_DIRECTORY` to a directory.
+                if flags.directory && record.kind != FileKind.Directory {
+                    self.kernel.release(conn)
+                    return IoError.of(NsErr.ENOTDIR)
+                }
+                return Made(conn: conn, kind: record.kind,
+                            flags: wire & (W_ACCMODE | W_APPEND | W_NONBLOCK))
+            },
+        }
+    }
+
+    /// Close `fd`. The description's connection is released when no other
+    /// descriptor and no call in flight uses it.
+    public func close(&self, fd: Int) -> Result<Void, IoError> {
+        let freed = borrow var s = self.state.lock() { s.close(fd) }
+        let release = try freed
+        if let conn = release {
+            self.kernel.release(conn)
+        }
+        return
+    }
+
+    /// A new descriptor, the lowest free, for the description `fd` holds: the
+    /// offset and the status flags are shared.
+    public func dup(&self, fd: Int) -> Result<Int, IoError> {
+        let got = borrow var s = self.state.lock() { s.dup(fd) }
+        return got
+    }
+
+    /// How many descriptions the table keeps: the ones in use and the ones it
+    /// has freed for the next open, which it does not grow past what was in use
+    /// at once.
+    public func descriptions(&self) -> Int {
+        borrow var s = self.state.lock() { s.desc_count() }
+    }
+
+    /// The kind of file `fd` holds.
+    public func kind(&self, fd: Int) -> Result<FileKind, IoError> {
+        let lease = try self.hold(fd)
+        self.unhold(&lease)
+        lease.kind
+    }
+
+    // The requests that go to a description.
+
+    /// A request on the description held by `lease`, nothing lent, answered
+    /// once its status is `Ok`.
+    func on_desc(&self, lease: &Lease, req: &Request) -> Result<Frame, IoError> {
+        let nothing = Vector<UInt8>()
+        let reply = try self.kernel.exchange(Target.Description(lease.conn), &req,
+                                             &nothing[..]) catch {
+            return IoError.failed(&error)
+        }
+        try said(&reply)
+        return reply
+    }
+
+    // Reads.
+
+    /// Read into `into` from the description's offset, which the server keeps
+    /// and moves: the bytes read, 0 at the end of the file. A regular file is
+    /// read until `into` is full or an answer is short; any other kind is one
+    /// request, answered with what the first answer holds, and holds the
+    /// calling thread for as long as the server holds the request. A request of
+    /// a regular file over `PIECE_BYTES` is a transfer.
+    public func read(&self, fd: Int, into: &var [UInt8]) -> Result<Int, IoError> {
+        let lease = try self.hold(fd)
+        let result = self.read_held(&lease, &var into, false, 0)
+        self.unhold(&lease)
+        return result
+    }
+
+    /// `read` at `offset`, moving no offset.
+    public func read_at(&self, fd: Int, into: &var [UInt8], offset: Int) -> Result<Int, IoError> {
+        if offset < 0 {
+            return IoError.of(NsErr.EINVAL)
+        }
+        let lease = try self.hold(fd)
+        let result = self.read_held(&lease, &var into, true, offset)
+        self.unhold(&lease)
+        return result
+    }
+
+    func read_held(&self, lease: &Lease, into: &var [UInt8], explicit: Bool,
+                   offset: Int) -> Result<Int, IoError> {
+        if lease.kind == FileKind.Directory {
+            return IoError.of(NsErr.EISDIR)
+        }
+        let regular = lease.kind == FileKind.Regular
+        if regular && into.len() > PIECE_BYTES {
+            let token = self.take_token()
+            if token >= 0 {
+                let result = self.read_transfer(&lease, &var into, explicit, offset, token)
+                self.give_token(token)
+                return result
+            }
+        }
+        let p = self.read_loop(&lease, &var into, regular, explicit, offset, -1)
+        return outcome(&p)
+    }
+
+    func take_token(&self) -> Int {
+        borrow var s = self.state.lock() { s.take_token() }
+    }
+
+    func give_token(&self, token: Int) {
+        borrow var s = self.state.lock() { s.give_token(token) }
+    }
+
+    func read_transfer(&self, lease: &Lease, into: &var [UInt8], explicit: Bool, offset: Int,
+                       token: Int) -> Result<Int, IoError> {
+        let size = UInt64.from(truncating: into.len())
+        var begin = Request.begin(false, size, token as UInt8)
+        if explicit {
+            begin = Request.begin_at(false, size, token as UInt8, UInt64.from(truncating: offset))
+        }
+        let claim = try self.kernel.post(lease.conn, &begin) catch {
+            return IoError.failed(&error)
+        }
+        let p = self.read_loop(&lease, &var into, true, explicit, offset, token)
+        return self.end_transfer(claim, &p)
+    }
+
+    /// The requests of a read into `into`, each a piece of the open transfer
+    /// when `token` is not negative.
+    func read_loop(&self, lease: &Lease, into: &var [UInt8], regular: Bool, explicit: Bool,
+                   offset: Int, token: Int) -> Progress {
+        var done = 0
+        while done < into.len() {
+            let n = (into.len() - done).min(PIECE_BYTES)
+            let len = UInt32.from(truncating: n)
+            var req = Request.read(len)
+            if explicit {
+                req = Request.read_at(len, UInt64.from(truncating: offset + done))
+            }
+            if token >= 0 {
+                req = Request.read_piece(len, token as UInt8)
+            }
+            let reply = try self.kernel.exchange_into(Target.Description(lease.conn), &req,
+                                                      &var into[done..(done + n)]) catch {
+                return Progress(done: done, failure: IoError.failed(&error))
+            }
+            let count = try moved(&reply, n) catch {
+                return Progress(done: done, failure: error)
+            }
+            done = done + count
+            if count < n || not regular {
+                break
+            }
+        }
+        return Progress(done: done, failure: None)
+    }
+
+    /// End the transfer whose loop made `p`, and answer what it moved.
+    ///
+    /// A loop that ran to its end or to a short answer ended the transfer,
+    /// which the server answers with the count. One cut by a failed request
+    /// leaves the transfer open and the claim unanswered, so the claim is let
+    /// go, which releases the server's hold. With no byte moved, a `Begin` the
+    /// server refused is answered by then, and its error is the call's.
+    func end_transfer(&self, claim: Claim, p: &Progress) -> Result<Int, IoError> {
+        if let cut = p.failure {
+            if p.done > 0 {
+                self.kernel.drop_claim(claim)
+                return p.done
+            }
+            let answer = try self.kernel.resolve(claim, Resolve.OrDrop) catch {
+                return cut
+            }
+            try said(&answer) catch {
+                return error
+            }
+            return cut
+        }
+        let answer = try self.kernel.resolve(claim, Resolve.Wait) catch {
+            if p.done > 0 {
+                return p.done
+            }
+            return IoError.failed(&error)
+        }
+        let count = try moved(&answer, p.done) catch {
+            if p.done > 0 {
+                return p.done
+            }
+            return error
+        }
+        return count
+    }
+
+    // Writes.
+
+    /// Write `from` at the description's offset: the bytes the server took,
+    /// which are fewer than `from` holds when an answer was short, and never
+    /// more. A short write is the count, so a caller that wants every byte
+    /// writes the rest.
+    public func write(&self, fd: Int, from: &[UInt8]) -> Result<Int, IoError> {
+        let lease = try self.hold(fd)
+        let result = self.write_held(&lease, &from, false, 0)
+        self.unhold(&lease)
+        return result
+    }
+
+    /// `write` at `offset`, moving no offset.
+    public func write_at(&self, fd: Int, from: &[UInt8], offset: Int) -> Result<Int, IoError> {
+        if offset < 0 {
+            return IoError.of(NsErr.EINVAL)
+        }
+        let lease = try self.hold(fd)
+        let result = self.write_held(&lease, &from, true, offset)
+        self.unhold(&lease)
+        return result
+    }
+
+    func write_held(&self, lease: &Lease, from: &[UInt8], explicit: Bool,
+                    offset: Int) -> Result<Int, IoError> {
+        if lease.kind == FileKind.Directory {
+            return IoError.of(NsErr.EISDIR)
+        }
+        if from.len() > PIECE_BYTES && lease.kind == FileKind.Regular {
+            let token = self.take_token()
+            if token >= 0 {
+                let result = self.write_transfer(&lease, &from, explicit, offset, token)
+                self.give_token(token)
+                return result
+            }
+        }
+        let p = self.write_loop(&lease, &from, explicit, offset, -1)
+        return outcome(&p)
+    }
+
+    func write_transfer(&self, lease: &Lease, from: &[UInt8], explicit: Bool, offset: Int,
+                        token: Int) -> Result<Int, IoError> {
+        let size = UInt64.from(truncating: from.len())
+        var begin = Request.begin(true, size, token as UInt8)
+        if explicit {
+            begin = Request.begin_at(true, size, token as UInt8, UInt64.from(truncating: offset))
+        }
+        let claim = try self.kernel.post(lease.conn, &begin) catch {
+            return IoError.failed(&error)
+        }
+        let p = self.write_loop(&lease, &from, explicit, offset, token)
+        return self.end_transfer(claim, &p)
+    }
+
+    /// The requests of a write of `from`, each a piece of the open transfer
+    /// when `token` is not negative. A request that answers fewer bytes than it
+    /// sent ends the loop, with the count so far.
+    func write_loop(&self, lease: &Lease, from: &[UInt8], explicit: Bool, offset: Int,
+                    token: Int) -> Progress {
+        var done = 0
+        while done < from.len() {
+            let n = (from.len() - done).min(PIECE_BYTES)
+            let len = UInt32.from(truncating: n)
+            var req = Request.write(len)
+            if explicit {
+                req = Request.write_at(len, UInt64.from(truncating: offset + done))
+            }
+            if token >= 0 {
+                req = Request.write_piece(len, token as UInt8)
+            }
+            var sent = Vector<UInt8>()
+            if n <= MAX_INLINE_DATA {
+                var inline: [UInt8; MAX_INLINE_DATA] = [0; MAX_INLINE_DATA]
+                var i = 0
+                while i < n {
+                    inline[i] = from[done + i]
+                    i = i + 1
+                }
+                req = req.with_inline(&inline, n)
+            }
+            // One request: the bytes ride inline, or are lent, never both.
+            let answered = if n <= MAX_INLINE_DATA {
+                self.kernel.exchange(Target.Description(lease.conn), &req, &sent[..])
+            } else {
+                self.kernel.exchange(Target.Description(lease.conn), &req,
+                                     &from[done..(done + n)])
+            }
+            let reply = try answered catch {
+                return Progress(done: done, failure: IoError.failed(&error))
+            }
+            let count = try moved(&reply, n) catch {
+                return Progress(done: done, failure: error)
+            }
+            done = done + count
+            if count < n {
+                break
+            }
+        }
+        return Progress(done: done, failure: None)
+    }
+
+    // Offsets and sizes.
+
+    /// Move the description's offset, which the server keeps: the new offset.
+    /// A directory can only be rewound, with `Whence.Set` to 0.
+    public func seek(&self, fd: Int, offset: Int, whence: Whence) -> Result<Int, IoError> {
+        let lease = try self.hold(fd)
+        let result = self.seek_held(&lease, offset, whence)
+        self.unhold(&lease)
+        return result
+    }
+
+    func seek_held(&self, lease: &Lease, offset: Int, whence: Whence) -> Result<Int, IoError> {
+        if lease.kind == FileKind.Directory {
+            if whence != Whence.Set || offset != 0 {
+                return IoError.of(NsErr.EINVAL)
+            }
+            let rewound = borrow var s = self.state.lock() { s.rewind(lease.desc) }
+            try rewound
+            return 0
+        }
+        var origin: UInt32 = 0
+        match whence {
+            case Set -> {},
+            case Cur -> { origin = 1 },
+            case End -> { origin = 2 },
+        }
+        let reply = try self.on_desc(&lease, &Request.seek(UInt64.from(truncating: offset),
+                                                           origin))
+        let at = try Reply.counted(&reply) catch {
+            return IoError.Failed
+        }
+        guard let position = Int.from(at) else {
+            return IoError.Overflow
+        }
+        return position
+    }
+
+    /// Set the length of the file `fd` holds.
+    public func truncate(&self, fd: Int, length: Int) -> Result<Void, IoError> {
+        if length < 0 {
+            return IoError.of(NsErr.EINVAL)
+        }
+        let lease = try self.hold(fd)
+        let result = self.on_desc(&lease, &Request.truncate(UInt64.from(truncating: length)))
+        self.unhold(&lease)
+        let _ = try result
+        return
+    }
+
+    // Records.
+
+    /// The record of the file `fd` holds.
+    public func stat_fd(&self, fd: Int) -> Result<Metadata, IoError> {
+        let lease = try self.hold(fd)
+        let result = self.on_desc(&lease, &Request.fstat())
+        self.unhold(&lease)
+        let reply = try result
+        return try self.metadata_of(&reply)
+    }
+
+    func metadata_of(&self, reply: &Frame) -> Result<Metadata, IoError> {
+        let record = try Reply.stat_of(&reply) catch {
+            return IoError.Failed
+        }
+        return Metadata.of(&record)
+    }
+
+    /// A request on the namespace with the absolute path of `rel`, answered
+    /// once its status is `Ok`.
+    func on_path(&self, rel: &[UInt8], req: &Request) -> Result<Frame, IoError> {
+        let abs = try self.path_of(&rel)
+        let reply = try self.kernel.exchange(Target.Namespace, &req, &abs[..]) catch {
+            return IoError.failed(&error)
+        }
+        try said(&reply)
+        return reply
+    }
+
+    /// The record of the file `path` names. No name is a symbolic link, so
+    /// `follow` changes nothing the server answers.
+    public func stat(&self, path: &[UInt8], follow: Bool) -> Result<Metadata, IoError> {
+        var flags: UInt32 = 0
+        if not follow {
+            flags = AT_NOFOLLOW
+        }
+        let reply = try self.on_path(&path, &Request.stat(flags))
+        return try self.metadata_of(&reply)
+    }
+
+    // Names.
+
+    /// Make the directory `path`, with `mode` less the umask.
+    public func mkdir(&self, path: &[UInt8], mode: UInt32) -> Result<Void, IoError> {
+        let prepared = try self.prepare(&path, mode)
+        let reply = try self.kernel.exchange(Target.Namespace, &Request.mkdir(prepared.mode),
+                                             &prepared.path[..]) catch {
+            return IoError.failed(&error)
+        }
+        return try said(&reply)
+    }
+
+    /// Remove the name `path`: a file, never a directory.
+    public func unlink(&self, path: &[UInt8]) -> Result<Void, IoError> {
+        let _ = try self.on_path(&path, &Request.unlink(0))
+        return
+    }
+
+    /// Remove the empty directory `path`.
+    public func rmdir(&self, path: &[UInt8]) -> Result<Void, IoError> {
+        let _ = try self.on_path(&path, &Request.unlink(W_REMOVEDIR))
+        return
+    }
+
+    /// Rename `from` to `to`; `EXDEV` across mounts, as the server says it.
+    public func rename(&self, from: &[UInt8], to: &[UInt8]) -> Result<Void, IoError> {
+        let reply = try self.on_pair(&from, &to, &Request.rename())
+        return try said(&reply)
+    }
+
+    /// Make `to` another name of the file `from` names.
+    public func link(&self, from: &[UInt8], to: &[UInt8]) -> Result<Void, IoError> {
+        let reply = try self.on_pair(&from, &to, &Request.link())
+        return try said(&reply)
+    }
+
+    func on_pair(&self, from: &[UInt8], to: &[UInt8], req: &Request) -> Result<Frame, IoError> {
+        let first = try self.path_of(&from)
+        let second = try self.path_of(&to)
+        let reply = try self.kernel.exchange_pair(Target.Namespace, &req, &first[..],
+                                                  &second[..]) catch {
+            return IoError.failed(&error)
+        }
+        return reply
+    }
+
+    /// Whether `path` exists and may be accessed as `mode` says (4 read, 2
+    /// write, 1 execute, 0 existence).
+    public func access(&self, path: &[UInt8], mode: UInt32) -> Result<Void, IoError> {
+        if (mode & ~7) != 0 {
+            return IoError.of(NsErr.EINVAL)
+        }
+        let _ = try self.on_path(&path, &Request.access(mode))
+        return
+    }
+
+    /// Set the permission bits of the file `path` names.
+    public func chmod(&self, path: &[UInt8], mode: UInt32) -> Result<Void, IoError> {
+        let _ = try self.on_path(&path, &Request.chmod(mode & PERM_BITS))
+        return
+    }
+
+    /// Set the times of the file `path` names.
+    public func set_times(&self, path: &[UInt8], atime: TimeSpec,
+                          mtime: TimeSpec) -> Result<Void, IoError> {
+        if atime.sec < 0 || atime.nsec < 0 || mtime.sec < 0 || mtime.nsec < 0 {
+            return IoError.of(NsErr.EINVAL)
+        }
+        let req = Request.utimens(UInt64.from(truncating: atime.sec),
+                                  UInt64.from(truncating: atime.nsec),
+                                  UInt64.from(truncating: mtime.sec),
+                                  UInt64.from(truncating: mtime.nsec))
+        let _ = try self.on_path(&path, &req)
+        return
+    }
+
+    // The working directory.
+
+    /// Make `path` the working directory: it must name a directory.
+    public func chdir(&self, path: &[UInt8]) -> Result<Void, IoError> {
+        let abs = try self.path_of(&path)
+        let record = try self.stat(&abs[..], true)
+        if record.kind != FileKind.Directory {
+            return IoError.of(NsErr.ENOTDIR)
+        }
+        borrow var s = self.state.lock() { s.set_cwd(&abs) }
+        return
+    }
+
+    /// The working directory, a canonical absolute path.
+    public func getcwd(&self) -> Vector<UInt8> {
+        borrow var s = self.state.lock() { s.cwd_copy() }
+    }
+
+    /// The absolute path of `path`, once the server says it exists. No name is
+    /// a symbolic link, so this is the path made canonical and one look.
+    public func canonical(&self, path: &[UInt8]) -> Result<Vector<UInt8>, IoError> {
+        let abs = try self.path_of(&path)
+        let _ = try self.stat(&abs[..], true)
+        return move abs
+    }
+
+    /// Set the file creation mask to the permission bits of `mask`: the old
+    /// one.
+    public func set_umask(&self, mask: UInt32) -> UInt32 {
+        borrow var s = self.state.lock() { s.swap_umask(mask) }
+    }
+
+    // Directories.
+
+    /// The next entries of the directory `fd` holds, as the server lists them:
+    /// as many as one answer of `Settings.list_bytes` holds, none at the end.
+    /// `seek` to 0 rewinds. A second listing of one description while one is
+    /// under way is `EBUSY`.
+    public func read_dir(&self, fd: Int) -> Result<Vector<DirEntry>, IoError> {
+        let lease = try self.hold(fd)
+        let result = self.list_held(&lease)
+        self.unhold(&lease)
+        return move result
+    }
+
+    func list_held(&self, lease: &Lease) -> Result<Vector<DirEntry>, IoError> {
+        if lease.kind != FileKind.Directory {
+            return IoError.of(NsErr.ENOTDIR)
+        }
+        let begun = borrow var s = self.state.lock() { s.begin_listing(lease.desc) }
+        let cookie = try begun
+        var next = cookie
+        let result = self.list_from(&lease, cookie, &var next)
+        borrow var s = self.state.lock() { s.end_listing(lease.desc, next) }
+        return move result
+    }
+
+    /// One `Readdir` from `cookie`: the entries of its answer, and in `next`
+    /// where the listing goes on.
+    func list_from(&self, lease: &Lease, cookie: UInt64,
+                   next: &var UInt64) -> Result<Vector<DirEntry>, IoError> {
+        var buf = Vector<UInt8>()
+        var i = 0
+        while i < self.list_bytes {
+            try buf.push(0) catch { return IoError.of(NsErr.ENOMEM) }
+            i = i + 1
+        }
+        let want = UInt32.from(truncating: self.list_bytes)
+        let reply = try self.kernel.exchange_into(Target.Description(lease.conn),
+                                                  &Request.readdir(cookie, want),
+                                                  &var buf[..]) catch {
+            return IoError.failed(&error)
+        }
+        try said(&reply)
+        let answer = try Reply.readdir_of(&reply) catch {
+            return IoError.Failed
+        }
+        if answer.count > (self.list_bytes as UInt64) {
+            return IoError.Failed
+        }
+        let len = Int.from(truncating: answer.count)
+        var out = Vector<DirEntry>()
+        var at = 0
+        while at < len {
+            if len - at < 3 {
+                return IoError.Failed
+            }
+            let kind = FileKind.from(raw: buf[at])
+            let size = buf[at + 1] as Int
+            if kind == None || size == 0 || at + 2 + size > len {
+                return IoError.Failed
+            }
+            var name = Vector<UInt8>()
+            var k = 0
+            while k < size {
+                try name.push(buf[at + 2 + k]) catch { return IoError.of(NsErr.ENOMEM) }
+                k = k + 1
+            }
+            try out.push(DirEntry(kind: kind!, name: move name)) catch {
+                return IoError.of(NsErr.ENOMEM)
+            }
+            at = at + 2 + size
+        }
+        next = answer.next
+        return move out
+    }
+}

@@ -1,0 +1,110 @@
+// Six threads that open, copy, close, read, write, list and lease on the same
+// few descriptors, in every order. Each answer is one that some order gives,
+// each connection is released once, and nothing is left. The seeds are fixed.
+// The fake server ends the test when a connection is used after its release.
+import nscore.testfs.{TestFs}
+import nsproto.{FileKind}
+import sosstd.core.{Core}
+import sosstd.fake.{FakeKernel}
+import sosstd.harness.{bytes, check, code_of, core_over, core_tokens, filled}
+import sosstd.meta.{Access, OpenFlags, Whence}
+
+struct Rand { s: UInt64 }
+extension Rand {
+    func next(&var self, n: Int) -> Int {
+        self.s = self.s &* 6364136223846793005 &+ 1442695040888963407
+        ((self.s >> 33) % (n as UInt64)) as Int
+    }
+}
+
+func allowed(code: Int, what: String) {
+    let fine = code == 0 || code == 9 || code == 24 || code == 16 || code == 21 || code == 20 || code == 22
+    check(fine, "{what} answered {code}")
+}
+
+func worker(shared: Arc<Core<FakeKernel>>, seed: UInt64, rounds: Int) -> Int {
+    var made = 0
+    var r = Rand(s: seed)
+    borrow let core = shared.value() {
+        for _ in 0..rounds {
+            let fd = r.next(9)
+            match r.next(12) {
+                case 0 -> {
+                    let got = core.open(&bytes("/big")[..], OpenFlags.of(Access.ReadWrite), 0)
+                    if got.is_ok() { made += 1 }
+                    allowed(code_of(&got), "open")
+                },
+                case 1 -> {
+                    var dir = OpenFlags.of(Access.ReadOnly)
+                    dir.directory = true
+                    let got = core.open(&bytes("/d")[..], dir, 0)
+                    if got.is_ok() { made += 1 }
+                    allowed(code_of(&got), "open of a directory")
+                },
+                case 2 -> allowed(code_of(&core.close(fd)), "close"),
+                case 3 -> allowed(code_of(&core.close(fd)), "close"),
+                case 4 -> allowed(code_of(&core.dup(fd)), "dup"),
+                case 5 -> {
+                    var buf = filled(9000 + r.next(12000), 0)
+                    let got = core.read_at(fd, &var buf[..], r.next(2000))
+                    allowed(code_of(&got), "a long read")
+                    if got.is_ok() { let n = try! got; check(n == buf.len() && buf[0] == 0x5A && buf[n - 1] == 0x5A, "a long read is whole: {n} of {buf.len()}") }
+                },
+                case 6 -> {
+                    let data = filled(8193 + r.next(9000), 0x5A)
+                    let got = core.write_at(fd, &data[..], r.next(3000))
+                    allowed(code_of(&got), "a long write")
+                    if got.is_ok() { let n = try! got; check(n == data.len(), "a long write is whole: {n} of {data.len()}") }
+                },
+                case 7 -> {
+                    var buf = filled(1 + r.next(40), 0)
+                    allowed(code_of(&core.read(fd, &var buf[..])), "read")
+                },
+                case 8 -> allowed(code_of(&core.read_dir(fd)), "list"),
+                case 9 -> allowed(code_of(&core.seek(fd, 0, Whence.Set)), "seek"),
+                case 10 -> {
+                    match core.lease(fd) {
+                        case Ok(l) -> {
+                            allowed(code_of(&core.close(fd)), "close under a lease")
+                            core.end_lease(&l)
+                        },
+                        case Err(e) -> allowed(e.code(), "lease")
+                    }
+                },
+                case _ -> { let _ = core.peek(fd) }
+            }
+        }
+    }
+    made
+}
+
+func run(seed: UInt64, tokens: Int) {
+    var t = TestFs.new()
+    let _ = t.add_filled("/big", 36000, 0x5A)
+    let _ = t.add_dir("/d")
+    let _ = t.add_file("/d/x", "")
+    let _ = t.add_file("/d/y", "")
+    let shared = try! Arc(value: core_tokens(t, tokens))
+    let group = try! TaskGroup(threads: 6)
+    var tasks = Vector<Task<Int>>()
+    for i in 0..6 { try! tasks.push(group.spawn(worker(shared, seed * 100 + (i as UInt64), 500))) }
+    var made = 0
+    for i in 0..6 { made += tasks[i].join() }
+    borrow let core = shared.value() {
+        for fd in 0..16 { let _ = core.close(fd) }
+        check(core.kernel.open_conns() == 0, "seed {seed}: {core.kernel.open_conns()} connections left")
+        check(core.kernel.released() == made, "seed {seed}: {core.kernel.released()} released of {made}")
+        check(core.kernel.dropped() == 0, "seed {seed}: a claim was let go")
+        var fds = 0
+        while core.open(&bytes("/big")[..], OpenFlags.of(Access.ReadOnly), 0).is_ok() { fds += 1 }
+        check(fds == 16, "seed {seed}: {fds} descriptors free at the end")
+        var buf = filled(20000, 0)
+        let before = core.kernel.begins()
+        for _ in 0..tokens { let _ = try! core.read_at(0, &var buf[..], 0) }
+        check(core.kernel.begins() - before == tokens, "seed {seed}: a token was lost")
+    }
+}
+
+func main() {
+    for seed in 1..13 { run(seed as UInt64, if seed % 2 == 0 { 2 } else { 5 }) }
+}

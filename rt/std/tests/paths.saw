@@ -1,0 +1,99 @@
+// The rule that makes a path absolute, by the table of paths that the POSIX
+// core's test reads too: `.` and `..` are lexical, a `..` at the root stays,
+// a name is bytes, and what is too long, empty or holds a NUL is refused.
+
+import std.file.{File}
+import std.path.{Path}
+import sosstd.harness.{check}
+import sosstd.paths.{absolute}
+
+func hex(b: UInt8) -> Int {
+    if b >= 0x30 && b <= 0x39 {
+        return (b - 0x30) as Int
+    }
+    return ((b | 0x20) - 0x61 + 10) as Int
+}
+
+/// The bytes a table field stands for.
+func decode(text: String) -> Vector<UInt8> {
+    var out = Vector<UInt8>()
+    var i = 0
+    while i < text.len() {
+        let c = text.byte_at(i)
+        if c == 0x5C && text.byte_at(i + 1) == 0x30 {
+            try! out.push(0)
+            i = i + 2
+        } else if c == 0x5C && text.byte_at(i + 1) == 0x78 {
+            try! out.push(((hex(text.byte_at(i + 2)) * 16 + hex(text.byte_at(i + 3))) as UInt8))
+            i = i + 4
+        } else if c == 0x3C {
+            var j = i + 1
+            var n = 0
+            while text.byte_at(j) != 0x3A {
+                n = n * 10 + ((text.byte_at(j) - 0x30) as Int)
+                j = j + 1
+            }
+            let fill = text.byte_at(j + 1)
+            var k = 0
+            while k < n {
+                try! out.push(fill)
+                k = k + 1
+            }
+            i = j + 3
+        } else {
+            try! out.push(c)
+            i = i + 1
+        }
+    }
+    move out
+}
+
+func errno_named(name: String) -> Int {
+    if name == "ENOENT" { return 2 }
+    if name == "EINVAL" { return 22 }
+    if name == "ENAMETOOLONG" { return 36 }
+    panic("the table names an error this test does not know: {}", name)
+}
+
+func same(a: &Vector<UInt8>, b: &Vector<UInt8>) -> Bool {
+    if a.len() != b.len() {
+        return false
+    }
+    var i = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+func main() {
+    var file = try! File.open(Path(s: "tests/paths.txt"))
+    let text = try! (try! file.read()).to_string()
+    var rows = 0
+    for line in text.lines() {
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let fields = try! line.split("\t")
+        check(fields.len() == 3, "a row has three fields: {line}")
+        let cwd = decode(fields[0])
+        let rel = decode(fields[1])
+        let expected = fields[2]
+        match absolute(&cwd[..], &rel[..]) {
+            case Ok(got) -> {
+                check(not expected.starts_with("!"), "{line} is refused")
+                let want = decode(expected)
+                check(same(&got, &want), "{line}")
+            },
+            case Err(e) -> {
+                check(expected.starts_with("!"), "{line} is answered")
+                check(e.code() == errno_named(expected.substring(1, expected.len())), "{line}: {e.code()}")
+            },
+        }
+        rows = rows + 1
+    }
+    check(rows > 20, "the table was read")
+}

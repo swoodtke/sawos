@@ -1,0 +1,118 @@
+// The core's rule that makes a path absolute, by the table of paths the
+// `sosstd` test reads too (`rt/std/tests/paths.txt`): the two implement one
+// rule, and one table holds both. The core takes C strings, which cannot hold a
+// NUL, so the rows that expect `EINVAL` for one are the other's alone.
+
+import std.file.{File}
+import std.path.{Path as FsPath}
+import sosposix.cabi.views.{Path}
+import sosposix.core.errno.{Errno}
+import sosposix.core.ns.{Dir, built_at, resolve}
+import sosposix.core.state.{reset}
+import sosposix.core.table.{set_cwd}
+
+unsafe static var CWD: [UInt8; 8192] = [0; 8192]
+unsafe static var REL: [UInt8; 8192] = [0; 8192]
+unsafe static var WANT: [UInt8; 8192] = [0; 8192]
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func hex(b: UInt8) -> Int {
+    if b >= 0x30 && b <= 0x39 {
+        return (b - 0x30) as Int
+    }
+    return ((b | 0x20) - 0x61 + 10) as Int
+}
+
+/// The bytes a table field stands for, written to `out`: how many.
+func decode(text: String, out: UnsafePointer<UInt8>) unsafe -> Int {
+    var n = 0
+    var i = 0
+    while i < text.len() {
+        let c = text.byte_at(i)
+        if c == 0x5C && text.byte_at(i + 1) == 0x30 {
+            out[n] = 0
+            n = n + 1
+            i = i + 2
+        } else if c == 0x5C && text.byte_at(i + 1) == 0x78 {
+            out[n] = ((hex(text.byte_at(i + 2)) * 16 + hex(text.byte_at(i + 3))) as UInt8)
+            n = n + 1
+            i = i + 4
+        } else if c == 0x3C {
+            var j = i + 1
+            var count = 0
+            while text.byte_at(j) != 0x3A {
+                count = count * 10 + ((text.byte_at(j) - 0x30) as Int)
+                j = j + 1
+            }
+            let fill = text.byte_at(j + 1)
+            var k = 0
+            while k < count {
+                out[n] = fill
+                n = n + 1
+                k = k + 1
+            }
+            i = j + 3
+        } else {
+            out[n] = c
+            n = n + 1
+            i = i + 1
+        }
+    }
+    n
+}
+
+func errno_named(name: String) -> Errno {
+    if name == "ENOENT" { return Errno.ENOENT }
+    if name == "ENAMETOOLONG" { return Errno.ENAMETOOLONG }
+    panic("the table names an error this test does not know: {}", name)
+}
+
+func main() unsafe {
+    var file = try! File.open(FsPath(s: "../../rt/std/tests/paths.txt"))
+    let text = try! (try! file.read()).to_string()
+    let cwd = (&var CWD[0]) as UnsafePointer<UInt8>
+    let rel = (&var REL[0]) as UnsafePointer<UInt8>
+    let want = (&var WANT[0]) as UnsafePointer<UInt8>
+    var rows = 0
+    for line in text.lines() {
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let fields = try! line.split("\t")
+        check(fields.len() == 3, "a row has three fields: {line}")
+        if fields[2] == "!EINVAL" {
+            continue
+        }
+        reset()
+        let cwd_len = decode(fields[0], cwd)
+        set_cwd(cwd as UInt, cwd_len)
+        let rel_len = decode(fields[1], rel)
+        let path = Path(addr: rel as UInt, len: rel_len)
+        let expected = fields[2]
+        match resolve(Dir.Cwd, path, 0) {
+            case Ok(len) -> {
+                check(not expected.starts_with("!"), "{line} is refused")
+                let want_len = decode(expected, want)
+                check(len == want_len, "{line}: length {len}")
+                let got = built_at(0) as UnsafePointer<UInt8>
+                var i = 0
+                while i < len {
+                    check(got[i] == want[i], "{line}: byte {i}")
+                    i = i + 1
+                }
+            },
+            case Err(e) -> {
+                check(expected.starts_with("!"), "{line} is answered")
+                check(e == errno_named(expected.substring(1, expected.len())), "{line}")
+            },
+        }
+        rows = rows + 1
+    }
+    check(rows > 20, "the table was read")
+}

@@ -1,0 +1,88 @@
+// A number that is no descriptor, at each edge of the table: below 0, the last
+// one when it is closed, the one past the table and far past it. Every
+// operation on one is `EBADF`, and asks nothing.
+
+import nscore.testfs.{TestFs}
+import nsproto.{FileKind}
+import sosstd.core.{Core, Peek, Settings, TOKENS}
+import sosstd.fake.{FakeKernel}
+import sosstd.harness.{bytes, check, code_of, core_over, filled}
+import sosstd.kernel.{Conn}
+import sosstd.meta.{Access, OpenFlags, Whence}
+
+static ROOM: Int = 4
+
+func tree() -> TestFs {
+    var t = TestFs.new()
+    let _ = t.add_file("/a", "hello")
+    let _ = t.add_dir("/d")
+    t
+}
+
+func main() {
+    bad_numbers()
+    adopting()
+    settings()
+}
+
+func bad_numbers() {
+    let core = core_over(tree(), ROOM, 4096)
+    let before = core.kernel.calls()
+    var fd = -3
+    while fd <= ROOM + 2 {
+        // 0 to ROOM - 1 are in the table and closed; the others are not.
+        var buf = filled(4, 0)
+        let data = bytes("xy")
+        check(code_of(&core.close(fd)) == 9, "close {fd}")
+        check(code_of(&core.dup(fd)) == 9, "dup {fd}")
+        check(code_of(&core.read(fd, &var buf[..])) == 9, "read {fd}")
+        check(code_of(&core.read_at(fd, &var buf[..], 0)) == 9, "read_at {fd}")
+        check(code_of(&core.write(fd, &data[..])) == 9, "write {fd}")
+        check(code_of(&core.write_at(fd, &data[..], 0)) == 9, "write_at {fd}")
+        check(code_of(&core.seek(fd, 0, Whence.Set)) == 9, "seek {fd}")
+        check(code_of(&core.truncate(fd, 0)) == 9, "truncate {fd}")
+        check(code_of(&core.stat_fd(fd)) == 9, "stat_fd {fd}")
+        check(code_of(&core.read_dir(fd)) == 9, "read_dir {fd}")
+        check(code_of(&core.kind(fd)) == 9, "kind {fd}")
+        check(code_of(&core.lease(fd)) == 9, "lease {fd}")
+        match core.peek(fd) {
+            case Closed -> {},
+            case _ -> check(false, "peek {fd}"),
+        }
+        fd = fd + 1
+    }
+    check(core.kernel.calls() == before, "and the server was asked nothing")
+}
+
+func adopting() {
+    let core = core_over(tree(), ROOM, 4096)
+    check(code_of(&core.adopt(-1, Conn(id: 9), FileKind.Pipe, 0)) == 9, "adopt below 0")
+    check(code_of(&core.adopt(ROOM, Conn(id: 9), FileKind.Pipe, 0)) == 9, "adopt past the table")
+    check(code_of(&core.adopt(0, Conn(id: 9), FileKind.Pipe, 0)) == 0, "adopt at 0")
+    check(code_of(&core.adopt(ROOM - 1, Conn(id: 9), FileKind.Pipe, 0)) == 0, "adopt at the last")
+    check(code_of(&core.adopt(0, Conn(id: 9), FileKind.Pipe, 0)) == 17, "adopt at 0 again")
+    check(code_of(&core.adopt(ROOM - 1, Conn(id: 9), FileKind.Pipe, 0)) == 17, "and at the last again")
+    check(try! core.kind(ROOM - 1) == FileKind.Pipe, "the last is open")
+    check(try! core.open(&bytes("/a")[..], OpenFlags.of(Access.ReadOnly), 0) == 1, "open goes around them")
+}
+
+/// The code `Core.new` answers for these settings: 0 when it makes a core.
+func made(descriptors: Int, list_bytes: Int, tokens: Int) -> Int {
+    let kernel = FakeKernel.new(tree())
+    let got = Core.new(move kernel, &Settings(descriptors: descriptors, list_bytes: list_bytes,
+                                              tokens: tokens))
+    match got {
+        case Ok(_) -> 0,
+        case Err(e) -> e.code(),
+    }
+}
+
+func settings() {
+    check(made(1, 4096, 1) == 0, "a table of one descriptor and one token")
+    check(made(0, 4096, 1) == 22, "no descriptors")
+    check(made(1, 256, 1) == 22, "a room that cannot hold a name")
+    check(made(1, 257, 1) == 0, "the least room")
+    check(made(1, 4096, 0) == 22, "no tokens")
+    check(made(1, 4096, TOKENS + 1) == 22, "more tokens than a byte names")
+    check(made(1, 4096, TOKENS) == 0, "all of them")
+}

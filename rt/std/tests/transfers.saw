@@ -1,0 +1,163 @@
+// Requests over one piece: a regular file's read or write of more than
+// `PIECE_BYTES` is a transfer (a `Begin`, its pieces, the claim resolved), a
+// short answer ends the loop with the count so far and is never reported as
+// whole, and a `Begin` the server refuses is the call's error.
+
+import nscore.testfs.{TestFs}
+import sosstd.harness.{bytes, check, code_of, core_for, filled}
+import sosstd.meta.{Access, OpenFlags}
+
+func main() {
+    big_reads()
+    big_writes()
+    short_writes()
+    refused_begin()
+    small_requests_are_not_transfers()
+    cut_transfers()
+    lying_counts()
+    lost_claims()
+}
+
+func tree() -> TestFs {
+    var t = TestFs.new()
+    let _ = t.add_filled("/big", 30000, 0x5A)
+    let _ = t.add_filled("/full", 36860, 0x11)
+    let _ = t.add_file("/small", "tiny")
+    t
+}
+
+func all_are(v: &Vector<UInt8>, from: Int, to: Int, b: UInt8) -> Bool {
+    var i = from
+    while i < to {
+        if v[i] != b { return false }
+        i = i + 1
+    }
+    true
+}
+
+func big_reads() {
+    let core = core_for(tree())
+    let path = bytes("/big")
+    let fd = try! core.open(&path[..], OpenFlags.of(Access.ReadOnly), 0)
+    var buf = filled(20000, 0)
+    check(try! core.read(fd, &var buf[..]) == 20000, "a read of 20000 bytes is whole")
+    check(all_are(&buf, 0, 20000, 0x5A), "its bytes")
+    check(core.kernel.begins() == 1, "it was one transfer")
+    // The next read goes on at the server's offset and meets the end.
+    var more = filled(20000, 0)
+    check(try! core.read(fd, &var more[..]) == 10000, "the rest, short at the end of the file")
+    check(all_are(&more, 0, 10000, 0x5A), "its bytes")
+    check(core.kernel.begins() == 2, "a second transfer")
+    check(try! core.read(fd, &var more[..]) == 0, "then nothing")
+    var at = filled(12000, 0)
+    check(try! core.read_at(fd, &var at[..], 28000) == 2000, "an explicit start, short")
+    check(all_are(&at, 0, 2000, 0x5A), "its bytes")
+    check(core.kernel.dropped() == 0, "no claim was let go")
+}
+
+func big_writes() {
+    let core = core_for(tree())
+    let path = bytes("/big")
+    let fd = try! core.open(&path[..], OpenFlags.of(Access.ReadWrite), 0)
+    let data = filled(20000, 0x33)
+    check(try! core.write(fd, &data[..]) == 20000, "a write of 20000 bytes is whole")
+    check(core.kernel.begins() == 1, "one transfer")
+    var back = filled(20000, 0)
+    check(try! core.read_at(fd, &var back[..], 0) == 20000, "read back")
+    check(all_are(&back, 0, 20000, 0x33), "what was written")
+    let tail = filled(10000, 0x44)
+    check(try! core.write_at(fd, &tail[..], 25000) == 10000, "a write at an explicit start")
+    var check_tail = filled(10000, 0)
+    check(try! core.read_at(fd, &var check_tail[..], 25000) == 10000, "read back")
+    check(all_are(&check_tail, 0, 10000, 0x44), "its bytes")
+}
+
+func short_writes() {
+    let core = core_for(tree())
+    let path = bytes("/full")
+    let fd = try! core.open(&path[..], OpenFlags.of(Access.ReadWrite), 0)
+    // The file holds 36864 bytes at most: a request past that is answered with
+    // the bytes that fit.
+    let ten = filled(10, 0x22)
+    check(try! core.write_at(fd, &ten[..], 36860) == 4, "a short write is its count, not 10")
+    let long = filled(10000, 0x22)
+    let took = try! core.write_at(fd, &long[..], 30000)
+    check(took == 6864, "a short transfer is its count, not 10000")
+    check(try! core.write_at(fd, &ten[..], 36864) == 0, "a full file takes nothing")
+}
+
+func refused_begin() {
+    let core = core_for(tree())
+    let path = bytes("/big")
+    let fd = try! core.open(&path[..], OpenFlags.of(Access.WriteOnly), 0)
+    var buf = filled(20000, 0)
+    check(code_of(&core.read(fd, &var buf[..])) == 9, "a read of a write-only description is EBADF")
+    let ro = try! core.open(&path[..], OpenFlags.of(Access.ReadOnly), 0)
+    let data = filled(20000, 1)
+    check(code_of(&core.write(ro, &data[..])) == 9, "and a write of a read-only one")
+}
+
+func small_requests_are_not_transfers() {
+    let core = core_for(tree())
+    let path = bytes("/small")
+    let fd = try! core.open(&path[..], OpenFlags.of(Access.ReadOnly), 0)
+    var buf = filled(8192, 0)
+    check(try! core.read(fd, &var buf[..]) == 4, "a read of one piece")
+    check(core.kernel.begins() == 0, "is plain")
+}
+
+func cut_transfers() {
+    // The server goes after the `Begin` and the first piece: the bytes of that
+    // piece are the answer, and the claim is let go.
+    let core = core_for(tree())
+    let path = bytes("/big")
+    let fd = try! core.open(&path[..], OpenFlags.of(Access.ReadOnly), 0)
+    var buf = filled(20000, 0)
+    core.kernel.set_gone_after(2)
+    check(try! core.read(fd, &var buf[..]) == 8192, "a transfer cut after a piece answers it")
+    check(core.kernel.dropped() == 1, "and lets its claim go")
+    // Gone before any piece: the error, and the claim is let go too.
+    let again = core_for(tree())
+    let fd2 = try! again.open(&path[..], OpenFlags.of(Access.ReadOnly), 0)
+    again.kernel.set_gone_after(1)
+    check(code_of(&again.read(fd2, &var buf[..])) == 5, "a transfer cut at once is the error")
+    check(again.kernel.dropped() == 1, "with its claim let go")
+}
+
+func lying_counts() {
+    // A server cannot have moved more than it was asked.
+    let core = core_for(tree())
+    let path = bytes("/big")
+    let fd = try! core.open(&path[..], OpenFlags.of(Access.ReadWrite), 0)
+    core.kernel.set_over_by(1)
+    var buf = filled(10, 0)
+    check(code_of(&core.read(fd, &var buf[..])) == 5, "a read answered with too many bytes")
+    check(code_of(&core.write(fd, &bytes("abc")[..])) == 5, "and a write")
+}
+
+func lost_claims() {
+    let path = bytes("/big")
+    var buf = filled(20000, 0)
+    // Every byte moved and then the claim is lost: the bytes are the answer.
+    let core = core_for(tree())
+    let fd = try! core.open(&path[..], OpenFlags.of(Access.ReadOnly), 0)
+    core.kernel.set_gone_after(4)
+    check(try! core.read(fd, &var buf[..]) == 20000, "the bytes moved, when the claim is gone")
+    let over = core_for(tree())
+    let fd2 = try! over.open(&path[..], OpenFlags.of(Access.ReadOnly), 0)
+    over.kernel.set_claim_over(1)
+    check(try! over.read(fd2, &var buf[..]) == 20000, "the bytes moved, when the claim says more")
+    // Nothing moved, at the end of the file, and then the claim is lost: that
+    // is the error.
+    let eof = core_for(tree())
+    let fd3 = try! eof.open(&path[..], OpenFlags.of(Access.ReadOnly), 0)
+    eof.kernel.set_gone_after(2)
+    check(code_of(&eof.read_at(fd3, &var buf[..], 30000)) == 5, "nothing moved and the claim gone")
+    let more = core_for(tree())
+    let fd4 = try! more.open(&path[..], OpenFlags.of(Access.ReadOnly), 0)
+    more.kernel.set_claim_over(1)
+    check(code_of(&more.read_at(fd4, &var buf[..], 30000)) == 5, "nothing moved and a claim that says more")
+    let quiet = core_for(tree())
+    let fd5 = try! quiet.open(&path[..], OpenFlags.of(Access.ReadOnly), 0)
+    check(try! quiet.read_at(fd5, &var buf[..], 30000) == 0, "the end of the file is 0")
+}

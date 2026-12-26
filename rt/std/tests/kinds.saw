@@ -1,0 +1,46 @@
+// What a file's kind changes: the type bits of its record, and how it is read.
+// A regular file is read until the buffer is full and may be a transfer; any
+// other kind is read with one request, and is answered with what that holds.
+
+import nscore.testfs.{TestFs}
+import nsproto.{FileKind}
+import sosstd.core.{Core}
+import sosstd.fake.{FakeKernel}
+import sosstd.harness.{bytes, check, code_of, core_for, filled}
+import sosstd.meta.{Access, OpenFlags}
+
+func type_of(core: &Core<FakeKernel>, path: String) -> UInt32 {
+    (try! core.stat(&bytes(path)[..], true)).mode & 0o170000
+}
+
+func main() {
+    let mut = TestFs.new()
+    var t = mut
+    let _ = t.add_file("/file", "x")
+    let _ = t.add_dir("/dir")
+    let _ = t.add_node("/pipe", FileKind.Pipe)
+    let _ = t.add_node("/term", FileKind.Terminal)
+    let dev = t.add_node("/dev", FileKind.CharDevice)
+    t.nodes[dev.id as Int - 1].size = 30000
+    let core = core_for(t)
+    check(type_of(&core, "/file") == 0o100000, "a file")
+    check(type_of(&core, "/dir") == 0o040000, "a directory")
+    check(type_of(&core, "/pipe") == 0o010000, "a pipe")
+    check(type_of(&core, "/term") == 0o020000, "a terminal")
+    check(type_of(&core, "/dev") == 0o020000, "a device")
+    let fd = try! core.open(&bytes("/dev")[..], OpenFlags.of(Access.ReadOnly), 0)
+    check(try! core.kind(fd) == FileKind.CharDevice, "its kind")
+    var buf = filled(20000, 0)
+    let before = core.kernel.calls()
+    check(try! core.read(fd, &var buf[..]) == 8192, "a read of a device is its first answer")
+    check(core.kernel.calls() - before == 1, "one request")
+    check(core.kernel.begins() == 0, "and no transfer")
+    let rw = try! core.open(&bytes("/dev")[..], OpenFlags.of(Access.ReadWrite), 0)
+    let big = filled(20000, 0x44)
+    let calls = core.kernel.calls()
+    check(try! core.write(rw, &big[..]) == 20000, "a write to a device is whole")
+    check(core.kernel.calls() - calls == 3, "in three requests")
+    check(core.kernel.begins() == 0, "and no transfer")
+    var small = filled(100, 0)
+    check(try! core.read(fd, &var small[..]) == 100, "a short buffer is whole")
+}

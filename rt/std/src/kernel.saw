@@ -1,0 +1,121 @@
+//! The core's view of the kernel: a request on a connection, its answer, and
+//! the connections and claims the calls make.
+//!
+//! `sosstdport` implements `Kernel` over `sos`; the tests implement it over
+//! `nscore`'s fake servers. Every method takes `&self` and may be called by
+//! several threads at once: the implementation keeps whatever state it needs
+//! behind its own lock, and holds none of it across the wait for an answer.
+//!
+//! # Calls
+//!
+//! A call sends one request on a connection and answers its reply whole, the
+//! bytes of the server's reply included, whatever its status: reading the
+//! status is the core's. A call waits for the answer in the calling thread, and
+//! for as long as the server holds the request (a read of a pipe nobody has
+//! written to), so the core makes none while it holds a lock of its own; the
+//! compiler refuses it, since a method of a trait may suspend.
+//!
+//! The bytes a request lends ride beside it. `out` is what the server may read:
+//! the port lends it as one area of up to `AREA_BYTES`, or two when it is
+//! longer, up to `PIECE_BYTES`. `into` is what the server may write, lent the
+//! same way, and a reply that says it wrote more bytes than `into` holds is the
+//! server's fault, which the port answers `Failure.Broken`.
+//!
+//! # Connections
+//!
+//! A `Conn` is the kernel side's number for an inlet it holds: the process's
+//! connection to the namespace server (`Target.Namespace`) is its own, and each
+//! `open` makes one for a description. The core releases each exactly once,
+//! when the last descriptor and the last call that use it are done.
+
+import nsproto.{Frame, Request}
+
+/// A description's connection, as the kernel side numbers it.
+public struct Conn {
+    id: Int,
+}
+
+@synthesize
+extension Conn: Equatable {}
+
+/// A request the kernel side keeps the claim of, as a transfer's `Begin` is.
+public struct Claim {
+    id: Int,
+}
+
+@synthesize
+extension Claim: Equatable {}
+
+/// Where a request goes.
+public enum Target {
+    /// The namespace server, which a path op names a file for.
+    case Namespace,
+    /// An open description.
+    case Description(conn: Conn),
+}
+
+/// Why a call was not answered.
+public enum Failure {
+    /// The server's end is gone.
+    case Gone,
+    /// The kernel could not make the call, or its answer is not what the
+    /// request's shape allows.
+    case Broken,
+    /// The process has no connection to this server.
+    case Absent,
+    /// A claim asked not to wait had no answer, and has been let go.
+    case Pending,
+}
+
+@synthesize
+extension Failure: Equatable {}
+
+/// The answer to a request that makes a connection.
+public enum Opened {
+    /// The server refused: the reply holds its status, and nothing was made.
+    case Refused(reply: Frame),
+    /// The server accepted: the reply, and the connection its reply carried.
+    case Made(reply: Frame, conn: Conn),
+}
+
+/// What a resolved claim waits for.
+public enum Resolve {
+    /// The answer, however long it takes.
+    case Wait,
+    /// The answer if it is there; if not, the claim is let go in the same step.
+    case OrDrop,
+}
+
+@synthesize
+extension Resolve: Equatable {}
+
+public trait Kernel {
+    /// Send `req` to `to`, lending `out` for the server to read.
+    func exchange(&self, to: Target, req: &Request, out: &[UInt8]) -> Result<Frame, Failure>
+
+    /// Send `req` to `to`, lending `first` as area 0 and `second` as area 1,
+    /// each for the server to read: the two paths of a `Rename` or a `Link`.
+    func exchange_pair(&self, to: Target, req: &Request, first: &[UInt8],
+                       second: &[UInt8]) -> Result<Frame, Failure>
+
+    /// Send `req` to `to`, lending `into` for the server to write.
+    func exchange_into(&self, to: Target, req: &Request,
+                       into: &var [UInt8]) -> Result<Frame, Failure>
+
+    /// Send `req` to `to`, lending `out` to read, for a request whose reply
+    /// carries the inlet of a new connection (`Open`, `Lookup`).
+    func open(&self, to: Target, req: &Request, out: &[UInt8]) -> Result<Opened, Failure>
+
+    /// Post `req` on `conn` without waiting for its answer, and keep its claim.
+    func post(&self, conn: Conn, req: &Request) -> Result<Claim, Failure>
+
+    /// Take the answer of `claim`, which is spent whatever the answer is.
+    func resolve(&self, claim: Claim, wait: Resolve) -> Result<Frame, Failure>
+
+    /// Let go of `claim`, which tells the server its client has done with it.
+    func drop_claim(&self, claim: Claim)
+
+    /// Release `conn`: its inlet is closed, and the server's description with
+    /// it when this was the last.
+    func release(&self, conn: Conn)
+}

@@ -1,0 +1,482 @@
+//! A `Kernel` over `nscore`'s fake transport, serving each request with the
+//! namespace servers' own code over the small in-memory tree.
+//!
+//! A call is served where it is made, so a request is answered by the time the
+//! call returns, with two exceptions the tests make on purpose: a read that
+//! `hold_reads` stops at the server's door until the test lets it in, which is
+//! how a request held for good is played; and a transfer's `Begin`, whose claim
+//! the server answers at the transfer's end. `gone` makes every call fail as a
+//! server that is gone.
+
+import nscore.areas.{Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{test_core}
+import nscore.path.{Path}
+import nscore.port.{Conn as ServerConn, Ob}
+import nscore.serve.{NsCore}
+import nscore.testfs.{TestFs}
+import nsproto.{AREA_BYTES, Frame, NsErr, NsOp, Reply, Request}
+import sosstd.kernel.{Claim, Conn, Failure, Kernel, Opened, Resolve, Target}
+import std.channel.{Channel}
+import std.mutex.{Mutex}
+import std.task.{sleep}
+
+static CONNS: Int = 4096
+
+/// The server and what the tests watch of it.
+public struct World: NoCopy {
+    net: Net,
+    core: NsCore,
+    tree: TestFs,
+    /// The description slot of each connection handed out, or -1.
+    slot_of: [Int; CONNS],
+    next: Int,
+    /// Connections released, and how many are open now.
+    released: Int,
+    open: Int,
+    /// Calls made, and the transfers begun.
+    calls: Int,
+    begins: Int,
+    /// Claims let go.
+    dropped: Int,
+    /// The flags and mode of the last `Open`.
+    open_flags: UInt64,
+    open_mode: UInt64,
+    /// The four words of the last request served.
+    words: [UInt64; 4],
+    /// Every call fails as a server that is gone, or as one the process was
+    /// given no connection to.
+    gone: Bool,
+    absent: Bool,
+    /// How many times a call has looked for an answer the server held.
+    waits: Int,
+    /// The flags byte of the last request served, and the room the last
+    /// `Readdir` was given.
+    flags: UInt8,
+    lent: Int,
+    room: Int,
+    /// Bytes a claim's answer counts beyond what was moved.
+    claim_over: UInt64,
+    /// Calls that are served before the server is gone, or -1.
+    gone_after: Int,
+    /// How the server misanswers: an `Open` (1: a refusal with a connection
+    /// carried, 2: a record too short to read) and a `Readdir` (1: a name of no
+    /// bytes, 2: a name past the end of the answer, 3: an answer that leaves
+    /// one byte after an entry, 4: a count one above the room, 5: an answer
+    /// that fills the room of 257 bytes exactly).
+    open_fault: Int,
+    dir_fault: Int,
+    /// Bytes a count's answer claims beyond what was moved.
+    over_by: UInt64,
+}
+
+public struct FakeKernel: NoCopy {
+    world: Mutex<World>,
+    /// A reader that has reached the server's door says so here, and then waits
+    /// for a word on `gate`, when `hold` is on.
+    entered: Channel<Int>,
+    gate: Channel<Int>,
+    hold: Atomic<Int>,
+}
+
+extension FakeKernel {
+    public static func new(tree: TestFs) -> FakeKernel {
+        FakeKernel(world: Mutex(value: World(net: Net.sized(256), core: test_core(true),
+                                             tree: tree, slot_of: [-1; CONNS], next: 0,
+                                             released: 0, open: 0, calls: 0, begins: 0,
+                                             dropped: 0, open_flags: 0, open_mode: 0, words: [0; 4], gone: false,
+                                             absent: false, gone_after: -1, over_by: 0, waits: 0, flags: 0, lent: 0, room: 0, claim_over: 0,
+                                             open_fault: 0, dir_fault: 0)),
+                   entered: try! Channel<Int>(), gate: try! Channel<Int>(), hold: Atomic(0))
+    }
+
+    /// Connections released.
+    public func released(&self) -> Int {
+        borrow var w = self.world.lock() { w.released }
+    }
+
+    /// Connections open.
+    public func open_conns(&self) -> Int {
+        borrow var w = self.world.lock() { w.open }
+    }
+
+    public func calls(&self) -> Int {
+        borrow var w = self.world.lock() { w.calls }
+    }
+
+    /// The flags byte of the last request served.
+    public func last_flags(&self) -> UInt8 {
+        borrow var w = self.world.lock() { w.flags }
+    }
+
+    /// The bytes the last request lent.
+    public func last_lent(&self) -> Int {
+        borrow var w = self.world.lock() { w.lent }
+    }
+
+    /// The room the last `Readdir` was given.
+    public func last_room(&self) -> Int {
+        borrow var w = self.world.lock() { w.room }
+    }
+
+    /// A claim's answer counts `bytes` more than were moved.
+    public func set_claim_over(&self, bytes: UInt64) {
+        borrow var w = self.world.lock() { w.claim_over = bytes }
+    }
+
+    /// How many times a call looked for an answer the server held.
+    public func waits(&self) -> Int {
+        borrow var w = self.world.lock() { w.waits }
+    }
+
+    /// Transfers begun.
+    public func begins(&self) -> Int {
+        borrow var w = self.world.lock() { w.begins }
+    }
+
+    /// Claims let go.
+    public func dropped(&self) -> Int {
+        borrow var w = self.world.lock() { w.dropped }
+    }
+
+    public func set_gone(&self, gone: Bool) {
+        borrow var w = self.world.lock() { w.gone = gone }
+    }
+
+    public func set_absent(&self, absent: Bool) {
+        borrow var w = self.world.lock() { w.absent = absent }
+    }
+
+    /// Make the server misanswer an `Open`.
+    public func set_open_fault(&self, fault: Int) {
+        borrow var w = self.world.lock() { w.open_fault = fault }
+    }
+
+    /// Make the server misanswer a `Readdir`.
+    public func set_dir_fault(&self, fault: Int) {
+        borrow var w = self.world.lock() { w.dir_fault = fault }
+    }
+
+    /// The server is gone after `calls` more calls.
+    public func set_gone_after(&self, calls: Int) {
+        borrow var w = self.world.lock() { w.gone_after = calls }
+    }
+
+    /// The server's counts claim `bytes` more than were moved.
+    public func set_over_by(&self, bytes: UInt64) {
+        borrow var w = self.world.lock() { w.over_by = bytes }
+    }
+
+    /// Stop each read at the server's door, or let them through.
+    public func hold_reads(&self, on: Bool) {
+        self.hold.store(if on { 1 } else { 0 })
+    }
+
+    /// Wait until a read is at the door.
+    public func wait_entered(&self) {
+        let _ = try! self.entered.receive()
+    }
+
+    /// Let one read in.
+    public func let_in(&self) {
+        try! self.gate.send(1)
+    }
+
+    /// The flags and the mode the last `Open` carried.
+    public func open_flags(&self) -> UInt64 {
+        borrow var w = self.world.lock() { w.open_flags }
+    }
+
+    public func open_mode(&self) -> UInt64 {
+        borrow var w = self.world.lock() { w.open_mode }
+    }
+
+    /// Word `i` of the last request served.
+    public func word(&self, i: Int) -> UInt64 {
+        borrow var w = self.world.lock() { w.words[i] }
+    }
+
+    /// The op of the last path op the tree was given, and whether its paths
+    /// were these.
+    public func last_op(&self) -> NsOp {
+        borrow var w = self.world.lock() { w.tree.last_op }
+    }
+
+    public func last_a_is(&self, text: String) -> Bool {
+        borrow var w = self.world.lock() { path_is(&w.tree.last_a, text) }
+    }
+
+    public func last_b_is(&self, text: String) -> Bool {
+        borrow var w = self.world.lock() { path_is(&w.tree.last_b, text) }
+    }
+
+    /// The bytes of the tree's file `index`.
+    public func file_byte(&self, index: Int, at: Int) -> UInt8 {
+        borrow var w = self.world.lock() { w.tree.nodes[index].data[at] }
+    }
+
+    public func file_size(&self, index: Int) -> Int {
+        borrow var w = self.world.lock() { w.tree.nodes[index].size }
+    }
+}
+
+func path_is(p: &Path, text: String) -> Bool {
+    if p.len != text.len() {
+        return false
+    }
+    var i = 0
+    while i < p.len {
+        if p.bytes[i] != text.byte_at(i) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+/// An area of `len` bytes of `bytes` from `from`, lent to read.
+func lent_from(bytes: &[UInt8], from: Int, to: Int) -> Lent {
+    if to <= from {
+        return Lent.absent()
+    }
+    var l = Lent.filled(to - from, 0)
+    var i = from
+    while i < to {
+        l.bytes[i - from] = bytes[i]
+        i = i + 1
+    }
+    l
+}
+
+extension World {
+    /// Serve `req` on `to` with the two areas, and answer the exchange.
+    func serve(&var self, to: &Target, req: &Request, a0: Lent, a1: Lent) -> Result<Int, Failure> {
+        self.calls = self.calls + 1
+        if self.gone_after == 0 {
+            self.gone = true
+        } else if self.gone_after > 0 {
+            self.gone_after = self.gone_after - 1
+        }
+        if self.gone {
+            return Failure.Gone
+        }
+        if self.absent {
+            return Failure.Absent
+        }
+        self.words = [req.a, req.b, req.c, req.d]
+        self.flags = req.flags
+        self.lent = a0.len + a1.len
+        if req.op == NsOp.Begin {
+            self.begins = self.begins + 1
+        }
+        var source = Source.Ns
+        match to {
+            case Namespace -> {},
+            case Description(c) -> { source = Source.Desc(self.slot_of[c.id]) },
+        }
+        let e = self.net.call(0, source, &req, 1, a0, a1)
+        while let inc = self.net.take(0) {
+            self.core.request(&var self.net, &var self.tree, &inc)
+        }
+        return e
+    }
+
+    func answer(&var self, e: Int) -> Result<Frame, Failure> {
+        if not self.net.answered(e) {
+            return Failure.Broken
+        }
+        var reply = self.net.reply(e)
+        self.net.release(e)
+        if self.over_by > 0 && reply.len >= 16 && reply.bytes[0] == 0 {
+            reply.put_word(8, reply.word(8) + self.over_by)
+        }
+        return reply
+    }
+}
+
+extension FakeKernel {
+    /// Waits until the server has answered `e`, which it holds behind the
+    /// transfer of another thread.
+    func wait_for(&self, e: Int) {
+        var rounds = 0
+        while true {
+            let done = borrow var w = self.world.lock() {
+                let answered = w.net.answered(e)
+                if not answered {
+                    w.waits = w.waits + 1
+                }
+                answered
+            }
+            if done { return }
+            rounds += 1
+            assert(rounds < 200_000, "a request is held for ever")
+            sleep(Duration.us(20))
+        }
+    }
+}
+
+extension FakeKernel: Kernel {
+    func exchange(&self, to: Target, req: &Request, out: &[UInt8]) -> Result<Frame, Failure> {
+        let first = lent_from(&out, 0, if out.len() > AREA_BYTES { AREA_BYTES } else { out.len() })
+        let second = lent_from(&out, AREA_BYTES, out.len())
+        let asked = borrow var w = self.world.lock() { w.serve(&to, &req, first, second) }
+        let e = try asked
+        self.wait_for(e)
+        borrow var w = self.world.lock() { w.answer(e) }
+    }
+
+    func exchange_pair(&self, to: Target, req: &Request, first: &[UInt8],
+                       second: &[UInt8]) -> Result<Frame, Failure> {
+        let a = lent_from(&first, 0, first.len())
+        let b = lent_from(&second, 0, second.len())
+        let asked = borrow var w = self.world.lock() { w.serve(&to, &req, a, b) }
+        let e = try asked
+        self.wait_for(e)
+        borrow var w = self.world.lock() { w.answer(e) }
+    }
+
+    func exchange_into(&self, to: Target, req: &Request,
+                       into: &var [UInt8]) -> Result<Frame, Failure> {
+        if self.hold.load() != 0 && (req.op == NsOp.Read || req.op == NsOp.Readdir) {
+            try! self.entered.send(1)
+            let _ = try! self.gate.receive()
+        }
+        let first = if into.len() > AREA_BYTES { AREA_BYTES } else { into.len() }
+        let a = Lent.sink(first)
+        if req.op == NsOp.Readdir {
+            borrow var w = self.world.lock() { w.room = into.len() }
+        }
+        let b = if into.len() > AREA_BYTES { Lent.sink(into.len() - AREA_BYTES) } else { Lent.absent() }
+        let asked = borrow var w = self.world.lock() { w.serve(&to, &req, a, b) }
+        let e = try asked
+        self.wait_for(e)
+        borrow var w = self.world.lock() {
+            var i = 0
+            while i < into.len() {
+                let area = if i < AREA_BYTES { 0 } else { 1 }
+                let at = if i < AREA_BYTES { i } else { i - AREA_BYTES }
+                into[i] = w.net.byte(e, area, at)
+                i = i + 1
+            }
+            var reply = try w.answer(e)
+            if req.op == NsOp.Readdir && reply.len >= 24 && reply.word(8) > 0 {
+                if w.dir_fault == 1 {
+                    // An entry of no bytes, and a good one after it.
+                    into[0] = 1
+                    into[1] = 0
+                    into[2] = 1
+                    into[3] = 1
+                    into[4] = 0x7A
+                    reply.put_word(8, 5)
+                } else if w.dir_fault == 2 {
+                    into[1] = 250
+                } else if w.dir_fault == 3 {
+                    // One entry that leaves a single byte of the answer.
+                    into[0] = 1
+                    into[1] = 254
+                    reply.put_word(8, 257)
+                } else if w.dir_fault == 4 {
+                    // Entries that end exactly one byte past the room.
+                    var at = 0
+                    while at < 15 * 256 {
+                        into[at] = 1
+                        into[at + 1] = 254
+                        at = at + 256
+                    }
+                    into[at] = 1
+                    into[at + 1] = 255
+                    reply.put_word(8, 4097)
+                } else if w.dir_fault == 5 {
+                    // Two entries that fill a room of 257 bytes exactly.
+                    into[0] = 1
+                    into[1] = 100
+                    into[102] = 1
+                    into[103] = 153
+                    reply.put_word(8, 257)
+                }
+            }
+            reply
+        }
+    }
+
+    func open(&self, to: Target, req: &Request, out: &[UInt8]) -> Result<Opened, Failure> {
+        let a = lent_from(&out, 0, out.len())
+        borrow var w = self.world.lock() {
+            w.open_flags = req.a
+            w.open_mode = req.b
+            let e = try w.serve(&to, &req, a, Lent.absent())
+            if not w.net.answered(e) {
+                return Failure.Broken
+            }
+            let carried = w.net.carried(e)
+            var reply = w.net.reply(e)
+            w.net.release(e)
+            if carried >= 0 && w.open_fault == 1 {
+                reply = Reply.status(NsErr.EACCES)
+            } else if carried >= 0 && w.open_fault == 2 {
+                reply = Frame.zeroed(4)
+            }
+            if carried < 0 {
+                return Opened.Refused(reply)
+            }
+            let id = w.next
+            w.next = w.next + 1
+            w.open = w.open + 1
+            w.slot_of[id] = w.core.descs.slot_of(ServerConn(id: carried))
+            Opened.Made(reply, Conn(id: id))
+        }
+    }
+
+    func post(&self, conn: Conn, req: &Request) -> Result<Claim, Failure> {
+        borrow var w = self.world.lock() {
+            let e = try w.serve(&Target.Description(conn), &req, Lent.absent(), Lent.absent())
+            Claim(id: e)
+        }
+    }
+
+    func resolve(&self, claim: Claim, wait: Resolve) -> Result<Frame, Failure> {
+        let gone = borrow var w = self.world.lock() { w.gone || w.gone_after == 0 }
+        if wait == Resolve.Wait && gone {
+            return Failure.Gone
+        }
+        if wait == Resolve.Wait { self.wait_for(claim.id) }
+        borrow var w = self.world.lock() {
+            if not w.net.answered(claim.id) {
+                if wait == Resolve.OrDrop {
+                    w.let_go(claim.id)
+                    return Failure.Pending
+                }
+                return Failure.Broken
+            }
+            var reply = try w.answer(claim.id)
+            if w.claim_over > 0 && reply.len >= 16 && reply.bytes[0] == 0 {
+                reply.put_word(8, reply.word(8) + w.claim_over)
+            }
+            reply
+        }
+    }
+
+    func drop_claim(&self, claim: Claim) {
+        borrow var w = self.world.lock() { w.let_go(claim.id) }
+    }
+
+    func release(&self, conn: Conn) {
+        borrow var w = self.world.lock() {
+            w.released = w.released + 1
+            w.open = w.open - 1
+            let slot = w.slot_of[conn.id]
+            w.slot_of[conn.id] = -1
+            w.core.desc_closed(&var w.net, &var w.tree, slot)
+        }
+    }
+}
+
+extension World {
+    /// The claim `e` let go: the server is told, as the kernel tells it.
+    func let_go(&var self, e: Int) {
+        self.dropped = self.dropped + 1
+        self.net.drop_claim(e)
+        self.core.abandoned(&var self.net, &var self.tree, Ob(id: e))
+        self.net.release(e)
+    }
+}

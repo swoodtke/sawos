@@ -1,0 +1,125 @@
+// Random operations on one table, each held to a model of what POSIX says of
+// descriptors: the lowest free number, a shared offset, a connection released
+// once, when nothing names or holds it. The seeds are fixed.
+import nscore.testfs.{TestFs}
+import sosstd.harness.{bytes, check, code_of, core_over, filled}
+import sosstd.core.{Lease}
+import sosstd.meta.{Access, OpenFlags, Whence}
+
+struct Rand { s: UInt64 }
+extension Rand {
+    func next(&var self, n: Int) -> Int {
+        self.s = self.s &* 6364136223846793005 &+ 1442695040888963407
+        ((self.s >> 33) % (n as UInt64)) as Int
+    }
+}
+
+func run(seed: UInt64) {
+    var t = TestFs.new()
+    let _ = t.add_file("/abc", "abcdefghijklmnopqrstuvwxyz")
+    let core = core_over(t, 7, 4096)
+    var r = Rand(s: seed)
+    var slot: [Int; 7] = [-1; 7]
+    var refs: [Int; 400] = [0; 400]
+    var off: [Int; 400] = [0; 400]
+    var made = 0
+    var leases = Vector<Lease>()
+    var leased = Vector<Int>()
+    let path = bytes("/abc")
+    for step in 0..700 {
+        let fd = r.next(8)
+        let live = fd < 7 && slot[fd] >= 0
+        let d = if live { slot[fd] } else { 0 }
+        match r.next(9) {
+            case 0 -> {
+                var free = -1
+                for i in 0..7 { if slot[i] < 0 && free < 0 { free = i } }
+                let got = core.open(&path[..], OpenFlags.of(Access.ReadOnly), 0)
+                if free < 0 {
+                    check(code_of(&got) == 24, "seed {seed} step {step}: a full table")
+                } else if made < 400 {
+                    check(try! got == free, "seed {seed} step {step}: open at the lowest free")
+                    slot[free] = made
+                    refs[made] = 1
+                    made += 1
+                }
+            },
+            case 1 -> {
+                let got = core.close(fd)
+                if live {
+                    check(got.is_ok(), "seed {seed} step {step}: close")
+                    refs[d] -= 1
+                    slot[fd] = -1
+                } else { check(code_of(&got) == 9, "seed {seed} step {step}: close of nothing") }
+            },
+            case 2 -> {
+                var free = -1
+                for i in 0..7 { if slot[i] < 0 && free < 0 { free = i } }
+                let got = core.dup(fd)
+                if not live { check(code_of(&got) == 9, "seed {seed} step {step}: dup of nothing") }
+                else if free < 0 { check(code_of(&got) == 24, "seed {seed} step {step}: dup in a full table") }
+                else {
+                    check(try! got == free, "seed {seed} step {step}: dup at the lowest free")
+                    slot[free] = d
+                    refs[d] += 1
+                }
+            },
+            case 3 -> {
+                let n = r.next(6)
+                var buf = filled(n, 0)
+                let got = core.read(fd, &var buf[..])
+                if not live { check(code_of(&got) == 9, "seed {seed} step {step}: read of nothing") }
+                else {
+                    let want = n.min((26 - off[d]).max(0))
+                    check(try! got == want, "seed {seed} step {step}: read {n} at {off[d]}")
+                    for i in 0..want { check(buf[i] as Int == 0x61 + off[d] + i, "seed {seed} step {step}: the byte") }
+                    off[d] += want
+                }
+            },
+            case 4 -> {
+                let to = r.next(40) - 6
+                let how = r.next(3)
+                let got = core.seek(fd, to, if how == 0 { Whence.Set } else if how == 1 { Whence.Cur } else { Whence.End })
+                if not live { check(code_of(&got) == 9, "seed {seed} step {step}: seek of nothing") }
+                else {
+                    let at = to + (if how == 0 { 0 } else if how == 1 { off[d] } else { 26 })
+                    if at < 0 { check(code_of(&got) == 22, "seed {seed} step {step}: seek below 0") }
+                    else { check(try! got == at, "seed {seed} step {step}: seek"); off[d] = at }
+                }
+            },
+            case 5 -> {
+                let at = r.next(30)
+                var buf = filled(3, 0)
+                let got = core.read_at(fd, &var buf[..], at)
+                if live { check(try! got == 3.min((26 - at).max(0)), "seed {seed} step {step}: read_at") }
+                else { check(code_of(&got) == 9, "seed {seed} step {step}: read_at of nothing") }
+            },
+            case 6 -> {
+                if leases.len() < 5 {
+                    let got = core.lease(fd)
+                    if live { try! leases.push(try! got); try! leased.push(d) }
+                    else { check(code_of(&got) == 9, "seed {seed} step {step}: lease of nothing") }
+                }
+            },
+            case 7 -> {
+                if let l = leases.pop() { core.end_lease(&l); let _ = leased.pop() }
+            },
+            case _ -> {
+                let got = core.stat_fd(fd)
+                if live { check((try! got).size == 26, "seed {seed} step {step}: stat") }
+            }
+        }
+        var open = 0
+        for k in 0..made {
+            var held = refs[k] > 0
+            for i in 0..leased.len() { if leased[i] == k { held = true } }
+            if held { open += 1 }
+        }
+        check(core.kernel.open_conns() == open, "seed {seed} step {step}: {core.kernel.open_conns()} connections, not {open}")
+        check(core.kernel.released() == made - open, "seed {seed} step {step}: released once each")
+    }
+}
+
+func main() {
+    for seed in 1..61 { run(seed as UInt64) }
+}

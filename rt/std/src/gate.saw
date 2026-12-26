@@ -1,0 +1,41 @@
+//! A lock that can be asked whether it is held, without waiting for it.
+//!
+//! The panic path needs one thing of the table: the connection of descriptor
+//! 2. The thread that panicked may be inside a window of the table's lock, and
+//! a lock is not reentrant, so the path asks `is_held` first and, when it is,
+//! goes on without the descriptor. The flag is a hint for a path that cannot
+//! wait: it says that some context is inside a window, not which.
+//!
+//! The flag is read before the lock is asked for, so a window that another
+//! thread opens in between is waited for. That wait is for the few
+//! instructions of a window, which holds no call, and cannot be for good: a
+//! thread that panics inside a window sets the flag itself and, being the
+//! one that asks next, is told it is held and never waits for itself.
+
+import std.mutex.{Mutex}
+
+/// A value behind a lock, with a flag that says a window is open.
+public struct Gate<T>: NoCopy {
+    guarded: Mutex<T>,
+    inside: Atomic<Int>,
+}
+
+extension Gate<T> {
+    public static func new(value: T) -> Gate<T> {
+        Gate(guarded: Mutex(value: move value), inside: Atomic(0))
+    }
+
+    /// Waits for the lock, then lends the value for the window.
+    public func lock(&self) borrows(sync) -> &var T {
+        borrow var held = self.guarded.lock() {
+            self.inside.store(1)
+            lend held
+            self.inside.store(0)
+        }
+    }
+
+    /// Whether a window is open now, in any thread or task.
+    public func is_held(&self) -> Bool {
+        self.inside.load() != 0
+    }
+}

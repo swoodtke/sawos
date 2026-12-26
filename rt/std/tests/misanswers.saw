@@ -1,0 +1,102 @@
+// A server that answers what the protocol does not allow: a connection carried
+// with a refusal, a record that cannot be read, a name of no bytes, an entry
+// past the end of its answer, an answer cut in an entry's head, a count above
+// what was asked and a position no `Int` holds. Each is an error, and each
+// connection that came with one is released.
+
+import nscore.testfs.{TestFs}
+import nsproto.{NsErr}
+import sosstd.errors.{IoError}
+import sosstd.harness.{bytes, check, code_of, core_for, core_over, filled}
+import sosstd.meta.{Access, OpenFlags, Whence}
+
+func tree() -> TestFs {
+    var t = TestFs.new()
+    let _ = t.add_file("/a", "hello")
+    let _ = t.add_dir("/d")
+    let _ = t.add_file("/d/x", "")
+    let _ = t.add_file("/d/y", "")
+    t
+}
+
+func main() {
+    open_faults()
+    directory_flag()
+    listing_faults()
+    counts()
+    positions()
+}
+
+func open_faults() {
+    let core = core_for(tree())
+    let a = bytes("/a")
+    let ro = OpenFlags.of(Access.ReadOnly)
+    core.kernel.set_open_fault(1)
+    check(code_of(&core.open(&a[..], ro, 0)) == 13, "a refusal that carries a connection is the refusal")
+    check(core.kernel.open_conns() == 0 && core.kernel.released() == 1, "and the connection is released")
+    core.kernel.set_open_fault(2)
+    check(code_of(&core.open(&a[..], ro, 0)) == 5, "a record too short is a failure")
+    check(core.kernel.open_conns() == 0 && core.kernel.released() == 2, "and the connection is released")
+    core.kernel.set_open_fault(0)
+    check(try! core.open(&a[..], ro, 0) == 0, "the table took none of them")
+    check(core.descriptions() == 1, "and kept no description")
+}
+
+func directory_flag() {
+    let core = core_for(tree())
+    var dir = OpenFlags.of(Access.ReadOnly)
+    dir.directory = true
+    check(code_of(&core.open(&bytes("/a")[..], dir, 0)) == 20, "a file where a directory was asked for")
+    check(core.kernel.open_conns() == 0 && core.kernel.released() == 1, "is released")
+    check(core.descriptions() == 1, "and kept no description")
+}
+
+func listing_faults() {
+    var dir = OpenFlags.of(Access.ReadOnly)
+    dir.directory = true
+    var fault = 1
+    while fault <= 4 {
+        // Fault 3 needs the least room there is; the others have the usual.
+        let room = if fault == 3 { 257 } else { 4096 }
+        let core = core_over(tree(), 8, room)
+        let fd = try! core.open(&bytes("/d")[..], dir, 0)
+        core.kernel.set_dir_fault(fault)
+        check(code_of(&core.read_dir(fd)) == 5, "a listing misanswered (kind {fault})")
+        core.kernel.set_dir_fault(0)
+        check((try! core.read_dir(fd)).len() == 2, "and the next listing is whole, from where it was")
+        fault = fault + 1
+    }
+    // An answer that fills the room exactly is a good one.
+    let full = core_over(tree(), 8, 257)
+    let dfd = try! full.open(&bytes("/d")[..], dir, 0)
+    full.kernel.set_dir_fault(5)
+    check((try! full.read_dir(dfd)).len() == 2, "an answer that fills the room")
+    let core = core_over(tree(), 8, 4096)
+    let fd = try! core.open(&bytes("/d")[..], dir, 0)
+    core.kernel.set_over_by(1)
+    check(code_of(&core.read_dir(fd)) == 5, "a count above what was asked for")
+}
+
+func counts() {
+    let core = core_for(tree())
+    let fd = try! core.open(&bytes("/a")[..], OpenFlags.of(Access.ReadWrite), 0)
+    var buf = filled(5, 0)
+    core.kernel.set_over_by(1)
+    check(code_of(&core.read(fd, &var buf[..])) == 5, "a read's count above what was asked for")
+    check(code_of(&core.write(fd, &bytes("abc")[..])) == 5, "a write's")
+    check(code_of(&core.stat_fd(fd)) == 0, "a record has no count to be above")
+}
+
+func positions() {
+    let core = core_for(tree())
+    let fd = try! core.open(&bytes("/a")[..], OpenFlags.of(Access.ReadOnly), 0)
+    core.kernel.set_over_by(0x8000_0000_0000_0000)
+    let moved = core.seek(fd, 0, Whence.Set)
+    check(code_of(&moved) == 75, "a position past an Int is EOVERFLOW, not a negative number")
+    match moved {
+        case Err(e) -> check(e == IoError.Overflow, "its own error"),
+        case Ok(_) -> check(false, "it moved"),
+    }
+    core.kernel.set_over_by(0)
+    check(try! core.seek(fd, 3, Whence.Set) == 3, "and a position that fits is itself")
+}

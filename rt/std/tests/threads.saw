@@ -1,0 +1,380 @@
+// Several threads on one table. A request the server holds is played by the
+// fake's door, which a read stops at until the test lets it in, so that what
+// the table does meanwhile is shown without a clock: a `close` beside a read
+// of the same descriptor, two reads of one description, the table of
+// descriptions outlasting its descriptors, a `dup` closed first, two threads
+// that open, write and close, and a listing met by another listing.
+
+import nscore.testfs.{TestFs}
+import std.task.{yield_now}
+import sosstd.core.{Core}
+import sosstd.fake.{FakeKernel}
+import sosstd.harness.{bytes, check, code_of, core_over, core_tokens, filled}
+import sosstd.meta.{Access, DirEntry, OpenFlags, Whence}
+
+func main() {
+    close_beside_read()
+    two_reads_of_one_description()
+    held_reads_on_closed_descriptors()
+    dup_closed_first()
+    open_write_close()
+    second_listing()
+    pool_of_one()
+    plain_pieces_at_their_offsets()
+    transfers_meet()
+    transfers_meet_held()
+}
+
+func tree() -> TestFs {
+    var t = TestFs.new()
+    let _ = t.add_file("/a", "hello world")
+    let _ = t.add_dir("/d")
+    let _ = t.add_file("/d/x", "")
+    t
+}
+
+/// A read of `n` bytes, answered as the first byte and the count.
+func reader(core: Arc<Core<FakeKernel>>, fd: Int, n: Int) -> Int {
+    borrow let c = core.value() {
+        var buf = filled(n, 0)
+        let got = try! c.read(fd, &var buf[..])
+        got * 256 + (buf[0] as Int)
+    }
+}
+
+/// A listing of the directory `fd`, answered as its error code or its count.
+func lister(core: Arc<Core<FakeKernel>>, fd: Int) -> Int {
+    borrow let c = core.value() {
+        match c.read_dir(fd) {
+            case Ok(entries) -> entries.len(),
+            case Err(e) -> 1000 + e.code(),
+        }
+    }
+}
+
+func opener(core: Arc<Core<FakeKernel>>, rounds: Int) -> Int {
+    borrow let c = core.value() {
+        var done = 0
+        while done < rounds {
+            let fd = try! c.open(&bytes("/a")[..], OpenFlags.of(Access.ReadWrite), 0)
+            check(try! c.write_at(fd, &bytes("z")[..], 0) == 1, "a write")
+            try! c.close(fd)
+            done = done + 1
+        }
+        done
+    }
+}
+
+func open_read(core: &Core<FakeKernel>) -> Int {
+    try! core.open(&bytes("/a")[..], OpenFlags.of(Access.ReadOnly), 0)
+}
+
+func close_beside_read() {
+    let shared = try! Arc(value: core_over(tree(), 8, 4096))
+    let group = try! TaskGroup(threads: 4)
+    borrow let core = shared.value() {
+        let fd = open_read(&core)
+        core.kernel.hold_reads(true)
+        let held = group.spawn(reader(shared, fd, 5))
+        core.kernel.wait_entered()
+        // The read is at the server. A close does not wait for it.
+        try! core.close(fd)
+        check(core.kernel.released() == 0, "the connection stays open for the read")
+        check(code_of(&core.close(fd)) == 9, "the number is closed")
+        core.kernel.hold_reads(false)
+        core.kernel.let_in()
+        let answer = held.join()
+        check(answer / 256 == 5 && (answer % 256) == 0x68, "the read finished on its connection")
+        check(core.kernel.released() == 1, "and the connection went with it, once")
+    }
+}
+
+func two_reads_of_one_description() {
+    let shared = try! Arc(value: core_over(tree(), 8, 4096))
+    let group = try! TaskGroup(threads: 4)
+    borrow let core = shared.value() {
+        let fd = open_read(&core)
+        core.kernel.hold_reads(true)
+        let first = group.spawn(reader(shared, fd, 3))
+        let second = group.spawn(reader(shared, fd, 3))
+        core.kernel.wait_entered()
+        core.kernel.wait_entered()
+        core.kernel.hold_reads(false)
+        core.kernel.let_in()
+        core.kernel.let_in()
+        let a = first.join()
+        let b = second.join()
+        check(a / 256 == 3 && b / 256 == 3, "three bytes each")
+        let heads = (a % 256) + (b % 256)
+        check(heads == 0x68 + 0x6C, "the server's offset gave each its own: `hel` and `lo `")
+        check(core.kernel.released() == 0, "the description is still open")
+    }
+}
+
+func held_reads_on_closed_descriptors() {
+    let shared = try! Arc(value: core_over(tree(), 4, 4096))
+    let group = try! TaskGroup(threads: 6)
+    borrow let core = shared.value() {
+        var fds = Vector<Int>()
+        var n = 0
+        while n < 4 {
+            try! fds.push(open_read(&core))
+            n = n + 1
+        }
+        core.kernel.hold_reads(true)
+        var held = Vector<Task<Int>>()
+        n = 0
+        while n < 4 {
+            try! held.push(group.spawn(reader(shared, fds[n], 2)))
+            n = n + 1
+        }
+        n = 0
+        while n < 4 {
+            core.kernel.wait_entered()
+            n = n + 1
+        }
+        n = 0
+        while n < 4 {
+            try! core.close(fds[n])
+            n = n + 1
+        }
+        // Every description lives on for its read, with no descriptor.
+        let fresh = open_read(&core)
+        check(fresh == 0, "an open still finds a descriptor and a description")
+        core.kernel.hold_reads(false)
+        n = 0
+        while n < 4 {
+            core.kernel.let_in()
+            n = n + 1
+        }
+        n = 0
+        while n < 4 {
+            check(held[n].join() / 256 == 2, "each read finished")
+            n = n + 1
+        }
+        check(core.kernel.released() == 4, "and each connection was released once")
+        check(core.kernel.open_conns() == 1, "the new one is the only one open")
+    }
+}
+
+func dup_closed_first() {
+    let shared = try! Arc(value: core_over(tree(), 8, 4096))
+    let group = try! TaskGroup(threads: 4)
+    borrow let core = shared.value() {
+        let fd = open_read(&core)
+        let twin = try! core.dup(fd)
+        core.kernel.hold_reads(true)
+        let held = group.spawn(reader(shared, twin, 4))
+        core.kernel.wait_entered()
+        try! core.close(fd)
+        check(core.kernel.released() == 0, "the first close releases nothing")
+        try! core.close(twin)
+        check(core.kernel.released() == 0, "nor does the last, with a read at the server")
+        core.kernel.hold_reads(false)
+        core.kernel.let_in()
+        check(held.join() / 256 == 4, "the read finished")
+        check(core.kernel.released() == 1, "the connection is released when it ends, once")
+    }
+}
+
+func open_write_close() {
+    let shared = try! Arc(value: core_over(tree(), 4, 4096))
+    let group = try! TaskGroup(threads: 4)
+    borrow let core = shared.value() {
+        let first = group.spawn(opener(shared, 40))
+        let second = group.spawn(opener(shared, 40))
+        check(first.join() == 40 && second.join() == 40, "every round was made")
+        check(core.kernel.open_conns() == 0, "no connection is left open")
+        check(core.kernel.released() == 80, "each was released once")
+        // Every descriptor is free again: all four can be had, and no fifth.
+        var n = 0
+        while n < 4 {
+            check(open_read(&core) == n, "descriptor {n} is free")
+            n = n + 1
+        }
+        check(code_of(&core.open(&bytes("/a")[..], OpenFlags.of(Access.ReadOnly), 0)) == 24,
+              "and there is no fifth")
+    }
+}
+
+func second_listing() {
+    let shared = try! Arc(value: core_over(tree(), 8, 4096))
+    let group = try! TaskGroup(threads: 4)
+    borrow let core = shared.value() {
+        var dir = OpenFlags.of(Access.ReadOnly)
+        dir.directory = true
+        let fd = try! core.open(&bytes("/d")[..], dir, 0)
+        core.kernel.hold_reads(true)
+        let first = group.spawn(lister(shared, fd))
+        core.kernel.wait_entered()
+        check(code_of(&core.read_dir(fd)) == 16, "a second listing meanwhile is EBUSY")
+        check(code_of(&core.seek(fd, 0, Whence.Set)) == 16, "and so is a rewind")
+        core.kernel.hold_reads(false)
+        core.kernel.let_in()
+        check(first.join() == 1, "the first finished with its entry")
+        check((try! core.read_dir(fd)).len() == 0, "and the listing went on from there")
+    }
+}
+
+func pool_of_one() {
+    var t = TestFs.new()
+    let _ = t.add_filled("/big", 30000, 0x5A)
+    let _ = t.add_filled("/big2", 30000, 0x5B)
+    let shared = try! Arc(value: core_tokens(t, 1))
+    let group = try! TaskGroup(threads: 4)
+    borrow let core = shared.value() {
+        let rw = OpenFlags.of(Access.ReadWrite)
+        let first = try! core.open(&bytes("/big")[..], rw, 0)
+        let second = try! core.open(&bytes("/big2")[..], rw, 0)
+        // A transfer is held at the server with the pool's one token.
+        core.kernel.hold_reads(true)
+        let held = group.spawn(reader(shared, first, 20000))
+        core.kernel.wait_entered()
+        core.kernel.hold_reads(false)
+        check(core.kernel.begins() == 1, "one transfer is under way")
+        // The next request finds no token, and goes as plain pieces.
+        let before = core.kernel.calls()
+        let data = filled(20000, 0x33)
+        check(try! core.write(second, &data[..]) == 20000, "a write that finds the pool empty")
+        check(core.kernel.begins() == 1, "begins no transfer")
+        check(core.kernel.calls() - before == 3, "and is three pieces")
+        core.kernel.let_in()
+        check(held.join() / 256 == 20000, "the held transfer finished")
+        // The token came back with it.
+        check(try! core.write_at(second, &data[..], 0) == 20000, "a write once the pool has it again")
+        check(core.kernel.begins() == 2, "is a transfer")
+    }
+}
+
+/// A pattern that tells where in a file a byte belongs.
+func pattern(n: Int) -> Vector<UInt8> {
+    var v = Vector<UInt8>()
+    var i = 0
+    while i < n {
+        try! v.push((i % 251) as UInt8)
+        i = i + 1
+    }
+    move v
+}
+
+func plain_pieces_at_their_offsets() {
+    var t = TestFs.new()
+    let _ = t.add_filled("/big", 30000, 0x5A)
+    let _ = t.add_filled("/other", 30000, 0x5B)
+    let shared = try! Arc(value: core_tokens(t, 1))
+    let group = try! TaskGroup(threads: 4)
+    borrow let core = shared.value() {
+        let rw = OpenFlags.of(Access.ReadWrite)
+        let fd = try! core.open(&bytes("/big")[..], rw, 0)
+        let other = try! core.open(&bytes("/other")[..], rw, 0)
+        // The pool's one token is taken by a transfer held at the server, so
+        // what follows goes as pieces, each at its own place.
+        core.kernel.hold_reads(true)
+        let held = group.spawn(reader(shared, other, 20000))
+        core.kernel.wait_entered()
+        core.kernel.hold_reads(false)
+        let data = pattern(20000)
+        let before = core.kernel.calls()
+        check(try! core.write_at(fd, &data[..], 100) == 20000, "a write at 100, in pieces")
+        check(core.kernel.calls() - before == 3, "three of them")
+        var back = filled(20000, 0)
+        check(try! core.read_at(fd, &var back[..], 100) == 20000, "read back in pieces")
+        var i = 0
+        while i < 20000 {
+            check(back[i] == data[i], "byte {i} of the read is the one written")
+            i = i + 1
+        }
+        var shifted = filled(19000, 0)
+        check(try! core.read_at(fd, &var shifted[..], 150) == 19000, "a read at 150")
+        i = 0
+        while i < 19000 {
+            check(shifted[i] == data[i + 50], "byte {i} is the file's byte {150 + i}")
+            i = i + 1
+        }
+        check(core.kernel.begins() == 1, "no transfer but the held one")
+        core.kernel.let_in()
+        let _ = held.join()
+    }
+}
+
+/// A read of the whole of `n` bytes at 0, answered as its count and, when all
+/// its bytes are one, that byte.
+func uniform_reader(core: Arc<Core<FakeKernel>>, fd: Int, n: Int) -> Int {
+    borrow let c = core.value() {
+        var buf = filled(n, 0)
+        let got = try! c.read_at(fd, &var buf[..], 0)
+        var same = true
+        var i = 0
+        while i < got {
+            if buf[i] != buf[0] {
+                same = false
+            }
+            i = i + 1
+        }
+        if same { got * 256 + (buf[0] as Int) } else { got * 256 }
+    }
+}
+
+func writer(core: Arc<Core<FakeKernel>>, fd: Int, n: Int) -> Int {
+    borrow let c = core.value() {
+        let data = filled(n, 0x33)
+        try! c.write_at(fd, &data[..], 0)
+    }
+}
+
+/// A long write and a long read of one file, each in its own thread: the server
+/// holds the second behind the first's transfer, and each is whole, the read
+/// of all the old bytes or all the new.
+func transfers_meet() {
+    var round = 0
+    while round < 10 {
+        var t = TestFs.new()
+        let _ = t.add_filled("/big", 30000, 0x5A)
+        let shared = try! Arc(value: core_over(t, 8, 4096))
+        let group = try! TaskGroup(threads: 4)
+        borrow let core = shared.value() {
+            let rw = OpenFlags.of(Access.ReadWrite)
+            let one = try! core.open(&bytes("/big")[..], rw, 0)
+            let two = try! core.open(&bytes("/big")[..], rw, 0)
+            let w = group.spawn(writer(shared, one, 20000))
+            let r = group.spawn(uniform_reader(shared, two, 20000))
+            check(w.join() == 20000, "the long write is whole")
+            let got = r.join()
+            check(got / 256 == 20000, "the long read is whole")
+            let b = got % 256
+            check(b == 0x5A || b == 0x33, "and of one write's bytes only: {b}")
+        }
+        round = round + 1
+    }
+}
+
+/// The read's transfer is held at the server by the door, the write's begin
+/// behind it: the write waits until the read is done, and the read has all the
+/// old bytes.
+func transfers_meet_held() {
+    var t = TestFs.new()
+    let _ = t.add_filled("/big", 30000, 0x5A)
+    let shared = try! Arc(value: core_over(t, 8, 4096))
+    let group = try! TaskGroup(threads: 4)
+    borrow let core = shared.value() {
+        let rw = OpenFlags.of(Access.ReadWrite)
+        let one = try! core.open(&bytes("/big")[..], rw, 0)
+        let two = try! core.open(&bytes("/big")[..], rw, 0)
+        core.kernel.hold_reads(true)
+        let r = group.spawn(uniform_reader(shared, two, 20000))
+        core.kernel.wait_entered()
+        core.kernel.hold_reads(false)
+        let w = group.spawn(writer(shared, one, 20000))
+        while core.kernel.waits() == 0 {
+            yield_now()
+        }
+        // The write has met the read's transfer and waits for it.
+        core.kernel.let_in()
+        let got = r.join()
+        check(got == 20000 * 256 + 0x5A, "the read is whole and has the old bytes")
+        check(w.join() == 20000, "the write is whole once the read is done")
+        var back = filled(20000, 0)
+        check(try! core.read_at(two, &var back[..], 0) == 20000, "read back")
+        check(back[0] == 0x33 && back[19999] == 0x33, "the file has the write's bytes")
+    }
+}

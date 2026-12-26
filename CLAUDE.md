@@ -227,6 +227,16 @@ drivers/           # userspace device drivers and the protocol packages their
 rt/common/         # `sosrt`: the SOS runtime, arch-free + role-free Saw, and
                    # the generator's crypto: `chacha`, `blake2s`, `drbg` (a
                    # ChaCha20 generator over a BLAKE2s pool) and `wipe`
+rt/std/            # `sosstd`: the core of Saw's standard library on sawos,
+                   # hosted with no `sos` dependency: the table of
+                   # descriptors, paths as bytes, files, directories and the
+                   # working directory, as a client of the namespace servers
+                   # (`nsproto`) over a `Kernel` trait, which `sosstdport`
+                   # implements and the tests implement over `nscore`'s fake
+                   # servers (`fake`); `gate` is the lock whose table the panic
+                   # path may ask about without waiting; its tests are in
+                   # `tests/`, `tests/paths.txt` the table of paths that
+                   # `posix/rt`'s test reads too
 rt/common_c/       # support.c — the arena accessors + word atomics, one copy
 rt/main/           # `sosmain`: the `_start` of a program written with `main`
                    # and the boot context `main` reads; a package opts in by
@@ -548,7 +558,7 @@ and image description in the tree read clean) and the hosted packages'
 `drivers/nscore/`, `drivers/procproto/`, `drivers/procserve/`,
 `drivers/pipeserve/`, `drivers/ttycore/`, `drivers/imagefs/`, `drivers/tmpfs/`,
 `tools/vendor/`, `posix/rt/`,
-`tools/netpeer/` and `rt/common/`,
+`tools/netpeer/`, `rt/common/` and `rt/std/`,
 the runtime's heap and generator),
 which need no emulator and print nothing when they pass. A hosted package
 shows that a check it makes can fail through the `mutants.toml` beside its

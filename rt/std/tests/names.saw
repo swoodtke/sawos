@@ -1,0 +1,102 @@
+// The name operations: each sends the one path op to the namespace server with
+// the absolute path (two for a rename or a link) and the words the protocol
+// has for it, and the umask is applied to the modes of what is made.
+
+import nscore.testfs.{TestFs}
+import nsproto.{NsOp}
+import sosstd.harness.{bytes, check, code_of, core_for}
+import sosstd.meta.{Access, OpenFlags, TimeSpec, UTIME_NOW, UTIME_OMIT}
+
+func main() {
+    ops()
+    relative()
+    umask()
+    refusals()
+}
+
+func tree() -> TestFs {
+    var t = TestFs.new()
+    let _ = t.add_file("/a", "hello")
+    let _ = t.add_dir("/d")
+    t
+}
+
+func ops() {
+    let core = core_for(tree())
+    try! core.mkdir(&bytes("/m")[..], 0o755)
+    check(core.kernel.last_op() == NsOp.Mkdir && core.kernel.last_a_is("/m"), "mkdir")
+    check(core.kernel.word(0) == 0o755, "with its mode")
+    try! core.unlink(&bytes("/a")[..])
+    check(core.kernel.last_op() == NsOp.Unlink && core.kernel.last_a_is("/a") && core.kernel.word(0) == 0, "unlink")
+    try! core.rmdir(&bytes("/d")[..])
+    check(core.kernel.last_op() == NsOp.Unlink && core.kernel.last_a_is("/d") && core.kernel.word(0) == 0x200, "rmdir is unlink with REMOVEDIR")
+    try! core.rename(&bytes("/x")[..], &bytes("/y")[..])
+    check(core.kernel.last_op() == NsOp.Rename && core.kernel.last_a_is("/x") && core.kernel.last_b_is("/y"), "rename carries both paths")
+    try! core.link(&bytes("/x")[..], &bytes("/z")[..])
+    check(core.kernel.last_op() == NsOp.Link && core.kernel.last_a_is("/x") && core.kernel.last_b_is("/z"), "link carries both paths")
+    try! core.access(&bytes("/a")[..], 6)
+    check(core.kernel.last_op() == NsOp.Access && core.kernel.word(0) == 6, "access")
+    try! core.chmod(&bytes("/a")[..], 0o100600)
+    check(core.kernel.last_op() == NsOp.Chmod && core.kernel.word(0) == 0o600, "chmod keeps the permission bits")
+    try! core.set_times(&bytes("/a")[..], TimeSpec(sec: 5, nsec: 6), TimeSpec(sec: 7, nsec: 8))
+    check(core.kernel.last_op() == NsOp.Utimens && core.kernel.word(0) == 5 && core.kernel.word(1) == 6 && core.kernel.word(2) == 7 && core.kernel.word(3) == 8,
+          "times")
+    try! core.set_times(&bytes("/a")[..], TimeSpec(sec: 0, nsec: UTIME_OMIT),
+                        TimeSpec(sec: 9, nsec: UTIME_NOW))
+    check(core.kernel.word(1) == 0x3FFF_FFFE && core.kernel.word(3) == 0x3FFF_FFFF,
+          "leave-it and now reach the wire as the protocol has them")
+    let before = core.kernel.calls()
+    let a = bytes("/a")
+    let good = TimeSpec(sec: 0, nsec: 0)
+    check(code_of(&core.set_times(&a[..], good, good)) == 0, "the epoch itself is a time")
+    check(code_of(&core.set_times(&a[..], TimeSpec(sec: -1, nsec: 0), good)) == 22, "atime sec")
+    check(code_of(&core.set_times(&a[..], TimeSpec(sec: 0, nsec: -1), good)) == 22, "atime nsec")
+    check(code_of(&core.set_times(&a[..], good, TimeSpec(sec: -1, nsec: 0))) == 22, "mtime sec")
+    check(code_of(&core.set_times(&a[..], good, TimeSpec(sec: 0, nsec: -1))) == 22, "mtime nsec")
+    check(core.kernel.calls() == before + 1, "and a refused time asks nothing")
+    let _ = try! core.stat(&bytes("/a")[..], false)
+    check(core.kernel.last_op() == NsOp.Stat && core.kernel.word(0) == 0x100, "stat that does not follow says so")
+    let _ = try! core.stat(&bytes("/a")[..], true)
+    check(core.kernel.word(0) == 0, "and one that does not")
+}
+
+func relative() {
+    let core = core_for(tree())
+    try! core.chdir(&bytes("/d")[..])
+    try! core.mkdir(&bytes("m")[..], 0o755)
+    check(core.kernel.last_a_is("/d/m"), "a relative path is taken from the working directory")
+    try! core.rename(&bytes("x")[..], &bytes("../y")[..])
+    check(core.kernel.last_a_is("/d/x") && core.kernel.last_b_is("/y"), "both of a rename are")
+    check(code_of(&core.mkdir(&bytes("")[..], 0o755)) == 2, "an empty path is ENOENT, and asks nothing")
+}
+
+func umask() {
+    let core = core_for(tree())
+    check(core.set_umask(0o022) == 0, "the old mask is answered")
+    check(core.set_umask(0o077) == 0o022, "and the next")
+    try! core.mkdir(&bytes("/m")[..], 0o777)
+    check(core.kernel.word(0) == 0o700, "a made directory has the mode less the mask")
+    var make = OpenFlags.of(Access.WriteOnly)
+    make.create = true
+    let _ = try! core.open(&bytes("/f")[..], make, 0o666)
+    check(core.kernel.open_mode() == 0o600, "so has a made file")
+    let _ = core.set_umask(0)
+    let _ = try! core.open(&bytes("/g")[..], make, 0o666)
+    check(core.kernel.open_mode() == 0o666, "and with none, it is whole")
+    // Only the permission bits count, of the mode and of the mask.
+    let _ = try! core.open(&bytes("/h")[..], make, 0o170755)
+    check(core.kernel.open_mode() == 0o755, "a file type in a mode is dropped")
+    try! core.mkdir(&bytes("/n")[..], 0o170755)
+    check(core.kernel.word(0) == 0o755, "from a directory's too")
+    check(core.set_umask(0o177077) == 0, "a mask is set")
+    check(core.set_umask(0) == 0o077, "and keeps its permission bits, and only the nine of them")
+}
+
+func refusals() {
+    let core = core_for(tree())
+    check(code_of(&core.access(&bytes("/a")[..], 8)) == 22, "an access mode past 7 is EINVAL")
+    check(code_of(&core.unlink(&bytes("a\0b")[..])) == 22, "a NUL in a path is EINVAL")
+    let before = core.kernel.calls()
+    check(code_of(&core.unlink(&bytes("a\0b")[..])) == 22, "again")
+    check(core.kernel.calls() == before, "and the server is not asked")
+}

@@ -1,0 +1,205 @@
+// Files through the table: the three modes of `open` and the flag
+// combinations the wire carries, reads and writes at the server's offset and at
+// an explicit one, the end of a file, `seek`, `truncate`, the records, and the
+// kinds that cannot be read or written.
+
+import nscore.testfs.{TestFs}
+import nsproto.{FileKind}
+import sosstd.core.{Core}
+import sosstd.fake.{FakeKernel}
+import sosstd.harness.{bytes, check, code_of, core_for, filled}
+import sosstd.meta.{Access, OpenFlags, Whence}
+
+func main() {
+    modes()
+    wire_flags()
+    reads()
+    writes()
+    seeks()
+    records()
+    directories()
+}
+
+func tree() -> TestFs {
+    var t = TestFs.new()
+    let _ = t.add_file("/a", "hello world")
+    let _ = t.add_dir("/d")
+    t
+}
+
+func text_of(v: &Vector<UInt8>, n: Int) -> String {
+    var b = StringBuilder()
+    var i = 0
+    while i < n {
+        try! b.append(Byte(v[i]))
+        i = i + 1
+    }
+    b.build()
+}
+
+func modes() {
+    let core = core_for(tree())
+    let a = bytes("/a")
+    let new = bytes("/new")
+    // Creating so that it must not be there, and opening for both without
+    // emptying, are flags of the same word.
+    var excl = OpenFlags.of(Access.WriteOnly)
+    excl.create = true
+    excl.excl = true
+    let made = try! core.open(&new[..], excl, 0o644)
+    try! core.close(made)
+    check(core.kernel.open_flags() == (0x1 | 0x40 | 0x80), "create and excl reach the wire")
+    check(core.kernel.open_mode() == 0o644, "and the mode")
+    let both_flags = OpenFlags.of(Access.ReadWrite)
+    let _ = try! core.open(&a[..], both_flags, 0)
+    check(core.kernel.open_flags() == 0x2, "read-write without trunc or create is the access alone")
+    let both = try! core.open(&a[..], OpenFlags.of(Access.ReadWrite), 0)
+    var buf = filled(5, 0)
+    check(try! core.read(both, &var buf[..]) == 5, "read-write keeps the bytes")
+    check(text_of(&buf, 5) == "hello", "hello")
+    check(try! core.write(both, &bytes("J")[..]) == 1, "and writes at the offset")
+    var trunc = OpenFlags.of(Access.WriteOnly)
+    trunc.trunc = true
+    let emptied = try! core.open(&a[..], trunc, 0)
+    check((try! core.stat_fd(emptied)).size == 0, "trunc empties it")
+    var dir = OpenFlags.of(Access.ReadOnly)
+    dir.directory = true
+    check(code_of(&core.open(&a[..], dir, 0)) == 20, "a file opened as a directory is ENOTDIR")
+    let d = bytes("/d")
+    check(try! core.kind(try! core.open(&d[..], dir, 0)) == FileKind.Directory, "a directory opens")
+}
+
+func reads() {
+    let core = core_for(tree())
+    let a = bytes("/a")
+    let fd = try! core.open(&a[..], OpenFlags.of(Access.ReadOnly), 0)
+    var buf = filled(6, 0)
+    check(try! core.read(fd, &var buf[..]) == 6, "six bytes")
+    check(text_of(&buf, 6) == "hello ", "hello and a space")
+    check(try! core.read_at(fd, &var buf[..], 1) == 6, "an explicit offset")
+    check(text_of(&buf, 6) == "ello w", "from byte 1")
+    check(try! core.read(fd, &var buf[..]) == 5, "the offset did not move for it: the rest, short")
+    check(text_of(&buf, 5) == "world", "world")
+    check(try! core.read(fd, &var buf[..]) == 0, "0 at the end of the file")
+    var none = filled(0, 0)
+    check(try! core.read(fd, &var none[..]) == 0, "an empty buffer reads nothing")
+    check(code_of(&core.read_at(fd, &var buf[..], -1)) == 22, "a negative offset is EINVAL")
+    let d = bytes("/d")
+    var dir = OpenFlags.of(Access.ReadOnly)
+    dir.directory = true
+    let dfd = try! core.open(&d[..], dir, 0)
+    check(code_of(&core.read(dfd, &var buf[..])) == 21, "a directory is EISDIR to read")
+    check(code_of(&core.write(dfd, &bytes("x")[..])) == 21, "and to write")
+}
+
+func writes() {
+    let core = core_for(tree())
+    let a = bytes("/a")
+    let fd = try! core.open(&a[..], OpenFlags.of(Access.ReadWrite), 0)
+    check(try! core.write(fd, &bytes("HELLO")[..]) == 5, "five bytes")
+    check(try! core.write_at(fd, &bytes("W")[..], 6) == 1, "one at an explicit offset")
+    var all = filled(11, 0)
+    check(try! core.read_at(fd, &var all[..], 0) == 11, "read back")
+    check(text_of(&all, 11) == "HELLO World", "both writes landed, the second not at the offset")
+    // A write over 104 bytes is lent, not inline.
+    let long = filled(300, 0x41)
+    check(try! core.write(fd, &long[..]) == 300, "a lent write")
+    var back = filled(300, 0)
+    check(try! core.read_at(fd, &var back[..], 5) == 300, "and read back")
+    check(back[0] == 0x41 && back[299] == 0x41, "its bytes")
+    var ro = OpenFlags.of(Access.ReadOnly)
+    let r = try! core.open(&a[..], ro, 0)
+    check(code_of(&core.write(r, &bytes("x")[..])) == 9, "a write on a read-only description is EBADF")
+}
+
+func seeks() {
+    let core = core_for(tree())
+    let a = bytes("/a")
+    let fd = try! core.open(&a[..], OpenFlags.of(Access.ReadOnly), 0)
+    check(try! core.seek(fd, 4, Whence.Set) == 4, "set")
+    check(try! core.seek(fd, 2, Whence.Cur) == 6, "cur")
+    check(try! core.seek(fd, -1, Whence.End) == 10, "end")
+    var one = filled(1, 0)
+    check(try! core.read(fd, &var one[..]) == 1, "one byte")
+    check(one[0] == 0x64, "d")
+    check(code_of(&core.seek(fd, -100, Whence.Set)) == 22, "before the start is EINVAL")
+    let twin = try! core.dup(fd)
+    check(try! core.seek(twin, 0, Whence.Cur) == 11, "the offset is the description's")
+}
+
+func records() {
+    let core = core_for(tree())
+    let a = bytes("/a")
+    let by_path = try! core.stat(&a[..], true)
+    check(by_path.kind == FileKind.Regular && by_path.size == 11, "kind and size")
+    check((by_path.mode & 0o170000) == 0o100000, "the type bits are the kind's")
+    check((by_path.mode & 0o7777) == 0o644, "the permission bits are the server's")
+    check(by_path.nlink == 1 && by_path.ino == 1, "nlink and ino")
+    let fd = try! core.open(&a[..], OpenFlags.of(Access.ReadOnly), 0)
+    let by_fd = try! core.stat_fd(fd)
+    check(by_fd.ino == by_path.ino && by_fd.size == 11, "the same by descriptor")
+    let missing = bytes("/missing")
+    check(code_of(&core.stat(&missing[..], true)) == 2, "ENOENT from the server")
+    let root = bytes("/")
+    check((try! core.stat(&root[..], false)).kind == FileKind.Directory, "the root is a directory")
+    let w = try! core.open(&a[..], OpenFlags.of(Access.ReadWrite), 0)
+    try! core.truncate(w, 3)
+    check((try! core.stat_fd(w)).size == 3, "truncate")
+    try! core.truncate(w, 20)
+    check((try! core.stat_fd(w)).size == 20, "and grows it")
+    check(code_of(&core.truncate(w, -1)) == 22, "a negative length is EINVAL")
+}
+
+func directories() {
+    let core = core_for(tree())
+    let d = bytes("/d")
+    var dir = OpenFlags.of(Access.ReadOnly)
+    dir.directory = true
+    let fd = try! core.open(&d[..], dir, 0)
+    check(try! core.seek(fd, 0, Whence.Set) == 0, "a directory can be rewound")
+    check(code_of(&core.seek(fd, 5, Whence.Set)) == 22, "and nothing else")
+}
+
+/// The flag word the server is sent for `flags`, opening `path`.
+func wire_of(core: &Core<FakeKernel>, path: String, flags: OpenFlags) -> UInt64 {
+    let fd = try! core.open(&bytes(path)[..], flags, 0)
+    try! core.close(fd)
+    core.kernel.open_flags()
+}
+
+func wire_flags() {
+    let core = core_for(tree())
+    let ro = OpenFlags.of(Access.ReadOnly)
+    check(wire_of(&core, "/a", ro) == 0, "read-only is no bit")
+    check(wire_of(&core, "/a", OpenFlags.of(Access.WriteOnly)) == 0x1, "write-only")
+    check(wire_of(&core, "/a", OpenFlags.of(Access.ReadWrite)) == 0x2, "read-write")
+    var f = ro
+    f.create = true
+    check(wire_of(&core, "/a", f) == 0x40, "create")
+    f = ro
+    f.excl = true
+    check(wire_of(&core, "/a", f) == 0x80, "excl")
+    f = ro
+    f.trunc = true
+    check(wire_of(&core, "/a", f) == 0x200, "trunc")
+    f = ro
+    f.append = true
+    check(wire_of(&core, "/a", f) == 0x400, "append")
+    f = ro
+    f.nonblock = true
+    check(wire_of(&core, "/a", f) == 0x800, "nonblock")
+    f = ro
+    f.directory = true
+    check(wire_of(&core, "/d", f) == 0x4000, "directory")
+    // The description keeps the access mode and the two status flags, not the
+    // flags that only act at the open.
+    var all = OpenFlags.of(Access.ReadWrite)
+    all.create = true
+    all.trunc = true
+    all.append = true
+    all.nonblock = true
+    let fd = try! core.open(&bytes("/a")[..], all, 0o644)
+    let lease = try! core.lease(fd)
+    check(lease.flags == (0x2 | 0x400 | 0x800), "the status flags of the description: {lease.flags}")
+    core.end_lease(&lease)
+}
