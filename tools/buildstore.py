@@ -35,6 +35,11 @@ from the command and never from a list of the tree's files:
   environment. A mutant's copy of the tree, whose kernel is the tree's, is
   given the tree's.
 
+The store also keeps a list of what each process build read (`reads.log`, one
+line for each build that was made, from `what_was_read`), which the runner
+holds each case's builds to its key by (`buildkey.unnamed`). A build that is
+taken has the line of the one it is.
+
 A build takes its lock (`flock`, which ends with its holder) before it makes
 what others may be waiting for, and publishes by renaming a finished copy into
 place, so a build that is killed leaves nothing another would take. The store
@@ -262,6 +267,22 @@ class Store:
 # Processes
 # ---------------------------------------------------------------------------
 
+READ_LOG = "reads.log"
+
+
+def note_reads(store, build, mutant, read):
+    """Add to the store's list of what builds read the line of this one: the
+    package, the mutant whose tree it was made in (or ""), the triple and what
+    `what_was_read` said. The runner holds each case's builds to its key by
+    them."""
+    line = json.dumps([build.rel, mutant, target_of(build), read]) + "\n"
+    fd = os.open(store.at(READ_LOG), os.O_CREAT | os.O_APPEND | os.O_WRONLY,
+                 0o644)
+    try:
+        os.write(fd, line.encode())
+    finally:
+        os.close(fd)
+
 def refused():
     """Why nothing of a build in this environment may be kept, or None: a
     build that runs the compiler with its caches off holds a secret, and so
@@ -433,28 +454,51 @@ def named_by_inputs(path, places):
         yield line
 
 
+def named_sources(where, manifest, target):
+    """The C sources the manifest of the package in `where` names for the
+    triple `target`, which may lie outside the package."""
+    native, sos = manifest.get("native", {}), manifest.get("sos", {})
+    sources, found = [], []
+    for table in (native, native.get(target, {})):
+        sources += table.get("c-sources", [])
+    for table in (sos, sos.get(target, {})):
+        sources += table.get("native", "").split()
+    for source in sources:
+        found += glob.glob(os.path.join(where, source))
+    return found
+
+
+def linked_places(base):
+    """The places a build in the tree `base` reads that lie outside it and are
+    named through its links, as `[(real path, name in the tree)]`: the sawlang
+    checkout and the pinned files."""
+    out = []
+    for name in (".sawlang", ".espressif"):
+        link = os.path.join(base, name)
+        if os.path.exists(link):
+            out.append((os.path.realpath(link), name))
+    return out
+
+
 def what_was_read(build):
-    """What the tree's own `build` read of the tree, as paths in it: the
-    directory of each package it is made of, whole, the C sources their
-    manifests name, and every file its C compiles and its link say they read
-    (Blade has the compiler and the linker write each a depfile, and keeps the
-    list of an object it stored). The script's INCLUDEs are among the
-    link's. C that nothing says the inputs of is refused."""
+    """What `build` read, as paths in the tree it was made in (the tree's own
+    or a mutant's copy): the directory of each package it is made of, whole,
+    the C sources their manifests name, and every file its C compiles and its
+    link say they read (Blade has the compiler and the linker write each a
+    depfile, and keeps the list of an object it stored). The script's INCLUDEs
+    are among the link's. A file of the sawlang checkout or of the pinned
+    files is named through the tree's links to them (`.sawlang/PATH`); any
+    other file outside the tree is listed apart, by its path. C that nothing
+    says the inputs of is refused."""
+    base = build.tree
     made_of = packages(build.directory)
-    dirs = sorted(os.path.relpath(where, TREE) for where, _manifest in made_of)
+    dirs = sorted(os.path.relpath(where, base) for where, _manifest in made_of)
     places = {manifest.get("package", {}).get("name", ""): where
               for where, manifest in made_of}
     target = target_of(build)
     named = []
     for where, manifest in made_of:
-        native, sos = manifest.get("native", {}), manifest.get("sos", {})
-        sources = []
-        for table in (native, native.get(target, {})):
-            sources += table.get("c-sources", [])
-        for table in (sos, sos.get(target, {})):
-            sources += table.get("native", "").split()
-        for source in sources:
-            named += glob.glob(os.path.join(where, source))
+        named += named_sources(where, manifest, target)
     native = os.path.join(build.out, "native")
     for where, _dirs, names in os.walk(build.out):
         for name in names:
@@ -466,12 +510,25 @@ def what_was_read(build):
                 named += named_by_depfile(path)
             elif name.endswith(".inputs"):
                 named += named_by_inputs(path, places)
-    files = set()
+    files, outside = set(), set()
+    linked = linked_places(base)
     for path in named:
         path = os.path.normpath(os.path.join(build.directory, path))
+        if path.startswith(base + os.sep):
+            files.add(os.path.relpath(path, base))
+            continue
         if path.startswith(TREE + os.sep):
+            # A mutant's build that reads a file of the tree it was copied
+            # from.
             files.add(os.path.relpath(path, TREE))
-    return {"dirs": dirs, "files": sorted(files)}
+            continue
+        for real, name in linked:
+            if path.startswith(real + os.sep):
+                files.add(os.path.join(name, os.path.relpath(path, real)))
+                break
+        else:
+            outside.add(path)
+    return {"dirs": dirs, "files": sorted(files), "outside": sorted(outside)}
 
 
 def reached(edits, read):
@@ -559,7 +616,9 @@ def make_own(store, blade, build):
             return status, said
         for kind in kinds:
             store.point("", "made", kind)
-    store.point(json.dumps(what_was_read(build)), "reads", build.key)
+    read = what_was_read(build)
+    store.point(json.dumps(read), "reads", build.key)
+    note_reads(store, build, "", read)
     store.publish(build.out, "builds", build.key)
     store.note("process", "compiled" if compiled(said) else "linked",
                build.rel)
@@ -630,6 +689,7 @@ def answer_mutant(store, blade, build):
         return 0, ""
     status, said = build.run(blade)
     if status == 0:
+        note_reads(store, build, mutant, what_was_read(build))
         store.note("process", ("compiled" if compiled(said) else "linked")
                    + " for a mutant", build.rel, mutant)
     return status, said

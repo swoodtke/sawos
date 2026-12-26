@@ -370,7 +370,8 @@ tools/             # sos_runner.py (the harness: how a case is built, booted
                    # build store: what Blade and sawc are run through, each
                    # distinct build once) + verdicts.py (the verdicts kept
                    # from one gate to the next) and verdictcheck.py (its
-                   # check) + toolchain.py (the sawlang
+                   # check) + buildkey.py (the key of a build's inputs) and
+                   # buildkeycheck.py (its check) + toolchain.py (the sawlang
                    # resolver) + gate.py (the server's run of a patch: the
                    # short run for documents alone, else the whole suite)
                    # and gatecheck.py (its check) +
@@ -986,6 +987,31 @@ environment. Both runs that boot cases (the gate's and the boards') ask
 (`tools/verdictcheck.py`, `--mutant verdicts`) holds the store, the key and
 those functions to their rules, and reads the two runs' text for their calls
 of them, with a store, a key or a caller that breaks each as its red cases.
+
+**The key of a build's inputs** (`tools/buildkey.py`) is made before a case is
+built, in parts a run can name (`row`, `profile`, `packages`, `image`,
+`kernel`, `tools`, `espressif`, `env`, `code`): every path in it is a path in
+the tree, so two checkouts of one content have one key, and what cannot be told
+(a path outside the tree, a package that is not there) is refused by name and
+the case is built as it is. The store's second table (`Store.built`) maps the
+key to the digest of the image the build made. Nothing is skipped on it yet:
+every case is built, and one whose key the table has fails the run when its
+image is not the table's (an input the key does not name), naming the case,
+both digests and what it is made of. The entry stays, so such a case fails until
+its key changes: mend the key, or take the directory `builds/` out of the store,
+or run with `SOS_VERDICTS=off`, which asks neither table. The tools in it are
+the runner's and the ones `sawc` itself runs for the target (`_sawc_programs`),
+whose clang may be another. Each process's build is also held to its
+key by what it read (`buildstore.what_was_read`, written to the build store's
+`reads.log`, `_check_reads`): a file of the tree, of the sawlang checkout or of
+the pinned files that lies in no part of the key fails the run by its name; a
+kernel has no such list, and its key is the whole of each directory it is made
+of. The cases that are built whatever the table says are `ALWAYS_BUILT` and
+`FROM_FILES`, each with a reason. Both runs that build cases ask `_build_asked`
+before the build and `_built` after it, and `_check_reads` at the end.
+`_check_build_keys` (`tools/buildkeycheck.py`, `--mutant build_keys`) holds
+the key, the table and those functions to their rules, with a key, a table or
+a caller that breaks each as its red cases.
 
 `sawtracker patch log PATCH` prints the run's transcript; the header's
 `sawlang:` line names the resolution step that answered, and a run at the pin

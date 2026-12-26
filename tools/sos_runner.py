@@ -111,6 +111,7 @@ import threading
 import time
 import tomllib
 
+import buildkey
 import buildstore
 import casefiles
 import casekinds
@@ -7142,8 +7143,8 @@ BUILD_STORE_BROKEN = {
         ("stored", 'elif name.endswith(".inputs"):',
          'elif name.endswith(".x"):', "whose objects Blade took"),
     "C sources not read from the manifests":
-        ("stored", "            named += glob.glob(os.path.join(where, "
-                   "source))", "            pass", "`three`"),
+        ("stored", "        found += glob.glob(os.path.join(where, "
+                   "source))", "        pass", "`three`"),
     "C with no inputs kept":
         ("stored", 'raise StoreError(f"nothing says what {path} was made '
                    'of")', "pass", "inputs are untold"),
@@ -9007,10 +9008,10 @@ def _version_of(argv):
     return said[0] if said else "says no version"
 
 
-def _start_verdicts(suite, narrowed, emulators, clang, lld):
+def _start_verdicts(suite, narrowed, emulators, clang, lld, triples=()):
     """Take note of the run's tools, which its header names, and open the
     store of verdicts in the mode `SOS_VERDICTS` asks for. `emulators` is the
-    path of each."""
+    path of each, and `triples` the targets the run builds for."""
     global _VERDICTS, _TOOLS
     mode = os.environ.get(verdicts.MODE_ENV) or "off"
     base = os.environ.get(verdicts.DIR_ENV)
@@ -9026,14 +9027,43 @@ def _start_verdicts(suite, narrowed, emulators, clang, lld):
     if narrowed and mode == "off":
         return
     try:
-        _TOOLS = _say_tools(emulators, clang, lld)
+        _TOOLS = _say_tools(emulators, clang, lld, triples)
     except (verdicts.VerdictError, ToolError) as e:
         print(f"{RED}the run's tools cannot be told from others: {e}{RESET}",
               file=sys.stderr)
         sys.exit(2)
 
 
-def _say_tools(emulators, clang, lld):
+def _sawc_programs(triple):
+    """The programs `sawc` itself runs in a build for `triple`, by the record
+    `sawc tools` prints: `[(name, path)]`. They need not be the runner's own:
+    `sawc` compiles all Saw with the clang it names here. macOS's
+    `/usr/bin/clang` is a stand-in whose bytes stay when Xcode's compiler
+    changes, so a clang is asked which program it is."""
+    found = []
+    for line in _run([*tc().sawc(), "tools", "--target",
+                      triple]).stdout.splitlines():
+        name, _, path = line.partition(" ")
+        path = path.strip()
+        if not path.startswith("/"):
+            continue                    # the triple, the CPU
+        if name == "clang":
+            behind = _run([path, "-print-prog-name=clang"]).stdout.strip()
+            if behind.startswith("/"):
+                path = behind
+        found.append((name, os.path.realpath(path)))
+    if "clang" not in [name for name, _path in found]:
+        raise ToolError(f"`sawc tools` names no clang for {triple}")
+    return found
+
+
+def _of_sawc(name, triple):
+    """What a run's tools call the program `name` that `sawc` runs for
+    `triple`."""
+    return f"{name} of sawc for {triple}"
+
+
+def _say_tools(emulators, clang, lld, triples=()):
     """The tools a run rests on, each printed with its version and the first
     digits of what tells it from another."""
     objdump = _llvm_tool("llvm-objdump", clang)
@@ -9046,6 +9076,10 @@ def _say_tools(emulators, clang, lld):
                                  ("llvm-objdump", objdump))]
     asked.append(("sawc", sawc, [*tc().sawc(), "--version"],
                   [os.path.realpath(sawc)]))
+    asked += [(_of_sawc(name, triple), path, [path, "--version"],
+               [path, *verdicts.libraries(path)])
+              for triple in sorted(set(triples))
+              for name, path in _sawc_programs(triple)]
     asked.append(("python", sys.executable, [sys.executable, "--version"],
                   [os.path.realpath(sys.executable)]))
     # What this process holds of the runner was read before this, so a file
@@ -9135,12 +9169,292 @@ def _note_verdict(rec, case, ok, refusal, detail=()):
     """Give the store the result of a case that was booted: a pass that
     `_note_timeout` refused is a failure. Returns what to say of a failure
     where the case had passed."""
+    settled = rec.pop("_built", None)
+    if ok and not refusal and _VERDICTS is not None:
+        _VERDICTS.built_ok(settled)
     asked = rec.pop("_verdict", None)
     if asked is None:
         return ""
     return _VERDICTS.ran(*asked, bool(ok and not refusal),
                          verdicts.RED if case.get("expect_red")
                          else verdicts.PASSED, detail)
+
+
+# =============================================================================
+# The key of a build's inputs (`tools/buildkey.py`)
+# =============================================================================
+
+# What a run says of the digests of the tree, made once.
+_DIGESTS = buildkey.Digests(REPO_ROOT)
+# The key of each build the run asked for, by profile and case, with what its
+# processes are and the triple they were built for, for `_check_reads`.
+_BUILD_KEYS = {}
+
+# The runner's files that build, check and judge, whole.
+BUILD_CODE = ("tools/sos_runner.py", "tools/verdicts.py", "tools/casefiles.py",
+              "tools/casekinds.py", "tools/buildkey.py",
+              "tools/buildstore.py", "tools/toolchain.py",
+              "tools/espressif.py")
+
+# The cases whose builds are made whatever the table says, by the row's key:
+# what they show is the build's own doing, or they read what only a build of
+# theirs leaves.
+ALWAYS_BUILT = {
+    "expect_build_error": "the case is the build's refusal",
+    "expect_builder_says": "the case is what the builder prints",
+    "secrets": "the case is what the build keeps of a secret",
+    "expect_leak": "the case is what the build keeps of a secret",
+    "wifi_module": "the case is what the build keeps of a secret",
+    "input_env": "the case is the environment of a build",
+    "ambient_env": "the case is the environment of a build",
+    "sawc_cache": "the case is the compiler's cache",
+    "caches_on": "the case is the build's caches",
+    "startup_frame": "the case reads a process's ELF",
+    "fault_pc_in": "the case reads addresses out of a process's ELF",
+    "sampler_pc_in": "the case reads addresses out of a process's ELF",
+    "split_check": "the case is the check of the sources' split",
+    "process_symbols_absent": "the case reads a process's symbols",
+    "read_only_probe": "the case is a check of the kernel's source",
+}
+
+# The variables of the build's environment that name a run or a terminal and
+# no input of a build, and those of Blade's store, whose place changes no
+# byte: left out of the key by name. The tools' paths are in `tools`.
+ENV_NOT_INPUT = ("SAWTRACKER_", "SOS_VERDICTS", "SOS_JOBS", "SOS_BUILD_STORE",
+                 "SOS_LOCK_WAITED_S",
+                 "BLADE_",
+                 "TERM_", "ITERM_", "TMUX", "SSH_", "XPC_", "__CF", "KITTY_",
+                 "GHOSTTY_", "CLAUDE", "SECURITYSESSIONID", "COLUMNS", "LINES",
+                 "SAWC", "SOS_CLANG", "SOS_LD", "PWD", "OLDPWD", "SHLVL", "_",
+                 "TMPDIR", "LC_TERMINAL")
+
+_MUTANT_TREE = re.compile(r"^(.*?)[/]\.build/pkg-mutants/[^/]+/tree(?=/|$)")
+
+
+def _home_of(path):
+    """`path` of a mutant's copy of the tree as the same place of the tree."""
+    return _MUTANT_TREE.sub(lambda m: m.group(1), path, count=1)
+
+
+def _always_built(case, arch):
+    """Why the case's build is made whatever the table says, or None."""
+    for key, why in ALWAYS_BUILT.items():
+        if case.get(key):
+            return why
+    if (arch["name"], case["name"]) in FROM_FILES:
+        return "the case is held to the build of its description"
+    return None
+
+
+def _profile_words(path):
+    """The profile description at `path` as a value for a key: its tools'
+    places are in `tools`, the tree's and the checkout's are written from their
+    own."""
+    with open(path) as f:
+        described = json.load(f)
+    for tool in ("clang", "lld", "blade", "sawc"):
+        described.pop(tool, None)
+    text = json.dumps(described, sort_keys=True).replace(REPO_ROOT + os.sep,
+                                                         "<tree>/")
+    root = tc().root
+    return text.replace(root, "<sawlang>") if root else text, described
+
+
+def _kernel_places(described):
+    """What the kernel and the processes of the profile `described` are made
+    of beside `buildkey.WHOLE`, as paths in the tree: `(dirs, files)`. A HAL's
+    directory is whole; a place under `.build` is made from the rest."""
+    dirs, files = set(), set()
+    paths = [m.partition("=")[2] for m in described["module_paths"]]
+    paths += [n["source"] for n in described["native"]]
+    paths.append(described["linker_script"])
+    for path in paths:
+        if not path.startswith(REPO_ROOT + os.sep):
+            continue                    # the checkout's, in `tools`
+        rel = os.path.relpath(path, REPO_ROOT).split(os.sep)
+        if rel[0] in (".build", *buildkey.WHOLE):
+            continue
+        if rel[0] == "hal":
+            dirs.add("/".join(rel[:2]))
+        elif os.path.isdir(path):
+            dirs.add("/".join(rel))
+        else:
+            dirs.add("/".join(rel[:-1]))
+    return dirs, files
+
+
+_RESOURCES = {}
+
+
+def _clang_resources(clang):
+    """The directories of the headers the compiler `clang` brings, which its
+    builds read and its own digest does not hold."""
+    if clang not in _RESOURCES:
+        ran = subprocess.run([clang, "-print-resource-dir"],
+                             capture_output=True, text=True,
+                             stdin=subprocess.DEVNULL)
+        if ran.returncode != 0 or not ran.stdout.strip():
+            raise buildkey.Refused(f"{clang} does not say where its headers "
+                                   "are")
+        found = [ran.stdout.strip()]
+        # A bare-metal install's library headers lie beside its compiler.
+        runtimes = os.path.join(os.path.dirname(os.path.dirname(
+            os.path.realpath(clang))), "lib", "clang-runtimes")
+        if os.path.isdir(runtimes):
+            found.append(runtimes)
+        _RESOURCES[clang] = found
+    return _RESOURCES[clang]
+
+
+def _build_env():
+    """The environment of this run's builds as a value for a key."""
+    env = _environ()
+    return [[k, v.replace(REPO_ROOT + os.sep, "<tree>/")]
+            for k, v in sorted(env.items())
+            if not k.startswith(ENV_NOT_INPUT) and k != "_"]
+
+
+def _build_spec(case, arch, profile):
+    """What the key of the build of `case` on the profile `arch`, described
+    by the file `profile`, is made of (`buildkey.make`)."""
+    row = {k: v for k, v in case.items() if not k.startswith("_")}
+    text, described = _profile_words(profile)
+    dirs, files = _kernel_places(described)
+    src = case.get("src")
+    if src:
+        rel = os.path.relpath(src, REPO_ROOT).split(os.sep)
+        if rel[0] not in buildkey.WHOLE:
+            dirs.add("/".join(rel[:-1]))
+    tests = os.path.relpath(arch_dirs(arch)["tests"], REPO_ROOT)
+    for key in ("asm", "child_asm"):
+        if case.get(key):
+            files.add(os.path.join(tests, case[key]))
+    processes = [(role, os.path.relpath(_home_of(pkg), REPO_ROOT))
+                 for pkg, role in _case_processes(case)]
+    given = sorted({os.path.relpath(_home_of(i["path"]), REPO_ROOT)
+                    for inputs in case.get("_inputs", {}).values()
+                    for i in inputs})
+    image = case.get("image_file")
+    known = _TOOLS.known if _TOOLS is not None else {}
+    tools = {}
+    for name in ("clang", "ld.lld", "llvm-objdump", "sawc"):
+        if name not in known:
+            raise buildkey.Refused(f"the run does not know the digest of "
+                                   f"{name}")
+        tools[name] = known[name]
+    own = {name: known[name] for name in known
+           if name.endswith(_of_sawc("", arch["triple"]))}
+    if _of_sawc("clang", arch["triple"]) not in own:
+        raise buildkey.Refused("the run does not know the digest of the clang "
+                               f"that sawc runs for {arch['triple']}")
+    tools.update(own)
+    clangs = [path for name, path, _files in _TOOLS.programs
+              if name in ("clang", _of_sawc("clang", arch["triple"]))]
+    root = tc().root
+    if root is None or os.path.realpath(
+            os.path.join(REPO_ROOT, ".sawlang")) != os.path.realpath(root):
+        raise buildkey.Refused("the tree's .sawlang is not the checkout the "
+                               "run builds with")
+    return {
+        "row": verdicts.plain(row, arch, REPO_ROOT),
+        "profile": [verdicts.plain(arch, arch, REPO_ROOT), text],
+        "processes": processes, "inputs": given,
+        "description": (os.path.relpath(os.path.join(
+            TESTS_DIR, "images", image[arch["name"]]), REPO_ROOT)
+            if image else None),
+        "dirs": sorted(dirs), "files": sorted(files), "tools": tools,
+        "outside": sorted({where for clang in clangs
+                           for where in _clang_resources(clang)}),
+        "sawlang": True, "triple": arch["triple"],
+        "espressif": bool(case.get("needs_espressif")),
+        "env": _build_env(), "code": BUILD_CODE,
+    }
+
+
+def _build_asked(case, arch, profile):
+    """Before the build of `case` on `arch`, whose profile description is the
+    file `profile`: make the key of its inputs, to hold the build to when it
+    is made (`_built`). A case whose build is made whatever the table says, or
+    whose inputs cannot be told, has no key, and is counted by why."""
+    if _VERDICTS is None or _VERDICTS.mode == "off":
+        return
+    why = _always_built(case, arch)
+    if why:
+        _VERDICTS.build_always(why)
+        return
+    try:
+        if _python_builder():
+            raise buildkey.Refused("the runner's own image build")
+        built = buildkey.make(_DIGESTS, _build_spec(case, arch, profile))
+    except (buildkey.Refused, verdicts.VerdictError) as e:
+        _VERDICTS.build_refused(str(e))
+        return
+    name = _profile_name(arch)
+    _TIMING_LOCAL.rec["_key"] = (name, case["name"], built)
+    _BUILD_KEYS[(name, case["name"])] = (built, arch["triple"])
+
+
+def _built(case, image):
+    """After the build of `case`, whose image is the file `image`: hold it to
+    the table. A build that made other bytes than the table has of its key has
+    an input the key does not name, and is refused by name."""
+    asked = _TIMING_LOCAL.rec.pop("_key", None)
+    if asked is None:
+        return
+    profile, name, built = asked
+    settled, said = _VERDICTS.built(
+        profile, name, built.parts,
+        verdicts.digest({"image": verdicts.file_digest(image)}))
+    _TIMING_LOCAL.rec["_built"] = settled
+    if said:
+        raise ToolError(f"{name}: an input is missing from the build's key: "
+                        f"{said}; "
+                        f"the case is made of {', '.join(built.made_of)}")
+
+
+def _read_lists():
+    """What the builds of this run read, as `buildstore.note_reads` wrote it."""
+    if _STORE is None:
+        return []
+    try:
+        with open(os.path.join(_STORE, buildstore.READ_LOG)) as f:
+            return [json.loads(line) for line in f]
+    except FileNotFoundError:
+        return []
+
+
+def _check_reads():
+    """Hold the builds of the cases the run has asked a key of, since the last
+    call, to their keys: a file a process's build read that lies in no part of
+    its case's key is an input nobody named. Returns the number of cases that
+    fail, each said by the file."""
+    if _VERDICTS is None or _VERDICTS.mode == "off":
+        return 0
+    # One package's builds that read the same are one list: a case is held to
+    # every list of each of its processes, and there are thousands of cases.
+    lists = {}
+    for rel, mutant, triple, read in _read_lists():
+        lists.setdefault((rel, mutant, triple), {})[
+            json.dumps(read, sort_keys=True)] = read
+    asked = sorted(_BUILD_KEYS.items())
+    _BUILD_KEYS.clear()
+    failed, held, unlisted = 0, 0, 0
+    for (_profile, name), (built, triple) in asked:
+        found = [(rel, read) for rel in built.processes
+                 for mutant in ("", name)
+                 for read in lists.get((rel, mutant, triple), {}).values()]
+        if not found:
+            unlisted += 1
+            continue
+        held += len(found)
+        wrong = sorted({(rel, f) for rel, read in found
+                        for f in buildkey.unnamed(read, built)})
+        for rel, f in wrong[:3]:
+            print(f"{CROSS} {name}  ({rel} read {f}, which no part of its "
+                  "key names)")
+        failed += bool(wrong)
+    _VERDICTS.reads_held(held, unlisted)
+    return failed
 
 
 def _check_verdicts():
@@ -9152,6 +9466,20 @@ def _check_verdicts():
         verdictcheck.check(sys.modules[__name__], scratch)
         verdictcheck.check_red(sys.modules[__name__], scratch)
     except (verdictcheck.CheckError, verdicts.VerdictError) as e:
+        raise ToolError(str(e))
+    shutil.rmtree(scratch, ignore_errors=True)
+
+
+def _check_build_keys():
+    """The key of a build's inputs, its table and the runner's use of them,
+    and their red cases (`tools/buildkeycheck.py`)."""
+    import buildkeycheck
+    scratch = _suite_scratch("build-keys")
+    try:
+        buildkeycheck.check(sys.modules[__name__], scratch)
+        buildkeycheck.check_red(sys.modules[__name__], scratch)
+    except (buildkeycheck.CheckError, verdicts.VerdictError,
+            buildkey.Refused) as e:
         raise ToolError(str(e))
     shutil.rmtree(scratch, ignore_errors=True)
 
@@ -10551,6 +10879,7 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
         carch = arch_of(case)
         refusal = case.get("expect_build_error")
         try:
+            _build_asked(case, carch, profile)
             if name in refused:
                 raise refused[name]
             placed = from_files.get(name)
@@ -10573,6 +10902,7 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
                 _link_image(builder, profile, case, carch, elf)
                 if carch.get("kernel_fp_free"):
                     _check_kernel_fp_free(elf, clang)
+            _built(case, elf)
             frames = []
             if case.get("startup_frame"):
                 frames = [f"    {line}" for line in _startup_frame_lines(
@@ -10710,6 +11040,7 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
             if problem is not None:
                 print(f"{CROSS} {name} from tests/images/{image}  ({problem})")
                 failed += 1
+    failed += _check_reads()
     _ENDED.add(_profile_name(arch))
     _lap("cases")
     print()
@@ -14134,7 +14465,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
     print(f"  sawlang: {tc().source}  {tc().root or tc().sawc_env_value()}")
     if emit is None:
         _start_verdicts(f"smoke-{target}", bool(wanted) or only_product,
-                        [qemu], clang, lld)
+                        [qemu], clang, lld, [arch["triple"]])
     if not wanted and not only_product:
         _say_cases(("xtensa",))
     _lap("startup")
@@ -15028,9 +15359,11 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                 bad = 1
             return bad, only, lines
         try:
+            _build_asked(case, case_arch(case), profiles[variant(case)])
             flash, size, _end = build_flash(
                 case, board=bool(case.get("board_image")),
                 check=not case.get("loader_fixture"))
+            _built(case, flash)
             frames = []
             if case.get("startup_frame"):
                 frames = _startup_frame_lines(
@@ -15297,6 +15630,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             _say_file(case, ("xtensa", "gate"))
         failed += bad
         linked += only
+    failed += _check_reads()
     _ENDED.add(target)
     _lap("cases")
 
@@ -16387,7 +16721,8 @@ def main():
                              "`case_files` those of the case files' "
                              "reader, `gate_choice` those of "
                              "`tools/gate.py`, `verdicts` those of the "
-                             "verdicts a gate keeps, `command_tree`, "
+                             "verdicts a gate keeps, `build_keys` those of "
+                             "the key of a build's inputs, `command_tree`, "
                              "`memory_bound` and `bounds_given` those of "
                              "how a command is ended for its time and its "
                              "memory, and `signal_reaches_children`, each of "
@@ -17088,7 +17423,8 @@ def main():
           f"{sawlang.root or sawlang.sawc_env_value()}")
     narrowed = bool(args.cases or args.arch or args.tests)
     if not args.mutants:
-        _start_verdicts("sos-test", narrowed, seen_qemus, clang, lld)
+        _start_verdicts("sos-test", narrowed, seen_qemus, clang, lld,
+                        [arch["triple"] for arch in arches])
     if not args.cases and not args.arch and not args.mutants:
         _say_cases(("gate",))
     print()
@@ -17116,7 +17452,7 @@ def main():
                                "memory_bound", "memory_bound_red",
                                "bounds_given", "bounds_given_red",
                                "signal_reaches_children",
-                               "signal_reaches_children_red")]
+                               "signal_reaches_children_red", "build_keys")]
             if "all" in wanted:
                 checks = ["layouts", "layouts_mutant", "regcomp_alloc",
                           "regcomp_alloc_mutant", "vendored_musl",
@@ -17127,7 +17463,7 @@ def main():
                           "verdicts", "command_tree", "command_tree_red",
                           "memory_bound", "memory_bound_red", "bounds_given",
                           "bounds_given_red", "signal_reaches_children",
-                          "signal_reaches_children_red"]
+                          "signal_reaches_children_red", "build_keys"]
             if "suite_lock" in checks:
                 _check_suite_lock()
                 _check_suite_lock_red()
@@ -17151,6 +17487,8 @@ def main():
                 _check_case_files()
             if "verdicts" in checks:
                 _check_verdicts()
+            if "build_keys" in checks:
+                _check_build_keys()
             if "documents" in checks:
                 _check_documents(blade_bin)
             if "suite_parser" in checks:
@@ -17240,6 +17578,7 @@ def main():
                     _check_binary128_vectors()
                     _check_case_files()
                     _check_verdicts()
+                    _check_build_keys()
                     _check_suite_parser()
                     _check_suite_parser_red()
                     _check_signal_reaches_children()

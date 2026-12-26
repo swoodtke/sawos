@@ -36,6 +36,12 @@ A run publishes what passed when it has come to its end and its tools are what
 they were at its start (`Store.finish`, which the runner calls only then). One
 that is killed publishes nothing. A failure is never kept, and one with a key
 that had passed takes the verdict back at once.
+
+The store holds a second table, from the key of a case's build (`buildkey`) to
+the digest of the files the build made. A build whose key the table has is held
+to it (`Store.built`): a different digest is an input the key does not name,
+and fails the run. The table is published as the verdicts are, for the builds
+of cases that passed.
 """
 
 import hashlib
@@ -297,6 +303,12 @@ class Store:
         self.pending = []       # (path, text) of each verdict to publish
         self.troubles = []      # what was wrong with the store, by file
         self.counts = {"kept": 0, "ran": 0, "turn": 0, "new": {}}
+        # The builds: those whose key the table had (`known`) and the digests
+        # that agreed, those it had not (`new`, by what is new), those never
+        # asked for (`always`) or not told (`refused`), by the reason, and the
+        # builds' read lists held to their keys (`reads`).
+        self.builds = {"known": 0, "agreed": 0, "new": {}, "always": {},
+                       "refused": {}, "reads": 0, "unlisted": 0}
         self.unsteady = []      # the cases that are, by name
         self.turn = 0
         if mode == "off":
@@ -418,6 +430,83 @@ class Store:
                     {**shaky, "passes": passes}) if passes < STEADY else None))
         return ""
 
+    # -- the table of builds -------------------------------------------------
+
+    @staticmethod
+    def build_key(profile, name, parts):
+        return digest([FORMAT, "build", profile, name, parts])
+
+    def _count(self, kind, why):
+        with self.lock:
+            self.builds[kind][why] = self.builds[kind].get(why, 0) + 1
+
+    def build_always(self, why):
+        """Take note of a build that is made whatever the table says."""
+        if self.mode != "off":
+            self._count("always", why)
+
+    def build_refused(self, why):
+        """Take note of a build whose inputs could not be told."""
+        if self.mode != "off":
+            self._count("refused", why)
+
+    def _entry(self, profile, name, parts):
+        key = self.build_key(profile, name, parts)
+        path = self._at("builds", key[:2], key)
+        return key, path, self._read(path, {
+            "key": key, "profile": profile, "case": name, "parts": parts})
+
+    def built(self, profile, name, parts, files):
+        """Hold the build of a case, whose files digest to `files`, to the
+        table. Returns `(settled, said)`: `settled` is what `built_ok` is given
+        when the case has passed, or None when nothing is to be kept, and
+        `said` is why the build is not what the table has of its key, or ""."""
+        if self.mode == "off":
+            return None, ""
+        key, path, found = self._entry(profile, name, parts)
+        if found is None:
+            last = self._read(self._at("lastbuild", profile, name),
+                              {"case": name})
+            new = ("a case whose build is not known" if last is None else
+                   ", ".join(sorted(p for p in parts
+                                    if last["parts"].get(p) != parts[p]))
+                   or "its entry is gone")
+            self._count("new", new)
+            return (profile, name, parts, files), ""
+        os.utime(path)
+        with self.lock:
+            self.builds["known"] += 1
+        if found["files"] != files:
+            return None, (f"the build has the key {key[:12]}, whose files "
+                          f"were {found['files'][:12]} when it was made on "
+                          f"{self._date(found['at'])}, {found['run']}, and "
+                          f"are {files[:12]} now")
+        with self.lock:
+            self.builds["agreed"] += 1
+        return None, ""
+
+    def built_ok(self, settled):
+        """The case whose build `built` settled has passed: publish its
+        entry when the run ends."""
+        if self.mode == "off" or settled is None:
+            return
+        profile, name, parts, files = settled
+        base = {"format": FORMAT, "profile": profile, "case": name}
+        with self.lock:
+            key = self.build_key(profile, name, parts)
+            self.pending.append((
+                self._at("builds", key[:2], key),
+                _sealed({**base, "key": key, "parts": dict(parts),
+                         "files": files, "at": self.now, "run": self.run})))
+            self.pending.append((self._at("lastbuild", profile, name),
+                                 _sealed({**base, "parts": dict(parts)})))
+
+    def reads_held(self, listed, unlisted):
+        """Take note of the builds' read lists held to their keys."""
+        with self.lock:
+            self.builds["reads"] += listed
+            self.builds["unlisted"] += unlisted
+
     def finish(self, complete):
         """Publish what passed, at the end of a run whose tools are what they
         were. `complete` says that the run was of the suite's every case, which
@@ -439,15 +528,15 @@ class Store:
         self._drop_unused()
 
     def _drop_unused(self):
-        for where, _dirs, names in os.walk(os.path.join(self.base,
-                                                        "verdicts")):
-            for name in names:
-                path = os.path.join(where, name)
-                try:
-                    if self.now - os.stat(path).st_mtime > UNUSED_S:
-                        os.remove(path)
-                except FileNotFoundError:
-                    pass
+        for kind in ("verdicts", "builds"):
+            for where, _dirs, names in os.walk(os.path.join(self.base, kind)):
+                for name in names:
+                    path = os.path.join(where, name)
+                    try:
+                        if self.now - os.stat(path).st_mtime > UNUSED_S:
+                            os.remove(path)
+                    except FileNotFoundError:
+                        pass
 
     def summary(self):
         """What the run says of its verdicts, a line each."""
@@ -467,5 +556,26 @@ class Store:
         if self.unsteady:
             out.append("  unsteady, booted in every run until they pass "
                        f"{STEADY}: " + ", ".join(sorted(self.unsteady)))
+        out += self._build_lines()
         out += [f"  refused: {t}" for t in self.troubles]
+        return out
+
+    def _build_lines(self):
+        b = self.builds
+        asked = b["known"] + sum(b["new"].values())
+        if not asked and not b["always"] and not b["refused"]:
+            return []
+        out = [f"builds: {b['known']} of {asked} cases have the key of a "
+               f"build the table knows and would not be built, "
+               f"{sum(b['new'].values())} would be; {b['agreed']} digests "
+               f"compared and agreed"]
+        for new, n in sorted(b["new"].items(), key=lambda x: -x[1]):
+            out.append(f"  {n} would be built for what is new: {new}")
+        for kind, what in (("always", "built whatever the table says"),
+                           ("refused", "without a key")):
+            for why, n in sorted(b[kind].items(), key=lambda x: -x[1]):
+                out.append(f"  {n} {what}: {why}")
+        if b["reads"] or b["unlisted"]:
+            out.append(f"  {b['reads']} builds' read lists held to their "
+                       f"keys, {b['unlisted']} cases with no list")
         return out
