@@ -1,0 +1,134 @@
+// A truncate through the core on a tree: every length it may be given, what
+// the file reads after, what it takes of the space, the times and generation
+// it changes, and the descriptions that cannot truncate.
+
+import nscore.areas.{Source}
+import nscore.fake.{Lent}
+import nscore.harness.{check, serve}
+import nsproto.{NsErr, Reply, Request}
+import tmpfs.harness.{Rig, stat}
+import tmpfs.tree.{BLOCK_BYTES, MAX_FILE, SPACE_MIN}
+
+static CREATE: UInt32 = 0x42
+static READ_ONLY: UInt32 = 0
+static SECRET: UInt8 = 0x53
+
+func main() {
+    lengths()
+    times_and_generation()
+    a_full_tree()
+    refused()
+}
+
+/// The status of a truncate of description `d` to `len`.
+func asked(r: &var Rig, d: Int, len: UInt64) -> NsErr {
+    let e = r.net.call(0, Source.Desc(d), &Request.truncate(len), 7, Lent.absent(), Lent.absent())
+    serve(&var r.net, 0, &var r.core, &var r.tree)
+    let status = r.net.status(e)
+    r.net.release(e)
+    status
+}
+
+func size_of(r: &var Rig, path: String) -> Int {
+    stat(&var r.net, &var r.core, &var r.tree, path).size as Int
+}
+
+/// Whether the `len` bytes at `at` of `d` are all `fill`, read a request's
+/// worth at a time.
+func reads_as(r: &var Rig, d: Int, at: Int, len: Int, fill: UInt8) -> Bool {
+    var done = 0
+    while done < len {
+        var n = len - done
+        if n > 4096 { n = 4096 }
+        if not r.holds(d, at + done, n, fill) { return false }
+        done = done + n
+    }
+    true
+}
+
+/// Shorter, longer, the same and 0: the size, the blocks taken and what is
+/// read, including where a longer file had other bytes before.
+func lengths() {
+    var r = Rig.new(SPACE_MIN)
+    let d = r.open("/f", CREATE)
+    let whole = r.tree.blocks_free()
+    check(r.write(d, 0, BLOCK_BYTES, SECRET) == BLOCK_BYTES, "a block")
+    check(r.write(d, BLOCK_BYTES, BLOCK_BYTES, SECRET) == BLOCK_BYTES, "and another")
+    check(r.tree.blocks_free() == whole - 2, "two blocks are taken")
+    check(asked(&var r, d, (2 * BLOCK_BYTES) as UInt64) == NsErr.Ok, "the same length")
+    let same_size = size_of(&var r, "/f")
+    check(same_size == 2 * BLOCK_BYTES && reads_as(&var r, d, 0, 2 * BLOCK_BYTES, SECRET),
+          "changes nothing")
+    let shorter = asked(&var r, d, 100)
+    check(shorter == NsErr.Ok && size_of(&var r, "/f") == 100, "shorter")
+    check(r.tree.blocks_free() == whole - 1, "gives back the blocks past the new end")
+    check(reads_as(&var r, d, 0, 100, SECRET), "and keeps the bytes before it")
+    check(asked(&var r, d, (3 * BLOCK_BYTES) as UInt64) == NsErr.Ok, "longer")
+    check(size_of(&var r, "/f") == 3 * BLOCK_BYTES, "is that long")
+    check(reads_as(&var r, d, 0, 100, SECRET), "the old bytes are there")
+    check(reads_as(&var r, d, 100, 3 * BLOCK_BYTES - 100, 0), "and what was added reads as zeros, where the file had SECRET")
+    check(r.tree.blocks_free() == whole - 1, "taking no space")
+    let zero = asked(&var r, d, 0)
+    check(zero == NsErr.Ok && size_of(&var r, "/f") == 0, "length 0")
+    check(r.tree.blocks_free() == whole, "gives every block back")
+    check(asked(&var r, d, 0) == NsErr.Ok, "and 0 again")
+    // Past what a file may be.
+    let longest = asked(&var r, d, MAX_FILE as UInt64)
+    check(longest == NsErr.Ok && size_of(&var r, "/f") == MAX_FILE, "the longest a file may be")
+    check(asked(&var r, d, (MAX_FILE + 1) as UInt64) == NsErr.EFBIG, "one more is EFBIG")
+    check(asked(&var r, d, 0xFFFF_FFFF_FFFF_FFFF) == NsErr.EFBIG, "and the largest length is")
+    check(size_of(&var r, "/f") == MAX_FILE, "and the file is as it was")
+}
+
+/// A truncate stamps the file's mtime and ctime and takes a new generation,
+/// at the same length too, and leaves atime alone.
+func times_and_generation() {
+    var r = Rig.new(SPACE_MIN)
+    r.tree.set_now(100, 0)
+    let d = r.open("/f", CREATE)
+    check(r.write(d, 0, 50, SECRET) == 50, "bytes")
+    let id = r.core.descs.items[d].file
+    var lens = [10, 10, 80, 0]
+    for k in 0..4 {
+        r.tree.set_now(200 + (k as UInt64) * 100, 0)
+        let before = r.tree.gen_of(id)
+        check(asked(&var r, d, lens[k] as UInt64) == NsErr.Ok, "truncate {k}")
+        let st = stat(&var r.net, &var r.core, &var r.tree, "/f")
+        check(st.mtime_sec == 200 + (k as UInt64) * 100 && st.ctime_sec == st.mtime_sec,
+              "truncate {k} stamps mtime and ctime")
+        check(st.atime_sec == 100, "and not atime")
+        check(r.tree.gen_of(id) != before, "truncate {k} takes a new generation")
+    }
+}
+
+/// Lengthening takes no block, so it goes through on a tree with none left,
+/// and a write into what it added is the one that is told there is no room.
+func a_full_tree() {
+    var r = Rig.new(SPACE_MIN)
+    let filler = r.open("/filler", CREATE)
+    var at = 0
+    while r.tree.blocks_free() > 0 {
+        let n = r.write(filler, at, BLOCK_BYTES, SECRET)
+        if n == 0 { break }
+        at = at + n
+    }
+    let d = r.open("/f", CREATE)
+    check(asked(&var r, d, (2 * BLOCK_BYTES) as UInt64) == NsErr.Ok, "a longer file with no room left")
+    let grown = size_of(&var r, "/f")
+    check(grown == 2 * BLOCK_BYTES && reads_as(&var r, d, 0, 2 * BLOCK_BYTES, 0), "reads zeros")
+    check(r.write(d, 0, 1, 1) == 0, "and a write into it has no room")
+    check(asked(&var r, d, 0) == NsErr.Ok, "a shorter one still goes")
+}
+
+/// A description that is not open for writing, and a directory.
+func refused() {
+    var r = Rig.new(SPACE_MIN)
+    let w = r.open("/f", CREATE)
+    check(r.write(w, 0, 50, SECRET) == 50, "bytes")
+    let ro = r.open("/f", READ_ONLY)
+    check(asked(&var r, ro, 0) == NsErr.EBADF, "a read-only description is refused")
+    check(size_of(&var r, "/f") == 50, "and the file is as it was")
+    check(r.mkdir("/d") == NsErr.Ok, "a directory")
+    let dir = r.open("/d", READ_ONLY)
+    check(asked(&var r, dir, 0) == NsErr.EBADF, "has no length to set")
+}

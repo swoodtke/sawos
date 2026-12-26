@@ -1,15 +1,46 @@
-// A truncate that arrives mid-write is held until the write ends.
+// A truncate that arrives mid-write, or mid-read, is held until the transfer
+// ends, and the read's last piece is whole.
 // Driven step by step and ordered by what each side does, never by time.
 
 import nscore.{NsCore, Source}
 import nscore.fake.{Lent, Net}
-import nscore.harness.{check, count_of, open_at, send_begin, send_write_piece, serve, test_core}
+import nscore.harness.{check, count_of, open_at, send_begin, send_read_piece, send_write_piece, serve,
+                       test_core}
 import nscore.testfs.{TestFs}
 import nsproto.{Request}
 
 func main() {
     let held = truncate_waits()
     check(held == "", "truncate_waits: {held}")
+    let read = truncate_waits_for_a_read()
+    check(read == "", "truncate_waits_for_a_read: {read}")
+}
+
+/// A truncate that arrives mid-read is held until the read ends: the read's
+/// second piece finds the whole file, not the cut one.
+func truncate_waits_for_a_read() -> String {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = test_core(false)
+    let f = fs.add_filled("/f", 16_384, 0x42)
+    let r = open_at(&var net, 0, &var core, &var fs, 1, "/f", 0)
+    let t = open_at(&var net, 0, &var core, &var fs, 2, "/f", 1)
+
+    let br = send_begin(&var net, 0, r, 100, 0, false, 16_384)
+    let _p1 = send_read_piece(&var net, 0, r, 100, 0, 8192)
+    serve(&var net, 0, &var core, &var fs)
+    let tt = net.call(0, Source.Desc(t), &Request.truncate(0), 200, Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    if net.answered(tt) { return "a truncate arriving mid-read waits" }
+    if fs.size_of(f) != 16_384 { return "and cuts nothing" }
+    let p2 = send_read_piece(&var net, 0, r, 100, 0, 8192)
+    serve(&var net, 0, &var core, &var fs)
+    if count_of(&net, p2) != 8192 { return "the read's last piece is whole" }
+    if count_of(&net, br) != 16_384 { return "and so is the read" }
+    if not net.answered(tt) { return "the truncate is served when the read ends" }
+    if fs.size_of(f) != 0 { return "and cuts the file" }
+    if net.violations != 0 { return "no area op outside what was lent" }
+    ""
 }
 
 /// A truncate that arrives mid-write is held until the write ends.

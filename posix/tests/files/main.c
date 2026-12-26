@@ -74,6 +74,14 @@ static void fill(char *p, int n, int seed)
 		p[i] = (char)((i * 7 + seed) % 251);
 }
 
+static int zeros(const char *p, int n)
+{
+	for (int i = 0; i < n; i++)
+		if (p[i] != 0)
+			return 0;
+	return 1;
+}
+
 static int same(const char *a, const char *b, int n)
 {
 	return memcmp(a, b, n) == 0;
@@ -227,6 +235,58 @@ static void transfers(void)
 	if (f)
 		fclose(f);
 	check(unlink("/tmp/d/t") == 0, "unlink the transfers' file");
+	/* `names` compares what it reads with the bytes `tmpfs` wrote. */
+	fill(buf, 20000, 5);
+}
+
+/* ftruncate and truncate: shorter, longer (the new bytes are zeros, also where
+ * the file had other bytes before), 0, a negative length, the offset that stays
+ * where it was, and the descriptions and names that have no length to set. */
+static void truncating(void)
+{
+	struct stat st;
+	int fd = open("/tmp/d/tr", O_RDWR | O_CREAT | O_TRUNC, 0644);
+
+	fill(buf, 6000, 13);
+	check(fd >= 0 && write(fd, buf, 6000) == 6000, "a file to truncate");
+	check(lseek(fd, 4000, SEEK_SET) == 4000 && ftruncate(fd, 100) == 0 && fstat(fd, &st) == 0
+	          && st.st_size == 100,
+	      "ftruncate shortens");
+	check(lseek(fd, 0, SEEK_CUR) == 4000, "ftruncate moves no offset");
+	memset(other, 0, sizeof other);
+	check(pread(fd, other, 200, 0) == 100 && same(buf, other, 100), "the bytes before the end stay");
+	check(ftruncate(fd, 100) == 0 && fstat(fd, &st) == 0 && st.st_size == 100,
+	      "ftruncate to the same length");
+	memset(other, 0x55, sizeof other);
+	check(ftruncate(fd, 9000) == 0 && fstat(fd, &st) == 0 && st.st_size == 9000, "ftruncate lengthens");
+	check(pread(fd, other, 9000, 0) == 9000 && same(buf, other, 100), "the old bytes are there");
+	check(zeros(other + 100, 8900), "and the new bytes are zeros, where the file had bytes before");
+	check(write(fd, "ab", 2) == 2 && lseek(fd, 0, SEEK_CUR) == 4002, "a write at the kept offset");
+	check(ftruncate(fd, 0) == 0 && fstat(fd, &st) == 0 && st.st_size == 0, "ftruncate to 0");
+	check(lseek(fd, 12000, SEEK_SET) == 12000 && write(fd, "z", 1) == 1 && fstat(fd, &st) == 0
+	          && st.st_size == 12001,
+	      "a write past the end");
+	memset(other, 0x55, sizeof other);
+	check(pread(fd, other, 12001, 0) == 12001 && other[12000] == 'z', "leaves a hole");
+	check(zeros(other, 12000), "of zeros");
+	check(fails_with(ftruncate(fd, -1), EINVAL), "a negative length is EINVAL");
+	close(fd);
+	check(fails_with(ftruncate(fd, 0), EBADF), "a closed fd is EBADF");
+
+	check(truncate("/tmp/d/tr", 20) == 0 && stat("/tmp/d/tr", &st) == 0 && st.st_size == 20,
+	      "truncate by a path");
+	check(fails_with(truncate("/tmp/d/none", 0), ENOENT), "truncate of a missing name is ENOENT");
+	check(fails_with(truncate("/tmp/d", 0), EISDIR), "truncate of a directory is EISDIR");
+	check(fails_with(truncate("/tmp/d/tr", -1), EINVAL), "truncate to a negative length is EINVAL");
+	check(fails_with(truncate("/etc/motd", 0), EROFS), "truncate in the archive is EROFS");
+
+	fd = open("/tmp/d/tr", O_RDONLY);
+	check(fd >= 0 && fails_with(ftruncate(fd, 0), EINVAL), "ftruncate of a read-only description is EINVAL");
+	close(fd);
+	fd = open("/tmp/d", O_RDONLY | O_DIRECTORY);
+	check(fd >= 0 && fails_with(ftruncate(fd, 0), EINVAL), "ftruncate of a directory is EINVAL");
+	close(fd);
+	check(unlink("/tmp/d/tr") == 0, "unlink the truncated file");
 	/* `names` compares what it reads with the bytes `tmpfs` wrote. */
 	fill(buf, 20000, 5);
 }
@@ -441,6 +501,7 @@ static void devices(void)
 	      "a pipe carries bytes");
 	check((fcntl(p[0], F_GETFL) & O_ACCMODE) == O_RDONLY && (fcntl(p[1], F_GETFL) & O_ACCMODE) == O_WRONLY,
 	      "its ends are read-only and write-only");
+	check(fails_with(ftruncate(p[1], 0), EINVAL), "ftruncate of a pipe is EINVAL");
 	fill(buf, 20000, 11);
 	total = 0;
 	while (total < 20000) {
@@ -633,6 +694,7 @@ int main(int argc, char **argv)
 	descriptors();
 	tmpfs();
 	transfers();
+	truncating();
 	names();
 	directories();
 	paths();

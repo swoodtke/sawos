@@ -38,7 +38,7 @@ import sosposix.core.ns.{Dir, built_at, exchange, is_plain, lend_path, path_op, 
 import sosposix.core.ops.{finish}
 import sosposix.core.state.{FdEntry, STATE}
 import sosposix.core.work.{DIR_WIRE_AT, work_at}
-import sosposix.core.table.{Mode, OpenFlags, W_ACCMODE, W_APPEND, W_NONBLOCK, drop_conn,
+import sosposix.core.table.{Access, Mode, OpenFlags, W_ACCMODE, W_APPEND, W_NONBLOCK, drop_conn,
                            fresh_conn, free_conn, keep_dir_path, lowest_free, open_entry,
                            wire_flags}
 
@@ -460,6 +460,58 @@ func seek_checked(fd: Fd, offset: Int, whence: Whence) unsafe -> Result<Int, Err
         return Errno.EIO
     }
     return Int.from(truncating: at)
+}
+
+/// Set the length of `fd`'s file to `len`: bytes past the new end are gone,
+/// and bytes a longer file gains read as zeros. No description's offset moves.
+/// Only a regular file open for writing has a length to set, and a negative
+/// `len` is `EINVAL` whatever the file is.
+public func truncate_fd(fd: Fd, len: Int) -> Result<Void, Errno> {
+    finish(truncate_fd_checked(fd, len))
+}
+
+func truncate_fd_checked(fd: Fd, len: Int) -> Result<Void, Errno> {
+    let entry = try open_entry(fd)
+    return try truncate_entry(entry, len)
+}
+
+/// The request of a truncate on the description `entry` holds. The server's
+/// `EBADF` is a description not open for writing, which is `EINVAL` of a
+/// truncate, since the descriptor itself is good.
+func truncate_entry(entry: FdEntry, len: Int) -> Result<Void, Errno> {
+    if entry.kind != (FdKind.Regular as UInt8) || len < 0 {
+        return Errno.EINVAL
+    }
+    clear_lends()
+    let req = Request.truncate(UInt64.from(truncating: len))
+    let _ = try exchange(entry.conn, &req, NO_ADOPT) catch {
+        if error == Errno.EBADF {
+            return Errno.EINVAL
+        }
+        return error
+    }
+    return
+}
+
+/// Set the length of the file `path` names, taken from the working directory:
+/// the file is opened for writing, truncated through that description and
+/// closed, on a connection no descriptor holds, so a full table does not
+/// refuse it. The description pins the file, so a name that is unlinked or
+/// renamed in between changes nothing about which file is cut. A directory,
+/// a missing name and a file the caller may not write answer as the open does,
+/// and a file that is not regular, a device say, is `EINVAL`.
+public func truncate_at(path: Path, len: Int) -> Result<Void, Errno> {
+    finish(truncate_at_checked(path, len))
+}
+
+func truncate_at_checked(path: Path, len: Int) unsafe -> Result<Void, Errno> {
+    if len < 0 {
+        return Errno.EINVAL
+    }
+    let entry = try open_new(Dir.Cwd, path, OpenFlags.of(Access.WriteOnly), Mode(bits: 0))
+    let done = truncate_entry(entry, len)
+    drop_conn(entry.conn)
+    return done
 }
 
 /// The record of `fd`'s file.

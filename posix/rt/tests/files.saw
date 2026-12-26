@@ -19,7 +19,8 @@ import nsproto.{DirRead, FLAG_OFFSET, FLAG_TOKEN, FLAG_WRITE, FileKind, Frame, N
 import sosposix.cabi.views.{CBytes, CBytesMut, Fd, IoVecs, Path, iovecs}
 import sosposix.core.errno.{Errno}
 import sosposix.core.files.{DIR_ANSWER_MAX, DirEntry, Whence, open_at, read, read_at, read_dir,
-                            read_vec, seek, set_status_flags, stat_at, stat_fd, stat_of, write_at}
+                            read_vec, seek, set_status_flags, stat_at, stat_fd, stat_of,
+                            truncate_at, truncate_fd, write_at}
 import sosposix.core.info.{TimeSpec}
 import sosposix.core.io.{CALL_FAILED, CALL_OK, CALL_PEER_CLOSED, CALL_PENDING, IoCall, NAMESPACE,
                          RESOLVE_OR_DROP,
@@ -584,6 +585,7 @@ func main() {
     vectors()
     held()
     seeking()
+    truncating()
     stats()
     directories()
     raw_names()
@@ -1319,6 +1321,93 @@ func seeking() unsafe {
     check(LAST.op == NsOp.Seek && LAST.b == 2, "the origin is the wire's 2")
     check(fails(seek(Fd(number: fd), 0 - 200, Whence.Cur), Errno.EINVAL), "before the start is EINVAL")
     check(fails(seek(Fd(number: 9), 0, Whence.Set), Errno.EBADF), "a closed fd is EBADF")
+}
+
+func is_done(r: Result<Void, Errno>) -> Bool {
+    match r {
+        case Ok(_) -> true,
+        case Err(_) -> false,
+    }
+}
+
+func truncated(fd: Int, len: Int) -> Result<Void, Errno> {
+    truncate_fd(Fd(number: fd), len)
+}
+
+/// `ftruncate` and `truncate`: the request carries the length, the offset of
+/// no description moves, and every description that has no length to set is
+/// refused before a request is sent.
+func truncating() unsafe {
+    var net = Net.new()
+    var core = test_core(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let f = make_file(&var fs, "/f", 100)
+    let _ = fs.add_node("/dev", FileKind.CharDevice)
+    let _ = fs.add_node("/pipe", FileKind.Pipe)
+    let _ = fs.add_node("/term", FileKind.Terminal)
+    let _ = fs.add_dir("/d")
+    let rw = try! open_at(Dir.Cwd, cstr(0, "/f"), flags(Access.ReadWrite), Mode(bits: 0))
+    let ro = try! open_at(Dir.Cwd, cstr(0, "/f"), flags(Access.ReadOnly), Mode(bits: 0))
+    let wo = try! open_at(Dir.Cwd, cstr(0, "/f"), flags(Access.WriteOnly), Mode(bits: 0))
+
+    // Shorter, and the offset stays where it was.
+    check(count_of(seek(Fd(number: rw), 60, Whence.Set)) == 60, "an offset past the new end")
+    var sent = SEEN_N
+    check(is_done(truncated(rw, 40)), "a shorter length")
+    check(SEEN_N == sent + 1 && LAST.op == NsOp.Truncate && LAST.a == 40, "is one request with the length")
+    check(fs.size_of(f) == 40, "and the file is that long")
+    check(count_of(seek(Fd(number: rw), 0, Whence.Cur)) == 60, "the offset is where it was")
+    // The same length and 0.
+    check(is_done(truncated(rw, 40)) && fs.size_of(f) == 40, "the same length")
+    check(is_done(truncated(wo, 0)) && fs.size_of(f) == 0, "length 0, through a write-only description")
+    check(LAST.op == NsOp.Truncate && LAST.a == 0, "which is sent as 0")
+    // Longer: what is added reads as zeros, and a write past the end leaves
+    // a hole of zeros.
+    check(is_done(truncated(rw, 30)) && fs.size_of(f) == 30 && fs.all(f, 0, 30, 0), "longer, zeros")
+    check(count_of(seek(Fd(number: rw), 0, Whence.Cur)) == 60, "the offset is still where it was")
+    check(count_of(write_at(Fd(number: rw), buf_in(4), 50)) == 4, "a write past the new end")
+    check(fs.size_of(f) == 54 && fs.all(f, 30, 20, 0), "leaves a hole of zeros")
+
+    // Refused before a request: a negative length, a closed fd, a description
+    // not open for writing, a directory, a pipe, a terminal, a device.
+    sent = SEEN_N
+    check(fails(truncated(rw, 0 - 1), Errno.EINVAL), "a negative length is EINVAL")
+    check(fails(truncated(9, 0 - 1), Errno.EBADF), "a closed fd is EBADF before the length is looked at")
+    check(fails(truncated(9, 0), Errno.EBADF), "and a closed fd is EBADF")
+    check(fails(truncated(ro, 0), Errno.EINVAL) && fs.size_of(f) == 54, "a read-only description is EINVAL")
+    check(SEEN_N == sent + 1, "which the server answers: only it knows the mode")
+    let names = ["/d", "/pipe", "/term", "/dev"]
+    var k = 0
+    while k < 4 {
+        let fd = try! open_at(Dir.Cwd, cstr(0, names[k]), flags(Access.ReadOnly), Mode(bits: 0))
+        sent = SEEN_N
+        check(fails(truncated(fd, 0), Errno.EINVAL), "a file of no length is EINVAL")
+        check(SEEN_N == sent, "and no request is sent")
+        k = k + 1
+    }
+    let probe = try! open_at(Dir.Cwd, cstr(0, "/f"), flags(Access.ReadOnly), Mode(bits: 0))
+    try! close(Fd(number: probe))
+
+    // By a path: opened, cut, closed, and no descriptor taken.
+    let held = CLOSED_N
+    sent = SEEN_N
+    check(is_done(truncate_at(cstr(0, "/f"), 10)) && fs.size_of(f) == 10, "truncate by a path")
+    check(SEEN_N == sent + 2 && LAST.op == NsOp.Truncate && LAST.a == 10, "is an open and a request")
+    check(CLOSED_N == held + 1, "its connection is released")
+    let after = try! open_at(Dir.Cwd, cstr(0, "/f"), flags(Access.ReadOnly), Mode(bits: 0))
+    check(after == probe, "and no descriptor is taken")
+    try! close(Fd(number: after))
+    check(fails(truncate_at(cstr(0, "/missing"), 0), Errno.ENOENT), "a missing name is ENOENT")
+    // The test's server lets a directory be opened for writing, so the core's
+    // own refusal shows; a real server's `EISDIR` at the open is the same
+    // call's answer.
+    check(fails(truncate_at(cstr(0, "/d"), 0), Errno.EINVAL), "a directory the open allows is EINVAL")
+    let before_dev = CLOSED_N
+    check(fails(truncate_at(cstr(0, "/dev"), 0), Errno.EINVAL), "a device is EINVAL")
+    check(CLOSED_N == before_dev + 1, "and its connection is released")
+    check(fails(truncate_at(cstr(0, "/f"), 0 - 1), Errno.EINVAL) && fs.size_of(f) == 10, "a negative length")
+    check(fails(truncate_at(cstr(0, "/missing"), 0 - 1), Errno.EINVAL), "is EINVAL before the name is looked up")
 }
 
 func stats() unsafe {
