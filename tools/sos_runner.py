@@ -3055,8 +3055,8 @@ def _print_timing_summary_raw(suite, jobs, narrowed):
     if _CASE_TIMES:
         print(f"  {'kind':<11}{'n':>4}  {'build sum':>9}  {'boot sum':>9}  "
               f"{'busy wall':>9}")
-        for kind in ("booted", "net", "alone", "kept", "link-only", "refusal",
-                     "check", "board-only"):
+        for kind in ("booted", "net", "alone", "kept", "not-built",
+                     "link-only", "refusal", "check", "board-only"):
             recs = [r for r in _CASE_TIMES if r["kind"] == kind]
             if not recs:
                 continue
@@ -9112,10 +9112,15 @@ def _run_name():
                                   ran.stdout.strip()])) or "a run"
 
 
+class _Known(str):
+    """The digest of a file the run is given, as the table of builds has it
+    of a build that is not made."""
+
+
 def _verdict_parts(case, arch, qemu, files):
     """The parts of a case's key (`verdicts`): what has a part in what its
     boots print and in how they are judged. `files` names each file the run
-    is given."""
+    is given, by its path or, as a `_Known`, by its digest."""
     def plain(value):
         return verdicts.plain(value, arch, REPO_ROOT)
     row = {k: v for k, v in case.items() if not k.startswith("_")}
@@ -9129,8 +9134,10 @@ def _verdict_parts(case, arch, qemu, files):
     # it from the list of the tree's.
     found["timeout_red"] = case["name"] in _tree_cases().timeouts
     return {
-        "files": verdicts.digest({name: verdicts.file_digest(path)
-                                  for name, path in files.items()}),
+        "files": verdicts.digest({
+            name: path if isinstance(path, _Known)
+            else verdicts.file_digest(path)
+            for name, path in files.items()}),
         "row": verdicts.digest([plain(row), plain(found)]),
         "profile": verdicts.digest([plain(arch), plain(expectations(arch))]),
         "code": verdicts.digest([[os.path.basename(path),
@@ -9371,23 +9378,45 @@ def _build_spec(case, arch, profile):
     }
 
 
-def _build_asked(case, arch, profile):
-    """Before the build of `case` on `arch`, whose profile description is the
-    file `profile`: make the key of its inputs, to hold the build to when it
-    is made (`_built`). A case whose build is made whatever the table says, or
-    whose inputs cannot be told, has no key, and is counted by why."""
+# What `_ask_build` made of each case's key, by profile and case: the key, or
+# None for a case without one.
+_ASKED = {}
+# The cases `_decide_builds` did not build, by profile and case, with what it
+# decided (`verdicts.Store.skip`).
+_DECIDED = {}
+
+
+def _ask_build(case, arch, profile):
+    """The key of the inputs of the build of `case` on `arch`, whose profile
+    description is the file `profile`, or None for a case whose build is made
+    whatever the table says or whose inputs cannot be told: it is counted by
+    why, once."""
     if _VERDICTS is None or _VERDICTS.mode == "off":
-        return
+        return None
+    name = (_profile_name(arch), case["name"])
+    if name in _ASKED:
+        return _ASKED[name]
+    built = None
     why = _always_built(case, arch)
     if why:
         _VERDICTS.build_always(why)
-        return
-    try:
-        if _python_builder():
-            raise buildkey.Refused("the runner's own image build")
-        built = buildkey.make(_DIGESTS, _build_spec(case, arch, profile))
-    except (buildkey.Refused, verdicts.VerdictError) as e:
-        _VERDICTS.build_refused(str(e))
+    else:
+        try:
+            if _python_builder():
+                raise buildkey.Refused("the runner's own image build")
+            built = buildkey.make(_DIGESTS, _build_spec(case, arch, profile))
+        except (buildkey.Refused, verdicts.VerdictError) as e:
+            _VERDICTS.build_refused(str(e))
+    _ASKED[name] = built
+    return built
+
+
+def _build_asked(case, arch, profile):
+    """Before the build of `case` on `arch`, whose profile description is the
+    file `profile`: take the key of its inputs, to hold the build to when it
+    is made (`_built`)."""
+    built = _ask_build(case, arch, profile)
+    if built is None:
         return
     name = _profile_name(arch)
     _TIMING_LOCAL.rec["_key"] = (name, case["name"], built)
@@ -9402,14 +9431,125 @@ def _built(case, image):
     if asked is None:
         return
     profile, name, built = asked
-    settled, said = _VERDICTS.built(
-        profile, name, built.parts,
-        verdicts.digest({"image": verdicts.file_digest(image)}))
+    digest = verdicts.file_digest(image)
+    settled, said = _VERDICTS.built(profile, name, built.parts,
+                                    verdicts.digest({"image": digest}),
+                                    digest)
     _TIMING_LOCAL.rec["_built"] = settled
     if said:
         raise ToolError(f"{name}: an input is missing from the build's key: "
                         f"{said}; "
                         f"the case is made of {', '.join(built.made_of)}")
+
+
+def _decide_builds(cases, arch_of, profile_of, qemu, peer, boots, refused=()):
+    """Before anything of the cases is built: which of them are not, because
+    the table knows their builds and their verdicts are kept
+    (`verdicts.Store.skip`). Returns the cases that are to be built. `arch_of`
+    gives the profile a case is built for and `profile_of` the file that
+    describes it to the builder, `peer` is the network peer's binary and
+    `boots` says whether the run boots a case; `refused` names the cases that
+    end at a refusal of their inputs."""
+    _DECIDED.clear()
+    if _VERDICTS is None or _VERDICTS.mode != "gate":
+        return list(cases)
+    kept = []
+    seen = _Known(verdicts.file_digest(peer)) if peer else None
+    for case in cases:
+        carch = arch_of(case)
+        built = (None if case["name"] in refused
+                 else _ask_build(case, carch, profile_of(case)))
+        if built is None:
+            kept.append(case)
+            continue
+        name = _profile_name(carch)
+        files = {"peer": seen} if case.get("net") else {}
+
+        def verdict_of(image, case=case, carch=carch, name=name, files=files):
+            if not boots(case):
+                return None
+            parts = _verdict_parts(case, carch, qemu,
+                                   {"image": _Known(image), **files})
+            return name, case["name"], parts
+
+        got = _VERDICTS.skip(name, case["name"], built.parts, verdict_of)
+        if got is None:
+            kept.append(case)
+        else:
+            _DECIDED[(name, case["name"])] = got
+    return kept
+
+
+def _skipped(case, arch):
+    """The result of a case that `_decide_builds` did not build, as the
+    case's worker answers it (`(ok, headline, detail)`, a headline None for a
+    case that is never booted), or None for one that is to be built."""
+    got = _DECIDED.get((_profile_name(arch), case["name"]))
+    if got is None:
+        return None
+    rec = _TIMING_LOCAL.rec
+    rec["skipped"] = True
+    found = got["verdict"]
+    if found is None:
+        return True, None, []
+    rec["kept"] = True
+    red = "red, as it must be; " if case.get("expect_red") else ""
+    return (True, f"{CHECK} {case['name']}  ({red}passed before: "
+                  f"{found['date']}, {found['run']})", found["detail"])
+
+
+def _gate_boots(case, smoke):
+    """Whether the gate's profile boots `case`: every case on a full profile,
+    and on a smoke profile (`smoke`, the names it boots) the ones its list
+    names and the ones that end at a refused build."""
+    return (smoke is None or case["name"] in smoke
+            or bool(case.get("expect_build_error")))
+
+
+def _gate_linked_names(cases, smoke):
+    """The names of the cases a profile links and does not boot, told from
+    the profile's list alone and not from what the run handed to
+    `_decide_builds`."""
+    if smoke is None:
+        return set()
+    return ({c["name"] for c in cases if not c.get("expect_build_error")}
+            - set(smoke))
+
+
+def _smoke_linked_names(cases, full, wanted, esp32):
+    """The names of the cases a board's smoke links and does not boot: with
+    no `full` and no named cases, the ones that make an image and are not
+    `_s3_boots` (the ESP32's smoke boots every one)."""
+    if full or wanted or esp32:
+        return set()
+    return {c["name"] for c in cases
+            if not _xtensa_checks_only(c)
+            and not c.get("expect_build_error")
+            and not _s3_boots(c["name"])}
+
+
+def _ended_wrong(names, passed, failed, linked, expected):
+    """What is wrong with how a profile's cases ended, by name, or None. Each
+    of `names` is in one of `passed` (booted or kept), `failed` and `linked`
+    (only linked), once; and the ones linked are the ones `expected` says the
+    profile does not boot, less those that failed. A profile whose cases to
+    boot all ended as linked is refused by those names, so none ends as
+    passed with nothing booted or kept."""
+    names = list(names)
+    found = [*passed, *failed, *linked]
+    if sorted(found) != sorted(names):
+        lost = sorted(set(names) - set(found))
+        twice = sorted({n for n in found if found.count(n) > 1})
+        extra = sorted(set(found) - set(names))
+        return (f"{len(found)} cases ended of the {len(names)} the profile "
+                f"has: missing {lost}, twice {twice}, not its own {extra}")
+    want = set(expected) - set(failed)
+    if set(linked) != want:
+        return ("the cases linked and not booted are not the cases the "
+                f"profile does not boot: linked and booted by it "
+                f"{sorted(set(linked) - want)}, not linked "
+                f"{sorted(want - set(linked))}")
+    return None
 
 
 def _read_lists():
@@ -10633,11 +10773,8 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
     cases = [c for c in cases if excluded_here(c) is None]
 
     def boots(case):
-        """Whether the case is booted here: every case on a full profile,
-        and on a smoke profile the ones its list names and the ones that end
-        at a refused build."""
-        return (smoke is None or case["name"] in smoke
-                or bool(case.get("expect_build_error")))
+        """Whether the case is booted here (`_gate_boots`)."""
+        return _gate_boots(case, smoke)
 
     try:
         if packager is not None:
@@ -10707,14 +10844,40 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
                 [c for c in cases if arch_of(c) is placement], placement,
                 packager, jobs))
     _lap("case resolution")
-    processes = []
-    for case in cases:
-        if case["name"] in from_files or case["name"] in refused:
-            continue
-        for process in _case_processes(case):
-            if process not in processes:
-                processes.append(process)
-    if processes:
+
+    # The network peer, built once for the cases that boot one: its digest is
+    # a part of their verdicts', which the next step asks of the cases the
+    # table knows.
+    netpeer = None
+    if any(case.get("net") for case in cases if boots(case)):
+        try:
+            netpeer = _netpeer_binary(blade_bin)
+        except ToolError as e:
+            print(f"{CROSS} failed to build the network peer\n{e}",
+                  file=sys.stderr)
+            return 0, len(cases)
+        _lap("network peer build")
+
+    # Which cases are built at all is decided before anything of them is
+    # built, and only those are given to the builds of the packages and the
+    # kernels below. A case whose build the table knows and whose verdict is
+    # kept is neither built nor linked.
+    build_cases = (_decide_builds(cases, arch_of, lambda _case: profile, qemu,
+                                  netpeer, boots, refused)
+                   if packager is not None else cases)
+    _lap("decision of the builds")
+
+    def processes_of(of):
+        found = []
+        for case in of:
+            if case["name"] in from_files or case["name"] in refused:
+                continue
+            for process in _case_processes(case):
+                if process not in found:
+                    found.append(process)
+        return found
+    processes = processes_of(build_cases)
+    if processes_of(cases):
         # Each (package, role) is a separate Blade invocation into a directory
         # of its own, and one package's roles are built in one job, in order,
         # since Blade writes the package's lock beside its manifest; the only
@@ -10726,13 +10889,13 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
         for pkg, _role in processes:
             if pkg not in packages:
                 packages.append(pkg)
-        env = _blade_env_under(clang, cases)
+        env = _blade_env_under(clang, build_cases)
         _check_blade_freshness(packager, profile, arch, env)
         # A stock root's plan and a child's inputs, by the role it is built
         # as.
-        builds = _case_builds(cases)
+        builds = _case_builds(build_cases)
 
-        unshared = _unshared_roles(cases)
+        unshared = _unshared_roles(build_cases)
 
         # The placement each package is built for: a package is one kind of
         # case's alone, or the two kinds would want two builds of one role.
@@ -10760,7 +10923,8 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
                     # A build every case that owns it expects to be refused
                     # is recorded, and the package's other roles are still
                     # built.
-                    if _expected_build_failure(cases, pkg, role, e, refused):
+                    if _expected_build_failure(build_cases, pkg, role, e,
+                                               refused):
                         continue
                     return built, (pkg, role, e)
                 built.append((os.path.relpath(image, REPO_ROOT),
@@ -10774,7 +10938,8 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
                 print(f"  {rel}  ({size} bytes)")
             if err is not None:
                 pkg, role, e = err
-                if _expected_build_failure(cases, pkg, role, e, refused):
+                if _expected_build_failure(build_cases, pkg, role, e,
+                                           refused):
                     continue
                 build_error = e
                 break
@@ -10785,7 +10950,7 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
         # On this thread, before any case starts: the case dictionaries are the
         # one table every worker reads, so the only writes into them happen
         # here, where there is exactly one writer.
-        for case in cases:
+        for case in build_cases:
             if case["name"] in from_files or case["name"] in refused:
                 continue
             images = [_process_image(pkg, role, arch_of(case))
@@ -10806,8 +10971,12 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
     kernel_failures = {}
     if builder is not None:
         try:
+            # Two mutants that name one kernel and differ are refused whether
+            # or not either is built.
+            _kernel_entries(cases)
             kernel_failures = _build_kernels(
-                builder, profile, arch, [*cases, {"src": main_src}], jobs)
+                builder, profile, arch, [*build_cases, {"src": main_src}],
+                jobs)
         except ToolError as e:
             print(f"{CROSS} the {arch['name']} kernels cannot be built\n{e}",
                   file=sys.stderr)
@@ -10837,17 +11006,6 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
             return 0, len(cases)
         _lap("board defaults and check-tree")
 
-    # The network peer, built once for the cases that boot one.
-    netpeer = None
-    if any(case.get("net") for case in cases if boots(case)):
-        try:
-            netpeer = _netpeer_binary(blade_bin)
-        except ToolError as e:
-            print(f"{CROSS} failed to build the network peer\n{e}",
-                  file=sys.stderr)
-            return 0, len(cases)
-        _lap("network peer build")
-
     # One case = one unit of work: link it, boot it, judge it. A worker
     # returns its verdict and the lines it owns and prints nothing, so the
     # console is written by one thread walking `cases` in order and a parallel
@@ -10866,6 +11024,8 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
                 rec["kind"] = "refusal"
             elif rec.get("kept"):
                 rec["kind"] = "kept"
+            elif rec.get("skipped"):
+                rec["kind"] = "not-built"
             elif rec["booted"]:
                 rec["kind"] = "net" if case.get("net") else "booted"
             else:
@@ -10879,6 +11039,9 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
         carch = arch_of(case)
         refusal = case.get("expect_build_error")
         try:
+            skipped = _skipped(case, carch)
+            if skipped is not None:
+                return skipped
             _build_asked(case, carch, profile)
             if name in refused:
                 raise refused[name]
@@ -11004,7 +11167,8 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
     passed = 0
     failed = 0
     green = set()
-    linked = 0
+    linked, linked_names, failed_names = 0, set(), set()
+    passed_names = set()
     rows = sum(1 for case in cases if boots(case))
     if rows < len(cases):
         print(f"  smoke: {rows} of {len(cases)} cases boot; the other "
@@ -11015,6 +11179,7 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
             _map_ordered(jobs, cases, run_case, "cases"), 1):
         if headline is None:
             linked += 1
+            linked_names.add(cases[i - 1]["name"])
             continue
         if boots(cases[i - 1]):
             row += 1
@@ -11026,12 +11191,25 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
             print(line)
         if ok:
             passed += 1
+            passed_names.add(cases[i - 1]["name"])
             green.add(cases[i - 1]["name"])
         else:
             failed += 1
+            failed_names.add(cases[i - 1]["name"])
             _say_file(cases[i - 1], ("gate",))
     if linked:
-        print(f"  {linked} cases built and linked, not booted")
+        not_built = sum(1 for case in cases
+                        if _DECIDED.get((_profile_name(arch), case["name"]),
+                                        {}).get("verdict", 1) is None)
+        print(f"  {linked} cases built and linked, not booted"
+              + (f" ({not_built} of them not built: the table knows them)"
+                 if not_built else ""))
+    wrong = _ended_wrong([c["name"] for c in cases], passed_names,
+                         failed_names, linked_names,
+                         _gate_linked_names(cases, smoke))
+    if wrong:
+        print(f"{CROSS} {_profile_name(arch)}: {wrong}")
+        failed += 1
     if builder is not None:
         for (profile_name, name), image in FROM_FILES.items():
             if profile_name != arch["name"] or name not in green:
@@ -13774,6 +13952,16 @@ def _s3_boots(name):
             or name in cases.boots["esp32s3-r8"])
 
 
+def _xtensa_checks_only(case):
+    """Whether the board smoke makes no image of the case: it is the check of
+    a table, a fixture or the radio's link, or is built by `--emit-flash`
+    alone."""
+    return bool(case.get("board_only") or case.get("espressif")
+                or case.get("radio_link") or case.get("iram_mutant")
+                or case.get("isa_mutant") or case.get("clock_mutant")
+                or case.get("esptool_refusals") or "clock_registers" in case)
+
+
 def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                   emit_flash=None, emit_console=None, emit_prof=None,
                   emit_hot=None, full=False, jobs=1):
@@ -14533,8 +14721,28 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
     refused = {}
     for case in process_cases:
         refused.update(_resolve_cases([case], case_arch(case), packager))
-    builds = _case_builds(process_cases)
     _lap("case resolution")
+
+    # The cases the smoke links and does not boot.
+    skips = {c["name"] for c in cases if not full and not wanted
+             and not _xtensa_checks_only(c)
+             and not c.get("expect_build_error") and not boots(c["name"])}
+    # The network peer, built once for the cases that boot one: its digest is
+    # a part of their verdicts'.
+    netpeer = None
+    if any(c.get("net") for c in cases if c["name"] not in skips):
+        netpeer = _netpeer_binary(blade_bin)
+        _lap("network peer build")
+    # Which cases are built at all is decided before anything of them is
+    # built, as the gate's are (`_decide_builds`).
+    imaged = [c for c in built if not _xtensa_checks_only(c)]
+    unbuilt = {c["name"] for c in imaged} - {c["name"] for c in _decide_builds(
+        imaged, case_arch, lambda c: profiles[variant(c)], qemu, netpeer,
+        lambda c: c["name"] not in skips, refused)}
+    process_cases = [c for c in process_cases if c["name"] not in unbuilt]
+    built_cases = [c for c in built if c["name"] not in unbuilt]
+    _lap("decision of the builds")
+    builds = _case_builds(process_cases)
     processes = []
     for case in process_cases:
         if case["name"] in refused:
@@ -14630,7 +14838,8 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             continue
         firsts.setdefault(key[3], key)
     for key in ([] if python_path else keys_used):
-        entries = [c for c in built if variant(c) == key and "src" in c]
+        entries = [c for c in built_cases
+                   if variant(c) == key and "src" in c]
         if key in firsts.values():
             entries.append({"src": main_src})
         try:
@@ -15285,12 +15494,6 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         return True, "", [f"refused: {hit[0].splitlines()[0]}"]
 
     failed = 0
-    skips = {c["name"] for c in cases if not full and not wanted
-             and not c.get("board_only") and not c.get("iram_mutant")
-             and not c.get("isa_mutant") and not c.get("clock_mutant")
-             and not c.get("esptool_refusals") and not c.get("radio_link")
-             and "clock_registers" not in c
-             and not c.get("expect_build_error") and not boots(c["name"])}
     rows = len(cases) - len(skips)
     if skips:
         print(f"  smoke: {rows} of {len(cases)} cases boot; the other "
@@ -15359,6 +15562,15 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                 bad = 1
             return bad, only, lines
         try:
+            skipped = _skipped(case, case_arch(case))
+            if skipped is not None:
+                _ok, headline, detail = skipped
+                if headline is None:
+                    only = 1
+                else:
+                    emit(f"{tag} {headline}")
+                    lines += detail
+                return bad, only, lines
             _build_asked(case, case_arch(case), profiles[variant(case)])
             flash, size, _end = build_flash(
                 case, board=bool(case.get("board_image")),
@@ -15568,12 +15780,6 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         emit("    --- end ---")
         return bad, only, lines
 
-    # The network peer, built once for the cases that boot one.
-    netpeer = None
-    if any(c.get("net") for c in cases if c["name"] not in skips):
-        netpeer = _netpeer_binary(blade_bin)
-        _lap("network peer build")
-
     tags = {}
     row = 0
     for case in cases:
@@ -15587,7 +15793,9 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
 
     def run_guarded(case):
         alone = (_s3_runs_alone(variant(case)[0], variant(case)[5])
-                 and case["name"] not in skips)
+                 and case["name"] not in skips
+                 and (_profile_name(case_arch(case)), case["name"])
+                 not in _DECIDED)
         with _Place(gate, alone) as place:
             with _CaseTimer(target, case["name"]) as rec:
                 result = run_case(case, tags[case["name"]], place)
@@ -15613,6 +15821,8 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                     rec["kind"] = "refusal"
                 elif rec.get("kept"):
                     rec["kind"] = "kept"
+                elif rec.get("skipped"):
+                    rec["kind"] = "not-built"
                 elif rec["booted"]:
                     rec["kind"] = ("alone" if alone else
                                    "net" if case.get("net") else "booted")
@@ -15622,6 +15832,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                     _case_passed(case, variant_arch(variant(case)))
                 return result
 
+    passed_names, failed_names, linked_names = set(), set(), set()
     for case, (bad, only, lines) in zip(
             cases, _map_ordered(jobs, cases, run_guarded, "cases")):
         for line in lines:
@@ -15630,6 +15841,14 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             _say_file(case, ("xtensa", "gate"))
         failed += bad
         linked += only
+        (failed_names if bad else linked_names if only
+         else passed_names).add(case["name"])
+    wrong = _ended_wrong([c["name"] for c in cases], passed_names,
+                         failed_names, linked_names,
+                         _smoke_linked_names(cases, full, wanted, esp32))
+    if wrong:
+        print(f"{CROSS} {target}: {wrong}")
+        failed += 1
     failed += _check_reads()
     _ENDED.add(target)
     _lap("cases")
@@ -15639,6 +15858,11 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
     board_only = f", {skipped} board-only not run" if skipped else ""
     if linked:
         board_only += f", {linked} built and linked only"
+        not_built = sum(1 for c in cases if _DECIDED.get(
+            (_profile_name(case_arch(c)), c["name"]),
+            {}).get("verdict", 1) is None)
+        if not_built:
+            board_only += f" ({not_built} of them not built)"
     print()
     if run_product:
         _lap_restart()

@@ -38,10 +38,16 @@ that is killed publishes nothing. A failure is never kept, and one with a key
 that had passed takes the verdict back at once.
 
 The store holds a second table, from the key of a case's build (`buildkey`) to
-the digest of the files the build made. A build whose key the table has is held
-to it (`Store.built`): a different digest is an input the key does not name,
-and fails the run. The table is published as the verdicts are, for the builds
-of cases that passed.
+the digest of the files the build made and of its image. A build whose key the
+table has is held to it (`Store.built`): a different digest is an input the key
+does not name, and fails the run. The table is published as the verdicts are,
+for the builds of cases that passed.
+
+A `gate` run does not build a case whose build the table knows (`Store.skip`),
+unless the build's turn has come (`TURNS`, told from the verdicts' turn) or the
+case is to boot and its verdict, made of the table's digest of the image, is
+not kept. Every other build of a known case is made and held to the table; a
+`whole` run builds all of them.
 """
 
 import hashlib
@@ -79,6 +85,10 @@ UNUSED_S = 30 * 24 * 3600
 EMULATOR_ENV = {"PATH": "/usr/bin:/bin", "HOME": "/var/empty", "LANG": "C"}
 
 PASSED, RED = "passed", "red"
+
+# What `Store._peek` says of a verdict a case is not kept for.
+_NOT_KEPT = {"new": "the key is new", "unsteady": "it is unsteady",
+             "turn": "its turn to be booted"}
 
 
 class VerdictError(Exception):
@@ -303,12 +313,16 @@ class Store:
         self.pending = []       # (path, text) of each verdict to publish
         self.troubles = []      # what was wrong with the store, by file
         self.counts = {"kept": 0, "ran": 0, "turn": 0, "new": {}}
-        # The builds: those whose key the table had (`known`) and the digests
-        # that agreed, those it had not (`new`, by what is new), those never
-        # asked for (`always`) or not told (`refused`), by the reason, and the
-        # builds' read lists held to their keys (`reads`).
+        # The builds: those whose key the table had (`known`, made again by
+        # the reason in `again`) and the digests that agreed, those it had not
+        # (`new`, by what is new), those never asked for (`always`) or not
+        # told (`refused`), by the reason, the cases not built at all
+        # (`skipped`, and `linked` of them never booted), and the builds'
+        # read lists held to their keys (`reads`).
         self.builds = {"known": 0, "agreed": 0, "new": {}, "always": {},
-                       "refused": {}, "reads": 0, "unlisted": 0}
+                       "refused": {}, "reads": 0, "unlisted": 0,
+                       "skipped": 0, "linked": 0, "again": {}}
+        self.reasons = {}       # (profile, case) -> why a known build is made
         self.unsteady = []      # the cases that are, by name
         self.turn = 0
         if mode == "off":
@@ -358,22 +372,41 @@ class Store:
         return path, self._read(path, {
             "key": key, "profile": profile, "case": name, "parts": parts})
 
+    def _peek(self, profile, name, parts):
+        """What `kept` decides, with no count and no touch: `(path, found,
+        why)`, `found` being the verdict the case may be kept for or None, and
+        `why` then `new` (no verdict has the key), `unsteady` or `turn`."""
+        path, found = self._verdict(profile, name, parts)
+        if found is None:
+            return path, None, "new"
+        if self._read(self._case("unsteady", profile, name),
+                      {"case": name}) is not None:
+            return path, None, "unsteady"
+        if self._turn_of(profile, name):
+            return path, None, "turn"
+        return path, found, ""
+
+    def _turn_of(self, profile, name, kind=None):
+        """Whether it is the case's turn to be booted, or with `kind` its
+        build's turn to be made again. The two are told apart, so that a
+        case is not both in one run, and each case's turn comes round once in
+        `TURNS` runs."""
+        words = [profile, name] if kind is None else [kind, profile, name]
+        return (int(digest(words)[:8], 16) % TURNS == self.turn % TURNS)
+
     def kept(self, profile, name, parts):
         """The verdict the case has and is not booted for, or None when it is
         to be booted."""
         if self.mode != "gate":
             return None
-        path, found = self._verdict(profile, name, parts)
-        if found is None:
+        path, found, why = self._peek(profile, name, parts)
+        if why == "new":
             self._say_new(profile, name, parts)
             return None
-        if self._read(self._case("unsteady", profile, name),
-                      {"case": name}) is not None:
-            return None
-        if (int(digest([profile, name])[:8], 16) % TURNS
-                == self.turn % TURNS):
+        if why == "turn":
             with self.lock:
                 self.counts["turn"] += 1
+        if found is None:
             return None
         os.utime(path)
         with self.lock:
@@ -456,11 +489,73 @@ class Store:
         return key, path, self._read(path, {
             "key": key, "profile": profile, "case": name, "parts": parts})
 
-    def built(self, profile, name, parts, files):
-        """Hold the build of a case, whose files digest to `files`, to the
-        table. Returns `(settled, said)`: `settled` is what `built_ok` is given
-        when the case has passed, or None when nothing is to be kept, and
-        `said` is why the build is not what the table has of its key, or ""."""
+    def build_again(self, profile, name):
+        """Whether the build of a case the table knows is to be made again in
+        this run, for its turn."""
+        return self._turn_of(profile, name, "build")
+
+    def skip(self, profile, name, parts, verdict_of):
+        """Decide, before the case is built, whether it is not to be: the
+        answer is None for a case that is built, and else `{"verdict": found}`,
+        `found` the verdict the case is kept for, or None for a case that is
+        not booted.
+
+        A case is not built when the table knows its build and the build is
+        not due again; and when it is booted, when the verdict that the build's
+        image has (`verdict_of(image)`, which answers `(profile, name,
+        parts)`, None for a case that is not booted, and fails with a
+        `VerdictError` when a case that is to boot has no key) is kept. Only a `gate`
+        run skips anything: `whole` builds every case, and each build is held
+        to the table."""
+        if self.mode == "off":
+            return None
+        why = self._why_built(profile, name, parts, verdict_of)
+        if isinstance(why, str):
+            with self.lock:
+                self.reasons[(profile, name)] = why
+            return None
+        entry, asked = why
+        os.utime(entry)
+        if asked is None:
+            with self.lock:
+                self.builds["skipped"] += 1
+                self.builds["linked"] += 1
+            return {"verdict": None}
+        found = self.kept(*asked)
+        if found is None:
+            # The verdict went between the two looks.
+            return None
+        with self.lock:
+            self.builds["skipped"] += 1
+        return {"verdict": found}
+
+    def _why_built(self, profile, name, parts, verdict_of):
+        """The reason a case is built, or `(path of the build's entry, what
+        the verdict is asked of)` for one that is not."""
+        if self.mode != "gate":
+            return "the run builds every case"
+        _key, path, found = self._entry(profile, name, parts)
+        if found is None or not found.get("image"):
+            return "its build is not known"
+        if self.build_again(profile, name):
+            return "its build is made again in its turn"
+        try:
+            asked = verdict_of(found["image"])
+        except VerdictError:
+            return "it is booted, and its verdict's key cannot be made"
+        if asked is not None:
+            _vpath, kept, why = self._peek(*asked)
+            if kept is None:
+                return (f"it is booted, and its verdict is not kept "
+                        f"({_NOT_KEPT[why]})")
+        return path, asked
+
+    def built(self, profile, name, parts, files, image=""):
+        """Hold the build of a case, whose files digest to `files` and whose
+        image to `image`, to the table. Returns `(settled, said)`: `settled`
+        is what `built_ok` is given when the case has passed, or None when
+        nothing is to be kept, and `said` is why the build is not what the
+        table has of its key, or ""."""
         if self.mode == "off":
             return None, ""
         key, path, found = self._entry(profile, name, parts)
@@ -472,10 +567,12 @@ class Store:
                                     if last["parts"].get(p) != parts[p]))
                    or "its entry is gone")
             self._count("new", new)
-            return (profile, name, parts, files), ""
+            return (profile, name, parts, files, image), ""
         os.utime(path)
         with self.lock:
             self.builds["known"] += 1
+        why = self.reasons.pop((profile, name), "its build is made again")
+        self._count("again", why)
         if found["files"] != files:
             return None, (f"the build has the key {key[:12]}, whose files "
                           f"were {found['files'][:12]} when it was made on "
@@ -483,6 +580,9 @@ class Store:
                           f"are {files[:12]} now")
         with self.lock:
             self.builds["agreed"] += 1
+        if not found.get("image"):
+            # An entry of the table before it kept the image's digest.
+            return (profile, name, parts, files, image), ""
         return None, ""
 
     def built_ok(self, settled):
@@ -490,14 +590,15 @@ class Store:
         entry when the run ends."""
         if self.mode == "off" or settled is None:
             return
-        profile, name, parts, files = settled
+        profile, name, parts, files, image = settled
         base = {"format": FORMAT, "profile": profile, "case": name}
         with self.lock:
             key = self.build_key(profile, name, parts)
             self.pending.append((
                 self._at("builds", key[:2], key),
                 _sealed({**base, "key": key, "parts": dict(parts),
-                         "files": files, "at": self.now, "run": self.run})))
+                         "files": files, "image": image, "at": self.now,
+                         "run": self.run})))
             self.pending.append((self._at("lastbuild", profile, name),
                                  _sealed({**base, "parts": dict(parts)})))
 
@@ -562,15 +663,19 @@ class Store:
 
     def _build_lines(self):
         b = self.builds
-        asked = b["known"] + sum(b["new"].values())
+        made = b["known"] + sum(b["new"].values())
+        asked = b["skipped"] + made
         if not asked and not b["always"] and not b["refused"]:
             return []
-        out = [f"builds: {b['known']} of {asked} cases have the key of a "
-               f"build the table knows and would not be built, "
-               f"{sum(b['new'].values())} would be; {b['agreed']} digests "
-               f"compared and agreed"]
+        out = [f"builds: {b['skipped']} of {asked} cases with a key were not "
+               f"built ({b['linked']} of them are never booted), {made} were"
+               + ("" if self.mode == "gate" else f" (mode `{self.mode}`)")
+               + f"; {b['agreed']} of {b['known']} builds of a case the table "
+               "knows agreed with it"]
         for new, n in sorted(b["new"].items(), key=lambda x: -x[1]):
-            out.append(f"  {n} would be built for what is new: {new}")
+            out.append(f"  {n} built for what is new: {new}")
+        for why, n in sorted(b["again"].items(), key=lambda x: -x[1]):
+            out.append(f"  {n} built though the table knows them: {why}")
         for kind, what in (("always", "built whatever the table says"),
                            ("refused", "without a key")):
             for why, n in sorted(b[kind].items(), key=lambda x: -x[1]):

@@ -22,6 +22,7 @@ import verdicts
 import verdictcheck
 
 CheckError = verdictcheck.CheckError
+_utime = os.utime
 _with, _write, START = (verdictcheck._with, verdictcheck._write,
                         verdictcheck.START)
 
@@ -496,6 +497,7 @@ def _check_run(runner, scratch):
         rec, complaint = {}, None
         with _with(runner, _VERDICTS=store, _TOOLS=tools, _ENDED={"g"},
                    _DIGESTS=buildkey.Digests(at), _BUILD_KEYS={},
+                   _ASKED={}, _DECIDED={},
                    _build_spec=lambda *_a: (spec if not isinstance(
                        spec, Exception) else (_ for _ in ()).throw(spec)),
                    _python_builder=lambda: False):
@@ -564,10 +566,447 @@ def _check_run(runner, scratch):
           run(mode="whole")[1].builds["agreed"] == 1)
     _, store, _ = run(mode="off")
     _need("`off` makes no key", not any(store.builds.values()))
-    _need("the summary says how many would not have been built",
-          any("builds: 1 of 1 cases have the key" in line
+    _need("the summary says how many were not built",
+          any("builds: 0 of 1 cases with a key were not built" in line
               for line in run()[1].summary()))
     shutil.rmtree(base)
+
+
+# ---------------------------------------------------------------------------
+# A case that is not built
+# ---------------------------------------------------------------------------
+
+def _turned(kind, count, turn, avoid=()):
+    """Names of cases whose turn of `kind` ("build", or None for the boot's)
+    comes at `turn`, and whose other turn comes in none of a check's few
+    runs."""
+    names, n = [], 0
+    while len(names) < count:
+        name = f"case_{n}"
+        n += 1
+        words = [] if kind is None else [kind]
+        mine = int(verdicts.digest([*words, "board", name])[:8], 16) \
+            % verdicts.TURNS
+        other = int(verdicts.digest(
+            ["board", name] if kind else ["build", "board", name])[:8],
+            16) % verdicts.TURNS
+        if mine == turn and other > 30:
+            names.append(name)
+    return names
+
+
+class _Skips:
+    """Runs of the table's decision: one case's build is skipped, or made and
+    held to the table, and its verdict kept as a run does."""
+
+    def __init__(self, base):
+        self.base, self.now, self.n = base, START, 0
+
+    def run(self, name, parts=PARTS, boots=True, image="img", mode="gate",
+            ok=True, end=True, after=3600, files=None, narrowed=False):
+        """One run of the case. Returns what `skip` answered, the store and
+        what the build said (None when it was not made)."""
+        self.now += after
+        self.n += 1
+        store = verdicts.Store(self.base, "suite", mode, f"run {self.n}",
+                               of_all=not narrowed, now=self.now)
+        vparts = {"files": files or f"f-{image}", "row": "r", "profile": "p",
+                  "code": "c", "tools": "t", "run": "e"}
+
+        def verdict_of(known):
+            return ("board", name, {**vparts, "files": f"f-{known}"}
+                    ) if boots else None
+        got = store.skip("board", name, parts, verdict_of)
+        said = None
+        if got is None:
+            settled, said = store.built("board", name, parts,
+                                        f"digest-{image}", image)
+            if boots:
+                store.kept("board", name, vparts)
+                store.ran("board", name, vparts, ok)
+            if ok and not said:
+                store.built_ok(settled)
+        if end:
+            store.finish(True)
+        return got, store, said
+
+
+def _check_skip(scratch):
+    """The store decides before a build whether the case is made."""
+    base = os.path.join(scratch, "skip")
+    shutil.rmtree(base, ignore_errors=True)
+    name, = _turned("build", 1, 40 % verdicts.TURNS)
+    runs = _Skips(base)
+    got, store, said = runs.run(name)
+    _need("a case the table does not know is built",
+          got is None and said == "" and store.builds["new"] == {
+              "a case whose build is not known": 1}, store.builds)
+    got, store, said = runs.run(name)
+    _need("a case whose build and verdict are known is not built",
+          got is not None and got["verdict"]["run"] == "run 1"
+          and said is None, got)
+    _need("a case that is not built is counted as kept and as not built, "
+          "and not as booted",
+          store.counts["kept"] == 1 and store.counts["ran"] == 0
+          and store.builds["skipped"] == 1 and store.builds["known"] == 0
+          and store.builds["linked"] == 0, (store.counts, store.builds))
+    _need("a case that is not built is held in the table of builds as used",
+          any("1 of 1 cases with a key were not built" in line
+              for line in store.summary()), store.summary())
+    got, store, _ = runs.run(name, image="another")
+    _need("the image a skipped case would have made is never looked at",
+          got is not None and store.builds["agreed"] == 0)
+    got, store, said = runs.run(name, parts={**PARTS, "code": "other"})
+    _need("a case whose key differs is built",
+          got is None and said == "", store.builds)
+    shutil.rmtree(base)
+    runs = _Skips(base)
+    runs.run(name)
+    store = verdicts.Store(base, "suite", "gate", "x", now=runs.now + 1)
+    got = store.skip("board", name, PARTS, lambda image: (
+        "board", name, {"files": "f-img", "row": "r", "profile": "p",
+                        "code": "c2", "tools": "t", "run": "e"}))
+    _need("a case is built when its verdict's key is new", got is None, got)
+    _need("a case built when its verdict's key is new says why",
+          store.reasons.get(("board", name)) == "it is booted, and its verdict "
+          "is not kept (the key is new)", store.reasons)
+    shutil.rmtree(base)
+    runs = _Skips(base)
+    runs.run(name, boots=False)
+    got, store, _ = runs.run(name, boots=False)
+    _need("a case that is linked and not booted is not built the next time",
+          got == {"verdict": None} and store.builds["skipped"] == 1
+          and store.builds["linked"] == 1 and store.counts["kept"] == 0,
+          (got, store.builds))
+    got, store, said = runs.run(name, boots=True)
+    _need("a case that was linked and not booted is built and booted when "
+          "the run boots it",
+          got is None and store.counts["ran"] == 1, (got, store.counts))
+    shutil.rmtree(base)
+    runs = _Skips(base)
+    runs.run(name, ok=False)
+    got, _s, _ = runs.run(name)
+    _need("a case that failed leaves no entry and is built", got is None)
+    shutil.rmtree(base)
+    runs = _Skips(base)
+    runs.run(name)
+    got, store, _ = runs.run(name, mode="whole")
+    _need("a whole run builds every case, each held to the table",
+          got is None and store.builds["agreed"] == 1
+          and store.builds["again"] == {"the run builds every case": 1},
+          store.builds)
+    shutil.rmtree(base)
+    runs = _Skips(base)
+    runs.run(name, boots=False)
+    got, store, _ = runs.run(name, boots=False, mode="whole")
+    _need("a whole run builds a case that is only linked too",
+          got is None and store.builds["agreed"] == 1, (got, store.builds))
+    got, store, _ = runs.run(name, mode="off")
+    _need("a run with no verdicts builds every case and counts nothing",
+          got is None and not any(store.builds.values()), store.builds)
+    shutil.rmtree(base)
+    runs = _Skips(base)
+    runs.run(name)
+    runs.run(name, end=False)
+    got, store, _ = runs.run(name)
+    _need("a case seen in a run that did not end is as it was",
+          got is not None)
+    shutil.rmtree(base)
+    runs = _Skips(base)
+    runs.run(name, ok=False, end=False)
+    got, _s, _ = runs.run(name)
+    _need("a run that did not end leaves no entry", got is None)
+    shutil.rmtree(base)
+    runs = _Skips(base)
+    runs.run(name, boots=False)
+    entries = [os.path.join(w, n) for w, _d, ns in os.walk(
+        os.path.join(base, "builds")) for n in ns]
+    with open(entries[0]) as f:
+        body = json.load(f)
+    body.pop("sum")
+    body.pop("image")
+    verdicts._place(entries[0], verdicts._sealed(body))
+    got, store, said = runs.run(name, boots=False)
+    _need("an entry made before the table kept the image's digest is built "
+          "and made again", got is None and said == ""
+          and store.builds["agreed"] == 1, (got, store.builds))
+    got, store, _ = runs.run(name, boots=False)
+    _need("an entry made again has the image's digest", got is not None)
+
+    shutil.rmtree(base)
+    runs = _Skips(base)
+    runs.run(name)
+    store = verdicts.Store(base, "suite", "gate", "x", now=runs.now + 1)
+
+    def refused(image):
+        raise verdicts.VerdictError("no key")
+    got = store.skip("board", name, PARTS, refused)
+    _need("a case to boot whose verdict's key cannot be made is built",
+          got is None and "cannot be made" in store.reasons[("board", name)],
+          (got, store.reasons))
+    entries = [os.path.join(w, n) for w, _d, ns in os.walk(
+        os.path.join(base, "builds")) for n in ns]
+    for path in entries:
+        _utime(path, (1, 1))
+    runs.run(name)
+    _need("a build the table is asked for is touched, so that it is kept",
+          all(os.path.exists(path) and os.stat(path).st_mtime > 1000
+              for path in entries), entries)
+
+    # The turns.
+    again, = _turned("build", 1, 1)
+    shutil.rmtree(base)
+    runs = _Skips(base)
+    runs.run(again)
+    got, store, said = runs.run(again)
+    _need("a case whose build's turn it is, is built again and held to the "
+          "table", got is None and store.builds["agreed"] == 1
+          and store.builds["again"] == {
+              "its build is made again in its turn": 1}, (got, store.builds))
+    got, store, said = runs.run(again, image="different")
+    _need("a build made again that differs from the table's says so",
+          got is not None or said != "", (got, said))
+    shutil.rmtree(base)
+    runs = _Skips(base)
+    runs.run(again)
+    got, store, said = runs.run(again, image="different")
+    _need("a build made again in its turn that differs is refused",
+          got is None and "whose files were" in said, (got, said))
+    boot, = _turned(None, 1, 1)
+    shutil.rmtree(base)
+    runs = _Skips(base)
+    runs.run(boot)
+    got, store, said = runs.run(boot)
+    _need("a case whose turn to boot it is, is built and booted",
+          got is None and store.counts["turn"] == 1
+          and store.counts["ran"] == 1, (got, store.counts))
+    _need("a case's builds' turn is not its boots' turn",
+          verdicts.digest(["board", boot]) != verdicts.digest(
+              ["build", "board", boot]))
+    shutil.rmtree(base)
+    runs = _Skips(base)
+    runs.run(name)
+    store = verdicts.Store(base, "suite", "gate", "x", now=runs.now + 60)
+    store.ran("board", name, {"files": "f-img", "row": "r", "profile": "p",
+                              "code": "c", "tools": "t", "run": "e"}, False)
+    runs.now += 60
+    got, store, _ = runs.run(name)
+    _need("a case that failed with its key is built and booted again",
+          got is None and store.counts["ran"] == 1, (got, store.counts))
+    got, store, _ = runs.run(name)
+    _need("a case that failed once with its key is built until it is steady",
+          got is None and store.builds["again"] == {
+              "it is booted, and its verdict is not kept (it is unsteady)":
+              1}, (got, store.builds))
+    shutil.rmtree(base)
+    runs = _Skips(base)
+    runs.run(name)
+    got, store, _ = runs.run(name, narrowed=True)
+    _need("a run that names cases, with a store of its own, is held to the "
+          "table as any", got is not None)
+    kept = verdicts.Store(base, "suite", "gate", "x", now=runs.now + 1)
+    shutil.rmtree(os.path.join(base, "builds"))
+    got = kept.skip("board", name, PARTS, lambda image: ("board", name, PARTS))
+    _need("a verdict kept with no build entry is not enough to skip",
+          got is None, got)
+
+
+def _check_skipping(runner, scratch):
+    """The runner's decision before the phases: which cases it hands to the
+    builds, and the answer of a case that is not built."""
+    at = _make_tree(os.path.join(scratch, "skipping", "tree"))
+    base = os.path.join(scratch, "skipping", "store")
+    qemu = _write(os.path.join(scratch, "skipping", "qemu"), "emulator")
+    image = _write(os.path.join(scratch, "skipping", "image"), "image")
+    peer = _write(os.path.join(scratch, "skipping", "peer"), "peer")
+    arch = runner.ARCHES[0]
+    name = _turned("build", 1, 40 % verdicts.TURNS)[0]
+    case = {"name": name, "expect_out": ["x"], "expect_clean_exit": True}
+    said = io.StringIO()
+
+    def run(mode="gate", ok=True, case=case, boots=True, refused=(),
+            narrowed=False, qemu=qemu, spec=_spec(), cases=None, peer=peer):
+        """One run: the decision, then each case as a worker takes it.
+        Returns `(built, results, store)`, `built` the names of the cases
+        the decision handed to the builds."""
+        tools = verdicts.Tools([("qemu", qemu, [qemu]),
+                                ("the runner", qemu,
+                                 runner._verdict_code(True))])
+        store = verdicts.Store(base, "suite", mode, "a run",
+                               of_all=not narrowed)
+        results = {}
+        with _with(runner, _VERDICTS=store, _TOOLS=tools, _ENDED={"g"},
+                   _DIGESTS=buildkey.Digests(at), _BUILD_KEYS={},
+                   _ASKED={}, _DECIDED={},
+                   _build_spec=lambda *_a: spec,
+                   _python_builder=lambda: False):
+            of = cases or [case]
+            kept = runner._decide_builds(
+                of, lambda c: arch, lambda c: "profile", qemu, peer,
+                lambda c: boots, refused)
+            for one in of:
+                rec = {}
+                runner._TIMING_LOCAL.rec = rec
+                try:
+                    results[one["name"]] = runner._skipped(one, arch)
+                    if results[one["name"]] is None:
+                        runner._build_asked(one, arch, "profile")
+                        runner._built(one, image)
+                        if boots and one["name"] not in refused:
+                            try:
+                                runner._passed_before(one, arch, qemu, image,
+                                                      peer)
+                            except runner.ToolError:
+                                pass    # the case fails, as in a run
+                    runner._note_verdict(rec, one, ok, None)
+                finally:
+                    runner._TIMING_LOCAL.rec = None
+            with contextlib.redirect_stdout(said):
+                runner._end_verdicts(("g",), narrowed)
+        return [c["name"] for c in kept], results, store
+
+    shutil.rmtree(base, ignore_errors=True)
+    built, results, store = run()
+    _need("a case the table does not know is handed to the builds",
+          built == [name] and results[name] is None, built)
+    built, results, store = run()
+    headline = (results[name] or (0, "", 0))[1] or ""
+    _need("a case whose build and verdict are known is not handed to the "
+          "builds", built == [], built)
+    _need("a case that is not built says it passed before, as a kept case "
+          "does", results[name] is not None and results[name][0] is True
+          and "passed before" in headline and name in headline, results)
+    _need("a case that is not built is neither booted nor built in the "
+          "run's counts", store.counts["ran"] == 0
+          and store.builds["skipped"] == 1 and store.builds["known"] == 0,
+          (store.counts, store.builds))
+    built, results, store = run(spec=_spec(row={"name": name,
+                                                "changed": True}))
+    _need("a case whose key has changed is handed to the builds",
+          built == [name], built)
+    shutil.rmtree(base)
+    run()
+    built, results, store = run(narrowed=True)
+    _need("a run that names cases with a store of its own skips as any",
+          built == [], built)
+    built, results, store = run(mode="whole")
+    _need("a whole run hands every case to the builds",
+          built == [name] and store.builds["agreed"] == 1, built)
+    built, results, store = run(mode="off")
+    _need("a run with no verdicts hands every case to the builds",
+          built == [name] and not any(store.builds.values()), built)
+    built, results, store = run(refused={name: "refused"})
+    _need("a case whose inputs are refused is handed to the builds, to report "
+          "it", built == [name], built)
+    refusing = {**case, "expect_build_error": "x"}
+    run(case=refusing)
+    built, results, store = run(case=refusing)
+    _need("a case built whatever the table says is handed to the builds",
+          built == [name], built)
+    shutil.rmtree(base)
+    run()
+    built, results, store = run(qemu=_write(qemu, "another emulator"))
+    _need("a case is booted when the emulator is not the one that passed it",
+          built == [name], built)
+    _write(qemu, "emulator")
+    shutil.rmtree(base)
+    run(ok=False)
+    built, _r, _s = run()
+    _need("a case that failed is handed to the builds", built == [name],
+          built)
+    shutil.rmtree(base)
+    net = {**case, "net": {"script": "ping"}}
+    run(case=net)
+    built, _r, _s = run(case=net)
+    _need("a network case is not built when its peer is the one that passed "
+          "it", built == [], built)
+    built, _r, _s = run(case=net, peer=_write(peer, "another peer"))
+    _need("a network case is built when the peer is not", built == [name],
+          built)
+    _write(peer, "peer")
+    shutil.rmtree(base)
+    run(boots=False)
+    built, results, store = run(boots=False)
+    _need("a case that is linked and not booted is not built the next time",
+          built == [] and results[name] == (True, None, [])
+          and store.builds["linked"] == 1, (built, results))
+    built, results, store = run(boots=True)
+    _need("and is built when the run boots it", built == [name], built)
+    shutil.rmtree(base)
+    cases = [case, {**case, "name": name + "_b"}]
+    run(cases=cases)
+    built, results, store = run(cases=cases)
+    _need("every case is accounted for once, built or not",
+          sorted(results) == sorted(c["name"] for c in cases)
+          and built == [] and store.builds["skipped"] == 2, results)
+    shutil.rmtree(base)
+    # A case to boot whose verdict's key cannot be made is built.
+    run()
+    with _with(runner, _verdict_parts=lambda *a: (_ for _ in ()).throw(
+            verdicts.VerdictError("no key"))):
+        built, _r, store = run(boots=True)
+    _need("a case that is to boot and whose verdict's key cannot be made is "
+          "handed to the builds", built == [name], built)
+    shutil.rmtree(base)
+    # An answer of an earlier profile is given up.
+    with _with(runner, _DECIDED={("arm64", "stale"): {"verdict": None}},
+               _VERDICTS=verdicts.Store(base, "suite", "whole", "r")):
+        runner._decide_builds([case], lambda c: arch, lambda c: "profile",
+                              qemu, peer, lambda c: True)
+        _need("the answers of an earlier profile are given up",
+              not runner._DECIDED, runner._DECIDED)
+    shutil.rmtree(base, ignore_errors=True)
+
+
+def _check_ended(runner):
+    """How a profile's cases end is held by name: the cases linked and not
+    booted are the ones the profile does not boot."""
+    wrong = runner._ended_wrong
+    names = ["a", "b", "c", "d"]
+    _need("a profile whose cases end as it boots them is right",
+          wrong(names, {"a", "d"}, set(), {"b", "c"}, {"b", "c"}) is None)
+    _need("a profile that links a case it boots is refused by its name",
+          "linked and booted by it ['a']" in (wrong(
+              names, {"d"}, set(), {"a", "b", "c"}, {"b", "c"}) or ""))
+    _need("a profile that boots a case it does not is refused by its name",
+          "not linked ['c']" in (wrong(
+              names, {"a", "c", "d"}, set(), {"b"}, {"b", "c"}) or ""))
+    _need("a case that failed to build is no case that was not linked",
+          wrong(names, {"a", "d"}, {"c"}, {"b"}, {"b", "c"}) is None)
+    _need("a case lost is refused by its name",
+          "missing ['d']" in (wrong(names, {"a"}, set(), {"b", "c"},
+                                    {"b", "c"}) or ""))
+    _need("a case counted twice is refused by its name",
+          "twice ['a']" in (wrong(names, {"a", "d"}, {"a"}, {"b", "c"},
+                                  {"b", "c"}) or ""))
+    _need("a profile whose cases to boot all ended as linked is refused by "
+          "their names, so it is no pass with nothing booted or kept",
+          "linked and booted by it ['a', 'b']" in (wrong(
+              ["a", "b"], set(), set(), {"a", "b"}, set()) or ""))
+    smoke = {"a"}
+    cases = [{"name": "a"}, {"name": "b"}, {"name": "c"},
+             {"name": "d", "expect_build_error": "x"}]
+    for listed in (None, smoke):
+        linked = runner._gate_linked_names(cases, listed)
+        _need("the gate's profile links exactly the cases it does not boot",
+              linked == {c["name"] for c in cases
+                         if not runner._gate_boots(c, listed)},
+              (listed, linked))
+    _need("a smoke profile links the cases its list does not name",
+          runner._gate_linked_names(cases, smoke) == {"b", "c"})
+    with _with(runner, _s3_boots=lambda name: name == "a"):
+        linked = runner._smoke_linked_names(
+            [{"name": "a", "src": "x"}, {"name": "b", "src": "x"},
+             {"name": "c", "board_only": "y"},
+             {"name": "d", "expect_build_error": "x"}], False, [], False)
+        _need("a board's smoke links the cases it does not boot",
+              linked == {"b"}, linked)
+        for what, full, wanted, esp32 in (("a full run", True, [], False),
+                                          ("a run that names cases", False,
+                                           ["a"], False),
+                                          ("the ESP32's", False, [], True)):
+            _need(f"{what} links no case", not runner._smoke_linked_names(
+                [{"name": "b", "src": "x"}], full, wanted, esp32))
 
 
 def _check_reads_run(runner, scratch):
@@ -687,6 +1126,70 @@ def _check_callers(runner, source=inspect.getsource):
         _need(f"{what} run holds the builds' read lists to their keys",
               re.search(r"failed \+= _check_reads\(\)\n\s*_ENDED\.add", text),
               "no look at what the builds read")
+    for what, run, skipped, kernels, owned in (
+            ("the gate's", runner._run_arch, r"_skipped\(case, carch\)",
+             "build_cases", r"_case_builds\(build_cases\)"),
+            ("the boards'", runner._xtensa_smoke,
+             r"_skipped\(case, case_arch\(case\)\)", "built_cases",
+             r"_case_builds\(process_cases\)")):
+        text = source(run)
+        decided = [m.start() for m in re.finditer(r"_decide_builds\(", text)]
+        _need(f"{what} run decides which cases are built once",
+              len(decided) == 1, decided)
+        peer = text.find("netpeer = _netpeer_binary(")
+        _need(f"{what} run has the network peer before it decides",
+              0 <= peer < decided[0], (peer, decided))
+        _need(f"{what} run builds the kernels of the cases it builds",
+              re.search(r"_build_kernels\([^)]*\b" + kernels + r"\b", text)
+              or re.search(r"entries = \[c for c in " + kernels, text),
+              "its kernels are of other cases")
+        _need(f"{what} run builds the packages of the cases it builds",
+              re.search(owned, text), owned)
+        for phase in ("_build_kernels(", owned.replace("\\", "")):
+            at = text.find(phase)
+            _need(f"{what} run decides before `{phase}`",
+                  0 <= decided[0] < at, (decided, at))
+        asked = [m.start() for m in re.finditer(skipped, text)]
+        _need(f"{what} run asks whether a case was not built once",
+              len(asked) == 1, asked)
+        key = text.find("_build_asked(")
+        _need(f"{what} run asks whether a case was not built before its key",
+              0 <= asked[0] < key, (asked, key))
+    for what, run, loop, expected in (
+            ("the gate's", runner._run_arch, "_map_ordered(jobs, cases, "
+             "run_case", "_gate_linked_names(cases, smoke)"),
+            ("the boards'", runner._xtensa_smoke, "_map_ordered(jobs, cases, "
+             "run_guarded", "_smoke_linked_names(cases, full, wanted, "
+             "esp32)")):
+        text = source(run)
+        ended = [m.start() for m in re.finditer(r"_ended_wrong\(", text)]
+        _need(f"{what} run holds how its cases ended to the profile, once",
+              len(ended) == 1, ended)
+        _need(f"{what} run does so after its last case",
+              0 <= text.find(loop) < ended[0], loop)
+        _need(f"{what} run says which cases it links from its profile alone",
+              expected in text[ended[0]:ended[0] + 400], expected)
+        _need(f"{what} run fails the profile that ended wrong",
+              re.search(r"if wrong:\n.*\n\s*failed \+= 1",
+                        text[ended[0]:], re.S), "the profile passes")
+    _need("the gate's run takes what it boots from the profile's rule",
+          "return _gate_boots(case, smoke)" in source(runner._run_arch))
+    _need("the boards' run takes what it boots from the board",
+          "boots = (lambda name: True) if esp32 else _s3_boots" in
+          source(runner._xtensa_smoke))
+    for what, run in (("the gate's", runner._run_arch),
+                      ("the boards'", runner._xtensa_smoke)):
+        text = source(run)
+        _need(f"{what} run keeps the row of a case not built apart",
+              text.find('rec.get("kept")') < text.find('rec.get("skipped")')
+              < text.find('rec["booted"]')
+              and 'rec["kind"] = "not-built"' in text, "the kind")
+    _need("the gate's run builds the packages of the cases it builds",
+          "processes_of(build_cases)" in source(runner._run_arch))
+    _need("the boards' run builds the cases of a package that is built",
+          re.search(r"process_cases = \[c for c in process_cases if "
+                    r"c\[\"name\"\] not in unbuilt\]\n",
+                    source(runner._xtensa_smoke)))
 
 
 def _check_glue(runner, scratch):
@@ -812,13 +1315,16 @@ def check(runner, scratch):
         _check_key(scratch)
         _check_reads_held(scratch)
         _check_table(scratch)
+        _check_skip(scratch)
         _check_run(runner, scratch)
+        _check_skipping(runner, scratch)
         _check_reads_run(runner, scratch)
     _check_always(runner)
     _check_environment(runner)
     _check_sawc_programs(runner, scratch)
     _check_descriptions(runner)
     _check_callers(runner)
+    _check_ended(runner)
     _check_start(runner, scratch)
     _check_glue(runner, scratch)
 
@@ -856,6 +1362,51 @@ def check_red(runner, scratch):
     class Agrees(real_store):
         def built(self, profile, name, parts, files):
             return super().built(profile, name, parts, "f1")
+
+    class Skips(real_store):
+        """A store whose decision to skip a build has one rule broken."""
+        broken = ""
+
+        def _why_built(self, profile, name, parts, verdict_of):
+            if self.mode != "gate" and self.broken != "any mode":
+                return "the run builds every case"
+            _key, path, found = self._entry(profile, name, parts)
+            if found is None or (not found.get("image")
+                                 and self.broken != "no image"):
+                return "its build is not known"
+            if self.broken != "no turn" and self.build_again(profile, name):
+                return "its build is made again in its turn"
+            try:
+                asked = verdict_of(found.get("image"))
+            except verdicts.VerdictError:
+                return "it is booted, and its verdict's key cannot be made"
+            if asked is not None:
+                _vpath, kept, why = self._peek(*asked)
+                if kept is None:
+                    return ("it is booted, and its verdict is not kept "
+                            f"({verdicts._NOT_KEPT[why]})")
+            return path, asked
+
+    class NoVerdict(real_store):
+        """A store that skips a case whose build it knows, whatever its
+        verdict."""
+
+        def skip(self, profile, name, parts, verdict_of):
+            if self.mode == "off":
+                return None
+            _key, path, found = self._entry(profile, name, parts)
+            if self.mode != "gate" or found is None or not found.get("image"):
+                self.reasons[(profile, name)] = "its build is not known"
+                return None
+            self.builds["skipped"] += 1
+            try:
+                asked = verdict_of(found["image"])
+            except verdicts.VerdictError:
+                self.reasons[(profile, name)] = "cannot be made"
+                return None
+            self.counts["kept"] += bool(asked)
+            return {"verdict": ({"date": "", "run": "run 1", "detail": []}
+                                if asked else None)}
 
     class KeepsFailed(real_store):
         def built_ok(self, settled):
@@ -968,8 +1519,110 @@ def check_red(runner, scratch):
                      if t is not None]) and None))):
         _must_fail("published at once", "a run that is killed publishes "
                    "nothing", lambda: _check_table(scratch))
+    class Swallows(real_store):
+        """A store that reads a verdict whose key cannot be made as one for
+        a case that is not booted."""
+
+        def _why_built(self, profile, name, parts, verdict_of):
+            def quiet(image):
+                try:
+                    return verdict_of(image)
+                except verdicts.VerdictError:
+                    return None
+            return real_store._why_built(self, profile, name, parts, quiet)
+    with _with(verdicts, Store=Swallows):
+        _must_fail("a verdict whose key cannot be made taken for a case "
+                   "never booted", "a case to boot whose verdict's key "
+                   "cannot be made is built",
+                   lambda: _check_skip(scratch))
+    with _with(os, utime=lambda *a, **k: None):
+        _must_fail("the entries of builds not touched", "a build the table "
+                   "is asked for is touched", lambda: _check_skip(scratch))
+    for broken, rule in (
+            ("any mode", "a whole run builds every case"),
+            ("no image", "an entry made before the table kept the image's "
+             "digest is built"),
+            ("no turn", "a case whose build's turn it is, is built again"),
+            ):
+        with _with(verdicts, Store=type("Skip", (Skips,), {"broken": broken})):
+            _must_fail(f"the skipping with `{broken}` broken", rule,
+                       lambda: _check_skip(scratch))
+    with _with(verdicts, Store=NoVerdict):
+        _must_fail("a case skipped whatever its verdict",
+                   "a case is built when its verdict's key is new",
+                   lambda: _check_skip(scratch))
+    real_skip = real_store.skip
+
+    def no_count(self, *a):
+        found = real_skip(self, *a)
+        if found is not None:
+            self.builds["skipped"] -= 1
+        return found
+    with _with(real_store, skip=no_count):
+        _must_fail("a case that is not built not counted",
+                   "a case that is not built is counted as kept",
+                   lambda: _check_skip(scratch))
     real_built, real_asked, real_note = (runner._built, runner._build_asked,
                                          runner._note_verdict)
+    real_decide, real_skipped, real_parts = (
+        runner._decide_builds, runner._skipped, runner._verdict_parts)
+    with _with(runner, _decide_builds=lambda cases, *a, **k: list(cases)):
+        _must_fail("nothing ever skipped", "is not handed to the builds",
+                   lambda: _check_skipping(runner, scratch))
+    with _with(runner, _decide_builds=lambda cases, arch_of, profile_of,
+               qemu, peer, boots, refused=(): real_decide(
+                   cases, arch_of, profile_of, qemu, peer, boots, ())):
+        _must_fail("a refused case decided like any other",
+                   "whose inputs are refused is handed to the builds",
+                   lambda: _check_skipping(runner, scratch))
+    with _with(runner, _decide_builds=lambda cases, arch_of, profile_of,
+               qemu, peer, boots, refused=(): real_decide(
+                   cases, arch_of, profile_of, qemu, peer,
+                   lambda case: False, refused)):
+        _must_fail("every case decided as one that is not booted",
+                   "that is not built says it passed before",
+                   lambda: _check_skipping(runner, scratch))
+    with _with(runner, _skipped=lambda case, arch: None):
+        _must_fail("the answer of a case not built lost",
+                   "that is not built says it passed before",
+                   lambda: _check_skipping(runner, scratch))
+    with _with(runner, _verdict_parts=lambda case, arch, qemu, files:
+               real_parts(case, arch, qemu, {k: v for k, v in files.items()
+                                             if k != "peer"})):
+        _must_fail("the peer left out of a skipped case's verdict",
+                   "a network case is built when the peer is not",
+                   lambda: _check_skipping(runner, scratch))
+    with _with(runner, _always_built=lambda case, arch: None):
+        _must_fail("no case built whatever the table says",
+                   "a case built whatever the table says is handed",
+                   lambda: _check_skipping(runner, scratch))
+    real_ended = runner._ended_wrong
+    for what, rule, broken in (
+            ("the names of the cases linked not looked at",
+             "a profile that links a case it boots",
+             lambda n, p, f, l, e: real_ended(n, p, f, l, l)),
+            ("a case that failed counted as passed",
+             "a case that failed to build",
+             lambda n, p, f, l, e: real_ended(n, set(p) | set(f), set(), l,
+                                              e)),
+            ("the count of the cases not looked at",
+             "a case lost is refused",
+             lambda n, p, f, l, e: None if len(set(p) | set(f) | set(l))
+             < len(n) else real_ended(n, p, f, l, e))):
+        with _with(runner, _ended_wrong=broken):
+            _must_fail(what, rule, lambda: _check_ended(runner))
+    with _with(runner, _gate_boots=lambda case, smoke: False):
+        _must_fail("the gate's profile booting nothing",
+                   "the gate's profile links exactly the cases it does not "
+                   "boot", lambda: _check_ended(runner))
+    with _with(runner, _gate_linked_names=lambda cases, smoke: set()):
+        _must_fail("the gate's profile linking nothing",
+                   "the gate's profile links exactly the cases it does not "
+                   "boot", lambda: _check_ended(runner))
+    with _with(runner, _smoke_linked_names=lambda *a: set()):
+        _must_fail("a board's smoke linking nothing",
+                   "a board's smoke links the cases it does not boot",
+                   lambda: _check_ended(runner))
 
     def lenient(case, image):
         try:
@@ -1061,6 +1714,65 @@ def check_red(runner, scratch):
             ("the read lists not held to the keys",
              "holds the builds' read lists to their keys",
              lambda t: t.replace("failed += _check_reads()", "pass")),
+            ("the kernels of every case", "builds the kernels of the cases it "
+             "builds",
+             lambda t: t.replace("[*build_cases, {", "[*cases, {").replace(
+                 "c in built_cases", "c in built")),
+            ("the packages of every case", "builds the packages of the cases "
+             "it builds",
+             lambda t: t.replace("_case_builds(build_cases)",
+                                 "_case_builds(cases)").replace(
+                 "_case_builds(process_cases)", "_case_builds(built)")),
+            ("the decision after the kernels", "decides before",
+             lambda t: t.replace("_decide_builds(", "None(")
+             + "\n    _decide_builds(\n"),
+            ("no decision", "decides which cases are built once",
+             lambda t: t.replace("_decide_builds(", "None(")),
+            ("two decisions", "decides which cases are built once",
+             lambda t: t + "\n    _decide_builds(\n"),
+            ("the peer after the decision", "has the network peer before it "
+             "decides",
+             lambda t: t.replace("netpeer = _netpeer_binary(",
+                                 "peer = _netpeer_binary(")
+             + "\n    netpeer = _netpeer_binary(blade_bin)"),
+            ("no look at a case not built", "asks whether a case was not "
+             "built once", lambda t: t.replace("_skipped(", "None(")),
+            ("the look at a case not built after its key",
+             "asks whether a case was not built before its key",
+             lambda t: t.replace("_skipped(", "None(")
+             + "\n    _skipped(case, carch)"
+             "\n    _skipped(case, case_arch(case))"),
+            ("the end of the profile never held", "holds how its cases ended "
+             "to the profile, once",
+             lambda t: t.replace("_ended_wrong(", "None(")),
+            ("the end of the profile held before its cases",
+             "does so after its last case",
+             lambda t: "_ended_wrong(\n" + t.replace("_ended_wrong(",
+                                                      "None(")),
+            ("the cases linked told from the run's own list",
+             "says which cases it links from its profile alone",
+             lambda t: re.sub(r"_(gate|smoke)_linked_names\(", "set(", t)),
+            ("a profile that ended wrong let by", "fails the profile that "
+             "ended wrong",
+             lambda t: t.replace("failed += 1\n", "pass\n")),
+            ("the gate's boots of its own", "takes what it boots from the "
+             "profile's rule",
+             lambda t: t.replace("return _gate_boots(case, smoke)",
+                                 "return False")),
+            ("the smoke's boots of its own", "takes what it boots from the "
+             "board",
+             lambda t: t.replace("boots = (lambda name: True) if esp32 else "
+                                 "_s3_boots", "boots = lambda name: False")),
+            ("the row of a case not built as a booted one", "keeps the row of "
+             "a case not built apart",
+             lambda t: t.replace('rec.get("skipped")', 'rec.get("never")')),
+            ("the packages of every case built", "builds the packages of the "
+             "cases it builds",
+             lambda t: t.replace("processes_of(build_cases)",
+                                 "processes_of(cases)")),
+            ("the cases of a package not held to the build", "builds the "
+             "cases of a package that is built",
+             lambda t: t.replace("not in unbuilt]", "not in []]")),
             ("the image held after the verdict was asked for",
              "holds the image before it asks for the verdict",
              lambda t: re.sub(r"_built\(case, \w+\)", "None", t)

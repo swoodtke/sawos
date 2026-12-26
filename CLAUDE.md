@@ -994,21 +994,49 @@ built, in parts a run can name (`row`, `profile`, `packages`, `image`,
 the tree, so two checkouts of one content have one key, and what cannot be told
 (a path outside the tree, a package that is not there) is refused by name and
 the case is built as it is. The store's second table (`Store.built`) maps the
-key to the digest of the image the build made. Nothing is skipped on it yet:
-every case is built, and one whose key the table has fails the run when its
-image is not the table's (an input the key does not name), naming the case,
-both digests and what it is made of. The entry stays, so such a case fails until
-its key changes: mend the key, or take the directory `builds/` out of the store,
-or run with `SOS_VERDICTS=off`, which asks neither table. The tools in it are
-the runner's and the ones `sawc` itself runs for the target (`_sawc_programs`),
-whose clang may be another. Each process's build is also held to its
+key to the digest of the image the build made. A build whose key the table
+has fails the run when its image is not the table's (an input the key does not
+name), naming the case, both digests and what it is made of. The entry stays,
+so such a case fails until its key changes: mend the key, or take the
+directory `builds/` out of the store, or run with `SOS_VERDICTS=off`, which
+asks neither table. The tools in it are the runner's and the ones `sawc` itself
+runs for the target (`_sawc_programs`), whose clang may be another.
+
+**A case whose build is known is not built.** Before any package or kernel is
+built, `_decide_builds` asks `Store.skip` of each case that has a key: the table
+knows its build, and the verdict of the image it has is kept (the case's
+verdict key made of the table's digest, with the network peer's, which a run
+builds first), or the case is not booted in this run and its entry says it was
+built and its checks passed. Such a case is neither built nor linked: its row is
+the kept one (`passed before: DATE, RUN`) or, for a case that is linked and not
+booted, the count of "cases built and linked, not booted" with how many of them
+were not built. Only the cases that are built go to the builds of the packages
+and the kernels, and to `_check_reads`; the shipping kernel, `FROM_FILES`, the
+freshness check and the tree's checks are made whatever the cases are. A case
+is built all the same when its build is not known, when its key has changed,
+when it is to boot and its verdict is not kept (new, unsteady, its turn), when
+it is `ALWAYS_BUILT` or has no key, when the run is a `whole` or an `off` one,
+and when it is the turn of its build (a second turn, `Store.build_again`, by
+which each known build is made again once in `TURNS` runs, apart from the
+verdicts' turn). A `whole` run builds every case and holds every image to the
+table. A run that names cases skips as any, if it has a store of its own. The
+run's last lines say how many cases with a key were not built, how many were
+and for which part that was new or why they were made again, and how many
+builds of known cases agreed with the table. `_check_reads`, the check after
+a build, is for the cases that were built. What a case's checks on its linked
+image read besides the image (`_check_kernel_fp_free`, the ESP32's disassembly
+and IRAM checks, which read the objects of the profile's own native sources)
+is the profile's, the tools' or the runner's, which the key holds.
+
+Each process's build is also held to its
 key by what it read (`buildstore.what_was_read`, written to the build store's
 `reads.log`, `_check_reads`): a file of the tree, of the sawlang checkout or of
 the pinned files that lies in no part of the key fails the run by its name; a
 kernel has no such list, and its key is the whole of each directory it is made
 of. The cases that are built whatever the table says are `ALWAYS_BUILT` and
-`FROM_FILES`, each with a reason. Both runs that build cases ask `_build_asked`
-before the build and `_built` after it, and `_check_reads` at the end.
+`FROM_FILES`, each with a reason. Both runs that build cases ask `_skipped`, then
+`_build_asked` before the build and `_built` after it, and `_check_reads` at
+the end.
 `_check_build_keys` (`tools/buildkeycheck.py`, `--mutant build_keys`) holds
 the key, the table and those functions to their rules, with a key, a table or
 a caller that breaks each as its red cases.
