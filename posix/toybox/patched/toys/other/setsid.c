@@ -28,23 +28,30 @@ void setsid_main(void)
 {
   int i;
 
-  // setsid() fails if we're already session leader, ala "exec setsid" from sh.
-  // Second call can't fail, so loop won't continue endlessly.
-  while (setsid()<0) {
+  // setsid() fails if we're already a group leader, ala "exec setsid" from
+  // sh. There is no vfork to continue in: the command is spawned into a
+  // session of its own, and this process ends, or with -w ends with its
+  // status.
+  if (setsid()<0) {
+    posix_spawnattr_t attr;
     pid_t pid;
 
-    // This must be before vfork() or tcsetpgrp() will hang waiting for parent.
-    setpgid(0, 0);
+    posix_spawnattr_init(&attr);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);
+    pid = xspawn(toys.optargs, 0, &attr, 0);
+    posix_spawnattr_destroy(&attr);
 
-    pid = XVFORK();
-    if (pid) {
-      i = 0;
-      if (FLAG(w)) {
-        i = 127;
-        if (pid>0) i = xwaitpid(pid);
-      }
-      _exit(i);
+    // What the command would have done itself, in the session it leads.
+    if (pid>0 && FLAG(c)) {
+      ioctl(0, TIOCSCTTY, TT.c>1);
+      tcsetpgrp(0, pid);
+    } else if (pid>0 && FLAG(d) && (i = open("/dev/tty", O_RDONLY)) != -1) {
+      ioctl(i, TIOCNOTTY);
+      close(i);
     }
+    i = pid<0 ? -pid : 0;
+    if (FLAG(w) && pid>0) i = xwaitpid(pid);
+    _exit(i);
   }
 
   if (FLAG(c)) {

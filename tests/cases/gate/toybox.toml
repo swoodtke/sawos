@@ -292,13 +292,13 @@ expect-out = [
   { lines = """
 SOS procd: first program /bin/sh: pid 1
 $ ls /bin\r
-[         cut      fgrep  md5sum    readlink  sha1sum  touch   wc\r
-basename  date     find   mkdir     realpath  sleep    toybox  which\r
-cat       dirname  grep   mv        rm        sort     tr      xargs\r
-chmod     echo     head   od        rmdir     stat     true    yes\r
-clear     egrep    kill   printenv  sed       tail     tty\r
-cmp       env      ln     printf    seq       tee      uname\r
-cp        false    ls     pwd       sh        test     uniq\r
+[         cut      fgrep  md5sum    readlink  sh       test    uniq\r
+basename  date     find   mkdir     realpath  sha1sum  touch   wc\r
+cat       dirname  grep   mv        rm        sleep    toybox  which\r
+chmod     echo     head   od        rmdir     sort     tr      xargs\r
+clear     egrep    kill   printenv  sed       stat     true    yes\r
+cmp       env      ln     printf    seq       tail     tty\r
+cp        false    ls     pwd       setsid    tee      uname\r
 $ echo hi | cat\r
 hi\r
 $ echo hello > /tmp/greeting\r
@@ -327,13 +327,13 @@ expect-groups = [
   ["""
 SOS procd: first program /bin/sh: pid 1
 $ ls /bin\r
-[         cut      fgrep  md5sum    readlink  sha1sum  touch   wc\r
-basename  date     find   mkdir     realpath  sleep    toybox  which\r
-cat       dirname  grep   mv        rm        sort     tr      xargs\r
-chmod     echo     head   od        rmdir     stat     true    yes\r
-clear     egrep    kill   printenv  sed       tail     tty\r
-cmp       env      ln     printf    seq       tee      uname\r
-cp        false    ls     pwd       sh        test     uniq\r
+[         cut      fgrep  md5sum    readlink  sh       test    uniq\r
+basename  date     find   mkdir     realpath  sha1sum  touch   wc\r
+cat       dirname  grep   mv        rm        sleep    toybox  which\r
+chmod     echo     head   od        rmdir     sort     tr      xargs\r
+clear     egrep    kill   printenv  sed       stat     true    yes\r
+cmp       env      ln     printf    seq       tail     tty\r
+cp        false    ls     pwd       setsid    tee      uname\r
 $ echo hi | cat\r
 hi\r
 $ echo hello > /tmp/greeting\r
@@ -905,6 +905,97 @@ package = "posix/toybox"
 file = "patched/toys/pending/sh.c"
 old = "    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF);\n"
 new = ""
+
+[[case]]
+name = "toybox_setsid"
+# `setsid` starts a command in a session and a group of its own, which the
+# terminal's foreground group is not: `^C` ends the command in front, as it
+# does one in the background, and leaves the setsid one, which `kill -0` still
+# finds. `kill` then ends it, and the shell says so. The shell's `$!`
+# is empty for a toybox command in the background, so the command's pid, the
+# first one after the shell's, is written out.
+arches = ["arm64"]
+image-file = { arm64 = "toybox_shell_arm64.toml" }
+stdin-at-once = true
+dialogue = [
+  { after = "$ ", type = "setsid /usr/bin/sigprobe wait &\n" },
+  { after = "sigprobe: waits\r\n", type = "/usr/bin/sigprobe; echo front $?; kill -0 2 && echo al''ive; kill 2; wait 2; echo end $?\n" },
+  { after = "sigprobe: default\r\n", type = "\u0003" },
+  { after = "end 0\r\n", type = "exit 3\n" },
+]
+expect-out = [
+  "{banner}",
+  "sigprobe: default\r\n",
+  "sigprobe: waits\r\n",
+  "sigprobe: default\r\n",
+  "front 130\r\n",
+  "alive\r\n",
+  "end 0\r\n",
+  "root: procd ended status=66304\n",
+]
+# The shell tells the end of the job before `end`, or after.
+expect-groups = [["[1]+  Kill  setsid /usr/bin/sigprobe wait\r\n"]]
+expect-absent = ["FAILED"]
+expect-clean-exit = false
+expect-status = 1
+
+[[case]]
+name = "toybox_setsid_mutant_group_kept"
+# `procd` makes the session and leaves the process in its group: `^C` reaches
+# the command `setsid` started, which ends with the one in front.
+like = "toybox_setsid"
+dialogue = [
+  { after = "$ ", type = "setsid /usr/bin/sigprobe wait &\n" },
+  { after = "sigprobe: waits\r\n", type = "/usr/bin/sigprobe; echo front $?; kill -0 2 && echo al''ive; kill 2; wait 2; echo end $?\n" },
+  { after = "sigprobe: default\r\n", type = "\u0003" },
+  { after = "\n$ ", type = "exit 3\n" },
+]
+red-by = ["missing expected output 'alive\\r\\n'"]
+
+[[case.mutate]]
+package = "drivers/procserve"
+file = "src/core.saw"
+old = "        self.procs[me].sid = self.procs[me].pid\n        self.procs[me].pgid = self.procs[me].pid\n"
+new = "        self.procs[me].sid = self.procs[me].pid\n"
+
+[[case]]
+name = "toybox_setsid_leader"
+# `setsid` of a process that leads a group already (one `setsid` ran by another,
+# and the shell itself under `exec`) starts the command in a session of its own
+# by a spawn, and with `-w` ends with its status.
+arches = ["arm64"]
+image-file = { arm64 = "toybox_shell_arm64.toml" }
+stdin-at-once = true
+dialogue = [
+  { after = "$ ", type = "setsid setsid -w echo two; echo s2 $?\n" },
+  { after = "s2 0\r\n", type = "setsid setsid -w sh -c 'exit 7'; echo s3 $?\n" },
+  { after = "s3 7\r\n", type = "exec setsid -w echo four\n" },
+]
+expect-out = [
+  "{banner}",
+  "two\r\n",
+  "s2 0\r\n",
+  "s3 7\r\n",
+  "four\r\n",
+  "root: procd ended status=65536\n",
+]
+expect-absent = ["FAILED", "vfork"]
+
+[[case]]
+name = "toybox_setsid_leader_mutant_vfork"
+# The leader's `setsid` goes on to `vfork`, which this system has not.
+like = "toybox_setsid_leader"
+dialogue = [
+  { after = "$ ", type = "setsid setsid -w echo two; echo s2 $?\n" },
+  { after = "s2 1\r\n", type = "exit 3\n" },
+]
+red-by = ["missing expected output 'two\\r\\n'"]
+
+[[case.mutate]]
+package = "posix/toybox"
+file = "patched/toys/other/setsid.c"
+old = "    pid = xspawn(toys.optargs, 0, &attr, 0);\n"
+new = "    pid = XVFORK();\n    if (!pid) xexec(toys.optargs);\n"
 
 [[case]]
 name = "toybox_kill_first"

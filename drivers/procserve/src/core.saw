@@ -123,7 +123,7 @@
 //!     the client stops there; an exec's `Fence` rides the signal pipe;
 //!   - an evicted spawn's `EAGAIN`: the spawn is gone, so a message that goes
 //!     on with it is refused all the same, `EINVAL`;
-//!   - `SetPgid` and `SetSid`: `GetPgid` reads what they set;
+//!   - `SetPgid` and `SetSid`: `GetPgid` and `GetSid` read what they set;
 //!   - `Kill` and `KillGroup`: the signal is on its way whoever hears of it;
 //!   - `ClockOffset`: the same number whenever it is asked;
 //!   - every refusal, and a `Wait` that answers no child: nothing changed.
@@ -203,6 +203,9 @@ public struct Proc {
     /// Whether a process holds the row: false once it has ended, or if it
     /// never started.
     live: Bool,
+    /// Whether the process has run an exec: its parent's `SetPgid` is
+    /// refused from then on.
+    execed: Bool,
     /// Whether the process may spawn and exec.
     may_spawn: Bool,
     /// Whether an exec is half-built and signals are held.
@@ -420,7 +423,7 @@ extension Procd<H: Host> {
             i = i + 1
         }
         try! self.procs.push(Proc(pid: 0, kpid: -1, parent: 0, pgid: 0, sid: 0, conn: -1,
-                                  live: false, may_spawn: false, holding: false,
+                                  live: false, execed: false, may_spawn: false, holding: false,
                                   fence_due: false, held: SigSet.empty(),
                                   backlog: SigSet.empty()))
         self.procs.len() - 1
@@ -584,6 +587,7 @@ extension Procd<H: Host> {
             case SetPgid(pid, pgid) -> return self.set_pgid(conn, pid, pgid),
             case SetSid -> return self.set_sid(conn),
             case GetPgid(pid) -> return self.get_pgid(conn, pid),
+            case GetSid(pid) -> return self.get_sid(conn, pid),
             case KillGroup(pgid, signal) -> return self.kill_group_op(conn, pgid, signal),
             case _ -> return refuse(Errno.EINVAL),
         }
@@ -992,7 +996,7 @@ extension Procd<H: Host> {
             let idx = self.proc_slot()
             self.procs[idx] = Proc(pid: pid, kpid: kpid, parent: parent, pgid: group.pgid,
                                    sid: group.sid, conn: conn, live: true,
-                                   may_spawn: may_spawn, holding: false,
+                                   execed: false, may_spawn: may_spawn, holding: false,
                                    fence_due: false, held: SigSet.empty(),
                                    backlog: SigSet.empty())
             try self.host.start(kpid) catch {
@@ -1013,6 +1017,7 @@ extension Procd<H: Host> {
         try! self.retired.push(old_kpid)
         self.close_conn(c)
         self.procs[caller].kpid = kpid
+        self.procs[caller].execed = true
         self.procs[caller].fence_due = false
         self.procs[caller].conn = conn
         try self.host.start(kpid) catch {
@@ -1273,6 +1278,7 @@ extension Procd<H: Host> {
         }
         if pgid < 0 { return refuse(Errno.EINVAL) }
         if self.procs[target].sid != self.procs[me].sid { return refuse(Errno.EPERM) }
+        if target != me && self.procs[target].execed { return refuse(Errno.EACCES) }
         if self.procs[target].sid == self.procs[target].pid { return refuse(Errno.EPERM) }
         var group = pgid
         if group == 0 { group = self.procs[target].pid }
@@ -1287,9 +1293,22 @@ extension Procd<H: Host> {
         let me = self.find_pid(self.conns[c].pid)
         if me < 0 { return refuse(Errno.EINVAL) }
         if self.procs[me].pgid == self.procs[me].pid { return refuse(Errno.EPERM) }
+        // A group of the caller's number that others are in, an ended one's
+        // zombie too, would be in two sessions.
+        if self.group_has_other(self.procs[me].pid, me) { return refuse(Errno.EPERM) }
         self.procs[me].sid = self.procs[me].pid
         self.procs[me].pgid = self.procs[me].pid
         Served.Now(Reply.with_id(self.procs[me].pid))
+    }
+
+    /// Whether a process but `except`, or a zombie, is in the group `pgid`.
+    func group_has_other(&self, pgid: Int, except: Int) -> Bool {
+        var i = 0
+        while i < self.procs.len() {
+            if i != except && self.procs[i].live && self.procs[i].pgid == pgid { return true }
+            i = i + 1
+        }
+        return self.zombies.has(&Which.Group(pgid))
     }
 
     func get_pgid(&self, c: Int, pid: Int) -> Served {
@@ -1302,6 +1321,18 @@ extension Procd<H: Host> {
             return Served.Now(Reply.with_id(self.zombies.at(ended).pgid as Int))
         }
         Served.Now(Reply.with_id(self.procs[idx].pgid))
+    }
+
+    func get_sid(&self, c: Int, pid: Int) -> Served {
+        var target = pid
+        if pid == 0 { target = self.conns[c].pid }
+        let idx = self.find_pid(target)
+        if idx < 0 {
+            let ended = self.zombies.find(target)
+            if ended < 0 { return refuse(Errno.ESRCH) }
+            return Served.Now(Reply.with_id(self.zombies.at(ended).sid as Int))
+        }
+        Served.Now(Reply.with_id(self.procs[idx].sid))
     }
 
     // -- ends ----------------------------------------------------------------

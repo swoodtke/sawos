@@ -2938,7 +2938,7 @@
 #undef FLAG_h
 #endif
 
-// setsid   ^<1wc@d[!dc]
+// setsid ^<1wc@d[!dc] ^<1wc@d[!dc]
 #undef OPTSTR_setsid
 #define OPTSTR_setsid "^<1wc@d[!dc]"
 #ifdef CLEANUP_setsid
@@ -6754,9 +6754,9 @@
 #ifndef TT
 #define TT this.setsid
 #endif
-#define FLAG_d (FORCED_FLAG<<0)
-#define FLAG_c (FORCED_FLAG<<1)
-#define FLAG_w (FORCED_FLAG<<2)
+#define FLAG_d (1LL<<0)
+#define FLAG_c (1LL<<1)
+#define FLAG_w (1LL<<2)
 #endif
 
 #ifdef FOR_sh

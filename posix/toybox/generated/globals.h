@@ -12,6 +12,10 @@ struct realpath_data {
   char *R, *relative_base;
 };
 
+struct setsid_data {
+  long c;
+};
+
 struct stat_data {
   char *c;
 
@@ -293,6 +297,7 @@ extern union global_union {
 	struct md5sum_data md5sum;
 	struct seq_data seq;
 	struct realpath_data realpath;
+	struct setsid_data setsid;
 	struct stat_data stat;
 	struct sh_data sh;
 	struct tr_data tr;

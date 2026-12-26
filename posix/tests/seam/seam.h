@@ -101,6 +101,12 @@ void spawn_session(void);
 void spawn_signals(void);
 void spawn_attributes(void);
 void spawn_descriptors(void);
+void session_ids(void);
+void session_leave(void);
+void session_place(void);
+void session_exec(void);
+void session_group_held(void);
+void session_program(void);
 void signal_info(void);
 void signal_restart(void);
 void signal_nesting(void);
@@ -140,5 +146,11 @@ void child_names(int argc, char **argv);
 void child_signals_parent(void);
 void child_restart_writer(void);
 void child_starved(void);
+void child_session(void);
+void child_placed(void);
+void child_exec(void);
+void child_leaver(void);
+void child_session_exec(void);
+void child_session_seen(void);
 
 #endif

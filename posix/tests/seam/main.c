@@ -187,6 +187,12 @@ static const struct {
 	{ "spawn_signals", spawn_signals },
 	{ "spawn_attributes", spawn_attributes },
 	{ "spawn_descriptors", spawn_descriptors },
+	{ "session_ids", session_ids },
+	{ "session_leave", session_leave },
+	{ "session_place", session_place },
+	{ "session_exec", session_exec },
+	{ "session_group_held", session_group_held },
+	{ "session_program", session_program },
 	{ "signal_info", signal_info },
 	{ "signal_restart", signal_restart },
 	{ "signal_nesting", signal_nesting },
@@ -220,6 +226,12 @@ static const struct {
 	{ "child-signals-parent", child_signals_parent },
 	{ "child-restart-writer", child_restart_writer },
 	{ "child-starved", child_starved },
+	{ "child-session", child_session },
+	{ "child-placed", child_placed },
+	{ "child-exec", child_exec },
+	{ "child-leaver", child_leaver },
+	{ "child-session-exec", child_session_exec },
+	{ "child-session-seen", child_session_seen },
 };
 
 int main(int argc, char **argv)

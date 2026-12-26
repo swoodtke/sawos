@@ -1,0 +1,202 @@
+// `SetPgid`, `SetSid`, `GetPgid` and `GetSid`: each refusal, and what a group
+// is once its members are gone.
+
+import procproto.{Errno, FLAG_EXEC, ProcRequest}
+import procserve.bench.{Plan, Rig}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func errno_of(r: &var Rig, conn: Int, req: ProcRequest) -> Errno {
+    let s = r.call(conn, req)
+    r.errno(&s)
+}
+
+func id_of(r: &var Rig, conn: Int, req: ProcRequest) -> Int {
+    let s = r.call(conn, req)
+    r.reply(&s).id
+}
+
+func getsid_answers_the_session_of_a_process_and_of_one_that_ended() {
+    var r = Rig.new()
+    let a = r.boot()
+    let ca = r.conn_of(a)
+    let b = r.child_of(a)
+    let cb = r.conn_of(b)
+    check(id_of(&var r, ca, ProcRequest.GetSid(0)) == 1, "its own")
+    check(id_of(&var r, ca, ProcRequest.GetSid(b)) == 1, "a child's")
+    check(id_of(&var r, cb, ProcRequest.GetSid(a)) == 1, "its parent's")
+    check(errno_of(&var r, ca, ProcRequest.GetSid(99)) == Errno.ESRCH, "nobody's")
+    let outside = r.external()
+    check(errno_of(&var r, outside, ProcRequest.GetSid(0)) == Errno.ESRCH, "from outside")
+    check(errno_of(&var r, cb, ProcRequest.SetSid) == Errno.Ok, "b leaves")
+    check(id_of(&var r, ca, ProcRequest.GetSid(b)) == b, "its parent sees the new session")
+    check(id_of(&var r, cb, ProcRequest.GetSid(0)) == b, "and it does")
+    check(id_of(&var r, ca, ProcRequest.GetPgid(b)) == b, "in a group of its own")
+    r.exit(b, 0)
+    check(id_of(&var r, ca, ProcRequest.GetSid(b)) == b, "a zombie's")
+    let w = r.call(ca, ProcRequest.Wait(b, 0))
+    check(r.reply(&w).id == b, "reaped")
+    check(errno_of(&var r, ca, ProcRequest.GetSid(b)) == Errno.ESRCH, "and then nobody's")
+    // A zombie's session is its session and not its group.
+    let c = r.child_of(a)
+    check(errno_of(&var r, ca, ProcRequest.SetPgid(c, 0)) == Errno.Ok, "c leads a group of session 1")
+    r.exit(c, 0)
+    check(id_of(&var r, ca, ProcRequest.GetSid(c)) == 1, "a zombie's session")
+    check(id_of(&var r, ca, ProcRequest.GetPgid(c)) == c, "and its group")
+}
+
+func a_parents_setpgid_is_seen_by_the_child() {
+    var r = Rig.new()
+    let a = r.boot()
+    let ca = r.conn_of(a)
+    let b = r.child_of(a)
+    let cb = r.conn_of(b)
+    check(id_of(&var r, cb, ProcRequest.GetPgid(0)) == 1, "b starts in its parent's group")
+    check(errno_of(&var r, ca, ProcRequest.SetPgid(b, 0)) == Errno.Ok, "the parent gives it a group")
+    check(id_of(&var r, cb, ProcRequest.GetPgid(0)) == b, "it is asked, not told")
+    check(id_of(&var r, cb, ProcRequest.GetSid(0)) == 1, "the session is the same")
+}
+
+func setpgid_of_a_child_that_ran_an_exec_is_eacces() {
+    var r = Rig.new()
+    let a = r.boot()
+    let ca = r.conn_of(a)
+    let b = r.child_of(a)
+    let cb = r.conn_of(b)
+    let _ = r.spawn(cb, &Plan.minimal(), FLAG_EXEC)
+    check(r.core.process(b)!.execed, "b ran an exec")
+    check(errno_of(&var r, ca, ProcRequest.SetPgid(b, 0)) == Errno.EACCES, "its parent may not")
+    check(r.core.process(b)!.pgid == 1, "and nothing changed")
+    let after = r.conn_of(b)
+    check(errno_of(&var r, after, ProcRequest.SetPgid(0, 0)) == Errno.Ok, "it may for itself")
+    check(r.core.process(b)!.pgid == b, "and does")
+    // A spawn is not an exec of the child's own.
+    let c = r.child_of(a)
+    check(not r.core.process(c)!.execed, "a spawned child has not")
+    check(errno_of(&var r, ca, ProcRequest.SetPgid(c, 0)) == Errno.Ok, "its parent may")
+}
+
+func setpgid_and_setsid_refusals_as_posix_has_them() {
+    var r = Rig.new()
+    let a = r.boot()
+    let ca = r.conn_of(a)
+    let b = r.child_of(a)
+    let c = r.child_of(a)
+    let cb = r.conn_of(b)
+    let cc = r.conn_of(c)
+    // ESRCH: a pid that is neither the caller nor a child of it.
+    check(errno_of(&var r, ca, ProcRequest.SetPgid(99, 0)) == Errno.ESRCH, "no such process")
+    check(errno_of(&var r, cb, ProcRequest.SetPgid(c, 0)) == Errno.ESRCH, "a sibling")
+    check(errno_of(&var r, cb, ProcRequest.SetPgid(a, 0)) == Errno.ESRCH, "the parent")
+    // EINVAL: a negative group.
+    check(errno_of(&var r, ca, ProcRequest.SetPgid(b, -1)) == Errno.EINVAL, "a negative group")
+    // EPERM: a session leader, a group that is not in the session.
+    check(errno_of(&var r, ca, ProcRequest.SetPgid(0, 0)) == Errno.EPERM, "a session leader")
+    check(errno_of(&var r, ca, ProcRequest.SetPgid(b, 40)) == Errno.EPERM, "a group nobody is in")
+    // A child in another session is beyond its parent's setpgid.
+    check(errno_of(&var r, cb, ProcRequest.SetSid) == Errno.Ok, "b begins a session")
+    check(errno_of(&var r, ca, ProcRequest.SetPgid(b, 0)) == Errno.EPERM, "a child of another session")
+    check(errno_of(&var r, ca, ProcRequest.SetPgid(c, b)) == Errno.EPERM, "a group of another session")
+    check(errno_of(&var r, cb, ProcRequest.SetPgid(0, 0)) == Errno.EPERM, "b leads its session now")
+    // setsid: EPERM for a group leader, once only.
+    check(errno_of(&var r, cc, ProcRequest.SetPgid(0, 0)) == Errno.Ok, "c leads a group")
+    check(errno_of(&var r, cc, ProcRequest.SetSid) == Errno.EPERM, "a group leader asks for a session")
+    check(errno_of(&var r, cb, ProcRequest.SetSid) == Errno.EPERM, "so does the leader of a session")
+    check(r.core.process(c)!.sid == 1, "c is in the session it was")
+}
+
+func a_group_ends_with_its_last_member() {
+    var r = Rig.new()
+    let a = r.boot()
+    let ca = r.conn_of(a)
+    let b = r.child_of(a)
+    let c = r.child_of(a)
+    let d = r.child_of(a)
+    let cb = r.conn_of(b)
+    check(errno_of(&var r, cb, ProcRequest.SetPgid(0, 0)) == Errno.Ok, "b leads a group")
+    check(errno_of(&var r, ca, ProcRequest.SetPgid(c, b)) == Errno.Ok, "c joins it")
+    // b leaves its own group: c is the last member, and the group stays.
+    check(errno_of(&var r, ca, ProcRequest.SetPgid(b, 1)) == Errno.Ok, "b leaves for pid 1's group")
+    check(errno_of(&var r, ca, ProcRequest.SetPgid(d, b)) == Errno.Ok, "the group is still there, c is in it")
+    // A member that has ended and not been waited for still holds it.
+    r.exit(c, 0)
+    r.exit(d, 0)
+    let e = r.child_of(a)
+    check(errno_of(&var r, ca, ProcRequest.SetPgid(e, b)) == Errno.Ok, "two zombies hold it")
+    check(errno_of(&var r, ca, ProcRequest.SetPgid(e, 1)) == Errno.Ok, "e out again")
+    let w1 = r.call(ca, ProcRequest.Wait(c, 0))
+    check(r.reply(&w1).id == c, "c reaped")
+    check(errno_of(&var r, ca, ProcRequest.KillGroup(b, 0)) == Errno.Ok, "d still holds it")
+    let w2 = r.call(ca, ProcRequest.Wait(d, 0))
+    check(r.reply(&w2).id == d, "d reaped")
+    check(errno_of(&var r, ca, ProcRequest.KillGroup(b, 0)) == Errno.ESRCH, "no one is left in it")
+    check(errno_of(&var r, ca, ProcRequest.SetPgid(e, b)) == Errno.EPERM, "so it cannot be joined")
+    check(errno_of(&var r, ca, ProcRequest.SetPgid(e, e)) == Errno.Ok, "though a group of that number may be made")
+}
+
+func a_session_is_refused_while_its_number_is_a_group_others_are_in() {
+    var r = Rig.new()
+    let a = r.boot()
+    let ca = r.conn_of(a)
+    let b = r.child_of(a)
+    let c = r.child_of(a)
+    let d = r.child_of(a)
+    let cb = r.conn_of(b)
+    check(errno_of(&var r, cb, ProcRequest.SetPgid(0, 0)) == Errno.Ok, "b leads a group")
+    check(errno_of(&var r, ca, ProcRequest.SetPgid(c, b)) == Errno.Ok, "c joins it")
+    check(errno_of(&var r, cb, ProcRequest.SetPgid(0, 1)) == Errno.Ok, "b leaves it")
+    check(errno_of(&var r, cb, ProcRequest.SetSid) == Errno.EPERM, "c is in the group of b's number")
+    check(r.core.process(b)!.sid == 1, "so b has its session")
+    // Not in the group of its number, d is given a session at once.
+    let cd = r.conn_of(d)
+    check(errno_of(&var r, cd, ProcRequest.SetSid) == Errno.Ok, "d is in no group of its number")
+    // c ends and is not waited for: its group number is still a group.
+    r.exit(c, 0)
+    check(errno_of(&var r, cb, ProcRequest.SetSid) == Errno.EPERM, "a zombie is in it")
+    let w = r.call(ca, ProcRequest.Wait(c, 0))
+    check(r.reply(&w).id == c, "c reaped")
+    check(errno_of(&var r, cb, ProcRequest.SetSid) == Errno.Ok, "no one is in it now")
+    check(id_of(&var r, ca, ProcRequest.GetSid(b)) == b, "b has its session")
+}
+
+func a_parent_may_not_place_a_child_of_another_session_that_stayed_behind() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let c = r.child_of(b)
+    let cb = r.conn_of(b)
+    check(errno_of(&var r, cb, ProcRequest.SetSid) == Errno.Ok, "b begins a session")
+    check(r.core.process(c)!.sid == 1, "c stayed in the first")
+    check(errno_of(&var r, cb, ProcRequest.SetPgid(c, 0)) == Errno.EPERM, "b may not place c")
+    check(r.core.process(c)!.pgid == 1, "and nothing moved")
+}
+
+func an_exec_keeps_the_session_and_group_the_process_began() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let cb = r.conn_of(b)
+    check(errno_of(&var r, cb, ProcRequest.SetSid) == Errno.Ok, "b begins a session")
+    let _ = r.spawn(cb, &Plan.minimal(), FLAG_EXEC)
+    let made = r.core.host.made.len() - 1
+    let h = r.core.host.made[made].header()
+    check(h.sid == b, "the program's record has the session: {h.sid}")
+    check(h.pgid == b, "and the group: {h.pgid}")
+    check(h.pid == b, "of the same pid")
+}
+
+func main() {
+    getsid_answers_the_session_of_a_process_and_of_one_that_ended()
+    a_parents_setpgid_is_seen_by_the_child()
+    setpgid_of_a_child_that_ran_an_exec_is_eacces()
+    setpgid_and_setsid_refusals_as_posix_has_them()
+    a_group_ends_with_its_last_member()
+    a_session_is_refused_while_its_number_is_a_group_others_are_in()
+    a_parent_may_not_place_a_child_of_another_session_that_stayed_behind()
+    an_exec_keeps_the_session_and_group_the_process_began()
+}

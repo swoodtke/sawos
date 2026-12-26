@@ -1,5 +1,6 @@
 //! The core's calls to the process server (`procd`), on the process's own
-//! connection, and `wait`, `kill` and `kill_group` over them.
+//! connection, and `wait`, `kill`, `kill_group` and the group and session
+//! calls over them.
 //!
 //! A request is one plain call: the body `procproto` encodes, answered by one
 //! reply. `Wait` is held by the server until a child has ended, so the call
@@ -11,6 +12,7 @@ import procproto.{Errno as ProcErrno, ProcBody, ProcRequest, Reply, SIGNAL_MAX, 
 import sosposix.core.errno.{Errno}
 import sosposix.core.io.{CALL, CALL_ABSENT, CALL_OK, PROC, call_on, clear_lends}
 import sosposix.core.ops.{finish}
+import sosposix.core.state.{begin_session, sid}
 
 /// The core's error for the errno a reply of the process server carries.
 public func errno_of_proc(errno: ProcErrno) -> Errno {
@@ -119,4 +121,70 @@ func kill_group_checked(pgid: Int, signal: Int) -> Result<Void, Errno> {
     clear_lends()
     let _ = try proc_call(&ProcRequest.KillGroup(pgid, signal))
     return
+}
+
+/// Begin a session: the caller leads a new session and a new group, both of
+/// its own pid, which is what is answered. A process that leads a group
+/// already is `EPERM`. The session has no terminal: the terminal's signal
+/// characters go to its foreground group, which is another.
+public func setsid() -> Result<Int, Errno> {
+    finish(setsid_checked())
+}
+
+func setsid_checked() -> Result<Int, Errno> {
+    clear_lends()
+    let reply = try proc_call(&ProcRequest.SetSid)
+    begin_session(reply.id)
+    return reply.id
+}
+
+/// Place the process `pid`, 0 for the caller, in the group `pgid`, 0 for one
+/// of its own pid. The caller and its children that have not run an exec are
+/// the processes it may place (`ESRCH` for any other, `EACCES` for one that
+/// has), and the group must be in the process's session or the process's own
+/// number (`EPERM`, as for a session's leader).
+public func setpgid(pid: Int, pgid: Int) -> Result<Void, Errno> {
+    finish(setpgid_checked(pid, pgid))
+}
+
+func setpgid_checked(pid: Int, pgid: Int) -> Result<Void, Errno> {
+    if pgid < 0 {
+        return Errno.EINVAL
+    }
+    clear_lends()
+    let _ = try proc_call(&ProcRequest.SetPgid(pid, pgid))
+    return
+}
+
+/// The group of the process `pid`, 0 for the caller: asked of `procd`, since
+/// the caller's parent can move it.
+public func getpgid(pid: Int) -> Result<Int, Errno> {
+    finish(getpgid_checked(pid))
+}
+
+func getpgid_checked(pid: Int) -> Result<Int, Errno> {
+    if pid < 0 {
+        return Errno.ESRCH
+    }
+    clear_lends()
+    let reply = try proc_call(&ProcRequest.GetPgid(pid))
+    return reply.id
+}
+
+/// The session of the process `pid`, 0 for the caller, whose own is known
+/// without asking.
+public func getsid(pid: Int) -> Result<Int, Errno> {
+    finish(getsid_checked(pid))
+}
+
+func getsid_checked(pid: Int) -> Result<Int, Errno> {
+    if pid < 0 {
+        return Errno.ESRCH
+    }
+    if pid == 0 {
+        return sid()
+    }
+    clear_lends()
+    let reply = try proc_call(&ProcRequest.GetSid(pid))
+    return reply.id
 }

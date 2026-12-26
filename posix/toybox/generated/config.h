@@ -769,9 +769,9 @@
 #define CFG_SETFATTR 0
 #define USE_SETFATTR(...)
 #define SKIP_SETFATTR(...) __VA_ARGS__
-#define CFG_SETSID 0
-#define USE_SETSID(...)
-#define SKIP_SETSID(...) __VA_ARGS__
+#define CFG_SETSID 1
+#define USE_SETSID(...) __VA_ARGS__
+#define SKIP_SETSID(...)
 #define CFG_SHA3SUM 0
 #define USE_SHA3SUM(...)
 #define SKIP_SHA3SUM(...) __VA_ARGS__

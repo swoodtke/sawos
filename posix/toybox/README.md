@@ -42,6 +42,9 @@ tree to it.
     or more.
   - `toys/posix/xargs.c` spawns its command with `/dev/null` (or `/dev/tty`
     for `-o`) as stdin through `posix_spawn_file_actions_addopen`.
+  - `toys/other/setsid.c`, run by a process that leads a group already, spawns
+    its command with `POSIX_SPAWN_SETSID` (`toybox_setsid_leader`). What `-c`
+    and `-d` ask of the terminal the parent asks, once the command has started.
   - `toys/posix/find.c` keeps 4096 bytes of `ARG_MAX` for the words of an
     `-exec ... {} +` command that it does not count, as `xargs` does.
 
@@ -57,7 +60,8 @@ tree to it.
   shell's own group: `^C` ends it with the one in front, where POSIX has a shell
   without job control start it with `SIGINT` ignored
   (`toybox_sigint_background`). A program in a session of its own is out of the
-  terminal's reach.
+  terminal's reach. `setsid COMMAND &` starts one
+  (`toybox_setsid`).
 
   The patch also mends faults of upstream's toysh, with no-MMU or without, that
   a script or a prompt meets:
