@@ -34,6 +34,7 @@ reads a file in none of them has an input the key does not name
 """
 
 import os
+import re
 import threading
 import tomllib
 
@@ -44,12 +45,14 @@ PARTS = ("row", "profile", "packages", "image", "kernel", "tools",
          "espressif", "env", "code")
 
 # The directories of the tree every build reads, whole.
-WHOLE = ("kernel", "rt", "root")
+WHOLE = ("kernel", "rt/common", "rt/common_c", "rt/main", "root")
 # The directories of the sawlang checkout a build reads, as the tree's
 # `.sawlang` link has them; its compiler is a tool of its own.
 SAWLANG = ("std", "libs", "runtime", "blade", "bin")
-# The image builder's sources.
+# The image builder's sources, and what of its directory is no input of a
+# build: its own tests.
 BUILDER = "tools/sosimage"
+BUILDER_OWN = ("tests", "mutants.toml")
 # The pin of the files the radio links.
 PIN = "espressif.pin"
 PINNED = ".espressif"
@@ -81,7 +84,7 @@ class Digests:
             found = self.seen.get((kind, rel))
             if found is None:
                 path = os.path.join(self.root, rel)
-                if not (os.path.isdir(path) if kind == "dir"
+                if not (os.path.isdir(path) if kind.startswith("dir")
                         else os.path.isfile(path)):
                     raise Refused(f"{rel} is no {kind} of the tree")
                 found = self.seen[(kind, rel)] = make(path)
@@ -105,8 +108,14 @@ class Digests:
                 self.seen[("outside", path)] = buildstore.tree_digest(path)
             return self.seen[("outside", path)]
 
-    def tree(self, rel):
-        return self._digest("dir", rel, buildstore.tree_digest)
+    def tree(self, rel, skip=()):
+        """The digest of the directory `rel`, less the entries `skip` names
+        of it."""
+        if not skip:
+            return self._digest("dir", rel, buildstore.tree_digest)
+        return self._digest(f"dir without {sorted(skip)}", rel,
+                            lambda path: buildstore.tree_digest(path, "",
+                                                                skip))
 
     def file(self, rel):
         return self._digest("file", rel, verdicts.file_digest)
@@ -181,11 +190,16 @@ def description_names(path, root):
     return sorted(set(packages)), sorted(set(others))
 
 
+def is_whole(rel):
+    """Whether the path `rel` of the tree lies in a directory of `WHOLE`."""
+    return any(rel == held or rel.startswith(f"{held}/") for held in WHOLE)
+
+
 def named_headers(where, manifest, triple):
     """Where the C of the package in `where` finds its headers by its manifest
     for `triple`, which may lie outside the package: the directories of
-    `include-dirs` and each file a C flag `-include` puts ahead of a source,
-    as `(directories, files)`."""
+    `include-dirs` and of the flags that name one, and each file a C flag
+    `-include` puts ahead of a source, as `(directories, files)`."""
     native = manifest.get("native", {})
     dirs, files = [], []
     for table in (native, native.get(triple, {})):
@@ -194,13 +208,111 @@ def named_headers(where, manifest, triple):
         flags = table.get("c-flags", [])
         files += [os.path.join(where, name) for flag, name in
                   zip(flags, flags[1:]) if flag == "-include"]
+        for i, flag in enumerate(flags):
+            for named in ("-I", "-iquote", "-isystem", "-idirafter"):
+                if flag == named and i + 1 < len(flags):
+                    dirs.append(os.path.join(where, flags[i + 1]))
+                elif flag.startswith(named) and flag != named:
+                    dirs.append(os.path.join(where, flag[len(named):]))
     return dirs, files
+
+
+INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*["<]([^">]+)[">]'
+                     r'|__has_include[ \t]*\([ \t]*["<]([^">]+)[">]', re.M)
+# A linker script's own.
+SCRIPT_INCLUDE = re.compile(r'^[ \t]*INCLUDE[ \t]+"?([^\s"]+)', re.M)
+# What brings in a file that `INCLUDE` does not name: the assembler's two, which
+# no depfile lists either, a name made by a macro, and the rarer directives.
+UNTOLD = re.compile(
+    r'\.incbin\b|\.include\b|__has_embed\b|__has_include_next\b'
+    r'|^[ \t]*(?:#|%:)[ \t]*(?:embed|import|include_next)\b'
+    r'|^[ \t]*%:[ \t]*include\b|^[ \t]*#[ \t]*/\*.*\binclude\b'
+    r'|^[ \t]*#[ \t]*include[ \t]+[^"<\s]', re.M)
+
+
+def brings_in(text):
+    """Whether a line of `text`, C, the assembler's or a linker script's, brings
+    in another file."""
+    return bool(INCLUDE.search(text) or UNTOLD.search(text)
+                or SCRIPT_INCLUDE.search(text))
+
+
+def _closure(d, rel, search):
+    """`_follow`, made once for each file and `search`: many packages name the
+    same C."""
+    return d.memo(("closure", rel, tuple(search)),
+                  lambda: _follow(d, rel, search))
+
+
+def _follow(d, rel, search):
+    """The files that the C file `rel` of the tree may read through
+    `#include`: for each name it includes, the file in every place the compiler
+    looks (the including file's directory, then each directory of `search`)
+    that has one, not only the first, so that a file added ahead of the one
+    used changes the key. A name that is found nowhere in the tree is the
+    compiler's. Files found are followed in turn, the pinned ones apart.
+    This reads the text, whatever the file is called, and not what the
+    preprocessor would take, so it names more than a build reads. A build that
+    read what it did not name fails `unnamed`, if a depfile lists it. A file that brings in another in a way this does not
+    follow (`UNTOLD`) is refused, so that its cases are always built."""
+    files, todo, seen = set(), [rel], set()
+    while todo:
+        at = todo.pop()
+        if at in seen:
+            continue
+        seen.add(at)
+        path = os.path.join(d.root, at)
+        if at.startswith(PINNED + "/") or not os.path.isfile(path):
+            continue
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+        untold = UNTOLD.search(text)
+        if untold:
+            raise Refused(f"{at} brings in a file by "
+                          f"`{untold.group(0).strip()}`")
+        names = sorted({a or b for a, b in INCLUDE.findall(text)})
+        for name in names:
+            for where in [os.path.dirname(at), *search]:
+                try:
+                    cand = d.rel(os.path.join(where, name))
+                except Refused:
+                    continue
+                if os.path.isfile(os.path.join(d.root, cand)):
+                    files.add(cand)
+                    todo.append(cand)
+    return files
+
+
+def _script(d, where, name):
+    """The linker script `name` of the package in `where` and each it INCLUDEs,
+    by the script's directory and the package's, as paths of the tree."""
+    found, todo = [], [os.path.join(where, name)]
+    while todo:
+        path = todo.pop()
+        rel = d.rel(path)
+        if rel in found or not os.path.isfile(os.path.join(d.root, rel)):
+            continue
+        found.append(rel)
+        if rel.startswith(PINNED + "/"):
+            continue
+        with open(os.path.join(d.root, rel), encoding="utf-8",
+                  errors="replace") as f:
+            for other in SCRIPT_INCLUDE.findall(f.read()):
+                for base in (os.path.dirname(rel), where):
+                    try:
+                        todo.append(d.rel(os.path.join(base, other)))
+                    except Refused:
+                        continue
+    return found
 
 
 def _package(d, pkg, triple):
     """Each package `pkg` is made of, whole, and what its manifests name for
     `triple` that lies beside them, the C and where it finds its headers:
-    `(found, directories, files)`."""
+    `(found, directories, files)`. A C source or a linker script beside a
+    package is held by itself and what it includes (`_closure`, `_script`), not
+    by its directory; so is what lies beside a package and is included by a
+    source in it."""
     try:
         made = buildstore.packages(os.path.join(d.root, pkg))
     except OSError as e:
@@ -210,18 +322,30 @@ def _package(d, pkg, triple):
         rel = d.rel(where)
         dirs.add(rel)
         found.append([rel, d.tree(rel)])
+
+    def beside(rel):
+        """Hold the file `rel`, unless a directory that is held has it."""
+        if rel.startswith(PINNED + "/"):
+            found.append([PINNED, None])        # the pin holds them
+        elif rel not in files and not any(rel.startswith(f"{held}/")
+                                          for held in dirs):
+            files.add(rel)
+            found.append([rel, d.file(rel)])
+
     for where, manifest in made:
+        headers, ahead = named_headers(where, manifest, triple)
+        search = [d.rel(h) for h in headers if not d.rel(h).startswith(PINNED)]
         for source in buildstore.named_sources(where, manifest, triple):
             rel = d.rel(source)
-            if rel.startswith(PINNED + "/"):
-                found.append([PINNED, None])    # the pin holds them
-            elif not any(rel.startswith(f"{p[0]}/") for p in found):
-                # The directory of a source beside the package: its headers
-                # are there.
-                beside = os.path.dirname(rel)
-                dirs.add(beside)
-                found.append([beside, d.tree(beside)])
-        headers, ahead = named_headers(where, manifest, triple)
+            beside(rel)
+            if not rel.startswith(PINNED + "/"):
+                for more in sorted(_closure(d, rel, search)):
+                    beside(more)
+        sos = manifest.get("sos", {})
+        for table in (sos, sos.get(triple, {})):
+            if table.get("linker-script"):
+                for rel in _script(d, where, table["linker-script"]):
+                    beside(rel)
         for path in headers:
             rel = d.rel(path)
             if rel.startswith(PINNED + "/"):
@@ -294,7 +418,11 @@ def make(d, spec):
     kernel = [whole(rel) for rel in WHOLE]
     kernel += [whole(rel) for rel in sorted(set(spec.get("dirs", ())))]
     kernel += [one(rel) for rel in sorted(set(spec.get("files", ())))]
-    tools = [spec["tools"], whole(BUILDER),
+    builder = d.rel(BUILDER)
+    for name in sorted(os.listdir(os.path.join(d.root, builder))):
+        if name not in (*BUILDER_OWN, ".build", ".blade"):
+            dirs.add(f"{builder}/{name}")
+    tools = [spec["tools"], [builder, d.tree(builder, BUILDER_OWN)],
              [[os.path.basename(p), d.external(p)]
               for p in spec.get("outside", ())]]
     if spec.get("sawlang"):

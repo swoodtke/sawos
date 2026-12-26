@@ -41,6 +41,8 @@ CODE = ("tools/a.py", "tools/b.py")
 FILES = {
     "kernel/core/a.saw": "core", "kernel/abi/b.saw": "abi",
     "rt/common/c.saw": "runtime", "root/d.saw": "root",
+    "rt/common_c/s.c": "its C", "rt/main/m.saw": "a program's start",
+    "rt/other/o.saw": "a runtime of some programs alone",
     "root/Saw.toml": '[package]\nname = "root"\n',
     "hal/x/kernel/lib.saw": "the board", "hal/y/kernel/lib.saw": "another",
     "tests/k/main.saw": "entry", "tests/j/main.saw": "another entry",
@@ -48,13 +50,28 @@ FILES = {
     "pkg/leaf/lib.saw": "leaf",
     "pkg/top/Saw.toml": '[package]\nname = "top"\n[dependencies]\n'
                         'leaf = { path = "../leaf" }\n[native]\n'
-                        'c-sources = ["../c/shared.c"]\n'
+                        'c-sources = ["../c/shared.c", "own.c", "../s/low.s", '
+                        '"in.s"]\n'
                         'include-dirs = ["../inc"]\n'
-                        'c-flags = ["-w", "-include", "../ahead/first.h"]\n',
+                        'c-flags = ["-w", "-include", "../ahead/first.h", '
+                        '"-I../flag"]\n'
+                        '[sos]\nlinker-script = "../ld/all.ld"\n'
+                        '[sos.t]\nlinker-script = "../ld/one.ld"\n',
+    "pkg/top/own.c": '#include "../near/by.c"\n#if __has_include("../near/may.h")\n#endif\n',
+    "pkg/s/low.s": "nop", "pkg/top/in.s": "nop",
+    "pkg/flag/f.h": "a header by a flag's directory",
+    "pkg/near/list.def": '#include "deeper.h"\n', "pkg/near/deeper.h": "of a list",
+    "pkg/near/by.c": '#include "list.def"\n', "pkg/near/may.h": "asked",
+    "pkg/near/far.c": "nobody names it",
+    "pkg/ld/all.ld": "every triple's script",
+    "pkg/ld/one.ld": 'INCLUDE more.ld\n', "pkg/ld/more.ld": "included",
+    "pkg/ld/none.ld": "nobody links by it",
     "pkg/inc/i.h": "a header by its directory",
     "pkg/ahead/first.h": "a header ahead of each source",
     "pkg/ahead/other.h": "one beside it that no flag names",
-    "pkg/top/main.saw": "top", "pkg/c/shared.c": "int x;", "pkg/c/shared.h": "header",
+    "pkg/top/main.saw": "top", "pkg/c/shared.c": '#include "shared.h"\n#include <i.h>\nint x;\n',
+    "pkg/c/shared.h": '#include "deep.h"\n', "pkg/c/deep.h": "deep",
+    "pkg/c/other.c": "int y;", "pkg/c/other.h": "beside, and not included",
     "pkg/pin/Saw.toml": '[package]\nname = "pin"\n[native]\nc-sources = ["../../.espressif/e.c"]\n',
     "pkg/solo/Saw.toml": '[package]\nname = "solo"\n',
     "pkg/solo/main.saw": "solo",
@@ -64,6 +81,9 @@ FILES = {
                            'inputs = { k = "tests/data.bin" }\n',
     "tests/data.bin": "data",
     "tools/sosimage/src/m.saw": "builder",
+    "tools/sosimage/Saw.toml": '[package]\nname = "sosimage"\n',
+    "tools/sosimage/tests/t.saw": "the builder's own test",
+    "tools/sosimage/mutants.toml": "its mutants",
     ".espressif/e.c": "pinned", "tools/a.py": "a", "tools/b.py": "b", "espressif.pin": "pin",
     "notes/unread.txt": "nobody reads it",
     ".sawlang/std/s.saw": "std", ".sawlang/libs/l.saw": "libs",
@@ -135,17 +155,35 @@ def _check_key(scratch):
              "pkg/c/shared.c"),
             ("a header beside the C a manifest names", "packages",
              "pkg/c/shared.h"),
+            ("a header the C it names includes in turn", "packages",
+             "pkg/c/deep.h"),
             ("a header in a directory a manifest names", "packages",
              "pkg/inc/i.h"),
             ("a header a C flag puts ahead of a source", "packages",
              "pkg/ahead/first.h"),
+            ("a file beside a package that a source in it includes",
+             "packages", "pkg/near/by.c"),
+            ("what a file of another extension includes", "packages",
+             "pkg/near/deeper.h"),
+            ("a header in a directory a C flag names", "packages",
+             "pkg/flag/f.h"),
+            ("a file that a source asks the compiler for", "packages",
+             "pkg/near/may.h"),
+            ("a linker script beside a package", "packages", "pkg/ld/all.ld"),
+            ("the linker script of the triple", "packages", "pkg/ld/one.ld"),
+            ("a script that a linker script includes", "packages",
+             "pkg/ld/more.ld"),
             ("a manifest", "packages", "pkg/top/Saw.toml"),
             ("the kernel's core", "kernel", "kernel/core/a.saw"),
             ("the kernel's numbers", "kernel", "kernel/abi/b.saw"),
             ("the runtime", "kernel", "rt/common/c.saw"),
+            ("the runtime's C", "kernel", "rt/common_c/s.c"),
+            ("the start of a program", "kernel", "rt/main/m.saw"),
             ("the stock root", "kernel", "root/d.saw"),
             ("the profile's board", "kernel", "hal/x/kernel/lib.saw"),
             ("the image builder", "tools", "tools/sosimage/src/m.saw"),
+            ("the image builder's manifest", "tools",
+             "tools/sosimage/Saw.toml"),
             ("the sawlang checkout's std", "tools", ".sawlang/std/s.saw"),
             ("the sawlang checkout's libs", "tools", ".sawlang/libs/l.saw"),
             ("the sawlang checkout's runtime", "tools",
@@ -168,13 +206,55 @@ def _check_key(scratch):
           == ["tools"])
     # What nothing reads moves nothing.
     for what, rel in (("a file nobody reads", "notes/unread.txt"),
+                      ("a file beside the C a manifest names that it does "
+                       "not include", "pkg/c/other.h"),
+                      ("another C file beside it", "pkg/c/other.c"),
+                      ("a test of the image builder",
+                       "tools/sosimage/tests/t.saw"),
+                      ("the image builder's mutants",
+                       "tools/sosimage/mutants.toml"),
                       ("a header no flag names", "pkg/ahead/other.h"),
+                      ("a source beside one that is included",
+                       "pkg/near/far.c"),
+                      ("a script beside the one of the link",
+                       "pkg/ld/none.ld"),
                       ("a package the case is not made of", "pkg/solo/main.saw"),
                       ("another board", "hal/y/kernel/lib.saw"),
+                      ("a runtime the case is not made of",
+                       "rt/other/o.saw"),
                       ("another entry", "tests/j/main.saw"),
                       ("the compiler's own sources", ".sawlang/compiler/c.py")):
         _need(f"{what} changes no part of the key",
               _edit(at, rel, lambda: _key(at)).parts == was.parts)
+    shadow = os.path.join(at, "pkg", "c", "i.h")
+    _write(shadow, "ahead of the header in the directory a manifest names")
+    try:
+        now = _key(at)
+    finally:
+        os.remove(shadow)
+    _need("a header added where the compiler looks first changes `packages` "
+          "of the key and no more",
+          [p for p in was.parts if was.parts[p] != now.parts[p]]
+          == ["packages"])
+    for line in ('.incbin "pkg/data.bin"', '.include "more.S"',
+                 "#include NAME", "#include_next <i.h>", '#embed "data.bin"',
+                 '#import "i.h"', "#if __has_embed(<i.h>)", '%:include "i.h"',
+                 '# /* */ include "i.h"'):
+        for rel in ("pkg/c/deep.h", "pkg/c/shared.c", "pkg/top/own.c",
+                    "pkg/s/low.s", "pkg/top/in.s", "pkg/near/list.def"):
+            where = os.path.join(at, rel)
+            with open(where) as f:
+                text = f.read()
+            _write(where, text + "\n" + line + "\n")
+            try:
+                said = _key(at) and "a key"
+            except buildkey.Refused as e:
+                said = str(e)
+            finally:
+                _write(where, text)
+            _need("C that brings in a file by a way the key does not follow "
+                  "has no key", f"{rel} brings in a file" in said,
+                  (rel, line, said))
     entry = _spec(dirs=["hal/x", "tests/k"])
     moves("the kernel's entry", "kernel", "tests/k/main.saw", {
         **entry, "_now": entry}, _key(at, entry))
@@ -281,6 +361,10 @@ def _check_reads_held(scratch):
     _need("a build that reads what the key names has no unnamed input",
           buildkey.unnamed(read, built) == [], buildkey.unnamed(read, built))
     for what, more in (("a file of the tree", "notes/unread.txt"),
+                       ("a file beside the C a manifest names",
+                        "pkg/c/other.c"),
+                       ("a test of the image builder",
+                        "tools/sosimage/tests/t.saw"),
                        ("a file of a package it is not made of",
                         "pkg/solo/main.saw"),
                        ("a file of the checkout's compiler",
@@ -468,6 +552,27 @@ def _check_always(runner):
         _need(f"`{key}` of the always-built has a reason", bool(why))
         _need(f"a case with `{key}` is always built",
               runner._always_built({"name": "c", key: "x"}, arch) == why)
+    def rows(file, old, new):
+        return {"name": "c", "mutate": [("package", "pkg", file, old, new)]}
+    for file, old, new in (
+            ("Saw.toml", "../patched/a.c", "../upstream/a.c"),
+            ("process.toml", "config/a.saw", "config/b.saw"),
+            ("image_arm64.toml", "a", "b"), ("one.ld", "a", "b"),
+            ("src/a.c", "int x;", '#include "../b.c"'),
+            ("src/a.c", '#include "a.h"\n', ""),
+            ("src/a.S", "nop", '.incbin "b.bin"')):
+        _need("a case whose own rows change what it is made of is always "
+              "built", runner._always_built(rows(file, old, new), arch),
+              (file, old, new))
+    _need("a case whose rows change the text of a source has a key",
+          runner._always_built(rows("src/a.saw", "x = 1", "x = 2"), arch)
+          is None)
+    of_tree = runner._tree_cases().rows["gate"]
+    for name in ("posix_libctest_mutant_unpatched",
+                 "posix_libctest_mutant_tls_align"):
+        _need(f"the tree's `{name}`, which builds other files than the tree's "
+              "manifest names, is always built",
+              runner._always_built(of_tree[name], arch))
     _need("a case with none of them is not always built",
           runner._always_built({"name": "c", "src": "x"}, arch) is None)
     (name, case), = [(n, c) for n, c in [("child_echo_ns16550", None)]]
@@ -1096,6 +1201,61 @@ def _check_descriptions(runner):
     _need("the tree has described images", count > 100, count)
 
 
+def _check_espressif_rows(runner):
+    """A case whose image has a package made of Espressif's files says so
+    (`needs-espressif`): its key names the pin only then."""
+    seen = 0
+    suites = [runner._gate_cases(), runner._board_cases("esp32s3"),
+              runner._board_cases("esp32")]
+    for cases in suites:
+        for case in cases:
+            for board, image in (case.get("image_file") or {}).items():
+                path = os.path.join(runner.TESTS_DIR, "images", image)
+                packages, _others = buildkey.description_names(
+                    path, runner.REPO_ROOT)
+                for pkg in packages:
+                    manifest = os.path.join(runner.REPO_ROOT, pkg, "Saw.toml")
+                    if not os.path.isfile(manifest):
+                        continue
+                    with open(manifest) as f:
+                        pinned = buildkey.PINNED in f.read()
+                    if pinned:
+                        seen += 1
+                        _need(f"{case['name']} says it needs Espressif's "
+                              f"files, as {pkg} is made of them",
+                              case.get("needs_espressif"), board)
+    _need("the tree has cases made of Espressif's files", seen > 10, seen)
+
+
+def _check_resolution(runner):
+    """The copy of the tree a case with package rows is built against is made
+    for the cases that are built alone: the first reading of every case, for
+    its key, is of the tree itself."""
+    made = []
+    arch = runner.ARCHES[0]
+    mutant = {"name": "m", "root_pkg": "/t/p", "children": ["/t/c"],
+              "rows": True}
+    plain = {"name": "p", "root_pkg": "/t/p", "children": []}
+    with _with(runner, _case_tree=lambda case: made.append(case["name"])
+               or "/copy", _declared_inputs=lambda packager, pkg: [],
+               _package_mutate=lambda case: case.get("rows")):
+        runner._resolve_case(dict(mutant), arch, None, trees=False)
+        _need("a case read for its key has no copy of the tree made",
+              made == [], made)
+        one = dict(mutant)
+        runner._resolve_case(one, arch, None)
+        _need("a case read to be built has its copy made",
+              made == ["m"], (made, one))
+        del made[:]
+        refused = {"m": "stale", "p": "kept"}
+        runner._resolve_built([dict(mutant), dict(plain)], lambda c: arch,
+                              None, refused)
+        _need("only a case with package rows has its tree copied once the "
+              "builds are decided", set(made) == {"m"}, made)
+        _need("a refusal of the first reading is given up for the second's, "
+              "and no other", refused == {"p": "kept"}, refused)
+
+
 def _check_callers(runner, source=inspect.getsource):
     """The two runs that build cases, the gate's and the boards', ask for a
     key before the build, hold the build's image to the table, and hold the
@@ -1186,6 +1346,16 @@ def _check_callers(runner, source=inspect.getsource):
               and 'rec["kind"] = "not-built"' in text, "the kind")
     _need("the gate's run builds the packages of the cases it builds",
           "processes_of(build_cases)" in source(runner._run_arch))
+    for what, run in (("the gate's", runner._run_arch),
+                      ("the boards'", runner._xtensa_smoke)):
+        text = source(run)
+        first = re.search(r"_resolve_cases\(.*?trees=False\)", text, re.S)
+        _need(f"{what} run reads every case for its key without a copy of "
+              "the tree", first and len(re.findall(
+                  r"_resolve_cases\(", text)) == 1, "a reading makes copies")
+        later = text.find("_resolve_built(")
+        _need(f"{what} run copies the tree after the decision",
+              text.find("_decide_builds(") < later, later)
     _need("the boards' run builds the cases of a package that is built",
           re.search(r"process_cases = \[c for c in process_cases if "
                     r"c\[\"name\"\] not in unbuilt\]\n",
@@ -1309,6 +1479,28 @@ def _check_start(runner, scratch):
           set(buildkey.PARTS) == set(PARTS))
 
 
+def _check_hosted(runner, scratch):
+    """The list of the hosted packages is read whole, and its mistakes are
+    refused by name."""
+    at = _make_tree(os.path.join(scratch, "hosted"))
+
+    def read(text):
+        try:
+            return [os.path.relpath(p, at) for p in
+                    runner._hosted_packages(text, at)]
+        except runner.ToolError as e:
+            return str(e)
+    said = read("# a comment\npkg/top  # why\n\npkg/leaf\n")
+    _need("the hosted packages are read in the order of their list",
+          said == ["pkg/top", "pkg/leaf"], said)
+    said = read("pkg/top\npkg/gone\n")
+    _need("a hosted package that is not there is refused by name",
+          "pkg/gone is no package" in said, said)
+    said = read("pkg/top\npkg/leaf\npkg/top\n")
+    _need("a hosted package named twice is refused",
+          "names pkg/top twice" in said, said)
+
+
 def check(runner, scratch):
     os.makedirs(scratch, exist_ok=True)
     with _with(os, fsync=lambda _fd: None):
@@ -1325,6 +1517,9 @@ def check(runner, scratch):
     _check_descriptions(runner)
     _check_callers(runner)
     _check_ended(runner)
+    _check_espressif_rows(runner)
+    _check_resolution(runner)
+    _check_hosted(runner, scratch)
     _check_start(runner, scratch)
     _check_glue(runner, scratch)
 
@@ -1436,6 +1631,84 @@ def check_red(runner, scratch):
         with _with(buildkey, make=without(part)):
             _must_fail(f"the key without `{part}`", rule,
                        lambda: _check_key(scratch))
+    real_board = runner._board_cases
+
+    def unflagged(target):
+        return [{k: v for k, v in c.items() if k != "needs_espressif"}
+                for c in real_board(target)]
+    with _with(runner, _board_cases=unflagged):
+        _must_fail("the radio cases not saying what they are made of",
+                   "says it needs Espressif's files",
+                   lambda: _check_espressif_rows(runner))
+    real_resolve, real_built = runner._resolve_case, runner._resolve_built
+    with _with(runner, _resolve_case=lambda c, a, p, trees=True:
+               real_resolve(c, a, p, True)):
+        _must_fail("every reading making its copy of the tree",
+                   "a case read for its key has no copy",
+                   lambda: _check_resolution(runner))
+    with _with(runner, _resolve_built=lambda cases, *a, **k: real_built(
+            [{**c, "rows": True} for c in cases], *a, **k)):
+        _must_fail("every case copied once the builds are decided",
+                   "only a case with package rows has its tree copied",
+                   lambda: _check_resolution(runner))
+    with _with(runner, _resolve_built=lambda cases, arch_of, packager,
+               refused, jobs=1: real_built(cases, arch_of, packager, dict(
+                   refused), jobs)):
+        _must_fail("a refusal of the first reading kept",
+                   "a refusal of the first reading is given up",
+                   lambda: _check_resolution(runner))
+    with _with(runner, _moves_inputs=lambda case: False):
+        _must_fail("a case's own rows not asked whether they move its inputs",
+                   "a case whose own rows change what it is made of",
+                   lambda: _check_always(runner))
+    follow = buildkey._follow
+    with _with(buildkey, _follow=lambda d, rel, search: set()
+               if rel.endswith(".s") else follow(d, rel, search)):
+        _must_fail("a source of the assembler's own extension not read",
+                   "C that brings in a file by a way the key does not follow",
+                   lambda: _check_key(scratch))
+    closure = buildkey._closure
+    for what, rule, broken in (
+            ("the includes of a C file not followed",
+             "a header beside the C a manifest names",
+             lambda d, rel, search: set()),
+            ("the includes of a source in the package not followed",
+             "a file beside a package that a source in it includes",
+             lambda d, rel, search: (closure(d, rel, search)
+                                     if rel != "pkg/top/own.c" else set())),
+            ("the C file's directory held whole",
+             "a file beside the C a manifest names that it does not include",
+             lambda d, rel, search: closure(d, rel, search) | {
+                 os.path.join(os.path.dirname(rel), n) for n in os.listdir(
+                     os.path.join(d.root, os.path.dirname(rel)))})):
+        with _with(buildkey, _closure=broken):
+            _must_fail(what, rule, lambda: _check_key(scratch))
+    package = buildkey._package
+
+    def whole_beside(d, pkg, triple):
+        found, dirs, files = package(d, pkg, triple)
+        return found, dirs | {"pkg/c"}, files
+    with _with(buildkey, _package=whole_beside):
+        _must_fail("the C file's directory covered whole by the reads",
+                   "a file beside the C a manifest names",
+                   lambda: _check_reads_held(scratch))
+    script = buildkey._script
+    for what, rule, broken in (
+            ("a linker script left out", "a linker script beside a package",
+             lambda d, where, name: []),
+            ("a linker script's own INCLUDE not followed",
+             "a script that a linker script includes",
+             lambda d, where, name: script(d, where, name)[:1])):
+        with _with(buildkey, _script=broken):
+            _must_fail(what, rule, lambda: _check_key(scratch))
+    with _with(buildkey, UNTOLD=re.compile(r"\.include\b")):
+        _must_fail("a file the assembler takes in whole not looked for",
+                   "C that brings in a file by a way the key does not follow",
+                   lambda: _check_key(scratch))
+    with _with(buildkey, BUILDER_OWN=()):
+        _must_fail("the image builder's tests part of its digest",
+                   "a test of the image builder changes no part",
+                   lambda: _check_key(scratch))
     with _with(buildstore, named_sources=no_sources):
         _must_fail("the C beside a package left out",
                    "the C a manifest names beside its package",
@@ -1454,7 +1727,12 @@ def check_red(runner, scratch):
         _must_fail("what a build read outside the tree not looked at",
                    "a file outside the tree and the tools'",
                    lambda: _check_reads_held(scratch))
-    with _with(buildkey, WHOLE=("kernel", "rt")):
+    with _with(buildkey, WHOLE=("kernel", "rt", "root")):
+        _must_fail("each runtime part of every kernel",
+                   "a runtime the case is not made of",
+                   lambda: _check_key(scratch))
+    with _with(buildkey, WHOLE=("kernel", "rt/common", "rt/common_c",
+                                "rt/main")):
         _must_fail("the stock root left out of what is whole",
                    "the stock root", lambda: _check_key(scratch))
     with _with(buildkey, SAWLANG=("std", "libs", "runtime")):
@@ -1735,6 +2013,13 @@ def check_red(runner, scratch):
              lambda t: t.replace("netpeer = _netpeer_binary(",
                                  "peer = _netpeer_binary(")
              + "\n    netpeer = _netpeer_binary(blade_bin)"),
+            ("the copies made at the first reading", "reads every case for "
+             "its key without a copy",
+             lambda t: t.replace("trees=False", "trees=True")),
+            ("the copies made before the decision", "copies the tree after "
+             "the decision",
+             lambda t: "_resolve_built(\n" + t.replace("_resolve_built(",
+                                                        "None(")),
             ("no look at a case not built", "asks whether a case was not "
              "built once", lambda t: t.replace("_skipped(", "None(")),
             ("the look at a case not built after its key",

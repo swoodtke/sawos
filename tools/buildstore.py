@@ -125,13 +125,17 @@ def digest(*parts):
                           .encode()).hexdigest()[:32]
 
 
-def tree_digest(directory, suffix=""):
+def tree_digest(directory, suffix="", skip=()):
     """A digest of the files below `directory` whose name ends in `suffix`, by
     their places in it and their bytes. Blade's own directories are left out:
-    no module lies in one."""
+    no module lies in one. `skip` names entries of `directory` itself that are
+    left out too."""
     found = hashlib.sha256()
     for where, dirs, files in os.walk(directory):
         dirs[:] = sorted(d for d in dirs if d not in (".build", ".blade"))
+        if where == directory:
+            dirs[:] = [d for d in dirs if d not in skip]
+            files = [n for n in files if n not in skip]
         for name in sorted(files):
             if not name.endswith(suffix):
                 continue

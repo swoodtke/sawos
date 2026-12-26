@@ -1187,7 +1187,7 @@ def _declared_inputs(packager, pkg):
     return _declared(packager, pkg)[0]
 
 
-def _resolve_case(case, arch, packager):
+def _resolve_case(case, arch, packager, trees=True):
     """Read what a case's `devices` and `inputs` name, before anything of the
     case is built; a refusal is the case's build error.
 
@@ -1207,7 +1207,7 @@ def _resolve_case(case, arch, packager):
     case's `input_env` is the environment of that build alone.
     """
     name = case["name"]
-    if case.get("root_pkg") or case.get("children"):
+    if trees and (case.get("root_pkg") or case.get("children")):
         tree = _case_tree(case)
         if case.get("root_pkg"):
             case["root_pkg"] = _in_tree(case["root_pkg"], tree)
@@ -1295,7 +1295,28 @@ def _resolve_case(case, arch, packager):
     case["_inputs"] = resolved
 
 
-def _resolve_cases(cases, arch, packager, jobs=1):
+def _resolve_built(cases, arch_of, packager, refused, jobs=1):
+    """After the decision which cases are built: read again, in the copy of
+    the tree each makes, those whose `mutate` has package rows, which were read
+    from the tree itself for the key (`_resolve_cases` with no `trees`). The
+    copies are made for the cases that are built alone. The answers of the
+    first reading that were refusals are given up for the second's."""
+    again = [c for c in cases if _package_mutate(c)
+             and (c.get("root_pkg") or c.get("children"))]
+    for case in again:
+        refused.pop(case["name"], None)
+    placements = []
+    for case in again:
+        if arch_of(case) not in placements:
+            placements.append(arch_of(case))
+    for placement in placements:
+        refused.update(_resolve_cases(
+            [c for c in again if arch_of(c) == placement], placement,
+            packager, jobs))
+    return refused
+
+
+def _resolve_cases(cases, arch, packager, jobs=1, trees=True):
     """`_resolve_case` for each case, before any is built: answers the
     refusals by case name. A refused case's processes are not built. The
     copies of the tree that cases with package rows build against are made
@@ -1308,13 +1329,14 @@ def _resolve_cases(cases, arch, packager, jobs=1):
         except ToolError:
             pass
 
-    list(_map_ordered(jobs, [c for c in cases if _package_mutate(c) and
-                             (c.get("root_pkg") or c.get("children"))],
-                      copy_tree))
+    if trees:
+        list(_map_ordered(jobs, [c for c in cases if _package_mutate(c) and
+                                 (c.get("root_pkg") or c.get("children"))],
+                          copy_tree))
     errors = {}
     for case in cases:
         try:
-            _resolve_case(case, arch, packager)
+            _resolve_case(case, arch, packager, trees)
         except ToolError as e:
             errors[case["name"]] = e
     return errors
@@ -4824,38 +4846,32 @@ SOSIMAGE_DIR = os.path.join(REPO_ROOT, "tools", "sosimage")
 # The network peer a case with a `net` key boots beside QEMU (`_run_net_qemu`).
 NETPEER_DIR = os.path.join(REPO_ROOT, "tools", "netpeer")
 
-# Packages whose own tests run on the host in a full run, beside the
-# builder's: `blade test` in each.
-HOSTED_TESTS = [os.path.join(DRIVERS_DIR, "esp32s3io"),
-                os.path.join(DRIVERS_DIR, "gpioproto"),
-                os.path.join(DRIVERS_DIR, "pwmproto"),
-                os.path.join(DRIVERS_DIR, "uartproto"),
-                os.path.join(DRIVERS_DIR, "consolecore"),
-                os.path.join(DRIVERS_DIR, "uartcore"),
-                os.path.join(DRIVERS_DIR, "pktring"),
-                os.path.join(DRIVERS_DIR, "netdevproto"),
-                os.path.join(DRIVERS_DIR, "hciproto"),
-                os.path.join(DRIVERS_DIR, "wlanproto"),
-                os.path.join(DRIVERS_DIR, "wlanserve"),
-                os.path.join(DRIVERS_DIR, "netdevserve"),
-                os.path.join(DRIVERS_DIR, "sockproto"),
-                os.path.join(DRIVERS_DIR, "netstack"),
-                os.path.join(DRIVERS_DIR, "netserve"),
-                os.path.join(DRIVERS_DIR, "virtio"),
-                os.path.join(DRIVERS_DIR, "openeth"),
-                os.path.join(DRIVERS_DIR, "nsproto"),
-                os.path.join(DRIVERS_DIR, "nscore"),
-                os.path.join(REPO_ROOT, "tools", "vendor"),
-                os.path.join(POSIX_DIR, "rt"),
-                os.path.join(DRIVERS_DIR, "procproto"),
-                os.path.join(DRIVERS_DIR, "procserve"),
-                os.path.join(DRIVERS_DIR, "pipeserve"),
-                os.path.join(DRIVERS_DIR, "ttycore"),
-                os.path.join(DRIVERS_DIR, "imagefs"),
-                os.path.join(DRIVERS_DIR, "tmpfs"),
-                NETPEER_DIR,
-                os.path.dirname(SOSRT_DIR),
-                os.path.join(REPO_ROOT, "rt", "std")]
+# The packages whose own tests run on the host in a full run, beside the
+# builder's: `blade test` in each. A file of its own names them, since this one
+# is in the key of every build and a new package is no reason to build again.
+HOSTED_LIST = os.path.join(REPO_ROOT, "tools", "hosted.txt")
+
+
+def _hosted_packages(text, root=REPO_ROOT):
+    """The packages that `text`, a file as `HOSTED_LIST`, names by their
+    directories in the tree `root`, one a line, `#` a comment: each a package,
+    and once."""
+    found = []
+    for line in text.splitlines():
+        rel = line.partition("#")[0].strip()
+        if not rel:
+            continue
+        path = os.path.join(root, rel)
+        if not os.path.isfile(os.path.join(path, "Saw.toml")):
+            raise ToolError(f"tools/hosted.txt: {rel} is no package")
+        if path in found:
+            raise ToolError(f"tools/hosted.txt names {rel} twice")
+        found.append(path)
+    return found
+
+
+with open(HOSTED_LIST, encoding="utf-8") as _f:
+    HOSTED_TESTS = _hosted_packages(_f.read())
 
 # The link the builder's manifest reaches the sawlang checkout's packages
 # through: `imgformat = { path = "../../.sawlang/libs/imgformat" }`.
@@ -9244,11 +9260,28 @@ def _home_of(path):
     return _MUTANT_TREE.sub(lambda m: m.group(1), path, count=1)
 
 
+# The files that say what an image or a package is made of: a manifest, a
+# process's or an image's description, a linker script.
+SAYS_INPUTS = (".toml", ".ld")
+
+
+def _moves_inputs(case):
+    """Whether a row of the case's own `mutate` changes what the case is made
+    of, and not only the text of a part of it. The key is read from the tree,
+    before the rows: the files such a row brings in are in no part of it, and a
+    build that is refused leaves no read list that would say so."""
+    return any(file.endswith(SAYS_INPUTS)
+               or any(buildkey.brings_in(text) for text in (old, new))
+               for _kind, _path, file, old, new in _package_mutate(case))
+
+
 def _always_built(case, arch):
     """Why the case's build is made whatever the table says, or None."""
     for key, why in ALWAYS_BUILT.items():
         if case.get(key):
             return why
+    if _moves_inputs(case):
+        return "the case's own rows change what it is made of"
     if (arch["name"], case["name"]) in FROM_FILES:
         return "the case is held to the build of its description"
     return None
@@ -9280,7 +9313,7 @@ def _kernel_places(described):
         if not path.startswith(REPO_ROOT + os.sep):
             continue                    # the checkout's, in `tools`
         rel = os.path.relpath(path, REPO_ROOT).split(os.sep)
-        if rel[0] in (".build", *buildkey.WHOLE):
+        if rel[0] == ".build" or buildkey.is_whole("/".join(rel)):
             continue
         if rel[0] == "hal":
             dirs.add("/".join(rel[:2]))
@@ -9331,7 +9364,7 @@ def _build_spec(case, arch, profile):
     src = case.get("src")
     if src:
         rel = os.path.relpath(src, REPO_ROOT).split(os.sep)
-        if rel[0] not in buildkey.WHOLE:
+        if not buildkey.is_whole("/".join(rel)):
             dirs.add("/".join(rel[:-1]))
     tests = os.path.relpath(arch_dirs(arch)["tests"], REPO_ROOT)
     for key in ("asm", "child_asm"):
@@ -10843,7 +10876,7 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
                 continue
             refused.update(_resolve_cases(
                 [c for c in cases if arch_of(c) is placement], placement,
-                packager, jobs))
+                packager, jobs, trees=False))
     _lap("case resolution")
 
     # The network peer, built once for the cases that boot one: its digest is
@@ -10867,6 +10900,9 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
                                   netpeer, boots, refused)
                    if packager is not None else cases)
     _lap("decision of the builds")
+    if packager is not None:
+        _resolve_built(build_cases, arch_of, packager, refused, jobs)
+        _lap("copies of the tree")
 
     def processes_of(of):
         found = []
@@ -14721,7 +14757,8 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
     # root's plan and a child's inputs are the role's it is built as.
     refused = {}
     for case in process_cases:
-        refused.update(_resolve_cases([case], case_arch(case), packager))
+        refused.update(_resolve_cases([case], case_arch(case), packager,
+                                      trees=False))
     _lap("case resolution")
 
     # The cases the smoke links and does not boot.
@@ -14743,6 +14780,8 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
     process_cases = [c for c in process_cases if c["name"] not in unbuilt]
     built_cases = [c for c in built if c["name"] not in unbuilt]
     _lap("decision of the builds")
+    _resolve_built(process_cases, case_arch, packager, refused)
+    _lap("copies of the tree")
     builds = _case_builds(process_cases)
     processes = []
     for case in process_cases:

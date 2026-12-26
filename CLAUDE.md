@@ -389,6 +389,7 @@ tools/             # sos_runner.py (the harness: how a case is built, booted
                    # `.sawos` link, and `new`) + sosimg_dump.py +
                    # espressif.py (the fetch of Espressif's files by
                    # `espressif.pin`, as toolchain.py is of sawlang's) +
+                   # hosted.txt (the packages whose tests run on the host) +
                    # radiolink.py (the radio link's checks) +
                    # libctest.py (libc-test's lists held to its tests) +
                    # posixsuite.py (the host side of a `suite` case: the
@@ -548,18 +549,8 @@ runs its own tests (`blade test` there: the description readers' refusals, the
 region table's and slab block's bytes, an image's limits and each refusal of
 them, the in-place check, the slab-region check, and every board, process
 and image description in the tree read clean) and the hosted packages'
-(`HOSTED_TESTS`: `drivers/esp32s3io/`, `drivers/gpioproto/`,
-`drivers/pwmproto/`, `drivers/uartproto/`, `drivers/consolecore/`,
-`drivers/uartcore/`,
-`drivers/pktring/`, `drivers/netdevproto/`, `drivers/hciproto/`,
-`drivers/wlanproto/`, `drivers/wlanserve/`, `drivers/netdevserve/`,
-`drivers/sockproto/`, `drivers/netstack/`, `drivers/netserve/`,
-`drivers/virtio/`, `drivers/openeth/`, `drivers/nsproto/`,
-`drivers/nscore/`, `drivers/procproto/`, `drivers/procserve/`,
-`drivers/pipeserve/`, `drivers/ttycore/`, `drivers/imagefs/`, `drivers/tmpfs/`,
-`tools/vendor/`, `posix/rt/`,
-`tools/netpeer/`, `rt/common/` and `rt/std/`,
-the runtime's heap and generator),
+(`tools/hosted.txt`, one directory a line; a new package with tests of its own
+goes there, and not into the runner, whose text is in the key of every build),
 which need no emulator and print nothing when they pass. A hosted package
 shows that a check it makes can fail through the `mutants.toml` beside its
 `Saw.toml`, not through a test-only branch in its code: each `[[mutant]]` names
@@ -570,8 +561,8 @@ and fails the run, naming the mutant, unless `blade test` reports the test
 failed (a mutant that passes, that does not compile, or whose edit matches no or
 several places is a failure); a mutant red as it must be prints nothing. They
 run with
-`HOSTED_TESTS` in an unnarrowed `make sos-test`, `-j N` at a time in one pool
-(`_test_hosted`), the first failure in the rows' order ending the run;
+the packages' tests in an unnarrowed `make sos-test`, `-j N` at a time in one
+pool (`_test_hosted`), the first failure in the rows' order ending the run;
 `--mutant NAME` (repeatable,
 comma-separated, or `all`) runs some alone. A package's scenarios are tests
 that pass on its real code, and each rule one holds gets a row.
@@ -1044,9 +1035,11 @@ key by what it read (`buildstore.what_was_read`, written to the build store's
 the pinned files that lies in no part of the key fails the run by its name; a
 kernel has no such list, and its key is the whole of each directory it is made
 of. The cases that are built whatever the table says are `ALWAYS_BUILT` and
-`FROM_FILES`, each with a reason. Both runs that build cases ask `_skipped`, then
-`_build_asked` before the build and `_built` after it, and `_check_reads` at
-the end.
+`FROM_FILES`, each with a reason, and those whose own `mutate` changes what they
+are made of (`_moves_inputs`: a manifest, a description, a linker script, a line
+that brings in a file), since the key is read before the rows. Both runs that
+build cases ask `_skipped`, then `_build_asked` before the build and `_built`
+after it, and `_check_reads` at the end.
 `_check_build_keys` (`tools/buildkeycheck.py`, `--mutant build_keys`) holds
 the key, the table and those functions to their rules, with a key, a table or
 a caller that breaks each as its red cases.
