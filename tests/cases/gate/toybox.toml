@@ -600,6 +600,165 @@ old = "        self.process_count() + self.retired.len()\n"
 new = "        self.process_count() + self.zombies.len() + self.retired.len()\n"
 
 [[case]]
+name = "posix_limits"
+# The work of a script that the stock M6 image's servers are sized for, which
+# `/etc/limits.sh` (`posix/tests/limits.sh`) does at the prompt of
+# `toybox_shell_arm64.toml`, the image whose rows hold it, as `toybox_jobs` runs
+# `jobs.sh`: a loop of 300 substitutions whose shells are zombies until their
+# parent waits, which is the toysh patch's own wait for each edited out as
+# `toybox_zombies` does; twenty background commands that each have a file of
+# /tmp open, all at once; eight pipelines of three commands at once; `cp -r` of
+# a hundred files and its removal; and a directory of 500 files. The script has
+# its commands in place before any of them goes on, by what they do and never
+# by how long they take (its header says how), and prints what it made and what
+# it counted.
+#
+# Each red case below puts one of the image's limits back to what it was and
+# must show the line that limit is for. A limit that no script reaches (the
+# held requests, the descriptions of imagefs, devfs and ttyd, the lookups
+# `namespaced` holds) is held by `hog_held`, `hog_open`, `hog_room` and
+# `hog_pipe` (`file_servers.toml`, `connections.toml`) instead.
+# `toybox_script_arm64.toml` has the same rows, which a builder test holds to
+# this image's.
+arches = ["arm64"]
+image-file = { arm64 = "toybox_shell_arm64.toml" }
+timeout-s = 160
+stdin-at-once = true
+expect-out = [
+  "{banner}",
+  { lines = """
+SOS procd: first program /bin/sh: pid 1
+$ sh /etc/limits.sh; echo st $?; exit 3\r
+limits: a substitution's shell stays a zombie until its parent waits\r
+limits: the last of 300 says 300\r
+limits: twenty background commands writing a file each, all open at once\r
+limits: 20 writers were open before the first went on\r
+limits: 20 files of writers, 51 bytes\r
+limits: eight pipelines of three commands, all running at once\r
+limits: 8 pipelines were running before the first went on\r
+limits: 8 files of pipelines, 16 bytes\r
+limits: cp -r of a directory of 100 files, and its removal\r
+limits: copied 100 files, 792 bytes\r
+limits: 0 entries of /tmp left\r
+limits: a directory of 500 files, listed and removed\r
+limits: 500 entries made, 500 found\r
+limits: 0 entries of /tmp left\r
+limits: end\r
+st 7\r
+root: procd ended status=66304
+""" },
+]
+expect-absent = ["FAILED"]
+expect-clean-exit = false
+expect-status = 1
+
+[[case.mutate]]
+package = "posix/toybox"
+file = "patched/toys/pending/sh.c"
+old = "        if (!ss) TT.subexit = xwaitpid(pid);\n"
+new = ""
+
+[[case.dialogue]]
+after = "$ "
+type = "sh /etc/limits.sh; echo st $?; exit 3\n"
+
+[[case]]
+name = "posix_limits_mutant_zombies"
+# `procd` keeping room for 256 zombies and not 16,384: a parent may have a
+# quarter of them, and the loop's shells past that are refused.
+like = "posix_limits"
+red-by = ["missing expected output 'limits: the last of 300 says 300\\r\\n'"]
+
+[[case.mutate]]
+package = "posix/toybox"
+file = "patched/toys/pending/sh.c"
+old = "        if (!ss) TT.subexit = xwaitpid(pid);\n"
+new = ""
+
+[[case.mutate]]
+package = "drivers/procproto"
+file = "src/wire.saw"
+old = "public static ZOMBIES_MAX: Int = 16_384\n"
+new = "public static ZOMBIES_MAX: Int = 256\n"
+
+[[case]]
+name = "posix_limits_mutant_last"
+# `procd` with 46 processes: the last of the twenty writers is refused after
+# the shell has opened its file, so the counts are right and the shell's own
+# error alone says it.
+like = "posix_limits"
+red-by = ["limits: FAILED: the writers"]
+
+[[case.mutate]]
+package = "posix/toybox"
+file = "patched/toys/pending/sh.c"
+old = "        if (!ss) TT.subexit = xwaitpid(pid);\n"
+new = ""
+
+[[case.mutate]]
+package = "drivers/procproto"
+file = "src/wire.saw"
+old = "public static PROCS_MAX: Int = 64\n"
+new = "public static PROCS_MAX: Int = 46\n"
+
+[[case]]
+name = "posix_limits_mutant_descs"
+# tmpfs with 64 open descriptions, where one client may hold a quarter of
+# them: the shell's seventeenth file of the background commands is refused.
+like = "posix_limits"
+red-by = ["missing expected output 'limits: 20 writers were open before the first went on\\r\\n'"]
+
+[[case.mutate]]
+package = "posix/toybox"
+file = "patched/toys/pending/sh.c"
+old = "        if (!ss) TT.subexit = xwaitpid(pid);\n"
+new = ""
+
+[[case.mutate]]
+package = "tests/images"
+file = "toybox_shell_arm64.toml"
+old = "quota = { pipes = 513, attachments = 770, handles = 290 }\n"
+new = "quota = { pipes = 65, attachments = 103, handles = 290 }\n"
+
+[[case]]
+name = "posix_limits_mutant_pipes"
+# `piped` with 32 pipes, where one client may hold a quarter of them: the
+# shell's fifth pipeline cannot make its pipes.
+like = "posix_limits"
+red-by = ["missing expected output 'limits: 8 pipelines were running before the first went on\\r\\n'"]
+
+[[case.mutate]]
+package = "posix/toybox"
+file = "patched/toys/pending/sh.c"
+old = "        if (!ss) TT.subexit = xwaitpid(pid);\n"
+new = ""
+
+[[case.mutate]]
+package = "tests/images"
+file = "toybox_shell_arm64.toml"
+old = "quota = { pipes = 256, attachments = 897, handles = 528 }\n"
+new = "quota = { pipes = 64, attachments = 225, handles = 64 }\n"
+
+[[case]]
+name = "posix_limits_mutant_files"
+# `/tmp` of 2 MiB, 128 entries and 256 names: the copy of a hundred files
+# needs 205 of each.
+like = "posix_limits"
+red-by = ["missing expected output 'limits: copied 100 files, 792 bytes\\r\\n'"]
+
+[[case.mutate]]
+package = "posix/toybox"
+file = "patched/toys/pending/sh.c"
+old = "        if (!ss) TT.subexit = xwaitpid(pid);\n"
+new = ""
+
+[[case.mutate]]
+package = "tests/images"
+file = "toybox_shell_arm64.toml"
+old = "name = \"tmpfiles\"\nlen = 0x1000000\n"
+new = "name = \"tmpfiles\"\nlen = 0x200000\n"
+
+[[case]]
 name = "toybox_sigint"
 # A program the interactive shell spawns has `SIGINT` by default, though
 # the shell ignores it and a spawn keeps an ignored signal ignored.

@@ -252,8 +252,9 @@ posix/             # the POSIX userspace's C and its backend, arm64 only:
                    # toybox's scripts make of it in generated/;
                    # VENDOR.toml and upstream.sha256 are its pin, its README
                    # says how it is taken; tests/m6.sh is the script
-                   # `toybox_script` runs in it, and tests/jobs.sh the one
-                   # `toybox_jobs` runs),
+                   # `toybox_script` runs in it, tests/jobs.sh the one
+                   # `toybox_jobs` runs and tests/limits.sh the one
+                   # `posix_limits` runs),
                    # libc-test/ (musl's own test suite: upstream/ byte for
                    # byte, patches/ and patched/ for the tests it changes,
                    # general/ and math/ the two programs that hold the tests,

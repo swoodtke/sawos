@@ -5,7 +5,9 @@
 # `/bin/sh`, started with the terminal as its fds 0, 1 and 2 and the arguments
 # its build input names (`tests/images/toybox/first_*.saw`). The gate's
 # `toybox_script` and `toybox_shell` cases build this with `sosimage build`,
-# each with its own input.
+# each with its own input. Its `[limits]`, pools and servers' rows are those of
+# `toybox_shell_arm64.toml`, which `posix_limits` holds to the work they are
+# sized for; a builder test holds the two descriptions to each other.
 #
 # arm64 alone, as `procd_first` is.
 format = 1
@@ -18,13 +20,25 @@ spawner = "procd"
 arena = 0x20000
 console = "console.uart"
 
+# The slabs hold what the rows of the image's processes add up to and what the
+# processes `procd` makes take beside them.
+#
+#   processes: root, the 8 of the image and the 64 `procd` keeps
+#     (`PROCS_MAX`), 73, in the 80 bodies the board has.
+#   threads: 2 for each of those 64 and 32 for root and the image's.
+#   pipes: the rows 513 + 257 + 256 + 129 + 129 + 8 (tmpfs, imagefs, piped,
+#     devfs, ttyd, procd), 1292; 4 connections for each of 64 processes and for
+#     16 more on their way out, 320; and 20 more.
+#   attachments: the rows 6 + 281 + 514 + 770 + 897 + 174 + 460 + 387 (the
+#     console, namespaced, imagefs, tmpfs, piped, devfs, procd, ttyd), 3489;
+#     root's own, 8 + 7; and what the 64 processes take, 1076.
 [limits]
-processes = 64
-threads = 128
-pipes = 576
+processes = 80
+threads = 160
+pipes = 1632
 memories = 512
 mappings = 512
-attachments = 2368
+attachments = 4580
 handle-blocks = 1024
 waiters = 128
 timers = 128
@@ -33,7 +47,9 @@ timers = 128
 package = "stock"
 
 # The pool the archive's file server's images are allocated from, tmpfs's, and
-# the pool the processes `procd` makes are.
+# the pool the processes `procd` makes are: 128 MiB, for 64 processes of about
+# 1 MiB each (a toybox image of some 330 KiB, a stack of 256 KiB and a first
+# chunk of heap of 256 KiB) and the spawns `procd` has half built.
 [[pool]]
 name = "images"
 len = 0x200000
@@ -44,18 +60,20 @@ len = 0x100000
 
 [[pool]]
 name = "users"
-len = 0x4000000
+len = 0x8000000
 
-# The pool tmpfs's files lie in: 128 of them, 256 names and 1.8 MiB of bytes.
+# The pool tmpfs's files lie in, which is `/tmp`'s space: 16 MiB, of which a
+# file or directory takes one entry for each 16 KiB, 1024 of them, and two names
+# for each entry, 2048.
 [[pool]]
 name = "tmpfiles"
-len = 0x200000
+len = 0x1000000
 
-# The pool the pipes' rings lie in: 64 KiB for each of the 32 that `piped`'s row
-# of connections allows.
+# The pool the pipes' rings lie in: 64 KiB for each of the 128 pipes that
+# `piped`'s row of connections allows, 8 MiB.
 [[pool]]
 name = "rings"
-len = 0x200000
+len = 0x800000
 
 [[process]]
 name = "console"
@@ -66,6 +84,13 @@ device = { uart = "UART0" }
 [[process]]
 name = "namespaced"
 package = "sawos:drivers/svc-namespace"
+# 128 held lookups. `attachments`: its own connection, two for each of the 8
+# mounts it may host, one for each process's connection (`nsproto.SERVED_MAX`)
+# and the 8 mounts' handles, 1 + 16 + 128 + 8, and the lookups: 153 + 128.
+# `handles`: its own 15, the 8 mounts', a lookup each, the one being served and
+# a delivery's 8, 15 + 8 + 128 + 1 + 8.
+quota = { attachments = 281, handles = 160 }
+arena = 0x18000
 on-exit = "shutdown"
 
 [[process]]
@@ -73,8 +98,14 @@ name = "imagefs"
 package = "sawos:drivers/svc-imagefs"
 on-exit = "shutdown"
 pools = { images = "images" }
-quota = { pipes = 65, attachments = 103 }
-arena = 0x18000
+# 256 open descriptions and 256 held requests. `pipes`: the connection of its
+# own and one for each description, 1 + 256. `attachments`: its own 2, one for
+# each description and one for each held request, 2 + 256 + 256. `handles`: its
+# own 27, a handle for each held request, the one being served and a delivery's
+# 8, 27 + 256 + 1 + 8. `arena` holds the tables those rows make, and the
+# archive's index.
+quota = { pipes = 257, attachments = 514, handles = 292 }
+arena = 0x40000
 
 [[process]]
 name = "tmpfs"
@@ -82,19 +113,34 @@ package = "sawos:drivers/svc-tmpfs"
 on-exit = "shutdown"
 clients = { proc = "procd.proc" }
 pools = { images = "tmpimages", files = "tmpfiles" }
-quota = { pipes = 65, attachments = 103 }
-arena = 0xC000
+# 512 open descriptions and 256 held requests. `pipes`: 1 + 512.
+# `attachments`: its own 2, a description each and a held request each,
+# 2 + 512 + 256. `handles`: its own 25, a held request each, the one being
+# served and a delivery's 8, 25 + 256 + 1 + 8.
+quota = { pipes = 513, attachments = 770, handles = 290 }
+arena = 0x60000
 
 [[process]]
 name = "piped"
 package = "sawos:drivers/svc-pipe"
 on-exit = "shutdown"
 pools = { rings = "rings" }
+# 128 pipes, two connections each, and 512 held requests. `pipes`: 2 * 128.
+# `attachments`: its own connection and one for each process's
+# (`nsproto.SERVED_MAX`), a connection each for the pipes' ends and a held
+# request each, 1 + 128 + 256 + 512. `handles`: its own 7, a held request each,
+# the one being served and a delivery's 8, 7 + 512 + 1 + 8.
+quota = { pipes = 256, attachments = 897, handles = 528 }
+arena = 0x50000
 
 [[process]]
 name = "devfs"
 package = "sawos:drivers/svc-devfs"
-quota = { pipes = 33, attachments = 83 }
+# 128 open descriptions and 40 held requests, which nothing there waits for
+# more than a few of. `pipes`: 1 + 128. `attachments`: its own 5, the mount it
+# hosts, a description each and a held request each, 5 + 1 + 128 + 40.
+quota = { pipes = 129, attachments = 174 }
+arena = 0x18000
 on-exit = "shutdown"
 
 [[process]]
@@ -110,8 +156,12 @@ name = "ttyd"
 package = "sawos:drivers/svc-tty"
 on-exit = "shutdown"
 clients = { uart = "console.uart", proc = "procd.proc" }
-quota = { pipes = 65, attachments = 104 }
-arena = 0xC000
+# 128 open descriptions and 256 held requests. `pipes`: 1 + 128.
+# `attachments`: its own 3, a description each and a held request each,
+# 3 + 128 + 256. `handles`: its own 16, a held request each, the one being
+# served and a delivery's 8, 16 + 256 + 1 + 8.
+quota = { pipes = 129, attachments = 387, handles = 281 }
+arena = 0x30000
 
 [[mount]]
 host = "namespaced"
