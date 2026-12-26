@@ -1,0 +1,149 @@
+// A path that a client changes between the host's reading and the mounted
+// server's names what a mount below the server's tree covers, which the host
+// would have sent elsewhere. The server opens by its own reading, and refuses
+// it: `EXDEV`, whichever path op, whichever of two paths, and for a request
+// the host held until its mount was made. A name an honest client asks for is
+// served as before.
+
+import nscore.{Link, NsCore, Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{check, serve, test_core}
+import nscore.notree.{NoTree}
+import nscore.testfs.{TestFs}
+import nsproto.{NsErr, Request}
+
+/// A mounted server with `/tmp` and `/dev/pts` mounted over its tree, and a
+/// tree that holds a file at each of them and at `/etc/a`.
+struct Image: NoCopy {
+    net: Net,
+    core: NsCore,
+    fs: TestFs,
+}
+
+extension Image {
+    static func new() -> Image {
+        var core = test_core(false)
+        try! core.learn_cover("/tmp")
+        try! core.learn_cover("/dev/pts")
+        var fs = TestFs.new()
+        fs.add_dir("/etc")
+        fs.add_file("/etc/a", "x")
+        fs.add_dir("/tmp")
+        fs.add_file("/tmp/secret", "x")
+        fs.add_dir("/dev")
+        fs.add_dir("/dev/pts")
+        Image(net: Net.new(), core: move core, fs: move fs)
+    }
+
+    /// The status of `req` once the client has changed its paths to `now` and
+    /// `now2` (`now2` is empty for an op of one path) after the first reading.
+    /// What the first reading saw is an honest name of the same length.
+    func call(&var self, req: &Request, now: String, now2: String) -> NsErr {
+        var second = Lent.absent()
+        if now2.len() > 0 { second = Lent.text(honest(now2.len())) }
+        let e = self.net.call_forwarded(0, &req, 9, Lent.text(honest(now.len())), second)
+        self.net.rewrite(e, 0, now)
+        if now2.len() > 0 { self.net.rewrite(e, 1, now2) }
+        serve(&var self.net, 0, &var self.core, &var self.fs)
+        self.net.status(e)
+    }
+
+    func one(&var self, req: &Request, now: String) -> NsErr {
+        self.call(&req, now, "")
+    }
+}
+
+/// A path of `n` bytes that no covered name begins.
+func honest(n: Int) -> String {
+    var b = StringBuilder()
+    try! b.append("/")
+    for _ in 1..n { try! b.append("e") }
+    b.build()
+}
+
+func one_path_ops() {
+    var s = Image.new()
+    check(s.one(&Request.open(0, 0), "/tmp/secret") == NsErr.EXDEV, "an open of a covered name")
+    check(s.one(&Request.stat(0), "/tmp/secret") == NsErr.EXDEV, "a stat of one")
+    check(s.one(&Request.stat(0), "/tmp") == NsErr.EXDEV, "a stat of the point itself")
+    check(s.one(&Request.stat(0), "/dev/pts/0") == NsErr.EXDEV, "a name below a deeper point")
+    check(s.one(&Request.unlink(0), "/tmp/secret") == NsErr.EXDEV, "an unlink of one")
+    check(s.one(&Request.mkdir(0), "/tmp/new") == NsErr.EXDEV, "a mkdir below one")
+    check(s.fs.path_ops == 0, "none reached the tree")
+    check(s.net.violations == 0, "no area op outside what was lent")
+}
+
+func two_path_ops() {
+    var s = Image.new()
+    check(s.call(&Request.rename(), "/tmp/secret", "/etc/b") == NsErr.EXDEV,
+          "a rename from a covered name")
+    check(s.call(&Request.rename(), "/etc/a", "/tmp/b") == NsErr.EXDEV,
+          "a rename to one")
+    check(s.call(&Request.link(), "/tmp/secret", "/etc/b") == NsErr.EXDEV,
+          "a link from one")
+    check(s.call(&Request.link(), "/etc/a", "/dev/pts/b") == NsErr.EXDEV,
+          "a link to one")
+    check(s.fs.path_ops == 0, "none reached the tree")
+}
+
+func honest_names() {
+    var s = Image.new()
+    check(s.one(&Request.stat(0), "/etc/a") == NsErr.Ok, "a name nothing covers is served")
+    check(s.one(&Request.stat(0), "/tmpfile") == NsErr.ENOENT,
+          "so is one that only begins as a covered name does")
+    check(s.one(&Request.stat(0), "/dev/ptsx") == NsErr.ENOENT, "and another")
+    check(s.one(&Request.stat(0), "/dev") == NsErr.Ok, "the directory above a point")
+    check(s.fs.path_ops == 4, "all of them reached the tree")
+}
+
+/// A request the host held for a mount not made yet is read by the host
+/// before it is held; the mounted server reads it after.
+func held_for_a_mount() {
+    var none = NoTree.new()
+    var net = Net.new()
+    var host = test_core(false)
+    var far = test_core(false)
+    var fs = TestFs.new()
+    fs.add_dir("/deep")
+    fs.add_file("/deep/x", "x")
+    fs.add_file("/yyyyyy", "x")
+    try! far.learn_cover("/deep")
+    let tmp = try! host.declare("/tmp")
+    let held = net.call(0, Source.Ns, &Request.stat(0), 9, Lent.text("/tmp/yyyyyy"), Lent.absent())
+    let honest = net.call(0, Source.Ns, &Request.stat(0), 9, Lent.text("/tmp/yyyyyy"), Lent.absent())
+    serve(&var net, 0, &var host, &var none)
+    check(not net.answered(held), "the request is held")
+    net.rewrite(held, 0, "/tmp/deep/x")
+    net.call_mount(0, Source.Mount(tmp), 40, Link(id: 1))
+    serve(&var net, 0, &var host, &var none)
+    serve(&var net, 1, &var far, &var fs)
+    check(net.status(held) == NsErr.EXDEV, "the changed path is refused where it lands")
+    check(net.status(honest) == NsErr.Ok, "the unchanged one is served")
+    check(fs.path_ops == 1, "only that one reached the tree")
+}
+
+/// A name this server's own mount holds is covered for it too, and goes on
+/// to that mount's server as before.
+func through_its_own_mount() {
+    var none = NoTree.new()
+    var net = Net.new()
+    var host = test_core(false)
+    var far = test_core(false)
+    var fs = TestFs.new()
+    fs.add_file("/x", "x")
+    let m = try! host.declare("/m")
+    try! host.learn_cover("/m")
+    net.call_mount(0, Source.Mount(m), 40, Link(id: 1))
+    let e = net.call_forwarded(0, &Request.stat(0), 9, Lent.text("/m/x"), Lent.absent())
+    serve(&var net, 0, &var host, &var none)
+    serve(&var net, 1, &var far, &var fs)
+    check(net.status(e) == NsErr.Ok && fs.path_ops == 1, "a name under its own mount is that server's")
+}
+
+func main() {
+    one_path_ops()
+    two_path_ops()
+    honest_names()
+    held_for_a_mount()
+    through_its_own_mount()
+}

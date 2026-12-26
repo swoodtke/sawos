@@ -5,6 +5,7 @@
 // the working directory, and what a failed call leaves behind.
 
 import nscore.areas.{Source}
+import nscore.{Link}
 import nscore.fake.{Lent, Net}
 import nscore.descs.{O_APPEND}
 import nscore.harness.{open_at as server_open, serve, test_core}
@@ -67,6 +68,11 @@ func is_named(entry: &DirEntry, text: String) -> Bool {
 unsafe static var NET_AT: UInt = 0
 unsafe static var CORE_AT: UInt = 0
 unsafe static var FS_AT: UInt = 0
+/// A second server, mounted through the first: its core and tree, or 0.
+unsafe static var FAR_AT: UInt = 0
+unsafe static var FAR_FS_AT: UInt = 0
+/// Whether a connection's descriptor is the second server's.
+unsafe static var SLOT_FAR: [Bool; 128] = [false; 128]
 
 /// The description slot of each connection the core adopted.
 unsafe static var SLOT_OF: [Int; 128] = [-1; 128]
@@ -169,7 +175,14 @@ func fake_close(conn: Int) unsafe sync {
     let net = NET_AT as UnsafePointer<Net>
     let core = CORE_AT as UnsafePointer<NsCore>
     let fs = FS_AT as UnsafePointer<TestFs>
-    core[0].desc_closed(&var net[0], &var fs[0], SLOT_OF[conn])
+    if SLOT_FAR[conn] {
+        let far = FAR_AT as UnsafePointer<NsCore>
+        let far_fs = FAR_FS_AT as UnsafePointer<TestFs>
+        far[0].desc_closed(&var net[0], &var far_fs[0], SLOT_OF[conn])
+        SLOT_FAR[conn] = false
+    } else {
+        core[0].desc_closed(&var net[0], &var fs[0], SLOT_OF[conn])
+    }
     SLOT_OF[conn] = -1
 }
 
@@ -240,14 +253,29 @@ func fake_call(conn: Int, call: UInt) unsafe sync -> Int {
                             conn: conn, flags: req.flags, b: req.b)
     }
     var source = Source.Ns
+    var server = 0
+    let far = FAR_AT as UnsafePointer<NsCore>
+    let far_fs = FAR_FS_AT as UnsafePointer<TestFs>
     if conn != NAMESPACE {
         source = Source.Desc(SLOT_OF[conn])
+        if SLOT_FAR[conn] { server = 1 }
     }
-    let e = net[0].call(0, source, &req, 1, lent[0], lent[1])
-    guard let inc = net[0].take(0) else {
+    let forwards = net[0].forwards
+    let e = net[0].call(server, source, &req, 1, lent[0], lent[1])
+    guard let inc = net[0].take(server) else {
         panic("the request did not arrive")
     }
-    core[0].request(&var net[0], &var fs[0], &inc)
+    if server == 1 {
+        far[0].request(&var net[0], &var far_fs[0], &inc)
+    } else {
+        core[0].request(&var net[0], &var fs[0], &inc)
+        if FAR_AT != 0 {
+            while let sent = net[0].take(1) {
+                far[0].request(&var net[0], &var far_fs[0], &sent)
+            }
+        }
+    }
+    let by_far = server == 1 || net[0].forwards != forwards
     if not net[0].answered(e) {
         panic("the request was held")
     }
@@ -289,7 +317,12 @@ func fake_call(conn: Int, call: UInt) unsafe sync -> Int {
         return CALL_FAILED
     }
     if c[0].adopt >= 0 && net[0].status(e) == NsErr.Ok && net[0].carried(e) >= 0 {
-        SLOT_OF[c[0].adopt] = core[0].descs.slot_of(Conn(id: net[0].carried(e)))
+        SLOT_FAR[c[0].adopt] = by_far
+        if by_far {
+            SLOT_OF[c[0].adopt] = far[0].descs.slot_of(Conn(id: net[0].carried(e)))
+        } else {
+            SLOT_OF[c[0].adopt] = core[0].descs.slot_of(Conn(id: net[0].carried(e)))
+        }
     }
     net[0].release(e)
     if number == INJECT_AT {
@@ -489,6 +522,8 @@ func rig(net: &var Net, core: &var NsCore, fs: &var TestFs) unsafe {
     NET_AT = ((&var net) as UnsafePointer<Net>) as UInt
     CORE_AT = ((&var core) as UnsafePointer<NsCore>) as UInt
     FS_AT = ((&var fs) as UnsafePointer<TestFs>) as UInt
+    FAR_AT = 0
+    FAR_FS_AT = 0
     reset()
     SEEN_N = 0
     FAIL_AT = -1
@@ -513,7 +548,23 @@ func rig(net: &var Net, core: &var NsCore, fs: &var TestFs) unsafe {
     var i = 0
     while i < 128 {
         SLOT_OF[i] = -1
+        SLOT_FAR[i] = false
         i = i + 1
+    }
+}
+
+/// Mounts a second server at `point`, through the core of `rig`: requests for
+/// names below it are sent on to `far` and served by `far_fs`.
+func rig_far(point: String, far: &var NsCore, far_fs: &var TestFs) unsafe {
+    let net = NET_AT as UnsafePointer<Net>
+    let core = CORE_AT as UnsafePointer<NsCore>
+    let fs = FS_AT as UnsafePointer<TestFs>
+    FAR_AT = ((&var far) as UnsafePointer<NsCore>) as UInt
+    FAR_FS_AT = ((&var far_fs) as UnsafePointer<TestFs>) as UInt
+    let at = try! core[0].declare(point)
+    net[0].call_mount(0, Source.Mount(at), 40, Link(id: 1))
+    while let inc = net[0].take(0) {
+        core[0].request(&var net[0], &var fs[0], &inc)
     }
 }
 
@@ -1460,8 +1511,14 @@ func lookups() unsafe {
     let _ = fs.add_dir("/d")
     let _ = fs.add_file("/d/x", "xx")
     let _ = fs.add_dir("/d/m")
-    let _ = fs.add_file("/d/m/y", "yy")
-    let _ = try! core.learn_cover("/d/m")
+    let _ = fs.add_dir("/d/c")
+    // `/d/m` is mounted over by a second server, which holds `y`; `/d/c` is
+    // covered by a mount this server is not told the server of.
+    var far = test_core(false)
+    var far_fs = TestFs.new()
+    let _ = far_fs.add_file("/y", "yy")
+    rig_far("/d/m", &var far, &var far_fs)
+    let _ = try! core.learn_cover("/d/c")
     var dirf = flags(Access.ReadOnly)
     dirf.directory = true
     let dir = try! open_at(Dir.Cwd, cstr(0, "/d"), dirf, Mode(bits: 0))
@@ -1498,6 +1555,15 @@ func lookups() unsafe {
           "a covered name's EXDEV is retried as an Open")
     check(SEEN[before4 + 1].conn == NAMESPACE, "through the namespace")
     check(fd_entry(m).path_len == 4, "the directory it opens is /d/m")
+
+    // A name covered and not mounted by this server stays held by it: the
+    // retry is its own Open, which it refuses as the host would not have sent
+    // it.
+    let before5 = SEEN_N
+    check(fails(open_at(Dir.Fd(Fd(number: dir)), cstr(0, "c"), d2, Mode(bits: 0)), Errno.EXDEV),
+          "a covered name that is not mounted here is refused")
+    check(SEEN_N == before5 + 2 && SEEN[before5].op == NsOp.Lookup && SEEN[before5 + 1].op == NsOp.Open,
+          "after the Lookup's EXDEV and the retry")
 
     // The directory descriptor is held to be one.
     check(fails(open_at(Dir.Fd(Fd(number: x)), cstr(0, "y"), ro, Mode(bits: 0)), Errno.ENOTDIR),
