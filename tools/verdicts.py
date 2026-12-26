@@ -1,0 +1,471 @@
+"""The verdicts of cases that passed, kept from one gate to the next.
+
+A case that boots is judged by what its image prints. When everything that has
+a part in that is what it was when the case passed, the case has the verdict it
+had and is not booted. What has a part is the case's key (`Store.key`), a
+digest of these, each by its bytes:
+
+* `files`: each file the emulator is given or the run reads beside it (the
+  image, the network peer);
+* `row`: the case as the run holds it, with each value that differs by profile
+  worked out, and what the judge reads of the build (`found`);
+* `profile`: the profile's table, which holds the emulator's arguments, and the
+  words the case's texts are written in;
+* `code`: the runner's files that boot and judge, whole, and Python;
+* `tools`: the emulator, every library it loads that is not the system's, the
+  directories it finds its firmware in, its configuration file, and the
+  system's build and the processor's model, which stand for the rest;
+* `run`: what the environment has a run do in another way.
+
+The emulator is started with an environment of its own (`EMULATOR_ENV`), so
+nothing else of the caller's reaches it.
+
+What is not in the key cannot be: how loaded the host is, how the emulator's
+threads take turns, the random words the host gives a guest, and an input
+nobody thought of. Against those stand the runs that boot everything (`WHOLE`),
+the turn (`TURNS`), by which some kept cases are booted in every run, and the
+list of the unsteady, each case that failed with a key it had passed with.
+
+The modes, which `SOS_VERDICTS` names:
+
+* `gate` boots no case the store has a verdict for, and keeps what passes;
+* `whole` boots every case and keeps what passes;
+* `off`, or none named: every case is booted and nothing is read or kept.
+
+A run publishes what passed when it has come to its end and its tools are what
+they were at its start (`Store.finish`, which the runner calls only then). One
+that is killed publishes nothing. A failure is never kept, and one with a key
+that had passed takes the verdict back at once.
+"""
+
+import hashlib
+import json
+import os
+import platform
+import re
+import subprocess
+import sys
+import threading
+import time
+import uuid
+
+import casekinds
+
+FORMAT = 1
+MODE_ENV = "SOS_VERDICTS"
+DIR_ENV = "SOS_VERDICTS_DIR"
+DIR = os.path.join("~", ".cache", "sawos-verdicts")
+MODES = ("gate", "whole", "off")
+
+# A suite whose last run that booted everything is older than this boots
+# everything, whatever its mode: the run at night has not come.
+WHOLE_S = 48 * 3600
+# One kept case in this many is booted all the same, others in each run, so
+# that every one has been after this many runs.
+TURNS = 40
+# The runs in a row an unsteady case must pass before a verdict of it is taken
+# again.
+STEADY = 10
+# A verdict nothing has asked for in this long is dropped.
+UNUSED_S = 30 * 24 * 3600
+
+# The whole environment of an emulator and of a network peer.
+EMULATOR_ENV = {"PATH": "/usr/bin:/bin", "HOME": "/var/empty", "LANG": "C"}
+
+PASSED, RED = "passed", "red"
+
+
+class VerdictError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------------------
+# Digests
+# ---------------------------------------------------------------------------
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True)
+                          .encode()).hexdigest()
+
+
+def file_digest(path):
+    found = hashlib.sha256()
+    with open(path, "rb") as f:
+        while block := f.read(1 << 20):
+            found.update(block)
+    return found.hexdigest()
+
+
+def plain(value, arch, root):
+    """`value` of a case or a profile's table as JSON has it: each value that
+    differs by profile is the profile's, and a path below `root` is written
+    from there, so that two checkouts have one. A value of a kind that is not
+    known here is refused: it could hold what no digest would show."""
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        return value.replace(root + os.sep, "<tree>/")
+    if isinstance(value, (list, tuple)):
+        return [plain(v, arch, root) for v in value]
+    if isinstance(value, (set, frozenset)):
+        return sorted(plain(v, arch, root) for v in value)
+    if isinstance(value, dict):
+        # A key says its type, so that 1 and "1" are two.
+        return [[repr(k), plain(v, arch, root)]
+                for k, v in sorted(value.items(), key=lambda kv: repr(kv[0]))]
+    if isinstance(value, (casekinds.ByProfile, casekinds.TableByProfile,
+                          casekinds.Given)):
+        return ["by profile", plain(value(arch), arch, root)]
+    # A number of the kernel's, which the image holds.
+    if isinstance(value, (casekinds.Fact, casekinds.FactText)):
+        return ["of the kernel", repr(value)]
+    raise VerdictError(f"a case holds a {type(value).__name__}, which the "
+                       "verdicts' key cannot tell from another")
+
+
+# ---------------------------------------------------------------------------
+# The tools
+# ---------------------------------------------------------------------------
+
+def _otool(option, path):
+    ran = subprocess.run(["/usr/bin/otool", option, path],
+                         capture_output=True, text=True)
+    if ran.returncode != 0:
+        raise VerdictError(f"otool cannot read {path}: {ran.stderr.strip()}")
+    return ran.stdout
+
+
+def libraries(program):
+    """The libraries `program` loads that are not the system's, by every one
+    of them in turn. The system's are in a cache of its own, which its build
+    number stands for."""
+    program = os.path.realpath(program)
+    # Each file to read, with the directories `@rpath` stands for in it: its
+    # own, and those of what loads it.
+    found, todo = set(), [(program, ())]
+    while todo:
+        path, above = todo.pop()
+
+        def at(name):
+            return name.replace("@loader_path", os.path.dirname(path)).replace(
+                "@executable_path", os.path.dirname(program))
+        own = re.findall(r"cmd LC_RPATH\n.*\n\s*path (.*) \(offset \d+\)",
+                         _otool("-l", path))
+        places = (*map(at, own), *above)
+        for line in _otool("-L", path).splitlines()[1:]:
+            name = line.split(" (compatibility")[0].strip()
+            if name.startswith(("/usr/lib/", "/System/")):
+                continue
+            if os.path.basename(name) == os.path.basename(path):
+                continue                # a library names itself first
+            tried = ([os.path.join(p, name.removeprefix("@rpath/"))
+                      for p in places] if name.startswith("@rpath/")
+                     else [at(name)])
+            real = next((os.path.realpath(p) for p in tried
+                         if os.path.exists(p)), None)
+            if real is None:
+                raise VerdictError(f"{path} loads {name}, which is not found")
+            if real not in found:
+                found.add(real)
+                todo.append((real, places))
+    return sorted(found)
+
+
+def emulator_files(qemu):
+    """The files that decide what the emulator `qemu` does: itself, its
+    libraries, all it could find in its own data directories and its
+    configuration file, which may not be there."""
+    files = [os.path.realpath(qemu), *libraries(qemu)]
+    ran = subprocess.run([qemu, "-L", "help"], capture_output=True, text=True,
+                         env=EMULATOR_ENV)
+    places = ran.stdout.split("\n")
+    places = [p for p in places if p.strip()]
+    if ran.returncode != 0 or not places:
+        raise VerdictError(f"{qemu} does not say where its firmware is")
+    for place in places:
+        for where, dirs, names in os.walk(os.path.realpath(place),
+                                          followlinks=True):
+            dirs.sort()
+            files += [os.path.join(where, n) for n in sorted(names)]
+    # The two places a build may have it read its configuration from.
+    prefix = os.path.dirname(os.path.dirname(os.path.realpath(qemu)))
+    files += [os.path.join(prefix, "etc", "qemu", "qemu.conf"),
+              os.path.join(prefix, "etc", "qemu.conf")]
+    return files
+
+
+def host_words():
+    """What stands for the system's own part."""
+    def said(*argv):
+        ran = subprocess.run(argv, capture_output=True, text=True)
+        if ran.returncode != 0:
+            raise VerdictError(f"{argv[0]} says nothing: {ran.stderr.strip()}")
+        return ran.stdout.strip()
+    return [platform.system(), said("/usr/bin/sw_vers", "-buildVersion"),
+            said("/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string")]
+
+
+class Tools:
+    """A run's tools: `programs`, each `(name, path, files)`, `files` being
+    those that decide what it does. `known` holds the digest of each program's
+    files as they were when this was made, `seen` that of each file, and `host`
+    what stands for the system."""
+
+    def __init__(self, programs):
+        self.programs = [(name, path, list(files))
+                         for name, path, files in programs]
+        self.seen = self._read()
+        self.host = host_words()
+        self.known = {name: digest([[path, self.seen[path]] for path in files])
+                      for name, _path, files in self.programs}
+
+    def _read(self):
+        return {path: file_digest(path) if os.path.isfile(path) else None
+                for _name, _program, files in self.programs
+                for path in files}
+
+    def changed(self):
+        """The programs whose files are not what they were, each named with
+        the first such file."""
+        now, out = self._read(), []
+        for name, _path, files in self.programs:
+            other = [p for p in files if now[p] != self.seen[p]]
+            if other:
+                out.append(f"{name} ({other[0]})")
+        return out
+
+
+# ---------------------------------------------------------------------------
+# The store
+# ---------------------------------------------------------------------------
+
+def _sealed(body):
+    return json.dumps({**body, "sum": digest(body)}, sort_keys=True,
+                      indent=1) + "\n"
+
+
+def _opened(path, want):
+    """What `_sealed` wrote to `path`, or None when there is no such file.
+    `want` holds what it must say. Anything else is refused, by the file."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            body = json.load(f)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:
+        raise VerdictError(f"{path} cannot be read ({e})")
+    if not isinstance(body, dict):
+        raise VerdictError(f"{path} holds no table")
+    if body.get("format") != FORMAT:
+        raise VerdictError(f"{path} is of format {body.get('format')!r}, not "
+                           f"{FORMAT}")
+    total = body.pop("sum", None)
+    if total != digest(body):
+        raise VerdictError(f"{path} is not what was written: its sum differs")
+    for name, value in want.items():
+        if body.get(name) != value:
+            raise VerdictError(f"{path} is of {name} {body.get(name)!r}, not "
+                               f"{value!r}")
+    return body
+
+
+def _place(path, text):
+    """Write `path` whole or not at all."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    pending = f"{path}.{uuid.uuid4().hex}.new"
+    try:
+        with open(pending, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(pending, path)
+    finally:
+        if os.path.exists(pending):
+            os.remove(pending)
+
+
+class Store:
+    """The verdicts below `base` as one run of the suite `suite` has them, in
+    `mode`. `run` names the run in what it writes and `now` is the time. A run
+    that is not `of_all` the suite's cases does not ask when a run last was."""
+
+    def __init__(self, base, suite, mode, run, of_all=True, now=None):
+        self.base, self.suite, self.run = os.path.expanduser(base), suite, run
+        self.now = time.time() if now is None else now
+        self.mode, self.why = mode, ""
+        self.lock = threading.Lock()
+        self.pending = []       # (path, text) of each verdict to publish
+        self.troubles = []      # what was wrong with the store, by file
+        self.counts = {"kept": 0, "ran": 0, "turn": 0, "new": {}}
+        self.unsteady = []      # the cases that are, by name
+        self.turn = 0
+        if mode == "off":
+            return
+        found = self._read(self._at("turn", suite), {"suite": suite})
+        self.turn = found["turn"] if found else 0
+        if mode == "gate" and of_all:
+            last = self._read(self._at("whole", suite), {"suite": suite})
+            if last is None:
+                self.mode, self.why = "whole", "no run has booted every case"
+            elif not 0 <= self.now - last["at"] <= WHOLE_S:
+                self.mode, self.why = "whole", (
+                    "the last run that booted every case was "
+                    f"{self._date(last['at'])}")
+
+    def _at(self, *parts):
+        return os.path.join(self.base, *parts) + ".json"
+
+    @staticmethod
+    def _date(at):
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(at))
+
+    def _read(self, path, want):
+        """`_opened`, a file that is refused being named in `troubles` and
+        removed: it is as if it had never been."""
+        try:
+            return _opened(path, want)
+        except VerdictError as e:
+            with self.lock:
+                self.troubles.append(str(e))
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            return None
+
+    def _case(self, kind, profile, name):
+        return self._at(kind, profile, name)
+
+    @staticmethod
+    def key(profile, name, parts):
+        return digest([FORMAT, profile, name, parts])
+
+    def _verdict(self, profile, name, parts):
+        key = self.key(profile, name, parts)
+        path = self._at("verdicts", key[:2], key)
+        return path, self._read(path, {
+            "key": key, "profile": profile, "case": name, "parts": parts})
+
+    def kept(self, profile, name, parts):
+        """The verdict the case has and is not booted for, or None when it is
+        to be booted."""
+        if self.mode != "gate":
+            return None
+        path, found = self._verdict(profile, name, parts)
+        if found is None:
+            self._say_new(profile, name, parts)
+            return None
+        if self._read(self._case("unsteady", profile, name),
+                      {"case": name}) is not None:
+            return None
+        if (int(digest([profile, name])[:8], 16) % TURNS
+                == self.turn % TURNS):
+            with self.lock:
+                self.counts["turn"] += 1
+            return None
+        os.utime(path)
+        with self.lock:
+            self.counts["kept"] += 1
+        return {**found, "date": self._date(found["at"])}
+
+    def _say_new(self, profile, name, parts):
+        """Count which parts of the case's key are not what they were when it
+        last passed."""
+        last = self._read(self._case("last", profile, name), {"case": name})
+        new = ("a case that has not passed before" if last is None else
+               ", ".join(sorted(p for p in parts
+                                if last["parts"].get(p) != parts[p]))
+               or "its verdict is gone")
+        with self.lock:
+            self.counts["new"][new] = self.counts["new"].get(new, 0) + 1
+
+    def ran(self, profile, name, parts, ok, verdict=PASSED, detail=()):
+        """Take note of a case that was booted. A pass is published when the
+        run ends. A failure with a key that had passed takes that verdict back
+        and makes the case an unsteady one; the answer is what to say of it."""
+        with self.lock:
+            self.counts["ran"] += 1
+        if self.mode == "off":
+            return ""
+        path, found = self._verdict(profile, name, parts)
+        place = self._case("unsteady", profile, name)
+        shaky = self._read(place, {"case": name})
+        base = {"format": FORMAT, "profile": profile, "case": name}
+        if not ok:
+            if found is None and shaky is None:
+                return ""
+            _place(place, _sealed({**base, "at": self.now, "run": self.run,
+                                   "passes": 0}))
+            with self.lock:
+                self.unsteady.append(f"{name} on {profile}")
+            if found is None:
+                return ""
+            os.remove(path)
+            return (f"passed before with the same image, judge and tools: "
+                    f"{self._date(found['at'])}, {found['run']}")
+        parts = dict(parts)
+        body = {**base, "key": self.key(profile, name, parts), "parts": parts,
+                "verdict": verdict, "detail": list(detail), "at": self.now,
+                "run": self.run}
+        with self.lock:
+            self.pending.append((path, _sealed(body)))
+            self.pending.append((self._case("last", profile, name),
+                                 _sealed({**base, "parts": parts})))
+            if shaky is not None:
+                passes = shaky["passes"] + 1
+                self.unsteady.append(f"{name} on {profile}")
+                self.pending.append((place, _sealed(
+                    {**shaky, "passes": passes}) if passes < STEADY else None))
+        return ""
+
+    def finish(self, complete):
+        """Publish what passed, at the end of a run whose tools are what they
+        were. `complete` says that the run was of the suite's every case, which
+        is what makes a whole one."""
+        if self.mode == "off":
+            return
+        for path, text in self.pending:
+            if text is None:
+                os.remove(path)
+            else:
+                _place(path, text)
+        if complete:
+            base = {"format": FORMAT, "suite": self.suite, "run": self.run}
+            _place(self._at("turn", self.suite),
+                   _sealed({**base, "turn": self.turn + 1}))
+            if self.mode == "whole":
+                _place(self._at("whole", self.suite),
+                       _sealed({**base, "at": self.now}))
+        self._drop_unused()
+
+    def _drop_unused(self):
+        for where, _dirs, names in os.walk(os.path.join(self.base,
+                                                        "verdicts")):
+            for name in names:
+                path = os.path.join(where, name)
+                try:
+                    if self.now - os.stat(path).st_mtime > UNUSED_S:
+                        os.remove(path)
+                except FileNotFoundError:
+                    pass
+
+    def summary(self):
+        """What the run says of its verdicts, a line each."""
+        if self.mode == "off":
+            return []
+        c, out = self.counts, []
+        if self.mode == "whole":
+            out.append(f"verdicts: every case booted, {c['ran']}"
+                       + (f" ({self.why})" if self.why else ""))
+        else:
+            out.append(f"verdicts: {c['kept']} cases passed before and were "
+                       f"not booted, {c['ran']} booted ({c['turn']} of them "
+                       f"kept ones whose turn it was, {self.turn % TURNS + 1} "
+                       f"of {TURNS})")
+            for new, n in sorted(c["new"].items(), key=lambda x: -x[1]):
+                out.append(f"  {n} booted for what is new: {new}")
+        if self.unsteady:
+            out.append("  unsteady, booted in every run until they pass "
+                       f"{STEADY}: " + ", ".join(sorted(self.unsteady)))
+        out += [f"  refused: {t}" for t in self.troubles]
+        return out

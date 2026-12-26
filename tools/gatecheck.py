@@ -14,7 +14,8 @@ import subprocess
 import sys
 
 STATUS = 7
-LOCK = f"#!/bin/sh\necho \"ran: $*\"\nexit {STATUS}\n"
+LOCK = ("#!/bin/sh\necho \"ran: $* (verdicts: ${SOS_VERDICTS:-none})\"\n"
+        f"exit {STATUS}\n")
 TREE = {"README.md": "a tree\n", "spec.md": "a rule\n",
         "docs/formats.md": "a format\n", "hal/b/ABI.md": "a fact\n",
         "kernel/main.saw": "// a comment\nfunc main() {}\n",
@@ -32,7 +33,9 @@ DOCS_LIST = [f"M {name}" for name in sorted(DOCS)]
 def _env(**more):
     who = {f"GIT_{role}_{key}": value for role in ("AUTHOR", "COMMITTER")
            for key, value in (("NAME", "t"), ("EMAIL", "t@t"))}
-    return dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull,
+    # The gate that runs this check has a mode of its own.
+    mine = {k: v for k, v in os.environ.items() if k != "SOS_VERDICTS"}
+    return dict(mine, GIT_CONFIG_GLOBAL=os.devnull,
                 GIT_CONFIG_NOSYSTEM="1", **who, **more)
 
 
@@ -180,7 +183,17 @@ SCENES = {
     "git diff-tree failing": (DOCS, _failing_git("diff-tree"), "whole",
                               "git diff-tree failed (3): broken", []),
     "no git": (DOCS, None, "whole", "git did not run", []),
+    "the run at night": (DOCS, None, "whole", "every case, at night", []),
+    "every verdict doubted":
+        ({"kernel/main.saw": "// another\n"}, None, "whole",
+         "kernel/main.saw is no document", ["M kernel/main.saw"]),
 }
+
+# The scenes with arguments, with an environment of their own, and with
+# another mode of the verdicts than their run's own.
+ARGUMENTS = {"the run at night": ["--night"]}
+ENVIRONMENT = {"every verdict doubted": {"SOS_VERDICTS": "off"}}
+MODES = {"the run at night": "whole", "every verdict doubted": "off"}
 
 # A script with one rule broken: the edit, and the scenes it must then get the
 # wrong run in.
@@ -215,6 +228,16 @@ MUTANTS = (
      ["a document made a link"]),
     ('git("merge-base", "--all", MAIN, "HEAD")', 'git("rev-parse", MAIN)',
      ["documents alone", "documents, and code on main since"]),
+    ("        if night:\n", "        if False:\n", ["the run at night"]),
+)
+
+# A script that makes the right run and gives it the wrong mode.
+WRONG_MODES = (
+    ('"whole" if night else "gate"', '"gate"', "the run at night"),
+    ('"whole" if night else "gate"', '"whole"', "a deleted source file"),
+    ("    if not short:\n", "    if False:\n", "a deleted source file"),
+    ('os.environ.setdefault("SOS_VERDICTS", "whole" if night else "gate")',
+     'os.environ["SOS_VERDICTS"] = "gate"', "every verdict doubted"),
 )
 
 
@@ -239,17 +262,19 @@ def _judge(scratch, name, text):
     path = "" if name == "no git" else os.pathsep.join(
         [os.path.join(tree, "bin"), os.environ["PATH"]])
     # A scene with no repository must not find one above it.
-    done = subprocess.run([sys.executable, script], capture_output=True,
-                          text=True, cwd=scratch, timeout=60,
-                          env=_env(PATH=path,
+    done = subprocess.run([sys.executable, script, *ARGUMENTS.get(name, ())],
+                          capture_output=True, text=True, cwd=scratch,
+                          timeout=60,
+                          env=_env(PATH=path, **ENVIRONMENT.get(name, {}),
                                    GIT_CEILING_DIRECTORIES=scratch))
     first, *rest = done.stdout.split("\n") if done.stdout else [""]
     run = first.removeprefix("gate: the ").split(" ")[0]
     targets = {"short": "sos-docs",
                "whole": "sos-test sos-smoke-esp32s3 sos-smoke-esp32"}[want]
+    mode = "none" if want == "short" else MODES.get(name, "gate")
     good = (run == want and says in first and done.returncode == STATUS
             and rest == [*(f"gate:   {line}" for line in listed),
-                         f"ran: make {targets}", ""])
+                         f"ran: make {targets} (verdicts: {mode})", ""])
     return run, None if good else (
         f"{name}: not the {want} run that says `{says}`, but "
         f"({done.returncode}) {(done.stdout + done.stderr).strip()}")
@@ -288,6 +313,17 @@ def check_red(root, scratch):
         if {run, SCENES[name][2]} != {"short", "whole"}:
             out.append(f"a script with {new!r} for {old!r} did not get the "
                        f"wrong run in the scene `{name}`: {wrong or run}")
+    moded = []
+    for old, new, name in WRONG_MODES:
+        if text.count(old) != 1:
+            out.append(f"tools/gate.py holds {old!r} {text.count(old)} times")
+        else:
+            moded.append((name, text.replace(old, new)))
+    for (name, _text), (run, wrong) in zip(moded, _judge_all(
+            os.path.join(scratch, "modes"), moded)):
+        if run != SCENES[name][2] or wrong is None:
+            out.append("a script that gives the wrong mode was not found out "
+                       f"in the scene `{name}`: {wrong or run}")
     return out
 
 
@@ -347,8 +383,16 @@ def check_tree(root, scratch):
     out = []
     with open(os.path.join(root, ".sawtracker", "tests.json"),
               encoding="utf-8") as f:
-        if json.load(f)["command"] != ["tools/gate.py"]:
-            out.append(".sawtracker/tests.json does not run tools/gate.py")
+        tests = json.load(f)
+    if tests["command"] != ["tools/gate.py"]:
+        out.append(".sawtracker/tests.json does not run tools/gate.py")
+    lock = "tools/suite_lock.sh"
+    for key, want in (("command", ["tools/gate.py", "--night"]),
+                      ("cleanup", [lock, "release-if", "--run"]),
+                      ("idle_check", [lock, "free"])):
+        if tests.get("periodic", {}).get(key) != want:
+            out.append(f".sawtracker/tests.json's run at night has not the "
+                       f"{key} {want}")
     with open(os.path.join(root, "Makefile"), encoding="utf-8") as f:
         makefile = f.read()
     out += [f"the Makefile has no target {target}"

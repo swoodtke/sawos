@@ -365,7 +365,9 @@ tools/             # sos_runner.py (the harness: how a case is built, booted
                    # casekinds.py (the reader of the cases' files, and the
                    # keys and what each takes) + buildstore.py (the run's
                    # build store: what Blade and sawc are run through, each
-                   # distinct build once) + toolchain.py (the sawlang
+                   # distinct build once) + verdicts.py (the verdicts kept
+                   # from one gate to the next) and verdictcheck.py (its
+                   # check) + toolchain.py (the sawlang
                    # resolver) + gate.py (the server's run of a patch: the
                    # short run for documents alone, else the whole suite)
                    # and gatecheck.py (its check) +
@@ -914,6 +916,52 @@ which names every program that reads one). `--mutant gate_choice` holds the
 choice to scenes in repositories it makes (`tools/gatecheck.py`), with a script
 broken in each rule as its red cases.
 
+At night the server runs `main` by itself, when nobody holds the suite lock
+(`periodic` in `.sawtracker/tests.json`, `tools/gate.py --night`), and boots
+every case.
+
+**A case that passed is not booted again.** The whole run of a patch builds
+every image and boots the ones whose verdict is not known. `tools/verdicts.py`
+keeps each verdict in `~/.cache/sawos-verdicts` under a key of all that has a
+part in it: the files the emulator is given, by their bytes; the case's row;
+the profile; the runner's own files that boot and judge, whole, and Python; the
+emulator with every library it loads and all its firmware; the build of the
+system and the processor's model. The row of such a case says `(passed before:
+DATE, RUN)`, a mutant's that it was red, and the last line of the run how many
+there were. A run also says how many cases it booted for which part that was
+new.
+- Only a pass is kept, and a mutant red for its stated reason, and only by a
+  run that came to its end with its tools as they were at its start. A tool
+  that changed fails the run by name, whether or not verdicts are kept.
+- `SOS_VERDICTS` says what a run does: `gate` (a patch's, which `tools/gate.py`
+  sets), `whole` (the run at night, which boots every case and keeps what
+  passes) or `off`, which is every other run's: it boots every case and
+  neither reads nor keeps a verdict. `SOS_VERDICTS=off tools/gate.py` is a
+  whole run for one who doubts a verdict. A run narrowed with `--case`,
+  `--test` or `--arch` is `off` too, unless `SOS_VERDICTS_DIR` names a store
+  for it.
+- No key can hold the host's load, the order the emulator's threads take turns
+  in, the random words a guest is given or an input nobody thought of. Against
+  those stand three things. A gate that finds the last run that booted every
+  case more than two days old boots every one. In each gate some of the kept
+  cases are booted all the same, others each time (`TURNS`), so that every one
+  has its turn. And a case that fails with a key it had passed with is reported
+  as that, loses its verdict and is booted in every run until it has passed
+  `STEADY` of them.
+- A file of the store that is cut short, changed, of another version or another
+  case's is named in the summary and removed, and its case is booted.
+
+What a case's boots or its judge read belongs in the key (`_verdict_parts`): a
+new file, a variable of the environment, another module of the runner's
+(`VERDICT_CODE`), and so does what the case reader keeps out of the row
+(`timeout-red`, which the judge reads from a list of its own). The emulator and
+the network peer are started with `EMULATOR_ENV` and nothing of the caller's
+environment. Both runs that boot cases (the gate's and the boards') ask
+`_passed_before` and note the result with `_note_verdict`. `_check_verdicts`
+(`tools/verdictcheck.py`, `--mutant verdicts`) holds the store, the key and
+those functions to their rules, and reads the two runs' text for their calls
+of them, with a store, a key or a caller that breaks each as its red cases.
+
 `sawtracker patch log PATCH` prints the run's transcript; the header's
 `sawlang:` line names the resolution step that answered, and a run at the pin
 reads `fetch`.
@@ -1046,9 +1094,9 @@ file the ROM reads from flash 0x1000 (its first byte is the esptool header's
 Each suite times itself with `time.monotonic()` and asserts nothing from it.
 A `time: ...` line prints as each phase ends; a case is timed in the worker
 that runs it, its boot (the emulator) apart from its build (the link and the
-checks), and tagged with its kind (booted, net, alone, link-only, refusal,
-check, board-only). After the totals the runner prints a short summary (phase
-walls, per-kind sums, the slowest cases, the case phase's parallel
+checks), and tagged with its kind (booted, net, alone, kept, link-only,
+refusal, check, board-only). After the totals the runner prints a short summary
+(phase walls, per-kind sums, the slowest cases, the case phase's parallel
 efficiency) and writes every phase and case to `.build/timing/SUITE.json`
 (`sos-test`, `smoke-esp32s3`, `smoke-esp32`). `tools/suite_lock.sh` prints
 how long it waited for the lock and gives it to the run as
@@ -1082,9 +1130,9 @@ order, so a parallel transcript reads the same as a serial one.
 The ESP32-S3 smoke runs the same way: its package builds, kernel compiles and
 cases (link, boot, judge) go `-j N` at a time, each case on files named by the
 case, and `-j 1` is its serial run. The cases built at the 160 and 240 MHz
-clock keys or at a console key other than `rom` (`_s3_runs_alone`) each run
-alone, with no other case linking or booting, since a boot that shares its
-cores misses the run's deadline.
+clock keys or at a console key other than `rom` (`_s3_runs_alone`) are built
+beside the others and each booted alone, with no other case linking or booting,
+since a boot that shares its cores misses the run's deadline (`_Place`).
 `-j 1` is the serial harness, kept reachable for exactly that comparison.
 
 **No case asserts a value that depends on host time (user ruling).** The
@@ -1163,8 +1211,15 @@ command and releases it, unless its `owner` is by then another's. It clears the
 lock only when no process has the pid its `owner` file names; an owner it may
 not signal, as a sandboxed shell may not the server's, is alive. A lock with no
 `owner` is waited on, and a person clears it once it is verified dead.
+`tools/suite_lock.sh free` answers whether nobody holds it, which the server
+asks before its run at night, and `release-if --run` gives back the lock of a
+server's run that was KILLed, once its processes are gone, and no other's. The
+run's name and its owner's pid are in a file beside the lock's directory, which
+holds `owner` alone: every copy of the script on the machine, older ones too,
+clears a dead owner's lock by removing that file and then the directory.
 `_check_suite_lock` holds these rules on a lock of its own (`--lock DIR`), with
-a script broken in each of two ways as its red cases (`--mutant suite_lock`).
+a script broken in each of several ways as its red cases (`--mutant
+suite_lock`).
 The server's run goes through it, the short one too (`tools/gate.py`), so a
 local run and the server's queue on one lock.
 

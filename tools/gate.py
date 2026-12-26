@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """The server's run of a patch, which `.sawtracker/tests.json` names: the tests
 that read documents (`make sos-docs`) when the patch changes documents alone,
-and the whole suite for anything else.
+and the whole suite for anything else. With `--night` it is the run the server
+makes of `main` by itself (`periodic` there).
 
 What the patch changes is what differs between HEAD and the commit it left
 `main` at. The server commits to the `main` of its own clone and runs a patch
@@ -10,6 +11,11 @@ patch's own base. The tracker's commits, which `main` gains all the while, are
 on `main`'s side of it and never among the files. A `main` that lags only adds
 files to the difference. Whatever cannot be read, and a tree that differs from
 its commit, gets the whole suite.
+
+The whole suite of a patch boots no case that passed before with the same
+image, judge and tools, and the run at night boots every one
+(`tools/verdicts.py`). `SOS_VERDICTS=off` in the environment boots every case
+of a patch too.
 
 The first lines printed say which run it is, why, and which files differ. Both
 runs take the suite lock, since both load the machine's cores.
@@ -94,10 +100,15 @@ def choose(files):
 
 
 def main():
-    files = []
+    files, night = [], sys.argv[1:] == ["--night"]
+    if sys.argv[1:] and not night:
+        sys.exit("usage: tools/gate.py [--night]")
     try:
-        files = changes()
-        short, why = choose(files)
+        if night:
+            short, why = False, "every case, at night"
+        else:
+            files = changes()
+            short, why = choose(files)
     except (Unknown, ValueError) as e:
         short, why = False, f"cannot tell what differs from main: {e}"
     print(f"gate: the {'short' if short else 'whole'} run: {why}")
@@ -107,6 +118,8 @@ def main():
     # The lock's script takes this process's place, so that a signal to the
     # run reaches it and the run's status is its own.
     sys.stdout.flush()
+    if not short:
+        os.environ.setdefault("SOS_VERDICTS", "whole" if night else "gate")
     os.chdir(ROOT)
     os.execv(command[0], command)
 

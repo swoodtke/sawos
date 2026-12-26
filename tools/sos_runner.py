@@ -119,6 +119,7 @@ import libctest
 import posixsuite
 import radiolink
 import toolchain
+import verdicts
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 KERNEL_DIR = os.path.join(REPO_ROOT, "kernel")
@@ -487,6 +488,31 @@ class _SharedOrAlone:
             with self._cond:
                 self._alone = False
                 self._cond.notify_all()
+
+
+class _Place:
+    """A case's place at a `_SharedOrAlone` gate: beside the others from the
+    start, and from `boot` on by itself when it is to run `alone`."""
+
+    def __init__(self, gate, alone):
+        self._gate, self._alone = gate, alone
+
+    def __enter__(self):
+        self._held = self._gate.shared()
+        self._held.__enter__()
+        return self
+
+    def boot(self):
+        if self._alone:
+            began = time.monotonic()
+            self._held.__exit__(None, None, None)
+            self._held = self._gate.alone()
+            self._held.__enter__()
+            _TIMING_LOCAL.rec["gate_s"] = time.monotonic() - began
+
+    def __exit__(self, *exc):
+        self._held.__exit__(None, None, None)
+        return False
 
 
 # A case's `limits` when it asks for its board's defaults: the `[limits.default]`
@@ -2440,7 +2466,8 @@ class _CaseTimer:
         ended = time.monotonic()
         _TIMING_LOCAL.rec = None
         rec = self.rec
-        total = ended - self.began
+        # Less the wait for the board, when the case was to have it alone.
+        total = ended - self.began - rec.pop("gate_s", 0.0)
         rec["total_s"] = total
         rec["build_s"] = max(0.0, total - rec["boot_s"])
         rec["start_s"] = self.began - _T0
@@ -2815,7 +2842,7 @@ def _print_timing_summary_raw(suite, jobs, narrowed):
     if _CASE_TIMES:
         print(f"  {'kind':<11}{'n':>4}  {'build sum':>9}  {'boot sum':>9}  "
               f"{'busy wall':>9}")
-        for kind in ("booted", "net", "alone", "link-only", "refusal",
+        for kind in ("booted", "net", "alone", "kept", "link-only", "refusal",
                      "check", "board-only"):
             recs = [r for r in _CASE_TIMES if r["kind"] == kind]
             if not recs:
@@ -2830,7 +2857,7 @@ def _print_timing_summary_raw(suite, jobs, narrowed):
                 continue
             recs = [r for r in _CASE_TIMES if r["profile"] == p["group"]]
             total = sum(r["total_s"] for r in recs)
-            alone = sum(r["total_s"] for r in recs if r["kind"] == "alone")
+            alone = sum(r["boot_s"] for r in recs if r["kind"] == "alone")
             if p["seconds"] <= 0 or not recs:
                 continue
             eff = total / (p["seconds"] * max(jobs, 1))
@@ -7622,7 +7649,12 @@ def _check_suite_lock(script=SUITE_LOCK):
     it ends; a lock whose owner is no process is cleared; one whose owner is
     alive and may not be signalled (pid 1, for any user but root) is waited on
     and left as it is; and a lock whose owner changed while the command ran is
-    not released. `script` is the script, or a copy with one rule broken."""
+    not released. `free` says whether the lock is held, and `release-if --run`
+    gives back the lock of the run it is given, and no other, once its
+    processes are gone. The run's name is beside the lock and never in it, so
+    that the lock of one that was KILLed holds its `owner` alone, as every
+    copy of the script expects. `script` is the script, or a copy with one
+    rule broken."""
     gone = subprocess.Popen(["true"])
     gone.wait()
     with tempfile.TemporaryDirectory() as scratch:
@@ -7641,9 +7673,14 @@ def _check_suite_lock(script=SUITE_LOCK):
             with open(owner, "w") as f:
                 f.write(f"{pid}\n")
 
+        # The server names its run in the environment, this check's too when
+        # the gate runs it, and a script here is told of a run by `ask` alone.
+        plain = {k: v for k, v in os.environ.items()
+                 if not k.startswith("SAWTRACKER_")}
+
         def run(command):
             return subprocess.run(["/bin/bash", script, "--lock", lock,
-                                   "/bin/sh", "-c", command],
+                                   "/bin/sh", "-c", command], env=plain,
                                   capture_output=True, text=True, timeout=60)
 
         ran = run(f"cat '{owner}'")
@@ -7659,7 +7696,7 @@ def _check_suite_lock(script=SUITE_LOCK):
                             f"not cleared: {ran.stdout}{ran.stderr}")
         take(1)
         waiter = subprocess.Popen(["/bin/bash", script, "--lock", lock,
-                                   "/bin/sh", "-c", "echo ran"],
+                                   "/bin/sh", "-c", "echo ran"], env=plain,
                                   stdout=subprocess.DEVNULL,
                                   stderr=subprocess.PIPE, text=True)
         try:
@@ -7678,17 +7715,99 @@ def _check_suite_lock(script=SUITE_LOCK):
         if held_by() != "1":
             raise ToolError("suite lock: a command released a lock whose "
                             "owner was no longer its script")
+        shutil.rmtree(lock)
+
+        def ask(*words, run=None, group=None):
+            env = {**plain, "SUITE_LOCK_TRIES": "1"}
+            env.update({} if run is None else {"SAWTRACKER_RUN": run})
+            env.update({} if group is None
+                       else {"SAWTRACKER_KILLED_PGID": str(group)})
+            return subprocess.run(["/bin/bash", script, "--lock", lock,
+                                   *words], capture_output=True, text=True,
+                                  timeout=60, env=env)
+        if ask("free").returncode != 0:
+            raise ToolError("suite lock: `free` does not say that nobody "
+                            "holds the lock")
+        beside = f"{lock}.run"
+        ask("true")
+        if os.path.exists(beside):
+            raise ToolError("suite lock: a run the server did not make is "
+                            "named beside its lock")
+        # The command KILLs the script, as the server does a run of its own.
+        ran = ask("/bin/sh", "-c", f"cat '{owner}' '{beside}'; kill -9 $PPID",
+                  run="r1")
+        said = ran.stdout.split("\n")
+        if len(said) != 3 or said[1] != f"{said[0]} r1":
+            raise ToolError("suite lock: a server's run and its owner are not "
+                            "named beside the lock it holds: "
+                            f"{ran.stdout}{ran.stderr}")
+        if held_by() != said[0] or os.listdir(lock) != ["owner"]:
+            raise ToolError("suite lock: the lock of a run that was KILLed "
+                            "holds more than its owner")
+        if ask("true").returncode != 0 or os.path.exists(lock):
+            raise ToolError("suite lock: the lock of a run that was KILLed "
+                            "was not cleared")
+        # A process that lives, the first of a group of its own.
+        lives = subprocess.Popen(["sleep", "60"], start_new_session=True)
+        atexit.register(lives.kill)
+        for pid, names, asked, group, kept in (
+                (gone.pid, f"{gone.pid} r1", "r2", gone.pid,
+                 "it is not run r2's"),
+                (gone.pid, None, "r1", gone.pid, "nothing names the run"),
+                (gone.pid, f"{lives.pid} r1", "r1", gone.pid,
+                 "nothing names the run"),
+                (gone.pid, f"{gone.pid} r1", None, gone.pid, "names no run"),
+                (gone.pid, f"{gone.pid} r1", "r1", None,
+                 "names no process group"),
+                (lives.pid, f"{lives.pid} r1", "r1", gone.pid,
+                 "is still there"),
+                (gone.pid, f"{gone.pid} r1", "r1", lives.pid,
+                 "is still there"),
+                (gone.pid, f"{gone.pid} r1", "r1", gone.pid, None)):
+            take(pid)
+            if os.path.exists(beside):
+                os.remove(beside)
+            if names is not None:
+                with open(beside, "w") as f:
+                    f.write(f"{names}\n")
+            if ask("free").returncode != 1:
+                raise ToolError("suite lock: `free` says a held lock is free")
+            ran = ask("release-if", "--run", run=asked, group=group)
+            if kept is None:
+                if ran.returncode != 0 or os.path.exists(lock):
+                    raise ToolError("suite lock: the lock of a run that was "
+                                    f"KILLed was not given back: {ran.stderr}")
+                continue
+            if ran.returncode != 1 or kept not in ran.stderr or \
+                    held_by() != str(pid):
+                raise ToolError("suite lock: `release-if` did not keep a lock "
+                                f"for {kept!r}: {ran.stdout}{ran.stderr}")
+            shutil.rmtree(lock)
+        lives.kill()
+        lives.wait()
 
 
 def _check_suite_lock_red():
     """The check's red cases: a script that takes every owner it may not
-    signal for dead, and one that releases a lock that is not its own, must
-    each fail `_check_suite_lock` by the rule it breaks."""
+    signal for dead, one that releases a lock that is not its own, one that
+    names a run in the lock, one that gives back another run's, one that takes
+    an earlier run's name for its owner's and one that gives back a run's that
+    lives, must each fail `_check_suite_lock` by the rule it breaks."""
     with open(SUITE_LOCK) as f:
         text = f.read()
     for old, new, want in (
-            ('kill -0 "$owner" 2>&1 | grep -q "No such process"',
-             '! kill -0 "$owner" 2>/dev/null', "was not waited on"),
+            ('kill -0 "$1" 2>&1 | grep -q "No such process"',
+             '! kill -0 "$1" 2>/dev/null', "was not waited on"),
+            ('echo "$$ $SAWTRACKER_RUN" > "$LOCK.run"\n',
+             'echo "$$ $SAWTRACKER_RUN" | tee "$LOCK.run" > "$LOCK/run"\n',
+             "holds more than its owner"),
+            ('    [ "$run" = "$SAWTRACKER_RUN" ] ||\n'
+             '        keep "it is not run $SAWTRACKER_RUN\'s (owner $owner)"\n',
+             "", "\"it is not run r2's\""),
+            ('    [ "$pid" = "$owner" ] ||\n'
+             '        keep "nothing names the run of its owner (owner $owner)"\n',
+             "", "'nothing names the run'"),
+            ('until dead "$owner" && ', "until ", "'is still there'"),
             ('    [ "$(cat "$LOCK/owner" 2>/dev/null)" = "$$" ] || return 0\n',
              "", "no longer its script")):
         if text.count(old) != 1:
@@ -8014,7 +8133,8 @@ def _run_qemu_dialogue(cmd, steps, at_once, timeout_s):
     wait for its text."""
     read_fd, write_fd = os.pipe()
     proc = subprocess.Popen(cmd, stdin=read_fd, stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL)
+                            stderr=subprocess.DEVNULL,
+                            env=verdicts.EMULATOR_ENV)
     os.close(read_fd)
     dialogue = _Dialogue(steps, write_fd, at_once)
     chunks = []
@@ -8043,6 +8163,201 @@ def _run_qemu_dialogue(cmd, steps, at_once, timeout_s):
     if unmet and not timed_out:
         out += unmet
     return (None if timed_out else proc.returncode), out, timed_out
+
+
+# =============================================================================
+# The verdicts kept from one gate to the next (`tools/verdicts.py`)
+# =============================================================================
+
+# This run's store, and the tools its verdicts rest on. A run that names cases
+# keeps none and boots what it names; `SOS_VERDICTS_DIR` gives it a store.
+_VERDICTS = None
+_TOOLS = None
+# The groups of cases this run has come to the end of.
+_ENDED = set()
+
+# The runner's own part in a verdict: what boots a case, holds its row and
+# judges it, whole files, so that no line of them can be left out.
+VERDICT_CODE = ("sos_runner.py", "verdicts.py", "casefiles.py", "casekinds.py")
+
+
+def _version_of(argv):
+    """The first line a tool says of its version."""
+    ran = subprocess.run(argv, capture_output=True, text=True,
+                         stdin=subprocess.DEVNULL)
+    said = (ran.stdout or ran.stderr).strip().splitlines()
+    return said[0] if said else "says no version"
+
+
+def _start_verdicts(suite, narrowed, emulators, clang, lld):
+    """Take note of the run's tools, which its header names, and open the
+    store of verdicts in the mode `SOS_VERDICTS` asks for. `emulators` is the
+    path of each."""
+    global _VERDICTS, _TOOLS
+    mode = os.environ.get(verdicts.MODE_ENV) or "off"
+    base = os.environ.get(verdicts.DIR_ENV)
+    if mode not in verdicts.MODES:
+        print(f"{RED}{verdicts.MODE_ENV} must be one of "
+              f"{', '.join(verdicts.MODES)} (got {mode!r}){RESET}",
+              file=sys.stderr)
+        sys.exit(2)
+    if narrowed and not base:
+        mode = "off"
+    _VERDICTS = verdicts.Store(base or verdicts.DIR, suite, mode, _run_name(),
+                               of_all=not narrowed)
+    if narrowed and mode == "off":
+        return
+    try:
+        _TOOLS = _say_tools(emulators, clang, lld)
+    except (verdicts.VerdictError, ToolError) as e:
+        print(f"{RED}the run's tools cannot be told from others: {e}{RESET}",
+              file=sys.stderr)
+        sys.exit(2)
+
+
+def _say_tools(emulators, clang, lld):
+    """The tools a run rests on, each printed with its version and the first
+    digits of what tells it from another."""
+    objdump = _llvm_tool("llvm-objdump", clang)
+    sawc = tc().sawc()[-1]
+    asked = [(os.path.basename(path), path, [path, "--version"],
+              verdicts.emulator_files(path)) for path in emulators]
+    asked += [(name, path, [path, "--version"],
+               [os.path.realpath(path), *verdicts.libraries(path)])
+              for name, path in (("clang", clang), ("ld.lld", lld),
+                                 ("llvm-objdump", objdump))]
+    asked.append(("sawc", sawc, [*tc().sawc(), "--version"],
+                  [os.path.realpath(sawc)]))
+    asked.append(("python", sys.executable, [sys.executable, "--version"],
+                  [os.path.realpath(sys.executable)]))
+    # What this process holds of the runner was read before this, so a file
+    # of it that is edited while the run lasts is not what judged.
+    asked.append(("the runner", _verdict_code(True)[0], None,
+                  _verdict_code(True)))
+    tools = verdicts.Tools([(name, path, files)
+                            for name, path, _said, files in asked])
+    print("  tools:")
+    for name, _path, said, _files in asked:
+        print(f"    {name}: {_version_of(said) if said else 'this tree'} "
+              f"({tools.known[name][:12]})")
+    print(f"    host: {' '.join(tools.host)}")
+    return tools
+
+
+def _verdict_code(suite):
+    """The runner's files that have a part in a verdict: those of every case,
+    and with `suite` the judge of the suites."""
+    return [*(os.path.join(REPO_ROOT, "tools", n) for n in VERDICT_CODE),
+            *([posixsuite.__file__] if suite else ())]
+
+
+def _run_name():
+    """What this run is called in the verdicts it writes: the server's name for
+    it, when it has one, and the commit."""
+    ran = subprocess.run(["git", "-C", REPO_ROOT, "rev-parse", "--short",
+                          "HEAD"], capture_output=True, text=True)
+    return " ".join(filter(None, [os.environ.get("SAWTRACKER_RUN"),
+                                  ran.stdout.strip()])) or "a run"
+
+
+def _verdict_parts(case, arch, qemu, files):
+    """The parts of a case's key (`verdicts`): what has a part in what its
+    boots print and in how they are judged. `files` names each file the run
+    is given."""
+    def plain(value):
+        return verdicts.plain(value, arch, REPO_ROOT)
+    row = {k: v for k, v in case.items() if not k.startswith("_")}
+    found = {}
+    if case.get("fault_pc_in"):
+        found["fault_pc_range"] = _fault_pc_range(case, arch)
+    if case.get("suite"):
+        for name in ("list", "expected"):
+            found[name] = verdicts.file_digest(case["suite"][name])
+    # `timeout-red` is how the row is made and is not in it; the judge reads
+    # it from the list of the tree's.
+    found["timeout_red"] = case["name"] in _tree_cases().timeouts
+    return {
+        "files": verdicts.digest({name: verdicts.file_digest(path)
+                                  for name, path in files.items()}),
+        "row": verdicts.digest([plain(row), plain(found)]),
+        "profile": verdicts.digest([plain(arch), plain(expectations(arch))]),
+        "code": verdicts.digest([[os.path.basename(path),
+                                  _TOOLS.seen[path]] for path in
+                                 _verdict_code(bool(case.get("suite")))]
+                                + [sys.version]),
+        "tools": verdicts.digest([_TOOLS.known[os.path.basename(qemu)],
+                                  _TOOLS.host]),
+        "run": verdicts.digest({"SOS_NET_STALL_MS": NET_STALL_ENV_MS}),
+    }
+
+
+def _passed_before(case, arch, qemu, image, peer=None):
+    """The verdict the store has of a case whose image is built, or None for
+    one that is to be booted. `peer` is the network peer's binary, which a
+    `net` case is given too. The key is noted in the running case's record,
+    for `_note_verdict`."""
+    if _VERDICTS is None or _VERDICTS.mode == "off":
+        return None
+    files = {"image": image, **({"peer": peer} if case.get("net") else {})}
+    try:
+        parts = _verdict_parts(case, arch, qemu, files)
+    except verdicts.VerdictError as e:
+        raise ToolError(str(e))
+    asked = (_profile_name(arch), case["name"], parts)
+    found = _VERDICTS.kept(*asked)
+    rec = _TIMING_LOCAL.rec
+    if found is None:
+        rec["_verdict"] = asked
+    else:
+        rec["kept"] = True
+    return found
+
+
+def _note_verdict(rec, case, ok, refusal, detail=()):
+    """Give the store the result of a case that was booted: a pass that
+    `_note_timeout` refused is a failure. Returns what to say of a failure
+    where the case had passed."""
+    asked = rec.pop("_verdict", None)
+    if asked is None:
+        return ""
+    return _VERDICTS.ran(*asked, bool(ok and not refusal),
+                         verdicts.RED if case.get("expect_red")
+                         else verdicts.PASSED, detail)
+
+
+def _check_verdicts():
+    """The rules of the kept verdicts and their red cases
+    (`tools/verdictcheck.py`)."""
+    import verdictcheck
+    scratch = _suite_scratch("verdicts")
+    try:
+        verdictcheck.check(sys.modules[__name__], scratch)
+        verdictcheck.check_red(sys.modules[__name__], scratch)
+    except (verdictcheck.CheckError, verdicts.VerdictError) as e:
+        raise ToolError(str(e))
+    shutil.rmtree(scratch, ignore_errors=True)
+
+
+def _kept_words():
+    """What the last line of a run says of the cases it did not boot."""
+    kept = _VERDICTS.counts["kept"] if _VERDICTS is not None else 0
+    return f", {kept} of them passed before and not booted" if kept else ""
+
+
+def _end_verdicts(groups, narrowed):
+    """At the end of a run: hold its tools to what they were, publish its
+    verdicts and say what was kept. `groups` are the names of all the suite's
+    groups of cases. Returns whether the tools are what they were."""
+    changed = _TOOLS.changed() if _TOOLS is not None else []
+    if changed:
+        print(f"{CROSS} a tool changed during the run, so nothing it says "
+              f"holds and no verdict of it is kept: {', '.join(changed)}")
+        return False
+    if _VERDICTS is not None:
+        _VERDICTS.finish(not narrowed and _ENDED == set(groups))
+        for line in _VERDICTS.summary():
+            print(line)
+    return True
 
 
 @_boot_timed
@@ -8092,6 +8407,7 @@ def _run_qemu(qemu, arch, elf, feed=None, at_once=False, case=None):
         try:
             proc = subprocess.run(cmd, stdin=read_fd, capture_output=True,
                                   text=True, errors="replace",
+                                  env=verdicts.EMULATOR_ENV,
                                   timeout=timeout_s)
             return proc.returncode, proc.stdout, False
         except subprocess.TimeoutExpired as e:
@@ -8106,7 +8422,7 @@ def _run_qemu(qemu, arch, elf, feed=None, at_once=False, case=None):
     read_fd, write_fd = os.pipe()
     proc = subprocess.Popen(cmd, stdin=read_fd, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True,
-                            errors="replace")
+                            errors="replace", env=verdicts.EMULATOR_ENV)
     os.close(read_fd)
 
     def typist():
@@ -8291,7 +8607,8 @@ def _start_peer(netpeer, script, stall_ms=0):
         argv += ["--stall-ms", str(stall_ms)]
     peer = subprocess.Popen(argv,
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, bufsize=0)
+                            stderr=subprocess.PIPE, bufsize=0,
+                            env=verdicts.EMULATOR_ENV)
     deadline = time.monotonic() + QEMU_TIMEOUT_S
     line = b""
     while not line.endswith(b"\n"):
@@ -8341,7 +8658,8 @@ def _run_net_qemu(qemu, arch, elf, net, netpeer, bus, case=None,
         proc = subprocess.Popen(cmd, stdin=read_fd, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True,
                                 errors="replace",
-                                pass_fds=(child.fileno(),))
+                                pass_fds=(child.fileno(),),
+                                env=verdicts.EMULATOR_ENV)
         child.close()
         qmp = _Qmp(parent, time.monotonic() + timeout_s)
         qmp.greeting()
@@ -9395,8 +9713,13 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
             if refusal and result[0]:
                 result = (False, f"{CROSS} {case['name']}  ({refusal})",
                           result[2])
+            before = _note_verdict(rec, case, result[0], refusal, result[2])
+            if before:
+                result = (*result[:2], [*result[2], f"    {before}"])
             if case.get("expect_build_error"):
                 rec["kind"] = "refusal"
+            elif rec.get("kept"):
+                rec["kind"] = "kept"
             elif rec["booted"]:
                 rec["kind"] = "net" if case.get("net") else "booted"
             else:
@@ -9464,6 +9787,15 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
             # Linked and checked; the headline is None, which the report
             # counts and does not print.
             return True, None, []
+        try:
+            before = _passed_before(case, carch, qemu, elf, netpeer)
+        except ToolError as e:
+            return False, f"{CROSS} {name}  ({e})", []
+        if before is not None:
+            red = "red, as it must be; " if case.get("expect_red") else ""
+            return (True, f"{CHECK} {name}  ({red}passed before: "
+                          f"{before['date']}, {before['run']})",
+                    before["detail"])
         if case.get("net"):
             def boot():
                 return _run_net_qemu(qemu, carch, elf, case["net"], netpeer,
@@ -9560,6 +9892,7 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
             if problem is not None:
                 print(f"{CROSS} {name} from tests/images/{image}  ({problem})")
                 failed += 1
+    _ENDED.add(_profile_name(arch))
     _lap("cases")
     print()
     return passed, failed
@@ -11208,7 +11541,7 @@ def _boot_esp32s3(qemu, flash, timeout_s, extra=(), feed=None, at_once=False,
     proc = subprocess.Popen(
         _esp32s3_qemu_command(qemu, flash, extra, machine),
         stdin=stdin, stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL)
+        stderr=subprocess.DEVNULL, env=verdicts.EMULATOR_ENV)
     seen = threading.Event()
     typist_of = None
     if dialogue:
@@ -12981,6 +13314,9 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
               f"`{casefiles.SMOKE_FILE}` does not leave out and those that "
               "name it")
     print(f"  sawlang: {tc().source}  {tc().root or tc().sawc_env_value()}")
+    if emit is None:
+        _start_verdicts(f"smoke-{target}", bool(wanted) or only_product,
+                        [qemu], clang, lld)
     if not wanted and not only_product:
         _say_cases(("xtensa",))
     _lap("startup")
@@ -13817,7 +14153,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
     # parallel run's report is the serial run's. Each case's files are named
     # by the case (its image, flash file, eFuse file and trace), and its boot
     # is one emulator on a pipe of its own.
-    def run_case(case, tag):
+    def run_case(case, tag, place):
         name = case["name"]
         lines = []
         emit = lines.append
@@ -13891,6 +14227,15 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             if name in skips:
                 only = 1
                 return bad, only, lines
+            before = _passed_before(case, case_arch(case), qemu, flash,
+                                    netpeer)
+            if before is not None:
+                red = "red, as it must be; " if case.get("expect_red") else ""
+                emit(f"{tag} {CHECK} {name}  ({red}passed before: "
+                     f"{before['date']}, {before['run']})")
+                lines += before["detail"]
+                return bad, only, lines
+            place.boot()
             extra, trace = boot_args(case)
             if case.get("quiet_halt"):
                 # A board image halts in a quiet loop and never ends the
@@ -14092,15 +14437,19 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
     def run_guarded(case):
         alone = (_s3_runs_alone(variant(case)[0], variant(case)[5])
                  and case["name"] not in skips)
-        with (gate.alone() if alone else gate.shared()):
+        with _Place(gate, alone) as place:
             with _CaseTimer(target, case["name"]) as rec:
-                result = run_case(case, tags[case["name"]])
+                result = run_case(case, tags[case["name"]], place)
                 refusal = _note_timeout(case, rec)
                 if refusal and result[0]:
                     refusal = None      # already red for another reason
                 if refusal:
                     result = (1, result[1], result[2] + [
                         f"{CROSS} {case['name']}", f"    {refusal}"])
+                before = _note_verdict(rec, case, not result[0], refusal,
+                                       result[2][1:])
+                if before:
+                    result = (*result[:2], [*result[2], f"    {before}"])
                 if case.get("board_only"):
                     rec["kind"] = "board-only"
                 elif (case.get("espressif") or case.get("radio_link")
@@ -14111,6 +14460,8 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                     rec["kind"] = "check"
                 elif case.get("expect_build_error"):
                     rec["kind"] = "refusal"
+                elif rec.get("kept"):
+                    rec["kind"] = "kept"
                 elif rec["booted"]:
                     rec["kind"] = ("alone" if alone else
                                    "net" if case.get("net") else "booted")
@@ -14128,6 +14479,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             _say_file(case, ("xtensa", "gate"))
         failed += bad
         linked += only
+    _ENDED.add(target)
     _lap("cases")
 
     ran = len(built) - linked
@@ -14143,13 +14495,15 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         _lap("product", list(_PRODUCT_ROWS))
         ran += passed + product_failed
         failed += product_failed
+    if not _end_verdicts([target], bool(wanted) or only_product):
+        failed += 1
     print("=" * 60)
     if failed:
         print(f"{RED}SOS {chip} SMOKE FAILED{RESET} "
               f"({failed} of {ran}{board_only})")
     else:
         print(f"{GREEN}{chip} SMOKE PASSED{RESET} ({ran} cases"
-              f"{board_only})")
+              f"{_kept_words()}{board_only})")
     print("=" * 60)
     _print_timing_summary(f"smoke-{target}", jobs,
                           bool(wanted) or only_product)
@@ -15214,7 +15568,9 @@ def main():
                              "those of `tools/suite_lock.sh`, "
                              "`case_files` those of the case files' "
                              "reader, `gate_choice` those of "
-                             "`tools/gate.py`, and `documents`, which `all` "
+                             "`tools/gate.py`, `verdicts` those of the "
+                             "verdicts a gate keeps, and `documents`, which "
+                             "`all` "
                              "leaves out, all that `make sos-docs` runs. A "
                              "DEVELOPMENT convenience: the GATE runs them "
                              "all, with the hosted tests")
@@ -15908,6 +16264,9 @@ def main():
     # transcript has to show it.
     print(f"  sawlang: {sawlang.source}  "
           f"{sawlang.root or sawlang.sawc_env_value()}")
+    narrowed = bool(args.cases or args.arch or args.tests)
+    if not args.mutants:
+        _start_verdicts("sos-test", narrowed, seen_qemus, clang, lld)
     if not args.cases and not args.arch and not args.mutants:
         _say_cases(("gate",))
     print()
@@ -15929,13 +16288,14 @@ def main():
                                "vendored_libctest", "libctest", "zone_file",
                                "suite_parser", "suite_parser_red",
                                "build_store", "suite_lock", "case_files",
-                               "gate_choice", "documents")]
+                               "gate_choice", "documents", "verdicts")]
             if "all" in wanted:
                 checks = ["layouts", "layouts_mutant", "vendored_musl",
                           "vendored_compilerrt", "vendored_toybox",
                           "vendored_libctest", "libctest", "zone_file",
                           "suite_parser", "suite_parser_red", "build_store",
-                          "suite_lock", "case_files", "gate_choice"]
+                          "suite_lock", "case_files", "gate_choice",
+                          "verdicts"]
             if "suite_lock" in checks:
                 _check_suite_lock()
                 _check_suite_lock_red()
@@ -15944,6 +16304,8 @@ def main():
             wanted = [n for n in wanted if n not in checks]
             if "case_files" in checks:
                 _check_case_files()
+            if "verdicts" in checks:
+                _check_verdicts()
             if "documents" in checks:
                 _check_documents(blade_bin)
             if "suite_parser" in checks:
@@ -16026,6 +16388,7 @@ def main():
                     _check_libctest(args.jobs)
                     _check_binary128_vectors()
                     _check_case_files()
+                    _check_verdicts()
                     _check_suite_parser()
                     _check_suite_parser_red()
                     _check_signal_reaches_children()
@@ -16078,6 +16441,8 @@ def main():
         _lap("product", list(_PRODUCT_ROWS))
         total_passed += passed
         total_failed += failed
+    if not _end_verdicts([_profile_name(a) for a in arches], narrowed):
+        total_failed += 1
 
     print("=" * 60)
     if total_failed == 0:
@@ -16085,7 +16450,7 @@ def main():
                               if selected_cases),
                             *([PRODUCT_PHASE] if run_product else [])])
         print(f"{GREEN}{BOLD}ALL SOS TESTS PASSED{RESET} "
-              f"({total_passed} passed across {names})")
+              f"({total_passed} passed across {names}{_kept_words()})")
         print("=" * 60)
     else:
         print(f"{RED}{BOLD}SOS TESTS FAILED{RESET} "
