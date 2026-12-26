@@ -226,7 +226,17 @@ drivers/           # userspace device drivers and the protocol packages their
                    # group through `procd`
 rt/common/         # `sosrt`: the SOS runtime, arch-free + role-free Saw, and
                    # the generator's crypto: `chacha`, `blake2s`, `drbg` (a
-                   # ChaCha20 generator over a BLAKE2s pool) and `wipe`
+                   # ChaCha20 generator over a BLAKE2s pool) and `wipe`; the
+                   # heaps (`heap`, the one-region TLSF; `chunks`, the heap
+                   # that grows by chunks for a pool others grow in too, a
+                   # table of chunks in its first one, a block too large for
+                   # the next chunk given the first length of the doubling
+                   # that holds it, and a chunk of its own, unmapped with the
+                   # block, past `CHUNK_LIMIT`, over a `ChunkSource` trait,
+                   # which `sos.rt` implements over the kernel and the tests
+                   # over a fake pool; a process opts in with
+                   # `sos.adopt_shared_pool`); its tests and `mutants.toml`
+                   # are hosted
 rt/std/            # `sosstd`: the core of Saw's standard library on sawos,
                    # hosted with no `sos` dependency: the table of
                    # descriptors, paths as bytes, files, directories and the

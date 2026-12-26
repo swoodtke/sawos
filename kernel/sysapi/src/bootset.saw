@@ -235,7 +235,8 @@ import bootplan.{HEAP_TAG, MAX_HEAPS}
 import sosrt.{HEAP_SLOTS, adopt_heap}
 import sosabi.{PoolRight, ProcessRight, PoolHandle}
 import sos.floor.{handle_rights, sos_handle_mint}
-import sos.pool.{available_into_frame}
+import sos.pool.{available_into_frame, Pool}
+import sos.rt.{adopt_shared_heap}
 
 static_assert(MAX_HEAPS == HEAP_SLOTS,
               "bootplan's heap slots must be the runtime's table")
@@ -300,6 +301,54 @@ func adopt(slot: Int, word: UInt, process: &Process) {
     }
     let grains = free.granularities
     adopt_heap(slot, word, sibling, free.total, grains & (0 &- grains))
+}
+
+/// The rights a pool must carry to be a chunked heap's: `Allocate`, `Map` and
+/// `MapWrite` for its chunks, and `Mint` to tell its quota refusals apart.
+static SHARED_POOL_RIGHTS: [PoolRight; 4] = [PoolRight.Allocate, PoolRight.Map,
+                                             PoolRight.MapWrite,
+                                             PoolRight.Mint]
+
+/// Make heap `slot` a chunked heap over `pool`, a pool others allocate from
+/// too: the heap grows by chunks mapped wherever the kernel places them, and
+/// never needs the pool's next bytes (`sosrt.chunks`). The heap keeps the
+/// pool's handle for the process's life, so `pool` is left empty.
+///
+/// It is the way a process opts in; a process that never calls it has none
+/// of the chunks' code. The pool needs `Allocate`, `Map`, `MapWrite` and
+/// `Mint`, and a missing one panics, naming it, as adoption does. A slot past
+/// the table, or one that has a heap already, is `NoResource` and leaves
+/// `pool` as it was.
+public func adopt_shared_pool(slot: Int, pool: &var Pool,
+                              process: &Process) -> Result<Void, SosStatus> {
+    if slot < 0 || slot >= MAX_HEAPS {
+        return SosStatus.NoResource
+    }
+    let word = pool.handle
+    let rights = try handle_rights(word) catch {
+        panic("sos: shared heap {}'s pool's rights cannot be read: {}", slot,
+              error)
+    }
+    var r: Int = 0
+    while r < 4 {
+        let right = SHARED_POOL_RIGHTS[r]
+        if (rights & (right as UInt32)) == 0 {
+            panic("sos: shared heap {}'s pool lacks {}", slot,
+                  pool_right_name(right))
+        }
+        r = r + 1
+    }
+    let sibling = heap_process(&process)
+    let free = try available_into_frame(PoolHandle(word), 0) catch {
+        panic("sos: shared heap {}'s pool cannot be read: {}", slot, error)
+    }
+    let grains = free.granularities
+    if not adopt_shared_heap(slot, word, sibling, free.total,
+                             grains & (0 &- grains)) {
+        return SosStatus.NoResource
+    }
+    pool.handle = PoolHandle(NO_HANDLE)
+    return
 }
 
 /// The `Map`-only sibling of `process` every heap maps its row through,

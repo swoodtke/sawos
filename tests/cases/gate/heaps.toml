@@ -658,3 +658,129 @@ expect-out = [
   "SOS heaplaunch: sizing ended status=65536",
   "SOS heaplaunch: done",
 ]
+
+[[case]]
+name = "chunk_share"
+# Two processes grow their heaps in one pool: the launcher and its
+# child are each given a sibling of one pool as the default heap's,
+# which `adopt_shared_pool` makes a chunked heap, and take turns at
+# making a chunk, the child's, the launcher's, the child's and the
+# launcher's again, so each one's next chunk lies after the other's
+# last: a heap that needed the pool's next bytes or the next addresses
+# would meet the other's chunk at its second. Each then checks that
+# every block it holds kept the bytes it wrote and frees them all.
+root-pkg = "tests/chunk-share"
+children = ["tests/child-heap"]
+heap-pools = [0x10000]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS heapchild: the child: the heap grew 2 times, to 2 chunks' bytes: yes, every block kept its bytes: yes",
+  "SOS heaplaunch: chunk share: the launcher's heap grew 2 times, every block kept its bytes: yes",
+  "SOS heaplaunch: chunk share ended status=65536",
+  "SOS heaplaunch: done",
+]
+
+[[case]]
+name = "chunk_end"
+# A process is ended while it holds a chunk and a chunk of its own,
+# a block of 34000 bytes. The launcher reads its pool's free bytes before
+# the child starts, while it holds them (fewer), and after it is killed:
+# every byte is back, the rows of its mappings gone with its domain.
+root-pkg = "tests/chunk-end"
+children = ["tests/child-heap"]
+heap-pools = [0x10000]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS heapchild: a chunk and a block of 34000 bytes held: yes",
+  "SOS heaplaunch: chunk end: the child held pool bytes: yes, killed with status 196617, every byte is back: yes",
+  "SOS heaplaunch: done",
+]
+
+[[case]]
+name = "chunk_limits"
+# What a chunked heap does when it cannot grow, for the process's quota
+# and for the pool. The first child's `Mapping` row allows two more
+# rows: the heap makes two chunks, and five requests for a third, each
+# made in the pool and refused at its mapping, leave the heap reading
+# `Quota(Mapping)` and the pool's free bytes as the launcher read them
+# before. The
+# second child's pool is 32 KiB: its heap is refused with `Spent`, every
+# block it held kept its bytes, and once they are freed it is served.
+root-pkg = "tests/chunk-limits"
+children = ["tests/child-heap"]
+heap-pools = [0x8000, 0x8000]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={four}",
+  "SOS heapchild: two chunks made: mapping rows +2",
+  "SOS heapchild: five blocks past the row, served 0",
+  "SOS heaplaunch: chunk limits: the pool lost no bytes to refused chunks: yes",
+  "SOS heapchild: the heap reads Quota(Mapping)",
+  "SOS heaplaunch: chunk quota ended status=65536",
+  "SOS heapchild: the pool ran out: a block longer than the pool was served: no, the heap reads Spent",
+  "SOS heapchild: every block kept its bytes: yes, and after freeing them a block is served: yes",
+  "SOS heaplaunch: chunk pool ended status=65536",
+  "SOS heaplaunch: done",
+]
+
+[[case]]
+name = "chunk_cores"
+# Two threads of one process, A on core 0 and B on core 1, allocate from a
+# chunked heap, fill and check their blocks and free each other's, the
+# heap's chunks being made on one core while the other allocates. The
+# heap's lock keeps them apart; the counts are exact.
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/chunk-cores"
+children = ["tests/child-heap"]
+heap-pools = [0x10000]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS heapchild: cores 0 and 1, 40 blocks each, 0 refused, 0 lost\nSOS heapchild: after both gave back, half the heap is one block: yes\n",
+  "SOS heaplaunch: chunk cores ended status=65536\n",
+  "SOS heaplaunch: done",
+]
+
+[[case]]
+name = "chunk_share_mutant_one_region"
+# `chunk_share` with the shared heap made as a one-region heap grown in
+# place: the second growth of each needs the bytes after its first, where
+# the other's chunk lies, and is refused.
+like = "chunk_share"
+red-by = ["missing expected output \"SOS heapchild: the child: the heap grew 2 times"]
+
+[[case.mutate]]
+package = "kernel/sysapi"
+file = "src/rt.saw"
+old = "import sosrt.{adopt_chunked_heap}"
+new = "import sosrt.{adopt_chunked_heap, adopt_heap}"
+
+[[case.mutate]]
+package = "kernel/sysapi"
+file = "src/rt.saw"
+old = '''
+    adopt_chunked_heap(slot, pool, process, total, grain, chunked_alloc,
+                       chunked_free)'''
+new = '''
+    adopt_heap(slot, pool, process, total, grain)
+    true'''
+
+[[case]]
+name = "chunk_limits_mutant_leak"
+# `chunk_limits` with the allocation a refused mapping leaves never released:
+# each refused chunk takes bytes from the pool for good.
+like = "chunk_limits"
+red-by = ["missing expected output 'SOS heaplaunch: chunk limits: the pool lost no bytes to refused chunks: yes'"]
+
+[[case.mutate]]
+package = "kernel/sysapi"
+file = "src/rt.saw"
+old = '''
+        let _ = sos_handle_release(memory)
+        if mapped != STATUS_OK {
+            refuse(heap, mapped, QuotaKind.Mapping)'''
+new = '''
+        if mapped != STATUS_OK {
+            refuse(heap, mapped, QuotaKind.Mapping)'''

@@ -1,0 +1,977 @@
+// The heap that grows by chunks (`sosrt.chunks`), on the host, over a fake
+// pool: a region of pages in which "other processes" hold some, a source that
+// places each chunk where it finds room (low, or high, with a foreign page
+// after it), refuses by the pool or by a quota, and counts what is mapped.
+//
+// Each scenario is one rule of the heap, and each rule has a row in
+// `mutants.toml`.
+
+import sosrt.chunks.{ChunkSource, Mapped, chunk_alloc, chunk_free, chunk_count,
+                     chunk_bytes, chunk_at, largest_block, CHUNK_FIRST, CHUNK_LIMIT, CHUNKS_MAX}
+import sosrt.heap.{UnsafeHeap}
+import std.mutex.{Mutex}
+import std.thread.{Thread}
+
+static PAGE: UInt = 4096
+static ARENA_PAGES: Int = 65_536
+static ARENA_WORDS: Int = 33_554_432
+static HANDLES: Int = 256
+
+@align(4096)
+unsafe static var ARENA: [UInt64; ARENA_WORDS] = [0; ARENA_WORDS]
+
+/// Per page: 0 free, 1 mapped by the heap, 2 held by another process.
+unsafe static var PAGES: [UInt8; ARENA_PAGES] = [0; ARENA_PAGES]
+
+/// A kept chunk: its first page, its pages, and whether it is mapped.
+struct Row {
+    first: Int,
+    pages: Int,
+    live: Bool,
+}
+
+unsafe static var ROWS: [Row; HANDLES] = [Row(first: 0, pages: 0, live: false); HANDLES]
+
+/// The lengths of the chunks mapped, in the order they were made.
+unsafe static var LENS: [UInt; HANDLES] = [0; HANDLES]
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func arena_base() unsafe -> UInt {
+    ((&var ARENA) as UnsafePointer<UInt64>) as UInt
+}
+
+/// The fake pool and the kernel's mappings. `descending` places a chunk in
+/// the highest room that holds it, `walls` has another process take the page
+/// after each chunk, `pool_pages` is what the pool has left (-1: no end) and
+/// `max_maps` the mappings the process may have (-1: no limit).
+struct Fake {
+    descending: Bool,
+    walls: Bool,
+    pool_pages: Int,
+    max_maps: Int,
+    unmap_fails: Bool,
+    /// The longest chunk the pool gives, 0 for no limit.
+    max_len: UInt,
+    /// The unit of a chunk's length, a multiple of `PAGE`.
+    unit: UInt,
+    /// What the pool held when the heap was adopted, in pages (-1: all).
+    total_pages: Int,
+    /// Mappings in the process.
+    maps: Int,
+    /// Handles the process holds for chunks it may unmap.
+    kept: Int,
+    /// Calls of `map`, refused ones too.
+    calls: Int,
+    /// Chunks made, and the pages of those that are mapped.
+    made: Int,
+    mapped_pages: Int,
+}
+
+extension Fake {
+    /// A pool of the whole arena with the foreign pages `foreign` says.
+    static func fresh(foreign: Int) unsafe -> Fake {
+        var i = 0
+        while i < ARENA_PAGES {
+            PAGES[i] = 0
+            i = i + 1
+        }
+        var page = foreign
+        while foreign > 0 && page < ARENA_PAGES {
+            PAGES[page] = 2
+            page = page + foreign + 1
+        }
+        i = 0
+        while i < HANDLES {
+            ROWS[i] = Row(first: 0, pages: 0, live: false)
+            LENS[i] = 0
+            i = i + 1
+        }
+        Fake(descending: false, walls: false, pool_pages: -1, max_maps: -1,
+             unmap_fails: false, max_len: 0, unit: PAGE, total_pages: -1, maps: 0, kept: 0,
+             calls: 0, made: 0, mapped_pages: 0)
+    }
+
+    /// The first page of a run of `pages` free pages, or -1.
+    func room(&self, pages: Int) unsafe -> Int {
+        if self.descending {
+            var start = ARENA_PAGES - pages
+            while start >= 0 {
+                if self.run_free(start, pages) {
+                    return start
+                }
+                start = start - 1
+            }
+            return -1
+        }
+        var start = 0
+        while start + pages <= ARENA_PAGES {
+            if self.run_free(start, pages) {
+                return start
+            }
+            start = start + 1
+        }
+        -1
+    }
+
+    func run_free(&self, start: Int, pages: Int) unsafe -> Bool {
+        var i = 0
+        while i < pages {
+            if PAGES[start + i] != 0 {
+                return false
+            }
+            i = i + 1
+        }
+        true
+    }
+
+    /// Whether `[at, at + len)` lies in one mapped chunk.
+    func mapped(&self, at: UInt, len: UInt) unsafe -> Bool {
+        let base = arena_base()
+        if at < base || at + len > base + (ARENA_PAGES as UInt) * PAGE {
+            return false
+        }
+        let first = Int.from(truncating: (at - base) / PAGE)
+        let last = Int.from(truncating: (at + len - 1 - base) / PAGE)
+        var page = first
+        while page <= last {
+            if PAGES[page] != 1 {
+                return false
+            }
+            page = page + 1
+        }
+        true
+    }
+}
+
+extension Fake: ChunkSource {
+    func map(&var self, len: UInt, keep: Bool) unsafe sync -> Mapped {
+        self.calls = self.calls + 1
+        check(self.calls < 1_000_000, "the asking ends")
+        if self.max_maps >= 0 && self.maps >= self.max_maps {
+            return Mapped(base: 0, handle: 0, shorter: false)
+        }
+        if self.max_len != 0 && len > self.max_len {
+            return Mapped(base: 0, handle: 0, shorter: true)
+        }
+        let pages = Int.from(truncating: len / PAGE)
+        if self.pool_pages >= 0 && self.pool_pages < pages {
+            return Mapped(base: 0, handle: 0, shorter: true)
+        }
+        let start = self.room(pages)
+        if start < 0 {
+            return Mapped(base: 0, handle: 0, shorter: true)
+        }
+        var i = 0
+        while i < pages {
+            PAGES[start + i] = 1
+            i = i + 1
+        }
+        if self.walls && start + pages < ARENA_PAGES && PAGES[start + pages] == 0 {
+            PAGES[start + pages] = 2
+        }
+        // What the pool held before is not zero.
+        let at = arena_base() + (start as UInt) * PAGE
+        var word: UInt = 0
+        while word < len {
+            UnsafeMemory<UInt64, Normal>(at + word).write(0xA5A5_A5A5_A5A5_A5A5)
+            word = word + 4096
+        }
+        if self.pool_pages >= 0 {
+            self.pool_pages = self.pool_pages - pages
+        }
+        LENS[self.made] = len
+        self.made = self.made + 1
+        self.maps = self.maps + 1
+        self.mapped_pages = self.mapped_pages + pages
+        if not keep {
+            return Mapped(base: at, handle: 0, shorter: false)
+        }
+        var handle = 1
+        while ROWS[handle].live {
+            handle = handle + 1
+        }
+        ROWS[handle] = Row(first: start, pages: pages, live: true)
+        self.kept = self.kept + 1
+        Mapped(base: at, handle: handle as UInt, shorter: false)
+    }
+
+    func unmap(&var self, handle: UInt) unsafe sync -> Bool {
+        let row = ROWS[handle as Int]
+        if not row.live || self.unmap_fails {
+            return false
+        }
+        var i = 0
+        while i < row.pages {
+            PAGES[row.first + i] = 0
+            i = i + 1
+        }
+        ROWS[handle as Int] = Row(first: 0, pages: 0, live: false)
+        if self.pool_pages >= 0 {
+            self.pool_pages = self.pool_pages + row.pages
+        }
+        self.maps = self.maps - 1
+        self.kept = self.kept - 1
+        self.mapped_pages = self.mapped_pages - row.pages
+        true
+    }
+
+    func grain(&self) unsafe sync -> UInt {
+        self.unit
+    }
+
+    func total(&self) unsafe sync -> UInt {
+        if self.total_pages >= 0 {
+            return (self.total_pages as UInt) * PAGE
+        }
+        (ARENA_PAGES as UInt) * PAGE
+    }
+}
+
+func fill(block: UInt, len: UInt, tag: UInt8) unsafe {
+    var i: UInt = 0
+    while i < len && i < 4096 {
+        UnsafeMemory<UInt8, Normal>(block + i).write(tag)
+        i = i + 1
+    }
+    if len > 4096 {
+        UnsafeMemory<UInt8, Normal>(block + len - 1).write(tag)
+    }
+}
+
+func intact(block: UInt, len: UInt, tag: UInt8) unsafe -> Bool {
+    var i: UInt = 0
+    while i < len && i < 4096 {
+        if UnsafeMemory<UInt8, Normal>(block + i).read() != tag {
+            return false
+        }
+        i = i + 1
+    }
+    len <= 4096 || UnsafeMemory<UInt8, Normal>(block + len - 1).read() == tag
+}
+
+/// Whether every chunk's heap serves three quarters of its own size with no
+/// new chunk, held one chunk at a time: only a chunk whose every block was
+/// given back and merged does.
+func all_merged(owner: &var UInt, fake: &var Fake) unsafe -> Bool {
+    let made = fake.made
+    let count = chunk_count(owner)
+    var held: [UInt; CHUNKS_MAX] = [0; CHUNKS_MAX]
+    var done: [Bool; CHUNKS_MAX] = [false; CHUNKS_MAX]
+    var ok = true
+    var round = 0
+    while round < count {
+        // The longest chunk not yet asked of: a smaller request could be served
+        // from a larger chunk that is still whole.
+        var pick = -1
+        var longest: UInt = 0
+        var i = 0
+        while i < count {
+            let (_, len) = chunk_at(owner, i)
+            if not done[i] && len > longest {
+                longest = len
+                pick = i
+            }
+            i = i + 1
+        }
+        done[pick] = true
+        let block = chunk_alloc(&var owner, &var fake, longest / 4 * 3, 8)
+        held[pick] = block
+        if block == 0 {
+            ok = false
+        }
+        round = round + 1
+    }
+    var i = 0
+    while i < count {
+        if held[i] != 0 {
+            check(chunk_free(owner, &var fake, held[i]), "a held block frees")
+        }
+        i = i + 1
+    }
+    ok && fake.made == made && chunk_count(owner) == count
+}
+
+// ---------------------------------------------------------------------------
+
+/// Chunks of the doubling, one after another with another process's page
+/// after each: nothing needs the next address, every block is served, and the
+/// chunks are the lengths the rule gives.
+func chunks_double() unsafe {
+    var fake = Fake.fresh(0)
+    fake.walls = true
+    var owner: UInt = 0
+    var blocks: [UInt; 20_000] = [0; 20_000]
+    var n = 0
+    while chunk_count(owner) < 5 {
+        let block = chunk_alloc(&var owner, &var fake, 1000, 8)
+        check(block != 0, "a block is served as chunks are made")
+        check(fake.mapped(block, 1000), "a block lies in a mapped chunk")
+        fill(block, 1000, 0x11)
+        blocks[n] = block
+        n = n + 1
+    }
+    check(LENS[0] == CHUNK_FIRST, "the first chunk is CHUNK_FIRST")
+    check(LENS[1] == CHUNK_FIRST * 2, "the second is twice the first")
+    check(LENS[2] == CHUNK_FIRST * 4 && LENS[3] == CHUNK_FIRST * 8,
+          "each is twice the one before")
+    check(LENS[4] == CHUNK_FIRST * 16, "the fifth is sixteen firsts")
+    check(fake.maps == 5 && fake.kept == 0, "a chunk is a mapping and no handle")
+    var i = 0
+    while i < n {
+        check(intact(blocks[i], 1000, 0x11), "a block kept its bytes")
+        i = i + 1
+    }
+    // Every chunk is apart from the one before: none grew into the next page.
+    var apart = 0
+    i = 1
+    while i < chunk_count(owner) {
+        let (before, before_len) = chunk_at(owner, i - 1)
+        let (after, _) = chunk_at(owner, i)
+        if after != before + before_len {
+            apart = apart + 1
+        }
+        i = i + 1
+    }
+    check(apart == chunk_count(owner) - 1, "no chunk is where the one before ends")
+}
+
+/// Placement from the top of the address space gives the same service: the
+/// chunks lie in descending order, and a free goes to the right one.
+func chunks_descend() unsafe {
+    var fake = Fake.fresh(1500)
+    fake.descending = true
+    fake.walls = true
+    var owner: UInt = 0
+    var blocks: [UInt; 8_000] = [0; 8_000]
+    var n = 0
+    while chunk_count(owner) < 4 {
+        blocks[n] = chunk_alloc(&var owner, &var fake, 3000, 16)
+        check(blocks[n] != 0, "a block is served from high chunks")
+        n = n + 1
+    }
+    let (first, _) = chunk_at(owner, 0)
+    let (last, _) = chunk_at(owner, 3)
+    check(first < last, "the table is in address order")
+    var i = 0
+    while i < n {
+        check(chunk_free(owner, &var fake, blocks[i]), "a free finds its chunk")
+        i = i + 1
+    }
+    check(all_merged(&var owner, &var fake), "every chunk is whole again")
+}
+
+/// A free finds the chunk of its block among many, in any order, and gives
+/// every byte back to that chunk.
+func free_finds_chunk() unsafe {
+    var fake = Fake.fresh(1700)
+    fake.walls = true
+    var owner: UInt = 0
+    var blocks: [UInt; 30_000] = [0; 30_000]
+    var n = 0
+    while chunk_count(owner) < 7 {
+        let size: UInt = 40 + (n as UInt) % 2000
+        blocks[n] = chunk_alloc(&var owner, &var fake, size, 8)
+        check(blocks[n] != 0, "a block is served")
+        fill(blocks[n], size, UInt8.from(truncating: n))
+        n = n + 1
+    }
+    // Every other block, then the rest from the end.
+    var i = 0
+    while i < n {
+        let size: UInt = 40 + (i as UInt) % 2000
+        check(intact(blocks[i], size, UInt8.from(truncating: i)), "a block is intact at its free")
+        check(chunk_free(owner, &var fake, blocks[i]), "a free in order finds its chunk")
+        i = i + 2
+    }
+    i = n - 1
+    if i % 2 == 0 {
+        i = i - 1
+    }
+    while i > 0 {
+        check(chunk_free(owner, &var fake, blocks[i]), "a free from the end finds its chunk")
+        i = i - 2
+    }
+    check(all_merged(&var owner, &var fake), "every chunk has every byte back")
+    // What is not a block of any chunk is refused and nothing changes.
+    let stray = arena_base() + 8
+    check(not chunk_free(owner, &var fake, stray), "an address of no chunk is refused")
+    let (inside, _) = chunk_at(owner, 2)
+    check(not chunk_free(owner, &var fake, inside + 7), "an address in a chunk, off any block, is refused")
+    check(not chunk_free(owner, &var fake, blocks[0]), "a block freed twice is refused")
+    check(not chunk_free(0, &var fake, blocks[0]), "a free with no table is refused")
+}
+
+/// A block too large for the chunk the doubling would make has a chunk of its
+/// own, which is unmapped and its handle and pages given back when the block
+/// is freed, and serves nothing else.
+func own_chunk() unsafe {
+    var fake = Fake.fresh(0)
+    fake.walls = true
+    var owner: UInt = 0
+    let small = chunk_alloc(&var owner, &var fake, 64, 8)
+    check(small != 0, "a small block makes the first chunk")
+    check(chunk_count(owner) == 1 && fake.maps == 1, "one chunk, one mapping")
+    let pages = fake.mapped_pages
+    let bytes = chunk_bytes(owner)
+    let huge: UInt = CHUNK_LIMIT + 4096
+    let block = chunk_alloc(&var owner, &var fake, huge, 8)
+    check(block != 0, "a block past CHUNK_LIMIT is served")
+    check(fake.mapped(block, huge), "it lies in a mapped chunk")
+    fill(block, huge, 0x3C)
+    check(chunk_count(owner) == 2 && fake.maps == 2 && fake.kept == 1,
+          "it has a chunk of its own, with a handle")
+    // The chunk serves nothing else, and what is next is not in it.
+    let next = chunk_alloc(&var owner, &var fake, 64, 8)
+    check(next != 0 && (next < block || next >= block + huge),
+          "another block is not served from a chunk of its own")
+    check(chunk_free(owner, &var fake, block), "its free is accepted")
+    check(chunk_count(owner) == 1 && fake.maps == 1 && fake.kept == 0,
+          "the chunk of its own is given back")
+    check(fake.mapped_pages == pages, "its pages are the pool's again")
+    check(chunk_bytes(owner) == bytes, "its bytes are no longer the heap's")
+    check(not fake.mapped(block, 8), "its addresses are unmapped")
+    check(fake.mapped(next, 64), "a block served meanwhile is still mapped")
+    check(not chunk_free(owner, &var fake, block), "a second free of it is refused")
+    check(chunk_free(owner, &var fake, small), "the first small block frees")
+    check(chunk_free(owner, &var fake, next), "the second small block frees")
+    let regular = fake.mapped_pages
+    // Sizes between the next chunk's and the limit are chunks of the
+    // doubling, kept: no handle, and the blocks after them share them.
+    var i = 0
+    var held: [UInt; 6] = [0; 6]
+    while i < 6 {
+        held[i] = chunk_alloc(&var owner, &var fake, 3_000_000 + (i as UInt) * 1000, 16)
+        check(held[i] != 0, "a block past the next chunk is served")
+        i = i + 1
+    }
+    check(fake.kept == 0, "a block under CHUNK_LIMIT has no chunk of its own")
+    i = 5
+    while i >= 0 {
+        check(chunk_free(owner, &var fake, held[i]), "each frees")
+        i = i - 1
+    }
+    check(fake.kept == 0, "no handle is kept")
+    check(all_merged(&var owner, &var fake), "the regular chunks are whole")
+}
+
+/// Forty blocks of 3 MB: each chunk of the doubling that holds one is
+/// shared, so the table, the mappings and the handles stay few.
+func large_blocks() unsafe {
+    var fake = Fake.fresh(0)
+    fake.walls = true
+    var owner: UInt = 0
+    var blocks: [UInt; 40] = [0; 40]
+    var i = 0
+    while i < 40 {
+        blocks[i] = chunk_alloc(&var owner, &var fake, 3_000_000, 16)
+        check(blocks[i] != 0, "a block of 3 MB is served")
+        fill(blocks[i], 3_000_000, UInt8.from(truncating: i + 1))
+        i = i + 1
+    }
+    print("large blocks: 40 of 3 MB: chunks {}, mappings {}, handles {}, bytes {}",
+          chunk_count(owner), fake.maps, fake.kept, chunk_bytes(owner))
+    check(chunk_count(owner) <= 12, "forty blocks of 3 MB take few chunks")
+    check(fake.kept == 0, "and no handle")
+    i = 0
+    while i < 40 {
+        check(intact(blocks[i], 3_000_000, UInt8.from(truncating: i + 1)), "a large block kept its bytes")
+        check(chunk_free(owner, &var fake, blocks[i]), "a large block frees")
+        i = i + 1
+    }
+    check(fake.maps == chunk_count(owner), "every mapping is a chunk")
+    check(all_merged(&var owner, &var fake), "the chunks are whole again")
+}
+
+/// A vector's buffer that doubles from 1 KB to 28 MB, the old one freed after
+/// the new one is made: the most bytes the heap held at once, and at the end.
+func vector_doubling() unsafe {
+    var fake = Fake.fresh(0)
+    fake.walls = true
+    var owner: UInt = 0
+    var buffer: UInt = 0
+    var cap: UInt = 1024
+    var most: UInt = 0
+    var most_chunks = 0
+    while cap < 28_000_000 * 2 {
+        let want = if cap > 28_000_000 { 28_000_000 } else { cap }
+        let bigger = chunk_alloc(&var owner, &var fake, want, 8)
+        check(bigger != 0, "the buffer grows")
+        if buffer != 0 {
+            check(chunk_free(owner, &var fake, buffer), "the old buffer frees")
+        }
+        buffer = bigger
+        if chunk_bytes(owner) > most {
+            most = chunk_bytes(owner)
+        }
+        if chunk_count(owner) > most_chunks {
+            most_chunks = chunk_count(owner)
+        }
+        cap = cap * 2
+    }
+    print("vector doubling to 28 MB: most held {} in {} chunks, at the end {} in {} chunks, mappings {}, handles {}",
+          most, most_chunks, chunk_bytes(owner), chunk_count(owner), fake.maps, fake.kept)
+    check(fake.maps == chunk_count(owner), "every mapping is a chunk")
+    check(most <= 4 * 28_000_000, "the heap held a few times the vector")
+    check(chunk_bytes(owner) <= most, "and no more at the end")
+    check(chunk_free(owner, &var fake, buffer), "the last buffer frees")
+    print("vector doubling: after the last free {} in {} chunks, handles {}",
+          chunk_bytes(owner), chunk_count(owner), fake.kept)
+    check(fake.kept == 0, "the chunk of its own went with the last buffer")
+}
+
+/// A block of just what a chunk of the next length holds makes that chunk, and
+/// one byte more the chunk after it; at CHUNK_LIMIT the next is a chunk of the
+/// block's own.
+func chunk_edges() unsafe {
+    let lengths: [UInt; 3] = [CHUNK_FIRST * 2, CHUNK_FIRST * 4, CHUNK_LIMIT]
+    var which = 0
+    while which < 3 {
+        let len = lengths[which]
+        let edge = largest_block(len)
+        var fake = Fake.fresh(0)
+        var owner: UInt = 0
+        // The first chunk and the next lengths up to `len` are made by
+        // blocks that fill each: each block is the edge of the length before.
+        var step = CHUNK_FIRST
+        let first = chunk_alloc(&var owner, &var fake, 64, 8)
+        check(first != 0, "the first chunk")
+        while step < len {
+            let block = chunk_alloc(&var owner, &var fake, largest_block(step * 2) , 8)
+            check(block != 0, "an edge block is served")
+            step = step * 2
+        }
+        check(fake.kept == 0, "edge blocks have no chunk of their own")
+        check(LENS[fake.made - 1] == len, "a block of what the length holds makes that length")
+        var more = Fake.fresh(0)
+        var more_owner: UInt = 0
+        let again = chunk_alloc(&var more_owner, &var more, 64, 8)
+        check(again != 0, "the first chunk, again")
+        var walk = CHUNK_FIRST
+        while walk * 2 < len {
+            let block = chunk_alloc(&var more_owner, &var more, largest_block(walk * 2), 8)
+            check(block != 0, "an edge block is served")
+            walk = walk * 2
+        }
+        let over = chunk_alloc(&var more_owner, &var more, edge + 1, 8)
+        check(over != 0, "a block of one byte more is served")
+        if len < CHUNK_LIMIT {
+            check(LENS[more.made - 1] == len * 2 && more.kept == 0,
+                  "one byte more makes the length after it")
+        } else {
+            check(more.kept == 1, "past CHUNK_LIMIT the block has a chunk of its own")
+        }
+        which = which + 1
+    }
+}
+
+/// An unmap that is refused leaves the chunk, and the block is free in it.
+func own_chunk_unmap_refused() unsafe {
+    var fake = Fake.fresh(0)
+    var owner: UInt = 0
+    let keep = chunk_alloc(&var owner, &var fake, 64, 8)
+    let block = chunk_alloc(&var owner, &var fake, CHUNK_LIMIT * 2, 8)
+    check(keep != 0 && block != 0, "blocks are served")
+    fake.unmap_fails = true
+    check(chunk_free(owner, &var fake, block), "the free is accepted")
+    check(chunk_count(owner) == 2 && fake.maps == 2, "the chunk is still there")
+    let again = chunk_alloc(&var owner, &var fake, CHUNK_LIMIT, 8)
+    check(again != 0 && fake.maps == 2, "its free bytes serve a later block")
+}
+
+/// Out of memory is a null and nothing is lost: not by the pool, by the
+/// mappings a process may have, by its table, or by the first chunk.
+func refusals() unsafe {
+    // The first chunk refused: no table is made, and a later try works.
+    var fake = Fake.fresh(0)
+    var owner: UInt = 0
+    fake.max_maps = 0
+    check(chunk_alloc(&var owner, &var fake, 64, 8) == 0, "no mapping, no block")
+    check(owner == 0 && fake.maps == 0 && fake.calls == 1,
+          "a refusal by a quota is one call and leaves no table")
+    fake.max_maps = -1
+    check(chunk_alloc(&var owner, &var fake, 64, 8) != 0, "a later try is served")
+
+    // A pool with nothing left refuses the first chunk at every length, and
+    // the asking ends, whatever the unit of a length is: below the shortest
+    // chunk, equal to it or above. A heap that has a chunk is told so too.
+    let units: [UInt; 4] = [PAGE, 2 * PAGE, 4 * PAGE, 16 * PAGE]
+    var u = 0
+    while u < units.len() {
+        fake = Fake.fresh(0)
+        owner = 0
+        fake.unit = units[u]
+        fake.pool_pages = 0
+        check(chunk_alloc(&var owner, &var fake, 64, 8) == 0, "an empty pool has no first chunk")
+        check(owner == 0 && fake.maps == 0 && fake.calls < 16, "and leaves no table")
+        fake.pool_pages = Int.from(truncating: CHUNK_FIRST / PAGE)
+        check(chunk_alloc(&var owner, &var fake, 64, 8) != 0, "once it has bytes it gives one")
+        let first_calls = fake.calls
+        check(chunk_alloc(&var owner, &var fake, CHUNK_FIRST, 8) == 0,
+              "an empty pool has no second chunk")
+        check(fake.maps == 1 && fake.calls < first_calls + 16, "and the asking ends")
+        u = u + 1
+    }
+
+    // The mappings run out: a request the chunks cannot serve is null, the
+    // refused chunk is not tried at shorter lengths, and what is served goes on.
+    fake = Fake.fresh(0)
+    owner = 0
+    fake.max_maps = 3
+    var blocks: [UInt; 200_000] = [0; 200_000]
+    var n = 0
+    var refused = 0
+    var asked = 0
+    while refused == 0 {
+        asked = fake.calls
+        blocks[n] = chunk_alloc(&var owner, &var fake, 1000, 8)
+        if blocks[n] == 0 {
+            refused = 1
+        } else {
+            n = n + 1
+        }
+    }
+    check(fake.calls == asked + 1, "a quota's refusal is asked once, not at shorter lengths")
+    check(fake.maps == 3 && chunk_count(owner) == 3, "three mappings, three chunks")
+    let calls = fake.calls
+    check(chunk_alloc(&var owner, &var fake, CHUNK_LIMIT * 2, 8) == 0,
+          "a block that needs a chunk of its own is refused at the limit")
+    check(fake.calls == calls + 1 && fake.maps == 3 && fake.kept == 0,
+          "and made nothing")
+    check(chunk_free(owner, &var fake, blocks[0]), "a block frees")
+    check(chunk_alloc(&var owner, &var fake, 900, 8) != 0, "its bytes are served again")
+    var i = 1
+    while i < n {
+        check(chunk_free(owner, &var fake, blocks[i]), "every block frees")
+        i = i + 1
+    }
+
+    // The pool runs out: shorter chunks are tried, then a null, with nothing
+    // kept and nothing leaked.
+    fake = Fake.fresh(0)
+    owner = 0
+    fake.pool_pages = 170
+    n = 0
+    refused = 0
+    while refused == 0 {
+        blocks[n] = chunk_alloc(&var owner, &var fake, 1000, 8)
+        if blocks[n] == 0 {
+            refused = 1
+        } else {
+            n = n + 1
+        }
+    }
+    check(fake.pool_pages < 4, "the pool's last pages were taken")
+    check(fake.mapped_pages as UInt * PAGE == chunk_bytes(owner) + overhead(&owner, &fake),
+          "every page mapped is a chunk's")
+    check(chunk_alloc(&var owner, &var fake, 100_000_000, 8) == 0,
+          "a block no pool can give is refused")
+    check(chunk_alloc(&var owner, &var fake, 64, 8) != 0 || fake.pool_pages < 4,
+          "a small block is served from the pages that are left")
+    i = 0
+    while i < n {
+        check(chunk_free(owner, &var fake, blocks[i]), "every block frees")
+        i = i + 1
+    }
+
+    // The table is full: a null, and nothing made past it.
+    fake = Fake.fresh(0)
+    owner = 0
+    n = 0
+    fake.max_len = 16_384
+    while n < CHUNKS_MAX {
+        blocks[n] = chunk_alloc(&var owner, &var fake, 8000, 8)
+        n = n + 1
+    }
+    let made = fake.made
+    check(chunk_count(owner) == CHUNKS_MAX && fake.made == CHUNKS_MAX, "the table fills, exactly")
+    let before_full = fake.calls
+    check(chunk_alloc(&var owner, &var fake, 8000, 8) == 0, "a full table refuses")
+    check(fake.made == made && fake.calls == before_full, "and makes no chunk, nor asks for one")
+}
+
+/// The bytes of mapped chunks that are not heap: each chunk's alignment, and
+/// the table in the first.
+func overhead(owner: &UInt, fake: &Fake) unsafe -> UInt {
+    var held: UInt = 0
+    var i = 0
+    let count = chunk_count(owner)
+    while i < count {
+        let (_, len) = chunk_at(owner, i)
+        held = held + len
+        i = i + 1
+    }
+    (fake.mapped_pages as UInt) * PAGE - held
+}
+
+/// The first chunk: an eighth of a small pool, and the longest length the pool
+/// gives, by halving.
+func first_chunks() unsafe {
+    // The first chunk is an eighth of a small pool, and CHUNK_FIRST of a large.
+    let totals: [Int; 4] = [16, 64, 256, 4096]
+    let firsts: [UInt; 4] = [8192, 32768, 131072, 262144]
+    var i = 0
+    while i < 4 {
+        var fake = Fake.fresh(0)
+        fake.total_pages = totals[i]
+        var owner: UInt = 0
+        check(chunk_alloc(&var owner, &var fake, 64, 8) != 0, "a small pool's first chunk")
+        check(LENS[0] == firsts[i], "a pool of a fraction gives a first chunk of an eighth of it")
+        i = i + 1
+    }
+    // A pool that cannot give the first length gives a shorter one.
+    var fake = Fake.fresh(0)
+    fake.pool_pages = 10
+    var owner: UInt = 0
+    check(chunk_alloc(&var owner, &var fake, 64, 8) != 0, "a short pool's first chunk")
+    check(LENS[0] == 32768 && fake.calls == 4, "the first chunk is the longest the pool gives, by halving")
+}
+
+/// A chunk the pool cannot give at the doubled length is made at half of it.
+func shorter_chunk() unsafe {
+    var fake = Fake.fresh(0)
+    var owner: UInt = 0
+    let first = chunk_alloc(&var owner, &var fake, 64, 8)
+    check(first != 0, "the first chunk")
+    fake.pool_pages = Int.from(truncating: CHUNK_FIRST * 2 / PAGE) - 10
+    var n = 0
+    while chunk_count(owner) < 2 {
+        let block = chunk_alloc(&var owner, &var fake, 5000, 8)
+        check(block != 0, "a block is served from a shorter chunk")
+        n = n + 1
+    }
+    check(LENS[1] == CHUNK_FIRST, "the chunk the pool could give is half the doubled length")
+}
+
+/// A random run of requests and frees against a model: every live block is
+/// inside a mapped chunk, disjoint from the others, aligned and intact, and
+/// a heap that gave everything back is whole.
+func random_run() unsafe {
+    var fake = Fake.fresh(2000)
+    fake.walls = true
+    var owner: UInt = 0
+    var blocks: [UInt; 512] = [0; 512]
+    var sizes: [UInt; 512] = [0; 512]
+    var aligns: [UInt; 512] = [0; 512]
+    let alignments: [UInt; 6] = [1, 4, 8, 16, 64, 4096]
+    var seed: UInt64 = 20_241_226
+    var step = 0
+    var served = 0
+    var largest_chunks = 0
+    while step < 40_000 {
+        seed = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+        let word = UInt.from(truncating: seed >> 17)
+        let slot = Int.from(truncating: word % 512)
+        let tag = UInt8.from(truncating: slot + 1)
+        if blocks[slot] != 0 {
+            check(intact(blocks[slot], sizes[slot], tag), "a live block kept its bytes")
+            check(chunk_free(owner, &var fake, blocks[slot]), "a live block frees")
+            blocks[slot] = 0
+        } else {
+            let kind = (word >> 12) % 100
+            var size: UInt = 1 + (word >> 20) % 200
+            if kind >= 90 && kind < 99 {
+                size = 1000 + (word >> 20) % 300_000
+            }
+            if kind == 99 {
+                size = CHUNK_LIMIT / 2 + (word >> 20) % (CHUNK_LIMIT)
+            }
+            let align = alignments[Int.from(truncating: (word >> 45) % 6)]
+            let block = chunk_alloc(&var owner, &var fake, size, align)
+            if block != 0 {
+                check(block % align == 0, "a block is aligned")
+                check(fake.mapped(block, size), "a block lies in a mapped chunk")
+                var other = 0
+                while other < 512 && size < 100_000 {
+                    if blocks[other] != 0 {
+                        check(block + size <= blocks[other] ||
+                              blocks[other] + sizes[other] <= block,
+                              "live blocks are disjoint")
+                    }
+                    other = other + 1
+                }
+                fill(block, size, tag)
+                blocks[slot] = block
+                sizes[slot] = size
+                aligns[slot] = align
+                served = served + 1
+            }
+        }
+        if chunk_count(owner) > largest_chunks {
+            largest_chunks = chunk_count(owner)
+        }
+        check(fake.maps == chunk_count(owner), "every mapping is a chunk")
+        step = step + 1
+    }
+    check(served > 10_000, "most requests are served")
+    // The big blocks too, against each other, once.
+    var a = 0
+    while a < 512 {
+        var b = a + 1
+        while blocks[a] != 0 && b < 512 {
+            if blocks[b] != 0 {
+                check(blocks[a] + sizes[a] <= blocks[b] || blocks[b] + sizes[b] <= blocks[a],
+                      "every pair of live blocks is disjoint")
+            }
+            b = b + 1
+        }
+        a = a + 1
+    }
+    a = 0
+    while a < 512 {
+        if blocks[a] != 0 {
+            check(chunk_free(owner, &var fake, blocks[a]), "the rest free")
+        }
+        a = a + 1
+    }
+    check(fake.kept == 0, "no chunk of its own is left")
+    check(all_merged(&var owner, &var fake), "the run gave every byte back")
+}
+
+/// A program that holds 28 MB in lines of 30 bytes: how many chunks, and so
+/// how many mappings, its heap takes.
+func lines() unsafe {
+    var fake = Fake.fresh(0)
+    var owner: UInt = 0
+    let want: UInt = 28_000_000 / 30
+    var at: UInt = 0
+    var ok = true
+    var first: UInt = 0
+    var last: UInt = 0
+    while at < want {
+        let block = chunk_alloc(&var owner, &var fake, 30, 1)
+        if block == 0 {
+            ok = false
+            at = want
+        } else {
+            if at == 0 {
+                first = block
+            }
+            last = block
+            at = at + 1
+        }
+    }
+    check(ok, "28 MB in lines of 30 bytes is served")
+    check(first != 0 && last != 0, "lines are served")
+    check(chunk_count(owner) == 8 || chunk_count(owner) == 9,
+          "the lines take eight or nine chunks")
+    var made = 0
+    while made < fake.made {
+        check(LENS[made] <= CHUNK_LIMIT, "no chunk is longer than CHUNK_LIMIT")
+        made = made + 1
+    }
+    check(fake.maps == chunk_count(owner) && fake.kept == 0,
+          "which are the process's only mappings, with no handle")
+    check(chunk_count(owner) <= 48 - 16, "far fewer than a child's mappings allow")
+}
+
+/// The heap's state is the owner's word and the table behind it, nothing a
+/// thread holds: several threads that take turns at its lock allocate and
+/// free at once without losing a block.
+static THREADS: Int = 4
+static ROUNDS: Int = 3_000
+
+struct Shared {
+    fake: Fake,
+    owner: UInt,
+}
+
+unsafe static var BLOCKS: [UInt; 4096] = [0; 4096]
+unsafe static var BAD: [Int; 8] = [0; 8]
+
+func worker(shared: &Mutex<Shared>, index: Int) unsafe {
+    var seed: UInt64 = 777 + (index as UInt64)
+    var mine: [UInt; 64] = [0; 64]
+    var sizes: [UInt; 64] = [0; 64]
+    var round = 0
+    while round < ROUNDS {
+        seed = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+        let word = UInt.from(truncating: seed >> 17)
+        let slot = Int.from(truncating: word % 64)
+        let tag = UInt8.from(truncating: index * 64 + slot + 1)
+        if mine[slot] != 0 {
+            if not intact(mine[slot], sizes[slot], tag) {
+                BAD[index] = BAD[index] + 1
+            }
+            borrow var s = shared.lock() {
+                if not chunk_free(s.owner, &var s.fake, mine[slot]) {
+                    BAD[index] = BAD[index] + 1
+                }
+            }
+            mine[slot] = 0
+        } else {
+            let size: UInt = 8 + (word >> 20) % 3000
+            let block = borrow var s = shared.lock() {
+                chunk_alloc(&var s.owner, &var s.fake, size, 8)
+            }
+            if block != 0 {
+                fill(block, size, tag)
+                mine[slot] = block
+                sizes[slot] = size
+            }
+        }
+        round = round + 1
+    }
+    var slot = 0
+    while slot < 64 {
+        if mine[slot] != 0 {
+            borrow var s = shared.lock() {
+                if not chunk_free(s.owner, &var s.fake, mine[slot]) {
+                    BAD[index] = BAD[index] + 1
+                }
+            }
+        }
+        slot = slot + 1
+    }
+}
+
+func threads() unsafe {
+    let fake = Fake.fresh(1900)
+    let shared = try! Arc(value: Mutex(value: Shared(fake: fake, owner: 0)))
+    var handles = Vector<Thread<Void>>()
+    var i = 0
+    while i < THREADS {
+        let share = shared
+        let index = i
+        try! handles.push(try! Thread.spawn { [share, index] in
+            worker(&share.value(), index)
+        })
+        i = i + 1
+    }
+    i = 0
+    while i < THREADS {
+        var handle = handles.pop()!
+        let _ = handle.join()
+        i = i + 1
+    }
+    i = 0
+    while i < THREADS {
+        check(BAD[i] == 0, "no thread lost or corrupted a block")
+        i = i + 1
+    }
+    borrow var s = shared.value().lock() {
+        check(all_merged(&var s.owner, &var s.fake), "the threads gave every byte back")
+    }
+}
+
+func main() {
+    chunks_double()
+    chunks_descend()
+    free_finds_chunk()
+    own_chunk()
+    large_blocks()
+    vector_doubling()
+    chunk_edges()
+    own_chunk_unmap_refused()
+    refusals()
+    first_chunks()
+    shorter_chunk()
+    random_run()
+    lines()
+    threads()
+}

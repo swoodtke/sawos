@@ -771,3 +771,129 @@ func rights_word(handle: UInt) unsafe -> UInt {
                             (&var rights) as UnsafePointer<UInt>)
     rights
 }
+
+// -----------------------------------------------------------------------------
+// A chunked heap's chunks
+// -----------------------------------------------------------------------------
+//
+// A heap over a pool others grow in too (`sosrt.chunks`) asks for chunks, each
+// an allocation from anywhere in the pool mapped wherever the kernel places
+// it, with no room kept above it. Every op answers at once or ends the
+// process inside the kernel, as the growth's do, so the whole of a chunk's
+// making is check-free and runs inside the heap's lock.
+//
+// The `Memory` is released as soon as it is mapped: the row holds the bytes
+// (spec §2.5), so a chunk costs a `Mapping` row and, while its handle is kept
+// for an unmap, a handle. A chunk that is not kept leaves its row installed
+// until the process ends, which is what a heap's memory is.
+
+import sosrt.chunks.{ChunkSource, Mapped, chunk_alloc, chunk_free, chunk_bytes}
+import sosrt.{adopt_chunked_heap}
+import sos.floor.{sos_mapping_unmap}
+
+/// The rights a chunk's `Memory` must hold, and its `Mapping` to be located.
+static CHUNK_MEMORY_SPENT: UInt = ((MemoryRight.Map as UInt)
+                                   | (MemoryRight.MapWrite as UInt))
+
+/// The kernel behind a chunked heap, `PoolHeap` at `heap`.
+struct PoolChunks {
+    heap: UInt,
+}
+
+extension PoolChunks: ChunkSource {
+    func map(&var self, len: UInt, keep: Bool) unsafe sync -> Mapped {
+        let heap = self.heap as UnsafePointer<PoolHeap>
+        var memory: UInt = NO_HANDLE
+        let cut = sos_pool_allocate(heap[0].pool, len, 0,
+                                    AllocateFrom.Any as UInt,
+                                    (&var memory) as UnsafePointer<UInt>)
+        if cut != STATUS_OK {
+            refuse(heap, cut, QuotaKind.Memory)
+            return Mapped(base: 0, handle: 0,
+                          shorter: cut == (SosStatus.NoMemory as UInt))
+        }
+        if (rights_word(memory) & CHUNK_MEMORY_SPENT) != CHUNK_MEMORY_SPENT {
+            let _ = sos_handle_release(memory)
+            heap[0].refusal = GrowRefusal.Rights
+            heap[0].spent = true
+            return Mapped(base: 0, handle: 0, shorter: false)
+        }
+        var mapping: UInt = NO_HANDLE
+        let mapped = sos_memory_map(memory, heap[0].process, HEAP_ACCESS, 0,
+                                    (&var mapping) as UnsafePointer<UInt>)
+        let _ = sos_handle_release(memory)
+        if mapped != STATUS_OK {
+            refuse(heap, mapped, QuotaKind.Mapping)
+            return Mapped(base: 0, handle: 0, shorter: false)
+        }
+        let wanted = if keep {
+            MAPPING_SPENT_CHUNK_KEPT
+        } else {
+            MAPPING_SPENT_CHUNK
+        }
+        if (rights_word(mapping) & wanted) != wanted {
+            // The row stays installed, which only the process's end removes.
+            let _ = sos_handle_release(mapping)
+            heap[0].refusal = GrowRefusal.Rights
+            heap[0].spent = true
+            return Mapped(base: 0, handle: 0, shorter: false)
+        }
+        let base = try call_value(mapping, MappingOp.Base as UInt, 0, 0, 0) catch {
+            0
+        }
+        if keep {
+            return Mapped(base: base, handle: mapping, shorter: false)
+        }
+        let _ = sos_handle_release(mapping)
+        Mapped(base: base, handle: 0, shorter: false)
+    }
+
+    func unmap(&var self, handle: UInt) unsafe sync -> Bool {
+        if sos_mapping_unmap(handle) != STATUS_OK {
+            return false
+        }
+        let _ = sos_handle_release(handle)
+        true
+    }
+
+    func grain(&self) unsafe sync -> UInt {
+        let heap = self.heap as UnsafePointer<PoolHeap>
+        heap[0].grain
+    }
+
+    func total(&self) unsafe sync -> UInt {
+        let heap = self.heap as UnsafePointer<PoolHeap>
+        heap[0].total
+    }
+}
+
+static MAPPING_SPENT_CHUNK: UInt = MappingRight.Base as UInt
+static MAPPING_SPENT_CHUNK_KEPT: UInt = ((MappingRight.Base as UInt)
+                                         | (MappingRight.Unmap as UInt))
+
+/// A chunked heap's allocation: `size` bytes aligned to `align` from the heap
+/// at `heap`, a `PoolHeap`, or 0.
+func chunked_alloc(heap: UInt, size: UInt, align: UInt) unsafe sync -> UInt {
+    let at = heap as UnsafePointer<PoolHeap>
+    var source = PoolChunks(heap: heap)
+    let block = chunk_alloc(&var at[0].chunks, &var source, size, align)
+    at[0].heap.size = chunk_bytes(at[0].chunks)
+    block
+}
+
+/// A chunked heap's free: 1 when `block` was a live block of the heap, else 0.
+func chunked_free(heap: UInt, block: UInt) unsafe sync -> UInt {
+    let at = heap as UnsafePointer<PoolHeap>
+    var source = PoolChunks(heap: heap)
+    let freed = chunk_free(at[0].chunks, &var source, block)
+    at[0].heap.size = chunk_bytes(at[0].chunks)
+    if freed { 1 } else { 0 }
+}
+
+/// Adopt `pool` as heap `slot`'s, a chunked heap: `sosrt.adopt_chunked_heap`
+/// with these operations. False when the slot has a heap already.
+public func adopt_shared_heap(slot: Int, pool: UInt, process: UInt, total: UInt,
+                              grain: UInt) unsafe -> Bool {
+    adopt_chunked_heap(slot, pool, process, total, grain, chunked_alloc,
+                       chunked_free)
+}

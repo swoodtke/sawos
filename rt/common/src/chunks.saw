@@ -1,0 +1,444 @@
+//! A heap that grows by chunks, for a pool other processes grow in too.
+//!
+//! The one-region heap (`heap.saw`, grown by `extend`) needs the pool's next
+//! bytes and the next addresses, and in a shared pool another allocation lies
+//! there. This heap needs neither: each growth is a chunk, an allocation of
+//! its own mapped wherever the kernel places it, and the chunks need not be
+//! near each other. Each chunk is one `UnsafeHeap` over its own region.
+//!
+//! The table of chunks lives at the front of the first chunk, so a process
+//! that never asks for growth by chunks has no table, and its address is
+//! kept in the owner's word (`PoolHeap.chunks`), zero until the first
+//! allocation. It is sorted by address.
+//!
+//! - **Sizes.** The first chunk is `CHUNK_FIRST` (less for a small pool, which
+//!   never gives up more than an eighth of its bytes to it) and each chunk is
+//!   twice the one before, up to `CHUNK_LIMIT`. The doubling keeps the number
+//!   of chunks, which is the number of mappings a process spends, to the
+//!   logarithm of its heap's size, and the limit keeps one chunk from taking
+//!   a pool's largest free range for blocks that are small.
+//! - **A block too large for the next chunk** has the first length of the
+//!   doubling that holds it, as long as that is no more than `CHUNK_LIMIT`,
+//!   and the doubling goes on from there. Such a chunk is regular: it is kept
+//!   for the process's life, so a block's bytes stay with the process when it
+//!   is freed, for the blocks after it.
+//! - **A block no chunk of the doubling could hold**, or one the pool could
+//!   not be given a chunk for, has a chunk of its own, exactly as long as it
+//!   needs, which serves nothing else and is unmapped and given back when the
+//!   block is freed. A chunk the pool could not give at a length is tried at
+//!   half of it, and so on down to `CHUNK_FLOOR` (or the shortest that holds
+//!   the block), and then as a chunk of its own: a shared pool's free bytes
+//!   are what the others left.
+//! - **A free** finds the chunk of its block by a binary search of the table,
+//!   so it costs the logarithm of the chunks (at most five steps) and then
+//!   the heap's own constant time. An allocation tries the chunk that served
+//!   last and then the others in address order, so it costs a try of each
+//!   chunk at worst, which is the heap's constant time at best and a walk of
+//!   one list at worst.
+//! - **Refusals.** A request no chunk serves and no new chunk holds is
+//!   answered with zero. What the kernel refused is the source's to say: the
+//!   source gives back what it made when a later step of the chunk fails, and
+//!   this module makes a chunk only when its table has a row for it, so
+//!   nothing is made that cannot be kept.
+//!
+//! The owner serializes the calls. It names no lock and no linker symbol, so
+//! it compiles hosted for its tests; `sos.rt` is the source over the kernel.
+
+import sosrt.heap.{UnsafeHeap, front_bytes, block_bytes}
+
+/// How many chunks a process holds at most, whatever the kernel allows.
+public static CHUNKS_MAX: Int = 32
+
+/// The first chunk's length for a pool that can spare it.
+public static CHUNK_FIRST: UInt = 262_144
+
+/// The length the doubling stops at.
+public static CHUNK_LIMIT: UInt = 16_777_216
+
+/// The shortest chunk of the doubling: a pool that has no more is refused.
+public static CHUNK_FLOOR: UInt = 4096
+
+/// Bytes a chunk keeps for the base's alignment and the granule.
+static SLACK: UInt = 128
+
+/// The alignment of a chunk's region and of the table.
+static REGION_ALIGN: UInt = 16
+
+/// What a source answers to a request for a chunk.
+public struct Mapped {
+    /// Where the chunk lies, or 0 when it was refused.
+    base: UInt,
+    /// What `unmap` takes, for a chunk asked to be kept; else 0.
+    handle: UInt,
+    /// Whether a shorter chunk might be given: the pool, and not a quota, was
+    /// what refused.
+    shorter: Bool,
+}
+
+/// What the heap asks of the system: memory in chunks. Both calls answer at
+/// once and neither allocates.
+public trait ChunkSource {
+    /// Map `len` bytes (a multiple of `grain()`) for reading and writing,
+    /// wherever there is room, and answer where. With `keep` the chunk's
+    /// handle is answered too and the chunk may be unmapped later. A refusal
+    /// leaves nothing made.
+    func map(&var self, len: UInt, keep: Bool) unsafe sync -> Mapped
+
+    /// Unmap the chunk `handle` names and give its bytes back. False leaves
+    /// the chunk mapped.
+    func unmap(&var self, handle: UInt) unsafe sync -> Bool
+
+    /// The unit chunk lengths are a multiple of.
+    func grain(&self) unsafe sync -> UInt
+
+    /// The bytes the pool had free when the heap was adopted.
+    func total(&self) unsafe sync -> UInt
+}
+
+/// One chunk: its heap's region, and what unmaps it.
+struct Chunk {
+    /// The heap's base, `REGION_ALIGN`-aligned.
+    base: UInt,
+    /// The heap's bytes.
+    len: UInt,
+    handle: UInt,
+    /// Whether the chunk is for one block and goes back with it.
+    own: Bool,
+}
+
+/// The table, at the front of the first chunk.
+struct ChunkTable {
+    count: Int,
+    /// The length the next chunk of the doubling has.
+    next: UInt,
+    /// The chunk that served last.
+    hint: Int,
+    /// The bytes of every chunk's heap.
+    total: UInt,
+    chunks: [Chunk; CHUNKS_MAX],
+}
+
+static EMPTY: Chunk = Chunk(base: 0, len: 0, handle: 0, own: false)
+
+func round_up(value: UInt, to: UInt) -> UInt {
+    (value &+ to &- 1) & ~(to &- 1)
+}
+
+/// The next length to try after `len` was refused: half of it, in units of
+/// `grain`, or 0 when `len` is the shortest there is. Half of one unit is
+/// rounded up to that unit again, so the caller's loop ends here and not by
+/// the pool's answer.
+func halved(len: UInt, grain: UInt) -> UInt {
+    let half = round_up(len >> 1, grain)
+    if len <= CHUNK_FLOOR || half >= len {
+        return 0
+    }
+    half
+}
+
+func table_bytes() -> UInt {
+    round_up((sizeof<ChunkTable>() as UInt), REGION_ALIGN)
+}
+
+/// The bytes of heap a chunk of `len` mapped bytes needs for a block of
+/// `need`, with `extra` bytes in front of its heap.
+func fits(len: UInt, need: UInt, extra: UInt) -> Bool {
+    let spent = need &+ front_bytes(len) &+ SLACK &+ extra
+    spent >= need && len >= spent
+}
+
+/// The length of a chunk of its own for a block of `need`, a multiple of
+/// `grain`.
+func own_len(need: UInt, grain: UInt) -> UInt {
+    round_up(need &+ front_bytes(need &+ SLACK) &+ SLACK, grain)
+}
+
+func at_table(at: UInt) unsafe -> UnsafePointer<ChunkTable> {
+    at as UnsafePointer<ChunkTable>
+}
+
+func heap_of(chunk: &Chunk) unsafe -> UnsafeHeap {
+    UnsafeHeap(base: chunk.base, size: chunk.len, largest: chunk.len)
+}
+
+/// `size` bytes aligned to `align` from the heap of `owner`'s table, which is
+/// made with the first chunk, or 0.
+public func chunk_alloc<S: ChunkSource>(
+    owner: &var UInt, source: &var S, size: UInt, align: UInt
+) unsafe -> UInt {
+    let need = block_bytes(size, align)
+    if need == 0 {
+        return 0
+    }
+    if owner == 0 && not first_chunk(&var owner, &var source, need) {
+        return 0
+    }
+    let table = at_table(owner)
+    let served = serve(table, size, align)
+    if served != 0 {
+        return served
+    }
+    grow(table, &var source, need, size, align)
+}
+
+/// Make the first chunk and the table in it. False when the pool gave no
+/// chunk, and nothing was made.
+func first_chunk<S: ChunkSource>(owner: &var UInt, source: &var S,
+                                 need: UInt) unsafe -> Bool {
+    let grain = source.grain()
+    var len = CHUNK_FIRST
+    let total = source.total()
+    while len > CHUNK_FLOOR && len &* 8 > total {
+        len = len >> 1
+    }
+    len = round_up(len, grain)
+    var mapped = Mapped(base: 0, handle: 0, shorter: false)
+    while true {
+        if not fits(len, 0, table_bytes() &+ REGION_ALIGN) {
+            return false
+        }
+        mapped = source.map(len, false)
+        if mapped.base != 0 || not mapped.shorter {
+            break
+        }
+        let half = halved(len, grain)
+        if half == 0 {
+            break
+        }
+        len = half
+    }
+    if mapped.base == 0 {
+        return false
+    }
+    let at = round_up(mapped.base, REGION_ALIGN)
+    let table = at_table(at)
+    let doubled = len &* 2
+    let next = if doubled > CHUNK_LIMIT { CHUNK_LIMIT } else { doubled }
+    table[0] = ChunkTable(count: 0, next: next, hint: 0, total: 0,
+                          chunks: [EMPTY; CHUNKS_MAX])
+    let region = round_up(at &+ table_bytes(), REGION_ALIGN)
+    let end = mapped.base &+ len
+    add(table, region, end &- region, 0, false)
+    owner = at
+    true
+}
+
+/// Put a chunk of `len` heap bytes at `base` in the table, in address order,
+/// and answer its index. The table has room: the caller looked.
+func add(table: UnsafePointer<ChunkTable>, base: UInt, len: UInt,
+         handle: UInt, own: Bool) unsafe -> Int {
+    // The heap trusts its control block's first word to read zero until it
+    // makes the block, and a mapped chunk holds whatever the pool's bytes did.
+    UnsafeMemory<UInt, Normal>(base).write(0)
+    var at = table[0].count
+    while at > 0 && table[0].chunks[at &- 1].base > base {
+        table[0].chunks[at] = table[0].chunks[at &- 1]
+        at = at &- 1
+    }
+    table[0].chunks[at] = Chunk(base: base, len: len, handle: handle, own: own)
+    table[0].count = table[0].count &+ 1
+    table[0].total = table[0].total &+ len
+    table[0].hint = at
+    at
+}
+
+/// Take row `index` out of the table.
+func remove(table: UnsafePointer<ChunkTable>, index: Int) unsafe {
+    table[0].total = table[0].total &- table[0].chunks[index].len
+    var at = index
+    while at &+ 1 < table[0].count {
+        table[0].chunks[at] = table[0].chunks[at &+ 1]
+        at = at &+ 1
+    }
+    table[0].count = table[0].count &- 1
+    table[0].chunks[table[0].count] = EMPTY
+    table[0].hint = 0
+}
+
+/// A block from the chunk that served last, or the others in address order,
+/// or 0. A chunk of its own serves nothing but its one block.
+func serve(table: UnsafePointer<ChunkTable>, size: UInt,
+           align: UInt) unsafe -> UInt {
+    let count = table[0].count
+    var step = 0
+    while step < count {
+        var index = table[0].hint &+ step
+        if index >= count {
+            index = index &- count
+        }
+        if not table[0].chunks[index].own {
+            let heap = heap_of(&table[0].chunks[index])
+            let block = heap.alloc(size, align)
+            if block != 0 {
+                table[0].hint = index
+                return block
+            }
+        }
+        step = step &+ 1
+    }
+    0
+}
+
+/// Make a chunk for a block of `need` and serve it from there, or 0.
+func grow<S: ChunkSource>(table: UnsafePointer<ChunkTable>, source: &var S,
+                          need: UInt, size: UInt, align: UInt) unsafe -> UInt {
+    if table[0].count >= CHUNKS_MAX {
+        return 0
+    }
+    let grain = source.grain()
+    var len = round_up(table[0].next, grain)
+    // The doubling goes on to the first length that holds the block, as far as
+    // CHUNK_LIMIT: a block that large has a chunk of the doubling, which the
+    // blocks after it share.
+    while len < CHUNK_LIMIT && not fits(len, need, REGION_ALIGN) {
+        len = len &* 2
+    }
+    var made = false
+    var refused = false
+    while fits(len, need, REGION_ALIGN) {
+        let mapped = source.map(len, false)
+        if mapped.base != 0 {
+            let base = round_up(mapped.base, REGION_ALIGN)
+            let _ = add(table, base, mapped.base &+ len &- base, 0, false)
+            if len >= table[0].next {
+                let doubled = len &* 2
+                table[0].next = if doubled > CHUNK_LIMIT {
+                    CHUNK_LIMIT
+                } else {
+                    doubled
+                }
+            }
+            made = true
+            break
+        }
+        if not mapped.shorter {
+            refused = true
+        }
+        let half = halved(len, grain)
+        if refused || half == 0 {
+            break
+        }
+        len = half
+    }
+    if made {
+        return serve(table, size, align)
+    }
+    // A quota or a right that refused a chunk refuses a smaller one too.
+    if refused {
+        return 0
+    }
+    own_chunk(table, &var source, need, size, align)
+}
+
+/// A chunk for this block alone, which is unmapped when it is freed.
+func own_chunk<S: ChunkSource>(table: UnsafePointer<ChunkTable>,
+                               source: &var S, need: UInt, size: UInt,
+                               align: UInt) unsafe -> UInt {
+    let len = own_len(need, source.grain())
+    let mapped = source.map(len, true)
+    if mapped.base == 0 {
+        return 0
+    }
+    let base = round_up(mapped.base, REGION_ALIGN)
+    let index = add(table, base, mapped.base &+ len &- base, mapped.handle,
+                    true)
+    let heap = heap_of(&table[0].chunks[index])
+    let block = heap.alloc(size, align)
+    // A chunk of `own_len` holds its block, so this is a guard and not a path:
+    // were a source to hand back less than it was asked for, no mapping leaks.
+    if block == 0 {
+        if source.unmap(mapped.handle) {
+            remove(table, index)
+        } else {
+            table[0].chunks[index].own = false
+        }
+    }
+    block
+}
+
+/// The index of the chunk whose heap's region holds `block`, or -1.
+func find(table: UnsafePointer<ChunkTable>, block: UInt) unsafe -> Int {
+    var low = 0
+    var high = table[0].count
+    while low < high {
+        let mid = low &+ (high &- low) / 2
+        if table[0].chunks[mid].base <= block {
+            low = mid &+ 1
+        } else {
+            high = mid
+        }
+    }
+    if low == 0 {
+        return -1
+    }
+    let index = low &- 1
+    if block &- table[0].chunks[index].base < table[0].chunks[index].len {
+        return index
+    }
+    -1
+}
+
+/// Free `block`, which must be a live block of one of the table's chunks:
+/// false when it is not, and nothing was changed. A block that is a chunk's
+/// own gives the chunk back.
+public func chunk_free<S: ChunkSource>(owner: UInt, source: &var S,
+                                       block: UInt) unsafe -> Bool {
+    if owner == 0 {
+        return false
+    }
+    let table = at_table(owner)
+    let index = find(table, block)
+    if index < 0 {
+        return false
+    }
+    let heap = heap_of(&table[0].chunks[index])
+    if not heap.holds(block) {
+        return false
+    }
+    if table[0].chunks[index].own {
+        if source.unmap(table[0].chunks[index].handle) {
+            remove(table, index)
+            return true
+        }
+        table[0].chunks[index].own = false
+    }
+    heap.free(block)
+    true
+}
+
+/// How many chunks the table holds.
+public func chunk_count(owner: UInt) unsafe -> Int {
+    if owner == 0 {
+        return 0
+    }
+    at_table(owner)[0].count
+}
+
+/// The bytes of every chunk's heap.
+public func chunk_bytes(owner: UInt) unsafe -> UInt {
+    if owner == 0 {
+        return 0
+    }
+    at_table(owner)[0].total
+}
+
+/// The heap's base and length of chunk `index`, in address order.
+public func chunk_at(owner: UInt, index: Int) unsafe -> (UInt, UInt) {
+    let table = at_table(owner)
+    (table[0].chunks[index].base, table[0].chunks[index].len)
+}
+
+/// The largest block, aligned to 8, that a chunk of `len` bytes is made for.
+public func largest_block(len: UInt) -> UInt {
+    var low: UInt = 0
+    var high = len
+    while low < high {
+        let mid = low &+ (high &- low &+ 1) / 2
+        if fits(len, block_bytes(mid, 8), REGION_ALIGN) {
+            low = mid
+        } else {
+            high = mid &- 1
+        }
+    }
+    low
+}

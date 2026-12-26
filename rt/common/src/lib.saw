@@ -811,6 +811,15 @@ func line_put(buf: UInt, fill: UInt, byte: UInt8) unsafe -> UInt {
 // process answers with its pool's, its `Memory`'s and its `Mapping`'s ops
 // (`kernel/sysapi/src/rt.saw`); the kernel, which adopts no heap, answers no.
 //
+// A heap over a pool that others grow in too is a chunked heap
+// (`adopt_chunked_heap`, `chunks.saw`): its bytes are chunks, each mapped
+// wherever the kernel places it, and it needs neither the pool's next bytes
+// nor the next addresses. Its operations are reached through the addresses
+// `adopt_chunked_heap` is given, so a process that adopts none has none of
+// their code, and its table lives in its first chunk. It is `chunk_serve`
+// and the free's branch that tell it from the one-region heap, whose
+// behaviour and numbers they leave as they were.
+//
 // Each slot has a lock of its own, so two heaps never contend, and no path
 // holds two locks. Every window runs inside the calling thread's section
 // (`window_open`), which defers preemption of the holder; the slot's lock is
@@ -878,6 +887,12 @@ public struct PoolHeap {
     refusal: GrowRefusal,
     /// The `QuotaKind` number a `Quota` refusal names.
     quota: UInt,
+    /// Whether the heap grows by chunks (`adopt_chunked_heap`) and not by
+    /// extending one region.
+    chunked: Bool,
+    /// The address of a chunked heap's table of chunks, zero until its first
+    /// allocation (`chunks.saw`).
+    chunks: UInt,
 }
 
 /// One lock per slot.
@@ -950,10 +965,29 @@ public func heap_alloc(slot: Int, size: UInt, align: UInt) -> UInt {
     let section = window_open()
     heap_arrive(slot)
     let block = borrow var h = HEAPS[slot].lock() {
-        if h.adopted { serve(&var h, size, align) } else { 0 }
+        if h.chunked {
+            chunk_serve(&var h, size, align)
+        } else if h.adopted {
+            serve(&var h, size, align)
+        } else {
+            0
+        }
     }
     window_close(section)
     block
+}
+
+/// Serve from a chunked heap: its operation, unless a refusal spent it. Only a
+/// right the pool's or the mapping's handle lacks spends a chunked heap, and
+/// every chunk's handles come from the same pool and ceilings, so that
+/// refusal comes at the first chunk and never after a block was served.
+func chunk_serve(h: &var PoolHeap, size: UInt, align: UInt) unsafe -> UInt {
+    if h.spent {
+        return 0
+    }
+    let op = FuncPointer<(UInt, UInt, UInt) unsafe sync -> UInt>.from_raw(
+        CHUNK_ALLOC_AT as UnsafePointer<UInt8>)
+    op(((&var h) as UnsafePointer<PoolHeap>) as UInt, size, align)
 }
 
 /// Free `block` to `slot`'s heap when the heap holds it as a live block, and
@@ -962,11 +996,17 @@ public func heap_free(slot: Int, block: UInt) unsafe -> Bool {
     let section = window_open()
     heap_arrive(slot)
     let live = borrow var h = HEAPS[slot].lock() {
-        let live = h.heap.size != 0 && h.heap.holds(block)
-        if live {
-            h.heap.free(block)
+        if h.chunked {
+            let op = FuncPointer<(UInt, UInt) unsafe sync -> UInt>.from_raw(
+                CHUNK_FREE_AT as UnsafePointer<UInt8>)
+            op(((&var h) as UnsafePointer<PoolHeap>) as UInt, block) != 0
+        } else {
+            let live = h.heap.size != 0 && h.heap.holds(block)
+            if live {
+                h.heap.free(block)
+            }
+            live
         }
-        live
     }
     window_close(section)
     live
@@ -982,6 +1022,46 @@ public func heap_state(slot: Int) unsafe -> HeapState {
     }
     window_close(section)
     state
+}
+
+/// The addresses of a chunked heap's two operations, an allocation and a
+/// free, each given the heap's address, which `sos.rt` hands over when the
+/// first chunked heap is adopted and which are zero until then. Reached
+/// through their addresses so that a process that adopts no chunked heap
+/// links none of the chunks' code.
+unsafe static var CHUNK_ALLOC_AT: UInt = 0
+unsafe static var CHUNK_FREE_AT: UInt = 0
+
+/// Make `slot` a heap over a pool that others grow in too: it grows by
+/// chunks, each mapped where the kernel places it, with `alloc` and `free`
+/// as its operations, and never needs the pool's next bytes. Its arguments
+/// are `adopt_heap`'s. False when the slot has a heap already.
+public func adopt_chunked_heap(slot: Int, pool: UInt, process: UInt,
+                               total: UInt, grain: UInt,
+                               alloc: FuncPointer<(UInt, UInt, UInt) unsafe sync -> UInt>,
+                               free: FuncPointer<(UInt, UInt) unsafe sync -> UInt>) unsafe -> Bool {
+    let section = window_open()
+    heap_arrive(slot)
+    let taken = borrow var h = HEAPS[slot].lock() {
+        if h.adopted {
+            false
+        } else {
+            CHUNK_ALLOC_AT = alloc.address()
+            CHUNK_FREE_AT = free.address()
+            h.pool = pool
+            h.process = process
+            h.total = total
+            h.grain = grain
+            h.adopted = true
+            h.chunked = true
+            true
+        }
+    }
+    window_close(section)
+    if taken {
+        ADOPTED[slot].store(1)
+    }
+    taken
 }
 
 /// `slot`'s pool handle and grain, for a share. The pool's word is written

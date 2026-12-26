@@ -20,8 +20,8 @@
 //! This image's kernel arms no tick, so the launcher parks in each wait and
 //! the child's death, or its signal, is what brings it back.
 
-import sos.{System, Process, BootSet, Memory, Pool, Event,
-            Heap, HeapRefusal, SosStatus, SystemRight,
+import sos.{System, Process, BootSet, Memory, Pool, Event, adopt_shared_pool,
+            this_core, Heap, HeapRefusal, SosStatus, SystemRight,
             ProcessRight, PoolRight, MemoryRight, MappingRight, MapAccess,
             QuotaKind, AllocateFrom, ALL_RIGHTS,
             PipeHandles, PipeMsg, PIPE_BODY_BYTES}
@@ -36,6 +36,8 @@ static TAG_ROLE: UInt = 2
 static TAG_READY: UInt = 3
 static TAG_GO: UInt = 4
 static TAG_INLET: UInt = 5
+/// The pool a chunked heap is made over, a sibling of the launcher's.
+static TAG_SHARED: UInt = 6
 
 static KEY_DEATH: UInt = 6
 static KEY_READY: UInt = 8
@@ -81,6 +83,11 @@ static ROLE_WRONG_FREE: UInt = 14
 static ROLE_ZERO: UInt = 15
 static ROLE_HEAPLESS: UInt = 16
 static ROLE_SIZING: UInt = 17
+static ROLE_CHUNKS_A: UInt = 18
+static ROLE_CHUNK_HOLD: UInt = 20
+static ROLE_CHUNK_QUOTA: UInt = 21
+static ROLE_CHUNK_POOL: UInt = 22
+static ROLE_CHUNK_CORES: UInt = 23
 
 /// The heap cases, one per root package.
 public enum Case {
@@ -106,6 +113,10 @@ public enum Case {
     case Revoked,
     case Lock,
     case Cores,
+    case ChunkShare,
+    case ChunkEnd,
+    case ChunkLimits,
+    case ChunkCores,
 }
 
 // =============================================================================
@@ -121,6 +132,8 @@ struct Kit {
     image: Memory,
     dest: Memory,
     set: BootSet,
+    /// The row of the case's first pool.
+    pool_row: UInt,
 }
 
 extension Kit: NoCopy {}
@@ -143,7 +156,7 @@ public func launch(boot: UInt, which: Case) {
     let image = take_memory(&var set, ROW_IMAGE)
     let dest = take_memory(&var set, ROW_DEST)
     var kit = Kit(system: move system, proc: move proc, image: move image,
-                  dest: move dest, set: move set)
+                  dest: move dest, set: move set, pool_row: ROW_POOL)
     try run_case(&var kit, which) catch {
         print("SOS heaplaunch: refused: {}", error)
         let _ = kit.system.shutdown(EXIT_FAILED)
@@ -180,6 +193,10 @@ func run_case(kit: &var Kit, which: Case) -> Result<Void, SosStatus> {
         case Revoked -> try bare(&var kit, "revoked", ROLE_ZERO),
         case Lock -> try bare(&var kit, "lock", ROLE_ZERO),
         case Cores -> try cores(&var kit),
+        case ChunkShare -> try chunk_share(&var kit),
+        case ChunkEnd -> try chunk_end(&var kit),
+        case ChunkLimits -> try chunk_limits(&var kit),
+        case ChunkCores -> try chunk_cores(&var kit),
     }
     return
 }
@@ -198,7 +215,7 @@ func take_memory(set: &var BootSet, row: UInt) -> Memory {
 /// Pool row `index` of the case's, counted from the first after the child's
 /// rows.
 func pool_row(kit: &var Kit, index: UInt) -> Pool {
-    guard var record = kit.set.take(ROW_POOL + index) else {
+    guard var record = kit.set.take(kit.pool_row + index) else {
         panic("SOS heaplaunch: no pool row {}", index)
     }
     guard let pool = record.take_pool() else {
@@ -294,6 +311,143 @@ func cores(kit: &var Kit) -> Result<Void, SosStatus> {
 
 /// Cores 0 and 1.
 static BOTH_CORES: UInt8 = 3
+
+/// How many chunks each of `chunk_share`'s children makes before it checks.
+static CHUNK_STEPS: Int = 2
+
+/// A sibling of `pool` for `child`, which makes its default heap a chunked
+/// one over it.
+func give_shared(child: &Process, pool: &Pool) -> Result<Void, SosStatus> {
+    let sibling = try pool.mint(rights: HEAP_KEEP)
+    try child.give(pool: move sibling, tag: TAG_SHARED, keep: HEAP_KEEP) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    return
+}
+
+/// Wait until `ready` is signalled.
+func wait_ready(kit: &var Kit, ready: &Event) -> Result<Void, SosStatus> {
+    let waiter = try kit.proc.waiter_create()
+    try waiter.add(event: &ready, key: KEY_READY)
+    let _ = try waiter.wait()
+    return
+}
+
+/// `chunk_share`: the launcher and a child, each with a sibling of one pool
+/// as its chunked default heap, take turns at making a chunk, so that each
+/// one's next chunk lies after the other's last. Then each checks every block
+/// it holds and gives them back.
+func chunk_share(kit: &var Kit) -> Result<Void, SosStatus> {
+    let pool = pool_row(&var kit, 0)
+    let child = try create(&var kit, ROLE_CHUNKS_A)
+    let (ready, go) = try give_signals(&var kit, &child)
+    try give_shared(&child, &pool)
+    var mine = try pool.mint(rights: HEAP_KEEP)
+    try adopt_shared_pool(0, &var mine, &kit.proc)
+    try child.start(boot_tag: TAG_BOOT)
+    var next = 0
+    var step = 0
+    while step < CHUNK_STEPS {
+        try go.signal(bits: 1)
+        try wait_ready(&var kit, &ready)
+        next = launcher_grow(next, 0x77u8)
+        step = step + 1
+    }
+    try go.signal(bits: 1)
+    try wait_ready(&var kit, &ready)
+    let intact = launcher_check(next, 0x77u8)
+    print("SOS heaplaunch: chunk share: the launcher's heap grew {} times, every block kept its bytes: {}",
+          CHUNK_STEPS, yes(intact))
+    let status = try ended(&var kit, move child)
+    print("SOS heaplaunch: chunk share ended status={}", status)
+    return
+}
+
+/// The launcher's turn: a chunk's worth of blocks marked `tag`.
+func launcher_grow(from: Int, tag: UInt8) unsafe -> Int {
+    grow_once(from, 1000, tag)
+}
+
+/// Whether the launcher's blocks kept their marks, freed after.
+func launcher_check(count: Int, tag: UInt8) unsafe -> Bool {
+    var intact = true
+    var i = 0
+    while i < count {
+        if not marks_hold(KEPT_AT[i], KEPT_LEN[i], tag, i) {
+            intact = false
+        }
+        global_free(KEPT_AT[i], KEPT_LEN[i] as Int)
+        i = i + 1
+    }
+    intact
+}
+
+/// `chunk_end`: a child that holds chunks and a chunk of its own is ended;
+/// the pool has every byte back.
+func chunk_end(kit: &var Kit) -> Result<Void, SosStatus> {
+    let pool = pool_row(&var kit, 0)
+    let child = try create(&var kit, ROLE_CHUNK_HOLD)
+    let (ready, go) = try give_signals(&var kit, &child)
+    let _ = move go
+    try give_shared(&child, &pool)
+    let before = (try pool.available()).total
+    try child.start(boot_tag: TAG_BOOT)
+    try wait_ready(&var kit, &ready)
+    let held = (try pool.available()).total
+    try child.kill(code: 9)
+    let status = try ended(&var kit, move child)
+    let after = (try pool.available()).total
+    print("SOS heaplaunch: chunk end: the child held pool bytes: {}, killed with status {}, every byte is back: {}",
+          yes(held < before), status, yes(after == before))
+    return
+}
+
+/// `chunk_limits`: a child whose `Mapping` row allows three chunks, which
+/// reads the pool's bytes before and after its refusals, and then a child
+/// over a pool that runs out.
+func chunk_limits(kit: &var Kit) -> Result<Void, SosStatus> {
+    let pool = pool_row(&var kit, 0)
+    let child = try create(&var kit, ROLE_CHUNK_QUOTA)
+    let held = try child.quota_get(QuotaKind.Mapping)
+    try child.quota_set(QuotaKind.Mapping, limit: held.used + 2)
+    let (ready, go) = try give_signals(&var kit, &child)
+    try give_shared(&child, &pool)
+    try child.start(boot_tag: TAG_BOOT)
+    try wait_ready(&var kit, &ready)
+    let first = (try pool.available()).total
+    try go.signal(bits: 1)
+    try wait_ready(&var kit, &ready)
+    let second = (try pool.available()).total
+    print("SOS heaplaunch: chunk limits: the pool lost no bytes to refused chunks: {}",
+          yes(first == second))
+    try go.signal(bits: 1)
+    try finish_started(&var kit, move child, "chunk quota")
+    let small = pool_row(&var kit, 1)
+    let spent = try create(&var kit, ROLE_CHUNK_POOL)
+    try give_shared(&spent, &small)
+    try finish(&var kit, move spent, "chunk pool")
+}
+
+/// Wait for `child`, started already, and print its status word.
+func finish_started(kit: &var Kit, child: Process,
+                    round: String) -> Result<Void, SosStatus> {
+    let status = try ended(&var kit, move child)
+    print("SOS heaplaunch: {} ended status={}", round, status)
+    return
+}
+
+/// `chunk_cores`: a child on both cores whose chunked heap two threads
+/// allocate from and free to at once.
+func chunk_cores(kit: &var Kit) -> Result<Void, SosStatus> {
+    let pool = pool_row(&var kit, 0)
+    let child = try create(&var kit, ROLE_CHUNK_CORES)
+    try child.cores(mask: BOTH_CORES, main: 0)
+    try child.quota_set(QuotaKind.Thread, limit: 3)
+    try give_shared(&child, &pool)
+    try finish(&var kit, move child, "chunk cores")
+}
 
 /// A round with no heap but the child's arena.
 func bare(kit: &var Kit, round: String, role: UInt) -> Result<Void, SosStatus> {
@@ -661,6 +815,21 @@ func play(proc: &Process, set: &var BootSet,
     }
     if role == ROLE_SIZING {
         return sizing()
+    }
+    if role == ROLE_CHUNKS_A {
+        return chunks_take_turns(&proc, &var set, "the child", 0xA1u8)
+    }
+    if role == ROLE_CHUNK_HOLD {
+        return chunks_hold(&proc, &var set)
+    }
+    if role == ROLE_CHUNK_QUOTA {
+        return chunks_quota(&proc, &var set)
+    }
+    if role == ROLE_CHUNK_POOL {
+        return chunks_pool(&proc, &var set)
+    }
+    if role == ROLE_CHUNK_CORES {
+        return chunks_cores(&proc, &var set)
     }
     if role == ROLE_ZERO {
         return
@@ -1152,4 +1321,301 @@ func free_through_wrong() unsafe -> Result<Void, SosStatus> {
     print("SOS heapchild: a block from each heap: {}", yes(ours != 0))
     Heap<0>().dealloc(theirs, 64, 8)
     panic("SOS heapchild: the wrong free came back")
+}
+
+// =============================================================================
+// Chunked heaps
+// =============================================================================
+
+/// Make the default heap a chunked one over the pool the launcher gave under
+/// `TAG_SHARED`.
+func adopt_chunked(proc: &Process, set: &var BootSet) -> Result<Void, SosStatus> {
+    guard var record = set.take(TAG_SHARED) else {
+        panic("SOS heapchild: no shared pool")
+    }
+    guard let taken = record.take_pool() else {
+        panic("SOS heapchild: the shared record is no pool")
+    }
+    var pool = move taken
+    try adopt_shared_pool(0, &var pool, &proc)
+    return
+}
+
+/// Blocks a child keeps, each with its address and size.
+static KEPT: Int = 3000
+unsafe static var KEPT_AT: [UInt; 3000] = [0; 3000]
+unsafe static var KEPT_LEN: [UInt; 3000] = [0; 3000]
+
+/// The byte block `i` of a child marked `tag` holds at offset `at`.
+func mark_of(tag: UInt8, i: Int, at: UInt) -> UInt8 {
+    UInt8.from(truncating: (tag as UInt) + (i as UInt) + at)
+}
+
+func write_marks(block: UInt, len: UInt, tag: UInt8, i: Int) unsafe {
+    var at: UInt = 0
+    while at < len {
+        UnsafeMemory<UInt8, Normal>(block + at).write(mark_of(tag, i, at))
+        at = at + 1
+    }
+}
+
+func marks_hold(block: UInt, len: UInt, tag: UInt8, i: Int) unsafe -> Bool {
+    var at: UInt = 0
+    while at < len {
+        if UnsafeMemory<UInt8, Normal>(block + at).read() != mark_of(tag, i, at) {
+            return false
+        }
+        at = at + 1
+    }
+    true
+}
+
+/// Allocate blocks of `ask` bytes until the heap has grown, keeping them from
+/// slot `from`, and answer the next free slot.
+func grow_once(from: Int, ask: Int, tag: UInt8) unsafe -> Int {
+    let before = Heap<0>().info().size
+    var i = from
+    while Heap<0>().info().size == before && i < KEPT {
+        let block = global_block(ask)
+        if block == 0 {
+            panic("SOS heapchild: a block was refused before the heap grew")
+        }
+        KEPT_AT[i] = block
+        KEPT_LEN[i] = ask as UInt
+        write_marks(block, ask as UInt, tag, i)
+        i = i + 1
+    }
+    i
+}
+
+/// `chunk_share`: three turns of making a chunk, then a check of every block
+/// and a free of all.
+func chunks_take_turns(proc: &Process, set: &var BootSet, name: String,
+                       tag: UInt8) unsafe -> Result<Void, SosStatus> {
+    let (ready, go) = signals(&var set)
+    try adopt_chunked(&proc, &var set)
+    var next = 0
+    var turn = 0
+    while turn < CHUNK_STEPS {
+        try handshake_back(&proc, &ready, &go)
+        next = grow_once(next, 1000, tag)
+        try ready.signal(bits: 1)
+        turn = turn + 1
+    }
+    let grown = Heap<0>().info().size
+    try handshake_back(&proc, &ready, &go)
+    var intact = true
+    var i = 0
+    while i < next {
+        if not marks_hold(KEPT_AT[i], KEPT_LEN[i], tag, i) {
+            intact = false
+        }
+        i = i + 1
+    }
+    print("SOS heapchild: {}: the heap grew {} times, to {} chunks' bytes: {}, every block kept its bytes: {}",
+          name, CHUNK_STEPS, CHUNK_STEPS, yes(grown > 0), yes(intact))
+    i = 0
+    while i < next {
+        global_free(KEPT_AT[i], KEPT_LEN[i] as Int)
+        i = i + 1
+    }
+    try ready.signal(bits: 1)
+    return
+}
+
+/// Wait for `go`, then do the step: the launcher signals `go` for each, and
+/// reads `ready` after it.
+func handshake_back(proc: &Process, ready: &Event,
+                    go: &Event) -> Result<Void, SosStatus> {
+    let waiter = try proc.waiter_create()
+    try waiter.add(event: &go, key: KEY_GO)
+    let _ = try waiter.wait()
+    return
+}
+
+/// `chunk_end`: the heap grown to three chunks and a chunk of its own, then a
+/// signal, and a wait the launcher ends by killing this process.
+func chunks_hold(proc: &Process,
+                 set: &var BootSet) unsafe -> Result<Void, SosStatus> {
+    let (ready, go) = signals(&var set)
+    try adopt_chunked(&proc, &var set)
+    var next = 0
+    var turn = 0
+    while turn < 1 {
+        next = grow_once(next, 1000, 0x33u8)
+        turn = turn + 1
+    }
+    let big = global_block(34_000)
+    print("SOS heapchild: a chunk and a block of 34000 bytes held: {}",
+          yes(big != 0 && next > 0))
+    try handshake(&proc, &ready, &go)
+    return
+}
+
+/// `chunk_limits`, the quota's round: two chunks, which the child's
+/// `Mapping` row allows, read by the launcher; then five blocks longer than
+/// what the chunks hold, each a chunk made in the pool and refused at its
+/// mapping, and the launcher reads the pool again.
+func chunks_quota(proc: &Process,
+                  set: &var BootSet) unsafe -> Result<Void, SosStatus> {
+    let (ready, go) = signals(&var set)
+    try adopt_chunked(&proc, &var set)
+    let before = try proc.quota_get(QuotaKind.Mapping)
+    var next = grow_once(0, 1000, 0x55u8)
+    next = grow_once(next, 1000, 0x55u8)
+    let after = try proc.quota_get(QuotaKind.Mapping)
+    print("SOS heapchild: two chunks made: mapping rows +{}", after.used - before.used)
+    try handshake(&proc, &ready, &go)
+    var tries = 0
+    var served = 0
+    while tries < 5 {
+        if global_block(12_000) != 0 {
+            served = served + 1
+        }
+        tries = tries + 1
+    }
+    print("SOS heapchild: five blocks past the row, served {}", served)
+    try handshake(&proc, &ready, &go)
+    print("SOS heapchild: the heap reads {}",
+          refusal_name(&Heap<0>().info().refusal))
+    return
+}
+
+/// `chunk_limits`, the pool's round: a chunk, then a block longer than the
+/// pool's free bytes, which is refused; the blocks held kept their bytes, and
+/// once freed the heap serves again.
+func chunks_pool(proc: &Process,
+                 set: &var BootSet) unsafe -> Result<Void, SosStatus> {
+    try adopt_chunked(&proc, &var set)
+    let kept = grow_once(0, 1000, 0x44u8)
+    let huge = global_block(40_000)
+    print("SOS heapchild: the pool ran out: a block longer than the pool was served: {}, the heap reads {}",
+          yes(huge != 0), refusal_name(&Heap<0>().info().refusal))
+    var intact = true
+    var i = 0
+    while i < kept {
+        if not marks_hold(KEPT_AT[i], KEPT_LEN[i], 0x44u8, i) {
+            intact = false
+        }
+        global_free(KEPT_AT[i], 1000)
+        i = i + 1
+    }
+    let again = global_block(2000)
+    print("SOS heapchild: every block kept its bytes: {}, and after freeing them a block is served: {}",
+          yes(intact && kept > 0), yes(again != 0))
+    return
+}
+
+// `chunk_cores`: two threads of one process, A on core 0 and B on core 1,
+// make and free blocks of a chunked heap together, its chunks being made on
+// one core while the other allocates. The threads wait for each other by
+// spinning on words they write, as `core_heap`'s do.
+
+static CORE_BLOCKS: Int = 40
+static CORE_ASK: Int = 160
+static CORE_ALIGN: Int = 8
+static CORE_MARKERS: [UInt8; 2] = [0xA1, 0xB2]
+unsafe static var CORE_AT: [UInt; 200] = [0; 200]
+static CORE_STEP: [Atomic<Int>; 2]
+static CORE_RAN: [Atomic<Int>; 2]
+static CORE_STACK_WORDS: Int = 1024
+unsafe static var CORE_STACK_A: [UInt; 1024] = [0; 1024]
+unsafe static var CORE_STACK_B: [UInt; 1024] = [0; 1024]
+
+func core_stack_top(i: Int) unsafe -> UInt {
+    let base = if i == 0 {
+        ((&var CORE_STACK_A) as UnsafePointer<UInt>) as UInt
+    } else {
+        ((&var CORE_STACK_B) as UnsafePointer<UInt>) as UInt
+    }
+    base + (CORE_STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
+}
+
+func chunks_cores(proc: &Process,
+                  set: &var BootSet) -> Result<Void, SosStatus> {
+    try adopt_chunked(&proc, &var set)
+    let a = try proc.thread_create(run: core_works, arg: 0,
+                                   stack_top: core_stack_top(0))
+    let b = try proc.thread_create(run: core_works, arg: 1,
+                                   stack_top: core_stack_top(1))
+    try a.start(core: 0)
+    try b.start(core: 1)
+    let answer_a = try a.join()
+    let answer_b = try b.join()
+    let refused = answer_a / 0x1_0000 + answer_b / 0x1_0000
+    let lost = answer_a % 0x1_0000 + answer_b % 0x1_0000
+    print("SOS heapchild: cores {} and {}, {} blocks each, {} refused, {} lost",
+          CORE_RAN[0].load(), CORE_RAN[1].load(), CORE_BLOCKS, refused, lost)
+    let size = Heap<0>().info().size
+    let whole = global_block((size / 2) as Int)
+    print("SOS heapchild: after both gave back, half the heap is one block: {}",
+          yes(whole != 0))
+    return
+}
+
+func core_works(me: UInt) sync -> UInt {
+    core_steps(me as Int)
+}
+
+func core_steps(me: Int) unsafe sync -> UInt {
+    let other = 1 - me
+    CORE_RAN[me].store(this_core())
+    let first = me * CORE_BLOCKS
+    var refused: UInt = 0
+    var i = 0
+    while i < CORE_BLOCKS {
+        let block = GlobalAllocator().alloc(CORE_ASK, CORE_ALIGN)
+        if let at = block {
+            CORE_AT[first + i] = at as UInt
+            core_fill(at as UInt, CORE_MARKERS[me])
+        } else {
+            refused = refused + 1
+        }
+        i = i + 1
+    }
+    CORE_STEP[me].store(1)
+    while CORE_STEP[other].load() < 1 {
+    }
+    var lost: UInt = 0
+    i = 0
+    while i < CORE_BLOCKS {
+        let at = CORE_AT[first + i]
+        if at != 0 {
+            lost = lost + core_unmarked(at, CORE_MARKERS[me])
+        }
+        i = i + 1
+    }
+    CORE_STEP[me].store(2)
+    while CORE_STEP[other].load() < 2 {
+    }
+    let theirs = other * CORE_BLOCKS
+    i = 0
+    while i < CORE_BLOCKS {
+        let at = CORE_AT[theirs + i]
+        if at != 0 {
+            GlobalAllocator().dealloc(at as UnsafePointer<Int8>, CORE_ASK, CORE_ALIGN)
+        }
+        i = i + 1
+    }
+    refused * 0x1_0000 + lost
+}
+
+func core_fill(at: UInt, marker: UInt8) unsafe sync {
+    var byte: UInt = 0
+    while byte < (CORE_ASK as UInt) {
+        UnsafeMemory<UInt8, Normal>(at + byte).write(marker)
+        byte = byte + 1
+    }
+}
+
+func core_unmarked(at: UInt, marker: UInt8) unsafe sync -> UInt {
+    var lost: UInt = 0
+    var byte: UInt = 0
+    while byte < (CORE_ASK as UInt) {
+        if UnsafeMemory<UInt8, Normal>(at + byte).read() != marker {
+            lost = lost + 1
+        }
+        byte = byte + 1
+    }
+    lost
 }
