@@ -95,6 +95,7 @@ import hashlib
 import itertools
 import json
 import os
+import random
 import re
 import resource
 import select
@@ -2299,45 +2300,256 @@ class ToolError(Exception):
 # finishes from one that never will.
 HOSTED_TEST_TIMEOUT_S = 900
 
+# What a hosted test's processes together may hold, as a physical footprint
+# (compressed memory counted). `HOSTED_TEST_LARGEST_BYTES` is a little over
+# what the largest package's `blade test` held, the compiler and the test
+# together, when it was measured; the bound is several times that and far
+# short of what would hurt the machine (`_check_bounds_given` holds both).
+HOSTED_TEST_LARGEST_BYTES = 512 * 2**20
+HOSTED_TEST_MEMORY_BYTES = 3 * 2**30
 
-def _run_no_stdin(cmd, timeout=None, **kw):
-    """Runs `cmd` to completion with its standard input /dev/null, so a
-    program that asks a question of its terminal (`patch` does) reads the end
-    of the input instead of stopping the run, as a background job that reads
-    its terminal is stopped. The command stays in the runner's process group,
-    so a signal sent to the group reaches it. Past `timeout` seconds it is
-    killed and the command is a ToolError naming it. Answers the
-    CompletedProcess, output captured as text."""
-    _hold_blade_dir(cmd, kw.get("env"))
-    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
+# How long one hosted mutant's `blade test` may run: one test of a package
+# and the compile of its copy, which takes seconds, with room for a loaded
+# host. A mutant that removes a loop's end is found in this, not in
+# `HOSTED_TEST_TIMEOUT_S`.
+HOSTED_MUTANT_TIMEOUT_S = 180
+
+
+def _children_of(pid):
+    """The pids whose parent is `pid`: `proc_listchildpids` of the system's
+    `libproc` where there is one, else `pgrep -P` (which a sandbox that
+    refuses `ps` still allows)."""
+    lister = _child_lister()
+    if lister is not None:
+        return lister(pid)
+    out = subprocess.run(["pgrep", "-P", str(pid)], capture_output=True,
+                         text=True).stdout
+    return [int(w) for w in out.split() if w.isdigit()]
+
+
+_LISTER = []    # [the `libproc` lister, or None], made once
+
+
+def _child_lister():
+    if not _LISTER:
+        import ctypes
+
+        try:
+            lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+            lib.proc_listchildpids.argtypes = [ctypes.c_int, ctypes.c_void_p,
+                                               ctypes.c_int]
+        except (OSError, AttributeError):
+            _LISTER.append(None)
+        else:
+            def lister(pid):
+                room = (ctypes.c_int * 4096)()
+                count = lib.proc_listchildpids(pid, room,
+                                               ctypes.sizeof(room))
+                return [room[i] for i in range(max(0, count))]
+
+            _LISTER.append(lister)
+    return _LISTER[0]
+
+
+def _libproc():
+    """The system's `libproc`, with `proc_pid_rusage` typed; None where the
+    host has none (this is macOS's call, and the memory bound needs it)."""
+    import ctypes
+
+    class Rusage(ctypes.Structure):
+        # `rusage_info_v2`, whole: the call writes all of it.
+        _fields_ = [("uuid", ctypes.c_uint8 * 16)] + [
+            (name, ctypes.c_uint64) for name in (
+                "user_time", "system_time", "pkg_idle_wkups",
+                "interrupt_wkups", "pageins", "wired_size", "resident_size",
+                "phys_footprint", "start_abstime", "exit_abstime",
+                "child_user_time", "child_system_time", "child_pkg_idle_wkups",
+                "child_interrupt_wkups", "child_pageins",
+                "child_elapsed_abstime", "diskio_bytesread",
+                "diskio_byteswritten")]
+
+    try:
+        lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    except OSError:
+        return None
+    lib.proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int,
+                                    ctypes.c_void_p]
+
+    def usage(pid):
+        """(start time, physical footprint in bytes) of `pid`, or None if it
+        is gone. The footprint counts compressed and swapped memory, which
+        the resident size does not."""
+        info = Rusage()
+        if lib.proc_pid_rusage(pid, 2, ctypes.byref(info)) != 0:
+            return None
+        return info.start_abstime, info.phys_footprint
+
+    return usage
+
+
+_USAGE = []     # [the reader of a process's size, or None], made once
+
+
+def _process_usage(pid):
+    """(start time, footprint) of the process `pid`, or None once it is gone.
+    A host that says neither answers 0 for both of a process that is there: its
+    commands are still ended whole, and no memory bound holds."""
+    if not _USAGE:
+        _USAGE.append(_libproc())
+    if _USAGE[0]:
+        return _USAGE[0](pid)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return None
+    except PermissionError:
+        pass
+    return 0, 0
+
+
+class _CommandTree:
+    """The processes a command started. `look` finds the command's
+    descendants by parent and keeps each with its start time, so a process
+    that was seen and whose parent has since gone (a driver that exits and
+    leaves its child) is still the command's, and a pid reused later is not.
+    `end` ends every one of them: each is stopped first, so none can start
+    another while the rest are found, and then all are killed. A child whose
+    parent ends before any look has seen either is not found."""
+
+    def __init__(self, root):
+        self.root = root
+        self.known = {}                 # pid -> start time
+
+    def look(self):
+        """Adds what is new, below every process known and not the command
+        alone, since one whose parent has gone may start more; answers the
+        footprint of every one of the tree still alive, in bytes."""
+        if self.root not in self.known and (seen := _process_usage(self.root)):
+            self.known[self.root] = seen[0]
+        todo = self.alive()
+        while todo:
+            for pid in _children_of(todo.pop()):
+                seen = _process_usage(pid)
+                if seen and self.known.get(pid) != seen[0]:
+                    self.known[pid] = seen[0]
+                    todo.append(pid)
+        return sum(seen[1] for pid in self.alive()
+                   if (seen := _process_usage(pid)))
+
+    def alive(self):
+        return [pid for pid, began in self.known.items()
+                if (seen := _process_usage(pid)) and seen[0] == began]
+
+    def end(self):
+        stopped = set()
+        while True:
+            self.look()
+            fresh = [pid for pid in self.alive() if pid not in stopped]
+            if not fresh:
+                break
+            for pid in fresh:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.kill(pid, signal.SIGSTOP)
+                stopped.add(pid)
+        for pid in stopped:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(pid, signal.SIGKILL)
+
+
+# The longest the runner goes between two looks at a command's tree.
+WATCH_PAUSE_S = 0.25
+
+
+def _watch_command(proc, timeout, memory):
+    """Waits for `proc`, looking at its tree every `WATCH_PAUSE_S`: a test
+    that grows can take gigabytes between two looks a second apart. Answers
+    (output, error output, None) when it ends, or (output, error output, why)
+    after ending the whole tree when it passed `timeout` seconds or `memory`
+    bytes of footprint. A command with neither bound is not looked at."""
+    if timeout is None and memory is None:
+        return (*proc.communicate(), None)
+    tree = _CommandTree(proc.pid)
+    began = time.monotonic()
+    pause = 0.05
+    why = None
+    while True:
+        left = None if timeout is None else timeout - (time.monotonic() - began)
+        if left is not None and left <= 0:
+            why = f"did not finish in {timeout}s"
+            break
+        try:
+            out, err = proc.communicate(
+                timeout=pause if left is None else min(pause, left))
+            return out, err, None
+        except subprocess.TimeoutExpired:
+            pass
+        used = tree.look()
+        if memory is not None and used > memory:
+            why = (f"used {used // 2**20} MB, past its bound of "
+                   f"{memory // 2**20} MB")
+            break
+        pause = min(pause * 2, WATCH_PAUSE_S)
+    tree.end()
+    # Nothing is left to hold the pipes, unless a process was never seen.
+    try:
+        out, err = proc.communicate(timeout=2)
+    except subprocess.TimeoutExpired:
+        out, err = "", ""
+    return out, err, why
+
+
+def _run_ended(cmd, stdin, timeout=None, memory=None, **kw):
+    """Runs `cmd` to completion with `stdin` as its standard input. The
+    command stays in the runner's process group, so a signal sent to the
+    group reaches it. Past `timeout` seconds, or when its processes together
+    hold more than `memory` bytes (their physical footprint, which counts
+    compressed memory), the command and every process below it are ended and
+    the command is a ToolError naming it. Answers the CompletedProcess,
+    output captured as text."""
+    proc = subprocess.Popen(cmd, stdin=stdin,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, **kw)
-    try:
-        out, err = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        # A grandchild may still hold the pipes: take what is there and go.
-        try:
-            out, err = proc.communicate(timeout=10)
-        except subprocess.TimeoutExpired:
-            out, err = "", ""
-        raise ToolError(f"{' '.join(cmd)} did not finish in {timeout}s and "
-                        f"was ended:\n{(out or '') + (err or '')}")
+    out, err, why = _watch_command(proc, timeout, memory)
+    if why is not None:
+        raise ToolError(f"{' '.join(cmd)} {why} and was ended:\n"
+                        f"{(out or '') + (err or '')}")
     return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
 
-def _run(cmd, timeout=None, **kw):
+def _run_no_stdin(cmd, timeout=None, memory=None, **kw):
+    """`_run_ended` with the standard input /dev/null, so a program that asks
+    a question of its terminal (`patch` does) reads the end of the input
+    instead of stopping the run, as a background job that reads its terminal
+    is stopped."""
+    _hold_blade_dir(cmd, kw.get("env"))
+    return _run_ended(cmd, subprocess.DEVNULL, timeout, memory, **kw)
+
+
+def _run(cmd, timeout=None, memory=None, **kw):
     """Run a build command, raising ToolError with captured output on failure.
     Its standard input is /dev/null (`_run_no_stdin`)."""
     if kw.get("env") is None:
         kw["env"] = _environ()
     with _command(_tool_kind(cmd), " ".join(cmd[1:3])[:70],
                   (tuple(cmd), kw.get("cwd"))):
-        proc = _run_no_stdin(cmd, timeout=timeout, **kw)
+        proc = _run_no_stdin(cmd, timeout=timeout, memory=memory, **kw)
     if proc.returncode != 0:
         out = (proc.stdout or "") + (proc.stderr or "")
         raise ToolError(f"command failed ({proc.returncode}): {' '.join(cmd)}\n{out}")
     return proc
+
+
+def _blade_test(blade_bin, package, env, mutant=False, check=False):
+    """`blade test` in `package`, with the time and the memory a hosted test
+    has: every run of a hosted package's tests goes through here. A hosted
+    mutant has its own, shorter time. With `check` a failing run is a
+    ToolError (`_run`); else the finished process is answered, whatever its
+    status."""
+    run = _run if check else _run_no_stdin
+    return run([blade_bin, "test"], cwd=package, env=env,
+               timeout=(HOSTED_MUTANT_TIMEOUT_S if mutant
+                        else HOSTED_TEST_TIMEOUT_S),
+               memory=HOSTED_TEST_MEMORY_BYTES)
 
 
 # ---------------------------------------------------------------------------
@@ -4772,8 +4984,7 @@ def _check_hosted_mutant(blade_bin, mutant):
                 os.remove(os.path.join(tests, entry))
         env = _environ()
         env["SAWC"] = tc().sawc_env_value()
-        proc = _run_no_stdin([blade_bin, "test"], cwd=package, env=env,
-                             timeout=HOSTED_TEST_TIMEOUT_S)
+        proc = _blade_test(blade_bin, package, env, mutant=True)
         out = (proc.stdout or "") + (proc.stderr or "")
         if re.search(r"^ERROR\t", out, re.M):
             raise ToolError(f"hosted mutant {name} does not compile:\n{out}")
@@ -4836,8 +5047,7 @@ def _test_hosted(blade_bin, packager, jobs):
     env["SAWC"] = tc().sawc_env_value()
 
     def test(package):
-        _run([blade_bin, "test"], cwd=package, env=env,
-             timeout=HOSTED_TEST_TIMEOUT_S)
+        _blade_test(blade_bin, package, env, check=True)
 
     _pristine_tree()
     units = [(os.path.relpath(package, REPO_ROOT),
@@ -4946,8 +5156,7 @@ def _check_layouts(blade_bin, mutant=None):
         env = _environ()
         env["SAWC"] = tc().sawc_env_value()
         env["SOS_LAYOUT_HEADER"] = header
-        proc = _run_no_stdin([blade_bin, "test"], cwd=package, env=env,
-                             timeout=HOSTED_TEST_TIMEOUT_S)
+        proc = _blade_test(blade_bin, package, env)
         out = (proc.stdout or "") + (proc.stderr or "")
         if proc.returncode != 0 or not os.path.exists(header):
             raise ToolError("the layout tables' hosted test did not write "
@@ -7640,6 +7849,437 @@ def _check_signal_reaches_children_red():
         os.remove(mutant)
 
 
+def _pgrep_pids(pattern):
+    """The pids whose command line holds `pattern`."""
+    out = subprocess.run(["pgrep", "-f", pattern], capture_output=True,
+                         text=True).stdout
+    return [int(w) for w in out.split() if w.isdigit()]
+
+
+def _in_runner(runner, body, timeout=120):
+    """Runs `body`, Python, in a process of its own that has imported the
+    runner `runner` names (the runner itself, or a copy for a red case) as
+    `r`, in a session of its own, so the check's harness can end all of it
+    whatever the body did. Answers what the body printed. A body that does
+    not end by itself is the check's failure, after `timeout` seconds."""
+    module = os.path.splitext(os.path.basename(runner))[0]
+    code = (f"import os, sys, threading, time; "
+            f"sys.path.insert(0, {os.path.dirname(runner)!r}); "
+            f"import {module} as r\n{body}")
+    proc = subprocess.Popen([sys.executable, "-c", code],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True,
+                            start_new_session=True, env=_environ())
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+        return out
+    except subprocess.TimeoutExpired:
+        raise ToolError(f"a check's process did not end in {timeout}s")
+    finally:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+
+
+def _red_runner(name, old, new):
+    """A copy of this runner with the text `old` (which must be there once)
+    replaced by `new`, written beside it as `name`; answers its path."""
+    with open(os.path.abspath(__file__)) as f:
+        text = f.read()
+    if text.count(old) != 1:
+        raise ToolError(f"the red case {name} does not find its text once "
+                        f"in the runner: {old.strip()[:60]}")
+    path = os.path.join(REPO_ROOT, "tools", name)
+    with open(path, "w") as f:
+        f.write(text.replace(old, new))
+    return path
+
+
+def _red_cases(check, cases):
+    """Holds that `check` fails for each of `cases`, `(name, old, new,
+    needle)`: a copy of the runner with `old` made `new` must fail it with
+    `needle` in what it says, and a check that passes the copy, or fails it
+    otherwise, is itself the failure. The copies are run at once."""
+    def one(case):
+        name, old, new, needle = case
+        mutant = _red_runner(f"sos_runner_{name}_mutant.py", old, new)
+        try:
+            check(mutant)
+        except ToolError as e:
+            if needle not in str(e):
+                return f"{name}: the check failed it, but not as it must: {e}"
+            return None
+        finally:
+            os.remove(mutant)
+        return f"{name}: the check passed it"
+
+    with concurrent.futures.ThreadPoolExecutor(len(cases)) as pool:
+        failed = [f for f in pool.map(one, cases) if f]
+    if failed:
+        raise ToolError("a red case of the checks of how a command is ended "
+                        "was not red:\n" + "\n".join(failed))
+
+
+def _check_command_ends_whole(runner=None):
+    """Hold that a command the runner ends for its time is ended with every
+    process below it. The driver starts a program (a `sleep`) and a helper;
+    the helper starts a second `sleep` and a third program, which waits for
+    the helper to end and then starts a third `sleep`, so that the third is
+    below a process whose parent has gone. The `sleep`s have times nothing
+    else has, are found by name, and end themselves in two minutes; the
+    other programs end by themselves too.
+
+    Nothing here turns on the host's speed. Each program writes a file when
+    it is up. The helper ends only once the runner has looked at the tree
+    twice with the rest up (`_CommandTree.look`, counted), and the command's
+    time, which the runner reads from `time.monotonic`, does not begin to run
+    until the third `sleep` is up too: the runner's own clock is the check's,
+    stopped until then. A process paused for any time only delays the
+    check. After the command is ended each `sleep` is looked for; a process
+    that was killed is gone at once, so the look is short, and any left fails
+    the check. `runner` is the script to import: the runner, or a copy for a
+    red case. Needs `pgrep`."""
+    runner = runner or os.path.abspath(__file__)
+    tag = random.randrange(10**5, 10**6)
+    marks = [f"{100 + i}.{tag}" for i in range(5)]
+    where = tempfile.mkdtemp(prefix="ends-whole-")
+    quiet = "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL"
+
+    def up(name):
+        return f"open({where + '/' + name!r}, 'w').close()"
+
+    late = ("import os, subprocess, time\n"
+            "born = os.getppid()\n"
+            f"{up('late')}\n"
+            "while os.getppid() == born: time.sleep(0.05)\n"
+            f"subprocess.Popen(['sleep', {marks[3]!r}], {quiet})\n"
+            f"{up('third')}\n"
+            "time.sleep(100)")
+    helper = ("import os, subprocess, sys, time\n"
+              f"subprocess.Popen(['sleep', {marks[1]!r}], {quiet})\n"
+              f"subprocess.Popen([sys.executable, '-c', {late!r}], {quiet})\n"
+              f"{up('helper')}\n"
+              f"while not os.path.exists({where + '/released'!r}): "
+              "time.sleep(0.05)")
+    driver = ("import subprocess, sys, time\n"
+              f"subprocess.Popen(['sleep', {marks[0]!r}], {quiet})\n"
+              f"subprocess.Popen([sys.executable, '-c', {helper!r}], "
+              f"{quiet})\n"
+              f"{up('driver')}\n"
+              "time.sleep(100)")
+    body = (f"where = {where!r}\n"
+            "def there(*names):\n"
+            "    return all(os.path.exists(where + '/' + n) for n in names)\n"
+            "looked = [0]\n"
+            "real_look = r._CommandTree.look\n"
+            "def look(self):\n"
+            "    used = real_look(self)\n"
+            "    if there('driver', 'helper', 'late'):\n"
+            "        looked[0] += 1\n"
+            "        if looked[0] >= 2:\n"
+            "            open(where + '/released', 'w').close()\n"
+            "    return used\n"
+            "r._CommandTree.look = look\n"
+            "began = []\n"
+            "class Clock:\n"
+            "    def monotonic(self):\n"
+            "        if not began and there('driver', 'helper', 'late', "
+            "'third'):\n"
+            "            began.append(time.monotonic())\n"
+            "        return time.monotonic() - began[0] if began else 0.0\n"
+            "r.time = Clock()\n"
+            "try:\n"
+            f"    r._run_no_stdin([sys.executable, '-c', {driver!r}], "
+            "timeout=1, start_new_session=True)\n"
+            "except r.ToolError:\n"
+            "    print('ended')\n")
+
+    def left():
+        return [(pid, m) for m in marks for pid in _pgrep_pids(f"sleep {m}")]
+
+    # A product phase's command is ended the same way: its `sleep` leads a
+    # session of its own, which the harness's clean-up of its group would
+    # otherwise end.
+    product = ("import subprocess, sys, time\n"
+               f"subprocess.Popen(['sleep', {marks[4]!r}], {quiet}, "
+               "start_new_session=True)\n"
+               f"{up('product')}\n"
+               "time.sleep(100)")
+    body_product = (
+        f"where = {where!r}\n"
+        "began = []\n"
+        "class Clock:\n"
+        "    def monotonic(self):\n"
+        "        if not began and os.path.exists(where + '/product'):\n"
+        "            began.append(time.monotonic())\n"
+        "        return time.monotonic() - began[0] if began else 0.0\n"
+        "r.time = Clock()\n"
+        "r.PRODUCT_TIMEOUT_S = 1\n"
+        "r._PRODUCT_SCRATCH = where\n"
+        "try:\n"
+        f"    r._product_run([sys.executable, '-c', {product!r}])\n"
+        "except (r.ToolError, r.subprocess.TimeoutExpired):\n"
+        "    print('ended')\n")
+
+    try:
+        for what, script in (("command", body), ("product", body_product)):
+            said = _in_runner(runner, script)
+            if "ended" not in said:
+                raise ToolError(f"the {what} that outlives its time was not "
+                                f"ended as a failure: {said.strip()}")
+            deadline = time.monotonic() + 2
+            while left() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if left():
+                raise ToolError("a command ended for its time left its "
+                                "processes running: "
+                                + "; ".join(f"{pid} sleep {m}"
+                                            for pid, m in left()))
+    finally:
+        for pid, _ in left():
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(pid, signal.SIGKILL)
+        for pid in _pgrep_pids(where):
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(pid, signal.SIGKILL)
+        shutil.rmtree(where, ignore_errors=True)
+
+
+def _check_command_ends_whole_red():
+    """The check's red cases: a runner that ends only the command itself, and
+    one that looks for children below the command alone, and so misses what a
+    process starts whose parent has gone, and a product phase's command that is
+    ended alone, each fail `_check_command_ends_whole`. The last waits by the
+    runner's clock as the runner does, since the check stops that one until
+    the command's program is up."""
+    _red_cases(_check_command_ends_whole, [
+        ("product_alone",
+         "        return _run_ended(argv, read_fd, timeout=PRODUCT_TIMEOUT_S, "
+         "env=full)",
+         "        proc = subprocess.Popen(argv, env=full, stdin=read_fd, "
+         "stdout=subprocess.PIPE, stderr=subprocess.PIPE)\n"
+         "        began = time.monotonic()\n"
+         "        while time.monotonic() - began < PRODUCT_TIMEOUT_S:\n"
+         "            with contextlib.suppress(subprocess.TimeoutExpired):\n"
+         "                proc.wait(timeout=0.05)\n"
+         "        proc.kill()\n"
+         "        raise ToolError('ended alone')",
+         "left its processes running"),
+        ("alone", "    tree.end()\n    # Nothing is left",
+         "    proc.kill()\n    # Nothing is left",
+         "left its processes running"),
+        ("root_only", "        todo = self.alive()\n",
+         "        todo = [self.root]\n", "left its processes running")])
+
+
+def _stand_in_blade(where):
+    """A program named `blade` in `where` for the checks of a hosted test's
+    bounds: it starts a driver, which starts a program that takes memory in
+    10 MB steps to 300 MB and says so in a file; that one holds it until it
+    is ended, or for two minutes. The program that grows is the command's
+    grandchild, as a test program under `blade` is. Answers its path."""
+    grower = ("import os, time\n"
+              "held = []\n"
+              "for _ in range(30):\n"
+              "    held.append(os.urandom(10 * 2**20)); time.sleep(0.05)\n"
+              f"open({where + '/full'!r}, 'w').close()\n"
+              "time.sleep(100)")
+    driver = ("import subprocess, sys\n"
+              f"subprocess.run([sys.executable, '-c', {grower!r}])")
+    path = os.path.join(where, "blade")
+    with open(path, "w") as f:
+        f.write(f"#!{sys.executable}\n"
+                "import subprocess, sys\n"
+                f"subprocess.run([sys.executable, '-c', {driver!r}])\n")
+    os.chmod(path, 0o755)
+    return path
+
+
+def _check_memory_bound(runner=None):
+    """Hold that a hosted test whose processes hold more than the bound is
+    ended and named, however deep in the command's tree the memory is.
+    `_blade_test` runs a stand-in for Blade (`_stand_in_blade`) whose
+    grandchild takes 300 MB, with the bound set to 100 MB for the run (the
+    constant's own value is `_check_bounds_given`'s). The command must be
+    ended, and the failure must say the size and the bound after the command
+    it names.
+
+    A run that is not ended is known without waiting on the clock: the check
+    counts the runner's looks at the tree once the program has all it takes
+    and calls it not ended after three. A runner that stalls only delays
+    them. `runner` is the script to import: the runner, or a copy for a red
+    case."""
+    where = tempfile.mkdtemp(prefix="memory-bound-")
+    blade = _stand_in_blade(where)
+    body = (f"where = {where!r}\n"
+            "r.HOSTED_TEST_MEMORY_BYTES = 100 * 2**20\n"
+            "after = [0]\n"
+            "real_look = r._CommandTree.look\n"
+            "def look(self):\n"
+            "    if os.path.exists(where + '/full'):\n"
+            "        after[0] += 1\n"
+            "    return real_look(self)\n"
+            "r._CommandTree.look = look\n"
+            "said = []\n"
+            "def call():\n"
+            "    try:\n"
+            f"        r._blade_test({blade!r}, where, r._environ(), "
+            "check=True)\n"
+            "        said.append('completed')\n"
+            "    except r.ToolError as e:\n"
+            "        said.append('ended ' + ' '.join(l for l in "
+            "str(e).splitlines() if 'past its bound' in l))\n"
+            "t = threading.Thread(target=call, daemon=True)\n"
+            "t.start()\n"
+            "while t.is_alive() and after[0] < 3:\n"
+            "    time.sleep(0.02)\n"
+            "print(said[0] if said else 'not ended')\n")
+    try:
+        said = _in_runner(runner or os.path.abspath(__file__), body)
+    finally:
+        for pid in _pgrep_pids(where):
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(pid, signal.SIGKILL)
+        shutil.rmtree(where, ignore_errors=True)
+    if not re.search(r"^ended .*used \d+ MB, past its bound of 100 MB and "
+                     r"was ended", said, re.M):
+        raise ToolError("a test whose grandchild took three times the memory "
+                        f"bound was not ended and named: {said.strip()}")
+
+
+def _check_memory_bound_red():
+    """The check's red cases: a runner whose bound never trips, one that
+    counts the footprint of the command alone and one that counts it and its
+    children, and not what is below, each fail `_check_memory_bound`."""
+    count = "        return sum(seen[1] for pid in self.alive()\n"
+    _red_cases(_check_memory_bound, [
+        ("unbound", "        if memory is not None and used > memory:\n"
+                    "            why = (f",
+         "        if False and used > memory:\n            why = (f",
+         "was not ended"),
+        ("command_alone", count,
+         "        return sum(seen[1] for pid in [self.root]\n",
+         "was not ended"),
+        ("one_level", count,
+         "        return sum(seen[1] for pid in [self.root] "
+         "+ _children_of(self.root)\n", "was not ended")])
+
+
+def _blade_test_sites(path):
+    """What a runner's source does with `blade test`: the names of the
+    functions that start it themselves (a list of a Blade and "test"), and
+    for each call of `_blade_test` the function it is in, and whether it
+    gives `mutant`, `check`."""
+    with open(path) as f:
+        tree = ast.parse(f.read())
+    starts, calls = set(), []
+
+    def visit(node, inside):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            inside = node.name
+        if (isinstance(node, ast.List) and len(node.elts) == 2
+                and isinstance(node.elts[1], ast.Constant)
+                and node.elts[1].value == "test"
+                and isinstance(node.elts[0], ast.Name)
+                and node.elts[0].id.startswith("blade")):
+            starts.add(inside)
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id == "_blade_test"):
+            given = {k.arg: getattr(k.value, "value", None)
+                     for k in node.keywords}
+            calls.append((inside, bool(given.get("mutant")),
+                          bool(given.get("check"))))
+        for child in ast.iter_child_nodes(node):
+            visit(child, inside)
+
+    visit(tree, None)
+    return starts, sorted(calls)
+
+
+def _check_bounds_given(runner=None):
+    """Hold the bounds of a hosted test where they are given. Every run of a
+    package's `blade test` goes through `_blade_test`: no other function of
+    the runner starts one (but the checks of a missing Blade and of its
+    directory), and each place that calls it is the one the tree has, a
+    mutant's with `mutant` and no other's. `_blade_test` hands
+    `_run_no_stdin` the time of its kind and `HOSTED_TEST_MEMORY_BYTES`,
+    through `_run` as well, which a stand-in for `_run_no_stdin` that notes
+    what it is given shows. The memory bound is held to a range: at least
+    four times `HOSTED_TEST_LARGEST_BYTES`, and at most a quarter of the
+    machine's memory, and a mutant's time is shorter than a package's."""
+    runner = runner or os.path.abspath(__file__)
+    starts, calls = _blade_test_sites(runner)
+    others = starts - {"_blade_test", "_check_timeout_guard",
+                       "_check_blade_dir"}
+    if others:
+        raise ToolError("a hosted test is started without `_blade_test`, by "
+                        + ", ".join(sorted(others)))
+    want = [("_check_hosted_mutant", True, False),
+            ("_check_layouts", False, False),
+            ("_check_documents", False, True),
+            ("test", False, True)]
+    if calls != sorted(want):
+        raise ToolError("`_blade_test` is called as it must not be: "
+                        f"{calls}, not {sorted(want)}")
+    body = ("import subprocess\n"
+            "noted = []\n"
+            "def stand_in(cmd, timeout=None, memory=None, **kw):\n"
+            "    noted.append((timeout, memory))\n"
+            "    return subprocess.CompletedProcess(cmd, 0, '', '')\n"
+            "r._run_no_stdin = stand_in\n"
+            "env = r._environ()\n"
+            "for mutant, check in ((False, False), (True, False), "
+            "(False, True), (True, True)):\n"
+            "    r._blade_test('blade', '.', env, mutant=mutant, "
+            "check=check)\n"
+            "    want = (r.HOSTED_MUTANT_TIMEOUT_S if mutant else "
+            "r.HOSTED_TEST_TIMEOUT_S, r.HOSTED_TEST_MEMORY_BYTES)\n"
+            "    if noted[-1] != want:\n"
+            "        print('gave', noted[-1], 'for', mutant, check, "
+            "'not', want)\n"
+            "ram = os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES')\n"
+            "bound = r.HOSTED_TEST_MEMORY_BYTES\n"
+            "if not 4 * r.HOSTED_TEST_LARGEST_BYTES <= bound <= ram // 4:\n"
+            "    print('the bound', bound, 'is not in', "
+            "4 * r.HOSTED_TEST_LARGEST_BYTES, ram // 4)\n"
+            "if r.HOSTED_MUTANT_TIMEOUT_S >= r.HOSTED_TEST_TIMEOUT_S:\n"
+            "    print('a mutant has no shorter time')\n"
+            "print('checked')\n")
+    said = _in_runner(runner, body)
+    if said.strip() != "checked":
+        raise ToolError(f"the bounds of a hosted test are not given: "
+                        f"{said.strip()}")
+
+
+def _check_bounds_given_red():
+    """The check's red cases: `_run` that does not hand the bound on,
+    `_blade_test` without it, a hosted test and a mutant that start Blade
+    themselves, a mutant that does not say it is one, and a bound a thousand
+    times as large, each fail `_check_bounds_given`."""
+    _red_cases(_check_bounds_given, [
+        ("run_drops", "        proc = _run_no_stdin(cmd, timeout=timeout, "
+                      "memory=memory, **kw)",
+         "        proc = _run_no_stdin(cmd, timeout=timeout, **kw)",
+         "not given"),
+        ("test_drops", "               memory=HOSTED_TEST_MEMORY_BYTES)\n",
+         "               memory=None)\n", "not given"),
+        ("package_alone", "        _blade_test(blade_bin, package, env, "
+                          "check=True)",
+         "        _run([blade_bin, \"test\"], cwd=package, env=env)",
+         "without `_blade_test`"),
+        ("mutant_alone", "        proc = _blade_test(blade_bin, package, env, "
+                         "mutant=True)",
+         "        proc = _run_no_stdin([blade_bin, \"test\"], cwd=package, "
+         "env=env)", "without `_blade_test`"),
+        ("mutant_not", "        proc = _blade_test(blade_bin, package, env, "
+                       "mutant=True)",
+         "        proc = _blade_test(blade_bin, package, env)",
+         "called as it must not be"),
+        ("huge", "HOSTED_TEST_MEMORY_BYTES = 3 "
+                 "* 2**30\n",
+         "HOSTED_TEST_MEMORY_BYTES = 3 * 2**40\n", "is not in")])
+
+
 SUITE_LOCK = os.path.join(REPO_ROOT, "tools", "suite_lock.sh")
 
 
@@ -7849,8 +8489,7 @@ def _check_documents(blade_bin):
     _check_gate_choice()
     env = _environ()
     env["SAWC"] = tc().sawc_env_value()
-    _run([blade_bin, "test"], cwd=SOSIMAGE_DIR, env=env,
-         timeout=HOSTED_TEST_TIMEOUT_S)
+    _blade_test(blade_bin, SOSIMAGE_DIR, env, check=True)
     _check_case_files()
     print(f"{GREEN}{BOLD}THE DOCUMENTS' TESTS PASSED{RESET} (the image "
           "builder's own, the case files' check and the gate's choice)")
@@ -14577,9 +15216,7 @@ def _product_run(argv, env=None):
     full.update(env or {})
     read_fd, write_fd = os.pipe()
     try:
-        return subprocess.run(argv, env=full, stdin=read_fd,
-                              capture_output=True, text=True,
-                              timeout=PRODUCT_TIMEOUT_S)
+        return _run_ended(argv, read_fd, timeout=PRODUCT_TIMEOUT_S, env=full)
     finally:
         os.close(read_fd)
         os.close(write_fd)
@@ -15569,8 +16206,12 @@ def main():
                              "`case_files` those of the case files' "
                              "reader, `gate_choice` those of "
                              "`tools/gate.py`, `verdicts` those of the "
-                             "verdicts a gate keeps, and `documents`, which "
-                             "`all` "
+                             "verdicts a gate keeps, `command_tree`, "
+                             "`memory_bound` and `bounds_given` those of "
+                             "how a command is ended for its time and its "
+                             "memory, and `signal_reaches_children`, each of "
+                             "these four with a `_red` of its own, and "
+                             "`documents`, which `all` "
                              "leaves out, all that `make sos-docs` runs. A "
                              "DEVELOPMENT convenience: the GATE runs them "
                              "all, with the hosted tests")
@@ -16288,17 +16929,38 @@ def main():
                                "vendored_libctest", "libctest", "zone_file",
                                "suite_parser", "suite_parser_red",
                                "build_store", "suite_lock", "case_files",
-                               "gate_choice", "documents", "verdicts")]
+                               "gate_choice", "documents", "verdicts",
+                               "command_tree", "command_tree_red",
+                               "memory_bound", "memory_bound_red",
+                               "bounds_given", "bounds_given_red",
+                               "signal_reaches_children",
+                               "signal_reaches_children_red")]
             if "all" in wanted:
                 checks = ["layouts", "layouts_mutant", "vendored_musl",
                           "vendored_compilerrt", "vendored_toybox",
                           "vendored_libctest", "libctest", "zone_file",
                           "suite_parser", "suite_parser_red", "build_store",
                           "suite_lock", "case_files", "gate_choice",
-                          "verdicts"]
+                          "verdicts", "command_tree", "command_tree_red",
+                          "memory_bound", "memory_bound_red", "bounds_given",
+                          "bounds_given_red", "signal_reaches_children",
+                          "signal_reaches_children_red"]
             if "suite_lock" in checks:
                 _check_suite_lock()
                 _check_suite_lock_red()
+            for name, check in (
+                    ("command_tree", _check_command_ends_whole),
+                    ("command_tree_red", _check_command_ends_whole_red),
+                    ("memory_bound", _check_memory_bound),
+                    ("memory_bound_red", _check_memory_bound_red),
+                    ("bounds_given", _check_bounds_given),
+                    ("bounds_given_red", _check_bounds_given_red),
+                    ("signal_reaches_children",
+                     _check_signal_reaches_children),
+                    ("signal_reaches_children_red",
+                     _check_signal_reaches_children_red)):
+                if name in checks:
+                    check()
             if "gate_choice" in checks:
                 _check_gate_choice()
             wanted = [n for n in wanted if n not in checks]
@@ -16393,6 +17055,12 @@ def main():
                     _check_suite_parser_red()
                     _check_signal_reaches_children()
                     _check_signal_reaches_children_red()
+                    _check_command_ends_whole()
+                    _check_command_ends_whole_red()
+                    _check_memory_bound()
+                    _check_memory_bound_red()
+                    _check_bounds_given()
+                    _check_bounds_given_red()
                     _check_suite_lock()
                     _check_suite_lock_red()
                     _check_gate_choice()

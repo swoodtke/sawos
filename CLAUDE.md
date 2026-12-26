@@ -608,7 +608,20 @@ links are the same tests) and compiles its header tests; `--mutant` takes
 `_check_signal_reaches_children` holds that a TERM sent to the runner's process
 group ends the commands `_run` started (a `sleep` under a driver in a session
 of its own, watched with `pgrep`; a runner whose commands start in sessions of
-their own must fail it, `_check_signal_reaches_children_red`), and
+their own must fail it, `_check_signal_reaches_children_red`),
+`_check_command_ends_whole` that a command past its time (a hosted test's,
+or `_product_run`'s) is ended with every process it started, one whose parent
+has gone included, `_check_memory_bound` that a hosted test whose grandchild
+passes its bound of memory is ended and named, and `_check_bounds_given` that
+every run of a package's `blade test` goes through `_blade_test`, which gives
+`HOSTED_TEST_MEMORY_BYTES` and the time (`HOSTED_MUTANT_TIMEOUT_S` for a
+mutant, which would otherwise loop and keep what it makes until the machine
+had none), with the bound itself held to a range. A command is ended by
+`_run_ended`, which looks at its tree every quarter of a second and ends it
+whole, SIGSTOP first. No check turns on the host's speed: the checks count
+the runner's looks and stop the runner's clock until the programs say that
+they are up. Each has red cases (`--mutant command_tree,command_tree_red,
+memory_bound,memory_bound_red,bounds_given,bounds_given_red`), and
 `_check_binary128_vectors` holds the vector file of `posix/tests/binary128` to
 what `tools/binary128_vectors.py` writes. The `binary128` case runs the helpers
 in each rounding mode against those vectors, and each `binary128_mutant_*` case
