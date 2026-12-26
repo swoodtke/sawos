@@ -3,8 +3,8 @@
 // reply's layout round-tripped.
 
 import nsproto.{AREAS, AREA_BYTES, BODY_BYTES, CLIENT_AT, DirRead, FLAG_CLIENT,
-                FLAG_INLINE, FLAG_OFFSET, FLAG_TOKEN, FLAG_WRITE, FileKind, Frame, INLINE_DATA_AT, INLINE_PATH_AT,
-                MAX_INLINE_DATA, MAX_REPLY_INLINE, NsErr, NsOp, NsStat, NsStatfs,
+                FLAG_INLINE, FLAG_NOWAIT, FLAG_OFFSET, FLAG_TOKEN, FLAG_WRITE, FileKind, Frame,
+                INLINE_DATA_AT, INLINE_PATH_AT, MAX_INLINE_DATA, MAX_REPLY_INLINE, NsErr, NsOp, NsStat, NsStatfs,
                 OpClass, OpenedFile, Reply, Request, WireError}
 
 /// Holds `ok`, naming what failed when it does not.
@@ -30,11 +30,55 @@ func refused(f: Frame, want: WireError) -> Bool {
     }
 }
 
+/// Whether `r` encodes and reads back as itself, `FLAG_NOWAIT` as it was.
+func nowait_roundtrip(r: Request, nowait: Bool) -> Bool {
+    let f = r.encode()
+    match Request.decode(&f) {
+        case Ok(back) -> back == r && back.is_nowait() == nowait,
+        case Err(_) -> false,
+    }
+}
+
+/// `FLAG_NOWAIT` belongs to a plain read or write and to nothing else.
+func nowait_flag() {
+    check(not Request.read(8).is_nowait() && not Request.write(8).is_nowait(),
+          "a request is held until it says otherwise")
+    check(Request.read(8).nowait().is_nowait() && Request.write(8).nowait().is_nowait(),
+          "and the flag says it")
+    check(nowait_roundtrip(Request.read(8).nowait(), true) &&
+          nowait_roundtrip(Request.write(8).nowait(), true) &&
+          nowait_roundtrip(Request.read(8), false),
+          "a flagged read and write read back, the flag as it was")
+    check(nowait_roundtrip(Request.read_at(8, 100).nowait(), true) &&
+          nowait_roundtrip(Request.write_at(8, 100).nowait(), true),
+          "beside an offset")
+    var path: [UInt8; MAX_INLINE_DATA] = [0; MAX_INLINE_DATA]
+    path[0] = 1
+    check(nowait_roundtrip(Request.write(1).with_inline(&path, 1).nowait(), true),
+          "and beside inline bytes")
+    check(Request.read(8).nowait().encode().bytes[1] == FLAG_NOWAIT, "it is the head's bit 5")
+    // Every other op refuses it, each by the flags it carried.
+    let others = [Request.fstat(), Request.seek(0, 0), Request.begin(false, 1, 0),
+                  Request.poll(1, 0), Request.set_flags(0), Request.ioctl(1),
+                  Request.readdir(0, 8), Request.truncate(0), Request.stat(0),
+                  Request.open(0, 0), Request.make_pipe(0), Request.image()]
+    var i = 0
+    while i < others.len() {
+        let f = others[i].nowait().encode()
+        check(refused(f, WireError.Flags(FLAG_NOWAIT)), "a flag on an op that is held by nothing")
+        i = i + 1
+    }
+    check(refused(Request.read_piece(8, 3).nowait().encode(), WireError.Flags(FLAG_NOWAIT | 2)) &&
+          refused(Request.write_piece(8, 3).nowait().encode(), WireError.Flags(FLAG_NOWAIT | 2)),
+          "a piece is held by its transfer")
+}
+
 func main() {
+    nowait_flag()
     check(BODY_BYTES == 128 && AREAS == 2 && AREA_BYTES == 4096,
           "the body and the areas are the kernel's")
     check(FLAG_OFFSET == 1 && FLAG_TOKEN == 2 && FLAG_INLINE == 4 && FLAG_WRITE == 8 &&
-          FLAG_CLIENT == 16,
+          FLAG_CLIENT == 16 && FLAG_NOWAIT == 32,
           "the flag bits")
 
     // The op bytes, one by one.
@@ -158,8 +202,8 @@ func main() {
     check(WireError.UnknownOp(99).status() == NsErr.ENOSYS &&
           WireError.NoHead.status() == NsErr.EINVAL, "an unknown op is ENOSYS, the rest EINVAL")
     bad.bytes[0] = 19
-    bad.bytes[1] = 32
-    check(refused(bad, WireError.Flags(32)), "a flag bit the protocol lacks")
+    bad.bytes[1] = 64
+    check(refused(bad, WireError.Flags(64)), "a flag bit the protocol lacks")
     bad.bytes[1] = 0
     check(refused(bad, WireError.Length(8)), "a Begin with no words")
     var short = Request.begin(true, 1, 0).encode()

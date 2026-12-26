@@ -6,12 +6,46 @@
 //! core, its claim gone between the two. Each leaves the terminal as if the
 //! read had never come, and the line, an end of file included, is the next
 //! reader's.
+//!
+//! # A read that does not wait
+//!
+//! A read the line discipline cannot answer yet is the process's to hold. It
+//! is not held when it must not wait, which is when its description is
+//! non-blocking (`O_NONBLOCK`, shared by everyone who holds the description) or
+//! when the request carries `FLAG_NOWAIT` (the request's own, which changes
+//! nothing that is shared). Then `serve_read` answers `EAGAIN` and takes
+//! nothing: a partial line of a canonical terminal stays where it is for the
+//! next read. `VMIN` is a wait, and a read that must not wait has what there is:
+//! a poll says that a terminal can be read from its first byte on, so a caller
+//! that polls and reads would otherwise go round without end. What a read that
+//! must not wait answers instead of holding:
+//!
+//!   - canonical, no completed line: `EAGAIN`; a line, or an end of file (a
+//!     line of no bytes), is answered as ever;
+//!   - non-canonical, any byte there, fewer than `VMIN` or not: the bytes;
+//!   - non-canonical, none there and `VMIN` not 0, `VTIME` 0 or not: `EAGAIN`;
+//!   - non-canonical, `VMIN` 0 and `VTIME` 0: what there is, which may be
+//!     nothing, and that is the answer of a read that never waits (a count of
+//!     0, as for a read that waited);
+//!   - non-canonical, `VMIN` 0 and `VTIME` not 0: the bytes there are, or
+//!     `EAGAIN` for none, the timer being a wait.
 
 import nscore.areas.{Incoming, lent_bytes, scatter}
 import nscore.port.{AreaAccess, Port}
 import nscore.tree.{Buf}
 import nsproto.{MAX_REPLY_INLINE, NsErr, PIECE_BYTES, Reply}
 import ttycore.tty.{Sink, Tty}
+
+/// What `serve_read` did with a read.
+public enum ReadTurn {
+    /// The read was answered: with its bytes, an end of file, or `EAGAIN`.
+    case Answered,
+    /// It cannot be answered yet and may wait: the caller holds it until a
+    /// byte arrives.
+    case Wait,
+    /// The same, with a timer of `VTIME` tenths of a second.
+    case WaitTimed,
+}
 
 /// What a read's bytes are put in before they are copied to the reader.
 struct Stage {
@@ -57,5 +91,34 @@ public func answer_read<P: Port, const N: Int, const O: Int>(port: &var P, tty: 
     }
     if port.reply_landed(inc.ob, &Reply.count(n as UInt64)) {
         tty.commit_read(n)
+    }
+}
+
+/// Looks at a read of up to `want` bytes and answers it if it can be, or if it
+/// must not wait (`nowait`: the description's `O_NONBLOCK` or the request's
+/// `FLAG_NOWAIT`), in which case what it cannot answer now is `EAGAIN` and
+/// takes nothing. Otherwise says whether the caller holds it, and with a timer.
+public func serve_read<P: Port, const N: Int, const O: Int>(port: &var P, tty: &var Tty<N, O>,
+                                                            inc: &Incoming, want: Int,
+                                                            nowait: Bool) -> ReadTurn {
+    // A read of no more than there is needs no more than there is, `VMIN` or
+    // not.
+    let there = tty.readable()
+    let asked = if nowait && there > 0 && there < want { there } else { want }
+    match tty.poll_read(asked) {
+        case Ready(_) -> {
+            answer_read(&var port, &var tty, &inc, asked, false)
+            ReadTurn.Answered
+        },
+        case Hold -> {
+            if not nowait { return ReadTurn.Wait }
+            port.reply(inc.ob, &Reply.status(NsErr.EAGAIN))
+            ReadTurn.Answered
+        },
+        case HoldTimed -> {
+            if not nowait { return ReadTurn.WaitTimed }
+            port.reply(inc.ob, &Reply.status(NsErr.EAGAIN))
+            ReadTurn.Answered
+        },
     }
 }

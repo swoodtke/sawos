@@ -19,6 +19,9 @@
 //!   - `attached`: sends tmpfs, ttyd and `piped` each a request they would
 //!     hold that carries an obligation attached to a Waiter of this program's
 //!     own, and then uses each of them;
+//!   - `nowait`: asks the terminal, devices, a file, a directory and a pipe
+//!     for what they would answer with nothing held (`FLAG_NOWAIT`), each
+//!     beside a request without the flag that is held;
 //!   - `served`: opens a file of each namespace server and works it;
 //!   - `reader`: posts a read that lends no area on fd 1, says so by the
 //!     terminal's size, and waits for it until `tests/ttyd-killer` kills it;
@@ -249,6 +252,7 @@ static TERMIOS_BYTES: Int = 36
 static ECHO: UInt8 = 8
 
 /// Says `text` as a line that says a check held, or that it did not.
+@inline(never)
 func check(conn: &PipeInlet?, ok: Bool, text: String) {
     if ok {
         tell(&conn, "ttyc: {text}")
@@ -263,6 +267,7 @@ func no_frame() -> Frame {
 
 /// The terminal's answer to `f`, waiting for it: its status (`NO_ANSWER` for
 /// none) and the frame.
+@inline(never)
 func call(conn: &PipeInlet?, f: &Frame) -> (Int, Frame) {
     let msg = try conn!.send(&f.bytes, f.len) catch { return (NO_ANSWER, no_frame()) }
     (msg.bytes[0] as Int, Frame(len: msg.len, bytes: msg.bytes))
@@ -271,6 +276,7 @@ func call(conn: &PipeInlet?, f: &Frame) -> (Int, Frame) {
 /// The answer of a request the terminal answers at once: the status, or
 /// `NO_ANSWER` when it is still held after `POLLS` turns. A request that
 /// would wait for input is thereby bounded by turns, never by time.
+@inline(never)
 func ask(conn: &PipeInlet?, f: &Frame) -> Int {
     let claim = try conn!.post(&f.bytes, f.len) catch { return NO_ANSWER }
     var n = 0
@@ -305,6 +311,7 @@ func settle(claim: PipeReply) -> Int {
     msg.bytes[0] as Int
 }
 
+@inline(never)
 func ioc(conn: &PipeInlet?, cmd: UInt32, arg: &[UInt8; nsproto.MAX_INLINE_DATA],
          n: Int) -> (Int, Frame) {
     call(&conn, &Request.ioctl(cmd).with_inline(&arg, n).encode())
@@ -363,6 +370,13 @@ func mode_ioctl(ns: &PipeInlet) -> Int {
     let (short, _) = ioc(&term, TCSETS, &arg, 4)
     check(&term, short == EINVAL, "a short TCSETS is EINVAL")
     if not line(&term, &term, 1) { return EXIT_FAILED }
+    ioctl_rest(&term, &arg)
+    EXIT_OK
+}
+
+/// The rest of `mode_ioctl`, apart from it so that its frame stays small.
+@inline(never)
+func ioctl_rest(term: &PipeInlet?, arg: &[UInt8; nsproto.MAX_INLINE_DATA]) {
     check_poll_none(&term, "a poll with wait 0 and nothing typed answers at once")
     check(&term, ask(&term, &Request.read(200).encode()) == EINVAL,
           "a read past what can be answered inline is EINVAL")
@@ -391,7 +405,6 @@ func mode_ioctl(ns: &PipeInlet) -> Int {
     check(&term, mst == EINVAL, "and so is group -1")
     let (ust, _) = ioc(&term, 0x1234, &noarg(), 0)
     check(&term, ust == ENOTTY, "an unknown ioctl is ENOTTY")
-    EXIT_OK
 }
 
 @inline(never)
@@ -848,6 +861,306 @@ func mode_reuse(ns: &PipeInlet, proc: &PipeInlet) -> Int {
     EXIT_OK
 }
 
+// =============================================================================
+// Requests that are not held
+// =============================================================================
+
+static EISDIR: Int = 21
+static EPIPE: Int = 32
+
+/// The terminal's settings in `termios`'s bytes: the local flags at 12, and
+/// `VTIME` and `VMIN` among the control characters.
+static LFLAG_AT: Int = 12
+static VTIME_AT: Int = 22
+static VMIN_AT: Int = 23
+static ICANON_BIT: UInt8 = 2
+
+/// The answer of `f` on `conn`, waited for in turns: its status and the
+/// frame, or `NO_ANSWER` when it is still held after `POLLS` turns. A request
+/// that must not wait is thereby told from one that was held, by turns and not
+/// by time.
+func answer(conn: &PipeInlet, f: &Frame) -> (Int, Frame) {
+    let claim = try conn.post(&f.bytes, f.len) catch { return (NO_ANSWER, no_frame()) }
+    var n = 0
+    while n < POLLS {
+        let done = try claim.ready() catch { true }
+        if done { return finish(move claim) }
+        let me = try sosmain.context().process().thread_self() catch { return (NO_ANSWER, no_frame()) }
+        let _ = me.yield_now()
+        n = n + 1
+    }
+    (NO_ANSWER, no_frame())
+}
+
+func finish(claim: PipeReply) -> (Int, Frame) {
+    let c = move claim
+    let msg = try (move c).resolve() catch { return (NO_ANSWER, no_frame()) }
+    (msg.bytes[0] as Int, Frame(len: msg.len, bytes: msg.bytes))
+}
+
+/// Whether `claim` is still unanswered after `POLLS` turns.
+func parked(claim: &PipeReply) -> Bool {
+    var n = 0
+    while n < POLLS {
+        let done = try claim.ready() catch { true }
+        if done { return false }
+        let me = try sosmain.context().process().thread_self() catch { return false }
+        let _ = me.yield_now()
+        n = n + 1
+    }
+    true
+}
+
+/// A read of `len` bytes that must be answered now.
+func flagged_read(len: UInt32) -> Frame { Request.read(len).nowait().encode() }
+
+/// The bytes a read answered, from `f`, as text up to a newline.
+func said_text(f: &Frame) -> String {
+    var bytes: [UInt8; 64] = [0; 64]
+    let n = try Reply.data_len(&f) catch { 0 }
+    var i = 0
+    while i < n && i < 64 {
+        bytes[i] = data_at(&f, i)
+        i = i + 1
+    }
+    text_of(&bytes, i)
+}
+
+/// How many bytes a read answered.
+func data_count(f: &Frame) -> Int { try Reply.data_len(&f) catch { -1 } }
+
+/// Waits, in turns, until the terminal has `want` bytes to read.
+func typed_by_now(term: &PipeInlet?, want: Int) -> Bool {
+    var n = 0
+    while n < POLLS {
+        let (st, f) = ioc(&term, FIONREAD, &noarg(), 0)
+        if st == 0 && f.u32(8) == (want as UInt32) { return true }
+        let me = try sosmain.context().process().thread_self() catch { return false }
+        let _ = me.yield_now()
+        n = n + 1
+    }
+    false
+}
+
+/// A read with no line typed, beside a read that is held for one.
+@inline(never)
+func nowait_line(term: &PipeInlet?) {
+    let read = flagged_read(64)
+    let (a, _) = answer(&term!, &read)
+    check(&term, a == EAGAIN, "a flagged read of the terminal with no line is EAGAIN")
+    let plain = Request.read(64).encode()
+    let held = try term!.post(&plain.bytes, plain.len) catch { return }
+    check(&term, parked(&held), "the read after it, without the flag, is held")
+    let (b, _) = answer(&term!, &read)
+    check(&term, b == EAGAIN, "a flagged read beside the held one is EAGAIN too")
+    tell(&term, "ttyc: a read is held, type a line")
+    let (st, f) = finish(move held)
+    check(&term, st == 0, "the held read was answered")
+    let line = said_text(&f)
+    tell(&term, "ttyc: the held read got {line}")
+    let (c, _) = answer(&term!, &read)
+    check(&term, c == EAGAIN, "and with the line gone a flagged read is EAGAIN again")
+}
+
+/// Leaves canonical mode with `vmin` and `vtime`.
+func set_raw(term: &PipeInlet?, vmin: UInt8, vtime: UInt8) -> Bool {
+    let (gst, gf) = ioc(&term, TCGETS, &noarg(), 0)
+    if gst != 0 { return false }
+    var arg = noarg()
+    var i = 0
+    while i < TERMIOS_BYTES {
+        arg[i] = data_at(&gf, i)
+        i = i + 1
+    }
+    arg[LFLAG_AT] = arg[LFLAG_AT] & ~(ICANON_BIT | ECHO)
+    arg[VMIN_AT] = vmin
+    arg[VTIME_AT] = vtime
+    let (sst, _) = ioc(&term, TCSETS, &arg, TERMIOS_BYTES)
+    sst == 0
+}
+
+/// Non-canonical reads: a `VMIN` of 3, then of 0 with and without a timer.
+@inline(never)
+func nowait_raw(term: &PipeInlet?) {
+    if not set_raw(&term, 3, 0) {
+        tell(&term, "ttyc: FAILED the settings")
+        return
+    }
+    let read = flagged_read(64)
+    let (a, _) = answer(&term!, &read)
+    check(&term, a == EAGAIN, "VMIN 3 and nothing typed: EAGAIN")
+    tell(&term, "ttyc: type ab")
+    check(&term, typed_by_now(&term, 2), "two bytes are typed")
+    let (b, two) = answer(&term!, &read)
+    check(&term, b == 0 && data_count(&two) == 2, "two of three: the two, and no wait")
+    let first = said_text(&two)
+    tell(&term, "ttyc: they were {first}")
+    let (none, _) = answer(&term!, &read)
+    check(&term, none == EAGAIN, "and then nothing is there: EAGAIN")
+    tell(&term, "ttyc: type cde")
+    check(&term, typed_by_now(&term, 3), "three bytes are typed")
+    let (c, f) = answer(&term!, &read)
+    check(&term, c == 0 && data_count(&f) == 3, "three of three: all of them")
+    let typed = said_text(&f)
+    tell(&term, "ttyc: they were {typed}")
+    if not set_raw(&term, 0, 0) {
+        tell(&term, "ttyc: FAILED the settings")
+        return
+    }
+    let (d, g) = answer(&term!, &read)
+    check(&term, d == 0 && data_count(&g) == 0, "VMIN 0 and VTIME 0: an answer of no bytes")
+    if not set_raw(&term, 0, 5) {
+        tell(&term, "ttyc: FAILED the settings")
+        return
+    }
+    let (e, _) = answer(&term!, &read)
+    check(&term, e == EAGAIN, "VMIN 0 and VTIME 5: EAGAIN, since the timer is a wait")
+}
+
+/// A device, a regular file and a directory take the flag and answer as
+/// without it.
+@inline(never)
+func nowait_files(ns: &PipeInlet, term: &PipeInlet?) {
+    var opened = procdkit.open(&ns, "/dev", O_RDONLY)
+    if let dir = opened.conn.take() {
+        let (st, _) = answer(&dir, &flagged_read(16))
+        check(&term, st == EISDIR, "a flagged read of a directory is EISDIR")
+    } else {
+        let why = opened.status
+        tell(&term, "ttyc: FAILED the open of a directory: {why}")
+    }
+    var file = open_terminal_with(&ns, "/bin/ttyc", O_RDONLY)
+    if file.is_some() {
+        let (st, f) = answer(&file!, &flagged_read(16))
+        check(&term, st == 0 && data_count(&f) == 16, "a flagged read of a file is its bytes")
+    }
+    file = None
+    let zero = open_terminal_with(&ns, "/dev/zero", O_RDWR)
+    if zero.is_some() {
+        let (st, f) = answer(&zero!, &flagged_read(16))
+        check(&term, st == 0 && data_count(&f) == 16, "a flagged read of zero is 16 bytes")
+    }
+    let null = open_terminal_with(&ns, "/dev/null", O_RDWR)
+    if null.is_some() {
+        let bytes = noarg()
+        let (w, wf) = answer(&null!, &Request.write(8).with_inline(&bytes, 8).nowait().encode())
+        check(&term, w == 0 && wf.word(8) == 8, "a flagged write to null takes its bytes")
+        let (r, rf) = answer(&null!, &flagged_read(16))
+        check(&term, r == 0 && data_count(&rf) == 0, "and a flagged read of it is the end of the file")
+    }
+}
+
+/// A write of `len` counting bytes from zero, which ride inline, flagged when
+/// `nowait`.
+func counted_write(len: Int, nowait: Bool) -> Frame {
+    var bytes = noarg()
+    var i = 0
+    while i < len {
+        bytes[i] = (i % 251) as UInt8
+        i = i + 1
+    }
+    var r = Request.write(len as UInt32).with_inline(&bytes, len)
+    if nowait { r = r.nowait() }
+    r.encode()
+}
+
+func flagged_write(len: Int) -> Frame { counted_write(len, true) }
+
+/// The count a write answered, or -1.
+func wrote(st: Int, f: &Frame) -> Int { if st == 0 { f.word(8) as Int } else { -1 } }
+
+/// A pipe, empty, full, and with a reader and a writer held beside the flagged
+/// requests.
+@inline(never)
+func nowait_pipe(piped: &PipeInlet, term: &PipeInlet?) {
+    let make = Request.make_pipe(0).encode()
+    var made = try piped.send(&make.bytes, make.len) catch { return }
+    guard let a = made.handles[0].take() else { return }
+    guard let b = made.handles[1].take() else { return }
+    let input = match a {
+        case Inlet(i) -> move i,
+        case _ -> { return },
+    }
+    let output = match b {
+        case Inlet(i) -> move i,
+        case _ -> { return },
+    }
+    let read = flagged_read(64)
+    let (e, _) = answer(&input, &read)
+    check(&term, e == EAGAIN, "a flagged read of an empty pipe is EAGAIN")
+    let plain = Request.read(64).encode()
+    let held = try input.post(&plain.bytes, plain.len) catch { return }
+    check(&term, parked(&held), "the read after it is held")
+    let (e2, _) = answer(&input, &read)
+    check(&term, e2 == EAGAIN, "a flagged read beside it is EAGAIN")
+    let (w, wf) = answer(&output, &flagged_write(5))
+    check(&term, wrote(w, &wf) == 5, "a flagged write takes its bytes")
+    let (hs, hf) = finish(move held)
+    check(&term, hs == 0 && data_count(&hf) == 5, "which the held read gets")
+
+    // Whole writes of 100 bytes, each flagged, until the pipe has no room.
+    var total = 0
+    var more = true
+    while more {
+        let (st, f) = answer(&output, &flagged_write(100))
+        if wrote(st, &f) == 100 {
+            total = total + 100
+        } else {
+            more = false
+            check(&term, st == EAGAIN && total > 0, "a flagged write to a full pipe is EAGAIN")
+        }
+    }
+    // 60 bytes of room at least, and less than 100: whole or not at all.
+    let (r1, rf1) = answer(&input, &flagged_read(60))
+    check(&term, r1 == 0 && data_count(&rf1) == 60, "a flagged read makes room")
+    let (w2, _) = answer(&output, &flagged_write(100))
+    check(&term, w2 == EAGAIN, "a write of 100 does not fit: EAGAIN, whole or not at all")
+    let (w3, wf3) = answer(&output, &flagged_write(60))
+    check(&term, wrote(w3, &wf3) == 60, "one of 60 does")
+    let blocked = counted_write(100, false)
+    let held_write = try output.post(&blocked.bytes, blocked.len) catch { return }
+    check(&term, parked(&held_write), "a write without the flag is held for room")
+    let (w4, _) = answer(&output, &flagged_write(100))
+    check(&term, w4 == EAGAIN, "a flagged write beside it is EAGAIN")
+    let (r2, rf2) = answer(&input, &flagged_read(100))
+    check(&term, r2 == 0 && data_count(&rf2) == 100, "a flagged read makes room for it")
+    let (hw, hwf) = finish(move held_write)
+    check(&term, wrote(hw, &hwf) == 100, "and the held write goes in")
+    let _ = move input
+    var turns = 0
+    var last = EAGAIN
+    while turns < POLLS && last == EAGAIN {
+        let (s, _) = answer(&output, &flagged_write(1))
+        last = s
+        turns = turns + 1
+    }
+    check(&term, last == EPIPE, "a flagged write to a pipe nobody reads is EPIPE")
+}
+
+/// Takes the connection to `piped` and runs `nowait`; apart from `main`, whose
+/// frame the other modes' stack shares.
+@inline(never)
+func start_nowait(set: &var BootSet, ns: &PipeInlet) -> Int {
+    guard var piped_rec = set.take(TAG_PIPED) else { return EXIT_FAILED }
+    guard let piped = piped_rec.take_inlet() else { return EXIT_FAILED }
+    mode_nowait(&ns, &piped)
+}
+
+/// `nowait`: the requests that are not held, of the terminal, of devices and
+/// files, and of a pipe.
+@inline(never)
+func mode_nowait(ns: &PipeInlet, piped: &PipeInlet) -> Int {
+    let term = open_terminal(&ns, "/dev/term/0")
+    if term.is_none() { return EXIT_FAILED }
+    tell(&term, "ttyc: ready")
+    nowait_line(&term)
+    nowait_raw(&term)
+    nowait_files(&ns, &term)
+    nowait_pipe(&piped, &term)
+    tell(&term, "ttyc: done")
+    EXIT_OK
+}
+
 @inline(never)
 func mode_child(set: &var BootSet, fd: &PipeInlet?) -> Int {
     guard var sig_rec = set.take(TAG_SIGNALS) else { return EXIT_FAILED }
@@ -908,6 +1221,7 @@ func main() unsafe -> Int {
     if mode.equals("refuse") { return mode_refuse(&ns) }
     if mode.equals("abandon") { return mode_abandon(&ns) }
     if mode.equals("served") { return mode_served(&ns, &fd) }
+    if mode.equals("nowait") { return start_nowait(&var set, &ns) }
     if mode.equals("attached") {
         guard var piped_rec = set.take(TAG_PIPED) else { return EXIT_FAILED }
         guard let piped = piped_rec.take_inlet() else { return EXIT_FAILED }

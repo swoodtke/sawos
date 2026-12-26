@@ -1,0 +1,233 @@
+// A read that must not wait is answered at once: with what there is, short of
+// `VMIN` or not, or with EAGAIN, taking nothing, where there is nothing it could
+// have, a partial line among it. The flag
+// belongs to the request: the read after it, without the flag, is held.
+// Each case is run with the reply in the areas and in the message.
+
+import nscore.{Source}
+import nscore.fake.{Lent, Net}
+import nsproto.{NsErr, Reply, Request}
+import ttycore.{ECHO, ICANON, ReadTurn, Tty, VMIN, VTIME, serve_read}
+import ttycore.fake.{type_byte, type_text}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func main() {
+    let forms: [Bool; 2] = [false, true]
+    for i in 0..forms.len() {
+        canonical(forms[i])
+        end_of_file(forms[i])
+        description_is_nonblocking(forms[i])
+        vmin_one(forms[i])
+        vmin_three(forms[i])
+        vmin_zero_vtime_zero(forms[i])
+        vmin_zero_vtime_one(forms[i])
+        vmin_three_vtime_one(forms[i])
+    }
+    poll_and_read_agree()
+}
+
+/// A caller that asks whether there is something to read (`poll_read(1)`, what a
+/// poll for input asks), reads with the flag and asks again never has a yes and
+/// then EAGAIN: it would go round without end. In every setting, with 0 to 4
+/// bytes typed and a newline after them or none.
+func poll_and_read_agree() {
+    for canonical in 0..2 {
+        for vmin in 0..5 {
+            for vtime in 0..2 {
+                for typed in 0..5 {
+                    for newline in 0..2 {
+                        var net = Net.new()
+                        var tty = Tty<64, 128>.new()
+                        if canonical == 0 {
+                            raw(&var tty, vmin as UInt8, vtime as UInt8)
+                        }
+                        for _ in 0..typed { type_text(&var tty, "a") }
+                        if newline == 1 { type_text(&var tty, "\n") }
+                        let ready = match tty.poll_read(1) {
+                            case Ready(_) -> true,
+                            case _ -> false,
+                        }
+                        let r = read(&var net, &var tty, true, true, false)
+                        check(not (ready && eagain(&net, &r)),
+                              "a poll says yes and the read EAGAIN: VMIN {vmin}, VTIME {vtime}, {typed} typed")
+                    }
+                }
+            }
+        }
+    }
+}
+
+func raw(t: &var Tty<64, 128>, vmin: UInt8, vtime: UInt8) {
+    var tm = t.termios
+    tm.lflag = tm.lflag & ~(ICANON | ECHO)
+    tm.cc[VMIN] = vmin
+    tm.cc[VTIME] = vtime
+    t.set_termios(&tm)
+}
+
+/// What a read of up to 64 bytes came to: the turn, and the exchange.
+struct Done {
+    turn: ReadTurn,
+    e: Int,
+}
+
+/// A read of up to 64 bytes, lending an area when `lent`, flagged when
+/// `flagged`, on a description that is non-blocking when `nonblock`.
+func read(net: &var Net, tty: &var Tty<64, 128>, lent: Bool, flagged: Bool,
+          nonblock: Bool) -> Done {
+    var req = Request.read(64)
+    if flagged { req = req.nowait() }
+    var area = Lent.absent()
+    if lent { area = Lent.sink(64) }
+    let e = net.call(0, Source.Desc(0), &req, 7, area, Lent.absent())
+    guard let inc = net.take(0) else {
+        check(false, "the read arrives")
+        return Done(turn: ReadTurn.Answered, e: e)
+    }
+    let r = try Request.decode(&inc.frame) catch {
+        check(false, "the read is well formed")
+        return Done(turn: ReadTurn.Answered, e: e)
+    }
+    let turn = serve_read(&var net, &var tty, &inc, 64, nonblock || r.is_nowait())
+    check(net.violations == 0, "no area op outside what was lent")
+    Done(turn: turn, e: e)
+}
+
+/// Whether `d` was answered `EAGAIN`.
+func eagain(net: &Net, d: &Done) -> Bool {
+    d.turn == ReadTurn.Answered && net.answered(d.e) && net.status(d.e) == NsErr.EAGAIN
+}
+
+/// Whether `d` was answered with exactly `text`.
+func got(net: &Net, d: &Done, lent: Bool, text: String) -> Bool {
+    if d.turn != ReadTurn.Answered || not net.answered(d.e) || net.status(d.e) != NsErr.Ok {
+        return false
+    }
+    let f = net.reply(d.e)
+    let n = if lent { f.word(8) as Int } else { try Reply.data_len(&f) catch { return false } }
+    if n != text.len() { return false }
+    var i = 0
+    while i < n {
+        let b = if lent { net.byte(d.e, 0, i) } else { f.bytes[8 + i] }
+        if b != text.byte_at(i) { return false }
+        i = i + 1
+    }
+    true
+}
+
+/// Whether `d` is left to the caller to hold, and not answered.
+func held(net: &Net, d: &Done, turn: ReadTurn) -> Bool { d.turn == turn && not net.answered(d.e) }
+
+func canonical(lent: Bool) {
+    var net = Net.new()
+    var tty = Tty<64, 128>.new()
+    let a = read(&var net, &var tty, lent, true, false)
+    check(eagain(&net, &a), "no line typed: EAGAIN")
+    type_text(&var tty, "par")
+    let b = read(&var net, &var tty, lent, true, false)
+    check(eagain(&net, &b), "half a line is no line")
+    check(tty.readable() == 0, "and none of it is readable to take")
+    // The flag was the request's: the next read, without it, is the caller's to hold.
+    let c = read(&var net, &var tty, lent, false, false)
+    check(held(&net, &c, ReadTurn.Wait), "the read after it is held")
+    type_text(&var tty, "tial\nnext\n")
+    let d = read(&var net, &var tty, lent, true, false)
+    check(got(&net, &d, lent, "partial\n"), "the line is whole: no byte was lost by a refused read")
+    let e = read(&var net, &var tty, lent, true, false)
+    check(got(&net, &e, lent, "next\n"), "and the next is a flagged read's too")
+    let f = read(&var net, &var tty, lent, true, false)
+    check(eagain(&net, &f), "then EAGAIN again")
+}
+
+func end_of_file(lent: Bool) {
+    var net = Net.new()
+    var tty = Tty<64, 128>.new()
+    type_byte(&var tty, 4)
+    let a = read(&var net, &var tty, lent, true, false)
+    check(got(&net, &a, lent, ""), "an end of file is answered, not EAGAIN")
+    let b = read(&var net, &var tty, lent, true, false)
+    check(eagain(&net, &b), "and is taken once")
+}
+
+func description_is_nonblocking(lent: Bool) {
+    var net = Net.new()
+    var tty = Tty<64, 128>.new()
+    let a = read(&var net, &var tty, lent, false, true)
+    check(eagain(&net, &a), "a non-blocking description is EAGAIN without the flag")
+    let b = read(&var net, &var tty, lent, false, false)
+    check(held(&net, &b, ReadTurn.Wait), "and a blocking one is held")
+}
+
+func vmin_one(lent: Bool) {
+    var net = Net.new()
+    var tty = Tty<64, 128>.new()
+    raw(&var tty, 1, 0)
+    let a = read(&var net, &var tty, lent, true, false)
+    check(eagain(&net, &a), "VMIN 1, nothing typed: EAGAIN")
+    type_text(&var tty, "x")
+    let b = read(&var net, &var tty, lent, true, false)
+    check(got(&net, &b, lent, "x"), "a byte is a read")
+}
+
+func vmin_three(lent: Bool) {
+    var net = Net.new()
+    var tty = Tty<64, 128>.new()
+    raw(&var tty, 3, 0)
+    type_text(&var tty, "ab")
+    let a = read(&var net, &var tty, lent, true, false)
+    check(got(&net, &a, lent, "ab"), "VMIN 3, two typed: the two")
+    let none = read(&var net, &var tty, lent, true, false)
+    check(eagain(&net, &none), "none typed: EAGAIN")
+    type_text(&var tty, "cd")
+    let held_two = read(&var net, &var tty, lent, false, false)
+    check(held(&net, &held_two, ReadTurn.Wait) && tty.readable() == 2,
+          "a read without the flag waits for its three, and both stay")
+    type_text(&var tty, "e")
+    let b = read(&var net, &var tty, lent, true, false)
+    check(got(&net, &b, lent, "cde"), "three typed: all of them")
+}
+
+func vmin_zero_vtime_zero(lent: Bool) {
+    var net = Net.new()
+    var tty = Tty<64, 128>.new()
+    raw(&var tty, 0, 0)
+    let a = read(&var net, &var tty, lent, true, false)
+    check(got(&net, &a, lent, ""), "VMIN 0, VTIME 0, nothing typed: an answer of none, not EAGAIN")
+    type_text(&var tty, "ab")
+    let b = read(&var net, &var tty, lent, true, false)
+    check(got(&net, &b, lent, "ab"), "and what there is")
+}
+
+func vmin_zero_vtime_one(lent: Bool) {
+    var net = Net.new()
+    var tty = Tty<64, 128>.new()
+    raw(&var tty, 0, 1)
+    let a = read(&var net, &var tty, lent, true, false)
+    check(eagain(&net, &a), "VMIN 0, VTIME 1, nothing typed: EAGAIN, no timer")
+    let b = read(&var net, &var tty, lent, false, false)
+    check(held(&net, &b, ReadTurn.WaitTimed), "the read after it waits on its timer")
+    type_text(&var tty, "z")
+    let c = read(&var net, &var tty, lent, true, false)
+    check(got(&net, &c, lent, "z"), "a byte typed is answered")
+}
+
+func vmin_three_vtime_one(lent: Bool) {
+    var net = Net.new()
+    var tty = Tty<64, 128>.new()
+    raw(&var tty, 3, 1)
+    type_text(&var tty, "a")
+    let a = read(&var net, &var tty, lent, true, false)
+    check(got(&net, &a, lent, "a"), "VMIN 3, VTIME 1, one typed: the one")
+    type_text(&var tty, "a")
+    let b = read(&var net, &var tty, lent, false, false)
+    check(held(&net, &b, ReadTurn.WaitTimed), "the read after it waits on its timer")
+    type_text(&var tty, "bc")
+    let c = read(&var net, &var tty, lent, true, false)
+    check(got(&net, &c, lent, "abc"), "three typed: all of them")
+}

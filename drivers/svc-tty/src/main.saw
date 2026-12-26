@@ -14,7 +14,9 @@
 // of a device from the tree at once, and a terminal's reads wait for a line.
 // Every other op on it (`Fstat`, `SetFlags`) and every path op is the core's.
 //
-// A read the line discipline cannot answer is held, with its obligation, in
+// A read the line discipline cannot answer is held, unless it must not wait
+// (`ttycore.serve_read`: its description is non-blocking, or the request
+// carries `FLAG_NOWAIT`, which is the request's own), with its obligation, in
 // the core's one table of held requests, where a client has the share it has of
 // any server's table (`ENOMEM` past it). It is tried again, in the order the
 // reads came, after each byte typed and each tick of the timer a `VTIME` read
@@ -70,7 +72,7 @@ import nsproto.{FileKind, MAX_REPLY_INLINE, NsErr, Reply, Request}
 import procproto.{ProcBody, ProcRequest}
 import sosmain
 import tree.{TermTree}
-import ttycore.{Link, NCCS, Termios, Tty, VTIME, answer_read}
+import ttycore.{Link, NCCS, Termios, Tty, VTIME, answer_read, serve_read}
 import uartpipe.{PipeTransport, uart}
 import uartproto
 import uartproto.{Uart, UartBody, UartOp, read_reply}
@@ -281,22 +283,15 @@ extension Term {
             self.port.reply(inc.ob, &Reply.count(0))
             return
         }
-        match self.tty.poll_read(want) {
-            case Ready(_) -> self.answer_read(&inc, want, false),
-            case Hold -> self.wait_or_refuse(&inc, slot, req.a, false, d.nonblock),
-            case HoldTimed -> self.wait_or_refuse(&inc, slot, req.a, true, d.nonblock),
+        // Held unless the description is non-blocking or the request carries
+        // `FLAG_NOWAIT`, which is the request's own and changes no description.
+        let turn = serve_read(&var self.port, &var self.tty, &inc, want,
+                              d.nonblock || req.is_nowait())
+        match turn {
+            case Answered -> {},
+            case Wait -> self.hold(&inc, slot, HeldKind.Read, req.a, false),
+            case WaitTimed -> self.hold(&inc, slot, HeldKind.Read, req.a, true),
         }
-    }
-
-    /// Holds a read that cannot answer, or refuses it `EAGAIN` when its
-    /// description does not block.
-    func wait_or_refuse(&var self, inc: &Incoming, slot: Int, want: UInt64, timed: Bool,
-                        nonblock: Bool) {
-        if nonblock {
-            self.port.reply(inc.ob, &Reply.status(NsErr.EAGAIN))
-            return
-        }
-        self.hold(&inc, slot, HeldKind.Read, want, timed)
     }
 
     func serve_poll(&var self, inc: &Incoming, req: &Request, slot: Int) {

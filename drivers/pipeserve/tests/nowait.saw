@@ -1,0 +1,238 @@
+// A request that carries FLAG_NOWAIT is answered at once and nothing of it is
+// held: bytes, the end of the file, a count, EPIPE or EAGAIN. A flagged write
+// takes what fits and answers EAGAIN only when it took nothing, and one of at
+// most PIPE_BUF bytes goes in whole or not at all. The flag is the request's:
+// it does not make the end non-blocking, and the request after it, without the
+// flag, is held as it always was.
+
+import nscore.areas.{Source}
+import nscore.fake.{Lent, Net}
+import nscore.port.{Ob}
+import nsproto.{NsErr, Request}
+import pipeserve.core.{PIPE_BUF}
+import pipeserve.harness.{check, count_of, counting_is, make_pipe, send_read, send_write, serve,
+                          test_core, test_store}
+
+func main() {
+    empty_pipe()
+    pipe_with_bytes()
+    no_writer()
+    full_pipe()
+    in_part_or_not_at_all()
+    no_reader()
+    behind_a_held_write()
+    on_a_nonblocking_end()
+}
+
+func status(net: &Net, e: Int) -> NsErr {
+    if not net.answered(e) {
+        print("unanswered request {e}")
+        return NsErr.EIO
+    }
+    net.status(e)
+}
+
+/// A flagged read of `len` bytes, lent as areas.
+func read_nowait(net: &var Net, slot: Int, pid: UInt32, len: Int) -> Int {
+    var a = len
+    if a > 4096 { a = 4096 }
+    var second = Lent.absent()
+    if len > 4096 { second = Lent.sink(len - 4096) }
+    net.call(0, Source.Desc(slot), &Request.read(len as UInt32).nowait(), pid, Lent.sink(a),
+             second)
+}
+
+/// A flagged write of `len` counting bytes from `first`, lent as areas.
+func write_nowait(net: &var Net, slot: Int, pid: UInt32, len: Int, first: UInt8) -> Int {
+    var a = len
+    if a > 4096 { a = 4096 }
+    var second = Lent.absent()
+    if len > 4096 { second = Lent.counting(len - 4096, (((first as Int) + 4096) % 251) as UInt8) }
+    net.call(0, Source.Desc(slot), &Request.write(len as UInt32).nowait(), pid,
+             Lent.counting(a, first), second)
+}
+
+/// An empty pipe with a writer left: EAGAIN, nothing held, the end unchanged,
+/// and the next read is held and answered by a write.
+func empty_pipe() {
+    var net = Net.new()
+    var store = test_store()
+    var core = test_core(8192)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0)
+    let r = read_nowait(&var net, p.read, 8, 100)
+    serve(&var net, 0, &var core, &var store)
+    check(status(&net, r) == NsErr.EAGAIN && core.held_count() == 0,
+          "a flagged read of an empty pipe is EAGAIN and held nowhere")
+    check(not core.ends[p.read].nonblock, "the flag is not the end's O_NONBLOCK")
+    let held = send_read(&var net, p.read, 8, 100)
+    serve(&var net, 0, &var core, &var store)
+    check(not net.answered(held) && core.held_count() == 1 && core.is_held(Ob(id: held)),
+          "the next read, without the flag, is held")
+    let again = read_nowait(&var net, p.read, 9, 100)
+    serve(&var net, 0, &var core, &var store)
+    check(status(&net, again) == NsErr.EAGAIN && core.held_count() == 1,
+          "a flagged read beside a held one is EAGAIN too")
+    let w = send_write(&var net, p.write, 7, 10, 5)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, w) == 10 && count_of(&net, held) == 10 && counting_is(&net, held, 10, 5),
+          "and a write answers the held read, not the refused one")
+    check(core.held_count() == 0 && core.pipes[0].ring.count == 0 && net.violations == 0,
+          "which took the bytes")
+}
+
+/// Bytes in the pipe: a flagged read answers them, up to what it asked, and
+/// takes them from the pipe.
+func pipe_with_bytes() {
+    var net = Net.new()
+    var store = test_store()
+    var core = test_core(8192)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0)
+    let w = send_write(&var net, p.write, 7, 100, 1)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, w) == 100, "a hundred bytes in")
+    let a = read_nowait(&var net, p.read, 8, 30)
+    let b = read_nowait(&var net, p.read, 8, 4096)
+    let c = read_nowait(&var net, p.read, 8, 4096)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, a) == 30 && counting_is(&net, a, 30, 1), "a flagged read takes its bytes")
+    check(count_of(&net, b) == 70 && counting_is(&net, b, 70, 31),
+          "the next the rest, short of what it asked")
+    check(status(&net, c) == NsErr.EAGAIN && core.held_count() == 0, "and then nothing is EAGAIN")
+    // A read of no bytes is answered whatever the pipe holds.
+    let z = read_nowait(&var net, p.read, 8, 0)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, z) == 0 && status(&net, z) == NsErr.Ok, "a read of none is none")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// No writer is left: what remains, then the end of the file, never EAGAIN.
+func no_writer() {
+    var net = Net.new()
+    var store = test_store()
+    var core = test_core(8192)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0)
+    let w = send_write(&var net, p.write, 7, 20, 1)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, w) == 20, "twenty bytes in")
+    core.end_closed(&var net, &var store, p.write)
+    let a = read_nowait(&var net, p.read, 8, 100)
+    let b = read_nowait(&var net, p.read, 8, 100)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, a) == 20 && counting_is(&net, a, 20, 1), "what is left")
+    check(net.answered(b) && net.status(b) == NsErr.Ok && count_of(&net, b) == 0,
+          "then the end of the file, which is not EAGAIN")
+    check(core.held_count() == 0 && net.violations == 0, "nothing held")
+}
+
+/// A full pipe: a flagged write is EAGAIN, takes nothing and is not held, and
+/// the write after it, without the flag, is held.
+func full_pipe() {
+    var net = Net.new()
+    var store = test_store()
+    var core = test_core(8192)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0)
+    let a = send_write(&var net, p.write, 7, 4096, 0)
+    let b = send_write(&var net, p.write, 7, 4096, 0)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, a) == 4096 && count_of(&net, b) == 4096, "full")
+    let small = write_nowait(&var net, p.write, 7, 1, 9)
+    let large = write_nowait(&var net, p.write, 7, 6000, 9)
+    serve(&var net, 0, &var core, &var store)
+    check(status(&net, small) == NsErr.EAGAIN && status(&net, large) == NsErr.EAGAIN,
+          "a flagged write of any length to a full pipe is EAGAIN")
+    check(core.held_count() == 0 && core.pipes[0].ring.count == 8192,
+          "it took nothing and is held nowhere")
+    check(not core.ends[p.write].nonblock, "the flag is not the end's O_NONBLOCK")
+    let held = send_write(&var net, p.write, 7, 100, 3)
+    serve(&var net, 0, &var core, &var store)
+    check(not net.answered(held) && core.held_count() == 1, "the next write is held")
+    let r = send_read(&var net, p.read, 8, 4096)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, r) == 4096 && count_of(&net, held) == 100 && core.held_count() == 0,
+          "and goes in when a read makes room")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// What fits: a write of at most PIPE_BUF is whole or EAGAIN, a longer one is
+/// taken in part and answers its count, and EAGAIN is for a write that took
+/// nothing.
+func in_part_or_not_at_all() {
+    var net = Net.new()
+    var store = test_store()
+    var core = test_core(8192)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0)
+    let fill = send_write(&var net, p.write, 7, 4096, 0)
+    let fill2 = send_write(&var net, p.write, 7, 4046, 0)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, fill) == 4096 && count_of(&net, fill2) == 4046, "50 bytes are free")
+    let whole = write_nowait(&var net, p.write, 7, 100, 1)
+    serve(&var net, 0, &var core, &var store)
+    check(status(&net, whole) == NsErr.EAGAIN && core.pipes[0].ring.count == 8142,
+          "100 bytes do not fit 50: whole or EAGAIN, and nothing went in")
+    let edge = write_nowait(&var net, p.write, 7, PIPE_BUF, 1)
+    serve(&var net, 0, &var core, &var store)
+    check(status(&net, edge) == NsErr.EAGAIN && core.pipes[0].ring.count == 8142,
+          "PIPE_BUF is still whole or EAGAIN")
+    let part = write_nowait(&var net, p.write, 7, PIPE_BUF + 1, 1)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, part) == 50 && core.pipes[0].ring.count == 8192,
+          "one byte more is taken in part: the 50 that fit, and its count")
+    check(core.held_count() == 0, "nothing held")
+    // What went in is the write's first bytes, in order.
+    let r = send_read(&var net, p.read, 8, 4096)
+    let r2 = send_read(&var net, p.read, 8, 4096)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, r) == 4096 && count_of(&net, r2) == 4096, "drained")
+    check(net.byte(r2, 0, 4046) == 1 && net.byte(r2, 0, 4095) == 50, "the bytes that fit")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// No reader is left: EPIPE, not EAGAIN, with or without room.
+func no_reader() {
+    var net = Net.new()
+    var store = test_store()
+    var core = test_core(8192)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0)
+    core.end_closed(&var net, &var store, p.read)
+    let w = write_nowait(&var net, p.write, 7, 10, 1)
+    serve(&var net, 0, &var core, &var store)
+    check(status(&net, w) == NsErr.EPIPE && core.held_count() == 0, "a flagged write is EPIPE")
+}
+
+/// A write held for room is ahead of a flagged one, which does not pass it:
+/// EAGAIN, nothing taken, nothing held.
+func behind_a_held_write() {
+    var net = Net.new()
+    var store = test_store()
+    var core = test_core(8192)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0)
+    let a = send_write(&var net, p.write, 7, 4096, 0)
+    let b = send_write(&var net, p.write, 7, 3996, 0)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, a) == 4096 && count_of(&net, b) == 3996, "100 bytes free")
+    let big = send_write(&var net, p.write, 7, 4096, 1)
+    serve(&var net, 0, &var core, &var store)
+    check(not net.answered(big) && core.held_count() == 1, "a write is held for room")
+    let small = write_nowait(&var net, p.write, 9, 10, 2)
+    serve(&var net, 0, &var core, &var store)
+    check(status(&net, small) == NsErr.EAGAIN && core.held_count() == 1 &&
+          core.pipes[0].ring.count == 8092, "a flagged one that fits does not pass it")
+    let r = send_read(&var net, p.read, 8, 4096)
+    serve(&var net, 0, &var core, &var store)
+    check(count_of(&net, r) == 4096 && count_of(&net, big) == 4096 && core.held_count() == 0,
+          "the held write goes in when it can")
+}
+
+/// An end that is non-blocking by its description answers a request that
+/// carries the flag, and one that does not, alike.
+func on_a_nonblocking_end() {
+    var net = Net.new()
+    var store = test_store()
+    var core = test_core(8192)
+    let p = make_pipe(&var net, &var core, &var store, 7, 0x800)
+    let a = read_nowait(&var net, p.read, 8, 10)
+    let b = send_read(&var net, p.read, 8, 10)
+    serve(&var net, 0, &var core, &var store)
+    check(status(&net, a) == NsErr.EAGAIN && status(&net, b) == NsErr.EAGAIN &&
+          core.held_count() == 0, "both are EAGAIN")
+}

@@ -8,7 +8,7 @@
 //! ```text
 //! head   0  op
 //!        1  flags: FLAG_OFFSET, FLAG_TOKEN, FLAG_INLINE, FLAG_WRITE,
-//!           FLAG_CLIENT
+//!           FLAG_CLIENT, FLAG_NOWAIT
 //!        2  token: the transfer a piece or a `Begin` names
 //!        3  inline_len: the inline bytes (FLAG_INLINE)
 //!        4  skip u32: the bytes of the path the chain has consumed
@@ -69,6 +69,17 @@
 //! Image     -                                  the file's length; a memory
 //!                                              holding it, carried
 //! ```
+//!
+//! FLAG_NOWAIT, on a `Read` or a `Write` that carries no token, says that this
+//! request is answered now: with its bytes or its count, with the end of the
+//! file, with `EPIPE`, or with `EAGAIN` when there is nothing yet. Nothing of
+//! it is kept, and the next request, without the flag, is held as it would have
+//! been. It is the request's own, where `O_NONBLOCK` is the description's, which
+//! other processes may share: a request is not held when either says so. A
+//! server answers `EAGAIN` to a flagged read or write only when it took
+//! nothing, and a regular file's reader or writer that another's transfer holds
+//! off is answered it too. A flag on any other op, or on a piece of a
+//! transfer, is malformed.
 //!
 //! # Service ops
 //!
@@ -165,7 +176,8 @@ public static FLAG_TOKEN: UInt8 = 2
 public static FLAG_INLINE: UInt8 = 4
 public static FLAG_WRITE: UInt8 = 8
 public static FLAG_CLIENT: UInt8 = 16
-static FLAG_KNOWN: UInt8 = 31
+public static FLAG_NOWAIT: UInt8 = 32
+static FLAG_KNOWN: UInt8 = 63
 
 /// The op byte. Raw-backed because it crosses a wire: each value is stated.
 public enum NsOp: UInt8 {
@@ -692,6 +704,17 @@ extension Request {
 
     public func is_write(&self) -> Bool { (self.flags & FLAG_WRITE) != 0 }
 
+    /// Whether the request must be answered now, held for nothing.
+    public func is_nowait(&self) -> Bool { (self.flags & FLAG_NOWAIT) != 0 }
+
+    /// The request with `FLAG_NOWAIT` set: a `Read` or a `Write`, which no
+    /// token names a transfer's piece of.
+    public func nowait(&self) -> Request {
+        var r = self.skipping(self.skip)
+        r.flags = r.flags | FLAG_NOWAIT
+        r
+    }
+
     /// The message's bytes.
     public func encode(&self) -> Frame {
         var f = Frame.zeroed(HEAD_BYTES as UInt)
@@ -745,6 +768,12 @@ extension Request {
         if w > 1 { r.b = f.word(16) }
         if w > 2 { r.c = f.word(24) }
         if w > 3 { r.d = f.word(32) }
+        if (flags & FLAG_NOWAIT) != 0 {
+            // Only a plain read or write may be answered at once, and a
+            // piece is held by its transfer.
+            let plain = (op == NsOp.Read || op == NsOp.Write) && (flags & FLAG_TOKEN) == 0
+            if not plain { return WireError.Flags(flags) }
+        }
         if (flags & FLAG_CLIENT) != 0 {
             // Only a path op is forwarded.
             if op.class() != OpClass.Path { return WireError.Flags(flags) }

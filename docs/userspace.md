@@ -134,6 +134,23 @@ past that is `EMFILE`, a held request `ENOMEM`, and an open when the whole table
 is taken `ENFILE`. The pipes `piped` holds are shared out in the same way. The
 rule is `drivers/nscore/src/share.saw`.
 
+**A request that is not held.** A `Read` or `Write` that carries `FLAG_NOWAIT`
+(`nsproto`) is answered at once and takes no place in a table of held requests:
+with its bytes or its count, with the end of the file, with `EPIPE`, or with
+`EAGAIN` where the same request would have waited, and the request that follows,
+without the flag, waits as it always did. It is the request's own, where
+`O_NONBLOCK` is the description's, which another process may share; a request is
+not held when either says so. A pipe takes what fits of a flagged write and
+answers `EAGAIN` only when it took nothing, and a write of up to `PIPE_BUF` goes
+in whole or is `EAGAIN`. A terminal answers a flagged read with a line or an end
+of file, or without canonical mode with the bytes there are, fewer than `VMIN`
+or not; with no bytes at all when `VMIN` and `VTIME` are 0; and with `EAGAIN`
+when there is nothing it could have. So a poll that says there is something to
+read is always followed by a read that has it. A regular file whose lock
+another's transfer holds answers a flagged read or write `EAGAIN`; the devices
+and a directory answer as without the flag. A request with the flag on any other
+op, or on a piece of a transfer, is `EINVAL`.
+
 **A connection for each process.** A connection holds a few requests at once
 (`PIPE_INFLIGHT`), and each has its slot until its client has collected the
 answer. So a program that collects none fills a connection, and nobody can ask

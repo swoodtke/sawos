@@ -1,0 +1,197 @@
+// A request that carries FLAG_NOWAIT is answered at once, whatever lock the
+// file is behind, and nothing of it stays in the held table. The flag is the
+// request's: the request after it, without one, is held as ever, and the
+// description it came on is as it was. A regular file's read or write that
+// another's transfer holds off is answered EAGAIN though no client of ours
+// sends one; a directory and a device take the flag and answer as without it.
+// Driven step by step and ordered by what each side does, never by time.
+
+import nscore.{Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{check, count_of, open_at, send_begin, send_read_piece, send_write_piece,
+                       serve, sink_is, test_core}
+import nscore.testfs.{TestFs}
+import nsproto.{FileKind, NsErr, Request}
+
+func main() {
+    behind_a_write_transfer()
+    behind_a_queued_write()
+    shared_side_is_free()
+    nothing_in_the_way()
+    directory_and_device()
+}
+
+/// A read of `len` bytes on `slot`, flagged when `nowait`, not yet served.
+func send_read(net: &var Net, slot: Int, pid: UInt32, len: Int, nowait: Bool) -> Int {
+    var r = Request.read(len as UInt32)
+    if nowait { r = r.nowait() }
+    net.call(0, Source.Desc(slot), &r, pid, Lent.sink(len), Lent.absent())
+}
+
+/// A write of `len` bytes of `fill` on `slot`, flagged when `nowait`.
+func send_write(net: &var Net, slot: Int, pid: UInt32, len: Int, fill: UInt8, nowait: Bool) -> Int {
+    var r = Request.write(len as UInt32)
+    if nowait { r = r.nowait() }
+    net.call(0, Source.Desc(slot), &r, pid, Lent.filled(len, fill), Lent.absent())
+}
+
+/// Whether request `e` was answered with status `want`.
+func said(net: &Net, e: Int, want: NsErr) -> Bool { net.answered(e) && net.status(e) == want }
+
+/// A write transfer holds the file: a flagged read and a flagged write are
+/// answered EAGAIN and are nowhere in the table, the next read is held, and
+/// the transfer ends as it would have.
+func behind_a_write_transfer() {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = test_core(false)
+    let f = fs.add_filled("/f", 16_384, 0x6F)
+    let r = open_at(&var net, 0, &var core, &var fs, 1, "/f", 0)
+    let w = open_at(&var net, 0, &var core, &var fs, 2, "/f", 1)
+    let w2 = open_at(&var net, 0, &var core, &var fs, 3, "/f", 1)
+
+    let begin = send_begin(&var net, 0, w, 200, 0, true, 16_384)
+    serve(&var net, 0, &var core, &var fs)
+    check(not net.answered(begin) && core.held.count == 1, "the transfer holds the file")
+    let refused = core.refused
+
+    let fr = send_read(&var net, r, 100, 64, true)
+    let fw = send_write(&var net, w2, 300, 64, 0x4E, true)
+    serve(&var net, 0, &var core, &var fs)
+    check(said(&net, fr, NsErr.EAGAIN), "a flagged read behind a write transfer is EAGAIN")
+    check(said(&net, fw, NsErr.EAGAIN), "and so is a flagged write")
+    check(core.held.count == 1 && core.refused == refused + 2,
+          "neither is held: the table holds the transfer alone")
+    check(fs.byte(f, 0) == 0x6F, "a refused write wrote nothing")
+    check(not core.descs.items[r].nonblock && not core.descs.items[w2].nonblock,
+          "the flag is not the description's O_NONBLOCK")
+
+    // The next requests, without the flag, wait as they always did.
+    let hr = send_read(&var net, r, 100, 64, false)
+    let hw = send_write(&var net, w2, 300, 64, 0x4E, false)
+    serve(&var net, 0, &var core, &var fs)
+    check(not net.answered(hr) && not net.answered(hw) && core.held.count == 3,
+          "the request after a flagged one is held")
+
+    // The transfer ends, and what was held runs, in order.
+    let p1 = send_write_piece(&var net, 0, w, 200, 0, 8192, 0x31)
+    let p2 = send_write_piece(&var net, 0, w, 200, 0, 8192, 0x32)
+    serve(&var net, 0, &var core, &var fs)
+    check(count_of(&net, p1) == 8192 && count_of(&net, p2) == 8192 &&
+          count_of(&net, begin) == 16_384, "the transfer ends whole")
+    check(count_of(&net, hr) == 64 && sink_is(&net, hr, 64, 0x31),
+          "the held read runs and finds the transfer's bytes")
+    check(count_of(&net, hw) == 64 && core.held.count == 0, "and the held write after it")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// A write queued on a file that readers hold is ahead of a flagged read, which
+/// does not pass it and is not queued behind it.
+func behind_a_queued_write() {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = test_core(false)
+    let f = fs.add_filled("/f", 16_384, 0x52)
+    let r1 = open_at(&var net, 0, &var core, &var fs, 1, "/f", 0)
+    let r2 = open_at(&var net, 0, &var core, &var fs, 2, "/f", 0)
+    let w = open_at(&var net, 0, &var core, &var fs, 3, "/f", 1)
+
+    let begin = send_begin(&var net, 0, r1, 100, 0, false, 16_384)
+    let queued = send_write(&var net, w, 300, 64, 0x4E, false)
+    serve(&var net, 0, &var core, &var fs)
+    check(not net.answered(queued) && core.held.count == 2, "a write waits for the reader")
+
+    let fr = send_read(&var net, r2, 400, 64, true)
+    let fw = send_write(&var net, w, 300, 64, 0x4F, true)
+    serve(&var net, 0, &var core, &var fs)
+    check(said(&net, fr, NsErr.EAGAIN), "a flagged read does not pass the queued write")
+    check(said(&net, fw, NsErr.EAGAIN), "a flagged write is no better off")
+    check(core.held.count == 2 && fs.byte(f, 0) == 0x52, "nothing of them is held or written")
+
+    let a = send_read_piece(&var net, 0, r1, 100, 0, 8192)
+    let b = send_read_piece(&var net, 0, r1, 100, 0, 8192)
+    serve(&var net, 0, &var core, &var fs)
+    check(count_of(&net, a) == 8192 && count_of(&net, b) == 8192 &&
+          count_of(&net, begin) == 16_384, "the read ends")
+    check(count_of(&net, queued) == 64 && fs.byte(f, 0) == 0x4E && core.held.count == 0,
+          "and the write that waited is the one that lands")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// Readers hold the shared side, which another reader may take: a flagged read
+/// is served there, and a flagged write is not.
+func shared_side_is_free() {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = test_core(false)
+    let _f = fs.add_filled("/f", 16_384, 0x52)
+    let r1 = open_at(&var net, 0, &var core, &var fs, 1, "/f", 0)
+    let r2 = open_at(&var net, 0, &var core, &var fs, 2, "/f", 0)
+    let w = open_at(&var net, 0, &var core, &var fs, 3, "/f", 1)
+
+    let _begin = send_begin(&var net, 0, r1, 100, 0, false, 16_384)
+    let fr = send_read(&var net, r2, 400, 64, true)
+    let fw = send_write(&var net, w, 300, 64, 0x4E, true)
+    serve(&var net, 0, &var core, &var fs)
+    check(count_of(&net, fr) == 64 && sink_is(&net, fr, 64, 0x52),
+          "a flagged read beside a reader is served, not refused")
+    check(said(&net, fw, NsErr.EAGAIN) && core.held.count == 1, "a flagged write is EAGAIN")
+}
+
+/// With the lock free a flagged request is a request: it moves the
+/// description's offset, and the unflagged one after it goes on from there.
+func nothing_in_the_way() {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = test_core(false)
+    let f = fs.add_filled("/f", 256, 0x52)
+    let d = open_at(&var net, 0, &var core, &var fs, 1, "/f", 2)
+
+    let a = send_read(&var net, d, 100, 64, true)
+    let b = send_read(&var net, d, 100, 64, false)
+    serve(&var net, 0, &var core, &var fs)
+    check(count_of(&net, a) == 64 && count_of(&net, b) == 64 && core.descs.items[d].offset == 128,
+          "a flagged read takes its bytes and moves the offset")
+    let w = send_write(&var net, d, 100, 32, 0x4E, true)
+    serve(&var net, 0, &var core, &var fs)
+    check(count_of(&net, w) == 32 && fs.byte(f, 128) == 0x4E && fs.byte(f, 160) == 0x52,
+          "a flagged write lands where the offset was")
+    let end = send_read(&var net, d, 100, 512, true)
+    serve(&var net, 0, &var core, &var fs)
+    check(count_of(&net, end) == 96 && net.status(end) == NsErr.Ok, "a short read is the count")
+    let eof = send_read(&var net, d, 100, 64, true)
+    serve(&var net, 0, &var core, &var fs)
+    check(net.answered(eof) && net.status(eof) == NsErr.Ok && count_of(&net, eof) == 0,
+          "and at the end the end of the file, not EAGAIN")
+    check(core.held.count == 0 && net.violations == 0, "nothing held")
+}
+
+/// A directory and a device answer the flagged request as the plain one.
+func directory_and_device() {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = test_core(false)
+    let _d = fs.add_dir("/d")
+    let _n = fs.add_node("/n", FileKind.CharDevice)
+    let dir = open_at(&var net, 0, &var core, &var fs, 1, "/d", 0)
+    let dev = open_at(&var net, 0, &var core, &var fs, 1, "/n", 2)
+
+    let plain = send_read(&var net, dir, 100, 64, false)
+    let flagged = send_read(&var net, dir, 100, 64, true)
+    serve(&var net, 0, &var core, &var fs)
+    check(said(&net, plain, NsErr.EISDIR) && said(&net, flagged, NsErr.EISDIR),
+          "a directory read is EISDIR with the flag and without")
+    let wd = send_write(&var net, dir, 100, 8, 0x4E, true)
+    let wd2 = send_write(&var net, dir, 100, 8, 0x4E, false)
+    serve(&var net, 0, &var core, &var fs)
+    check(net.answered(wd) && net.status(wd) == net.status(wd2), "and so is a write")
+
+    let w = send_write(&var net, dev, 100, 16, 0x4E, true)
+    let r = send_read(&var net, dev, 100, 16, true)
+    let r2 = send_read(&var net, dev, 100, 16, false)
+    serve(&var net, 0, &var core, &var fs)
+    check(count_of(&net, w) == 16, "a device takes a flagged write")
+    check(net.answered(r) && net.status(r) == net.status(r2) &&
+          count_of(&net, r) == count_of(&net, r2), "and answers a flagged read as a plain one")
+    check(core.held.count == 0 && net.violations == 0, "nothing held")
+}
