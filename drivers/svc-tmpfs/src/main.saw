@@ -12,18 +12,42 @@
 // One serving thread, and every delivery through the Waiter: a request on the
 // namespace connection or on a description's, a description's connection gone
 // (its last inlet released), and a held request's claim dropped. Before it
-// serves a request the loop reads the clock and sets the tree's `now`, which
-// counts from the clock's own start, since the process has no wall clock.
+// serves a request the loop reads the clock and sets the tree's `now`: the
+// clock's reading plus the offset from the monotonic clock to the realtime one
+// that `procd` holds, which is the offset a program's `CLOCK_REALTIME` has, so
+// a file's time and a program's clock agree. The process has no wall clock of
+// its own.
+//
+// # The offset
+//
+// An image that binds the optional `proc` record gives the process a
+// connection to `procd`. The server sends `ClockOffset` on it and waits for the
+// answer before it does anything else, then lets the connection go; an answer
+// that is an error, or a connection that closes, leaves the offset 0, and so
+// does an image that binds nothing or a board with no RTC: times then count
+// from the boot.
+//
+// The wait is before `Mount`, and that is what orders the answer before every
+// change a program makes: the namespace server holds a lookup under `/tmp`
+// until the mount arrives, so no program has a file there to change, and none
+// is stamped before the offset is known. `procd` answers once it has attached
+// its external connection, which it does after launching its first programs.
+// A launch opens only the program's path, `/` and the console, and `procd`
+// refuses a first program named by a path under `/tmp`, which would wait for
+// the mount while the mount waited for the answer. A tmpfs mounted elsewhere
+// than `/tmp` is not covered by that refusal: a first program under its mount
+// would stand still the same way.
 //
 // # Start
 //
-// The server makes its namespace connection, sends `Mount` carrying the
-// connection's client end on the handle its host gave it, calls `Covers` for
-// the names its host has mounted over its tree and keeps a second one held.
-// It serves for as long as its host does: the host's end of the namespace
-// connection gone ends the process.
+// The server asks for the offset, then makes its namespace connection, sends
+// `Mount` carrying the connection's client end on the handle its host gave it,
+// calls `Covers` for the names its host has mounted over its tree and keeps a
+// second one held. It serves for as long as its host does: the host's end of
+// the namespace connection gone ends the process.
 
 import sos.{AttachMode, Clock, PipeInlet, WaitResult}
+import procproto.{Errno, ProcBody, ProcOp, ProcRequest, Reply}
 import nscore.{Conn, NsCore, Source}
 import nsport
 import nsport.{Own, SosPort}
@@ -34,6 +58,7 @@ import tmpfs.{TmpTree}
 static TAG_MOUNT: UInt = 2
 static TAG_IMAGES: UInt = 3
 static TAG_FILES: UInt = 4
+static TAG_PROC: UInt = 5
 
 static KEY_NS: UInt = 1
 static KEY_COVERS: UInt = 3
@@ -54,6 +79,9 @@ struct Shell {
     port: SosPort,
     core: NsCore,
     clock: Clock,
+    /// Nanoseconds from the monotonic clock to the realtime one; 0 when
+    /// `procd` was not asked or did not say.
+    offset: Int64,
 }
 
 extension Shell: NoCopy {}
@@ -74,11 +102,14 @@ func kind_of(r: &WaitResult) -> Int {
 }
 
 extension Shell {
-    /// Sets the tree's time to the clock's, for the changes a request makes.
-    /// The clock is the process's own, so a read it refuses is a broken
+    /// Sets the tree's time to the realtime clock's, for the changes a request
+    /// makes. The clock is the process's own, so a read it refuses is a broken
     /// process, not a request's error.
     func stamp(&var self, tree: &var TmpTree) {
-        let ns = try self.clock.now() catch { panic("SOS tmpfs: the clock: {}", error) }
+        let mono = try self.clock.now() catch { panic("SOS tmpfs: the clock: {}", error) }
+        var wall = (mono as Int64) + self.offset
+        if wall < 0 { wall = 0 }
+        let ns = wall as UInt64
         tree.set_now(ns / NANOS, (ns % NANOS) as UInt32)
     }
 
@@ -185,7 +216,14 @@ func run() -> UInt {
     let core = try NsCore.new(true, true, &limits) catch {
         return failed("the core's tables", &error)
     }
-    var shell = Shell(port: move port, core: move core, clock: move clock)
+    var offset: Int64 = 0
+    if let found = set.take(TAG_PROC) {
+        var proc_rec = move found
+        if let procd = proc_rec.take_inlet() {
+            offset = clock_offset(&procd)
+        }
+    }
+    var shell = Shell(port: move port, core: move core, clock: move clock, offset: offset)
     shell.port.set_pool(move pool)
     let (ns_inlet, ns_outlet) = try sosmain.context().process().pipe_create() catch {
         return failed("the namespace connection", &error)
@@ -204,6 +242,28 @@ func run() -> UInt {
         return failed("the held Covers", &error)
     }
     serve(&var shell, &var tree, &handle)
+}
+
+/// The offset `procd` holds, asked on `procd`'s connection, which is let go
+/// after. It is 0, and the reason said, when the call fails or the answer is
+/// not `Ok`.
+func clock_offset(procd: &PipeInlet) -> Int64 {
+    var body = ProcBody.empty()
+    let n = ProcRequest.ClockOffset.encode(&var body)
+    let msg = try procd.send(&body.bytes, n) catch {
+        print("SOS tmpfs: the clock offset: {}: times count from the boot", error)
+        return 0
+    }
+    let reply = ProcBody(bytes: msg.bytes)
+    let decoded = try Reply.decode(ProcOp.ClockOffset, &reply, msg.len) catch {
+        print("SOS tmpfs: the clock offset: the answer is malformed: times count from the boot")
+        return 0
+    }
+    if decoded.errno != Errno.Ok {
+        print("SOS tmpfs: the clock offset: {}: times count from the boot", decoded.errno.describe())
+        return 0
+    }
+    decoded.offset
 }
 
 /// Every delivery.

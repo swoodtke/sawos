@@ -111,6 +111,7 @@ void time_zone(void);
 void time_version(void);
 void time_format(void);
 void time_clocks(void);
+void time_files(void);
 void passwd_lookup(void);
 void passwd_missing(void);
 void library_regex(void);

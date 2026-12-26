@@ -106,6 +106,21 @@ What each file server holds:
   its timestamps. The length of the files' pool is what `/tmp` holds: a file or
   directory for each 16 KiB, two names for each of those, and the bytes in what
   the tables of both leave. `statfs` counts the pool whole.
+
+  Its timestamps are wall-clock time by the offset `procd` holds, the one
+  every program's `CLOCK_REALTIME` is the monotonic clock plus. An image that
+  binds tmpfs's optional `proc` client to `procd` has tmpfs ask for it once,
+  before it mounts, so no change is stamped before the offset is known: the
+  namespace server holds any lookup under `/tmp` until the mount. `procd`
+  answers once it has launched its first programs, which open their own path,
+  `/` and the console. `procd` refuses a first program whose path is `/tmp` or
+  under it (`/tmp is empty at the start`), which would wait for the mount while
+  the mount waited for the answer; a tmpfs mounted elsewhere than `/tmp` is not
+  covered, and a first program under its mount would stand still.
+  An image that leaves `proc` unbound, or a board with no RTC, times a file
+  from the boot (1970 in a listing), as does an answer that is an error.
+  A time a program sets itself (`utimensat`, `touch -d`) is kept as it is
+  given.
 - **devfs** has the right to draw random numbers, for `urandom`. `console` and
   `tty` are names for the first terminal, which it forwards to `ttyd`.
 

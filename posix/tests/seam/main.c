@@ -197,6 +197,7 @@ static const struct {
 	{ "time_version", time_version },
 	{ "time_format", time_format },
 	{ "time_clocks", time_clocks },
+	{ "time_files", time_files },
 	{ "passwd_lookup", passwd_lookup },
 	{ "passwd_missing", passwd_missing },
 	{ "library_regex", library_regex },

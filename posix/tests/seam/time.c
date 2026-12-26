@@ -11,6 +11,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <time.h>
@@ -197,4 +199,42 @@ void time_clocks(void)
 		CHECK(a.tv_sec <= t && t <= b.tv_sec, "%ld, %ld, %ld", (long)a.tv_sec, (long)t, (long)b.tv_sec);
 		CHECK(tv.tv_usec >= 0 && tv.tv_usec < 1000000, "%ld", (long)tv.tv_usec);
 	}
+}
+
+/* The time a file server stamps a change with is the realtime clock's, the
+ * same reading a program has of it: the stamp of a write lies between a
+ * reading before it and one after, and a time a program sets is kept as given.
+ * The file lies in the working directory, which is a file server of its own
+ * (tmpfs) and not the program's archive. */
+void time_files(void)
+{
+	const char name[] = "stamped";
+	const struct timespec set[2] = { { 1000000000, 123 }, { 1100000000, 456 } };
+	struct timespec before, after;
+	struct stat st;
+	long long lo, at, hi;
+	int fd;
+
+	fd = open(name, O_CREAT | O_RDWR | O_TRUNC, 0644);
+	NEED(fd >= 0, "%s", strerror(errno));
+	CHECK(clock_gettime(CLOCK_REALTIME, &before) == 0, "%s", strerror(errno));
+	CHECK(write(fd, "x", 1) == 1, "%s", strerror(errno));
+	CHECK(clock_gettime(CLOCK_REALTIME, &after) == 0, "%s", strerror(errno));
+	NEED(fstat(fd, &st) == 0, "%s", strerror(errno));
+	lo = before.tv_sec * 1000000000LL + before.tv_nsec;
+	hi = after.tv_sec * 1000000000LL + after.tv_nsec;
+	at = st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+	CHECK(st.st_mtim.tv_sec > PAST, "the mtime is %ld, not past %ld", (long)st.st_mtim.tv_sec, (long)PAST);
+	CHECK(lo <= at && at <= hi, "the mtime %lld is not between %lld and %lld", at, lo, hi);
+	at = st.st_ctim.tv_sec * 1000000000LL + st.st_ctim.tv_nsec;
+	CHECK(lo <= at && at <= hi, "the ctime %lld is not between %lld and %lld", at, lo, hi);
+
+	NEED(utimensat(AT_FDCWD, name, set, 0) == 0, "%s", strerror(errno));
+	NEED(stat(name, &st) == 0, "%s", strerror(errno));
+	CHECK(st.st_atim.tv_sec == 1000000000 && st.st_atim.tv_nsec == 123 && st.st_mtim.tv_sec == 1100000000 &&
+	          st.st_mtim.tv_nsec == 456,
+	      "the times set are %ld.%ld and %ld.%ld", (long)st.st_atim.tv_sec, (long)st.st_atim.tv_nsec,
+	      (long)st.st_mtim.tv_sec, (long)st.st_mtim.tv_nsec);
+	close(fd);
+	unlink(name);
 }

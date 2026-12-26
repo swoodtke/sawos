@@ -196,6 +196,12 @@ The client end of a connection.
   give checks, and the process receives the keep mask. A server that keys its
   clients by their connection takes a sibling to be the same client, so its
   clients name `rights` without `mint`.
+- `optional` -- boolean, optional, default `false`. An image may leave the
+  record unbound in `clients`: no connection is made, and the process finds no
+  record under the tag, which it takes as the server being absent. A record
+  that is not `optional` and is unbound is refused. An image that binds an
+  optional record gets the connection as for any client, counted in the rows
+  of both sides.
 
 ### `[[boot]] memory`
 
@@ -570,6 +576,7 @@ peripheral's clock. Exactly one of `set`, `clear` and `write` is given.
   (`drivers/nsport/src/rows.saw`): a longer row needs a larger heap.
 - `clients` -- table of record name to `PROCESS.RECORD`, optional. Binds each
   client record of the declaration to the serve record of another process.
+  Every client record is bound but an `optional` one.
 - `pools` -- table of record name to pool name, optional. Binds each memory
   record of the declaration to a `[[pool]]`. Every pool is bound once.
 - `heap-ram` -- table of heap name to range name, optional. The board's RAM

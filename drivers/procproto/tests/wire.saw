@@ -38,6 +38,7 @@ func every_request_round_trips() {
     check(roundtrip(ProcRequest.SetSid), "SetSid")
     check(roundtrip(ProcRequest.GetPgid(12)), "GetPgid")
     check(roundtrip(ProcRequest.KillGroup(1, 2)), "KillGroup")
+    check(roundtrip(ProcRequest.ClockOffset), "ClockOffset")
 }
 
 func the_bytes_are_fixed() {
@@ -49,6 +50,8 @@ func the_bytes_are_fixed() {
     let g = ProcRequest.KillGroup(1, 2).encode(&var body)
     check(g == 9 && body.bytes[0] == 10, "a KillGroup is op 10, 9 bytes")
     check(body.bytes[1] == 1 && body.bytes[4] == 0 && body.bytes[5] == 2, "group 1, signal 2")
+    let c = ProcRequest.ClockOffset.encode(&var body)
+    check(c == 1 && body.bytes[0] == 11, "a ClockOffset is op 11, one byte")
     let m = ProcRequest.SpawnArgs(0x0102_0304).encode(&var body)
     check(m == 5 && body.bytes[1] == 4 && body.bytes[4] == 1, "an offset is little-endian")
     let w = ProcRequest.Wait(-1, 1).encode(&var body)
@@ -142,6 +145,20 @@ func replies_round_trip_by_op() {
         case Ok(r) -> check(r.id == 3, "a group"),
         case Err(_) -> check(false, "decode"),
     }
+    // The offset is a signed 64-bit word, little-endian after the errno.
+    n = Reply.clock(0x0123_4567_89AB_CDEF).encode(ProcOp.ClockOffset, &var body)
+    check(n == 9 && body.bytes[1] == 0xEF && body.bytes[8] == 0x01, "an offset is eight bytes")
+    match Reply.decode(ProcOp.ClockOffset, &body, n) {
+        case Ok(r) -> check(r.offset == 0x0123_4567_89AB_CDEF, "an offset"),
+        case Err(_) -> check(false, "decode"),
+    }
+    n = Reply.clock(-5).encode(ProcOp.ClockOffset, &var body)
+    match Reply.decode(ProcOp.ClockOffset, &body, n) {
+        case Ok(r) -> check(r.offset == -5, "a negative offset"),
+        case Err(_) -> check(false, "decode"),
+    }
+    n = Reply.refused(Errno.EINVAL).encode(ProcOp.ClockOffset, &var body)
+    check(n == 1, "a refused ClockOffset is the errno alone")
 }
 
 func malformed_replies_are_refused() {
@@ -155,6 +172,10 @@ func malformed_replies_are_refused() {
     match Reply.decode(ProcOp.Wait, &body, 5) {
         case Ok(_) -> check(false, "short Wait reply"),
         case Err(e) -> check(e == WireError.Length(ProcOp.Wait, 5), "a Wait reply of 5"),
+    }
+    match Reply.decode(ProcOp.ClockOffset, &body, 5) {
+        case Ok(_) -> check(false, "short ClockOffset reply"),
+        case Err(e) -> check(e == WireError.Length(ProcOp.ClockOffset, 5), "a ClockOffset reply of 5"),
     }
     match Reply.decode(ProcOp.Kill, &body, 0) {
         case Ok(_) -> check(false, "empty reply"),

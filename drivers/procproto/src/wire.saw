@@ -23,6 +23,7 @@
 //! SetSid      8  -                                          sid i32
 //! GetPgid     9  pid i32                                    pgid i32
 //! KillGroup   10 pgid i32, signal i32                       -
+//! ClockOffset 11 -                                          offset i64
 //! ```
 //!
 //! A `Kill`'s pid is what C's `kill` takes: a pid, 0 for the sender's own
@@ -30,6 +31,10 @@
 //! the group it negates. That has no name for group 1, whose negative is
 //! everyone: a `KillGroup` names a group by its number, 1 among them, and
 //! reaches each member of it, the sender and pid 1 too.
+//!
+//! A `ClockOffset` is answered to any connection, whatever it has spawned: the
+//! reply's `offset` is the nanoseconds from the monotonic clock to the
+//! realtime one that every spawn record carries as its `clock_offset`.
 //!
 //! `timer_left` and `timer_interval` are in nanoseconds, as the spawn record's
 //! are. A reply that is not `Ok` carries the errno byte alone.
@@ -172,6 +177,7 @@ public enum ProcOp: UInt8 {
     case SetSid = 8,
     case GetPgid = 9,
     case KillGroup = 10,
+    case ClockOffset = 11,
 }
 
 @synthesize
@@ -191,6 +197,7 @@ extension ProcOp {
             case SetSid -> 1,
             case GetPgid -> 5,
             case KillGroup -> 9,
+            case ClockOffset -> 1,
         }
     }
 }
@@ -210,6 +217,7 @@ public enum ProcRequest {
     case SetSid,
     case GetPgid(pid: Int),
     case KillGroup(pgid: Int, signal: Int),
+    case ClockOffset,
 }
 
 @synthesize
@@ -360,6 +368,7 @@ extension ProcRequest {
             case SetSid -> ProcOp.SetSid,
             case GetPgid(_) -> ProcOp.GetPgid,
             case KillGroup(_, _) -> ProcOp.KillGroup,
+            case ClockOffset -> ProcOp.ClockOffset,
         }
     }
 
@@ -410,6 +419,7 @@ extension ProcRequest {
                 body.put_signed(1, pgid)
                 body.put_signed(5, signal)
             },
+            case ClockOffset -> {},
         }
         op.request_bytes()
     }
@@ -461,6 +471,7 @@ extension ProcRequest {
             case SetSid -> return ProcRequest.SetSid,
             case GetPgid -> return ProcRequest.GetPgid(body.get_signed(1)),
             case KillGroup -> return ProcRequest.KillGroup(body.get_signed(1), body.get_signed(5)),
+            case ClockOffset -> return ProcRequest.ClockOffset,
         }
     }
 }
@@ -472,6 +483,8 @@ public struct Reply {
     id: Int,
     /// A `Wait`'s status word.
     status: UInt32,
+    /// A `ClockOffset`'s nanoseconds; 0 when the reply has none.
+    offset: Int64,
 }
 
 @synthesize
@@ -480,22 +493,27 @@ extension Reply: Equatable {}
 extension Reply {
     /// `Ok` and nothing more.
     public static func ok() -> Reply {
-        Reply(errno: Errno.Ok, id: 0, status: 0)
+        Reply(errno: Errno.Ok, id: 0, status: 0, offset: 0)
     }
 
     /// `Ok` and an id.
     public static func with_id(id: Int) -> Reply {
-        Reply(errno: Errno.Ok, id: id, status: 0)
+        Reply(errno: Errno.Ok, id: id, status: 0, offset: 0)
     }
 
     /// `Ok` and a waited pid with its status word.
     public static func waited(pid: Int, status: UInt32) -> Reply {
-        Reply(errno: Errno.Ok, id: pid, status: status)
+        Reply(errno: Errno.Ok, id: pid, status: status, offset: 0)
+    }
+
+    /// `Ok` and a clock offset.
+    public static func clock(offset: Int64) -> Reply {
+        Reply(errno: Errno.Ok, id: 0, status: 0, offset: offset)
     }
 
     /// A refusal.
     public static func refused(errno: Errno) -> Reply {
-        Reply(errno: errno, id: 0, status: 0)
+        Reply(errno: errno, id: 0, status: 0, offset: 0)
     }
 
     /// Whether the reply is `Ok`.
@@ -525,6 +543,10 @@ extension Reply {
             case GetPgid -> {
                 body.put_signed(1, self.id)
                 return 5
+            },
+            case ClockOffset -> {
+                body.put(1, UInt64.from(truncating: self.offset), 8)
+                return 9
             },
             case _ -> return 1,
         }
@@ -556,6 +578,10 @@ extension Reply {
             case GetPgid -> {
                 if len != 5 { return WireError.Length(op, len) }
                 return Reply.with_id(body.get_signed(1))
+            },
+            case ClockOffset -> {
+                if len != 9 { return WireError.Length(op, len) }
+                return Reply.clock(Int64.from(truncating: body.get(1, 8)))
             },
             case _ -> {
                 if len != 1 { return WireError.Length(op, len) }
