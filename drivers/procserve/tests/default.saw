@@ -1,0 +1,541 @@
+// `Default`: the signals `procd` acts on itself, the guard's place and the two
+// lines on the console. What each signal of the set does, that none of them is
+// ever posted, how the set changes while a signal is on its way, that an exec
+// ends it and a spawn does not give it, and when a line is said.
+
+import procproto.{Errno, FLAG_EXEC, ProcRequest, SIGNAL_MAX, status_signaled}
+import procserve.bench.{Plan, Rig}
+import procserve.core.{Served}
+import procserve.death.{DeathRecord}
+import procserve.fake.{Event}
+import procserve.sigset.{bit}
+import procproto.{BlockBuilder}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func call_as(r: &var Rig, pid: Int, req: ProcRequest) -> Served {
+    let c = r.conn_of(pid)
+    r.call(c, req)
+}
+
+func errno_as(r: &var Rig, pid: Int, req: ProcRequest) -> Errno {
+    let s = call_as(&var r, pid, req)
+    r.errno(&s)
+}
+
+/// `pid` asks for `set` with no guard.
+func default_set(r: &var Rig, pid: Int, set: UInt64) -> Errno {
+    errno_as(&var r, pid, ProcRequest.Default(set, 0, 0, 0))
+}
+
+/// `from` signals `pid` with `signal`.
+func kill(r: &var Rig, from: Int, pid: Int, signal: Int) -> Errno {
+    errno_as(&var r, from, ProcRequest.Kill(pid, signal))
+}
+
+func ended_by(r: &Rig, kpid: Int, signal: Int) -> Bool {
+    r.core.host.position(Event.Killed(kpid, signal)) >= 0 && r.core.host.kills(kpid) == 1
+}
+
+/// Every signal there is, as a set.
+func all() -> UInt64 {
+    0xFFFF_FFFF_FFFF_FFFF
+}
+
+func a_signal_of_the_set_ends_the_process_and_is_never_posted() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let kb = r.kpid_of(b)
+    check(default_set(&var r, b, bit(2) | bit(15)) == Errno.Ok, "b asks for 2 and 15")
+    check(kill(&var r, a, b, 10) == Errno.Ok, "a signal outside the set")
+    check(r.core.host.posts(kb, 10) == 1 && r.core.host.kills(kb) == 0, "is posted, as ever")
+    check(kill(&var r, a, b, 15) == Errno.Ok, "a signal of the set")
+    check(ended_by(&r, kb, 15), "ends the process by that signal")
+    check(r.core.host.posts(kb, 15) == 0, "and is not posted")
+    r.end(b, DeathRecord.killed(15))
+    let w = call_as(&var r, a, ProcRequest.Wait(b, 0))
+    check(r.reply(&w).status == status_signaled(15), "its parent reads the signal")
+}
+
+/// The signals whose default action is to be dropped, which are carried: the
+/// child's end, the terminal's two, an urgent socket and a window's size. The
+/// three `procd` carries none of are not among the ones tried.
+func is_dropped(signal: Int) -> Bool {
+    signal == 17 || signal == 21 || signal == 22 || signal == 23 || signal == 28
+}
+
+func each_signal_does_what_its_default_does() {
+    var r = Rig.new()
+    let a = r.boot()
+    var signal = 1
+    while signal <= SIGNAL_MAX {
+        if signal != 18 && signal != 19 && signal != 20 {
+            let b = r.child_of(a)
+            let kb = r.kpid_of(b)
+            check(default_set(&var r, b, all()) == Errno.Ok, "the whole set, for {signal}")
+            check(kill(&var r, a, b, signal) == Errno.Ok, "signal {signal}")
+            let ends = not is_dropped(signal)
+            check(r.core.host.posts(kb, signal) == 0, "{signal} is not posted")
+            if ends {
+                check(ended_by(&r, kb, signal), "{signal} ends it")
+            } else {
+                check(r.core.host.kills(kb) == 0, "{signal} is dropped")
+                check(not r.core.process(b)!.doomed, "{signal} leaves it as it was")
+            }
+            r.exit(b, 0)
+            let w = call_as(&var r, a, ProcRequest.Wait(b, 0))
+            check(r.reply(&w).id == b, "reaped")
+        }
+        signal = signal + 1
+    }
+}
+
+func sigkill_and_the_stops_are_not_the_sets() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let kb = r.kpid_of(b)
+    check(default_set(&var r, b, all()) == Errno.Ok, "everything")
+    check(r.core.process(b)!.default_set == (all() & ~(bit(9) | bit(19))), "less SIGKILL and SIGSTOP")
+    check(kill(&var r, a, b, 18) == Errno.EINVAL, "SIGCONT is refused as ever")
+    check(kill(&var r, a, b, 19) == Errno.EINVAL, "SIGSTOP")
+    check(kill(&var r, a, b, 20) == Errno.EINVAL, "SIGTSTP")
+    check(kill(&var r, a, b, 9) == Errno.Ok, "SIGKILL")
+    check(r.core.host.position(Event.Killed(kb, 9)) >= 0, "is the kernel's kill")
+}
+
+func a_signal_to_a_process_that_is_ended_by_one_is_dropped() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let kb = r.kpid_of(b)
+    check(default_set(&var r, b, bit(2) | bit(15)) == Errno.Ok, "set")
+    check(kill(&var r, a, b, 2) == Errno.Ok, "the first")
+    check(kill(&var r, a, b, 15) == Errno.Ok, "a second, before its death is read")
+    check(ended_by(&r, kb, 2), "one kill, by the first")
+    check(r.core.host.posts(kb, 15) == 0, "nothing posted")
+}
+
+func pid_one_is_not_ended_by_its_set() {
+    var r = Rig.new()
+    let a = r.boot()
+    let ka = r.kpid_of(a)
+    check(default_set(&var r, a, bit(2) | bit(15)) == Errno.Ok, "pid 1 asks")
+    check(kill(&var r, a, a, 2) == Errno.Ok, "a signal to itself")
+    let outside = r.external()
+    let s = r.call(outside, ProcRequest.Kill(a, 15))
+    check(r.is_ok(&s), "and one from the terminal")
+    check(r.core.host.kills(ka) == 0 && r.core.host.posts(ka, 2) == 0 && r.core.host.posts(ka, 15) == 0,
+          "neither ends it nor is posted")
+    check(kill(&var r, a, a, 9) == Errno.Ok && r.core.host.kills(ka) == 1, "SIGKILL does")
+}
+
+func a_process_that_sent_nothing_is_served_as_ever() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let c = r.child_of(a)
+    let kb = r.kpid_of(b)
+    check(default_set(&var r, c, all()) == Errno.Ok, "c asks")
+    check(kill(&var r, a, b, 2) == Errno.Ok, "b is signalled")
+    check(kill(&var r, a, b, 15) == Errno.Ok, "twice")
+    check(r.core.host.posts(kb, 2) == 1 && r.core.host.posts(kb, 15) == 1, "both are posted")
+    check(r.core.host.kills(kb) == 0 && r.core.process(b)!.default_set == 0, "and nothing ended it")
+    check(kill(&var r, a, a, 2) == Errno.Ok && r.core.host.posts(r.kpid_of(a), 2) == 1, "nor pid 1")
+}
+
+func a_child_does_not_inherit_the_set() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    check(default_set(&var r, b, bit(2)) == Errno.Ok, "b asks")
+    let c = r.child_of(b)
+    let kc = r.kpid_of(c)
+    check(r.core.process(c)!.default_set == 0, "its child has none")
+    check(kill(&var r, a, c, 2) == Errno.Ok, "a signal to the child")
+    check(r.core.host.posts(kc, 2) == 1 && r.core.host.kills(kc) == 0, "is posted to it")
+}
+
+func the_set_is_replaced_by_the_next_request() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let kb = r.kpid_of(b)
+    check(default_set(&var r, b, bit(2)) == Errno.Ok, "2")
+    check(default_set(&var r, b, bit(15)) == Errno.Ok, "then 15")
+    check(kill(&var r, a, b, 2) == Errno.Ok, "2 is no longer the set's")
+    check(r.core.host.posts(kb, 2) == 1 && r.core.host.kills(kb) == 0, "so it is posted")
+    check(default_set(&var r, b, 0) == Errno.Ok, "none")
+    check(kill(&var r, a, b, 15) == Errno.Ok, "15")
+    check(r.core.host.posts(kb, 15) == 1 && r.core.host.kills(kb) == 0, "is posted too")
+}
+
+func a_signal_posted_before_the_set_stays_where_it_was() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let kb = r.kpid_of(b)
+    check(kill(&var r, a, b, 2) == Errno.Ok, "2, before the set")
+    check(default_set(&var r, b, bit(2)) == Errno.Ok, "set")
+    check(r.core.host.posts(kb, 2) == 1 && r.core.host.kills(kb) == 0, "it is in the pipe, the process's to take")
+}
+
+func signals_a_full_ring_kept_are_judged_by_the_new_set() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let kb = r.kpid_of(b)
+    r.core.host.ring_room = false
+    check(kill(&var r, a, b, 2) == Errno.Ok, "one, kept")
+    check(kill(&var r, a, b, 10) == Errno.Ok, "and another")
+    check(r.core.process(b)!.backlog.has(2) && r.core.process(b)!.backlog.has(10), "in the backlog")
+    check(default_set(&var r, b, bit(2)) == Errno.Ok, "b takes 2")
+    check(ended_by(&r, kb, 2), "the kept 2 ends it")
+    check(not r.core.process(b)!.backlog.has(2), "and is no longer kept")
+    check(r.core.process(b)!.backlog.has(10), "the 10 is, for the ring")
+    r.core.host.ring_room = true
+    r.core.ring_has_room(kb)
+    check(r.core.host.posts(kb, 2) == 0 && r.core.host.posts(kb, 10) == 1, "only 10 is posted")
+}
+
+func a_signal_sent_while_the_set_is_emptied_is_the_pipes() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let kb = r.kpid_of(b)
+    check(default_set(&var r, b, bit(2)) == Errno.Ok, "set")
+    check(default_set(&var r, b, 0) == Errno.Ok, "and taken back, as a watch starts")
+    check(kill(&var r, a, b, 2) == Errno.Ok, "2")
+    check(r.core.host.posts(kb, 2) == 1 && r.core.host.kills(kb) == 0, "is posted")
+}
+
+func the_set_does_not_outlive_an_exec() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let cb = r.conn_of(b)
+    check(default_set(&var r, b, bit(2)) == Errno.Ok, "b asks")
+    let _ = r.spawn(cb, &Plan.minimal(), FLAG_EXEC)
+    check(r.core.process(b)!.execed, "exec")
+    let k = r.kpid_of(b)
+    check(r.core.process(b)!.default_set == 0, "the new image has none")
+    check(kill(&var r, a, b, 2) == Errno.Ok, "a signal")
+    check(r.core.host.posts(k, 2) == 1 && r.core.host.kills(k) == 0, "is posted to it")
+}
+
+func a_signal_held_across_an_exec_goes_to_the_new_image() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let cb = r.conn_of(b)
+    let old = r.kpid_of(b)
+    check(default_set(&var r, b, bit(2)) == Errno.Ok, "b asks")
+    var s = r.begin(cb, &Plan.minimal(), FLAG_EXEC)
+    check(r.is_ok(&s), "begin")
+    check(kill(&var r, a, b, 2) == Errno.Ok, "a signal while it is half-built")
+    check(r.core.host.kills(old) == 0, "held, not acted on")
+    s = r.rest(cb, &Plan.minimal())
+    s = r.fds(cb, &Plan.minimal())
+    s = r.go(cb, 0)
+    let k = r.kpid_of(b)
+    check(r.core.host.posts(k, 2) == 1 && r.core.host.kills(k) == 0 && r.core.host.kills(old) == 1,
+          "the new image takes it from its pipe: {r.core.host.posts(k, 2)}")
+}
+
+func a_signal_held_across_a_failed_exec_is_acted_on_afterwards() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let cb = r.conn_of(b)
+    let old = r.kpid_of(b)
+    check(default_set(&var r, b, bit(2)) == Errno.Ok, "b asks")
+    var s = r.begin(cb, &Plan.minimal(), FLAG_EXEC)
+    check(r.is_ok(&s), "begin")
+    check(kill(&var r, a, b, 2) == Errno.Ok, "a signal while it is half-built")
+    r.core.host.fail_next_create(Errno.EACCES)
+    s = r.go(cb, 0)
+    check(r.errno(&s) == Errno.EACCES, "the exec fails")
+    check(r.core.process(b)!.default_set == bit(2), "the set is the old image's still")
+    check(ended_by(&r, old, 2) && r.core.host.posts(old, 2) == 0, "the held signal ends it, unposted")
+}
+
+func the_request_is_refused_where_it_means_nothing() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let outside = r.external()
+    let s = r.call(outside, ProcRequest.Default(bit(2), 0, 0, 0))
+    check(r.errno(&s) == Errno.EINVAL, "a connection no process owns")
+    check(errno_as(&var r, b, ProcRequest.Default(bit(2), 0x2000, 0x1000, 0x1000)) == Errno.EINVAL,
+          "a guard above its stack")
+    check(r.core.process(b)!.default_set == 0, "and nothing changed")
+    check(errno_as(&var r, b, ProcRequest.Default(bit(2), 0x1000, 0x1000, 0)) == Errno.Ok, "no guard")
+    let cb = r.conn_of(b)
+    let begun = r.begin(cb, &Plan.minimal(), 0)
+    check(r.is_ok(&begun), "a spawn half built")
+    check(errno_as(&var r, b, ProcRequest.Default(bit(2), 0, 0, 0)) == Errno.EINVAL, "is misuse")
+}
+
+/// A plan whose first argument is `name`.
+func named(name: String) -> Plan {
+    var b = try! BlockBuilder(cwd: "/")
+    try! b.arg(name)
+    Plan.of(&b, &Vector<Int>())
+}
+
+/// A process called `name` whose guard is `[0x10000, 0x20000)` of a stack of
+/// 1 MiB, and its pid.
+func guarded(r: &var Rig, a: Int, name: String) -> Int {
+    let c = r.conn_of(a)
+    let plan = named(name)
+    let b = r.spawn_pid(c, &plan)
+    check(errno_as(&var r, b, ProcRequest.Default(0, 0x10000, 0x20000, 0x10_0000)) == Errno.Ok, "told")
+    b
+}
+
+static DATA_ABORT: UInt64 = 0x24 << 26
+
+func a_data_abort_in_the_guard_is_a_stack_overflow() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = guarded(&var r, a, "box")
+    r.end(b, DeathRecord.trap_at(DATA_ABORT, 0x1_8000))
+    check(r.core.host.lines_said() == 1, "one line")
+    check(r.core.host.said_times("box ({b}): stack overflow on the main thread (1024 KiB)") == 1, "which says the program, the pid and the stack")
+    let w = call_as(&var r, a, ProcRequest.Wait(b, 0))
+    check(r.reply(&w).status == status_signaled(11), "the status is SIGSEGV")
+}
+
+func the_guards_ends_are_told_apart() {
+    var r = Rig.new()
+    let a = r.boot()
+    var at: Vector<UInt64> = [0x10000, 0x1FFFF]
+    var i = 0
+    while i < at.len() {
+        let b = guarded(&var r, a, "box")
+        r.end(b, DeathRecord.trap_at(DATA_ABORT, at[i]))
+        i = i + 1
+    }
+    check(r.core.host.lines_said() == 2, "the first byte of the guard and the last")
+}
+
+func a_fault_elsewhere_is_not_an_overflow() {
+    var r = Rig.new()
+    let a = r.boot()
+    // Below the guard, at the stack's first byte, far away, and nowhere.
+    var at: Vector<UInt64> = [0xFFFF, 0x20000, 0x7FFF_0000, 0]
+    var i = 0
+    while i < at.len() {
+        let b = guarded(&var r, a, "box")
+        r.end(b, DeathRecord.trap_at(DATA_ABORT, at[i]))
+        i = i + 1
+    }
+    check(r.core.host.lines_said() == 0, "none of those: {r.core.host.lines_said()}")
+    // At an address of the guard, but not a data abort, and not a trap.
+    let c = guarded(&var r, a, "box")
+    r.end(c, DeathRecord.trap_at(0x20 << 26, 0x1_8000))
+    let d = guarded(&var r, a, "box")
+    r.end(d, DeathRecord.trap_at(0x00 << 26, 0x1_8000))
+    let e = guarded(&var r, a, "box")
+    r.end(e, DeathRecord.fault(1))
+    let f = guarded(&var r, a, "box")
+    r.exit(f, 0)
+    let g = guarded(&var r, a, "box")
+    r.end(g, DeathRecord.killed(11))
+    // An end that is no trap, whatever its record says of an address.
+    let h = guarded(&var r, a, "box")
+    var odd = DeathRecord.fault(1)
+    odd.trap_cause = DATA_ABORT
+    odd.trap_addr = 0x1_8000
+    r.end(h, odd)
+    check(r.core.host.lines_said() == 0, "nor are those: {r.core.host.lines_said()}")
+}
+
+func a_process_with_no_guard_has_no_overflow() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    r.end(b, DeathRecord.trap_at(DATA_ABORT, 0x1_8000))
+    let c = r.child_of(a)
+    check(errno_as(&var r, c, ProcRequest.Default(bit(2), 0x1000, 0x1000, 0x1000)) == Errno.Ok, "an empty one")
+    r.end(c, DeathRecord.trap_at(DATA_ABORT, 0x1000))
+    let d = guarded(&var r, a, "box")
+    check(errno_as(&var r, d, ProcRequest.Default(0, 0, 0, 0)) == Errno.Ok, "a guard taken back")
+    r.end(d, DeathRecord.trap_at(DATA_ABORT, 0x1_8000))
+    check(r.core.host.lines_said() == 0, "none says one")
+}
+
+func a_childs_fault_is_not_judged_by_its_parents_guard() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = guarded(&var r, a, "box")
+    let c = r.child_of(b)
+    r.end(c, DeathRecord.trap_at(DATA_ABORT, 0x1_8000))
+    check(r.core.host.lines_said() == 0, "the child told of none")
+}
+
+func an_exec_ends_the_guard() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = guarded(&var r, a, "box")
+    let cb = r.conn_of(b)
+    let _ = r.spawn(cb, &named("next"), FLAG_EXEC)
+    check(r.core.process(b)!.execed, "exec")
+    r.end(b, DeathRecord.trap_at(DATA_ABORT, 0x1_8000))
+    check(r.core.host.lines_said() == 0, "the new image told of no guard")
+    let c = guarded(&var r, a, "box")
+    let cc = r.conn_of(c)
+    let _ = r.spawn(cc, &named("next"), FLAG_EXEC)
+    check(r.core.process(c)!.execed, "exec")
+    check(errno_as(&var r, c, ProcRequest.Default(0, 0x10000, 0x20000, 0x4_0000)) == Errno.Ok, "it tells again")
+    r.end(c, DeathRecord.trap_at(DATA_ABORT, 0x1_8000))
+    check(r.core.host.said_times("next ({c}): stack overflow on the main thread (256 KiB)") == 1,
+          "and is called by its new name")
+}
+
+func an_overflow_says_what_it_is_told_to_say() {
+    var r = Rig.new()
+    let a = r.boot()
+    let c = r.conn_of(a)
+    // No argument at all: no name.
+    var bare = try! BlockBuilder(cwd: "/")
+    let nameless = Plan.of(&bare, &Vector<Int>())
+    let b = r.spawn_pid(c, &nameless)
+    check(errno_as(&var r, b, ProcRequest.Default(0, 0x10000, 0x20000, 0)) == Errno.Ok, "told")
+    r.end(b, DeathRecord.trap_at(DATA_ABORT, 0x1_8000))
+    check(r.core.host.said_times("? ({b}): stack overflow on the main thread (0 KiB)") == 1,
+          "no name is ?, and no stack is 0 KiB")
+    let d = guarded(&var r, a, "box")
+    check(errno_as(&var r, d, ProcRequest.Default(0, 0x10000, 0x20000, 0x4000_0000)) == Errno.Ok, "told")
+    r.end(d, DeathRecord.trap_at(DATA_ABORT, 0x1_8000))
+    check(r.core.host.said_times("box ({d}): stack overflow on the main thread (1048576 KiB)") == 1,
+          "a gibibyte is said whole")
+    // A data abort from the kernel's own access is a fault of its own.
+    let e = guarded(&var r, a, "box")
+    r.end(e, DeathRecord.trap_at(0x25 << 26, 0x1_8000))
+    check(r.core.host.lines_said() == 2, "an abort at EL1 is none")
+}
+
+func the_last_signal_is_the_sets_too() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let kb = r.kpid_of(b)
+    r.core.host.ring_room = false
+    check(kill(&var r, a, b, 64) == Errno.Ok, "signal 64, kept")
+    check(default_set(&var r, b, bit(64)) == Errno.Ok, "asked for")
+    check(ended_by(&r, kb, 64), "ends it")
+    let c = r.child_of(a)
+    let kc = r.kpid_of(c)
+    check(default_set(&var r, c, bit(64)) == Errno.Ok, "set")
+    check(kill(&var r, a, c, 64) == Errno.Ok, "then sent")
+    check(ended_by(&r, kc, 64), "ends it too")
+}
+
+func a_name_is_cut_and_made_printable() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = guarded(&var r, a, "abcdefghijklmnopqrstuvwxyz0123456789XYZ")
+    r.end(b, DeathRecord.trap_at(DATA_ABORT, 0x1_8000))
+    check(r.core.host.said_times("abcdefghijklmnopqrstuvwxyz012345 ({b}): stack overflow on the main thread (1024 KiB)") == 1,
+          "cut at 32 bytes")
+    let c = guarded(&var r, a, "a\u{1}b\u{7f}c\u{e9}")
+    r.end(c, DeathRecord.trap_at(DATA_ABORT, 0x1_8000))
+    check(r.core.host.said_times("a?b?c?? ({c}): stack overflow on the main thread (1024 KiB)") == 1,
+          "bytes that are not printable ASCII are ?")
+}
+
+func an_overflow_is_said_whether_or_not_the_kernel_printed_its_own() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = guarded(&var r, a, "box")
+    var held = DeathRecord.trap_at(DATA_ABORT, 0x1_8000)
+    held.printed = false
+    r.end(b, held)
+    check(r.core.host.lines_said() == 1, "its line does not say it was one")
+}
+
+func a_panic_the_kernel_held_back_is_said_once() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    r.end(b, DeathRecord.panic_held("index out of range: 7 (len 3)"))
+    check(r.core.host.lines_said() == 1, "one line")
+    check(r.core.host.said_times("prog ({b}): panicked: index out of range: 7 (len 3)") == 1, "with the text")
+    r.core.died(r.core.host.next_kpid + 9, &DeathRecord.panic_held("again"))
+    check(r.core.host.lines_said() == 1, "a death of no process says nothing")
+}
+
+func a_panic_the_kernel_printed_is_not_said_again() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    r.end(b, DeathRecord.panic())
+    let c = r.child_of(a)
+    var printed = DeathRecord.panic_held("loud")
+    printed.printed = true
+    r.end(c, printed)
+    check(r.core.host.lines_said() == 0, "the kernel's line is the one")
+}
+
+func a_panic_is_said_only_for_a_panic() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    var other = DeathRecord.fault(1)
+    other.printed = false
+    other.text = "boom"
+    r.end(b, other)
+    let c = r.child_of(a)
+    var trap = DeathRecord.trap_at(DATA_ABORT, 0x1_8000)
+    trap.printed = false
+    trap.text = "boom"
+    r.end(c, trap)
+    check(r.core.host.lines_said() == 0, "a fault with a text is no panic")
+}
+
+func a_panics_text_is_printable() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    r.end(b, DeathRecord.panic_held("tab\there"))
+    check(r.core.host.said_times("prog ({b}): panicked: tab?here") == 1, "a tab is ?")
+}
+
+func main() {
+    a_signal_of_the_set_ends_the_process_and_is_never_posted()
+    each_signal_does_what_its_default_does()
+    sigkill_and_the_stops_are_not_the_sets()
+    a_signal_to_a_process_that_is_ended_by_one_is_dropped()
+    pid_one_is_not_ended_by_its_set()
+    a_process_that_sent_nothing_is_served_as_ever()
+    a_child_does_not_inherit_the_set()
+    the_set_is_replaced_by_the_next_request()
+    a_signal_posted_before_the_set_stays_where_it_was()
+    signals_a_full_ring_kept_are_judged_by_the_new_set()
+    a_signal_sent_while_the_set_is_emptied_is_the_pipes()
+    the_set_does_not_outlive_an_exec()
+    a_signal_held_across_an_exec_goes_to_the_new_image()
+    a_signal_held_across_a_failed_exec_is_acted_on_afterwards()
+    the_request_is_refused_where_it_means_nothing()
+    a_data_abort_in_the_guard_is_a_stack_overflow()
+    the_guards_ends_are_told_apart()
+    a_fault_elsewhere_is_not_an_overflow()
+    a_process_with_no_guard_has_no_overflow()
+    a_childs_fault_is_not_judged_by_its_parents_guard()
+    an_exec_ends_the_guard()
+    an_overflow_says_what_it_is_told_to_say()
+    the_last_signal_is_the_sets_too()
+    a_name_is_cut_and_made_printable()
+    an_overflow_is_said_whether_or_not_the_kernel_printed_its_own()
+    a_panic_the_kernel_held_back_is_said_once()
+    a_panic_the_kernel_printed_is_not_said_again()
+    a_panic_is_said_only_for_a_panic()
+    a_panics_text_is_printable()
+}

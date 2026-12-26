@@ -3,7 +3,7 @@
 // the block is lent in.
 
 import procproto.{ARG_MAX, AREA_LEN_MAX, Areas, BLOCK_MAX, BODY_BYTES, Errno, FLAG_EXEC,
-                  FLAG_NOSPAWN, PROCS_KEPT, PROCS_MAX, WAITS_HELD_MAX, ZOMBIES_MAX,
+                  FLAG_NOSPAWN, PROCS_KEPT, PROCS_MAX, WAIT_IGNORED, WAITS_HELD_MAX, WNOHANG, WNOWAIT, ZOMBIES_MAX,
                   ProcBody, ProcOp, ProcRequest, Reply, SPAWN_META_MAX, SPAWN_PIECE,
                   WireError, piece_len}
 
@@ -40,6 +40,10 @@ func every_request_round_trips() {
     check(roundtrip(ProcRequest.KillGroup(1, 2)), "KillGroup")
     check(roundtrip(ProcRequest.ClockOffset), "ClockOffset")
     check(roundtrip(ProcRequest.GetSid(0)), "GetSid")
+    check(roundtrip(ProcRequest.Default(0x0123_4567_89AB_CDEF, 0xFFFF_0000_1000, 0xFFFF_0001_0000, 0x10_0000)),
+          "Default")
+    check(roundtrip(ProcRequest.Default(0, 0, 0, 0)), "Default of nothing")
+    check(roundtrip(ProcRequest.GroupRuns(7)), "GroupRuns")
 }
 
 func the_bytes_are_fixed() {
@@ -55,6 +59,15 @@ func the_bytes_are_fixed() {
     check(c == 1 && body.bytes[0] == 11, "a ClockOffset is op 11, one byte")
     let s = ProcRequest.GetSid(7).encode(&var body)
     check(s == 5 && body.bytes[0] == 12 && body.bytes[1] == 7, "a GetSid is op 12, 5 bytes")
+    let d = ProcRequest.Default(0x0102_0304_0506_0708, 0x11, 0x22, 0x33).encode(&var body)
+    check(d == 33 && body.bytes[0] == 13, "a Default is op 13, 33 bytes")
+    check(body.bytes[1] == 8 && body.bytes[8] == 1, "its set is eight bytes, little-endian")
+    check(body.bytes[9] == 0x11 && body.bytes[17] == 0x22 && body.bytes[25] == 0x33,
+          "then the guard, the stack and its length")
+    let gr = ProcRequest.GroupRuns(9).encode(&var body)
+    check(gr == 5 && body.bytes[0] == 14 && body.bytes[1] == 9, "a GroupRuns is op 14, 5 bytes")
+    check(WNOWAIT == 0x0100_0000 && (WNOWAIT & (WNOHANG | WAIT_IGNORED)) == 0,
+          "WNOWAIT is Linux's and no other option's")
     let m = ProcRequest.SpawnArgs(0x0102_0304).encode(&var body)
     check(m == 5 && body.bytes[1] == 4 && body.bytes[4] == 1, "an offset is little-endian")
     let w = ProcRequest.Wait(-1, 1).encode(&var body)
@@ -71,6 +84,16 @@ func malformed_requests_are_refused_by_name() {
     match ProcRequest.decode(&body, 3) {
         case Ok(_) -> check(false, "unknown op"),
         case Err(e) -> check(e == WireError.UnknownOp(77), "an op that is none"),
+    }
+    body.bytes[0] = 13
+    match ProcRequest.decode(&body, 25) {
+        case Ok(_) -> check(false, "short Default"),
+        case Err(e) -> check(e == WireError.Length(ProcOp.Default, 25), "a Default without its length"),
+    }
+    body.bytes[0] = 14
+    match ProcRequest.decode(&body, 9) {
+        case Ok(_) -> check(false, "long GroupRuns"),
+        case Err(e) -> check(e == WireError.Length(ProcOp.GroupRuns, 9), "a GroupRuns of 9 bytes"),
     }
     body.bytes[0] = 6
     match ProcRequest.decode(&body, 8) {
@@ -148,6 +171,14 @@ func replies_round_trip_by_op() {
         case Ok(r) -> check(r.id == 4, "a GetSid's session"),
         case Err(_) -> check(false, "decode"),
     }
+    n = Reply.with_id(1).encode(ProcOp.GroupRuns, &var body)
+    check(n == 5, "a GroupRuns reply is a word")
+    match Reply.decode(ProcOp.GroupRuns, &body, n) {
+        case Ok(r) -> check(r.id == 1, "whether it runs"),
+        case Err(_) -> check(false, "decode"),
+    }
+    n = Reply.ok().encode(ProcOp.Default, &var body)
+    check(n == 1, "a Default reply is the errno alone")
     n = Reply.with_id(3).encode(ProcOp.GetPgid, &var body)
     match Reply.decode(ProcOp.GetPgid, &body, n) {
         case Ok(r) -> check(r.id == 3, "a group"),
@@ -184,6 +215,10 @@ func malformed_replies_are_refused() {
     match Reply.decode(ProcOp.ClockOffset, &body, 5) {
         case Ok(_) -> check(false, "short ClockOffset reply"),
         case Err(e) -> check(e == WireError.Length(ProcOp.ClockOffset, 5), "a ClockOffset reply of 5"),
+    }
+    match Reply.decode(ProcOp.GroupRuns, &body, 1) {
+        case Ok(_) -> check(false, "short GroupRuns reply"),
+        case Err(e) -> check(e == WireError.Length(ProcOp.GroupRuns, 1), "a GroupRuns reply of 1"),
     }
     match Reply.decode(ProcOp.Kill, &body, 0) {
         case Ok(_) -> check(false, "empty reply"),

@@ -155,16 +155,17 @@
 //! keeps the pid, parent, group and children; the old kernel process is ended
 //! by `procd` and its death is not reported.
 
-import procproto.{ARG_MAX, Areas, BEGIN_HANDLES, BLOCK_HEADER_BYTES, BLOCK_MAX, Errno,
+import procproto.{ARG_MAX, BlockInfo, Areas, BEGIN_HANDLES, BLOCK_HEADER_BYTES, BLOCK_MAX, Errno,
                   FD_RECORD_BYTES, FD_ROOM, FLAG_EXEC, FLAG_NOSPAWN, FLAG_SETPGROUP,
-                  FLAG_SETSID, PROCS_KEPT, PROCS_MAX, ProcRequest, RECORD_EXEC,
-                  RECORD_HEADER_BYTES, RECORD_NOSPAWN, RecordHeader, Reply, SIGNAL_MAX,
-                  SPAWN_PENDING_MAX, WAIT_IGNORED, WAITS_HELD_MAX, WNOHANG, ZOMBIES_MAX,
-                  piece_len, status_signaled}
+                  FLAG_SETSID, PROCS_KEPT, PROCS_MAX, PROGRAM_NAME_BYTES, ProcRequest,
+                  RECORD_EXEC, RECORD_HEADER_BYTES, RECORD_NOSPAWN, RecordHeader, Reply,
+                  SIGNAL_MAX, SPAWN_PENDING_MAX, WAIT_IGNORED, WAITS_HELD_MAX, WNOHANG, WNOWAIT,
+                  ZOMBIES_MAX, piece_len, status_signaled}
 import nscore.share.{Share, share}
 import procserve.host.{ChildSpec, Handle, HandleKind, Host}
-import procserve.sigset.{SIGCHLD, SIGCONT, SIGKILL, SIGSTOP, SIGTSTP, SigSet, bit}
-import procserve.death.{DeathRecord}
+import procserve.lines.{Line}
+import procserve.sigset.{SIGCHLD, SIGCONT, SIGKILL, SIGSTOP, SIGTSTP, SigSet, bit, default_ends}
+import procserve.death.{DeathCause, DeathRecord}
 import procserve.zombies.{Which, Zombie, Zombies}
 
 /// The most pids: the counter stops here rather than wrap.
@@ -217,6 +218,33 @@ public struct Proc {
     /// caller waits for it before anything else, so it is owed even when the
     /// exec is abandoned first.
     fence_due: Bool,
+    /// The signals `procd` acts on for the process (`Default`): signal n is
+    /// bit n - 1. None until the process asks, and none again after an exec.
+    default_set: UInt64,
+    /// The main stack's guard, `[guard_at, stack)`, and the stack's length in
+    /// bytes, as the last `Default` said; no guard while the two are equal.
+    guard_at: UInt64,
+    stack: UInt64,
+    stack_len: UInt64,
+    /// Whether a signal of the set has ended it: what it is sent after that
+    /// is dropped, for it is as good as dead.
+    doomed: Bool,
+    /// The program's name: its first argument's first bytes, which the lines
+    /// about its end say.
+    program: [UInt8; PROGRAM_NAME_BYTES],
+    program_len: Int,
+}
+
+extension Proc {
+    /// A row with `pid` and the fields every process starts with; the caller
+    /// sets the rest.
+    static func started(pid: Int, kpid: Int, parent: Int, pgid: Int, sid: Int, conn: Int,
+                        may_spawn: Bool) -> Proc {
+        Proc(pid: pid, kpid: kpid, parent: parent, pgid: pgid, sid: sid, conn: conn, live: true,
+             execed: false, may_spawn: may_spawn, holding: false, held: SigSet.empty(),
+             backlog: SigSet.empty(), fence_due: false, default_set: 0, guard_at: 0, stack: 0,
+             stack_len: 0, doomed: false, program: [0; PROGRAM_NAME_BYTES], program_len: 0)
+    }
 }
 
 struct HeldWait {
@@ -422,10 +450,9 @@ extension Procd<H: Host> {
             if not self.procs[i].live { return i }
             i = i + 1
         }
-        try! self.procs.push(Proc(pid: 0, kpid: -1, parent: 0, pgid: 0, sid: 0, conn: -1,
-                                  live: false, execed: false, may_spawn: false, holding: false,
-                                  fence_due: false, held: SigSet.empty(),
-                                  backlog: SigSet.empty()))
+        var row = Proc.started(0, -1, 0, 0, 0, -1, false)
+        row.live = false
+        try! self.procs.push(row)
         self.procs.len() - 1
     }
 
@@ -589,6 +616,10 @@ extension Procd<H: Host> {
             case GetPgid(pid) -> return self.get_pgid(conn, pid),
             case GetSid(pid) -> return self.get_sid(conn, pid),
             case KillGroup(pgid, signal) -> return self.kill_group_op(conn, pgid, signal),
+            case Default(set, guard_at, stack, stack_len) -> {
+                return self.default_op(conn, set, guard_at, stack, stack_len)
+            },
+            case GroupRuns(pgid) -> return self.group_runs_op(pgid),
             case _ -> return refuse(Errno.EINVAL),
         }
     }
@@ -994,11 +1025,8 @@ extension Procd<H: Host> {
         self.finish_spawn(c)
         if not exec {
             let idx = self.proc_slot()
-            self.procs[idx] = Proc(pid: pid, kpid: kpid, parent: parent, pgid: group.pgid,
-                                   sid: group.sid, conn: conn, live: true,
-                                   execed: false, may_spawn: may_spawn, holding: false,
-                                   fence_due: false, held: SigSet.empty(),
-                                   backlog: SigSet.empty())
+            self.procs[idx] = Proc.started(pid, kpid, parent, group.pgid, group.sid, conn, may_spawn)
+            self.name_it(idx, &info)
             try self.host.start(kpid) catch {
                 self.host.kill(kpid, SIGKILL)
                 try! self.retired.push(kpid)
@@ -1020,6 +1048,14 @@ extension Procd<H: Host> {
         self.procs[caller].execed = true
         self.procs[caller].fence_due = false
         self.procs[caller].conn = conn
+        // The new image has asked for nothing: the set and the guard were the
+        // old one's, and the signals held across the exec are judged without
+        // them.
+        self.procs[caller].default_set = 0
+        self.procs[caller].guard_at = 0
+        self.procs[caller].stack = 0
+        self.procs[caller].stack_len = 0
+        self.name_it(caller, &info)
         try self.host.start(kpid) catch {
             self.host.kill(kpid, SIGKILL)
             try! self.retired.push(kpid)
@@ -1029,6 +1065,12 @@ extension Procd<H: Host> {
         }
         self.end_hold(caller)
         Served.Silent
+    }
+
+    /// Keeps the program's name from the block of `info` in the row `idx`.
+    func name_it(&var self, idx: Int, info: &BlockInfo) {
+        self.procs[idx].program = info.program
+        self.procs[idx].program_len = info.program_len
     }
 
     /// Whether what a connection spawns may spawn in turn: a connection no
@@ -1102,6 +1144,12 @@ extension Procd<H: Host> {
         if found >= 0 {
             let child = self.zombies.at(found)
             let reply = Reply.waited(child.pid as Int, child.status as UInt32)
+            // A look at a child leaves it where it is: its pid, its place and
+            // its group are held until a wait reaps it.
+            if (w.options & WNOWAIT) != 0 {
+                let _ = self.host.answer(w.ticket, &reply)
+                return true
+            }
             if self.host.answer(w.ticket, &reply) { self.zombies.remove(found) }
             return true
         }
@@ -1120,7 +1168,7 @@ extension Procd<H: Host> {
     }
 
     func wait_op(&var self, c: Int, ticket: Int, who: Int, options: UInt32) -> Served {
-        if (options & ~(WNOHANG | WAIT_IGNORED)) != 0 { return refuse(Errno.EINVAL) }
+        if (options & ~(WNOHANG | WNOWAIT | WAIT_IGNORED)) != 0 { return refuse(Errno.EINVAL) }
         let caller = self.conns[c].pid
         if caller == 0 { return refuse(Errno.ECHILD) }
         let wait = HeldWait(ticket: ticket, who: who, options: options)
@@ -1221,15 +1269,75 @@ extension Procd<H: Host> {
         }
     }
 
+    /// `Default`: the signals in `set` are `procd`'s to act on for the caller
+    /// from here on, in place of the ones it asked for before, and the stack's
+    /// guard is where the request says.
+    func default_op(&var self, c: Int, set: UInt64, guard_at: UInt64, stack: UInt64,
+                    stack_len: UInt64) -> Served {
+        let me = self.find_pid(self.conns[c].pid)
+        if me < 0 || guard_at > stack { return refuse(Errno.EINVAL) }
+        // Neither of these has a default action a process does not take.
+        let uncatchable = bit(SIGKILL) | bit(SIGSTOP)
+        self.procs[me].default_set = set & ~uncatchable
+        self.procs[me].guard_at = guard_at
+        self.procs[me].stack = stack
+        self.procs[me].stack_len = stack_len
+        // What a full ring has kept is on its way too, and is now judged by the
+        // new set: a signal that is procd's is never posted.
+        var signal = 1
+        while signal <= SIGNAL_MAX {
+            if self.procs[me].backlog.has(signal) && self.acts_on(me, signal) {
+                self.procs[me].backlog.remove(signal)
+                self.act_default(me, signal)
+            }
+            signal = signal + 1
+        }
+        refuse_ok()
+    }
+
+    /// Whether `signal` is one `procd` acts on for the process at row `idx`.
+    func acts_on(&self, idx: Int, signal: Int) -> Bool {
+        (self.procs[idx].default_set & bit(signal)) != 0
+    }
+
+    /// What the default action of `signal` does to the process at row `idx`:
+    /// ends it by that signal, or nothing. Pid 1 is not ended, as the POSIX
+    /// backend's pid 1 is not: the image ends with it.
+    func act_default(&var self, idx: Int, signal: Int) {
+        if self.procs[idx].doomed || self.procs[idx].pid == 1 || not default_ends(signal) {
+            return
+        }
+        self.procs[idx].doomed = true
+        self.host.kill(self.procs[idx].kpid, signal)
+    }
+
+    /// `GroupRuns`: whether a process that has not ended is in group `pgid`.
+    func group_runs_op(&self, pgid: Int) -> Served {
+        if pgid < 1 { return refuse(Errno.EINVAL) }
+        var i = 0
+        while i < self.procs.len() {
+            if self.procs[i].live && self.procs[i].pgid == pgid {
+                return Served.Now(Reply.with_id(1))
+            }
+            i = i + 1
+        }
+        Served.Now(Reply.with_id(0))
+    }
+
     /// Posts `signal` to the process at table index `idx`: held across an
-    /// exec, kept as a pending bit while the ring is full, else posted. The
-    /// host is asked again to watch a full ring for each signal kept, since it
-    /// may not have been able to before.
+    /// exec, acted on by `procd` when the process has asked it to, kept as a
+    /// pending bit while the ring is full, else posted. The host is asked
+    /// again to watch a full ring for each signal kept, since it may not have
+    /// been able to before.
     func deliver(&var self, idx: Int, signal: Int, sender: Int) {
         if not self.procs[idx].live { return }
         if self.procs[idx].holding {
             self.procs[idx].held.add(signal, sender)
             if self.procs[idx].fence_due { self.host.watch_room(self.procs[idx].kpid) }
+            return
+        }
+        if self.acts_on(idx, signal) {
+            self.act_default(idx, signal)
             return
         }
         if self.procs[idx].backlog.has(signal) {
@@ -1352,7 +1460,23 @@ extension Procd<H: Host> {
         }
         let idx = self.find_kpid(kpid)
         if idx < 0 { return }
+        self.say_end(idx, &death)
         self.end_process(idx, death.status_word())
+    }
+
+    /// Says what the kernel does not about the end of the process at row
+    /// `idx`: a stack overflow, when it was a data abort at an address of the
+    /// guard the process told of, and a panic, when the kernel held its line
+    /// back. An end is read once, so a line is said once.
+    func say_end(&var self, idx: Int, death: &DeathRecord) {
+        let p = self.procs[idx]
+        if death.is_data_abort() && death.trap_addr >= p.guard_at && death.trap_addr < p.stack {
+            let line = Line.overflow(&p.program, p.program_len, p.pid, p.stack_len)
+            self.host.say(&line)
+        } else if death.cause == DeathCause.Panic && not death.printed {
+            let line = Line.panicked(&p.program, p.program_len, p.pid, death.text)
+            self.host.say(&line)
+        }
     }
 
     /// The process in row `idx` has ended with `status`: its row is free, its

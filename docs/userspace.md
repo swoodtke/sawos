@@ -190,6 +190,33 @@ image. `SIGKILL` still ends it. That is pid 1's own POSIX backend's rule: `procd
 gives pid 1 a signal as it gives it to any process, and a pid 1 that is no
 POSIX program does with it what it is written to do.
 
+A child has 8 threads and 48 mappings to its name (`QUOTA_THREADS` and
+`QUOTA_MAPPINGS` in `procd`), and `procd` itself has 8 threads: the kernel ends
+a launcher that sets a row above its own, mappings apart. The 48 are 8 threads'
+stacks with their guards and what a program has of its own.
+
+A program that is no POSIX one asks for more than a POSIX program is served,
+and one that does not ask is served as before:
+
+- `Default` hands `procd` the signals whose default action ends a process: it
+  ends the process by that signal and posts none of them, so a program that
+  computes is ended at `^C` without a thread to read its signal pipe. A signal
+  whose default is to be dropped (`SIGCHLD`, `SIGURG`, `SIGWINCH`, the stops)
+  is dropped, and pid 1 is never ended by it. The request replaces the set
+  before it, and so the signals a full pipe had kept are judged by the new one;
+  a spawned child starts with none and an exec ends it. It carries the place of
+  the main stack's guard as well, so that `procd` can say a stack overflowed:
+  `NAME (PID): stack overflow on the main thread (N KiB)` on the console, when
+  the program is ended by a data abort at an address of the guard, and no
+  other. The same line form says a panic the kernel held back while a driver
+  had the console: `NAME (PID): panicked: TEXT`. `NAME` is the program's first
+  argument, cut at 32 bytes.
+- `Wait` with `WNOWAIT` answers as it does without, and leaves the child a
+  zombie: its pid, its place and its group stay until a wait reaps it.
+- `GroupRuns` says whether a process that has not ended is in a group. The ended
+  that are not waited for are not, though a group of nothing else can still be
+  joined by `SetPgid` or a spawn until the last of them is waited for.
+
 It holds a fixed number of processes (`PROCS_MAX` in `procproto`), and a spawn
 it has no room for is `EAGAIN`. One program cannot take them all: a parent may
 have another child while it has fewer running than there are places left, and the

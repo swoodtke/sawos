@@ -1,0 +1,284 @@
+// `WNOWAIT` and `GroupRuns`: a status looked at without being reaped, and
+// whether a group still has a process that runs, for the shell that starts
+// each command of a pipeline after the one before it may have ended.
+
+import procproto.{Errno, FLAG_EXEC, FLAG_SETPGROUP, ProcRequest, Reply, WNOHANG, WNOWAIT,
+                  status_exited}
+import procserve.bench.{Plan, Rig}
+import procserve.core.{Served}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func call_as(r: &var Rig, pid: Int, req: ProcRequest) -> Served {
+    let c = r.conn_of(pid)
+    r.call(c, req)
+}
+
+func wait_as(r: &var Rig, pid: Int, who: Int, options: UInt32) -> Served {
+    call_as(&var r, pid, ProcRequest.Wait(who, options))
+}
+
+func is_held(s: &Served) -> Bool {
+    match s {
+        case Held -> true,
+        case _ -> false,
+    }
+}
+
+/// Whether `pid`'s group has a process that runs, asked of `asker`.
+func runs(r: &var Rig, asker: Int, pgid: Int) -> Int {
+    let s = call_as(&var r, asker, ProcRequest.GroupRuns(pgid))
+    if not r.is_ok(&s) { return -1 }
+    r.reply(&s).id
+}
+
+func a_look_is_answered_again_and_then_the_child_is_reaped() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    r.exit(b, 5)
+    let first = wait_as(&var r, a, b, WNOWAIT)
+    check(r.reply(&first) == Reply.waited(b, status_exited(5)), "the first look")
+    let second = wait_as(&var r, a, b, WNOWAIT)
+    check(r.reply(&second) == Reply.waited(b, status_exited(5)), "the second, the same")
+    check(r.core.zombie(b) != None && r.core.zombie_count() == 1, "the child is a zombie still")
+    let reaped = wait_as(&var r, a, b, 0)
+    check(r.reply(&reaped) == Reply.waited(b, status_exited(5)), "a wait reaps it")
+    check(r.core.zombie_count() == 0, "and it is gone")
+    let gone = wait_as(&var r, a, b, WNOWAIT)
+    check(r.errno(&gone) == Errno.ECHILD, "a look after that finds none")
+}
+
+func a_look_names_children_as_a_wait_does() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let c = r.child_of(a)
+    let live = wait_as(&var r, a, c, WNOWAIT | WNOHANG)
+    check(r.reply(&live) == Reply.waited(0, 0), "a child that runs, with WNOHANG")
+    r.exit(c, 2)
+    r.exit(b, 1)
+    let any = wait_as(&var r, a, -1, WNOWAIT)
+    check(r.reply(&any) == Reply.waited(b, status_exited(1)), "any: the first born")
+    let one = wait_as(&var r, a, c, WNOWAIT)
+    check(r.reply(&one) == Reply.waited(c, status_exited(2)), "one by its pid")
+    let own = wait_as(&var r, a, 0, WNOWAIT)
+    check(r.reply(&own) == Reply.waited(b, status_exited(1)), "the caller's group")
+    check(r.core.zombie_count() == 2, "both are zombies still")
+    let none = wait_as(&var r, a, 99, WNOWAIT)
+    check(r.errno(&none) == Errno.ECHILD, "a pid that is no child's")
+}
+
+func a_look_frees_nothing() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let rows = r.core.table_rows()
+    r.exit(b, 0)
+    var i = 0
+    while i < 5 {
+        let look = wait_as(&var r, a, -1, WNOWAIT)
+        check(r.reply(&look).id == b, "looked at")
+        i = i + 1
+    }
+    check(r.core.zombie_count() == 1, "one place, as before the looks")
+    check(r.core.table_rows() == rows, "and no row")
+    let c = r.child_of(a)
+    check(c == b + 1, "a pid is given once")
+    let g = call_as(&var r, a, ProcRequest.GetPgid(b))
+    check(r.reply(&g).id == 1, "the zombie's group is told still")
+}
+
+func a_look_answers_no_ones_child_but_the_callers() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let c = r.child_of(b)
+    r.exit(c, 1)
+    let theirs = wait_as(&var r, a, c, WNOWAIT)
+    check(r.errno(&theirs) == Errno.ECHILD, "a grandchild")
+    let any = wait_as(&var r, a, -1, WNOWAIT | WNOHANG)
+    check(r.reply(&any) == Reply.waited(0, 0), "any: only b, which runs")
+    let hers = wait_as(&var r, b, c, WNOWAIT)
+    check(r.reply(&hers) == Reply.waited(c, status_exited(1)), "its parent's")
+    let outside = r.external()
+    let o = r.call(outside, ProcRequest.Wait(c, WNOWAIT))
+    check(r.errno(&o) == Errno.ECHILD, "a connection no process owns")
+    check(r.core.zombie_count() == 1, "the zombie was no one's to take")
+}
+
+func a_held_look_is_answered_by_an_end_and_leaves_the_child() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let held = wait_as(&var r, a, -1, WNOWAIT)
+    check(is_held(&held), "held while the child runs")
+    let t = r.last_ticket()
+    r.exit(b, 4)
+    let answers = r.core.host.take_answers()
+    check(answers.len() == 1 && answers[0].ticket == t, "answered by the end")
+    check(answers[0].reply == Reply.waited(b, status_exited(4)), "with the status")
+    check(r.core.zombie(b) != None, "and the child is there")
+    let reaped = wait_as(&var r, a, b, 0)
+    check(r.reply(&reaped).id == b, "to be waited for")
+}
+
+func a_look_and_a_wait_held_together_look_first_and_reap() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let look = wait_as(&var r, a, b, WNOWAIT)
+    let tl = r.last_ticket()
+    check(is_held(&look), "the look")
+    let wait = wait_as(&var r, a, b, 0)
+    let tw = r.last_ticket()
+    check(is_held(&wait), "the wait")
+    r.exit(b, 7)
+    let answers = r.core.host.take_answers()
+    check(answers.len() == 2, "both answered")
+    check(answers[0].ticket == tl && answers[1].ticket == tw, "the older first")
+    check(answers[0].reply == Reply.waited(b, status_exited(7)), "the look has the status")
+    check(answers[1].reply == Reply.waited(b, status_exited(7)), "and so does the wait")
+    check(r.core.zombie_count() == 0, "which reaped it")
+}
+
+func a_look_whose_reply_does_not_land_changes_nothing() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    r.exit(b, 3)
+    let c = r.conn_of(a)
+    r.core.host.lose_claim(r.last_ticket() + 1)
+    let s = r.call(c, ProcRequest.Wait(b, WNOWAIT))
+    check(not r.is_ok(&s), "it did not land")
+    check(r.core.zombie(b) != None, "the child is there")
+    let w = wait_as(&var r, a, b, 0)
+    check(r.reply(&w).id == b, "for a wait")
+}
+
+func a_group_is_joined_after_its_first_member_ended_and_was_looked_at() {
+    var r = Rig.new()
+    let a = r.boot()
+    let ca = r.conn_of(a)
+    var plan = Plan.minimal()
+    // The first command of `a | b` leads the group and is over at once.
+    let first = r.spawn(ca, &plan, FLAG_SETPGROUP)
+    let b = r.reply(&first).id
+    r.exit(b, 0)
+    let look = wait_as(&var r, a, b, WNOWAIT)
+    check(r.reply(&look).id == b, "the shell looks at it")
+    plan.pgroup = b
+    let second = r.spawn(ca, &plan, FLAG_SETPGROUP)
+    check(r.is_ok(&second), "the second command joins the group")
+    let c = r.reply(&second).id
+    check(r.core.process(c)!.pgid == b, "in the first's")
+    check(runs(&var r, a, b) == 1, "which runs, by the second")
+    let reaped = wait_as(&var r, a, b, 0)
+    check(r.reply(&reaped).id == b, "the first is reaped")
+    let third = r.spawn(ca, &plan, FLAG_SETPGROUP)
+    check(r.is_ok(&third), "and the group is still there, by the second")
+}
+
+func a_group_that_was_waited_for_is_not_joined() {
+    var r = Rig.new()
+    let a = r.boot()
+    let ca = r.conn_of(a)
+    var plan = Plan.minimal()
+    let first = r.spawn(ca, &plan, FLAG_SETPGROUP)
+    let b = r.reply(&first).id
+    r.exit(b, 0)
+    let reaped = wait_as(&var r, a, b, 0)
+    check(r.reply(&reaped).id == b, "reaped")
+    plan.pgroup = b
+    let late = r.spawn(ca, &plan, FLAG_SETPGROUP)
+    check(r.errno(&late) == Errno.EPERM, "no one is there to join")
+}
+
+func a_group_runs_while_a_member_does() {
+    var r = Rig.new()
+    let a = r.boot()
+    let ca = r.conn_of(a)
+    check(runs(&var r, a, 1) == 1, "pid 1's group")
+    let first = r.spawn(ca, &Plan.minimal(), FLAG_SETPGROUP)
+    let b = r.reply(&first).id
+    check(runs(&var r, a, b) == 1, "a group of one")
+    let c = r.child_of(a)
+    let join = call_as(&var r, a, ProcRequest.SetPgid(c, b))
+    check(r.is_ok(&join), "c joins it")
+    r.exit(b, 0)
+    check(runs(&var r, a, b) == 1, "b ended, c runs")
+    r.exit(c, 0)
+    check(runs(&var r, a, b) == 0, "both ended and not waited for: none runs")
+    check(r.core.zombie_count() == 2, "though they are zombies")
+    let kill = call_as(&var r, a, ProcRequest.KillGroup(b, 0))
+    check(r.is_ok(&kill), "and the group is there to name")
+}
+
+func the_dead_that_are_not_waited_for_do_not_run() {
+    var r = Rig.new()
+    let a = r.boot()
+    let ca = r.conn_of(a)
+    var plan = Plan.minimal()
+    let first = r.spawn(ca, &plan, FLAG_SETPGROUP)
+    let b = r.reply(&first).id
+    r.exit(b, 0)
+    check(runs(&var r, a, b) == 0, "a group whose only member ended")
+    plan.pgroup = b
+    let again = r.spawn(ca, &plan, FLAG_SETPGROUP)
+    check(r.is_ok(&again), "is joined")
+    check(runs(&var r, a, b) == 1, "and runs again")
+    let reaped = wait_as(&var r, a, b, 0)
+    check(r.reply(&reaped).id == b, "reaped")
+    check(runs(&var r, a, b) == 1, "the member that joined runs")
+    check(runs(&var r, a, 77) == 0, "a group nobody was in")
+}
+
+func a_group_is_asked_of_any_connection_and_refused_where_it_is_none() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let outside = r.external()
+    let s = r.call(outside, ProcRequest.GroupRuns(1))
+    check(r.is_ok(&s) && r.reply(&s).id == 1, "a connection no process owns")
+    check(runs(&var r, b, 1) == 1, "a child, of its parent's group")
+    check(runs(&var r, a, 0) == -1, "group 0 is none")
+    check(runs(&var r, a, -1) == -1, "nor is a negative one")
+    let cb = r.conn_of(b)
+    let begun = r.begin(cb, &Plan.minimal(), 0)
+    check(r.is_ok(&begun), "a spawn half built")
+    let mid = r.call(cb, ProcRequest.GroupRuns(1))
+    check(r.errno(&mid) == Errno.EINVAL, "is misuse")
+}
+
+func an_exec_keeps_the_group_running() {
+    var r = Rig.new()
+    let a = r.boot()
+    let ca = r.conn_of(a)
+    let first = r.spawn(ca, &Plan.minimal(), FLAG_SETPGROUP)
+    let b = r.reply(&first).id
+    let cb = r.conn_of(b)
+    let _ = r.spawn(cb, &Plan.minimal(), FLAG_EXEC)
+    check(r.core.process(b)!.execed, "exec")
+    check(runs(&var r, a, b) == 1, "the group runs")
+}
+
+func main() {
+    a_look_is_answered_again_and_then_the_child_is_reaped()
+    a_look_names_children_as_a_wait_does()
+    a_look_frees_nothing()
+    a_look_answers_no_ones_child_but_the_callers()
+    a_held_look_is_answered_by_an_end_and_leaves_the_child()
+    a_look_and_a_wait_held_together_look_first_and_reap()
+    a_look_whose_reply_does_not_land_changes_nothing()
+    a_group_is_joined_after_its_first_member_ended_and_was_looked_at()
+    a_group_that_was_waited_for_is_not_joined()
+    a_group_runs_while_a_member_does()
+    the_dead_that_are_not_waited_for_do_not_run()
+    a_group_is_asked_of_any_connection_and_refused_where_it_is_none()
+    an_exec_keeps_the_group_running()
+}

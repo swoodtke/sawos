@@ -58,6 +58,16 @@
 //!     parent and was given its environment, spawns `exit 6` through the
 //!     namespace inlet it was given and reads its end, and exits with what it
 //!     found;
+//!   - `rows`: says its own thread and mapping rows, which `procd` sets;
+//!   - `defsignal`: asks `procd` to act on `SIGTERM` itself, says it is
+//!     ready and waits for a signal: one that comes is `procd` posting what it
+//!     said it would not;
+//!   - `defignored`: asks `procd` to drop `SIGURG`, says it is ready and says
+//!     the first signal it finds in its pipe;
+//!   - `overflow`, `elsewhere`: tells `procd` of a guard over addresses no
+//!     process has, says it is ready and reads an address inside it, or one
+//!     outside it, which `procd` calls a stack overflow, or does not;
+//!   - `panic`: says it is ready and panics;
 //!   - `execd`: what `exec` becomes: says its record's pids and exec flag, and
 //!     the signal that was held across the exec;
 //!   - `execdone`: what `hello exec` becomes: says its record's pids and exec
@@ -69,9 +79,9 @@
 //! A program given no fd 1 says nothing.
 
 import sos.{AttachMode, BootHandle, BootHandleKind, BootSet, MapAccess, MemoryRight, PipeAreas, PipeHandles,
-            PipeInlet, PipeOutlet, PipeReply, PipeRequest, PoolRight, ProcessRight, SosStatus, SystemRight,
-            PIPE_BODY_BYTES}
-import procproto.{FD_ROOM, FLAG_EXEC, PROCS_MAX, SPAWN_PENDING_MAX, WAITS_HELD_MAX, ProcRequest, RECORD_EXEC, SignalMessage, status_exited,
+            PipeInlet, PipeOutlet, PipeReply, PipeRequest, PoolRight, ProcessRight, QuotaKind, SosStatus,
+            SystemRight, PIPE_BODY_BYTES}
+import procproto.{FD_ROOM, FLAG_EXEC, PROCS_MAX, ProcOp, SPAWN_PENDING_MAX, WAITS_HELD_MAX, ProcRequest, RECORD_EXEC, SignalMessage, status_exited,
                   TAG_NAMESPACE, TAG_PIPED,
                   TAG_POOL, TAG_PROC, TAG_RECORD, TAG_SIGNALS, fd_tag, read_record}
 import hogkit
@@ -427,6 +437,89 @@ func mode_ceilings(set: &var BootSet, fd: &PipeInlet?) -> Int {
     procdkit.check(&fd, ceiling_is(memory.rights(), MemoryRight.Map | MemoryRight.MapWrite, left_out),
                    "child: nor does an allocation of its pool")
     EXIT_OK
+}
+
+/// `rows`: its own thread and mapping rows, which `procd` sets on a child.
+@inline(never)
+func mode_rows(fd: &PipeInlet?) -> Int {
+    borrow let me = sosmain.context().process() {
+        let threads = try me.quota_get(QuotaKind.Thread) catch { return EXIT_FAILED }
+        let mappings = try me.quota_get(QuotaKind.Mapping) catch { return EXIT_FAILED }
+        var line = StringBuilder()
+        try! line.append("child: rows threads=")
+        try! line.append(threads.limit as Int)
+        try! line.append(" mappings=")
+        try! line.append(mappings.limit as Int)
+        procdkit.say(&fd, line.build())
+    }
+    EXIT_OK
+}
+
+/// The signals `defsignal` hands to `procd`: `SIGTERM`.
+static SIGTERM_BIT: UInt64 = 1 << 14
+
+/// `defsignal`: `procd` is to end it at `SIGTERM`, so the signal is never in
+/// its pipe.
+@inline(never)
+func mode_defsignal(set: &var BootSet, fd: &PipeInlet?) -> Int {
+    guard var proc_rec = set.take(TAG_PROC) else { return EXIT_FAILED }
+    guard let proc = proc_rec.take_inlet() else { return EXIT_FAILED }
+    guard var sig_rec = set.take(TAG_SIGNALS) else { return EXIT_FAILED }
+    guard let signals = sig_rec.take_outlet() else { return EXIT_FAILED }
+    let answer = procdkit.ask(&proc, &ProcRequest.Default(SIGTERM_BIT, 0, 0, 0), ProcOp.Default)
+    procdkit.check(&fd, answer.errno == 0, "child: Default is answered Ok")
+    procdkit.say(&fd, "child: ready")
+    let (signal, _) = next_signal(move signals, false)
+    procdkit.say(&fd, "FAILED: child: signal {signal} of its set is in its pipe")
+    EXIT_FAILED
+}
+
+/// The signal `defignored` hands to `procd`: `SIGURG`, whose default is to be
+/// dropped.
+static SIGURG_BIT: UInt64 = 1 << 22
+
+/// `defignored`: `procd` is to drop `SIGURG`, so it is never in the pipe: the
+/// first signal this finds is the one sent after it.
+@inline(never)
+func mode_defignored(set: &var BootSet, fd: &PipeInlet?) -> Int {
+    guard var proc_rec = set.take(TAG_PROC) else { return EXIT_FAILED }
+    guard let proc = proc_rec.take_inlet() else { return EXIT_FAILED }
+    guard var sig_rec = set.take(TAG_SIGNALS) else { return EXIT_FAILED }
+    guard let signals = sig_rec.take_outlet() else { return EXIT_FAILED }
+    let answer = procdkit.ask(&proc, &ProcRequest.Default(SIGURG_BIT, 0, 0, 0), ProcOp.Default)
+    procdkit.check(&fd, answer.errno == 0, "child: Default is answered Ok")
+    procdkit.say(&fd, "child: ready")
+    let (signal, _) = next_signal(move signals, false)
+    procdkit.say(&fd, "child: first signal {signal}")
+    EXIT_OK
+}
+
+/// The guard `overflow` and `elsewhere` tell `procd` of, over addresses no
+/// process has, and the length they say the stack has.
+static GUARD_AT: UInt64 = 0x4000_0000_0000
+static GUARD_END: UInt64 = 0x4000_0001_0000
+static STACK_LEN: UInt64 = 0x10_0000
+
+/// `overflow` and `elsewhere`: the guard is told, and an address is read that
+/// is inside it, or outside.
+@inline(never)
+func mode_guard(inside: Bool, set: &var BootSet, fd: &PipeInlet?) unsafe -> Int {
+    guard var proc_rec = set.take(TAG_PROC) else { return EXIT_FAILED }
+    guard let proc = proc_rec.take_inlet() else { return EXIT_FAILED }
+    let answer = procdkit.ask(&proc, &ProcRequest.Default(0, GUARD_AT, GUARD_END, STACK_LEN),
+                              ProcOp.Default)
+    procdkit.check(&fd, answer.errno == 0, "child: Default is answered Ok")
+    procdkit.say(&fd, "child: ready")
+    let at: UInt = if inside { 0x4000_0000_8000 } else { 0x4000_0002_0000 }
+    let bad = UnsafeMemory<UInt8, Normal>(at).read()
+    return bad as Int
+}
+
+/// `panic`: ends with a panic of its own.
+@inline(never)
+func mode_panic(fd: &PipeInlet?) -> Int {
+    procdkit.say(&fd, "child: ready")
+    panic("child: panic text")
 }
 
 /// `keep`: the claim the parent gives it, held until it ends.
@@ -1001,6 +1094,21 @@ func main() unsafe -> Int {
     }
     if facts.mode.equals("keep") {
         return mode_keep(&var set, &fd)
+    }
+    if facts.mode.equals("rows") {
+        return mode_rows(&fd)
+    }
+    if facts.mode.equals("defsignal") {
+        return mode_defsignal(&var set, &fd)
+    }
+    if facts.mode.equals("defignored") {
+        return mode_defignored(&var set, &fd)
+    }
+    if facts.mode.equals("overflow") || facts.mode.equals("elsewhere") {
+        return mode_guard(facts.mode.equals("overflow"), &var set, &fd)
+    }
+    if facts.mode.equals("panic") {
+        return mode_panic(&fd)
     }
     if facts.mode.equals("lend") {
         return mode_lend(&var set, &fd)

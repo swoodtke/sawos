@@ -1,0 +1,138 @@
+//! The two lines `procd` says on the console about a process's end, which
+//! nothing else would: a stack that overflowed, and a panic the kernel held
+//! back.
+//!
+//! ```text
+//! box (12): stack overflow on the main thread (1024 KiB)
+//! box (12): panicked: index out of range
+//! ```
+//!
+//! The name is the program's first argument, cut at `PROGRAM_NAME_BYTES`. A
+//! line is a fixed buffer of printable ASCII: a byte of a name or a text that
+//! is not one is written `?`, as the kernel writes a panic's text.
+
+import procproto.{PROGRAM_NAME_BYTES}
+
+/// The bytes of the longest line: a name, a pid, a panic's text (the kernel
+/// keeps 256 bytes of it) and the words around them.
+public static LINE_BYTES: Int = 384
+
+/// The bytes of a panic's text the kernel keeps, `PANIC_TEXT_BYTES`; the
+/// kernel's own constant is out of this package's reach.
+static PANIC_TEXT: Int = 256
+
+static_assert(LINE_BYTES >= PROGRAM_NAME_BYTES + PANIC_TEXT + 64,
+              "a line holds a name, a pid and the longest text")
+
+/// The least and the most of the printable ASCII bytes.
+static PRINTABLE_FIRST: UInt8 = 0x20
+static PRINTABLE_LAST: UInt8 = 0x7E
+
+/// What 1 KiB is.
+static KIB: UInt64 = 1024
+
+/// A line of the console's text: `len` of its bytes are written.
+public struct Line {
+    bytes: [UInt8; LINE_BYTES],
+    len: Int,
+}
+
+extension Line {
+    /// A line with nothing in it.
+    public static func empty() -> Line {
+        Line(bytes: [0; LINE_BYTES], len: 0)
+    }
+
+    /// Appends `byte`, or nothing when the line is full.
+    func put(&var self, byte: UInt8) {
+        if self.len < LINE_BYTES {
+            self.bytes[self.len] = byte
+            self.len = self.len + 1
+        }
+    }
+
+    /// Appends the bytes of `text`, which is ASCII.
+    func put_str(&var self, text: String) {
+        var i = 0
+        while i < text.len() {
+            self.put(text.byte_at(i))
+            i = i + 1
+        }
+    }
+
+    /// Appends the first `len` bytes of `text`, each as the printable ASCII
+    /// byte it is, or `?`.
+    func put_bytes(&var self, text: &[UInt8], len: Int) {
+        var i = 0
+        while i < len {
+            let b = text[i]
+            self.put(if b >= PRINTABLE_FIRST && b <= PRINTABLE_LAST { b } else { 0x3F })
+            i = i + 1
+        }
+    }
+
+    /// Appends `value` in decimal.
+    func put_number(&var self, value: UInt64) {
+        var digits: [UInt8; 20] = [0; 20]
+        var n = 0
+        var rest = value
+        while {
+            digits[n] = 0x30 + UInt8.from(truncating: rest % 10)
+            n = n + 1
+            rest = rest / 10
+            if rest == 0 { break }
+        }
+        while n > 0 {
+            n = n - 1
+            self.put(digits[n])
+        }
+    }
+
+    /// `name (pid): `.
+    func put_who(&var self, name: &[UInt8], name_len: Int, pid: Int) {
+        if name_len == 0 {
+            self.put_str("?")
+        } else {
+            self.put_bytes(&name, name_len)
+        }
+        self.put_str(" (")
+        self.put_number(pid as UInt64)
+        self.put_str("): ")
+    }
+
+    /// The line of a process whose main stack overflowed.
+    public static func overflow(name: &[UInt8], name_len: Int, pid: Int, stack_len: UInt64) -> Line {
+        var line = Line.empty()
+        line.put_who(&name, name_len, pid)
+        line.put_str("stack overflow on the main thread (")
+        line.put_number(stack_len / KIB)
+        line.put_str(" KiB)")
+        line
+    }
+
+    /// The line of a process whose panic the kernel held back, with the
+    /// panic's text.
+    public static func panicked(name: &[UInt8], name_len: Int, pid: Int, text: String) -> Line {
+        var line = Line.empty()
+        line.put_who(&name, name_len, pid)
+        line.put_str("panicked: ")
+        var i = 0
+        while i < text.len() {
+            let b = text.byte_at(i)
+            line.put(if b >= PRINTABLE_FIRST && b <= PRINTABLE_LAST { b } else { 0x3F })
+            i = i + 1
+        }
+        line
+    }
+
+    /// Whether the line says exactly `text`.
+    public func says(&self, text: String) -> Bool {
+        if self.len != text.len() { return false }
+        var i = 0
+        while i < self.len {
+            if self.bytes[i] != text.byte_at(i) { return false }
+            i = i + 1
+        }
+        true
+    }
+}

@@ -123,7 +123,7 @@ import procproto.{AREA_LEN_MAX, Areas, BlockBuilder, BlockError, BlockInfo, Proc
                   TAG_NAMESPACE, TAG_PIPED, TAG_POOL, TAG_PROC, TAG_RECORD, TAG_SIGNALS,
                   TAG_SYSTEM, fd_tag, parse_block, piece_len, write_header}
 import procserve
-import procserve.{ChildSpec, CopyError, DeathRecord, Handle, Host, Procd, Served}
+import procserve.{ChildSpec, CopyError, DeathRecord, Handle, Host, Line, Procd, Served}
 import procserve.host.{HandleKind}
 import sosmain
 import childpipes
@@ -190,13 +190,18 @@ static KEEP_RECORD: UInt32 = MemoryRight.Map
 static STACK_LEN: Int = 0x5000
 
 /// A child's quota rows, in `QuotaKind` order.
-static QUOTA_THREADS: UInt16 = 4
+/// The threads and mappings a child may have: the most a program with threads
+/// of its own needs (a stack and its guard take two mappings each, beside the
+/// image's, the main stack's and the heap's chunks). A child's row is no
+/// higher than this server's own, which the kernel holds a launcher to
+/// (`ROW_THREADS`); the mappings are the one row it does not hold it to.
+static QUOTA_THREADS: UInt16 = 8
 static QUOTA_EVENTS: UInt16 = 4
 static QUOTA_WAITERS: UInt16 = 4
 /// The interval timer, and the one a `poll` with a timeout makes.
 static QUOTA_TIMERS: UInt16 = 2
 static QUOTA_MEMORIES: UInt16 = 64
-static QUOTA_MAPPINGS: UInt16 = 32
+static QUOTA_MAPPINGS: UInt16 = 48
 static QUOTA_HANDLES: UInt16 = 192
 /// Those this server makes for it, and the ones the image lets a process make
 /// for itself, which is none unless it says so: the servers' connections come
@@ -588,9 +593,18 @@ extension KernelHost {
         match death.cause {
             case Exited -> return DeathRecord.exited(code),
             case Killed -> return DeathRecord.killed(code as Int),
-            case Trap -> return DeathRecord.trap(death.trap_cause),
+            case Trap -> {
+                var record = DeathRecord.trap_at(death.trap_cause, death.trap_addr)
+                record.printed = death.printed
+                return record
+            },
             case Fault -> return DeathRecord.fault(code),
-            case Panic -> return DeathRecord.panic(),
+            case Panic -> {
+                let text = String.from_utf8(&death.text[0..death.text_len], replacement: "?")
+                var record = DeathRecord.panic_held(text)
+                record.printed = death.printed
+                return record
+            },
             case LockOwner -> return DeathRecord.fault(code),
         }
     }
@@ -835,6 +849,11 @@ extension KernelHost: Host {
             return
         }
         self.kids[idx].room_watched = true
+    }
+
+    /// The line goes to the console as it is, a line of its own.
+    func say(&var self, line: &Line) {
+        print("{}", String.from_utf8(&line.bytes[0..line.len], replacement: "?"))
     }
 }
 
@@ -1429,7 +1448,9 @@ func launch_thread(arg: UInt) unsafe sync -> UInt {
 
 // What the server's bounds need of each of its quota rows. Each is a sum of
 // bounds its declaration (`process.toml`) states in a comment.
-static ROW_THREADS: Int = 4
+static ROW_THREADS: Int = 8
+static_assert((QUOTA_THREADS as Int) <= ROW_THREADS,
+              "a child's thread row is no higher than this server's own")
 static ROW_EVENTS: Int = 4
 static ROW_WAITERS: Int = 4
 static ROW_TIMERS: Int = 1

@@ -1,0 +1,370 @@
+# What `procd` gives a program that asks for it, and a program that does not
+# is served as before (the `procd_*` and `posix_*` cases hold that): the rows
+# of threads and mappings a child has, the signals `procd` acts on itself
+# (`Default`), a status looked at without being waited for (`WNOWAIT`), whether
+# a group runs (`GroupRuns`), and the two lines `procd` says on the console
+# about an end, a stack that overflowed and a panic the kernel held back.
+#
+# Each case runs one scenario of `tests/procd-parent` in place of the driver,
+# so the pid of the program it spawns is the one the first of its steps gives.
+# The hosted tests of `procserve` hold every rule of the core; these hold that
+# the process around it does what the core asks of it.
+format = 1
+
+[[case]]
+name = "procd_rows"
+# A child has the rows of threads and mappings `procd` gives it, which a
+# program with threads of its own needs.
+arches = ["arm64"]
+image-file = { arm64 = "procd_spawn_arm64.toml" }
+timeout-s = 120
+expect-out = [
+  "{banner}",
+  "SOS procdclient: fd1: child: rows threads=8 mappings=48",
+  "SOS procdclient: fd1: parent: the child read its rows",
+  "root: client ended status=65536",
+]
+expect-absent = ["FAILED"]
+expect-tail = "root: client ended status=65536"
+
+[[case.mutate]]
+package = "tests/procd-client"
+file = "src/main.saw"
+old = "    try! argv.push(\"driver\")\n"
+new = "    try! argv.push(\"rows\")\n"
+
+[[case]]
+name = "procd_rows_mutant_threads"
+like = "procd_rows"
+red-by = ["child: rows threads=8 mappings=48"]
+
+[[case.mutate]]
+package = "tests/procd-client"
+file = "src/main.saw"
+old = "    try! argv.push(\"driver\")\n"
+new = "    try! argv.push(\"rows\")\n"
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "static QUOTA_THREADS: UInt16 = 8\n"
+new = "static QUOTA_THREADS: UInt16 = 4\n"
+
+[[case]]
+name = "procd_rows_mutant_mappings"
+like = "procd_rows"
+red-by = ["child: rows threads=8 mappings=48"]
+
+[[case.mutate]]
+package = "tests/procd-client"
+file = "src/main.saw"
+old = "    try! argv.push(\"driver\")\n"
+new = "    try! argv.push(\"rows\")\n"
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "static QUOTA_MAPPINGS: UInt16 = 48\n"
+new = "static QUOTA_MAPPINGS: UInt16 = 32\n"
+
+[[case]]
+name = "procd_rows_mutant_above"
+# A child's row above `procd`'s own: the kernel ends a launcher that sets one,
+# so the build refuses it.
+like = "procd_rows"
+expect-build-error = "a child's thread row is no higher than this server's own"
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "static QUOTA_THREADS: UInt16 = 8\n"
+new = "static QUOTA_THREADS: UInt16 = 9\n"
+
+[[case]]
+name = "procd_rows_short"
+# `procd`'s own row below what its children are given: it stops at its start,
+# and says which row and both numbers.
+like = "procd_rows"
+expect-out = [
+  "{banner}",
+  "SOS procd: stopped: the threads row is 4 and its bounds need 8",
+  "root: procd ended status=65537",
+]
+expect-tail = "root: procd ended status=65537"
+expect-clean-exit = false
+expect-status = 1
+
+[[case.mutate]]
+package = "tests/procd-client"
+file = "src/main.saw"
+old = "    try! argv.push(\"driver\")\n"
+new = "    try! argv.push(\"rows\")\n"
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "process.toml"
+old = "threads = 8\n"
+new = "threads = 4\n"
+
+[[case]]
+name = "procd_default"
+# A child that asked `procd` to act on `SIGTERM` itself is ended by it, with
+# `SIGTERM` as its status, and the signal is never in its pipe.
+arches = ["arm64"]
+image-file = { arm64 = "procd_spawn_arm64.toml" }
+timeout-s = 120
+expect-out = [
+  "{banner}",
+  "SOS procdclient: fd1: child: Default is answered Ok",
+  "SOS procdclient: fd1: child: ready",
+  "SOS procdclient: fd1: parent: SIGTERM is answered Ok",
+  "SOS procdclient: fd1: parent: a signal of the child's set ended it, and was not posted",
+  "SOS procdclient: fd1: child: first signal 15",
+  "root: client ended status=65536",
+]
+expect-absent = ["FAILED"]
+expect-tail = "root: client ended status=65536"
+
+[[case.mutate]]
+package = "tests/procd-client"
+file = "src/main.saw"
+old = "    try! argv.push(\"driver\")\n"
+new = "    try! argv.push(\"defaults\")\n"
+
+[[case]]
+name = "procd_default_mutant_posted"
+# The signal ends the process and is posted too.
+like = "procd_default"
+red-by = ["child: first signal 15"]
+
+[[case.mutate]]
+package = "tests/procd-client"
+file = "src/main.saw"
+old = "    try! argv.push(\"driver\")\n"
+new = "    try! argv.push(\"defaults\")\n"
+
+[[case.mutate]]
+package = "drivers/procserve"
+file = "src/core.saw"
+old = '''
+            self.act_default(idx, signal)
+            return
+        }
+'''
+new = '''
+            self.act_default(idx, signal)
+        }
+'''
+
+[[case]]
+name = "procd_default_mutant_not_asked"
+# A process that told `procd` nothing is the process the kernel's `Kill` ends:
+# with the set not kept, the signal is posted as it ever was.
+like = "procd_default"
+red-by = ["a signal of the child's set ended it"]
+
+[[case.mutate]]
+package = "tests/procd-client"
+file = "src/main.saw"
+old = "    try! argv.push(\"driver\")\n"
+new = "    try! argv.push(\"defaults\")\n"
+
+[[case.mutate]]
+package = "drivers/procserve"
+file = "src/core.saw"
+old = "        self.procs[me].default_set = set & ~uncatchable\n"
+new = "        self.procs[me].default_set = 0\n"
+
+[[case]]
+name = "procd_overflow"
+# A child that told `procd` where its stack's guard is, and was ended by a
+# fault in it, has `procd` say so on the console, by its name and pid. A fault
+# outside the guard, and one of a child that told of none, are none.
+arches = ["arm64"]
+image-file = { arm64 = "procd_spawn_arm64.toml" }
+timeout-s = 120
+expect-out = [
+  "{banner}",
+  "SOS procdclient: fd1: child: ready",
+  "/bin/child (4): stack overflow on the main thread (1024 KiB)",
+  "SOS procdclient: fd1: parent: a fault in the guard is read as SIGSEGV",
+  "SOS procdclient: fd1: parent: a fault outside the guard is read as SIGSEGV",
+  "SOS procdclient: fd1: parent: a fault of a child that told of no guard is read as SIGSEGV",
+  "root: client ended status=65536",
+]
+expect-absent = ["FAILED", "(5): stack overflow", "(6): stack overflow"]
+expect-tail = "root: client ended status=65536"
+
+[[case.mutate]]
+package = "tests/procd-client"
+file = "src/main.saw"
+old = "    try! argv.push(\"driver\")\n"
+new = "    try! argv.push(\"overflow\")\n"
+
+[[case]]
+name = "procd_overflow_mutant_above"
+# A fault above the guard is called an overflow.
+like = "procd_overflow"
+red-by = ["(5): stack overflow"]
+
+[[case.mutate]]
+package = "tests/procd-client"
+file = "src/main.saw"
+old = "    try! argv.push(\"driver\")\n"
+new = "    try! argv.push(\"overflow\")\n"
+
+[[case.mutate]]
+package = "drivers/procserve"
+file = "src/core.saw"
+old = "death.trap_addr >= p.guard_at && death.trap_addr < p.stack"
+new = "death.trap_addr >= p.guard_at"
+
+[[case]]
+name = "procd_overflow_mutant_unguarded"
+# A child that told of no guard has one at address 0.
+like = "procd_overflow"
+red-by = ["(6): stack overflow"]
+
+[[case.mutate]]
+package = "tests/procd-client"
+file = "src/main.saw"
+old = "    try! argv.push(\"driver\")\n"
+new = "    try! argv.push(\"overflow\")\n"
+
+[[case.mutate]]
+package = "drivers/procserve"
+file = "src/core.saw"
+old = "death.trap_addr >= p.guard_at && death.trap_addr < p.stack"
+new = "death.trap_addr >= p.guard_at && (death.trap_addr < p.stack || p.stack == 0)"
+
+[[case]]
+name = "procd_panic"
+# A panic the kernel printed is not said again: the line is the kernel's.
+arches = ["arm64"]
+image-file = { arm64 = "procd_spawn_arm64.toml" }
+timeout-s = 120
+expect-out = [
+  "{banner}",
+  "SOS procdclient: fd1: child: ready",
+  "SOS procdclient: fd1: parent: a panic is read as SIGABRT",
+  "root: client ended status=65536",
+]
+expect-absent = ["FAILED", ": panicked:"]
+expect-tail = "root: client ended status=65536"
+
+[[case.mutate]]
+package = "tests/procd-client"
+file = "src/main.saw"
+old = "    try! argv.push(\"driver\")\n"
+new = "    try! argv.push(\"panic\")\n"
+
+[[case]]
+name = "procd_panic_mutant_printed"
+like = "procd_panic"
+red-by = [": panicked:"]
+
+[[case.mutate]]
+package = "tests/procd-client"
+file = "src/main.saw"
+old = "    try! argv.push(\"driver\")\n"
+new = "    try! argv.push(\"panic\")\n"
+
+[[case.mutate]]
+package = "drivers/procserve"
+file = "src/core.saw"
+old = "death.cause == DeathCause.Panic && not death.printed"
+new = "death.cause == DeathCause.Panic"
+
+[[case]]
+name = "procd_panic_held"
+# With a driver holding the console's claim, the kernel holds the line about
+# a panic back, and `procd` says the panic itself, by the program's name and
+# pid.
+arches = ["arm64"]
+image-file = { arm64 = "procd_panic_held_arm64.toml" }
+expect-out = [
+  "{banner}",
+  "/bin/child (1): panicked: panic at ",
+  ": child: panic text",
+  "root: procd ended status=",
+]
+expect-clean-exit = false
+expect-status = 6
+
+[[case]]
+name = "procd_panic_held_mutant_silent"
+like = "procd_panic_held"
+red-by = ["missing expected output '/bin/child (1): panicked: panic at '"]
+
+[[case.mutate]]
+package = "drivers/procserve"
+file = "src/core.saw"
+old = "death.cause == DeathCause.Panic && not death.printed"
+new = "false"
+
+[[case]]
+name = "procd_looks"
+# A status looked at twice and then waited for, a group that runs while a
+# member does and not when its members have ended, and a group joined after
+# its first member ended and was looked at.
+arches = ["arm64"]
+image-file = { arm64 = "procd_spawn_arm64.toml" }
+timeout-s = 120
+expect-out = [
+  "{banner}",
+  "SOS procdclient: fd1: parent: the first command is spawned in a group of its own",
+  "SOS procdclient: fd1: parent: the second is spawned",
+  "SOS procdclient: fd1: parent: a look reads the status",
+  "SOS procdclient: fd1: parent: and reads it again",
+  "SOS procdclient: fd1: parent: the group of a member that ended and was looked at does not run",
+  "SOS procdclient: fd1: parent: the second command joins that group",
+  "SOS procdclient: fd1: parent: and it runs",
+  "SOS procdclient: fd1: parent: a wait takes the first command",
+  "SOS procdclient: fd1: parent: and a look finds none",
+  "SOS procdclient: fd1: parent: the second is killed",
+  "SOS procdclient: fd1: parent: and waited for",
+  "SOS procdclient: fd1: parent: the group no longer runs",
+  "root: client ended status=65536",
+]
+expect-absent = ["FAILED"]
+expect-tail = "root: client ended status=65536"
+
+[[case.mutate]]
+package = "tests/procd-client"
+file = "src/main.saw"
+old = "    try! argv.push(\"driver\")\n"
+new = "    try! argv.push(\"looks\")\n"
+
+[[case]]
+name = "procd_looks_mutant_reaps"
+like = "procd_looks"
+red-by = ["and reads it again"]
+
+[[case.mutate]]
+package = "tests/procd-client"
+file = "src/main.saw"
+old = "    try! argv.push(\"driver\")\n"
+new = "    try! argv.push(\"looks\")\n"
+
+[[case.mutate]]
+package = "drivers/procserve"
+file = "src/core.saw"
+old = "            if (w.options & WNOWAIT) != 0 {\n"
+new = "            if false {\n"
+
+[[case]]
+name = "procd_looks_mutant_counts_the_dead"
+like = "procd_looks"
+red-by = ["does not run"]
+
+[[case.mutate]]
+package = "tests/procd-client"
+file = "src/main.saw"
+old = "    try! argv.push(\"driver\")\n"
+new = "    try! argv.push(\"looks\")\n"
+
+[[case.mutate]]
+package = "drivers/procserve"
+file = "src/core.saw"
+old = "        Served.Now(Reply.with_id(0))\n    }"
+new = "        if self.zombies.has(&Which.Group(pgid)) { return Served.Now(Reply.with_id(1)) }\n        Served.Now(Reply.with_id(0))\n    }"

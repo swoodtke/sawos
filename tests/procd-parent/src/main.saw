@@ -11,6 +11,16 @@
 //!   - `held`: a `Wait` posted before the child ends is answered by its end;
 //!   - `faults`: a read outside its memory and a bad buffer are read as
 //!     SIGSEGV;
+//!   - `rows`: a child reads the thread and mapping rows `procd` gave it;
+//!   - `defaults`: a child that asked `procd` to end it at `SIGTERM` is ended
+//!     by the signal, which is never in its pipe;
+//!   - `overflow`: a child that told `procd` of its guard is ended by a fault
+//!     in it, and `procd` says a stack overflowed; so is one whose fault is
+//!     elsewhere, and one that told of no guard, and `procd` says nothing;
+//!   - `panic`: a child panics, and `procd` says nothing the kernel said;
+//!   - `looks`: a status is looked at twice and then waited for, a group runs
+//!     while a member does, and a group whose first member ended and was looked
+//!     at is joined;
 //!   - `limit`: spawns children that stay until `procd` answers EAGAIN, at
 //!     the share one parent has, then kills and reaps;
 //!   - `share`: for pid 1: a line of `greedy` parents take every process they
@@ -71,7 +81,7 @@
 
 import sos.{MapAccess, PipeAreas, PipeHandles, PipeInlet, PipeOutlet, PipeReply, PipeRequest, Pool}
 import procproto.{FLAG_NOSPAWN, FLAG_SETPGROUP, PROCS_KEPT, PROCS_MAX, ProcOp, WAITS_HELD_MAX, ProcRequest, TAG_NAMESPACE, TAG_POOL,
-                  TAG_PROC, TAG_RECORD, TAG_SIGNALS, WNOHANG, fd_tag, read_record,
+                  TAG_PROC, TAG_RECORD, TAG_SIGNALS, WNOHANG, WNOWAIT, fd_tag, read_record,
                   status_exited, status_signaled}
 import procdkit
 import procdkit.{Sink}
@@ -306,6 +316,106 @@ func faults_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     let bad = procdkit.wait(&proc, pid2, 0)
     procdkit.check(&fd, bad.errno == 0 && bad.status == status_signaled(11),
                    "parent: a bad buffer is read as SIGSEGV")
+}
+
+func rows_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
+    let (errno, pid, sink) = start(&ns, &proc, "rows", "", true)
+    procdkit.check(&fd, errno == 0, "parent: the child is spawned")
+    serve(&sink, "", &fd)
+    let ended = procdkit.wait(&proc, pid, 0)
+    procdkit.check(&fd, ended.errno == 0 && ended.status == status_exited(0),
+                   "parent: the child read its rows")
+}
+
+func defaults_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
+    let (errno, pid, sink) = start(&ns, &proc, "defsignal", "", true)
+    procdkit.check(&fd, errno == 0, "parent: the child is spawned")
+    let _ = serve_ready(&sink, &fd)
+    procdkit.check(&fd, procdkit.kill(&proc, pid, SIGTERM) == 0, "parent: SIGTERM is answered Ok")
+    serve(&sink, "", &fd)
+    let ended = procdkit.wait(&proc, pid, 0)
+    procdkit.check(&fd, ended.errno == 0 && ended.id == pid && ended.status == status_signaled(15),
+                   "parent: a signal of the child's set ended it, and was not posted")
+    // A signal of the set that ends nothing is dropped, not posted: the first
+    // the child finds is the one sent after it.
+    let (errno2, pid2, sink2) = start(&ns, &proc, "defignored", "", true)
+    procdkit.check(&fd, errno2 == 0, "parent: the second child is spawned")
+    let _ = serve_ready(&sink2, &fd)
+    procdkit.check(&fd, procdkit.kill(&proc, pid2, 23) == 0, "parent: SIGURG is answered Ok")
+    procdkit.check(&fd, procdkit.kill(&proc, pid2, SIGTERM) == 0, "parent: and SIGTERM")
+    serve(&sink2, "", &fd)
+    let second = procdkit.wait(&proc, pid2, 0)
+    procdkit.check(&fd, second.errno == 0 && second.status == status_exited(0),
+                   "parent: the child that dropped SIGURG ended on its own")
+}
+
+func overflow_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
+    let (errno, pid, sink) = start(&ns, &proc, "overflow", "", true)
+    procdkit.check(&fd, errno == 0, "parent: the child is spawned")
+    serve(&sink, "", &fd)
+    let overflowed = procdkit.wait(&proc, pid, 0)
+    procdkit.check(&fd, overflowed.errno == 0 && overflowed.status == status_signaled(11),
+                   "parent: a fault in the guard is read as SIGSEGV")
+    let (errno2, pid2, sink2) = start(&ns, &proc, "elsewhere", "", true)
+    procdkit.check(&fd, errno2 == 0, "parent: the second child is spawned")
+    serve(&sink2, "", &fd)
+    let elsewhere = procdkit.wait(&proc, pid2, 0)
+    procdkit.check(&fd, elsewhere.errno == 0 && elsewhere.status == status_signaled(11),
+                   "parent: a fault outside the guard is read as SIGSEGV")
+    let (errno3, pid3, sink3) = start(&ns, &proc, "fault", "", true)
+    procdkit.check(&fd, errno3 == 0, "parent: the third child is spawned")
+    serve(&sink3, "", &fd)
+    let unguarded = procdkit.wait(&proc, pid3, 0)
+    procdkit.check(&fd, unguarded.errno == 0 && unguarded.status == status_signaled(11),
+                   "parent: a fault of a child that told of no guard is read as SIGSEGV")
+}
+
+func panic_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
+    let (errno, pid, sink) = start(&ns, &proc, "panic", "", true)
+    procdkit.check(&fd, errno == 0, "parent: the child is spawned")
+    serve(&sink, "", &fd)
+    let ended = procdkit.wait(&proc, pid, 0)
+    procdkit.check(&fd, ended.errno == 0 && ended.status == status_signaled(6),
+                   "parent: a panic is read as SIGABRT")
+}
+
+func looks_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
+    // The first command of a pipeline leads a group and is over at once.
+    var argv = Vector<String>()
+    try! argv.push(child_path())
+    try! argv.push("exit")
+    try! argv.push("5")
+    let (errno, first) = procdkit.spawn(&ns, &proc, &argv, FLAG_SETPGROUP, 0, None)
+    procdkit.check(&fd, errno == 0, "parent: the first command is spawned in a group of its own")
+    var second = Vector<String>()
+    try! second.push(child_path())
+    try! second.push("hang")
+    let (errno2, other) = procdkit.spawn(&ns, &proc, &second, 0, 0, None)
+    procdkit.check(&fd, errno2 == 0, "parent: the second is spawned")
+    // Held until the first command ends, and then answered without taking it.
+    let looked = procdkit.ask(&proc, &ProcRequest.Wait(first, WNOWAIT), ProcOp.Wait)
+    procdkit.check(&fd, looked.errno == 0 && looked.id == first && looked.status == status_exited(5),
+                   "parent: a look reads the status")
+    let again = procdkit.ask(&proc, &ProcRequest.Wait(first, WNOWAIT), ProcOp.Wait)
+    procdkit.check(&fd, again.errno == 0 && again.id == first && again.status == status_exited(5),
+                   "parent: and reads it again")
+    let runs = procdkit.ask(&proc, &ProcRequest.GroupRuns(first), ProcOp.GroupRuns)
+    procdkit.check(&fd, runs.errno == 0 && runs.id == 0,
+                   "parent: the group of a member that ended and was looked at does not run")
+    let joined = procdkit.ask(&proc, &ProcRequest.SetPgid(other, first), ProcOp.SetPgid)
+    procdkit.check(&fd, joined.errno == 0, "parent: the second command joins that group")
+    let runs_now = procdkit.ask(&proc, &ProcRequest.GroupRuns(first), ProcOp.GroupRuns)
+    procdkit.check(&fd, runs_now.errno == 0 && runs_now.id == 1, "parent: and it runs")
+    let reaped = procdkit.wait(&proc, first, 0)
+    procdkit.check(&fd, reaped.errno == 0 && reaped.id == first && reaped.status == status_exited(5),
+                   "parent: a wait takes the first command")
+    let gone = procdkit.ask(&proc, &ProcRequest.Wait(first, WNOWAIT), ProcOp.Wait)
+    procdkit.check(&fd, gone.errno == procdkit.ECHILD, "parent: and a look finds none")
+    procdkit.check(&fd, procdkit.kill(&proc, other, SIGKILL) == 0, "parent: the second is killed")
+    let killed = procdkit.wait(&proc, other, 0)
+    procdkit.check(&fd, killed.errno == 0 && killed.id == other, "parent: and waited for")
+    let ended = procdkit.ask(&proc, &ProcRequest.GroupRuns(first), ProcOp.GroupRuns)
+    procdkit.check(&fd, ended.errno == 0 && ended.id == 0, "parent: the group no longer runs")
 }
 
 /// How many children one parent may have beside `others` processes: as many
@@ -955,6 +1065,16 @@ func main() unsafe -> Int {
         fair_driver_scenario(&ns, &proc, &fd)
     } else if scenario.equals("faults") {
         faults_scenario(&ns, &proc, &fd)
+    } else if scenario.equals("rows") {
+        rows_scenario(&ns, &proc, &fd)
+    } else if scenario.equals("defaults") {
+        defaults_scenario(&ns, &proc, &fd)
+    } else if scenario.equals("overflow") {
+        overflow_scenario(&ns, &proc, &fd)
+    } else if scenario.equals("panic") {
+        panic_scenario(&ns, &proc, &fd)
+    } else if scenario.equals("looks") {
+        looks_scenario(&ns, &proc, &fd)
     } else if scenario.equals("limit") {
         limit_scenario(&ns, &proc, &fd)
     } else if scenario.equals("share") {
