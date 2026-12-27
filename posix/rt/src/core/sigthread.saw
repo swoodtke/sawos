@@ -46,6 +46,13 @@ unsafe static var WAIT: SigWait = SigWait(kind: WAIT_NONE, signal: 0, sender: 0,
 static FENCES: Atomic<Int> = Atomic(0)
 static ALIVE: Atomic<Int> = Atomic(0)
 
+/// How many signals of each number the thread has taken, whoever sent them,
+/// each counted after its arrival steps, and the number the main thread waits
+/// to see taken (0 for none): `await_own` ends on a rise of its number's
+/// count.
+static TAKEN: [Atomic<Int>; 64]
+static WANTED: Atomic<Int> = Atomic(0)
+
 /// The waits the thread has begun and the turns it has begun taking: it counts
 /// a wait just before it makes it, and a turn as the wait returns.
 static WAITS: Atomic<Int> = Atomic(0)
@@ -118,12 +125,50 @@ public func signal_step() unsafe -> Bool {
 /// is woken when its handler is to run.
 func raised(signal: Int, sender: Int) {
     let arrived = arrive_from(signal, sender)
-    if arrived == Arrived.Wake {
+    let _ = TAKEN[signal - 1].fetch_add(1)
+    if arrived == Arrived.Wake || WANTED.load() == signal {
         guard let calls = sig_port() else {
             return
         }
         calls.wake_main()
     }
+}
+
+/// Say that the main thread is about to make a call that posts it `signal`
+/// and answer how many of that number the thread has taken. The call is made
+/// after this, and `await_own` with the answer is made after the call; a call
+/// that fails is followed by `forget_own`.
+public func own_mark(signal: Int) -> Int {
+    WANTED.store(signal)
+    TAKEN[signal - 1].load()
+}
+
+/// The call that `own_mark` announced failed: nothing is waited for.
+public func forget_own() {
+    WANTED.store(0)
+}
+
+/// Wait until the thread has taken a signal of number `signal` after `mark`,
+/// which is then pending, dropped or has run its default action.
+///
+/// The process server posts a signal to every member of a group before it
+/// answers the call, so a caller that is a member finds its copy in the pipe,
+/// or in the server's backlog when the pipe was full, where a number is held
+/// once, with the last sender's pid. The count is of the number and not of
+/// the sender for that reason: another process's signal of the same number,
+/// taken in between, ends the wait too, which is what POSIX asks of a signal
+/// the caller does not block, that it or another pending one is delivered
+/// before `kill` returns. A process whose thread is not running has no copy to
+/// wait for.
+public func await_own(signal: Int, mark: Int) {
+    guard let calls = sig_port() else {
+        WANTED.store(0)
+        return
+    }
+    while thread_alive() && TAKEN[signal - 1].load() == mark {
+        calls.park()
+    }
+    WANTED.store(0)
 }
 
 /// How many fences the thread has read.

@@ -10,7 +10,11 @@
  *                    the process killed by `SIGABRT`
  *   sig-term         a blocked `SIGTERM` raised ends the process at the
  *                    unblock, killed by `SIGTERM`
- *   sig-kill-self    `kill` of the caller's own pid reaches the handler
+ *   sig-kill-self    `kill` of the caller's own pid reaches the handler, and
+ *                    a thousand of them each run it before they return
+ *   sig-kill-group   `kill` of the caller's group (0, `-pgid`) and `killpg`
+ *                    run the handler of the caller, a member of it, before
+ *                    they return, a thousand times each
  *   sig-restart,     a handler that ends a blocked `read`: with `SA_RESTART`
  *   sig-norestart    the read goes on and gets what the handler wrote, without
  *                    it the read is `EINTR`
@@ -366,6 +370,8 @@ static void terminating(void)
 
 static void killing_self(void)
 {
+	int i;
+
 	check(install_info(SIGUSR1, 0) == 0, "an SA_SIGINFO handler is installed");
 	reset();
 	check(kill(getpid(), SIGUSR1) == 0, "kill of the caller's own pid");
@@ -373,6 +379,45 @@ static void killing_self(void)
 	check(hits >= 1 && last_signo == SIGUSR1 && last_pid == getpid(),
 	      "the handler ran, with the sender's pid");
 	check(kill(getpid(), SIGKILL + 100) == -1 && errno == EINVAL, "a signal past the last is EINVAL");
+	check(install(SIGUSR2, on_other, 0) == 0, "a plain handler is installed");
+	hits_other = 0;
+	for (i = 0; i < 1000; i++) {
+		if (kill(getpid(), SIGUSR2) != 0 || hits_other != i + 1)
+			break;
+	}
+	check(i == 1000, "each of a thousand kills of its own pid ran the handler before it returned");
+}
+
+/* A handler counted just after each call of a thousand: the caller is in its
+ * group, so it is among those signalled, and the call has not returned until
+ * its copy has run. */
+static void sending_group(void)
+{
+	int i;
+	int round;
+	pid_t group;
+
+	check(setpgid(0, 0) == 0, "the process leads a group of its own");
+	group = getpgrp();
+	check(install(SIGUSR2, on_other, 0) == 0, "a plain handler is installed");
+	hits_other = 0;
+	for (round = 0; round < 3; round++) {
+		for (i = 0; i < 1000; i++) {
+			int done;
+
+			if (round == 0)
+				done = kill(0, SIGUSR2);
+			else if (round == 1)
+				done = kill(-group, SIGUSR2);
+			else
+				done = killpg(group, SIGUSR2);
+			if (done != 0 || hits_other != round * 1000 + i + 1)
+				break;
+		}
+		check(i == 1000, round == 0 ? "each of a thousand kills of group 0 ran the handler before it returned"
+		      : round == 1 ? "each of a thousand kills of -pgid ran the handler before it returned"
+		      : "each of a thousand killpg calls ran the handler before it returned");
+	}
 }
 
 /* The handler of the read cases: it writes the byte the read waits for. */
@@ -912,6 +957,8 @@ int signals_main(const char *mode, int argc, char **argv)
 			raising();
 		else if (strcmp(mode, "sig-kill-self") == 0)
 			killing_self();
+		else if (strcmp(mode, "sig-kill-group") == 0)
+			sending_group();
 		else if (strcmp(mode, "sig-restart") == 0)
 			restarting(1);
 		else if (strcmp(mode, "sig-norestart") == 0)

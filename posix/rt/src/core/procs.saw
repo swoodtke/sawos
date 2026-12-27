@@ -12,7 +12,9 @@ import procproto.{Errno as ProcErrno, ProcBody, ProcRequest, Reply, SIGNAL_MAX, 
 import sosposix.core.errno.{Errno}
 import sosposix.core.io.{CALL, CALL_ABSENT, CALL_OK, PROC, call_on, clear_lends}
 import sosposix.core.ops.{finish}
-import sosposix.core.state.{begin_session, sid}
+import sosposix.core.sigstate.{SIGCONT, SIGKILL, SIGSTOP, SIGTSTP, arrive_from}
+import sosposix.core.sigthread.{await_own, forget_own, own_mark, thread_alive}
+import sosposix.core.state.{begin_session, pid as own_pid, sid}
 
 /// The core's error for the errno a reply of the process server carries.
 public func errno_of_proc(errno: ProcErrno) -> Errno {
@@ -94,6 +96,12 @@ func wait_checked(who: Int, options: UInt32) -> Result<Waited, Errno> {
 /// Send `signal` to the process `pid`: a pid, 0 for the process's own group,
 /// -1 for every process but the caller and pid 1, or less than -1 for the
 /// group it names. Signal 0 only asks whether there is one to send to.
+///
+/// A signal the caller sends itself is delivered before the call returns: to
+/// its own pid it arrives at once, as `raise`'s does, but for `SIGKILL`,
+/// `SIGSTOP`, `SIGTSTP` and `SIGCONT`, which are the server's to act on or to
+/// refuse. The server posts a member of a group its copy before it answers, so
+/// a caller that is in the group waits for the signal thread to take it.
 public func kill(pid: Int, signal: Int) -> Result<Void, Errno> {
     finish(kill_checked(pid, signal))
 }
@@ -102,8 +110,48 @@ func kill_checked(pid: Int, signal: Int) -> Result<Void, Errno> {
     if signal < 0 || signal > SIGNAL_MAX {
         return Errno.EINVAL
     }
+    if pid == own_pid() && signal != 0 && not server_only(signal) {
+        let _ = arrive_from(signal, own_pid())
+        return
+    }
+    var member = pid == 0
+    if pid < -1 && signal != 0 && thread_alive() {
+        member = try in_own_group(-pid)
+    }
     clear_lends()
-    let _ = try proc_call(&ProcRequest.Kill(pid, signal))
+    return try send_group(&ProcRequest.Kill(pid, signal), signal, member)
+}
+
+/// The signals the server has the say of: `SIGKILL`, which it ends the
+/// process by, and the stop signals and `SIGCONT`, which it refuses.
+func server_only(signal: Int) -> Bool {
+    signal == SIGKILL || signal == SIGSTOP || signal == SIGTSTP || signal == SIGCONT
+}
+
+/// Whether the caller is in the group `pgid`.
+func in_own_group(pgid: Int) -> Result<Bool, Errno> {
+    clear_lends()
+    let reply = try proc_call(&ProcRequest.GetPgid(own_pid()))
+    return reply.id == pgid
+}
+
+/// Make the request that signals a group, and when the caller is one of those
+/// it names, wait for the copy the server has posted it.
+func send_group(req: &ProcRequest, signal: Int, member: Bool) -> Result<Void, Errno> {
+    let own = member && signal != 0 && thread_alive()
+    var mark = 0
+    if own {
+        mark = own_mark(signal)
+    }
+    let _ = try proc_call(&req) catch {
+        if own {
+            forget_own()
+        }
+        return error
+    }
+    if own {
+        await_own(signal, mark)
+    }
     return
 }
 
@@ -118,9 +166,12 @@ func kill_group_checked(pgid: Int, signal: Int) -> Result<Void, Errno> {
     if pgid < 1 || signal < 0 || signal > SIGNAL_MAX {
         return Errno.EINVAL
     }
+    var member = false
+    if signal != 0 && thread_alive() {
+        member = try in_own_group(pgid)
+    }
     clear_lends()
-    let _ = try proc_call(&ProcRequest.KillGroup(pgid, signal))
-    return
+    return try send_group(&ProcRequest.KillGroup(pgid, signal), signal, member)
 }
 
 /// Begin a session: the caller leads a new session and a new group, both of

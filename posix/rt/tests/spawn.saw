@@ -18,8 +18,8 @@ import sosposix.core.names.{cwd}
 import sosposix.core.port.{Port, SigPort, install, install_signals}
 import sosposix.core.procs.{kill, kill_group, wait}
 import sosposix.core.sigops.{sigaction, sigmask, SigHow, tkill}
-import sosposix.core.sigstate.{SigAction, SigFlags, SigInfo, SigKind, SigSet, arrive}
-import sosposix.core.sigthread.{SigWait, WAIT_FENCE, signal_step, thread_started}
+import sosposix.core.sigstate.{SigAction, SigFlags, SigInfo, SigKind, SigSet, arrive, pending}
+import sosposix.core.sigthread.{SigWait, WAIT_FENCE, WAIT_SIGNAL, signal_step, thread_started}
 import sosposix.core.spawn.{SpawnAction, SpawnAttrs, exec, spawn}
 import sosposix.core.start.{Boot, BootKind, adopt, measure}
 import sosposix.core.state.{fd_entry, reset}
@@ -170,6 +170,17 @@ unsafe static var P_ARRIVE_SIGNAL: Int = 0
 /// A `Wait` that finds no child ended, and a `SpawnBegin` the server refuses.
 unsafe static var WAIT_NONE: Bool = false
 unsafe static var BEGIN_ERRNO: UInt8 = 0
+/// The signal a `Kill` or `KillGroup` has posted to the caller's own pipe, 0
+/// for none, and whether the fake thread takes it at once, before the call is
+/// answered, or at the main thread's next park.
+unsafe static var ON_WAY: Int = 0
+unsafe static var POST_OWN: Int = 0
+unsafe static var TAKE_BEFORE_ANSWER: Bool = false
+/// The group the caller is in, as `GetPgid` answers.
+unsafe static var OWN_PGID: Int = 7
+/// The pid the posted copy carries: the caller's own, or another's when the
+/// server's backlog kept a number with the last sender's pid.
+unsafe static var POSTED_SENDER: Int = 7
 /// How many times a handler's frame writer ran.
 unsafe static var HANDLED: Int = 0
 
@@ -430,6 +441,7 @@ func proc_call(c: UnsafePointer<IoCall>) unsafe {
             if WAIT_ERRNO != 0 {
                 proc_reply(c, ProcOp.KillGroup, &ProcReply.refused(proc_errno(WAIT_ERRNO)))
             } else {
+                post_own(signal)
                 proc_reply(c, ProcOp.KillGroup, &ProcReply.ok())
             }
         },
@@ -440,8 +452,13 @@ func proc_call(c: UnsafePointer<IoCall>) unsafe {
             if WAIT_ERRNO != 0 {
                 proc_reply(c, ProcOp.Kill, &ProcReply.refused(proc_errno(WAIT_ERRNO)))
             } else {
+                post_own(signal)
                 proc_reply(c, ProcOp.Kill, &ProcReply.ok())
             }
+        },
+        case GetPgid(_) -> {
+            check_nothing_carried(c)
+            proc_reply(c, ProcOp.GetPgid, &ProcReply.with_id(OWN_PGID))
         },
         case _ -> panic("the core sent a request it has no reason to"),
     }
@@ -622,13 +639,31 @@ unsafe static var PARKS: Int = 0
 
 func fake_sig_wait(at: UInt) unsafe sync {
     let found = at as UnsafePointer<SigWait>
+    if ON_WAY != 0 {
+        found[0] = SigWait(kind: WAIT_SIGNAL, signal: ON_WAY, sender: POSTED_SENDER, fires: 0)
+        ON_WAY = 0
+        return
+    }
     found[0] = SigWait(kind: WAIT_FENCE, signal: 0, sender: 0, fires: 0)
+}
+
+/// What the server has done for a signal that names the caller: its copy is
+/// posted before the answer, and the thread takes it then or at a park.
+func post_own(signal: Int) unsafe {
+    if POST_OWN == 0 {
+        return
+    }
+    ON_WAY = signal
+    if TAKE_BEFORE_ANSWER {
+        let _ = signal_step()
+    }
 }
 
 func fake_wake_main() sync {}
 
 func fake_park() unsafe sync {
     PARKS = PARKS + 1
+    check(PARKS < 1000, "the main thread is not parked for good")
     let _ = signal_step()
 }
 
@@ -1533,6 +1568,94 @@ func finish_runs_handlers() unsafe {
     check(HANDLED == 1, "tkill runs the handler before it returns")
 }
 
+/// A signal the process sends itself is delivered before the call returns.
+/// To its own pid it arrives at once and the server is not asked; `SIGKILL`
+/// and `SIGSTOP` and signal 0 are the server's. To a group it is in, the copy
+/// the server posted is taken by the signal thread before the call returns,
+/// whether the thread took it before the answer or the main thread has to
+/// park for it; a group it is not in has none to wait for.
+func own_signals() unsafe {
+    let writer: FuncPointer<(UInt, UInt, UInt64, UnsafePointer<SigInfo>) unsafe sync -> UInt64> = count_writer
+    start_process(0)
+    STRINGS_AT = 0
+    thread_started()
+    let caught = SigAction(kind: SigKind.Caught, handler: 1, flags: SigFlags(bits: 0), mask: SigSet.empty(),
+                           writer: writer.address())
+    let _ = sigaction(10, caught)
+    let _ = sigaction(12, caught)
+    forget()
+
+    // Its own pid: no request, and the handler has run.
+    check(kill_pid(7, 10) == 0 && HANDLED == 1, "a kill of its own pid runs the handler before it returns")
+    check(P_COUNT == 0, "and asks the server nothing")
+    check(kill_pid(7, 0) == 0 && P_COUNT == 1 && LAST_KILL_SIGNAL == 0, "signal 0 is the server's")
+    check(kill_pid(7, 9) == 0 && P_COUNT == 2 && LAST_KILL_SIGNAL == 9, "so is SIGKILL")
+    check(kill_pid(7, 19) == 0 && P_COUNT == 3 && LAST_KILL_SIGNAL == 19, "and SIGSTOP")
+    check(kill_pid(7, 20) == 0 && P_COUNT == 4 && LAST_KILL_SIGNAL == 20, "and SIGTSTP")
+    check(kill_pid(7, 18) == 0 && P_COUNT == 5 && LAST_KILL_SIGNAL == 18 && HANDLED == 1,
+          "and SIGCONT, whose handler does not run")
+    HANDLED = 0
+    let _ = sigmask(SigHow.Block, SigSet(bits: 1 << 9))
+    HANDLED = 0
+    check(kill_pid(7, 10) == 0 && HANDLED == 0 && pending().has(10), "a blocked one stays pending")
+    let _ = sigmask(SigHow.SetMask, SigSet.empty())
+    check(HANDLED == 1, "and runs when it is unblocked")
+    HANDLED = 0
+    var i = 0
+    while i < 100 {
+        check(kill_pid(7, 10) == 0 && HANDLED == i + 1, "each of a hundred runs its handler before the next")
+        i = i + 1
+    }
+
+    // The own group, the copy taken before the answer.
+    POST_OWN = 1
+    TAKE_BEFORE_ANSWER = true
+    HANDLED = 0
+    PARKS = 0
+    check(kill_pid(0, 12) == 0 && HANDLED == 1, "a kill of group 0 runs its handler before it returns")
+    check(PARKS == 0, "without waiting for a thread that has taken it")
+    HANDLED = 0
+    check(kill_group(7, 12).is_ok() && HANDLED == 1, "and a kill of the caller's group by its number")
+    HANDLED = 0
+    check(kill_pid(0 - 7, 12) == 0 && HANDLED == 1, "and by its number negated")
+
+    // The copy still on its way: the main thread parks until it is taken.
+    TAKE_BEFORE_ANSWER = false
+    HANDLED = 0
+    PARKS = 0
+    check(kill_pid(0, 12) == 0 && HANDLED == 1 && PARKS > 0, "a copy still on the way is waited for")
+    HANDLED = 0
+    PARKS = 0
+    check(kill_group(7, 10).is_ok() && HANDLED == 1 && PARKS > 0, "also by the group's number")
+    HANDLED = 0
+    PARKS = 0
+    check(kill_pid(0 - 7, 10) == 0 && HANDLED == 1 && PARKS > 0, "and negated")
+
+    // A copy that carries another's pid, as the server's backlog makes it of a
+    // number two senders sent: the number is what is waited for.
+    POSTED_SENDER = 3
+    HANDLED = 0
+    PARKS = 0
+    check(kill_pid(0, 12) == 0 && HANDLED == 1 && PARKS > 0, "a copy with another's pid ends the wait")
+    HANDLED = 0
+    check(kill_group(7, 12).is_ok() && HANDLED == 1, "also by the group's number")
+    TAKE_BEFORE_ANSWER = true
+    HANDLED = 0
+    check(kill_pid(0 - 7, 12) == 0 && HANDLED == 1, "and when it was taken before the answer")
+    POSTED_SENDER = 7
+
+    // A group the caller is not in has no copy of its own.
+    HANDLED = 0
+    PARKS = 0
+    POST_OWN = 0
+    check(kill_group(12, 10).is_ok() && HANDLED == 0 && PARKS == 0, "another group is not waited for")
+    check(kill_pid(0 - 12, 10) == 0 && HANDLED == 0 && PARKS == 0, "also named by a kill")
+    check(kill_pid(0 - 1, 10) == 0 && HANDLED == 0 && PARKS == 0, "everyone but the caller")
+    check(kill_pid(9, 10) == 0 && HANDLED == 0 && PARKS == 0, "another pid")
+    check(kill_pid(0, 0) == 0 && PARKS == 0 && kill_group(7, 0).is_ok(), "signal 0 waits for none")
+    POST_OWN = 0
+}
+
 /// The ends of the process server's answers: a call that fails leaves no old
 /// reply to be read, every errno it has maps to the core's, and a failed
 /// spawn leaves nothing for the next call.
@@ -1565,7 +1688,7 @@ func proc_answers() unsafe {
     WAIT_ERRNO = 13
     check(fails(wait(0 - 1, 0), Errno.EACCES), "EACCES")
     WAIT_ERRNO = 0
-    check(kill_pid(7, 64) == 0 && kill_pid(7, 0) == 0, "signals 0 and 64 are sent")
+    check(kill_pid(8, 64) == 0 && kill_pid(7, 0) == 0, "signals 0 and 64 are sent")
     // A spawn the server refuses leaves the record carrying the begin; a wait
     // and a kill after it carry nothing.
     start_process(0)
@@ -1977,6 +2100,7 @@ func main() {
     cloexec_opens()
     search_edges()
     finish_runs_handlers()
+    own_signals()
     proc_answers()
     ignored_edges()
     decoder_wait_and_exec()
