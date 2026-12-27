@@ -1,0 +1,331 @@
+// A program installs its own wait and output writer (`sos.install`) and
+// the runtime hands them what it would have parked in and written.
+//
+//   1. A line before the install is the console's.
+//   2. After it, a `print` is one request of the writer, newline included. A
+//      line longer than a request's bound is a request of the bound and a
+//      last of the rest. The error stream and a run of bytes are the writer's
+//      too, on their own streams.
+//   3. A second install is refused and changes nothing.
+//   4. The reactor's poll calls the installed wait in place of its bare park,
+//      with an instant when it has a timeout. A wake made by the wait itself,
+//      after the poll's look and before the park, ends that park: the kernel
+//      keeps it. A wait that makes a park of its own first asks
+//      `reactor_moved` before the next, since the first one took the kept
+//      wake.
+//   5. Another thread's line, written while the writer is in a request of
+//      this thread's, comes after the request ends.
+//
+// Nothing here asks how long anything took. The thread that waits for
+// another yields, which on this image's one core runs the other until it
+// blocks.
+
+import sos.{SosStatus, sos_park}
+import sos.exec.{reactor_moved}
+import sos.install.{install, STREAM_OUT, STREAM_ERR, REQUEST_MAX}
+import sosmain
+
+extern "C" {
+    func __saw_rt_reactor_create(r_out: UnsafePointer<Int>) -> Int
+    func __saw_rt_reactor_poll(r: Int, timeout_ms: Int,
+                               count_out: UnsafePointer<Int>) -> Int
+    func __saw_rt_reactor_wake(r: Int)
+    func __saw_rt_write(ptr: UnsafePointer<Int8>, len: Int) -> Int
+    func __saw_rt_write_line(parts: UnsafePointer<Int8>, count: UInt) -> Int
+    func __saw_rt_write_error(ptr: UnsafePointer<Int8>, len: Int)
+    func sos_rt_write(ptr: UnsafePointer<Int8>, len: UInt)
+    func sos_rt_yield()
+}
+
+// -----------------------------------------------------------------------------
+// The writer
+// -----------------------------------------------------------------------------
+
+/// How many requests the writer has had, and the stream and length of each of
+/// the first `LOG` of them.
+static LOG: Int = 32
+static REQUESTS: Atomic<Int>
+unsafe static var STREAMS: [UInt; LOG] = [0; LOG]
+unsafe static var LENS: [UInt; LOG] = [0; LOG]
+
+/// Nonzero: the writer's next request is the one the other thread's line is
+/// to wait out (step 5); it takes the flag and clears it.
+static HOLD: Atomic<Int>
+static OTHER_GO: Atomic<Int>
+
+/// Nonzero: the writer refuses every request, an error write's too.
+static REFUSE: Atomic<Int>
+
+/// How many bytes of the requests are neither an x nor a line's last byte, a
+/// newline: a request that is not what was written has some.
+static STRANGE: Atomic<Int>
+
+/// Nonzero while a write is looked at alone: its requests are not echoed.
+static QUIET: Atomic<Int>
+
+/// The most bytes a request is echoed to the console with.
+static ECHO_MAX: UInt = 256
+
+func writer(stream: UInt, at: UInt, len: UInt) unsafe sync -> Int {
+    let n = REQUESTS.fetch_add(1)
+    if n < LOG {
+        STREAMS[n] = stream
+        LENS[n] = len
+    }
+    var k: UInt = 0
+    while k != len {
+        let b = UnsafeMemory<UInt8, Normal>(at &+ k).read()
+        if b != 0x78u8 && not (b == 0x0Au8 && k &+ 1 == len) {
+            let _ = STRANGE.fetch_add(1)
+        }
+        k = k &+ 1
+    }
+    if REFUSE.load() != 0 {
+        // Any number but 0 refuses, the runtime's own word for a write it
+        // makes itself too.
+        return 1
+    }
+    if QUIET.load() == 0 && len <= ECHO_MAX {
+        sos_rt_write(at as UnsafePointer<Int8>, len)
+    }
+    if HOLD.compare_exchange(1, 0).is_ok() {
+        OTHER_GO.store(1)
+        // The other thread runs until its line waits for the output lock.
+        sos_rt_yield()
+        sos_rt_yield()
+        print("SOS rtinstall: the writer is done with the line")
+    }
+    0
+}
+
+/// The log's entry `i`, as a stream and a length.
+func logged(i: Int) unsafe -> (UInt, UInt) {
+    (STREAMS[i], LENS[i])
+}
+
+// -----------------------------------------------------------------------------
+// The wait
+// -----------------------------------------------------------------------------
+
+/// What the wait does: 0 parks as the poll would; 1 wakes the reactor first,
+/// so that the park meets a wake that came after the poll's look; 2 does too,
+/// after a park of its own that takes the kept wake, and parks again only if
+/// `reactor_moved` says no wake came; 3 answers 0 at once.
+static MODE: Atomic<Int>
+static WAITS: Atomic<Int>
+static FINITE: Atomic<Int>
+static MOVED_SEEN: Atomic<Int>
+
+unsafe static var REACTOR: Int = 0
+
+func reactor() unsafe -> Int {
+    if REACTOR == 0 {
+        var r = 0
+        let _ = __saw_rt_reactor_create((&var r) as UnsafePointer<Int>)
+        REACTOR = r
+    }
+    REACTOR
+}
+
+func wait(deadline: UInt64, seen: Int) unsafe sync -> UInt {
+    let _ = WAITS.fetch_add(1)
+    if deadline != UInt64.max {
+        FINITE.store(1)
+    }
+    let mode = MODE.load()
+    if mode == 3 {
+        return 0
+    }
+    if mode == 0 {
+        return sos_park()
+    }
+    __saw_rt_reactor_wake(reactor())
+    if mode == 1 {
+        return sos_park()
+    }
+    let first = sos_park()
+    if reactor_moved(seen) {
+        MOVED_SEEN.store(1)
+        return first
+    }
+    sos_park()
+}
+
+/// Poll the reactor for up to `ms` milliseconds, forever when negative, and
+/// answer the count it stores.
+func poll_for(ms: Int) unsafe -> Int {
+    var count = 0
+    let _ = __saw_rt_reactor_poll(reactor(), ms,
+                                  (&var count) as UnsafePointer<Int>)
+    count
+}
+
+// -----------------------------------------------------------------------------
+// The other thread
+// -----------------------------------------------------------------------------
+
+static STACK_WORDS: Int = 4096
+unsafe static var STACK: [UInt; STACK_WORDS] = [0; STACK_WORDS]
+
+func top() unsafe -> UInt {
+    ((&var STACK) as UnsafePointer<UInt>) as UInt +
+        (STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
+}
+
+/// Waits for the writer to say go, then prints a line, which waits for the
+/// output lock until the writer's request has ended.
+func other(arg: UInt) unsafe sync -> UInt {
+    while OTHER_GO.load() == 0 {
+        sos_rt_yield()
+    }
+    print("SOS rtinstall: the other thread's line")
+    arg
+}
+
+// -----------------------------------------------------------------------------
+// The program
+// -----------------------------------------------------------------------------
+
+static BIG_BYTES: Int = 9000
+static LONG_BYTES: Int = 5000
+unsafe static var BIG: [UInt8; BIG_BYTES] = [0x78u8; BIG_BYTES]
+
+/// A line of `LONG_BYTES` bytes, written through the line seam: one part.
+func write_big() unsafe -> Int {
+    var part: [UInt; 2] = [((&var BIG) as UnsafePointer<UInt8>) as UInt,
+                           LONG_BYTES as UInt]
+    __saw_rt_write_line((&var part) as UnsafePointer<Int8>, 1)
+}
+
+/// Forget the requests so far, to look at the next write alone.
+func forget() unsafe {
+    REQUESTS.store(0)
+    STRANGE.store(0)
+    QUIET.store(1)
+    for i in 0..LOG {
+        STREAMS[i] = 0
+        LENS[i] = 0
+    }
+}
+
+/// One row: `what`, the requests the write made, the lengths of the first
+/// three, the stream of the first and the count of bytes not as written.
+func said(what: String, n: Int) unsafe {
+    QUIET.store(0)
+    let (s0, l0) = logged(0)
+    let (_, l1) = logged(1)
+    let (_, l2) = logged(2)
+    print("SOS edges: {} of {}: {} requests {} {} {}, stream {}, strange {}",
+          what, n, REQUESTS.load(), l0, l1, l2, s0, STRANGE.load())
+}
+
+/// Lines, runs of bytes and error writes of lengths around the bound and its
+/// multiples, each looked at alone.
+func edges() unsafe {
+    let sizes = [0, 1, 4095, 4096, 4097, 8192, 9000]
+    for i in 0..sizes.len() {
+        let n = sizes[i]
+        var part: [UInt; 2] = [((&var BIG) as UnsafePointer<UInt8>) as UInt,
+                               n as UInt]
+        forget()
+        let _ = __saw_rt_write_line((&var part) as UnsafePointer<Int8>, 1)
+        said("line", n)
+        forget()
+        let _ = __saw_rt_write((&var BIG) as UnsafePointer<Int8>, n)
+        said("bytes", n)
+        forget()
+        __saw_rt_write_error((&var BIG) as UnsafePointer<Int8>, n)
+        said("error", n)
+    }
+    var parts: [UInt; 6] = [((&var BIG) as UnsafePointer<UInt8>) as UInt, 4000,
+                            ((&var BIG) as UnsafePointer<UInt8>) as UInt, 0,
+                            ((&var BIG) as UnsafePointer<UInt8>) as UInt, 96]
+    forget()
+    let _ = __saw_rt_write_line((&var parts) as UnsafePointer<Int8>, 3)
+    said("three parts", 4096)
+    // A refused error write is dropped, and the rest of it is not asked.
+    forget()
+    REFUSE.store(1)
+    __saw_rt_write_error((&var BIG) as UnsafePointer<Int8>, 9000)
+    REFUSE.store(0)
+    said("refused error", 9000)
+}
+
+func main() unsafe -> Result<Void, SosStatus> {
+    print("SOS rtinstall: before the install, the console's line")
+    try install(wait: wait, write: writer) catch {
+        print("SOS rtinstall: the install was refused")
+        return
+    }
+    let one = REQUESTS.load()
+    print("SOS rtinstall: hello")
+    let (stream, len) = logged(one)
+    print("SOS rtinstall: a line was {} request, stream {}, {} bytes, bound {}",
+          REQUESTS.load() - one, stream, len, REQUEST_MAX)
+
+    let before = REQUESTS.load()
+    let status = write_big()
+    let (s0, l0) = logged(before)
+    let (s1, l1) = logged(before + 1)
+    print("SOS rtinstall: a long line: status {}, {} requests of {} and {} bytes",
+          status, REQUESTS.load() - before, l0, l1)
+    print("SOS rtinstall: its streams: {} and {}", s0, s1)
+
+    var short: [UInt8; 2] = [0x79u8, 0x0Au8]
+    let raw = REQUESTS.load()
+    let _ = __saw_rt_write((&var short) as UnsafePointer<Int8>, 2)
+    __saw_rt_write_error((&var short) as UnsafePointer<Int8>, 2)
+    let (rs0, rl0) = logged(raw)
+    let (rs1, rl1) = logged(raw + 1)
+    print("SOS rtinstall: bytes: stream {} len {}; error: stream {} len {}",
+          rs0, rl0, rs1, rl1)
+
+    let again = install(wait: wait, write: writer)
+    match again {
+        case Ok(_) -> print("SOS rtinstall: a second install was taken"),
+        case Err(_) -> print("SOS rtinstall: a second install is refused"),
+    }
+
+    edges()
+
+    // The first poll of a thread's record answers at once, as the thread has
+    // not seen the generation; a second one waits.
+    let _ = poll_for(0)
+
+    // The poll with a timeout calls the wait with an instant.
+    let waits = WAITS.load()
+    let timed = poll_for(5)
+    print("SOS rtinstall: poll with a timeout: count {}, wait called {}, instant {}",
+          timed, WAITS.load() - waits, FINITE.load() != 0)
+
+    // No timeout, and the wait wakes the reactor itself before it parks.
+    MODE.store(1)
+    let kept = poll_for(-1)
+    print("SOS rtinstall: poll with no timeout, a wake after the look: count {}",
+          kept)
+
+    // The same, with a park of the wait's own that takes the kept wake.
+    MODE.store(2)
+    let moved = poll_for(-1)
+    print("SOS rtinstall: the wait's own park took the wake: count {}, moved {}",
+          moved, MOVED_SEEN.load() != 0)
+
+    // A wait that answers `Ok`, a delivery of its own, is an event.
+    MODE.store(3)
+    let delivered = poll_for(-1)
+    print("SOS rtinstall: a wait that answers Ok: count {}", delivered)
+    MODE.store(0)
+
+    // Another thread's line while the writer is in a request.
+    let thread = try sosmain.context().process().thread_create(
+        run: other, arg: 0, stack_top: top())
+    try thread.start()
+    HOLD.store(1)
+    let held = REQUESTS.load()
+    print("SOS rtinstall: this thread's line")
+    let code = try thread.join()
+    print("SOS rtinstall: the two lines were {} requests, the writer's own print none",
+          REQUESTS.load() - held)
+    print("SOS rtinstall: the other thread exited with {}", code)
+    return
+}

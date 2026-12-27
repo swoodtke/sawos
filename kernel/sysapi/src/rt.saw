@@ -142,6 +142,10 @@ static CUT_MARK_BYTES: UInt = 3
 /// last bytes become `...`, so the line shows the cut, where the kernel's own
 /// cut would end it silently.
 ///
+/// With a writer installed (`sos.install`), the first panic of the process offers
+/// the text to it once, under the output lock and nothing else, before the
+/// kernel's op (`text_after_writer`).
+///
 /// `code` is not read: the reason in the status word and the kernel's line say
 /// it all, and the text says which end it was. No handle is read but the
 /// adopted console's, so a process started with none, or on a word that is not
@@ -152,13 +156,22 @@ static CUT_MARK_BYTES: UInt = 3
 @export("sos_rt_abort")
 func rt_abort(ptr: UnsafePointer<Int8>, len: UInt,
               code: UInt32) unsafe -> Never {
-    // A driver that is gone has nothing left to write, so its answer is not
-    // read.
-    let _ = console_sync()
+    // A thread whose panic comes while another thread's is under way (only
+    // with a writer installed) makes no wait for the lock that one holds, the
+    // console's sync included, and goes to the kernel's op alone.
+    let foreign = panic_is_foreign()
+    if not foreign {
+        // A driver that is gone has nothing left to write, so its answer is
+        // not read.
+        let _ = console_sync()
+    }
+    // The text the kernel's line gets: all of it, or none of it when the
+    // installed writer took it.
+    let kept = if foreign { len } else { text_after_writer(ptr, len) }
     var buf: [UInt; PANIC_COPY_WORDS] = [0; PANIC_COPY_WORDS]
     let dst = ((&var buf) as UnsafePointer<UInt>) as UInt
     let bound = UInt.from(truncating: PANIC_TEXT_BYTES)
-    var n = len
+    var n = kept
     if n > bound {
         n = bound
     }
@@ -169,7 +182,7 @@ func rt_abort(ptr: UnsafePointer<Int8>, len: UInt,
         UnsafeMemory<UInt8, Normal>(dst &+ i).write(byte)
         i = i &+ 1
     }
-    if len > bound {
+    if kept > bound {
         var at = n &- CUT_MARK_BYTES
         while at != n {
             UnsafeMemory<UInt8, Normal>(dst &+ at).write(CUT_MARK)
@@ -415,6 +428,35 @@ func run_thread(at: UInt) unsafe sync -> Never {
 }
 
 // -----------------------------------------------------------------------------
+// The installed panic writer
+// -----------------------------------------------------------------------------
+//
+// `sos.install` keeps the program's writer and offers a panic's text to it
+// through this word, which holds the address of its function and is 0 for a
+// program that installs nothing, so the panic's end costs it one load.
+
+/// The installed function's address, or 0.
+static ABORT_HOOK: Atomic<Int>
+
+/// Install the function at `address`, once: answers whether this call did.
+public(package) func set_abort_hook(address: Int) -> Bool {
+    ABORT_HOOK.compare_exchange(0, address).is_ok()
+}
+
+/// The length of the text the kernel's op still needs for the `len` bytes at
+/// `ptr`: what the installed function answers, or `len` while none is
+/// installed.
+func text_after_writer(ptr: UnsafePointer<Int8>, len: UInt) unsafe -> UInt {
+    let address = ABORT_HOOK.load()
+    if address == 0 {
+        return len
+    }
+    let hook = FuncPointer<(UInt, UInt) sync -> UInt>.from_raw(
+        UInt.from(truncating: address) as UnsafePointer<UInt8>)
+    hook(ptr as UInt, len)
+}
+
+// -----------------------------------------------------------------------------
 // The console
 // -----------------------------------------------------------------------------
 //
@@ -443,7 +485,8 @@ import sos.floor.{sos_pipe_inlet_post, sos_pipe_inlet_call, sos_handle_release}
 import sosabi.{PIPE_BODY_BYTES, PIPE_MSG_HANDLES, PIPE_MSG_AREAS, PipeSendRecord,
                PipeMsgRecord, PipeMsgMeta, PipeInletHandle,
                pipe_send_record_bytes}
-import sosrt.{LINE_CHUNK, OUTPUT_WAITERS_BIT, rt_output_lock, rt_output_unlock}
+import sosrt.{LINE_CHUNK, OUTPUT_WAITERS_BIT, rt_output_lock, rt_output_unlock,
+              panic_is_foreign}
 
 // The output lock is written below `sosabi`, so it states the waiters bit
 // itself; the two must be the one bit the kernel sets.

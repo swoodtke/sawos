@@ -4858,6 +4858,25 @@ keeps (§7). A thread context is built in Saw (`frame_init`, and a
 `resume_frame` that branches into the trap entry's own restore path), so no
 register-clearing prologue is needed in assembly.
 
+**An installed writer.** A program may install a writer (`sos.install`, once,
+before its second thread): each line of `print` is then one request of up to
+4096 bytes (`REQUEST_MAX`, the newline included) and a longer one a row of such
+requests, all under the output lock and nothing else; the error stream and the
+runtime's pieces are requests of their own stream, cut by the same bound. The
+writer answers 0, or any other number to refuse, and a refused request is
+written nowhere else and nothing after it in its line: the seam then panics,
+once the lock is given back, but for an error write, which is dropped. A request
+the thread inside the writer makes goes to the console as if none were
+installed. The process's first panic offers its text once to the writer, whole,
+on a stream of its own (`STREAM_PANIC`), after the console's sync and with only
+the output lock held. The writer may end the process itself there, with an exit
+of its own, and not return; if it answers 0 the panic op follows with no text,
+and if not, with all of it. A panic inside the writer, a later panic of the same
+thread and a panic of another thread while the first is under way never call the
+writer, and the last one makes the panic op without waiting for the lock the
+first holds. A second install answers `AlreadyInstalled` and changes nothing. A
+program that installs none pays for one load in each writer.
+
 **The panic path is check-free by construction.** The console writer the runtime
 seams call is Saw, and it is check-free by construction rather than by
 inspection: raw pointer reads, wrapping arithmetic, no indexing, no allocation.
@@ -6616,6 +6635,22 @@ since the wrappers drive (below).
 
   It makes two traps, the clock read and the park, and none for a zero
   timeout.
+
+  **An installed wait** (`sos.install`) replaces step 5. The poll calls it,
+  on its own thread, as `wait(deadline, seen)`, with the wait word already
+  written (step 4's instant, or `NEVER_NS`), `parked` set, no section and no
+  lock held, and takes its status for the park's: `TimedOut` alone is a count
+  of 0, any other status is a count of 1, and step 6 and the generation's
+  check are the same. Threads may be in it at once, each in its own poll, and
+  it may return early, since a poll that finds nothing costs its caller one
+  more look. It must end by `deadline`, and a wake of the reactor that came
+  after the poll's look ends it too: the wake finds `parked` set, and a wake
+  that finds its thread not yet parked leaves the latch (§7), which the wait's
+  own wakeable park answers at once. A wait that makes a wakeable park of its
+  own first has used that latch up, and asks `reactor_moved(seen)`, whether
+  the generation is no longer `seen`, right before the park it must not
+  make when it is. The wait leaves the wait word as the poll wrote it. A
+  program that installs none pays for one load.
 - **`reactor_wake(r)`** adds one to the generation, then makes
   `THREAD_WAKE_OP` with the ID of every record whose `parked` is set, one
   trap per parked thread. A `Revoked` answer is ignored: that thread is gone.

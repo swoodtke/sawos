@@ -258,8 +258,14 @@ public enum AbortCode: UInt32 {
 @export("__saw_rt_write")
 func rt_write(ptr: UnsafePointer<Int8>, len: UInt) unsafe -> Int {
     rt_output_lock()
-    sos_rt_write(ptr, len)
+    let answer = through_hook(HOOK_WRITE, ptr as UInt, len)
+    if answer == HOOK_NATIVE {
+        sos_rt_write(ptr, len)
+    }
     rt_output_unlock()
+    if answer != HOOK_NATIVE && answer != 0 {
+        refused()
+    }
     0
 }
 
@@ -277,6 +283,14 @@ func rt_write(ptr: UnsafePointer<Int8>, len: UInt) unsafe -> Int {
 @export("__saw_rt_write_line")
 func rt_write_line(parts: UnsafePointer<Int8>, count: UInt) unsafe -> Int {
     rt_output_lock()
+    let hooked = through_hook(HOOK_LINE, parts as UInt, count)
+    if hooked != HOOK_NATIVE {
+        rt_output_unlock()
+        if hooked != 0 {
+            refused()
+        }
+        return 0
+    }
     var line: [UInt8; LINE_CHUNK] = [0; LINE_CHUNK]
     let buf = ((&var line) as UnsafePointer<UInt8>) as UInt
     let word = sizeof<UInt>() as UInt
@@ -305,6 +319,14 @@ func rt_write_line(parts: UnsafePointer<Int8>, count: UInt) unsafe -> Int {
 /// come here, each under the output lock its caller already holds.
 @export("__saw_rt_write_error")
 func rt_write_error(ptr: UnsafePointer<Int8>, len: UInt) unsafe {
+    if OUTPUT_HOOK.load() != 0 {
+        rt_output_lock()
+        let answer = through_hook(HOOK_ERROR, ptr as UInt, len)
+        rt_output_unlock()
+        if answer != HOOK_NATIVE {
+            return
+        }
+    }
     sos_rt_write(ptr, len)
 }
 
@@ -319,14 +341,93 @@ func rt_last_raw_code() -> Int {
 /// The panic sink: claim the output lock, and hand the text to this side's
 /// end. The lock is never given back, so no other thread's line is written
 /// after the panic began; a line another thread is writing is finished first.
+/// The first panic waits for the lock as long as that takes, even while the
+/// holder is inside an installed writer that does not return (a line into a
+/// pipe nobody reads). A panic that comes while another thread's is under
+/// way waits for nothing, once a writer is installed.
 ///
 /// Check-free by construction, like the hooks under it: it does no arithmetic
 /// at all, so there is nothing here that could raise the panic it is in the
 /// middle of reporting.
 @export("__saw_rt_panic")
 func rt_panic(ptr: UnsafePointer<Int8>, len: UInt) unsafe -> Never {
+    if OUTPUT_HOOK.load() != 0 && not claim_panic() {
+        // Another thread's panic is under way and holds the lock, possibly
+        // for good: this one goes to the end without waiting for it.
+        sos_rt_abort(ptr, len, AbortCode.Panic as UInt32)
+    }
     rt_output_lock()
     sos_rt_abort(ptr, len, AbortCode.Panic as UInt32)
+}
+
+// -----------------------------------------------------------------------------
+// The installed output
+// -----------------------------------------------------------------------------
+//
+// A program may install one function that takes over the process's output
+// (`sos.install`): this module's three writers and the panic's end hand it
+// what they would write, under the output lock, and it answers `HOOK_NATIVE`
+// to leave that write to this side's own. The word holds the function's
+// address, and 0 while none is installed, which is all a program that installs
+// nothing pays for: one load in each writer. The first panic claims the word
+// below, so a second thread's panic, which would wait for a lock the first
+// holds, does not.
+
+/// What a hook is asked for: a line of `{ptr, len}` parts, a run of bytes for
+/// standard output, and a run of bytes for standard error.
+public static HOOK_LINE: UInt = 0
+public static HOOK_WRITE: UInt = 1
+public static HOOK_ERROR: UInt = 2
+
+/// What a hook answers but for 0, the write's done: `HOOK_NATIVE` leaves the
+/// write to this side's own writer, and `HOOK_REFUSED` ends the process. A
+/// program's writer has a refusal of any other number than 0, so what installs
+/// it turns each into this one.
+public static HOOK_NATIVE: Int = 1
+public static HOOK_REFUSED: Int = 2
+
+/// The installed function's address, or 0.
+static OUTPUT_HOOK: Atomic<Int>
+
+/// The thread whose panic is under way, or 0.
+static PANIC_BY: Atomic<Int>
+
+/// End the process: the installed function refused a write. The seams answer
+/// 0 always, which is what lets the compiler leave `print`'s check of their
+/// status out of every program, so the refusal is a panic made here, with the
+/// lock given back.
+func refused() unsafe -> Never {
+    panic("sos: the installed writer refused a write")
+}
+
+/// Install the function at `address`, once: answers whether this call did.
+public func set_output_hook(address: Int) -> Bool {
+    OUTPUT_HOOK.compare_exchange(0, address).is_ok()
+}
+
+/// What the installed function answers for `kind`, `a` and `b`, or
+/// `HOOK_NATIVE` while none is installed. The output lock is held.
+func through_hook(kind: UInt, a: UInt, b: UInt) unsafe -> Int {
+    let address = OUTPUT_HOOK.load()
+    if address == 0 {
+        return HOOK_NATIVE
+    }
+    let hook = FuncPointer<(UInt, UInt, UInt) sync -> Int>.from_raw(
+        UInt.from(truncating: address) as UnsafePointer<UInt8>)
+    hook(kind, a, b)
+}
+
+/// Claim the process's panic for the calling thread: whether it is the first
+/// to panic, or panics again while it is in its own panic.
+func claim_panic() unsafe -> Bool {
+    let me = sos_rt_thread_id()
+    PANIC_BY.compare_exchange(0, me).is_ok() || PANIC_BY.load() == me
+}
+
+/// Whether another thread's panic is under way while a hook is installed.
+public func panic_is_foreign() unsafe -> Bool {
+    let by = PANIC_BY.load()
+    by != 0 && by != sos_rt_thread_id()
 }
 
 // -----------------------------------------------------------------------------

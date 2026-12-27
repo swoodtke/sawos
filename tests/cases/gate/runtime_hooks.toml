@@ -1,0 +1,669 @@
+format = 1
+
+[[case]]
+name = "rt_install"
+# A program installs its wait and its output writer (`sos.install`):
+# a line is one request, a long one is cut at the bound, a refusal ends it
+# and is the seam's answer, a second install is refused, the poll calls the
+# installed wait, a wake made after its look is not lost, and another
+# thread's line waits for the request in the writer to end.
+# `tests/rt-install` says how each is made. Nothing here asks how long
+# anything took: the wait that parks with a timeout says only that it ended.
+root-pkg = "tests/rt-install"
+expect-out = [
+  "{banner}",
+  "SOS rtinstall: before the install, the console's line\n",
+  "SOS rtinstall: hello\n",
+  "SOS rtinstall: a line was 1 request, stream 1, 21 bytes, bound 4096\n",
+  "SOS rtinstall: a long line: status 0, 2 requests of 4096 and 905 bytes\n",
+  "SOS rtinstall: its streams: 1 and 1\n",
+  "y\ny\nSOS rtinstall: bytes: stream 1 len 2; error: stream 2 len 2\n",
+  "SOS rtinstall: a second install is refused",
+  "\nSOS edges: line of 0: 1 requests 1 0 0, stream 1, strange 0",
+  "\nSOS edges: bytes of 0: 0 requests 0 0 0, stream 0, strange 0",
+  "\nSOS edges: error of 0: 0 requests 0 0 0, stream 0, strange 0",
+  "\nSOS edges: line of 1: 1 requests 2 0 0, stream 1, strange 0",
+  "\nSOS edges: bytes of 1: 1 requests 1 0 0, stream 1, strange 0",
+  "\nSOS edges: error of 1: 1 requests 1 0 0, stream 2, strange 0",
+  "\nSOS edges: line of 4095: 1 requests 4096 0 0, stream 1, strange 0",
+  "\nSOS edges: bytes of 4095: 1 requests 4095 0 0, stream 1, strange 0",
+  "\nSOS edges: error of 4095: 1 requests 4095 0 0, stream 2, strange 0",
+  "\nSOS edges: line of 4096: 2 requests 4096 1 0, stream 1, strange 0",
+  "\nSOS edges: bytes of 4096: 1 requests 4096 0 0, stream 1, strange 0",
+  "\nSOS edges: error of 4096: 1 requests 4096 0 0, stream 2, strange 0",
+  "\nSOS edges: line of 4097: 2 requests 4096 2 0, stream 1, strange 0",
+  "\nSOS edges: bytes of 4097: 2 requests 4096 1 0, stream 1, strange 0",
+  "\nSOS edges: error of 4097: 2 requests 4096 1 0, stream 2, strange 0",
+  "\nSOS edges: line of 8192: 3 requests 4096 4096 1, stream 1, strange 0",
+  "\nSOS edges: bytes of 8192: 2 requests 4096 4096 0, stream 1, strange 0",
+  "\nSOS edges: error of 8192: 2 requests 4096 4096 0, stream 2, strange 0",
+  "\nSOS edges: line of 9000: 3 requests 4096 4096 809, stream 1, strange 0",
+  "\nSOS edges: bytes of 9000: 3 requests 4096 4096 808, stream 1, strange 0",
+  "\nSOS edges: error of 9000: 3 requests 4096 4096 808, stream 2, strange 0",
+  "\nSOS edges: three parts of 4096: 2 requests 4096 1 0, stream 1, strange 0",
+  "\nSOS edges: refused error of 9000: 1 requests 4096 0 0, stream 2, strange 0",
+  "SOS rtinstall: poll with a timeout: count 0, wait called 1, instant true\n",
+  "SOS rtinstall: poll with no timeout, a wake after the look: count 1\n",
+  "SOS rtinstall: the wait's own park took the wake: count 1, moved true\n",
+  "SOS rtinstall: a wait that answers Ok: count 1\n",
+  "SOS rtinstall: this thread's line\n",
+  "SOS rtinstall: the writer is done with the line\n",
+  "SOS rtinstall: the other thread's line\n",
+  "SOS rtinstall: the two lines were 2 requests, the writer's own print none\n",
+  "SOS rtinstall: the other thread exited with 0\n",
+]
+
+[[case]]
+name = "rt_install_mutant_wait_unused"
+# The poll makes its bare park and never calls the installed wait.
+like = "rt_install"
+red-by = ["SOS rtinstall: poll with a timeout: count 0, wait called 1, instant true"]
+
+[[case.mutate]]
+package = "kernel/sysapi"
+file = "src/exec.saw"
+old = '''
+    let hook = WAIT_HOOK.load()
+'''
+new = '''
+    let hook = 0
+'''
+
+[[case]]
+name = "rt_install_mutant_wake_lost"
+# The poll does not mark its thread parked before it looks again, so a wake
+# that comes between the look and the wait moves the generation and wakes
+# nobody.
+like = "rt_install"
+red-by = ["SOS rtinstall: poll with no timeout, a wake after the look: count 1"]
+
+[[case.mutate]]
+package = "kernel/sysapi"
+file = "src/exec.saw"
+old = '''
+    rec[R_PARKED].store(1)
+    let moved = REACTOR.load()
+'''
+new = '''
+    let moved = REACTOR.load()
+'''
+
+[[case]]
+name = "rt_install_mutant_moved"
+# `reactor_moved` never says a wake came, so a wait that took the kept wake
+# with a park of its own parks again.
+like = "rt_install"
+red-by = ["SOS rtinstall: the wait's own park took the wake: count 1, moved true"]
+
+[[case.mutate]]
+package = "kernel/sysapi"
+file = "src/exec.saw"
+old = '''
+public func reactor_moved(seen: Int) -> Bool {
+    REACTOR.load() != seen
+}
+'''
+new = '''
+public func reactor_moved(seen: Int) -> Bool {
+    false
+}
+'''
+
+[[case]]
+name = "rt_install_mutant_unlocked"
+# A line reaches the writer before it takes the output lock, so another
+# thread's line runs inside the writer's request.
+like = "rt_install"
+red-by = ["SOS rtinstall: the other thread's line"]
+
+[[case.mutate]]
+package = "rt/common"
+file = "src/lib.saw"
+old = '''
+    rt_output_lock()
+    let hooked = through_hook(HOOK_LINE, parts as UInt, count)
+    if hooked != HOOK_NATIVE {
+        rt_output_unlock()
+        if hooked != 0 {
+            refused()
+        }
+        return 0
+    }
+'''
+new = '''
+    let hooked = through_hook(HOOK_LINE, parts as UInt, count)
+    if hooked != HOOK_NATIVE {
+        return 0
+    }
+    rt_output_lock()
+'''
+
+[[case]]
+name = "rt_install_mutant_second_install"
+# A second install replaces the writer and answers Ok.
+like = "rt_install"
+red-by = ["SOS rtinstall: a second install is refused"]
+
+[[case.mutate]]
+package = "kernel/sysapi"
+file = "src/install.saw"
+old = '''
+    if WRITER.compare_exchange(0, writer).is_err() {
+        return InstallError.AlreadyInstalled
+    }
+'''
+new = '''
+    WRITER.store(writer)
+'''
+
+[[case]]
+name = "rt_panic_taken"
+# The first panic offers its text to the writer once, with only the output
+# lock held, and the writer takes it: the kernel's line has no text.
+# `tests/child-rt-panic` says how, and what `taken` is.
+root-pkg = "tests/lock-launch"
+children = ["tests/child-rt-panic"]
+inputs = { ritrial = "tests/child-rt-panic/trials/taken.saw" }
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS rtpanic: installed, trial 1\n",
+  "SOS rtpanic: writer call 1: the text ends in boom: true\n",
+  "SOS: process fault: the program panicked process={one} text=\nSOS: process teardown handles=",
+  "SOS heaplaunch: lock ended status=131086\n",
+]
+
+[[case]]
+name = "rt_panic_refused"
+# The writer refuses the panic's text: the kernel's op follows with all of it.
+# `tests/child-rt-panic` says how, and what `refused` is.
+root-pkg = "tests/lock-launch"
+children = ["tests/child-rt-panic"]
+inputs = { ritrial = "tests/child-rt-panic/trials/refused.saw" }
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS rtpanic: installed, trial 2\n",
+  "SOS rtpanic: writer call 1: the text ends in boom: true\n",
+  "SOS: process fault: the program panicked process={one} text=panic at main.saw:",
+  ": SOS rtpanic: boom\nSOS: process teardown handles=",
+  "SOS heaplaunch: lock ended status=131086\n",
+]
+
+[[case]]
+name = "rt_panic_inside"
+# The writer panics: that panic goes to the kernel's op and the writer is not
+# called again.
+# `tests/child-rt-panic` says how, and what `inside` is.
+root-pkg = "tests/lock-launch"
+children = ["tests/child-rt-panic"]
+inputs = { ritrial = "tests/child-rt-panic/trials/inside.saw" }
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS rtpanic: installed, trial 3\n",
+  "SOS rtpanic: writer call 1: the text ends in boom: true\n",
+  "SOS: process fault: the program panicked process={one} text=panic at main.saw:",
+  ": SOS rtpanic: ouch\nSOS: process teardown handles=",
+  "SOS heaplaunch: lock ended status=131086\n",
+]
+
+[[case]]
+name = "rt_panic_second_thread"
+# A second thread panics while the first is in the writer for good: it goes to
+# the kernel's op without waiting for the output lock and without calling the
+# writer.
+# `tests/child-rt-panic` says how, and what `second` is.
+root-pkg = "tests/lock-launch"
+children = ["tests/child-rt-panic"]
+inputs = { ritrial = "tests/child-rt-panic/trials/second.saw" }
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS rtpanic: installed, trial 4\n",
+  "SOS rtpanic: writer call 1: the text ends in boom: true\n",
+  "SOS: process fault: the program panicked process={one} text=panic at main.saw:",
+  ": SOS rtpanic: second\nSOS: process teardown handles=",
+  "SOS heaplaunch: lock ended status=131086\n",
+]
+
+[[case]]
+name = "rt_panic_line"
+# The writer refuses a line of more than a request's bound: the line seam
+# makes no second request and ends the process with a panic, whose text goes
+# to the writer in its turn and is taken.
+# `tests/child-rt-panic` says how.
+root-pkg = "tests/lock-launch"
+children = ["tests/child-rt-panic"]
+inputs = { ritrial = "tests/child-rt-panic/trials/line.saw" }
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS rtpanic: installed, trial 5\n",
+  "SOS rtpanic: a request of 4096 bytes, refused\nSOS rtpanic: writer call 1: the text ends in boom: false\n",
+  "SOS: process fault: the program panicked process={one} text=\nSOS: process teardown handles=",
+  "SOS heaplaunch: lock ended status=131086\n",
+]
+
+[[case]]
+name = "rt_panic_mutant_refusal_dropped"
+# The line seam goes on as if the writer had taken the line.
+like = "rt_panic_line"
+red-by = ["SOS rtpanic: writer call 1: the text ends in boom: false"]
+
+[[case.mutate]]
+package = "rt/common"
+file = "src/lib.saw"
+old = '''
+        if hooked != 0 {
+            refused()
+        }
+        return 0
+'''
+new = '''
+        return 0
+'''
+
+[[case]]
+name = "rt_panic_mutant_refusal_native"
+# The writer's own number is handed on: a refusal of 1 is the runtime's word
+# for a write it is to make itself, so the refused line goes to the console and
+# the program runs on.
+like = "rt_panic_line"
+red-by = ["SOS rtpanic: writer call 1: the text ends in boom: false"]
+
+[[case.mutate]]
+package = "kernel/sysapi"
+file = "src/install.saw"
+old = "    if answer == 0 { 0 } else { HOOK_REFUSED }\n"
+new = "    answer\n"
+
+[[case]]
+name = "rt_panic_mutant_line_continues"
+# A long line goes on with its next request after the writer refused the
+# first.
+like = "rt_panic_line"
+red-by = ["SOS rtpanic: writer call 1: the text ends in boom: false"]
+
+[[case.mutate]]
+package = "kernel/sysapi"
+file = "src/install.saw"
+old = '''
+                let answer = call_writer(STREAM_OUT, buf, fill)
+                if answer != 0 {
+                    return answer
+                }
+                fill = 0
+'''
+new = '''
+                let _ = call_writer(STREAM_OUT, buf, fill)
+                fill = 0
+'''
+
+[[case]]
+name = "rt_panic_ends"
+# The writer ends the process from inside the panic's request, with an exit
+# code of its own that the parent sees, and does not return: the kernel's op
+# is not made.
+# `tests/child-rt-panic` says how.
+root-pkg = "tests/lock-launch"
+children = ["tests/child-rt-panic"]
+inputs = { ritrial = "tests/child-rt-panic/trials/ends.saw" }
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS rtpanic: installed, trial 6\n",
+  "SOS rtpanic: writer call 1: the text ends in boom: true\n",
+  "SOS: process exit: code={seven} process={one}",
+  "SOS heaplaunch: lock ended status=65543\n",
+]
+
+[[case]]
+name = "rt_panic_mutant_ends"
+# The panic's text goes to the writer on the error stream, so the writer
+# that ends the process on the panic's own stream is not asked, and the
+# kernel's op ends the process as a panic.
+like = "rt_panic_ends"
+red-by = ["SOS rtpanic: writer call 1: the text ends in boom: true"]
+
+[[case.mutate]]
+package = "kernel/sysapi"
+file = "src/install.saw"
+old = '''
+    let answer = call_writer(STREAM_PANIC, ptr, len)
+'''
+new = '''
+    let answer = call_writer(STREAM_ERR, ptr, len)
+'''
+
+[[case]]
+name = "rt_panic_mutant_nothing_follows"
+# A refused text is not followed by the kernel's op with the text.
+like = "rt_panic_refused"
+red-by = ["missing expected output"]
+
+[[case.mutate]]
+package = "kernel/sysapi"
+file = "src/install.saw"
+old = '''
+    if answer == 0 {
+        return 0
+    }
+    len
+}
+'''
+new = '''
+    0
+}
+'''
+
+[[case]]
+name = "rt_panic_mutant_again"
+# The writer is called again by the panic inside it.
+like = "rt_panic_inside"
+red-by = ["missing expected output"]
+
+[[case.mutate]]
+package = "kernel/sysapi"
+file = "src/install.saw"
+old = '''
+    if WRITER_IN.load() == me || PANIC_OFFERED.compare_exchange(0, 1).is_err() {
+        return len
+    }
+'''
+new = '''
+    if false {
+        return len
+    }
+'''
+
+[[case]]
+name = "rt_panic_mutant_foreign_waits"
+# The second thread's panic waits for the output lock the first holds.
+like = "rt_panic_second_thread"
+red-by = ["SOS rtpanic: writer call 1: the text ends in boom: true"]
+timeout-s = 10
+timeout-red = "the second panic waits for the output lock, which the first thread holds while its writer waits for good, so nothing ends the process but the harness's timeout"
+[[case.mutate]]
+package = "rt/common"
+file = "src/lib.saw"
+old = '''
+    if OUTPUT_HOOK.load() != 0 && not claim_panic() {
+'''
+new = '''
+    if false {
+'''
+
+[[case]]
+name = "rt_panic_inline"
+# A panic inside a line's request goes to the kernel's op with its text and
+# does not call the writer with the panic's request, though no panic's request
+# has been made yet. `tests/child-rt-panic` says how.
+root-pkg = "tests/lock-launch"
+children = ["tests/child-rt-panic"]
+inputs = { ritrial = "tests/child-rt-panic/trials/inline.saw" }
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS rtpanic: installed, trial 7\nSOS: process fault: the program panicked process={one} text=panic at main.saw:",
+  ": SOS rtpanic: in a line\nSOS: process teardown handles=",
+  "SOS heaplaunch: lock ended status=131086\n",
+]
+
+[[case]]
+name = "rt_panic_mutant_inline"
+# The panic inside a line's request is offered to the writer, which is inside it.
+like = "rt_panic_inline"
+red-by = ["SOS rtpanic: installed, trial 7"]
+
+[[case.mutate]]
+package = "kernel/sysapi"
+file = "src/install.saw"
+old = '''
+    if WRITER_IN.load() == me || PANIC_OFFERED.compare_exchange(0, 1).is_err() {
+'''
+new = '''
+    if PANIC_OFFERED.compare_exchange(0, 1).is_err() {
+'''
+
+[[case]]
+name = "rt_panic_mutant_foreign_syncs"
+# The second thread's panic waits for the console's sync, which takes the lock the first holds.
+like = "rt_panic_second_thread"
+timeout-s = 10
+timeout-red = "the second panic takes the output lock in the console's sync while the first thread holds it in its writer for good, so only the harness's timeout ends the process"
+red-by = ["SOS rtpanic: writer call 1: the text ends in boom: true"]
+
+[[case.mutate]]
+package = "rt/common"
+file = "src/lib.saw"
+old = '''
+    by != 0 && by != sos_rt_thread_id()
+'''
+new = '''
+    false
+'''
+
+[[case]]
+name = "rt_install_mutant_recursion"
+# A request made inside the writer reaches the writer again, and counts.
+like = "rt_install"
+red-by = ["SOS rtinstall: the two lines were 2 requests"]
+
+[[case.mutate]]
+package = "kernel/sysapi"
+file = "src/install.saw"
+old = '''
+    if WRITER_IN.load() == me {
+        return HOOK_NATIVE
+    }
+'''
+new = '''
+    if false {
+        return HOOK_NATIVE
+    }
+'''
+
+[[case]]
+name = "rt_install_mutant_stream"
+# A run of bytes reaches the writer on the error stream.
+like = "rt_install"
+red-by = ["SOS rtinstall: bytes: stream 1 len 2; error: stream 2 len 2"]
+
+[[case.mutate]]
+package = "kernel/sysapi"
+file = "src/install.saw"
+old = '''
+        put_bytes(STREAM_OUT, at, count)
+'''
+new = '''
+        put_bytes(STREAM_ERR, at, count)
+'''
+
+[[case]]
+name = "rt_install_mutant_newline"
+# A line's newline is not part of its request.
+like = "rt_install"
+red-by = ["SOS rtinstall: hello"]
+
+[[case.mutate]]
+package = "kernel/sysapi"
+file = "src/install.saw"
+old = '''
+    call_writer(STREAM_OUT, buf, fill &+ 1)
+'''
+new = '''
+    call_writer(STREAM_OUT, buf, fill)
+'''
+
+[[case]]
+name = "rt_install_mutant_instant"
+# The poll gives the installed wait no instant.
+like = "rt_install"
+red-by = ["SOS rtinstall: poll with a timeout: count 0, wait called 1, instant true"]
+
+[[case.mutate]]
+package = "kernel/sysapi"
+file = "src/exec.saw"
+old = '''
+        hooked_wait(hook, deadline, seen)
+'''
+new = '''
+        hooked_wait(hook, NEVER_NS, seen)
+'''
+
+[[case]]
+name = "rt_install_mutant_status"
+# The poll takes only a wake for an event, not any status but a timeout.
+like = "rt_install"
+red-by = ["SOS rtinstall: a wait that answers Ok: count 1"]
+
+[[case.mutate]]
+package = "kernel/sysapi"
+file = "src/exec.saw"
+old = '''
+    let woken = answer != (SosStatus.TimedOut as UInt) || after != seen
+'''
+new = '''
+    let woken = answer == (SosStatus.Woken as UInt) || after != seen
+'''
+
+[[case]]
+name = "rt_install_mutant_error_stream"
+# The error write does not reach the writer.
+like = "rt_install"
+red-by = ["SOS rtinstall: bytes: stream 1 len 2; error: stream 2 len 2"]
+
+[[case.mutate]]
+package = "rt/common"
+file = "src/lib.saw"
+old = '''
+    if OUTPUT_HOOK.load() != 0 {
+        rt_output_lock()
+        let answer = through_hook(HOOK_ERROR'''
+new = '''
+    if false {
+        rt_output_lock()
+        let answer = through_hook(HOOK_ERROR'''
+
+[[case]]
+name = "rt_panic_bytes"
+# The writer refuses a run of bytes of more than a request's bound: the bytes
+# seam makes no second request and ends the process with a panic, as the line
+# seam does. `tests/child-rt-panic` says how.
+root-pkg = "tests/lock-launch"
+children = ["tests/child-rt-panic"]
+inputs = { ritrial = "tests/child-rt-panic/trials/bytes.saw" }
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS rtpanic: installed, trial 8\n",
+  "SOS rtpanic: a request of 4096 bytes, refused\nSOS rtpanic: writer call 1: the text ends in boom: false\n",
+  "SOS: process fault: the program panicked process={one} text=\nSOS: process teardown handles=",
+  "SOS heaplaunch: lock ended status=131086\n",
+]
+
+[[case]]
+name = "rt_panic_mutant_bytes_unrefused"
+# A refused run of bytes goes on as if it had been written.
+like = "rt_panic_bytes"
+red-by = ["SOS rtpanic: a request of 4096 bytes, refused"]
+
+[[case.mutate]]
+package = "rt/common"
+file = "src/lib.saw"
+old = '''
+    if answer != HOOK_NATIVE && answer != 0 {
+        refused()
+    }
+    0
+}
+'''
+new = '''
+    0
+}
+'''
+
+[[case]]
+name = "rt_install_mutant_uncut"
+# A run of bytes reaches the writer in one request, however long.
+like = "rt_install"
+red-by = ["SOS edges: bytes of 4097"]
+
+[[case.mutate]]
+package = "kernel/sysapi"
+file = "src/install.saw"
+old = '''
+        let n = if left < most { left } else { most }
+        let answer = call_writer(stream, addr, n)
+'''
+new = '''
+        let n = left
+        let answer = call_writer(stream, addr, n)
+'''
+
+[[case]]
+name = "rt_install_mutant_goes_on"
+# A run of bytes goes on with its next request after the writer refused one.
+like = "rt_install"
+red-by = ["SOS edges: refused error of 9000"]
+
+[[case.mutate]]
+package = "kernel/sysapi"
+file = "src/install.saw"
+old = '''
+        if answer != 0 {
+            return answer
+        }
+        addr = addr &+ n
+'''
+new = '''
+        addr = addr &+ n
+'''
+
+[[case]]
+name = "rt_install_mutant_no_flush"
+# A line of exactly a request's bound puts its newline past the buffer.
+like = "rt_install"
+red-by = ["SOS edges: line of 4096"]
+
+[[case.mutate]]
+package = "kernel/sysapi"
+file = "src/install.saw"
+old = '''
+    if fill == most {
+        let answer = call_writer(STREAM_OUT, buf, fill)
+        if answer != 0 {
+            return answer
+        }
+        fill = 0
+    }
+    UnsafeMemory<UInt8, Normal>(buf &+ fill).write(LINE_NEWLINE)
+'''
+new = '''
+    UnsafeMemory<UInt8, Normal>(buf &+ fill).write(LINE_NEWLINE)
+'''
+
+[[case]]
+name = "rt_install_mutant_error_refused_written"
+# A refused error write goes to the console.
+like = "rt_install"
+red-by = ["SOS edges: refused error of 9000"]
+
+[[case.mutate]]
+package = "rt/common"
+file = "src/lib.saw"
+old = '''
+        if answer != HOOK_NATIVE {
+            return
+        }
+    }
+    sos_rt_write(ptr, len)
+'''
+new = '''
+        if answer == 0 {
+            return
+        }
+    }
+    sos_rt_write(ptr, len)
+'''

@@ -1,0 +1,213 @@
+//! The wait and the writer a program installs.
+//!
+//! A program that is not written for this system, and keeps its own idea of
+//! where its output goes and what its tasks wait on, installs two functions
+//! once (`install`): the wait the reactor's poll makes in place of its bare
+//! park (`sos.exec`'s `rt_reactor_poll`), and a writer. A program that installs
+//! nothing links neither and pays for one load in each of the runtime's writers
+//! and in its poll.
+//!
+//! The writer is `(stream, ptr, len) -> status`. It is called under the output
+//! lock, so no other thread's output runs inside it or reaches it before it
+//! returns, and with nothing else held: it may wait, and it may call anything
+//! but a function that takes the lock of what it writes through another way.
+//! The `len` bytes at `ptr` are one request:
+//!
+//!   - for `STREAM_OUT`, a line of `print`, its newline last, whole when it is
+//!     `REQUEST_MAX` bytes or fewer; a longer line comes in requests of
+//!     `REQUEST_MAX` bytes and a last of the rest, in a row, with no other
+//!     thread's output between them; or a run of bytes the runtime writes in
+//!     pieces (a task dump), cut by the same bound;
+//!   - for `STREAM_ERR`, the bytes of an error write, cut the same way;
+//!   - for `STREAM_PANIC`, a panic's text whole, in the one request, whatever
+//!     its length, with no line break added.
+//!
+//! It answers 0 for taken, and any other status for refused. A refused request
+//! is not written anywhere else, and nothing after it in its line is: the
+//! seam panics, after the output lock is given back, since the seams answer 0
+//! always (the compiler then needs no check of `print`'s status in any
+//! program), and that panic's text is offered to the writer in its turn. A
+//! refused error write is dropped, as there is nowhere left to say so. A
+//! refused panic text goes to the kernel's op in full.
+//!
+//! What it writes through, and anything it calls, may print or panic: a
+//! request made by the thread that is inside the writer goes to the console
+//! as if none were installed, so a writer cannot call itself. A panic from
+//! inside it ends in the kernel's op alone.
+//!
+//! The first panic of a process calls the writer once, with `STREAM_PANIC`,
+//! with the output lock held and nothing else, after the console's sync. A
+//! writer is to take a panic's text in a bounded time, since the process ends
+//! behind it, and it may end the process itself from inside that call and not
+//! return, with an exit of its own that the parent sees. If it returns 0 the
+//! kernel's op follows with no text, as the text is out already; any other
+//! answer is a refusal, and the op follows with the text. A panic inside the
+//! writer, a panic after the first one's call began and a panic of another
+//! thread while the first is under way never call it, and the last never waits
+//! for the lock the first holds.
+//!
+//! The thread that makes a line's request needs its stack to hold
+//! `REQUEST_MAX` bytes and the writer's own frame.
+//!
+//! This is a module of its own, which a program that installs imports and no
+//! other does, so none of it is in a native image: the runtime keeps one word
+//! each for the installed wait (`sos.exec`), the installed output (`sosrt`)
+//! and the panic's end (`sos.rt`), and this module sets them.
+
+import sosrt.{set_output_hook, HOOK_LINE, HOOK_WRITE, HOOK_NATIVE, HOOK_REFUSED}
+import sos.exec.{set_wait_hook, own_thread_id}
+import sos.rt.{set_abort_hook}
+
+/// The streams a writer is called with.
+public static STREAM_OUT: UInt = 1
+public static STREAM_ERR: UInt = 2
+public static STREAM_PANIC: UInt = 3
+
+/// The most bytes of one request a writer is called with, but for a panic's
+/// text.
+public static REQUEST_MAX: Int = 4096
+
+/// Why `install` did not.
+public enum InstallError {
+    /// A wait and a writer are installed already; the first stay.
+    case AlreadyInstalled,
+}
+
+/// The writer's address, or 0.
+static WRITER: Atomic<Int>
+
+/// The thread that is inside the writer, or 0: the writer is called with the
+/// output lock held, so there is at most one.
+static WRITER_IN: Atomic<Int>
+
+/// Nonzero once a panic has called the writer.
+static PANIC_OFFERED: Atomic<Int>
+
+/// Install the reactor's wait and the output writer, once. Call it before the
+/// process has a second thread: the two take effect one after the other, and
+/// a thread that makes output or polls meanwhile may meet one and not the
+/// other. A second call changes nothing and answers `AlreadyInstalled`.
+///
+/// `wait` is called by the poll as `exec.saw` states at `rt_reactor_poll`,
+/// with the instant it must end by (`UInt64.max` for none) and the reactor's
+/// generation the poll saw, which `sos.exec.reactor_moved` compares. `write`
+/// is the writer above.
+public func install(wait: FuncPointer<(UInt64, Int) sync -> UInt>,
+                    write: FuncPointer<(UInt, UInt, UInt) sync -> Int>) -> Result<Void, InstallError> {
+    let writer = Int.from(truncating: write.address())
+    if WRITER.compare_exchange(0, writer).is_err() {
+        return InstallError.AlreadyInstalled
+    }
+    let _ = set_wait_hook(Int.from(truncating: wait.address()))
+    let hook: FuncPointer<(UInt, UInt, UInt) sync -> Int> = output_hook
+    let _ = set_output_hook(Int.from(truncating: hook.address()))
+    let end: FuncPointer<(UInt, UInt) sync -> UInt> = text_after_writer
+    let _ = set_abort_hook(Int.from(truncating: end.address()))
+    return
+}
+
+/// The function `sosrt` calls for each write, under the output lock: the
+/// writer's requests for it, or `HOOK_NATIVE` for one made inside the writer.
+/// The writer refuses with any number, `HOOK_NATIVE`'s too, so its own answer
+/// goes no further than this.
+func output_hook(kind: UInt, at: UInt, count: UInt) unsafe sync -> Int {
+    let me = Int.from(truncating: own_thread_id())
+    if WRITER_IN.load() == me {
+        return HOOK_NATIVE
+    }
+    WRITER_IN.store(me)
+    let answer = if kind == HOOK_LINE {
+        put_line(at, count)
+    } else if kind == HOOK_WRITE {
+        put_bytes(STREAM_OUT, at, count)
+    } else {
+        put_bytes(STREAM_ERR, at, count)
+    }
+    WRITER_IN.store(0)
+    if answer == 0 { 0 } else { HOOK_REFUSED }
+}
+
+/// Call the writer once.
+func call_writer(stream: UInt, at: UInt, len: UInt) unsafe sync -> Int {
+    let write = FuncPointer<(UInt, UInt, UInt) sync -> Int>.from_raw(
+        UInt.from(truncating: WRITER.load()) as UnsafePointer<UInt8>)
+    write(stream, at, len)
+}
+
+/// The writer's requests for `len` bytes at `at`: `REQUEST_MAX` bytes each and
+/// the rest last. The first one refused is the answer, and the rest are not
+/// made.
+func put_bytes(stream: UInt, at: UInt, len: UInt) unsafe sync -> Int {
+    let most = UInt.from(truncating: REQUEST_MAX)
+    var addr = at
+    var left = len
+    while left != 0 {
+        let n = if left < most { left } else { most }
+        let answer = call_writer(stream, addr, n)
+        if answer != 0 {
+            return answer
+        }
+        addr = addr &+ n
+        left = left &- n
+    }
+    0
+}
+
+static LINE_NEWLINE: UInt8 = 0x0Au8
+
+/// The writer's requests for a line of `count` `{ptr, len}` parts at `parts`
+/// and its newline, gathered in `REQUEST_MAX` bytes of this frame.
+func put_line(parts: UInt, count: UInt) unsafe sync -> Int {
+    var line: [UInt8; REQUEST_MAX] = [0; REQUEST_MAX]
+    let buf = ((&var line) as UnsafePointer<UInt8>) as UInt
+    let most = UInt.from(truncating: REQUEST_MAX)
+    let word = sizeof<UInt>() as UInt
+    var fill: UInt = 0
+    var i: UInt = 0
+    while i < count {
+        let rec = parts &+ (i &* 2 &* word)
+        let p = UnsafeMemory<UInt, Normal>(rec).read()
+        let n = UnsafeMemory<UInt, Normal>(rec &+ word).read()
+        var k: UInt = 0
+        while k != n {
+            if fill == most {
+                let answer = call_writer(STREAM_OUT, buf, fill)
+                if answer != 0 {
+                    return answer
+                }
+                fill = 0
+            }
+            UnsafeMemory<UInt8, Normal>(buf &+ fill).write(
+                UnsafeMemory<UInt8, Normal>(p &+ k).read())
+            fill = fill &+ 1
+            k = k &+ 1
+        }
+        i = i &+ 1
+    }
+    if fill == most {
+        let answer = call_writer(STREAM_OUT, buf, fill)
+        if answer != 0 {
+            return answer
+        }
+        fill = 0
+    }
+    UnsafeMemory<UInt8, Normal>(buf &+ fill).write(LINE_NEWLINE)
+    call_writer(STREAM_OUT, buf, fill &+ 1)
+}
+
+/// Offer a panic's text to the writer, if this is the first panic and it is
+/// not inside the writer, and answer the length of the text the kernel's op
+/// still needs: 0 when the writer took it, `len` otherwise.
+func text_after_writer(ptr: UInt, len: UInt) unsafe sync -> UInt {
+    let me = Int.from(truncating: own_thread_id())
+    if WRITER_IN.load() == me || PANIC_OFFERED.compare_exchange(0, 1).is_err() {
+        return len
+    }
+    WRITER_IN.store(me)
+    let answer = call_writer(STREAM_PANIC, ptr, len)
+    WRITER_IN.store(0)
+    if answer == 0 {
+        return 0
+    }
+    len
+}

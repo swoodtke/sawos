@@ -699,11 +699,28 @@ func rt_reactor_destroy(r: Int) {
 ///      `reactor_wake`, which moves the generation and then reads `parked`,
 ///      so at least one sees the other.
 ///   4. It writes its wait word, the deadline or `NEVER_NS`, parks on
-///      nothing, and clears the word and `parked`.
+///      nothing, and clears the word and `parked`. With a wait installed
+///      (`set_wait_hook`) the call to it takes the place of the park.
 ///   5. It marks the generation seen as it then stands, and answers 1 when
-///      the park ended `Woken` or the generation moved since step 1: a wake
-///      whose waker read `parked` after the clear made no trap and left no
-///      latch, and is counted all the same.
+///      the park ended in anything but `TimedOut` or the generation moved
+///      since step 1: a wake whose waker read `parked` after the clear made no
+///      trap and left no latch, and is counted all the same.
+///
+/// The installed wait is `(deadline, seen) -> status`, called on the polling
+/// thread with its wait word already written (`NEVER_NS`, or the instant on
+/// the Monotonic clock the poll ends at), its `parked` set, and nothing held:
+/// it may park, and must not be called in a section. Several threads may be in
+/// it at once, each in its own poll. It must end its wait by that deadline, or
+/// by a wake of the reactor, which the kernel keeps for it if it comes before
+/// the wait's park (spec §7, "The latch": the thread's next wakeable park
+/// answers `Woken` at once), and it must not leave the wait word changed. What
+/// it answers is read by `TimedOut` alone: that the deadline came, and the poll
+/// reports no event; any other status, a wake's, a delivery's or an error's,
+/// reports one, and the poll's caller looks again at all it waits for. It may
+/// return early at any time, for a poll that returns with nothing costs the
+/// caller one more look. It makes no park that reads the latch before its own
+/// wait unless it asks `reactor_moved(seen)` after it, since that park would
+/// eat the wake that came between the poll's look and the wait.
 ///
 /// A wake that lands as the thread leaves its park is latched by the kernel,
 /// so its next wakeable park returns early, which a poll may do.
@@ -742,14 +759,52 @@ func rt_reactor_poll(r: Int, timeout_ms: Int,
                                   millis_in_nanos(ms))
     }
     block[0].wait = deadline
-    let answer = counted_park()
+    let hook = WAIT_HOOK.load()
+    let answer = if hook == 0 {
+        counted_park()
+    } else {
+        hooked_wait(hook, deadline, seen)
+    }
     block[0].wait = 0
     rec[R_PARKED].store(0)
     let after = REACTOR.load()
     rec[R_SEEN].store(after)
-    let woken = answer == (SosStatus.Woken as UInt) || after != seen
+    let woken = answer != (SosStatus.TimedOut as UInt) || after != seen
     count_out[0] = if woken { 1 } else { 0 }
     0
+}
+
+// -----------------------------------------------------------------------------
+// An installed wait
+// -----------------------------------------------------------------------------
+//
+// A program that waits on more than a wake, on a Waiter's deliveries, installs
+// the wait the poll makes (`sos.install`). The poll then calls it where it would
+// make the bare park, at step 4 above, and everything before that step is the
+// poll's own. A program that installs none pays for one load.
+
+/// The installed wait's address, or 0 while none is installed.
+static WAIT_HOOK: Atomic<Int> = Atomic(0)
+
+/// Install the wait at `address`, once: answers whether this call did.
+public(package) func set_wait_hook(address: Int) -> Bool {
+    WAIT_HOOK.compare_exchange(0, address).is_ok()
+}
+
+/// Make the installed wait's call: `deadline` and `seen`, which it takes as its
+/// arguments, are the poll's own.
+func hooked_wait(address: Int, deadline: UInt64, seen: Int) unsafe -> UInt {
+    let wait = FuncPointer<(UInt64, Int) sync -> UInt>.from_raw(
+        UInt.from(truncating: address) as UnsafePointer<UInt8>)
+    wait(deadline, seen)
+}
+
+/// Whether the reactor was woken since the generation `seen`, the one the
+/// installed wait was called with. An installed wait that does anything before
+/// its park that could itself consume a latched wake asks this right before
+/// the park, and does not park when it answers `true`.
+public func reactor_moved(seen: Int) -> Bool {
+    REACTOR.load() != seen
 }
 
 static NANOS_PER_MILLI: UInt64 = 1_000_000

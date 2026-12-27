@@ -1,0 +1,157 @@
+// A program that installs an output writer and panics, to hold what the
+// first panic does with it. The image chooses the trial (`ritrial`):
+//
+//   taken    the writer takes the panic's text: the kernel's line has none;
+//   refused  the writer refuses it: the kernel's line has it all;
+//   inside   the writer panics itself: the second panic does not call the
+//            writer again, and its text is the kernel's line;
+//   bytes    the writer refuses a run of bytes: the seam ends the process
+//            as for a line;
+//   line     the writer refuses a line of more than a request's bound: the
+//            seam ends the process after the first request, its panic's text
+//            taken by the writer;
+//   inline   a line's request panics inside the writer, which is not the
+//            panic's request: the panic goes to the kernel's op without
+//            the writer;
+//   ends     the writer ends the process itself from inside the panic's
+//            request, with an exit code of its own, and does not return;
+//   second   the writer, on this thread, waits for good; another thread
+//            panics meanwhile, and goes to the kernel's op without the lock
+//            the first holds, and without calling the writer.
+//
+// The writer says each request of the panic's stream, and how the text it was
+// given ends; a line of `print` is forwarded as it is.
+
+import ritrial.{TRIAL}
+import sos.{SosStatus}
+import sos.install.{install, STREAM_PANIC}
+import sosmain
+
+extern "C" {
+    func sos_rt_write(ptr: UnsafePointer<Int8>, len: UInt)
+    func sos_rt_yield()
+    func __saw_rt_write(ptr: UnsafePointer<Int8>, len: Int) -> Int
+    func __saw_rt_write_line(parts: UnsafePointer<Int8>, count: UInt) -> Int
+}
+
+/// How many requests of the panic's stream the writer has had.
+static CALLS: Atomic<Int>
+
+/// Nonzero: the writer refuses the requests of the output stream (`line`).
+static REFUSING: Atomic<Int>
+
+/// Nonzero once the writer is waiting for good (`second`).
+static WAITING: Atomic<Int>
+
+/// "boom", the last four bytes of the first panic's text.
+static BOOM: UInt32 = 0x626f6f6d
+
+/// The last four bytes of the `len` at `at` but for a line break, as a word,
+/// most significant first.
+func tail(at: UInt, len: UInt) unsafe -> UInt32 {
+    var word: UInt32 = 0
+    var end = len
+    if UnsafeMemory<UInt8, Normal>(at &+ len &- 1).read() == 0x0Au8 {
+        end = len &- 1
+    }
+    var i: UInt = 4
+    while i != 0 {
+        let byte = UnsafeMemory<UInt8, Normal>(at &+ end &- i).read()
+        word = (word << 8) | (byte as UInt32)
+        i = i &- 1
+    }
+    word
+}
+
+static BIG_BYTES: Int = 5000
+unsafe static var BIG: [UInt8; BIG_BYTES] = [0x78u8; BIG_BYTES]
+
+func writer(stream: UInt, at: UInt, len: UInt) unsafe sync -> Int {
+    if stream != STREAM_PANIC {
+        if (TRIAL == 5 || TRIAL == 8) && REFUSING.load() != 0 {
+            print("SOS rtpanic: a request of {} bytes, refused", len)
+            // Any number but 0 refuses, the runtime's own `HOOK_NATIVE` too.
+            return 1
+        }
+        if TRIAL == 7 && REFUSING.load() != 0 {
+            panic("SOS rtpanic: in a line")
+        }
+        sos_rt_write(at as UnsafePointer<Int8>, len)
+        return 0
+    }
+    let call = CALLS.fetch_add(1) + 1
+    print("SOS rtpanic: writer call {}: the text ends in boom: {}",
+          call, tail(at, len) == BOOM)
+    if TRIAL == 1 {
+        return 0
+    }
+    if TRIAL == 2 {
+        return -1
+    }
+    if TRIAL == 5 || TRIAL == 7 || TRIAL == 8 {
+        return 0
+    }
+    if TRIAL == 6 {
+        let _ = sosmain.context().process().exit(7)
+        return -1
+    }
+    if TRIAL == 3 {
+        if call == 1 {
+            panic("SOS rtpanic: ouch")
+        }
+        return 0
+    }
+    WAITING.store(1)
+    while { sos_rt_yield() }
+}
+
+func wait(deadline: UInt64, seen: Int) sync -> UInt {
+    0
+}
+
+static STACK_WORDS: Int = 1024
+unsafe static var STACK: [UInt; STACK_WORDS] = [0; STACK_WORDS]
+
+func top() unsafe -> UInt {
+    ((&var STACK) as UnsafePointer<UInt>) as UInt +
+        (STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
+}
+
+/// The other thread: it waits for the writer to wait, and panics.
+func other(arg: UInt) unsafe sync -> UInt {
+    while WAITING.load() == 0 {
+        sos_rt_yield()
+    }
+    panic("SOS rtpanic: second")
+}
+
+func main() unsafe -> Result<Void, SosStatus> {
+    try install(wait: wait, write: writer) catch {
+        print("SOS rtpanic: the install was refused")
+        return
+    }
+    print("SOS rtpanic: installed, trial {}", TRIAL)
+    if TRIAL == 4 {
+        let thread = try sosmain.context().process().thread_create(
+            run: other, arg: 0, stack_top: top())
+        try thread.start()
+    }
+    if TRIAL == 7 {
+        REFUSING.store(1)
+        print("SOS rtpanic: this line panics in the writer")
+    }
+    if TRIAL == 8 {
+        REFUSING.store(1)
+        let _ = __saw_rt_write((&var BIG) as UnsafePointer<Int8>,
+                               BIG_BYTES)
+        print("SOS rtpanic: the bytes seam returned")
+    }
+    if TRIAL == 5 {
+        var part: [UInt; 2] = [((&var BIG) as UnsafePointer<UInt8>) as UInt,
+                               BIG_BYTES as UInt]
+        REFUSING.store(1)
+        let _ = __saw_rt_write_line((&var part) as UnsafePointer<Int8>, 1)
+        print("SOS rtpanic: the line seam returned")
+    }
+    panic("SOS rtpanic: boom")
+}
