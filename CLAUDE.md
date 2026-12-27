@@ -251,6 +251,14 @@ rt/stdstart/       # `sosstdstart`: what the start of a Saw program works out,
                    # hosted: the arguments and the environment laid out on its
                    # stack from the spawn record, the environment's table, the
                    # signals `procd` ends it by, its exit word
+rt/stdreactor/     # `sosstdreactor`: what a Saw program's tasks wait on,
+                   # hosted: the table of the questions asked of the servers
+                   # (a `Poll` for each descriptor and direction), who is
+                   # marked and woken when one is answered, a refused
+                   # question's pauses, over a `Questions` trait of the
+                   # Waiter and the post, with a fake that faults as the
+                   # kernel does; its steps are called through a `Between`
+                   # so that the tests run another thread's operation at each
 rt/stdport/        # `sosstdport`: the runtime an ordinary Saw program, which
                    # has no word of sawos in it, is built over (`std = true` in
                    # an image, `blade build --image`), arm64 only: `_start`,

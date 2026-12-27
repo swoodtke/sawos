@@ -1,0 +1,259 @@
+// Another thread's operation run at each place a wait or a delivery lets go
+// of the table's lock: the claim posted and not yet given, given and not yet
+// seen, and a delivery whose mark is made and whose wake is not yet.
+//
+// Thread 1 is the task's, thread 2 the one that happens to take the answer.
+
+import sosstdreactor.fake.{FakeKernel}
+import sosstdreactor.harness.{check}
+import sosstdreactor.{Answer, Between, NEVER_NS, PAUSE_MIN_NS, Polled, Reactor}
+
+static TOKEN: Int = 100
+static FD: Int = 5
+
+static NOTHING: Int = 0
+static ANSWER_AND_POLL: Int = 1
+static CANCEL: Int = 2
+static CLOSE: Int = 3
+static POLL: Int = 4
+static REGISTER_OTHER: Int = 5
+static ANSWER_REFUSED_AND_POLL: Int = 6
+
+/// Runs `action` as thread 2 the first time `before` is called with `step`.
+struct Script {
+    k: UInt,
+    r: UInt,
+    step: Int,
+    action: Int,
+    who: Int,
+    fired: Bool,
+}
+
+extension Script {
+    static func at(k: &FakeKernel, r: &Reactor, step: Int, action: Int) unsafe -> Script {
+        Script.by(&k, &r, step, action, 2)
+    }
+
+    /// The same, run as thread `who`.
+    static func by(k: &FakeKernel, r: &Reactor, step: Int, action: Int, who: Int) unsafe -> Script {
+        Script(k: ((&k) as UnsafeConstPointer<FakeKernel>) as UInt,
+               r: ((&r) as UnsafeConstPointer<Reactor>) as UInt, step: step, action: action, who: who,
+               fired: false)
+    }
+}
+
+extension Script: Between {
+    func before(&var self, step: Int) unsafe {
+        if step != self.step || self.fired {
+            return
+        }
+        self.fired = true
+        let k = self.k as UnsafeConstPointer<FakeKernel>
+        let r = self.r as UnsafeConstPointer<Reactor>
+        k[0].set_me(self.who)
+        if self.action == ANSWER_AND_POLL {
+            let _ = k[0].answer(FD, false, Answer.Ready)
+            let _ = r[0].poll(&k[0], NEVER_NS)
+        } else if self.action == CANCEL {
+            r[0].unregister(&k[0], FD, false)
+            k[0].note_cancelled(TOKEN)
+        } else if self.action == CLOSE {
+            r[0].forget(FD)
+        } else if self.action == POLL {
+            let _ = r[0].poll(&k[0], NEVER_NS)
+        } else if self.action == REGISTER_OTHER {
+            try! r[0].register(&k[0], FD, false, TOKEN + 1)
+        } else if self.action == ANSWER_REFUSED_AND_POLL {
+            let _ = k[0].answer(FD, false, Answer.Refused)
+            let _ = r[0].poll(&k[0], NEVER_NS)
+        }
+        k[0].set_me(1)
+    }
+}
+
+func main() unsafe {
+    // The first wait, with another thread's step in each of its places.
+    var step = 0
+    while step < 3 {
+        nothing_between(step)
+        answered_in_between(step)
+        cancelled_in_between(step)
+        closed_in_between(step)
+        step = step + 1
+    }
+    answered_while_given()
+    answered_before_given()
+    cancel_after_mark()
+    another_threads_task()
+    this_threads_task()
+    the_entry_follows_the_task()
+    refused_answer_taken_by_another()
+    refused_post_with_another_waiting()
+    refused_attach_with_another_waiting()
+}
+
+/// What the server answers is taken in the end, and the task is marked once.
+func drain(k: &FakeKernel, r: &Reactor) {
+    var more = true
+    while more {
+        more = k.answer(FD, false, Answer.Ready)
+        let _ = r.poll(&k, NEVER_NS)
+    }
+}
+
+func nothing_between(step: Int) unsafe {
+    let k = FakeKernel.new()
+    let r = Reactor.new()
+    var s = Script.at(&k, &r, step, NOTHING)
+    try! r.register_via(&k, FD, false, TOKEN, &var s)
+    drain(&k, &r)
+    check(k.marks_of(TOKEN) == 1 && k.posts() == 1 && k.faults() == 0, "a wait with nothing in between")
+}
+
+/// The server answers, and another thread takes the answer, in the middle of
+/// the wait: wherever it is, the task is marked once, and the thread that took
+/// the answer is told which thread to wake.
+func answered_in_between(step: Int) unsafe {
+    let k = FakeKernel.new()
+    let r = Reactor.new()
+    var s = Script.at(&k, &r, step, ANSWER_AND_POLL)
+    try! r.register_via(&k, FD, false, TOKEN, &var s)
+    drain(&k, &r)
+    check(k.marks_of(TOKEN) == 1, "an answer in the middle of a wait is not lost")
+    check(k.faults() == 0 && k.late_marks() == 0, "and the kernel is not made to fault")
+    if step == 2 {
+        check(k.wakes_of(1) == 1 && k.wakes_of(2) == 0, "the thread that waits is woken by the one that took the answer")
+    } else {
+        check(k.wakes() == 0, "an answer taken by the thread that waits wakes nobody")
+    }
+}
+
+func cancelled_in_between(step: Int) unsafe {
+    let k = FakeKernel.new()
+    let r = Reactor.new()
+    var s = Script.at(&k, &r, step, CANCEL)
+    try! r.register_via(&k, FD, false, TOKEN, &var s)
+    drain(&k, &r)
+    check(k.marks_of(TOKEN) == 0, "a cancel in the middle of a wait is not followed by a mark")
+    check(k.faults() == 0 && k.late_marks() == 0, "and the kernel is not made to fault")
+}
+
+func closed_in_between(step: Int) unsafe {
+    let k = FakeKernel.new()
+    let r = Reactor.new()
+    var s = Script.at(&k, &r, step, CLOSE)
+    try! r.register_via(&k, FD, false, TOKEN, &var s)
+    drain(&k, &r)
+    check(k.marks_of(TOKEN) == 0 && k.faults() == 0, "a close in the middle of a wait: the answer finds nothing")
+}
+
+/// The answer is there as the claim is given: the delivery is made before the
+/// thread that waits for it has run.
+func answered_before_given() unsafe {
+    let k = FakeKernel.new()
+    let r = Reactor.new()
+    var s = Script.at(&k, &r, 1, ANSWER_AND_POLL)
+    try! r.register_via(&k, FD, false, TOKEN, &var s)
+    check(k.ready() == 1, "the answer waits for the claim and is delivered at once")
+    check(r.poll(&k, NEVER_NS) == Polled.Delivered && k.marks_of(TOKEN) == 1, "and the next wait takes it")
+}
+
+/// The server answers while the claim is being given, by thread 2, whose poll
+/// then takes it.
+func answered_while_given() unsafe {
+    let k = FakeKernel.new()
+    let r = Reactor.new()
+    var s = Script.at(&k, &r, 2, ANSWER_AND_POLL)
+    try! r.register_via(&k, FD, false, TOKEN, &var s)
+    check(k.marks_of(TOKEN) == 1 && k.wakes_of(1) == 1, "marked by the thread that took the answer, and woken")
+}
+
+/// A cancel in the window between the delivery's mark and its wake: the mark
+/// was made under the lock, before the cancel, never after it.
+func cancel_after_mark() unsafe {
+    let k = FakeKernel.new()
+    let r = Reactor.new()
+    try! r.register(&k, FD, false, TOKEN)
+    let _ = k.answer(FD, false, Answer.Ready)
+    var s = Script.at(&k, &r, 3, CANCEL)
+    k.set_me(2)
+    let _ = r.poll_via(&k, NEVER_NS, &var s)
+    check(k.late_marks() == 0, "no mark follows the cancel")
+    check(k.marks_of(TOKEN) == 1, "the delivery marked the task before it was cancelled")
+}
+
+/// An answer taken by another thread wakes the thread whose task it marks.
+func another_threads_task() {
+    let k = FakeKernel.new()
+    let r = Reactor.new()
+    try! r.register(&k, FD, false, TOKEN)
+    let _ = k.answer(FD, false, Answer.Ready)
+    k.set_me(2)
+    let _ = r.poll(&k, NEVER_NS)
+    check(k.marks_of(TOKEN) == 1, "marked")
+    check(k.wakes() == 1 && k.wakes_of(1) == 1, "and its thread woken, once")
+}
+
+func this_threads_task() {
+    let k = FakeKernel.new()
+    let r = Reactor.new()
+    try! r.register(&k, FD, false, TOKEN)
+    let _ = k.answer(FD, false, Answer.Ready)
+    let _ = r.poll(&k, NEVER_NS)
+    check(k.marks_of(TOKEN) == 1 && k.wakes() == 0, "an answer for the thread's own task wakes nobody")
+}
+
+/// A descriptor waited on by one thread and then by another: the answer wakes
+/// the thread whose task waits now.
+func the_entry_follows_the_task() {
+    let k = FakeKernel.new()
+    let r = Reactor.new()
+    try! r.register(&k, FD, false, TOKEN)
+    let _ = k.answer(FD, false, Answer.Ready)
+    let _ = r.poll(&k, NEVER_NS)
+    k.set_me(2)
+    try! r.register(&k, FD, false, TOKEN + 1)
+    k.set_me(1)
+    let _ = k.answer(FD, false, Answer.Ready)
+    let _ = r.poll(&k, NEVER_NS)
+    check(k.marks_of(TOKEN + 1) == 1 && k.wakes_of(2) == 1 && k.wakes_of(1) == 0, "the thread that waits now is the one woken")
+}
+
+/// A refusal that another thread takes: the thread that waits is woken, since
+/// there is an instant for it to wait for now.
+func refused_answer_taken_by_another() unsafe {
+    let k = FakeKernel.new()
+    let r = Reactor.new()
+    try! r.register(&k, FD, false, TOKEN)
+    let _ = k.answer(FD, false, Answer.Refused)
+    k.set_me(2)
+    let _ = r.poll(&k, NEVER_NS)
+    check(k.marks() == 0 && k.wakes_of(1) == 1 && k.wakes() == 1, "a refusal taken by another thread wakes the owner")
+    k.set_me(1)
+    k.set_now(PAUSE_MIN_NS)
+    let _ = r.poll(&k, NEVER_NS)
+    check(k.posts() == 2, "the owner asks the question again once the pause is over")
+    check(k.answer(FD, false, Answer.Refused), "the server refuses it again")
+    let _ = r.poll(&k, NEVER_NS)
+    check(k.wakes() == 1, "and a refusal taken by the owner wakes nobody")
+}
+
+/// A second thread waits on the descriptor between the first's entry and its
+/// post, which is then refused: the second is the owner, and is woken.
+func refused_post_with_another_waiting() unsafe {
+    let k = FakeKernel.new()
+    let r = Reactor.new()
+    k.refuse_posts(1)
+    var s = Script.by(&k, &r, 0, REGISTER_OTHER, 3)
+    try! r.register_via(&k, FD, false, TOKEN, &var s)
+    check(k.posts() == 0 && k.wakes_of(3) == 1 && k.wakes() == 1, "a refused post wakes the thread that waits")
+}
+
+func refused_attach_with_another_waiting() unsafe {
+    let k = FakeKernel.new()
+    let r = Reactor.new()
+    k.refuse_attaches(1)
+    var s = Script.by(&k, &r, 1, REGISTER_OTHER, 3)
+    try! r.register_via(&k, FD, false, TOKEN, &var s)
+    check(k.drops() == 1 && k.wakes_of(3) == 1 && k.wakes() == 1, "a refused attach wakes the thread that waits")
+}

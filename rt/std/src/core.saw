@@ -64,6 +64,7 @@ static AT_NOFOLLOW: UInt32 = 0x100
 
 /// The events of `Poll` a writer waits for, as Linux numbers them, and the
 /// codes of the two refusals a stream's writer tells apart.
+static POLLIN: UInt32 = 1
 static POLLOUT: UInt32 = 4
 static EAGAIN_CODE: Int = 11
 static EPIPE_CODE: Int = 32
@@ -130,6 +131,10 @@ struct Desc {
     kind: FileKind,
     /// The status flags the description was opened with.
     flags: UInt32,
+    /// Whether this process asked for the description's reads and writes not to
+    /// wait (`set_nonblocking`): a mark of this table, which no server is told
+    /// and no other process sees.
+    nonblock: Bool,
     /// Where a listing of a directory goes on, and whether one is being asked.
     cookie: UInt64,
     listing: Bool,
@@ -154,6 +159,14 @@ public struct Lease {
     conn: Conn,
     kind: FileKind,
     flags: UInt32,
+    /// Whether a read, and whether a write, of this description goes to the
+    /// server as a request that is answered now (`FLAG_NOWAIT`): for a pipe, a
+    /// terminal or a device that the process marked, and for every read of
+    /// descriptor 0, which it shares with its parent and so never marks. Never
+    /// for a regular file, which a server answers at once but for another's long
+    /// write, behind which a flagged read would be refused without end.
+    read_now: Bool,
+    write_now: Bool,
 }
 
 /// How a stream's write ended.
@@ -209,7 +222,8 @@ public struct Core<K: Kernel>: NoCopy {
 }
 
 static BLANK: Desc = Desc(used: false, refs: 0, busy: 0, conn: Conn(id: 0),
-                          kind: FileKind.Regular, flags: 0, cookie: 0, listing: false)
+                          kind: FileKind.Regular, flags: 0, nonblock: false, cookie: 0,
+                          listing: false)
 
 extension State {
     /// A free description, growing the table when there is none.
@@ -264,8 +278,8 @@ extension State {
     /// Fill what was taken with a new description.
     func install(&var self, taken: &Taken, made: &Made) {
         self.descs[taken.desc] = Desc(used: true, refs: 1, busy: 0, conn: made.conn,
-                                      kind: made.kind, flags: made.flags, cookie: 0,
-                                      listing: false)
+                                      kind: made.kind, flags: made.flags, nonblock: false,
+                                      cookie: 0, listing: false)
         self.slots[taken.fd] = taken.desc
     }
 
@@ -278,8 +292,20 @@ extension State {
             return IoError.of(NsErr.EBADF)
         }
         self.descs[d].busy = self.descs[d].busy + 1
+        let waits = self.descs[d].kind != FileKind.Regular && self.descs[d].kind != FileKind.Directory
         Lease(desc: d, conn: self.descs[d].conn, kind: self.descs[d].kind,
-              flags: self.descs[d].flags)
+              flags: self.descs[d].flags,
+              read_now: waits && (fd == 0 || self.descs[d].nonblock),
+              write_now: waits && self.descs[d].nonblock)
+    }
+
+    /// Mark the description of `fd`, or clear the mark.
+    func set_nonblock(&var self, fd: Int, on: Bool) -> Result<Void, IoError> {
+        if fd < 0 || fd >= self.slots.len() || self.slots[fd] < 0 {
+            return IoError.of(NsErr.EBADF)
+        }
+        self.descs[self.slots[fd]].nonblock = on
+        return
     }
 
     /// Whether the description `d` is unused, which frees it.
@@ -707,9 +733,12 @@ extension Core<K> {
         }
     }
 
-    /// Close `fd`. The description's connection is released when no other
-    /// descriptor and no call in flight uses it.
+    /// Close `fd`. The kernel side is told first (`Kernel.closing`), whatever
+    /// the answer is, since the number is free either way and only then can
+    /// another thread have it. The description's connection is released when no
+    /// other descriptor and no call in flight uses it.
     public func close(&self, fd: Int) -> Result<Void, IoError> {
+        self.kernel.closing(fd)
         let freed = borrow var s = self.state.lock() { s.close(fd) }
         let release = try freed
         if let conn = release {
@@ -833,6 +862,8 @@ extension Core<K> {
             }
             if token >= 0 {
                 req = Request.read_piece(len, token as UInt8)
+            } else if lease.read_now {
+                req = req.nowait()
             }
             let reply = try self.kernel.exchange_into(Target.Description(lease.conn), &req,
                                                       &var into[done..(done + n)]) catch {
@@ -922,6 +953,74 @@ extension Core<K> {
         return
     }
 
+    /// Ask this process's reads and writes of `fd` not to wait, or to wait
+    /// again. A request of such a descriptor that would be held is answered
+    /// `EAGAIN` instead, and nothing is kept of it. It is a mark in this table:
+    /// the description's flags, which other processes share, are not touched,
+    /// and the descriptors of this process that name the description share it.
+    public func set_nonblocking(&self, fd: Int, on: Bool) -> Result<Void, IoError> {
+        let marked = borrow var s = self.state.lock() { s.set_nonblock(fd, on) }
+        return try marked
+    }
+
+    /// Whether a read of `fd` would be answered now: a regular file or a
+    /// directory always, a pipe, a terminal or a device when the server says it
+    /// has bytes, the end of the file or an error. With `wait` the call holds
+    /// the thread until that is so.
+    public func readable(&self, fd: Int, wait: Bool) -> Result<Bool, IoError> {
+        let lease = try self.hold(fd)
+        if lease.kind == FileKind.Regular || lease.kind == FileKind.Directory {
+            self.unhold(&lease)
+            return true
+        }
+        let asked: UInt64 = if wait { 1 } else { 0 }
+        let result = self.on_desc(&lease, &Request.poll(POLLIN, asked))
+        self.unhold(&lease)
+        let reply = try result
+        let events = try Reply.counted(&reply) catch { return IoError.Failed }
+        return events != 0
+    }
+
+    /// One write of what `fd` takes of `bytes` now: the count, or `EAGAIN` when
+    /// it takes none and would hold the call. A regular file is written as it
+    /// always is.
+    public func write_now(&self, fd: Int, bytes: &[UInt8]) -> Result<Int, IoError> {
+        let lease = try self.hold(fd)
+        var result: Result<Int, IoError> = IoError.of(NsErr.EINVAL)
+        if lease.kind == FileKind.Directory {
+            result = IoError.of(NsErr.EISDIR)
+        } else if lease.kind == FileKind.Regular {
+            let p = self.write_loop(&lease, &bytes, false, 0, -1)
+            result = outcome(&p)
+        } else {
+            result = self.write_flagged(&lease, &bytes)
+        }
+        self.unhold(&lease)
+        return result
+    }
+
+    /// The first request of a write of `bytes`, flagged to be answered now.
+    func write_flagged(&self, lease: &Lease, bytes: &[UInt8]) -> Result<Int, IoError> {
+        let n = bytes.len().min(PIECE_BYTES)
+        var req = Request.write(UInt32.from(truncating: n)).nowait()
+        var sent = Vector<UInt8>()
+        var answered: Result<Frame, Failure> = Failure.Broken
+        if n <= MAX_INLINE_DATA {
+            var inline: [UInt8; MAX_INLINE_DATA] = [0; MAX_INLINE_DATA]
+            var i = 0
+            while i < n {
+                inline[i] = bytes[i]
+                i = i + 1
+            }
+            req = req.with_inline(&inline, n)
+            answered = self.kernel.exchange(Target.Description(lease.conn), &req, &sent[..])
+        } else {
+            answered = self.kernel.exchange(Target.Description(lease.conn), &req, &bytes[0..n])
+        }
+        let reply = try answered catch { return IoError.failed(&error) }
+        return try moved(&reply, n)
+    }
+
     /// Write all of `bytes` to `fd` as a stream does, from the description's
     /// offset: a write that the description's non-blocking mode refuses with
     /// `EAGAIN` is waited out (`wait_writable`) and tried again, a short answer
@@ -1000,6 +1099,8 @@ extension Core<K> {
             }
             if token >= 0 {
                 req = Request.write_piece(len, token as UInt8)
+            } else if lease.write_now {
+                req = req.nowait()
             }
             var sent = Vector<UInt8>()
             if n <= MAX_INLINE_DATA {

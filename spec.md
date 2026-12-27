@@ -6611,7 +6611,7 @@ since the wrappers drive (below).
   **`reactor_destroy`** does nothing.
 - **`reactor_poll(r, timeout_ms, count_out)`:**
   1. If the generation has moved from `seen`, set `seen` to it and answer a
-     count of 1.
+     count of 0, at once.
   2. A `timeout_ms` of 0 answers a count of 0, with no trap. It is the
      drive's poll in every turn.
   3. Otherwise set `parked`, then read the generation again; if it moved,
@@ -6621,11 +6621,16 @@ since the wrappers drive (below).
      negative timeout.
   5. Make `PARK_OP`.
   6. Write 0 to the word, clear `parked`, and set `seen` to the generation.
-  7. Answer a count of 1 for `Woken`, or when step 6 found the generation
-     moved from the `seen` the poll started with, and 0 otherwise. A waker
-     that moved the generation before step 6 and read `parked` after it was
-     cleared made no trap and left no latch, and its wake is counted all the
-     same.
+  7. Answer a count of 0: the bare park delivers no event. The caller looks
+     again at all it waits for after any poll, so a wake needs no count. A
+     waker that moved the generation before step 6 and read `parked` after it
+     was cleared made no trap and left no latch, and that look sees what it did.
+
+  **A wake is not an event.** After a poll that delivered one, std tells the
+  other threads that run tasks, because on a host one poller of many takes a
+  wake or an event that may be another's. `reactor_wake` reaches every thread
+  here by itself. Were its wake counted, each thread it ended would wake all the
+  others in turn, and a group of threads whose tasks sleep would do little else.
 
   A thread with no block has no record to keep `parked` and `seen` in, and
   its poll panics with `sos: this thread has no block; a thread that runs
@@ -6639,9 +6644,9 @@ since the wrappers drive (below).
   **An installed wait** (`sos.install`) replaces step 5. The poll calls it,
   on its own thread, as `wait(deadline, seen)`, with the wait word already
   written (step 4's instant, or `NEVER_NS`), `parked` set, no section and no
-  lock held, and takes its status for the park's: `TimedOut` alone is a count
-  of 0, any other status is a count of 1, and step 6 and the generation's
-  check are the same. Threads may be in it at once, each in its own poll, and
+  lock held, and takes its status for the park's: `TimedOut` and `Woken` are
+  a count of 0, any other status, a delivery's, is a count of 1, and step 6 is
+  the same. Threads may be in it at once, each in its own poll, and
   it may return early, since a poll that finds nothing costs its caller one
   more look. It must end by `deadline`, and a wake of the reactor that came
   after the poll's look ends it too: the wake finds `parked` set, and a wake

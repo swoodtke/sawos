@@ -1,0 +1,108 @@
+// Threads and tasks that wait on standard input. A group of two threads has a
+// task that reads a line and a task that ticks, and the line is typed after the
+// ticker has said it ticked. Then a thread of its own reads a line, held in the
+// read as a thread is, while a task of the main thread ticks and says so before
+// the line is typed. Then two tasks nap on three threads, and the wakes that all
+// their naps cost are counted: a nap that ends costs one at most, and never one
+// that makes the threads it ended wake each other in turn.
+//
+// Nothing here asks how long anything took: a task waits for what another task
+// has done.
+
+import std.console
+import std.thread.{Thread}
+
+extern "C" {
+    func __saw_rt_reactor_create(r_out: UnsafePointer<Int>) -> Int
+}
+
+/// The wakes of the reactor so far: what it is made of is their count.
+func wakes() unsafe -> Int {
+    var at = 0
+    let _ = __saw_rt_reactor_create((&var at) as UnsafePointer<Int>)
+    ((at as UInt) as UnsafePointer<Atomic<Int>>)[0].load()
+}
+
+static NAPS: Int = 200
+
+func napper() {
+    for _ in 0..NAPS { sleep(Duration.ms(1)) }
+}
+
+func sleeper(ticks: Arc<Ticks>) {
+    while ticks.value().stop.load() == 0 {
+        sleep(Duration.ms(1))
+        let _ = ticks.value().count.fetch_add(1)
+    }
+}
+
+/// Two tasks that nap on three threads until one has napped 200 times: whether
+/// they cost at most two wakes a nap. A host that stalls makes naps end together,
+/// which costs fewer.
+func nap_together() unsafe -> Bool {
+    let before = wakes()
+    let ticks = try! Arc(value: Ticks(count: Atomic(0), stop: Atomic(0)))
+    let pool = try! TaskGroup(threads: 3)
+    let beside = pool.spawn(sleeper(ticks))
+    let one = pool.spawn(napper())
+    one.join()
+    ticks.value().stop.store(1)
+    beside.join()
+    wakes() - before <= 2 * (NAPS + ticks.value().count.load())
+}
+
+struct Ticks: NoCopy {
+    count: Atomic<Int>,
+    stop: Atomic<Int>,
+}
+
+func ticker(ticks: Arc<Ticks>, name: String) {
+    var said = false
+    while ticks.value().stop.load() == 0 {
+        sleep(Duration.ms(2))
+        let n = ticks.value().count.fetch_add(1) + 1
+        if n >= 5 && not said {
+            said = true
+            print("{} ticking", name)
+        }
+    }
+}
+
+func read_one() -> String {
+    let line = try console.read_line() catch {
+        return "error: {error}"
+    }
+    return line ?? "end of input"
+}
+
+func main() unsafe {
+    print("ready")
+    let ticks = try! Arc(value: Ticks(count: Atomic(0), stop: Atomic(0)))
+    let pool = try! TaskGroup(threads: 2)
+    let tick = pool.spawn(ticker(ticks, "pool"))
+    let reading = pool.spawn(read_one())
+    let text = reading.join()
+    ticks.value().stop.store(1)
+    tick.join()
+    print("pool line: {}", text)
+    print("pool ticked: {}", ticks.value().count.load() >= 5)
+
+    let beside = try! Arc(value: Ticks(count: Atomic(0), stop: Atomic(0)))
+    var reader = try! Thread.spawn { read_blocking() }
+    let group = TaskGroup()
+    let tock = group.spawn(ticker(beside, "thread"))
+    let said = reader.join()
+    beside.value().stop.store(1)
+    tock.join()
+    print("thread line: {}", said)
+    print("thread ticked: {}", beside.value().count.load() >= 5)
+    print("naps cost few wakes: {}", nap_together())
+}
+
+/// The line a thread of its own reads: it holds the thread, and no other.
+func read_blocking() blocking -> String {
+    let line = try console.read_line() catch {
+        return "error: {error}"
+    }
+    return line ?? "end of input"
+}

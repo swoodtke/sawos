@@ -1,0 +1,156 @@
+// Every order of an answer, a cancel, a close and a second wait after a first
+// wait, held to a model of what the table must do: which tokens are marked,
+// how many questions are posted, and that the kernel is never made to fault.
+//
+// The model is the rule in a few lines: a wait that finds its question asked
+// writes the token and posts nothing, an answer marks the token its entry holds
+// when the entry still names the question answered, a cancel clears the token
+// and nothing else, and a close forgets the entry, so that an answer that
+// comes later finds nothing.
+
+import sosstdreactor.fake.{FakeKernel}
+import sosstdreactor.harness.{check}
+import sosstdreactor.{Answer, Polled, Reactor, NEVER_NS}
+
+static ANSWER: Int = 0
+static CANCEL: Int = 1
+static CLOSE: Int = 2
+static WAIT_AGAIN: Int = 3
+
+static FIRST: Int = 100
+static SECOND: Int = 101
+
+static CLAIMS: Int = 8
+
+struct Model {
+    entry: Bool,
+    asked: Bool,
+    /// The number of the question the entry holds.
+    claim: Int,
+    token: Int,
+    posts: Int,
+    /// Which claims the server has answered.
+    answered: [Bool; 8],
+    marks_first: Int,
+    marks_second: Int,
+}
+
+extension Model {
+    static func start() -> Model {
+        Model(entry: true, asked: true, claim: 1, token: FIRST, posts: 1, answered: [false; 8],
+              marks_first: 0, marks_second: 0)
+    }
+
+    /// The oldest claim not answered, or 0.
+    func oldest(&self) -> Int {
+        var i = 1
+        while i <= self.posts {
+            if not self.answered[i] {
+                return i
+            }
+            i = i + 1
+        }
+        0
+    }
+
+    func answer(&var self) -> Bool {
+        let i = self.oldest()
+        if i == 0 {
+            return false
+        }
+        self.answered[i] = true
+        if self.entry && self.asked && self.claim == i {
+            self.asked = false
+            if self.token == FIRST {
+                self.marks_first = self.marks_first + 1
+            }
+            if self.token == SECOND {
+                self.marks_second = self.marks_second + 1
+            }
+            self.token = 0
+        }
+        true
+    }
+
+    func wait(&var self, token: Int) {
+        if self.entry && self.asked {
+            self.token = token
+            return
+        }
+        self.entry = true
+        self.asked = true
+        self.token = token
+        self.posts = self.posts + 1
+        self.claim = self.posts
+    }
+}
+
+func main() {
+    var count = 0
+    var a = 0
+    while a < 4 {
+        var b = 0
+        while b < 4 {
+            var c = 0
+            while c < 4 {
+                var d = 0
+                while d < 4 {
+                    if a != b && a != c && a != d && b != c && b != d && c != d {
+                        run([a, b, c, d])
+                        count = count + 1
+                    }
+                    d = d + 1
+                }
+                c = c + 1
+            }
+            b = b + 1
+        }
+        a = a + 1
+    }
+    check(count == 24, "every order")
+}
+
+func run(order: [Int; 4]) {
+    let k = FakeKernel.new()
+    let r = Reactor.new()
+    var m = Model.start()
+    try! r.register(&k, 5, false, FIRST)
+    var token = FIRST
+    var i = 0
+    while i < 4 {
+        let event = order[i]
+        if event == ANSWER {
+            let was = k.answer(5, false, Answer.Ready)
+            check(was == m.answer(), "an answer finds a question to answer, as the model has it")
+            let _ = r.poll(&k, NEVER_NS)
+        } else if event == CANCEL {
+            r.unregister(&k, 5, false)
+            if m.entry && m.token != 0 {
+                k.note_cancelled(m.token)
+                m.token = 0
+            }
+        } else if event == CLOSE {
+            r.forget(5)
+            m.entry = false
+        } else {
+            token = SECOND
+            try! r.register(&k, 5, false, SECOND)
+            m.wait(SECOND)
+        }
+        check(k.posts() == m.posts, "the questions posted are the model's")
+        check(k.faults() == 0, "the kernel faulted")
+        check(k.late_marks() == 0, "no mark follows a cancel")
+        i = i + 1
+    }
+    // The server answers all it still holds.
+    var more = true
+    while more {
+        more = k.answer(5, false, Answer.Ready)
+        let _ = m.answer()
+        let _ = r.poll(&k, NEVER_NS)
+    }
+    check(k.marks_of(FIRST) == m.marks_first, "the first token is marked as the model has it")
+    check(k.marks_of(SECOND) == m.marks_second, "and the second")
+    check(k.faults() == 0 && k.late_marks() == 0, "the kernel never faulted, and no mark was late")
+    check(k.posts() == m.posts, "the same questions were posted")
+}

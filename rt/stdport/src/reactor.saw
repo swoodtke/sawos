@@ -1,0 +1,278 @@
+//! The reactor's seams: what a task of the program waits on.
+//!
+//! A task that waits for a pipe, the terminal or a device asks its server one
+//! `Poll`, which the server holds until the descriptor is ready, and the claim
+//! of that question goes to the process's one Waiter. The thread that polls
+//! waits on the Waiter (`sos.install`'s wait), takes the answer, and marks the
+//! task. `sosstdreactor` is the table of what has been asked; this is the
+//! kernel side of its `Questions`.
+//!
+//! A regular file or a directory has no question: the server answers at once,
+//! so the task is marked in the registration itself.
+//!
+//! # What the installed wait does to the wait word and the latch
+//!
+//! The poll that calls the wait has written the thread's wait word, and a lock
+//! wait or a park made while it is armed ends in `TimedOut` or `Woken`, which a
+//! lock's take panics on. So the wait clears the word on entry, does all of its
+//! work with it clear, and writes it only round the one park that is its own,
+//! right after `reactor_moved` has been asked. Of each call it makes:
+//!
+//!   - the table's lock and `Reactor.lock`: the runtime's lock, a plain park
+//!     when it waits, which reads no latch;
+//!   - `post_poll`, `take_reply` and `lease`: the claims' and the inlets'
+//!     `Mutex`, the same, and one `send` on the connection, which stages a
+//!     message and parks for nothing;
+//!   - `Waiter.give`: one call that attaches, no park;
+//!   - `now_ns`, `own_thread_id`: a clock read and a load;
+//!   - `sos_thread_wake`: wakes another thread;
+//!   - `rt_wait_until`: stores the word, and registers it with the Clock the
+//!     first time;
+//!   - the park itself (`wait_in_poll` or `sos_park`) reads the latch, and is
+//!     made once, last.
+//!
+//! None of them but the park takes a wake that was kept for the thread. The
+//! wait leaves the word 0, which is what the poll writes after it.
+
+import sos.{Waiter, WaitPayload, ReplyDelivery, SosStatus, sos_park, sos_thread_wake}
+import sos.exec.{now_ns, own_thread_id, reactor_moved, rt_wait_clear, rt_wait_until, wait_armed}
+import nsproto.{FileKind}
+import sosstd.core.{Core}
+import sosstd.kernel.{Claim as CoreClaim}
+import sosstdstart.tags.{TAG_EXHAUSTED, TAG_INVALID}
+import sosstdport.kept.{Kept, kept_at, reactor}
+import sosstdport.kernel.{PortKernel}
+import sosstdport.words.{answer}
+import sosstdreactor.{Answer, answer_of_status, AttachError, Claim, Polled, PostError, Questions, Waited}
+
+extern "C" {
+    func __saw_rt_thread_yield() safe
+}
+
+unsafe static var CORE_AT: UInt = 0
+
+/// The process's Waiter (`Kept.waiter`), made when the first question is
+/// asked: 0 until a thread has begun making it, 1 while it is being made, 2
+/// once it is there.
+static WAITER_STATE: Atomic<Int>
+
+/// How many times the table's work found the wait word armed, which it never
+/// does: a program that checks reads it (`sosstd_reactor_armed_work`).
+static ARMED_WORK: Atomic<Int>
+
+/// Keep the core the reactor asks through.
+public func bind_core(core: UInt) unsafe {
+    CORE_AT = core
+}
+
+func core() unsafe -> UnsafeConstPointer<Core<PortKernel>> {
+    CORE_AT as UnsafeConstPointer<Core<PortKernel>>
+}
+
+/// How many times the poll's work was found with the wait word armed.
+@export("sosstd_reactor_armed_work")
+func rt_reactor_armed_work() -> Int {
+    ARMED_WORK.load()
+}
+
+/// The process's Waiter, made if no thread has: `Full` when it cannot be.
+func waiter() unsafe -> Result<UnsafeConstPointer<Waiter>, AttachError> {
+    if WAITER_STATE.load() != 2 {
+        if WAITER_STATE.compare_exchange(0, 1).is_ok() {
+            let kept = kept_at()
+            if kept[0].process == None {
+                WAITER_STATE.store(0)
+                return AttachError.Full
+            }
+            let made = try kept[0].process!.waiter_create() catch {
+                WAITER_STATE.store(0)
+                return AttachError.Full
+            }
+            keep(&var kept[0], move made)
+            WAITER_STATE.store(2)
+        } else {
+            // The thread that is making it may be off its core, or below this
+            // one's level: give the processor up.
+            while WAITER_STATE.load() == 1 {
+                __saw_rt_thread_yield()
+            }
+            if WAITER_STATE.load() != 2 {
+                return AttachError.Full
+            }
+        }
+    }
+    return ((&kept_at()[0].waiter!) as UnsafeConstPointer<Waiter>)
+}
+
+/// Keep the Waiter the process made.
+func keep(kept: &var Kept, waiter: Waiter) {
+    kept.waiter = move waiter
+}
+
+/// Count the work of the table that is found with the wait word armed.
+func unarmed() unsafe {
+    if wait_armed() {
+        let _ = ARMED_WORK.fetch_add(1)
+    }
+}
+
+/// The kernel side of the table: what the poll with the wake generation `seen`
+/// asks of it.
+struct PortQuestions {
+    seen: Int,
+}
+
+extension PortQuestions: Questions {
+    func post(&self, fd: Int, write: Bool) unsafe -> Result<Claim, PostError> {
+        unarmed()
+        let c = core()
+        let lease = try c[0].lease(fd) catch { return PostError.Dead }
+        let posted = c[0].kernel.post_poll(lease.conn, write)
+        c[0].end_lease(&lease)
+        match posted {
+            case Ok(claim) -> return Claim(id: claim.id),
+            case Err(e) -> return e,
+        }
+    }
+
+    func attach(&self, claim: Claim, key: UInt) unsafe -> Result<Void, AttachError> {
+        unarmed()
+        let c = core()
+        guard let reply = c[0].kernel.take_reply(&CoreClaim(id: claim.id)) else {
+            return AttachError.Full
+        }
+        // Whatever follows, the reply is consumed here: given to the Waiter, or
+        // let go of with the refusal that hands it back.
+        let w = try waiter() catch {
+            let _ = move reply
+            return error
+        }
+        let given = w[0].give(move reply, key)
+        match given {
+            case Ok(_) -> return,
+            case Err(refused) -> {
+                let (_, back) = move refused
+                let _ = move back
+                return AttachError.Full
+            },
+        }
+    }
+
+    func remove(&self, key: UInt) unsafe {
+        panic("sosstd: a question was taken back")
+    }
+
+    func moved(&self) unsafe -> Bool {
+        reactor_moved(self.seen)
+    }
+
+    func wait(&self, deadline: UInt64) unsafe -> Waited {
+        // The wait word is armed round the park alone, and not before: the look
+        // at the wake generation was the last call before this.
+        rt_wait_until(deadline)
+        if WAITER_STATE.load() != 2 {
+            // No Waiter yet: the bare park, with the deadline the table gives
+            // (the executor's, or the pause of a question that was refused).
+            let status = sos_park()
+            rt_wait_clear()
+            if status == (SosStatus.TimedOut as UInt) {
+                return Waited.TimedOut
+            }
+            return Waited.Woken
+        }
+        let w = ((&kept_at()[0].waiter!) as UnsafeConstPointer<Waiter>)
+        let got = w[0].wait_in_poll()
+        rt_wait_clear()
+        match got {
+            case Err(status) -> {
+                if status == SosStatus.TimedOut {
+                    return Waited.TimedOut
+                }
+                return Waited.Woken
+            },
+            case Ok(result) -> {
+                let (key, what) = (move result).open()
+                match what {
+                    case Reply(outcome) -> return Waited.Delivery(key, answer_of(&outcome)),
+                    case _ -> return Waited.Woken,
+                }
+            },
+        }
+    }
+
+    func wake(&self, thread: Int) unsafe {
+        let _ = sos_thread_wake(thread as UInt)
+    }
+
+    func me(&self) unsafe -> Int {
+        Int.from(truncating: own_thread_id())
+    }
+
+    func now(&self) unsafe -> UInt64 {
+        unarmed()
+        now_ns() ?? 0
+    }
+
+    // A token's word is never freed (runtime/ABI.md), so a latch after its task
+    // has gone harms no memory.
+    func mark(&self, token: Int) unsafe {
+        let word = (token as UInt) as UnsafePointer<Atomic<Int>>
+        let _ = word[0].compare_exchange(-1, 0)
+    }
+}
+
+/// What the server's answer to a question says: an answer that did not arrive
+/// (the server's end is gone) is as ready as it will be, and one that did is what
+/// its status says (`answer_of_status`).
+func answer_of(outcome: &ReplyDelivery) -> Answer {
+    if not outcome.arrived() {
+        return Answer.Ready
+    }
+    answer_of_status(outcome.byte(0))
+}
+
+/// The wait the reactor's poll makes. Everything it does is done with the wait
+/// word clear, and the table is gone by whatever there is no Waiter: it parks
+/// round the table's own deadline. A deadline that has passed is taken as it
+/// is, and parks for nothing.
+public func reactor_wait(deadline: UInt64, seen: Int) unsafe sync -> UInt {
+    rt_wait_clear()
+    let polled = reactor()[0].poll(&PortQuestions(seen: seen), deadline)
+    rt_wait_until(deadline)
+    match polled {
+        case Delivered -> return SosStatus.Ok as UInt,
+        case TimedOut -> return SosStatus.TimedOut as UInt,
+        case Woken -> return SosStatus.Woken as UInt,
+    }
+}
+
+/// The seam a task registers a descriptor through. A file or a directory is
+/// ready at once. Anything else is asked of its server, and a descriptor that is
+/// not open answers `-Invalid`, which std turns into its panic.
+///
+/// A registration with no event word (`token` 0) is left out: the ABI has it
+/// armed and never latched, so that its event rouses the poll, but std's own
+/// funnel passes a word always (`NO_EVENT_AWAITED` is one), and a registration
+/// that no task awaits has nothing to rouse.
+@export("__saw_rt_reactor_register")
+func rt_reactor_register(r: Int, fd: Int, write: Int, token: Int) unsafe -> Int {
+    if token == 0 {
+        return 0
+    }
+    let c = core()
+    let kind = try c[0].kind(fd) catch { return answer(TAG_INVALID, 0) }
+    if kind == FileKind.Regular || kind == FileKind.Directory {
+        PortQuestions(seen: 0).mark(token)
+        return 0
+    }
+    try reactor()[0].register(&PortQuestions(seen: 0), fd, write != 0, token) catch {
+        return answer(TAG_EXHAUSTED, 0)
+    }
+    return 0
+}
+
+/// A task no longer waits: its question stays with the server.
+@export("__saw_rt_reactor_unregister")
+func rt_reactor_unregister(r: Int, fd: Int, write: Int) unsafe {
+    reactor()[0].unregister(&PortQuestions(seen: 0), fd, write != 0)
+}

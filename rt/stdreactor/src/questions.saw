@@ -1,0 +1,123 @@
+//! What the table of questions asks of the kernel.
+//!
+//! A question is a `Poll` request posted on a descriptor's connection, which
+//! every server holds until the descriptor is ready. Its claim is handed to the
+//! process's one Waiter under a key, and the Waiter delivers the key when the
+//! server has answered. A `Poll` takes nothing, so an answer nobody waits for
+//! is dropped, and the next wait there asks again.
+
+/// A posted question's claim, as the kernel side numbers it.
+public struct Claim {
+    id: Int,
+}
+
+@synthesize
+extension Claim: Equatable {}
+
+/// Why a question could not be posted.
+public enum PostError {
+    /// The server or the connection has no room for one more: the question is
+    /// asked again after a pause.
+    case Full,
+    /// There is no server to ask: the descriptor is as ready as it will be, and
+    /// the read or write that follows says why it cannot go on.
+    case Dead,
+}
+
+@synthesize
+extension PostError: Equatable {}
+
+/// Why a claim could not be handed to the Waiter.
+public enum AttachError {
+    /// The Waiter or the process has no room for another attachment.
+    case Full,
+}
+
+@synthesize
+extension AttachError: Equatable {}
+
+/// What a server's answer to a question says.
+public enum Answer {
+    /// The descriptor is ready, or cannot be, and a read or write finds out.
+    case Ready,
+    /// The server had no room to hold the question, and answered at once.
+    case Refused,
+}
+
+@synthesize
+extension Answer: Equatable {}
+
+/// `ENOMEM` and `EAGAIN`, as a server answers a `Poll` it has no room to hold.
+static NO_MEMORY: UInt8 = 12
+static AGAIN: UInt8 = 11
+
+/// What the status byte of a server's answer to a question says: the two that a
+/// full table answers are a refusal, and any other is as ready as the descriptor
+/// will be, an error included, which the read or write then finds.
+public func answer_of_status(status: UInt8) -> Answer {
+    if status == NO_MEMORY || status == AGAIN { Answer.Refused } else { Answer.Ready }
+}
+
+/// What a wait on the Waiter ended in.
+public enum Waited {
+    /// The server answered the question attached under `key`.
+    case Delivery(key: UInt, answer: Answer),
+    /// The deadline came.
+    case TimedOut,
+    /// Another thread woke this one, or the wait ended for a reason that is no
+    /// answer: the caller looks again at all it waits for.
+    case Woken,
+}
+
+/// The kernel side of the table.
+///
+/// Every method may be called by several threads at once and takes no lock of
+/// the table's: the table holds its own across none of them, but `mark`.
+public trait Questions {
+    /// Post a `Poll` for `write` or reading on descriptor `fd`, and keep its
+    /// claim. It does not wait: the server answers when it has something.
+    func post(&self, fd: Int, write: Bool) unsafe -> Result<Claim, PostError>
+
+    /// Hand `claim` to the Waiter under `key`, making the Waiter first when
+    /// the process has none. A key is attached once, and is detached when its
+    /// delivery is taken. The claim is the callee's from here, whatever the
+    /// answer: an attach that is refused lets it go itself, so a caller that
+    /// let go of it too would let go of a number another thread may have by
+    /// then.
+    func attach(&self, claim: Claim, key: UInt) unsafe -> Result<Void, AttachError>
+
+    /// Detach what is attached under `key`. The table never calls it: a cancel
+    /// leaves its question with the server, and a delivery has detached its key
+    /// already. A key that is not attached ends the kernel's process.
+    func remove(&self, key: UInt) unsafe
+
+    /// Wait on the Waiter until a delivery, a wake, or `deadline` (an instant
+    /// on the monotonic clock, `NEVER_NS` for none).
+    func wait(&self, deadline: UInt64) unsafe -> Waited
+
+    /// End the wait of thread `thread`, or make its next one end at once.
+    func wake(&self, thread: Int) unsafe
+
+    /// Whether the thread has been woken since it began this poll, which a
+    /// wait that did anything first (a post, a lock, a clock) asks right before
+    /// it parks: a wake that came meanwhile is kept for the park, which would
+    /// end at once, and the thread looks again instead. Nothing the table does
+    /// between the start of a poll and this look takes a kept wake.
+    func moved(&self) unsafe -> Bool
+
+    /// The calling thread's number, as `wake` takes it.
+    func me(&self) unsafe -> Int
+
+    /// The monotonic clock, in nanoseconds.
+    func now(&self) unsafe -> UInt64
+
+    /// Latch the event word at `token`, which a task awaits, from awaiting to
+    /// ready. The runtime keeps a token's word for the life of the process, so
+    /// a latch after the task has gone is harmless to memory; it may end
+    /// another wait of that word early, which the task then finds and waits
+    /// again (runtime/ABI.md, "A nonzero token's word is never freed"). The
+    /// table is stricter than that asks: it calls `mark` only inside its lock,
+    /// for a token that is registered, so a cancel that has returned is never
+    /// followed by a write.
+    func mark(&self, token: Int) unsafe
+}

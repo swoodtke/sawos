@@ -24,10 +24,10 @@
 //! # What is not served
 //!
 //! A lock on an open file (`fs_lock`, `fs_try_lock`, `fs_unlock`) is
-//! `Unsupported`, since `nsproto` has none. `fs_readable` answers 1 for any
-//! open descriptor, so a read of a pipe or a terminal waits in the call, as it
-//! does on a host without the reactor's help, and `fs_write_now` is one write
-//! that may wait.
+//! `Unsupported`, since `nsproto` has none. `fs_readable` asks the server
+//! whether a read of a pipe, a terminal or a device would be answered now, and
+//! `fs_write_now` is one write that does not wait (`rt/stdport/src/reactor.saw`
+//! says what a task that must wait does).
 
 import nsproto.{FileKind, NsErr}
 import sosstd.core.{Core}
@@ -37,6 +37,8 @@ import sosstdport.kernel.{PortKernel}
 import sosstdstart.tags.{TAG_EXHAUSTED, TAG_INVALID, TAG_UNSUPPORTED, tag_of}
 import sosstdport.text.{c_len, hand_out}
 import sosstdport.words.{answer, answer_out, raw_code, reset, stamp, tick}
+import sosstdport.kept.{end_signaled, kept_at}
+import sosstdstart.{SIGPIPE, ends_by}
 import std.alloc.{GlobalAllocator}
 
 /// The core the start made, by address, once `bind` has it.
@@ -47,7 +49,7 @@ public func bind(core: UInt) unsafe {
     CORE_AT = core
 }
 
-func core() unsafe -> UnsafeConstPointer<Core<PortKernel>> {
+public func core() unsafe -> UnsafeConstPointer<Core<PortKernel>> {
     CORE_AT as UnsafeConstPointer<Core<PortKernel>>
 }
 
@@ -148,14 +150,55 @@ func rt_fs_write(fd: Int, buf: UnsafeConstPointer<Int8>, count: Int) unsafe -> I
     }
 }
 
-/// One write that may wait: `fs_write`'s, until the reactor can say when a
-/// stream has room. `count` below 1 is `Invalid`.
+/// One write of what a stream takes of `count` bytes now, and never waits: the
+/// bytes written, 0 when it would wait (a registration for writing wakes the
+/// task when it would not), or `-tag`. A pipe nobody reads ends the program as
+/// the signal does on a host, unless its parent left the signal ignored, and
+/// is `BrokenPipe` then. `count` below 1 is `Invalid`.
 @export("__saw_rt_fs_write_now")
 func rt_fs_write_now(fd: Int, bytes: UnsafeConstPointer<Int8>, count: Int) unsafe -> Int {
     if count < 1 {
         return answer(TAG_INVALID, 0)
     }
-    return rt_fs_write(fd, bytes, count)
+    borrow let from = ((bytes as UInt) as UnsafePointer<UInt8>)[0..count] {
+        match core()[0].write_now(fd, &from) {
+            case Ok(n) -> return n,
+            case Err(e) -> {
+                if e.code() == EAGAIN_CODE {
+                    return 0
+                }
+                if e.code() == EPIPE_CODE {
+                    let kept = kept_at()
+                    if ends_by(SIGPIPE as Int, kept[0].ignored) {
+                        end_signaled(SIGPIPE)
+                    }
+                }
+                return failed(&e)
+            },
+        }
+    }
+}
+
+/// `EAGAIN` and `EPIPE`, as a server numbers them.
+static EAGAIN_CODE: Int = 11
+static EPIPE_CODE: Int = 32
+
+/// This process's reads and writes of `fd` do not wait from now on, or do
+/// again. The mark is this table's: no server and no other process sees it.
+@export("__saw_rt_set_nonblocking")
+func rt_set_nonblocking(fd: Int) unsafe -> Int {
+    match core()[0].set_nonblocking(fd, true) {
+        case Ok(_) -> return 0,
+        case Err(e) -> return failed(&e),
+    }
+}
+
+@export("__saw_rt_set_blocking")
+func rt_set_blocking(fd: Int) unsafe -> Int {
+    match core()[0].set_nonblocking(fd, false) {
+        case Ok(_) -> return 0,
+        case Err(e) -> return failed(&e),
+    }
 }
 
 /// The new offset, or `-tag`. `whence` is 0, 1 or 2 as `lseek(2)` has it.
@@ -175,12 +218,16 @@ func rt_fs_lseek(fd: Int, offset: Int, whence: Int) unsafe -> Int {
     }
 }
 
-/// 1 for an open descriptor: a read of any kind that may wait waits in the call.
-/// `-tag` for one that is not open.
+/// Whether a read of `fd` would be answered now: 1 for a file, a directory, or
+/// a pipe, terminal or device whose server says there is something, the end or
+/// an error to read; 0 for one that would wait, which the reactor's registration
+/// then wakes for; with `wait` the call holds the thread until it is 1. `-tag`
+/// for a descriptor that is not open. The answers 2 and 3 are for hosts whose
+/// reactor refuses a descriptor or misses an end, and this one does neither.
 @export("__saw_rt_fs_readable")
 func rt_fs_readable(fd: Int, wait: Int) unsafe -> Int {
-    match core()[0].kind(fd) {
-        case Ok(_) -> return 1,
+    match core()[0].readable(fd, wait != 0) {
+        case Ok(ready) -> return if ready { 1 } else { 0 },
         case Err(e) -> return failed(&e),
     }
 }
@@ -490,4 +537,17 @@ func rt_fs_closedir(dirp: UnsafePointer<Int8>) unsafe -> Int {
         case Ok(_) -> return 0,
         case Err(e) -> return failed(&e),
     }
+}
+
+/// The wall clock in seconds since the Unix epoch: the monotonic clock and the
+/// offset the spawn record carries, the monotonic clock alone for a process
+/// that has none, and 0 for one with no clock.
+@export("__saw_rt_unix_timestamp_secs")
+func rt_unix_timestamp_secs() unsafe -> Int64 {
+    let kept = kept_at()
+    if kept[0].clock == None {
+        return 0
+    }
+    let now = try kept[0].clock!.now() catch { return 0 }
+    (Int64.from(truncating: now) + kept[0].clock_offset) / 1_000_000_000
 }

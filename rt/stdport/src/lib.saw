@@ -37,22 +37,24 @@ import bootplan.{CONSOLE_TAG}
 import nsproto.{FileKind, MAX_INLINE_DATA, Request}
 import procproto.{ProcBody, ProcRequest, RECORD_HEADER_BYTES, RecordView, TAG_NAMESPACE, TAG_POOL, TAG_PROC,
                   TAG_RECORD, fd_tag, read_record}
-import sos.{System, Process, Pool, Clock, Memory, Mapping, MapAccess, PipeInlet, SosStatus, BootSet,
+import sos.{System, Process, Pool, Clock, Memory, Mapping, MapAccess, PipeInlet, PipeReply, SosStatus, BootSet,
             BootHandleKind, HandleInfo, HandleKind, SystemRight, ProcessRight, ThreadRight,
             BOOT_SET_STORAGE_WORDS, adopt_shared_pool, sos_handle_info, sos_park}
 import sos.install.{install, install_raw_code, send_ends, set_panic_bound, STREAM_OUT, STREAM_ERR, STREAM_PANIC,
                     STREAM_REPORT}
 import sos.rt.{ThreadBlock, enter_thread_block, adopt_console}
-import sos.exec.{end_thread_tasks}
+import sos.exec.{end_thread_tasks, rt_wait_until, wait_word}
 import sosstd.core.{Core, Settings}
 import sosstd.meta.{OpenFlags}
 import sosstdport.files.{bind, read_raw_code}
-import sosstdport.kept.{Kept, bind_kept, kept_at}
+import sosstdport.kept.{Kept, bind_kept, bind_reactor, end_signaled, kept_at}
 import std.mutex.{Mutex}
-import sosstdport.pending as _
+import sosstdport.reactor.{bind_core, reactor_wait}
 import sosstdport.gates as _
+import sosstdport.unsupported as _
 import sosstdport.threads as _
 import sosstdport.words.{enter}
+import sosstdreactor.{Reactor}
 import sosstdport.text.{TAG_EXHAUSTED, c_len, give_back, hand_out}
 import sosstdstart.{text_left, EnvError, EnvTable, Layout, SIGABRT, SIGPIPE, area_bytes, default_set,
                     ends_by, exit_word, lay, signaled_word}
@@ -115,6 +117,9 @@ func _start(boot: UInt) unsafe -> Never {
     }
     CORE_AT = ((&core) as UnsafeConstPointer<Core<PortKernel>>) as UInt
     bind(CORE_AT)
+    let reactor = Reactor.new()
+    bind_reactor(((&reactor) as UnsafeConstPointer<Reactor>) as UInt)
+    bind_core(CORE_AT)
     var layout = Layout(argc: 0, argv: 0, envp: 0, sp: 0)
     let child = begin(boot, (&var block) as UnsafePointer<ThreadBlock>, &var kept, &core, &var layout)
     if child {
@@ -199,6 +204,7 @@ func stage(bytes: &[UInt8], process: &Process, set: UnsafePointer<BootSet>, kept
     }
     kept.pid = record.header.pid
     kept.ignored = record.header.ignored
+    kept.clock_offset = record.header.clock_offset
     guard var pool_handle = set[0].take(TAG_POOL) else {
         panic("sosstd: no pool was given")
     }
@@ -423,21 +429,6 @@ func write_stream(stream: UInt, at: UInt, len: UInt) unsafe sync -> Int {
 /// for a standard error that takes nothing.
 static PANIC_NS: UInt64 = 1_000_000_000
 
-/// The keys the panic's Waiter tells its Timer and a request's answer by.
-static PANIC_TIMER: UInt = 1
-static PANIC_REPLY: UInt = 2
-
-/// End the process by `signal`, as `procd` reads the word. It returns only
-/// when the process cannot end itself: a caller then refuses the write, and the
-/// kernel's panic op ends the process.
-func end_signaled(signal: UInt) unsafe sync {
-    let kept = kept_at()
-    if kept[0].process == None || (kept[0].process_rights & (ProcessRight.Exit as UInt32)) == 0 {
-        return
-    }
-    let _ = kept[0].process!.exit(signaled_word(signal))
-}
-
 /// A text sent to standard error without the output lock: a panic's, which ends
 /// the process by `SIGABRT` when it was taken (`ends`), and an error write's
 /// after a failed claim, which does not. Answers 0 when it was taken and the
@@ -482,11 +473,25 @@ func panic_left(kept: UnsafePointer<Kept>) unsafe sync -> UInt64 {
 
 /// The text as requests of inline bytes on the inlet at `inlet`, each waited
 /// for until the one second is over: whether every one was taken.
+///
+/// A send takes nothing that a program has a small row of. Its wait is the
+/// claim's own, ended by the deadline written in the thread's wait word, so it
+/// makes no Timer (a program has two) and no Waiter (it has four, and the
+/// reactor keeps one). The word is left as it was found, since the thread may
+/// be one whose word is armed: it is written for each wait and put back at the
+/// end. A wake that was kept, or comes meanwhile, does not end the send: it
+/// goes round until the deadline. It allocates nothing.
 func send_panic(inlet: UInt, kept: UnsafePointer<Kept>, at: UInt, len: UInt) unsafe sync -> Bool {
-    let waiter = try kept[0].process!.waiter_create() catch { return false }
-    let timer = try kept[0].clock!.timer_create() catch { return false }
-    try timer.arm(after_ns: panic_left(kept)) catch { return false }
-    try waiter.give(timer: move timer, key: PANIC_TIMER) catch { return false }
+    let now = try kept[0].clock!.now() catch { return false }
+    let ends = now + panic_left(kept)
+    let found = wait_word()
+    let sent = send_text(inlet, ends, at, len)
+    rt_wait_until(found)
+    return sent
+}
+
+/// The requests of `send_panic`, each answered by `ends`.
+func send_text(inlet: UInt, ends: UInt64, at: UInt, len: UInt) unsafe sync -> Bool {
     let to = inlet as UnsafePointer<PipeInlet>
     var done: UInt = 0
     while done < len {
@@ -501,31 +506,33 @@ func send_panic(inlet: UInt, kept: UnsafePointer<Kept>, at: UInt, len: UInt) uns
             i = i + 1
         }
         let frame = Request.write(n as UInt32).with_inline(&bytes, n as Int).encode()
-        let claim = try to[0].post(&frame.bytes, frame.len) catch { return false }
-        try waiter.give(reply: move claim, key: PANIC_REPLY) catch { return false }
-        let woke = try waiter.wait() catch { return false }
-        let (_, what) = (move woke).open()
-        match what {
-            case Reply(outcome) -> {
-                if not outcome.arrived() || outcome.byte(0) != 0 {
-                    return false
-                }
-            },
-            case _ -> return false,
+        var claim = try to[0].post(&frame.bytes, frame.len) catch { return false }
+        if not taken(&var claim, ends) {
+            return false
         }
         done = done + n
     }
     true
 }
 
-/// The wait the reactor's poll makes: the thread's bare park, which ends at the
-/// deadline in its wait word or at a wake.
-func park_wait(deadline: UInt64, seen: Int) unsafe sync -> UInt {
-    sos_park()
+/// Whether the claim's answer is that the request was taken, waited for until
+/// `ends`. A claim that is not answered by then is let go of with the failure.
+func taken(claim: &var PipeReply, ends: UInt64) unsafe sync -> Bool {
+    while {
+        rt_wait_until(ends)
+        match claim.resolve_in_word() {
+            case Ok(msg) -> return msg.len > 0 && msg.bytes[0] == 0,
+            case Err(status) -> {
+                if status != SosStatus.Woken {
+                    return false
+                }
+            },
+        }
+    }
 }
 
 func install_hooks() unsafe {
-    let wait: FuncPointer<(UInt64, Int) sync -> UInt> = park_wait
+    let wait: FuncPointer<(UInt64, Int) sync -> UInt> = reactor_wait
     let write: FuncPointer<(UInt, UInt, UInt) sync -> Int> = write_stream
     try install(wait, write) catch {
         panic("sosstd: the wait and writer are installed already")

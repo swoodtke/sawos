@@ -18,6 +18,7 @@
  */
 
 #define _GNU_SOURCE
+#include <errno.h>
 #include <poll.h>
 #include <setjmp.h>
 #include <signal.h>
@@ -279,6 +280,8 @@ int main(int argc, char **argv)
 	}
 	check(isatty(0) == 1, "isatty of fd 0 is 1");
 	check(isatty(1) == 1 && isatty(2) == 1, "and of fds 1 and 2");
+	errno = 0;
+	check(lseek(0, 0, SEEK_CUR) == -1 && errno == ESPIPE, "and it has no position");
 	check(tcgetattr(0, &t) == 0 && (t.c_lflag & ECHO) && (t.c_lflag & ICANON),
 	      "tcgetattr reads an echoing canonical terminal");
 	u = t;

@@ -1,0 +1,109 @@
+# An ordinary Saw program, built over the standard library's runtime, that
+# reads standard input in a task, run by a C program of the POSIX backend that
+# is `procd`'s first program: it gives the Saw program a pipe for fds 0 and 1,
+# feeds the first and says what it reads of the second. The terminal is
+# `ttyd`'s on the PL011 UART, as in `posix_tty`, and the pipes are `piped`'s.
+#
+# arm64 alone.
+format = 1
+
+[image]
+name = "std_pipes"
+board = "arm64-virt"
+tick = false
+spawner = "procd"
+arena = 0x20000
+console = "console.uart"
+
+[limits]
+processes = 64
+threads = 128
+pipes = 288
+memories = 512
+mappings = 512
+attachments = 1344
+handle-blocks = 256
+
+[root]
+package = "stock"
+
+# The pool the file server's images are allocated from, and the pool the
+# processes `procd` makes are.
+[[pool]]
+name = "images"
+len = 0x100000
+
+[[pool]]
+name = "users"
+len = 0x1800000
+
+# The pool the pipes' rings lie in: 64 KiB for each of the 32 that `piped`'s row
+# of connections allows.
+[[pool]]
+name = "rings"
+len = 0x200000
+
+[[process]]
+name = "console"
+package = "sawos:drivers/svc-uart-pl011"
+on-exit = "shutdown"
+device = { uart = "UART0" }
+
+[[process]]
+name = "namespaced"
+package = "sawos:drivers/svc-namespace"
+on-exit = "shutdown"
+
+[[process]]
+name = "imagefs"
+package = "sawos:drivers/svc-imagefs"
+on-exit = "shutdown"
+pools = { images = "images" }
+
+[[process]]
+name = "piped"
+package = "sawos:drivers/svc-pipe"
+on-exit = "shutdown"
+pools = { rings = "rings" }
+
+[[process]]
+name = "devfs"
+package = "sawos:drivers/svc-devfs"
+on-exit = "shutdown"
+
+[[process]]
+name = "procd"
+package = "sawos:drivers/svc-proc"
+clients = { pipes = "piped.pipes", ns = "namespaced.ns" }
+pools = { users = "users" }
+on-exit = "shutdown"
+inputs = { firstprograms = "tests/images/posixrun/std_pipes_first.saw" }
+
+[[process]]
+name = "ttyd"
+package = "sawos:drivers/svc-tty"
+on-exit = "shutdown"
+clients = { uart = "console.uart", proc = "procd.proc" }
+
+[[mount]]
+host = "namespaced"
+at = "/"
+server = "imagefs"
+
+[[mount]]
+host = "namespaced"
+at = "/dev"
+server = "devfs"
+
+[[mount]]
+host = "devfs"
+at = "/term"
+server = "ttyd"
+
+[archive]
+files = [
+  { path = "/bin/stdpipe", package = "sawos:posix/tests/stdpipe" },
+  { path = "/bin/std-pipe", package = "sawos:tests/std-pipe", std = true },
+  { path = "/bin/std-flood", package = "sawos:tests/std-flood", std = true },
+  { path = "/dev", dir = true, mode = 0o755 },
+]

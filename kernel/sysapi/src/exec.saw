@@ -507,6 +507,25 @@ public(package) func wake_arm() unsafe -> Bool {
     true
 }
 
+/// The calling thread's wait word, 0 for a thread with none: what a caller that
+/// arms it for a wait of its own writes back (`rt_wait_until`) when it is done.
+public func wait_word() unsafe -> UInt64 {
+    let block = own_block()
+    if (block as UInt) == 0 {
+        return 0
+    }
+    block[0].wait
+}
+
+/// Whether the calling thread's wait word is armed, a deadline or a wake in
+/// it, so that a lock wait or a park of the thread would end in `TimedOut` or
+/// `Woken`. An installed wait that takes a lock or makes a call that waits
+/// clears the word first (`rt_wait_clear`) and arms it only round its own park.
+public func wait_armed() unsafe -> Bool {
+    let block = own_block()
+    (block as UInt) != 0 && block[0].wait != 0
+}
+
 /// Put the wait word back to 0 after the op of a `wake_arm` that answered
 /// `true`. Call it with the answer: `false` does nothing.
 public(package) func wake_disarm(armed: Bool) unsafe {
@@ -713,8 +732,13 @@ func rt_reactor_destroy(r: Int) {
 }
 
 /// Wait for a reactor wake, up to `timeout_ms` milliseconds, forever when it
-/// is negative. Stores 1 through `count_out` for a wake and 0 for a timeout,
-/// and answers 0.
+/// is negative. Stores through `count_out` the events it delivered, 1 for an
+/// installed wait's delivery and 0 for a wake and for a timeout, and answers 0.
+///
+/// A wake is no event here. std tells the other threads of the tasks after a
+/// poll that took one, since a host's wake reaches one poller of many; the wake
+/// of this reactor reaches every thread by itself (`reactor_wake`), and a wake
+/// counted would have each thread it ended wake all the others again.
 ///
 ///   1. A generation moved since the thread last looked answers at once.
 ///   2. A timeout of 0 answers no wake, with no trap: the drive's poll.
@@ -725,26 +749,35 @@ func rt_reactor_destroy(r: Int) {
 ///   4. It writes its wait word, the deadline or `NEVER_NS`, parks on
 ///      nothing, and clears the word and `parked`. With a wait installed
 ///      (`set_wait_hook`) the call to it takes the place of the park.
-///   5. It marks the generation seen as it then stands, and answers 1 when
-///      the park ended in anything but `TimedOut` or the generation moved
-///      since step 1: a wake whose waker read `parked` after the clear made no
-///      trap and left no latch, and is counted all the same.
+///   5. It marks the generation seen as it then stands: a wake whose waker
+///      read `parked` after the clear made no trap and left no latch, and its
+///      caller looks again after any poll.
 ///
 /// The installed wait is `(deadline, seen) -> status`, called on the polling
 /// thread with its wait word already written (`NEVER_NS`, or the instant on
 /// the Monotonic clock the poll ends at), its `parked` set, and nothing held:
-/// it may park, and must not be called in a section. Several threads may be in
-/// it at once, each in its own poll. It must end its wait by that deadline, or
-/// by a wake of the reactor, which the kernel keeps for it if it comes before
-/// the wait's park (spec §7, "The latch": the thread's next wakeable park
-/// answers `Woken` at once), and it must not leave the wait word changed. What
-/// it answers is read by `TimedOut` alone: that the deadline came, and the poll
-/// reports no event; any other status, a wake's, a delivery's or an error's,
-/// reports one, and the poll's caller looks again at all it waits for. It may
+/// it may park, and must not be called in a section. The word is armed, so a
+/// lock wait or a park that the wait makes before its own is ended by it
+/// (`TimedOut` or `Woken`, which a lock's take panics on): a wait that takes a
+/// lock or makes a call that waits clears the word first (`rt_wait_clear`), and
+/// writes it again (`rt_wait_until`) round the park alone. Several threads may
+/// be in it at once, each in its own poll. It must end its wait by that
+/// deadline, or by a wake of the reactor, which the kernel keeps for it if it
+/// comes before the wait's park (spec §7, "The latch": the thread's next
+/// wakeable park answers `Woken` at once), and it must not leave the wait word
+/// changed (the poll writes it 0 after the wait). What
+/// it answers is read as an event or none (`events_of`): `TimedOut`, that the
+/// deadline came, and `Woken`, a wake's, are none; any other status, a
+/// delivery's or an error's, is one, for which the other threads are told. The
+/// poll's caller looks again at all it waits for in either case. It may
 /// return early at any time, for a poll that returns with nothing costs the
 /// caller one more look. It makes no park that reads the latch before its own
 /// wait unless it asks `reactor_moved(seen)` after it, since that park would
 /// eat the wake that came between the poll's look and the wait.
+///
+/// A poll made with a timeout of 0 calls the installed wait too, with the
+/// instant `1`, which has passed: the wait takes what is ready and does not
+/// park, and answers `TimedOut` when nothing is.
 ///
 /// A wake that lands as the thread leaves its park is latched by the kernel,
 /// so its next wakeable park returns early, which a poll may do.
@@ -760,11 +793,22 @@ func rt_reactor_poll(r: Int, timeout_ms: Int,
     let gen = REACTOR.load()
     if gen != seen {
         rec[R_SEEN].store(gen)
-        count_out[0] = 1
+        count_out[0] = 0
         return 0
     }
     if timeout_ms == 0 {
         count_out[0] = 0
+        let installed = WAIT_HOOK.load()
+        if installed != 0 {
+            // An installed wait takes what is ready and parks for nothing: the
+            // wait word is a past instant, which the kernel answers `TimedOut`
+            // at once when nothing is.
+            clock_the_word(block)
+            block[0].wait = PAST_NS
+            let answer = hooked_wait(installed, PAST_NS, seen)
+            block[0].wait = 0
+            count_out[0] = events_of(answer)
+        }
         return 0
     }
     rec[R_PARKED].store(1)
@@ -772,7 +816,7 @@ func rt_reactor_poll(r: Int, timeout_ms: Int,
     if moved != seen {
         rec[R_PARKED].store(0)
         rec[R_SEEN].store(moved)
-        count_out[0] = 1
+        count_out[0] = 0
         return 0
     }
     var deadline = NEVER_NS
@@ -791,11 +835,16 @@ func rt_reactor_poll(r: Int, timeout_ms: Int,
     }
     block[0].wait = 0
     rec[R_PARKED].store(0)
-    let after = REACTOR.load()
-    rec[R_SEEN].store(after)
-    let woken = answer != (SosStatus.TimedOut as UInt) || after != seen
-    count_out[0] = if woken { 1 } else { 0 }
+    rec[R_SEEN].store(REACTOR.load())
+    count_out[0] = events_of(answer)
     0
+}
+
+/// The events a poll delivered whose wait ended with `answer`: none for the
+/// deadline and for a wake, which reaches every thread by itself, and one for
+/// anything else.
+func events_of(answer: UInt) -> Int {
+    if answer == (SosStatus.TimedOut as UInt) || answer == (SosStatus.Woken as UInt) { 0 } else { 1 }
 }
 
 // -----------------------------------------------------------------------------
@@ -869,7 +918,7 @@ func rt_reactor_wake(r: Int) unsafe {
 
 /// The calling thread's ID (spec §7): the one its block keeps, read at the
 /// thread's start, or for a thread with no block, the kernel's answer now.
-public(package) func own_thread_id() unsafe -> UInt {
+public func own_thread_id() unsafe -> UInt {
     let block = own_block()
     if (block as UInt) == 0 {
         return sos_thread_id()

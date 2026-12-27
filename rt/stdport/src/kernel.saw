@@ -9,6 +9,8 @@
 import nsproto.{Frame, Request, BODY_BYTES, AREA_BYTES}
 import sos.{PipeInlet, PipeReply, PipeMsg, PipeHandles, PipeAreas, SosStatus}
 import sosstd.kernel.{Claim, Conn, Failure, Kernel, Opened, Resolve, Target}
+import sosstdport.kept.{reactor}
+import sosstdreactor.{PostError}
 import sosstdstart.{Slots}
 import sosstd.gate.{Inlets}
 import std.mutex.{Mutex}
@@ -164,6 +166,43 @@ extension PortKernel {
     }
 }
 
+extension PortKernel {
+    /// Post a `Poll` held until the description of `conn` is ready for `write`
+    /// or reading, and keep its claim. A ring that is full is `Full`, a
+    /// connection that is gone or never was is `Dead`.
+    public func post_poll(&self, conn: Conn, write: Bool) -> Result<Claim, PostError> {
+        let at = try self.inlet_at(&Target.Description(conn)) catch { return PostError.Dead }
+        let events: UInt32 = if write { POLLOUT } else { POLLIN }
+        let frame = Request.poll(events, 1).encode()
+        let reply = try post_at(at, &frame) catch {
+            if error == SosStatus.WouldBlock {
+                return PostError.Full
+            }
+            return PostError.Dead
+        }
+        let id = borrow var claims = self.claims.lock() {
+            var found = 0
+            while found < claims.len() && claims[found] != None {
+                found = found + 1
+            }
+            if found == claims.len() {
+                try claims.push(None) catch { return PostError.Full }
+            }
+            claims[found] = move reply
+            found
+        }
+        return Claim(id: id)
+    }
+
+    /// The reply the claim names, to hand to the Waiter, out of the table.
+    public func take_reply(&self, claim: &Claim) -> PipeReply? {
+        self.take_claim(&claim)
+    }
+}
+
+static POLLIN: UInt32 = 1
+static POLLOUT: UInt32 = 4
+
 extension PortKernel: Kernel {
     func exchange(&self, to: Target, req: &Request, out: &[UInt8]) -> Result<Frame, Failure> {
         let at = try self.inlet_at(&to)
@@ -237,6 +276,10 @@ extension PortKernel: Kernel {
     func drop_claim(&self, claim: Claim) {
         let gone = self.take_claim(&claim)
         let _ = move gone
+    }
+
+    func closing(&self, fd: Int) unsafe {
+        reactor()[0].forget(fd)
     }
 
     func release(&self, conn: Conn) {

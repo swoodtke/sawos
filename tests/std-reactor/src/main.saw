@@ -1,0 +1,99 @@
+// Tasks that wait on standard input. A line is typed while another task ticks:
+// the ticker says it has ticked before the line is typed, so a read that held
+// the thread would never let the line be asked for. Then a read is cancelled
+// while nothing has been typed, and the next read gets the line typed after.
+// Last, the terminal is opened by its name, a read of it begun and cancelled, and
+// it is closed, four hundred times: a descriptor that std takes for a file is read
+// with the thread held, and one whose question kept its connection runs out.
+//
+// Nothing here asks how long anything took: a task waits for what another task
+// has done.
+
+import std.console
+import std.file.{File}
+import std.path.{Path}
+
+extern "C" {
+    // How often the reactor's work found the thread's wait word armed, which
+    // it must never (`rt/stdport/src/reactor.saw`).
+    func sosstd_reactor_armed_work() safe -> Int
+}
+
+/// The ticks a ticker has made, and whether it is to stop.
+struct Ticks: NoCopy {
+    count: Atomic<Int>,
+    stop: Atomic<Int>,
+}
+
+/// Ticks until told to stop, naming each fifth tick once.
+func ticker(ticks: Arc<Ticks>, name: String) {
+    var said = false
+    while ticks.value().stop.load() == 0 {
+        sleep(Duration.ms(2))
+        let n = ticks.value().count.fetch_add(1) + 1
+        if n >= 5 && not said {
+            said = true
+            print("{} ticking", name)
+        }
+    }
+}
+
+/// One line of standard input, or what went wrong.
+func read_one() -> String {
+    let line = try console.read_line() catch {
+        return "error: {error}"
+    }
+    return line ?? "end of input"
+}
+
+/// What a read of `given` got: nothing for one that was cancelled.
+func piece(given: File) -> String? {
+    var file = move given
+    let got = try file.read(size: 64) catch { return None }
+    if got.is_empty() { None } else { try! got.to_string() }
+}
+
+/// Opens the terminal, begins a read, cancels it and closes, `rounds` times: how
+/// many of the reads ended with nothing.
+func opened(rounds: Int) -> Int {
+    var ended = 0
+    for _ in 0..rounds {
+        let group = TaskGroup()
+        let one = group.spawn(piece(try! File.open(Path("/dev/tty"))))
+        sleep(Duration.ms(1))
+        one.cancel()
+        if one.join().is_none() { ended += 1 }
+    }
+    ended
+}
+
+func main() {
+    print("ready")
+    let ticks = try! Arc(value: Ticks(count: Atomic(0), stop: Atomic(0)))
+    let group = TaskGroup()
+    let tick = group.spawn(ticker(ticks, "first"))
+    let reading = group.spawn(read_one())
+    let text = reading.join()
+    ticks.value().stop.store(1)
+    tick.join()
+    print("line: {}", text)
+    print("ticked: {}", ticks.value().count.load() >= 5)
+
+    // A read that is cancelled has taken nothing: the line typed after is the
+    // next read's.
+    let second = try! Arc(value: Ticks(count: Atomic(0), stop: Atomic(0)))
+    let again = TaskGroup()
+    let pending = again.spawn(read_one())
+    let tock = again.spawn(ticker(second, "second"))
+    while second.value().count.load() < 5 {
+        sleep(Duration.ms(2))
+    }
+    pending.cancel()
+    print("cancelled: {}", pending.join())
+    second.value().stop.store(1)
+    tock.join()
+    print("cancelled")
+    print("next: {}", read_one())
+    print("opened: {} of 400 ended with nothing read", opened(400))
+    print("armed work: {}", sosstd_reactor_armed_work())
+}

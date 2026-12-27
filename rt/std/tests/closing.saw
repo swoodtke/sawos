@@ -1,0 +1,63 @@
+// The kernel side is told of a close before the number can be had again: a
+// close that has told it and is held there still has the descriptor, so another
+// thread that opens a file meanwhile gets another number, and what the kernel
+// side keeps of the old one by number is gone before the new one can be
+// registered on.
+
+import nscore.testfs.{TestFs}
+import sosstd.core.{Core}
+import sosstd.fake.{FakeKernel}
+import sosstd.harness.{bytes, check, code_of, core_over}
+import sosstd.meta.{Access, OpenFlags}
+
+func tree() -> TestFs {
+    var t = TestFs.new()
+    let _ = t.add_file("/a", "hello")
+    t
+}
+
+func main() {
+    told_once()
+    told_before_the_number_is_free()
+    told_of_a_close_that_fails()
+}
+
+func told_once() {
+    let core = core_over(tree(), 8, 4096)
+    let fd = try! core.open(&bytes("/a")[..], OpenFlags.of(Access.ReadOnly), 0)
+    try! core.close(fd)
+    check(core.kernel.closings() == 1, "a close tells the kernel side once")
+}
+
+/// A descriptor that is not open is closed all the same as far as the kernel
+/// side is told: what it keeps by that number, if anything, goes.
+func told_of_a_close_that_fails() {
+    let core = core_over(tree(), 8, 4096)
+    check(code_of(&core.close(5)) == 9, "a descriptor that is not open is EBADF")
+    check(core.kernel.closings() == 1, "and the kernel side is told")
+}
+
+func closer(shared: Arc<Core<FakeKernel>>, fd: Int) -> Int {
+    borrow let c = shared.value() {
+        if c.close(fd).is_ok() { 0 } else { 1 }
+    }
+}
+
+func told_before_the_number_is_free() {
+    let shared = try! Arc(value: core_over(tree(), 8, 4096))
+    let group = try! TaskGroup(threads: 2)
+    borrow let core = shared.value() {
+        let fd = try! core.open(&bytes("/a")[..], OpenFlags.of(Access.ReadOnly), 0)
+        core.kernel.hold_closes(true)
+        let held = group.spawn(closer(shared, fd))
+        let told = core.kernel.wait_closing()
+        check(told == fd, "the kernel side is told of the descriptor")
+        let other = try! core.open(&bytes("/a")[..], OpenFlags.of(Access.ReadOnly), 0)
+        check(other != fd, "a file opened while it is told is another number")
+        core.kernel.hold_closes(false)
+        core.kernel.let_close()
+        check(held.join() == 0, "the close goes on")
+        let again = try! core.open(&bytes("/a")[..], OpenFlags.of(Access.ReadOnly), 0)
+        check(again == fd, "and the number is free after it")
+    }
+}

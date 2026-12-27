@@ -2,8 +2,9 @@
 //! start never returns. The seams that need its handles (the panic's text, the
 //! threads) reach it by `kept_at`.
 
-import sos.{System, Process, Pool, Clock, Memory, Mapping, PipeInlet, Thread}
-import sosstdstart.{EnvTable, Stacks}
+import sos.{System, Process, ProcessRight, Pool, Clock, Memory, Mapping, PipeInlet, Thread, Waiter}
+import sosstdstart.{EnvTable, Stacks, signaled_word}
+import sosstdreactor.{Reactor}
 import std.mutex.{Mutex}
 
 /// What a spawned thread is, for as long as its stack is: the thread, the
@@ -59,7 +60,11 @@ public struct Kept: NoCopy {
     public pid: Int,
     /// The signals the parent left ignored.
     public ignored: UInt64,
+    /// Nanoseconds from the monotonic clock to the wall clock, the record's.
+    public clock_offset: Int64,
     public threads: Mutex<Threads>,
+    /// The process's Waiter, made when the first question is asked (`reactor`).
+    public waiter: Waiter?,
 }
 
 extension Kept {
@@ -67,7 +72,8 @@ extension Kept {
     public static func new() -> Kept {
         Kept(system: None, process: None, proc: None, process_rights: 0, clock: None, pool: None,
              guard_memory: None, guard_map: None, stack_memory: None, stack_map: None,
-             env: Mutex(value: EnvTable.empty()), pid: 0, ignored: 0, threads: Mutex(value: Threads.new()))
+             env: Mutex(value: EnvTable.empty()), pid: 0, ignored: 0, clock_offset: 0, threads: Mutex(value: Threads.new()),
+             waiter: None)
     }
 }
 
@@ -82,4 +88,27 @@ public func bind_kept(at: UInt) unsafe {
 /// The start's `Kept`.
 public func kept_at() unsafe -> UnsafePointer<Kept> {
     KEPT_AT as UnsafePointer<Kept>
+}
+
+/// End the process by `signal`, as `procd` reads the word. It returns only
+/// when the process cannot end itself: a caller then refuses the write, and the
+/// kernel's panic op ends the process.
+public func end_signaled(signal: UInt) unsafe sync {
+    let kept = kept_at()
+    if kept[0].process == None || (kept[0].process_rights & (ProcessRight.Exit as UInt32)) == 0 {
+        return
+    }
+    let _ = kept[0].process!.exit(signaled_word(signal))
+}
+
+/// The table of what the tasks wait for, by address: made in the start's frame.
+unsafe static var REACTOR_AT: UInt = 0
+
+/// Keep the table the start made.
+public func bind_reactor(at: UInt) unsafe {
+    REACTOR_AT = at
+}
+
+public func reactor() unsafe -> UnsafeConstPointer<Reactor> {
+    REACTOR_AT as UnsafeConstPointer<Reactor>
 }

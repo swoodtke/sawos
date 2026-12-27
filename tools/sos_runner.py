@@ -120,6 +120,7 @@ import gatecheck
 import libctest
 import posixsuite
 import radiolink
+import stdseams
 import toolchain
 import verdicts
 
@@ -7756,6 +7757,22 @@ SEAM_ZONE_TEXT = os.path.join(POSIX_DIR, "tests", "seam", "zone", "test.zone")
 SEAM_ZONE_FILE = os.path.join(POSIX_DIR, "tests", "seam", "zone", "test")
 
 
+def _check_std_seams():
+    """`tools/stdseams.py`: the seams `std.signal` and `std.process` ask of the
+    runtime are the ones `rt/stdport/src/unsupported.saw` lists or the runtime
+    serves, none of the list is a seam they do not ask for, and each comparison
+    refuses what it is for. The std is the toolchain's."""
+    root = tc().root
+    if not root:
+        raise ToolError("the seams std asks for are read from the toolchain's "
+                        "std, and this run has no sawlang checkout")
+    try:
+        stdseams.check_red()
+        stdseams.check(REPO_ROOT, os.path.join(root, "std"))
+    except stdseams.SeamsError as e:
+        raise ToolError(f"std's seams: {e}")
+
+
 def _check_zone_file(blade_bin):
     """Hold the time-zone file of the seam suite's archive to the text it is
     made from (`vendor zone check`), and a copy one bit off must be refused by
@@ -10609,7 +10626,7 @@ def _host_key(spec, tree):
     the arguments, the files and the directories."""
     return json.dumps([tree, spec["package"], spec.get("args", []),
                        sorted(spec.get("files", {}).items()),
-                       spec.get("dirs", [])])
+                       spec.get("dirs", []), spec.get("stdin", "")])
 
 
 def _host_output(case):
@@ -10664,10 +10681,17 @@ def _host_run(spec, tree):
             os.makedirs(os.path.dirname(at), exist_ok=True)
             shutil.copyfile(_in_tree(source, tree), at)
         try:
-            proc = _run_ended([program, *spec.get("args", [])],
-                              subprocess.DEVNULL, HOST_RUN_TIMEOUT_S,
-                              HOSTED_TEST_MEMORY_BYTES, cwd=scratch,
-                              env=dict(verdicts.EMULATOR_ENV))
+            # The standard input is a file of the scratch directory's own
+            # that holds the case's text, or is empty, as `/dev/null` is.
+            fed = os.path.join(base, f"{name}.stdin")
+            with open(fed, "w") as f:
+                f.write(spec.get("stdin", ""))
+            with open(fed, "rb") as input_file:
+                proc = _run_ended([program, *spec.get("args", [])],
+                                  input_file, HOST_RUN_TIMEOUT_S,
+                                  HOSTED_TEST_MEMORY_BYTES, cwd=scratch,
+                                  env=dict(verdicts.EMULATOR_ENV))
+            os.unlink(fed)
         except ToolError as e:
             raise ToolError(f"the host's program {name}: {e}")
     finally:
@@ -17324,7 +17348,9 @@ def main():
                              "checks of the vendored packages and their "
                              "refusals, `libctest` the check of libc-test's "
                              "lists and header tests, `zone_file` that of "
-                             "the seam suite's time zone, `build_store` "
+                             "the seam suite's time zone, `std_seams` that of "
+                             "the seams std's signals and processes ask for, "
+                             "`build_store` "
                              "the build store's checks, `suite_lock` "
                              "those of `tools/suite_lock.sh`, "
                              "`case_files` those of the case files' "
@@ -18054,7 +18080,7 @@ def main():
                                "regcomp_alloc_mutant", "vendored_musl",
                                "vendored_compilerrt", "vendored_toybox",
                                "vendored_libctest", "libctest", "zone_file",
-                               "suite_parser", "suite_parser_red",
+                               "std_seams", "suite_parser", "suite_parser_red",
                                "build_store", "suite_lock", "case_files",
                                "gate_choice", "documents", "verdicts",
                                "command_tree", "command_tree_red",
@@ -18067,7 +18093,7 @@ def main():
                           "regcomp_alloc_mutant", "vendored_musl",
                           "vendored_compilerrt", "vendored_toybox",
                           "vendored_libctest", "libctest", "zone_file",
-                          "suite_parser", "suite_parser_red", "build_store",
+                          "std_seams", "suite_parser", "suite_parser_red", "build_store",
                           "suite_lock", "case_files", "gate_choice",
                           "verdicts", "command_tree", "command_tree_red",
                           "memory_bound", "memory_bound_red", "bounds_given",
@@ -18120,6 +18146,8 @@ def main():
                 _check_vendored_toybox(blade_bin)
             if "zone_file" in checks:
                 _check_zone_file(blade_bin)
+            if "std_seams" in checks:
+                _check_std_seams()
             if "vendored_libctest" in checks:
                 _check_vendored_libctest(blade_bin)
             if "libctest" in checks:
@@ -18183,6 +18211,7 @@ def main():
                     _check_vendored_compilerrt(blade_bin)
                     _check_vendored_toybox(blade_bin)
                     _check_zone_file(blade_bin)
+                    _check_std_seams()
                     _check_vendored_libctest(blade_bin)
                     _check_libctest(args.jobs)
                     _check_binary128_vectors()

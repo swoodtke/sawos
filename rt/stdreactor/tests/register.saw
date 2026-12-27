@@ -1,0 +1,243 @@
+// A task's wait and what the table asks of the kernel for it: one question for
+// a descriptor and direction while it is with the server, a new one once it is
+// answered, nothing for a cancel, and a refused question asked again later.
+
+import sosstdreactor.fake.{FakeKernel}
+import sosstdreactor.harness.{check}
+import sosstdreactor.{Answer, answer_of_status, PAUSE_MAX_NS, PAUSE_MIN_NS, Polled, Reactor, NEVER_NS}
+
+func main() {
+    one_question()
+    answered_is_not_asked()
+    cancel_leaves_the_question()
+    directions_and_descriptors()
+    close_forgets()
+    refused_is_asked_again()
+    refused_is_not_ready()
+    no_room_to_attach()
+    no_server()
+    nothing_answered()
+    a_wake_during_the_work()
+    a_first_question_refused()
+    what_a_status_says()
+}
+
+func what_a_status_says() {
+    for status in 0..256 {
+        let said = answer_of_status(status as UInt8)
+        let full = status == 11 || status == 12
+        check((said == Answer.Refused) == full, "status {status} is a full table's or an answer")
+    }
+}
+
+func one_question() {
+    let k = FakeKernel.new()
+    let r = Reactor.new()
+    try! r.register(&k, 5, false, 100)
+    check(k.posts() == 1 && k.attaches() == 1 && k.attached() == 1, "a question is posted and attached")
+    try! r.register(&k, 5, false, 101)
+    check(k.posts() == 1 && k.attaches() == 1, "a second task on the descriptor finds it asked")
+    check(k.answer(5, false, Answer.Ready), "answered")
+    check(r.poll(&k, NEVER_NS) == Polled.Delivered, "a delivery")
+    check(k.marks_of(101) == 1 && k.marks_of(100) == 0, "the token the entry holds is marked, the first's is not")
+    check(k.faults() == 0 && k.attached() == 0, "the key is detached by its delivery, and nothing faulted")
+}
+
+/// An answered question is no longer asked: the next wait posts another.
+func answered_is_not_asked() {
+    let k = FakeKernel.new()
+    let r = Reactor.new()
+    try! r.register(&k, 5, false, 100)
+    let _ = k.answer(5, false, Answer.Ready)
+    let _ = r.poll(&k, NEVER_NS)
+    try! r.register(&k, 5, false, 101)
+    check(k.posts() == 2, "a wait after the answer asks again")
+    let _ = k.answer(5, false, Answer.Ready)
+    let _ = r.poll(&k, NEVER_NS)
+    check(k.marks_of(101) == 1 && k.faults() == 0, "and its answer marks the new task")
+}
+
+/// A cancel leaves its question with the server: no call of the kernel, and
+/// the next wait on the descriptor finds it asked.
+func cancel_leaves_the_question() {
+    let k = FakeKernel.new()
+    let r = Reactor.new()
+    try! r.register(&k, 5, false, 100)
+    r.unregister(&k, 5, false)
+    k.note_cancelled(100)
+    check(k.posts() == 1 && k.drops() == 0 && k.faults() == 0 && k.attached() == 1, "a cancel asks the kernel nothing")
+    try! r.register(&k, 5, false, 101)
+    check(k.posts() == 1, "the next wait finds the question asked")
+    let _ = k.answer(5, false, Answer.Ready)
+    let _ = r.poll(&k, NEVER_NS)
+    check(k.marks_of(100) == 0 && k.marks_of(101) == 1 && k.late_marks() == 0, "and its answer is the new task's")
+    // A cancel whose question is answered before anyone waits again.
+    try! r.register(&k, 6, false, 102)
+    r.unregister(&k, 6, false)
+    k.note_cancelled(102)
+    let _ = k.answer(6, false, Answer.Ready)
+    let _ = r.poll(&k, NEVER_NS)
+    check(k.marks_of(102) == 0 && k.late_marks() == 0 && k.faults() == 0, "an answer nobody waits for is dropped")
+    r.unregister(&k, 9, true)
+    check(k.faults() == 0, "a cancel of what was never registered is nothing")
+}
+
+func directions_and_descriptors() {
+    let k = FakeKernel.new()
+    let r = Reactor.new()
+    try! r.register(&k, 5, false, 100)
+    try! r.register(&k, 5, true, 101)
+    try! r.register(&k, 6, false, 102)
+    check(k.posts() == 3, "a question for each descriptor and direction")
+    let _ = k.answer(5, true, Answer.Ready)
+    let _ = r.poll(&k, NEVER_NS)
+    check(k.marks_of(101) == 1 && k.marks_of(100) == 0 && k.marks_of(102) == 0, "an answer marks its own")
+}
+
+func close_forgets() {
+    let k = FakeKernel.new()
+    let r = Reactor.new()
+    try! r.register(&k, 5, false, 100)
+    try! r.register(&k, 6, false, 102)
+    r.forget(5)
+    let _ = k.answer(6, false, Answer.Ready)
+    let _ = r.poll(&k, NEVER_NS)
+    check(k.marks_of(102) == 1, "a close forgets its descriptor's entries and no other's")
+    let _ = k.answer(5, false, Answer.Ready)
+    check(r.poll(&k, NEVER_NS) == Polled.Delivered, "the server's answer to a closed descriptor is taken")
+    check(k.marks_of(100) == 0 && k.faults() == 0, "and finds nothing under its key")
+    try! r.register(&k, 5, false, 101)
+    check(k.posts() == 3, "a descriptor of the same number is asked again")
+    let _ = k.answer(5, false, Answer.Ready)
+    let _ = r.poll(&k, NEVER_NS)
+    check(k.marks_of(101) == 1, "and answered for the new task")
+}
+
+/// A server with no room: the question is asked again after a pause that
+/// doubles to the limit, and until then the poll's wait ends at the pause.
+func refused_is_asked_again() {
+    let k = FakeKernel.new()
+    let r = Reactor.new()
+    k.set_now(1_000)
+    k.refuse_posts(1)
+    try! r.register(&k, 5, false, 100)
+    check(k.posts() == 0 && k.marks() == 0, "a refused post is kept, not marked")
+    check(r.poll(&k, NEVER_NS) == Polled.Woken, "a wait that ends at the pause is not a timeout")
+    check(k.last_deadline() == 1_000 + PAUSE_MIN_NS, "which is the wait's deadline")
+    check(k.posts() == 0, "before the pause is over nothing is posted again")
+    k.set_now(1_000 + PAUSE_MIN_NS)
+    let _ = r.poll(&k, NEVER_NS)
+    check(k.posts() == 1 && k.attached() == 1, "after it the question is asked")
+    let _ = k.answer(5, false, Answer.Refused)
+    let _ = r.poll(&k, NEVER_NS)
+    check(k.marks() == 0 && k.posts() == 1, "a server that refuses by its answer marks nothing either")
+    // The pause doubled after the first refusal.
+    let at = 1_000 + PAUSE_MIN_NS
+    check(r.poll(&k, NEVER_NS) == Polled.Woken && k.last_deadline() == at + 2 * PAUSE_MIN_NS,
+          "the second pause is twice the first")
+    k.set_now(at + 2 * PAUSE_MIN_NS)
+    let _ = r.poll(&k, NEVER_NS)
+    check(k.posts() == 2, "and then it is asked again")
+    let _ = k.answer(5, false, Answer.Ready)
+    let _ = r.poll(&k, NEVER_NS)
+    check(k.marks_of(100) == 1 && k.faults() == 0, "the answer that comes is the task's")
+}
+
+func refused_is_not_ready() {
+    let k = FakeKernel.new()
+    let r = Reactor.new()
+    try! r.register(&k, 5, false, 100)
+    let _ = k.answer(5, false, Answer.Refused)
+    let _ = r.poll(&k, NEVER_NS)
+    check(k.marks() == 0, "a refused question is not a ready descriptor")
+    k.set_now(PAUSE_MIN_NS)
+    let _ = r.poll(&k, NEVER_NS)
+    check(k.posts() == 2, "the question is asked once more")
+    // The pause stops growing at its limit.
+    var round = 0
+    var now = PAUSE_MIN_NS
+    var pause = PAUSE_MIN_NS
+    while round < 8 {
+        let _ = k.answer(5, false, Answer.Refused)
+        let _ = r.poll(&k, NEVER_NS)
+        pause = pause * 2
+        if pause > PAUSE_MAX_NS {
+            pause = PAUSE_MAX_NS
+        }
+        let _ = r.poll(&k, NEVER_NS)
+        check(k.last_deadline() == now + pause, "the pause doubles and stops at its limit")
+        now = now + pause
+        k.set_now(now)
+        let _ = r.poll(&k, NEVER_NS)
+        round = round + 1
+    }
+    check(pause == PAUSE_MAX_NS, "the limit was reached")
+    // A task that no longer waits is not asked for.
+    let _ = k.answer(5, false, Answer.Refused)
+    let _ = r.poll(&k, NEVER_NS)
+    r.unregister(&k, 5, false)
+    let before = k.posts()
+    k.set_now(now + 10 * PAUSE_MAX_NS)
+    let _ = r.poll(&k, NEVER_NS)
+    check(k.posts() == before && k.last_deadline() == NEVER_NS, "a cancelled task's question is not asked again")
+}
+
+func no_room_to_attach() {
+    let k = FakeKernel.new()
+    let r = Reactor.new()
+    k.refuse_attaches(1)
+    try! r.register(&k, 5, false, 100)
+    check(k.posts() == 1 && k.drops() == 1 && k.attached() == 0, "a claim the Waiter refuses is let go")
+    k.set_now(PAUSE_MIN_NS)
+    let _ = r.poll(&k, NEVER_NS)
+    check(k.posts() == 2 && k.attached() == 1 && k.marks() == 0, "and the question is asked again after a pause")
+    let _ = k.answer(5, false, Answer.Ready)
+    let _ = r.poll(&k, NEVER_NS)
+    check(k.marks_of(100) == 1 && k.faults() == 0, "the task is marked by the second")
+}
+
+/// With no server to ask the descriptor is marked, and the read says why.
+func no_server() {
+    let k = FakeKernel.new()
+    let r = Reactor.new()
+    k.set_dead(true)
+    try! r.register(&k, 5, false, 100)
+    check(k.marks_of(100) == 1, "a descriptor whose server is gone is marked ready")
+}
+
+func nothing_answered() {
+    let k = FakeKernel.new()
+    let r = Reactor.new()
+    try! r.register(&k, 5, false, 100)
+    check(r.poll(&k, 777) == Polled.TimedOut && k.last_deadline() == 777, "the deadline of the poll is the wait's")
+    check(k.marks() == 0, "nothing was answered")
+}
+
+/// A wake that came while the poll was posting and locking is looked for right
+/// before the wait, and the poll goes back instead of parking.
+func a_wake_during_the_work() {
+    let k = FakeKernel.new()
+    let r = Reactor.new()
+    try! r.register(&k, 5, false, 100)
+    k.set_moved()
+    check(r.poll(&k, NEVER_NS) == Polled.Woken, "a wake that came is acted on")
+    check(k.waits() == 0, "and the wait is not made")
+    check(r.poll(&k, NEVER_NS) == Polled.TimedOut && k.waits() == 1, "the next poll waits")
+    check(k.faults() == 0, "with the look always the last call before it")
+}
+
+/// A process's first question gets no room, and it has no Waiter yet: the
+/// wait is still made with the pause as its deadline, so that the question is
+/// asked again.
+func a_first_question_refused() {
+    let k = FakeKernel.new()
+    let r = Reactor.new()
+    k.set_now(10)
+    k.refuse_posts(1)
+    try! r.register(&k, 5, false, 100)
+    check(r.poll(&k, NEVER_NS) == Polled.Woken && k.last_deadline() == 10 + PAUSE_MIN_NS,
+          "the wait ends when the pause does")
+    k.set_now(10 + PAUSE_MIN_NS)
+    let _ = r.poll(&k, NEVER_NS)
+    check(k.posts() == 1 && k.attached() == 1, "and the question is asked then")
+}

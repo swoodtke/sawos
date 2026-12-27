@@ -1,0 +1,294 @@
+format = 1
+
+[[case]]
+name = "std_reactor"
+# An ordinary Saw program as `procd`'s first program, with the terminal as fds
+# 0, 1 and 2 (`tests/images/std_reactor_arm64.toml`): one task reads a line while
+# another ticks. The ticker says it has ticked before anything is typed, and
+# the line is typed after that, so a read that held the thread would never be
+# asked for its line (the dialogue would wait for a line nobody prints). Then a
+# read is cancelled with nothing typed, and the line typed after is the next
+# read's. Last, the terminal is opened by its name, read in a task, cancelled and
+# closed, four hundred times.
+arches = ["arm64"]
+image-file = { arm64 = "std_reactor_arm64.toml" }
+dialogue = [
+  { after = "first ticking", type = "hello\n" },
+  { after = "cancelled\r\n", type = "xyz\n" },
+]
+expect-out = [
+  "{banner}",
+  "ready",
+  "first ticking",
+  "line: hello",
+  "ticked: true",
+  "second ticking",
+  "cancelled: ",
+  "next: xyz",
+  "opened: 400 of 400 ended with nothing read",
+  "armed work: 0",
+  "root: procd ended status=65536",
+]
+expect-absent = ["FAILED"]
+
+[[case]]
+name = "std_reactor_mutant_held"
+# A read that waits in the call, as a host's does when it cannot ask first
+# (readiness always yes, and no request flagged to be answered now): the
+# ticking task never runs, the line the dialogue waits to type after it is never
+# asked for, and the run ends at the harness's timeout.
+like = "std_reactor"
+red-by = ["QEMU hung"]
+timeout-red = "the read holds the thread in the server, so the ticker that the dialogue waits for never runs, and nothing is typed, printed or ended: only the harness's timeout ends the process"
+
+[[case.mutate]]
+package = "rt/stdport"
+file = "src/files.saw"
+old = "        case Ok(ready) -> return if ready { 1 } else { 0 },"
+new = "        case Ok(_) -> return 1,"
+
+[[case.mutate]]
+package = "rt/std"
+file = "src/core.saw"
+old = "              read_now: waits && (fd == 0 || self.descs[d].nonblock),\n"
+new = "              read_now: false,\n"
+
+[[case]]
+name = "std_reactor_mutant_terminal_position"
+# The terminal's server answers a seek with a position, so std takes an opened
+# terminal for a file and reads it with the thread held.
+like = "std_reactor"
+red-by = ["QEMU hung"]
+timeout-red = "the first read of the opened terminal holds the thread, so the task that is to cancel it never runs, and nothing is typed: only the harness's timeout ends the process"
+
+[[case.mutate]]
+package = "drivers/nscore"
+file = "src/serve.saw"
+old = "        if d.kind == FileKind.Terminal {\n            self.refuse(&var port, inc.ob, NsErr.ESPIPE)\n            return\n        }\n"
+new = ""
+
+[[case]]
+name = "std_reactor_mutant_lease_kept"
+# A question keeps its lease of the descriptor, so the connection of one that is
+# closed stays, and the terminal cannot be opened again after a few.
+like = "std_reactor"
+red-by = ["opened: 400 of 400 ended with nothing read"]
+
+[[case.mutate]]
+package = "rt/stdport"
+file = "src/reactor.saw"
+old = "        c[0].end_lease(&lease)\n"
+new = ""
+
+[[case]]
+name = "std_reactor_busy"
+# A task that waits for a line beside one that is always ready, on one thread: the
+# thread never parks, and takes the answer in the look it makes every so often.
+# The line is typed once the busy task has gone round a thousand times after the
+# other began to wait. The image has a tick (`tests/images/std_reactor_busy_arm64.toml`),
+# without which a thread that never waits leaves the servers no turn. Then the
+# wall clock, which is the monotonic one and the offset of the spawn record.
+arches = ["arm64"]
+image-file = { arm64 = "std_reactor_busy_arm64.toml" }
+dialogue = [
+  { after = "round and round", type = "hello\n" },
+]
+expect-out = [
+  "{banner}",
+  "round and round",
+  "line: hello",
+  "the clock is past 2020: true",
+  "root: procd ended status=65536",
+]
+expect-absent = ["FAILED"]
+
+[[case]]
+name = "std_reactor_busy_mutant_never_looks"
+# A poll that may not wait does not call the installed wait.
+like = "std_reactor_busy"
+red-by = ["QEMU hung"]
+timeout-red = "the thread never parks and never takes the answer that has come, so the busy task goes round for good: only the harness's timeout ends the process"
+
+[[case.mutate]]
+package = "kernel/sysapi"
+file = "src/exec.saw"
+old = "        if installed != 0 {\n            // An installed wait takes"
+new = "        if false {\n            // An installed wait takes"
+
+[[case]]
+name = "std_reactor_busy_mutant_boot_clock"
+# The wall clock leaves the record's offset out.
+like = "std_reactor_busy"
+red-by = ["the clock is past 2020: true"]
+
+[[case.mutate]]
+package = "rt/stdport"
+file = "src/files.saw"
+old = "(Int64.from(truncating: now) + kept[0].clock_offset) / 1_000_000_000"
+new = "Int64.from(truncating: now) / 1_000_000_000"
+
+[[case]]
+name = "std_reactor_threads"
+# Two threads of one group, a task that reads a line on one and a task that
+# ticks on the other: the line is typed after the ticker has said so, and the
+# task that took the answer wakes the thread whose task it marks. Then a thread
+# of its own reads a line, held in the read, while a task of the main thread
+# ticks and says so before the line is typed. Last, two tasks that nap on three
+# threads cost a wake a nap, and never many.
+arches = ["arm64"]
+image-file = { arm64 = "std_reactor_threads_arm64.toml" }
+dialogue = [
+  { after = "pool ticking", type = "hello\n" },
+  { after = "thread ticking", type = "abc\n" },
+]
+expect-out = [
+  "{banner}",
+  "ready",
+  "pool ticking",
+  "pool line: hello",
+  "pool ticked: true",
+  "thread ticking",
+  "thread line: abc",
+  "thread ticked: true",
+  "naps cost few wakes: true",
+  "root: procd ended status=65536",
+]
+expect-absent = ["FAILED"]
+
+[[case]]
+name = "std_reactor_threads_mutant_wake_counted"
+# The poll counts a wake as an event, so std has each thread that a wake ended
+# wake all the others: the naps cost some thirty each.
+like = "std_reactor_threads"
+red-by = ["naps cost few wakes: true"]
+
+[[case.mutate]]
+package = "kernel/sysapi"
+file = "src/exec.saw"
+old = '''
+    if answer == (SosStatus.TimedOut as UInt) || answer == (SosStatus.Woken as UInt) { 0 } else { 1 }
+'''
+new = '''
+    if answer == (SosStatus.TimedOut as UInt) { 0 } else { 1 }
+'''
+
+[[case.mutate]]
+package = "kernel/sysapi"
+file = "src/exec.saw"
+old = "        rec[R_SEEN].store(gen)\n        count_out[0] = 0\n"
+new = "        rec[R_SEEN].store(gen)\n        count_out[0] = 1\n"
+
+[[case.mutate]]
+package = "kernel/sysapi"
+file = "src/exec.saw"
+old = "        rec[R_SEEN].store(moved)\n        count_out[0] = 0\n"
+new = "        rec[R_SEEN].store(moved)\n        count_out[0] = 1\n"
+
+[[case]]
+name = "std_pipes"
+# An ordinary Saw program reads standard input in a task from a pipe that a C
+# program of the POSIX backend feeds (`tests/images/std_pipes_arm64.toml`): a
+# line is written only after the program has said it is waiting, and the next
+# after the program has said it got the line. The same program is built for the
+# host and run with the same lines on its standard input, and what it prints is
+# what the guest's C program says it printed, line for line.
+arches = ["arm64"]
+image-file = { arm64 = "std_pipes_arm64.toml" }
+timeout-s = 120
+expect-out = [
+  "{banner}",
+  "std: ready",
+  "std: ticking",
+  "std: got one",
+  "std: got two",
+  "std: got three",
+  "std: end after 3 lines",
+  "std: status 0",
+  "std: bytes 1288895 lines 200000",
+  "std: status 0",
+  "std: y\n",
+  "std: second status 0",
+  "std: first status 13",
+  "root: procd ended status=65536",
+]
+expect-absent = ["FAILED"]
+
+[case.same-as-host]
+package = "tests/std-pipe"
+stdin = "one\ntwo\nthree\n"
+prefix = "std: "
+then = "status 0"
+
+[[case]]
+name = "std_pipes_mutant_unmarked"
+# The task's mark is never made: the reader parks for the line, the line comes,
+# and the task is not told.
+like = "std_pipes"
+red-by = ["QEMU hung"]
+timeout-red = "the reader's task is never marked, so it waits for a line that has come, the C program waits for the answer to it, and only the harness's timeout ends the machine"
+timeout-s = 30
+
+[[case.mutate]]
+package = "rt/stdport"
+file = "src/reactor.saw"
+old = "        let _ = word[0].compare_exchange(-1, 0)\n"
+new = "        let _ = word[0].load()\n"
+
+[[case]]
+name = "std_reactor_mutant_armed"
+# The installed wait leaves the thread's wait word armed while the table takes
+# its locks, which a contended lock then ends in `TimedOut` or `Woken` and panics
+# on; here the count of work done with the word armed is not 0.
+like = "std_reactor"
+red-by = ["missing expected output 'armed work: 0"]
+
+[[case.mutate]]
+package = "rt/stdport"
+file = "src/reactor.saw"
+old = "    rt_wait_clear()\n    let polled = reactor()[0].poll("
+new = "    let polled = reactor()[0].poll("
+
+[[case]]
+name = "std_pipes_repeat"
+# A program that fills a pipe, into one that reads three lines and ends,
+# fifty times in one boot: each time the reader ends with status 0 and the
+# writer by `SIGPIPE`, and every pipe, connection and Waiter of the runs is
+# given back, or the boot would run out of one.
+arches = ["arm64"]
+image-file = { arm64 = "std_pipes_repeat_arm64.toml" }
+timeout-s = 300
+expect-out = [
+  "{banner}",
+  "std: 50 of 50 ended as they should",
+  "root: procd ended status=65536",
+]
+expect-absent = ["FAILED"]
+
+[[case]]
+name = "std_pipes_full"
+# A task writes 200,000 bytes into a pipe that nobody reads until another task of
+# the same thread has ticked, so the write waits as a task and not with the thread.
+# Then every byte is read and looked at. The second time the reader closes its end
+# instead, and the program ends by `SIGPIPE`.
+arches = ["arm64"]
+image-file = { arm64 = "std_pipes_full_arm64.toml" }
+timeout-s = 120
+expect-out = [
+  "{banner}",
+  'std: full: 200000 bytes, 0 wrong, said "wrote 200000", status 0',
+  'std: shut: 0 bytes, 0 wrong, said "", status 13',
+  "root: procd ended status=65536",
+]
+expect-absent = ["FAILED"]
+
+[[case]]
+name = "std_pipes_full_mutant_no_signal"
+# A write that is answered now, on a pipe nobody can read, does not end the program.
+like = "std_pipes_full"
+red-by = ['std: shut: 0 bytes, 0 wrong, said "", status 13']
+
+[[case.mutate]]
+package = "rt/stdport"
+file = "src/files.saw"
+old = "                    if ends_by(SIGPIPE as Int, kept[0].ignored) {\n                        end_signaled(SIGPIPE)\n                    }\n"
+new = ""

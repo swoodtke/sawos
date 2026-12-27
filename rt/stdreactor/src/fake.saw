@@ -1,0 +1,377 @@
+//! A `Questions` that faults as the kernel does, and that the tests play the
+//! servers of.
+//!
+//! The kernel ends the process for a `remove` of a key that is not attached (a
+//! delivery detaches its key as it is taken) and for a key attached twice;
+//! here each is a fault the test reads (`faults`), so that a table that makes
+//! one is red and the run goes on. Nothing waits: `wait` answers what is ready,
+//! else a wake that was made, else that the deadline came.
+//!
+//! A test is the server: `answer` answers the oldest question asked on a
+//! descriptor and direction, whether its claim has been given to the Waiter
+//! yet or not. An answer that comes before the claim is attached is delivered
+//! at the attach, which is a delivery made before the thread that waits for it
+//! has run.
+
+import sosstdreactor.questions.{Answer, AttachError, Claim, PostError, Questions, Waited}
+import std.mutex.{Mutex}
+
+struct FakeClaim {
+    id: Int,
+    fd: Int,
+    write: Bool,
+    /// The key it is attached under, or 0.
+    key: UInt,
+    answered: Bool,
+    answer: Answer,
+    let_go: Bool,
+    /// Whether `attach` has had it: the claim is the callee's from then on.
+    consumed: Bool,
+}
+
+struct Delivery {
+    key: UInt,
+    answer: Answer,
+}
+
+/// What the fake keeps, which the test reads.
+struct FakeState: NoCopy {
+    claims: Vector<FakeClaim>,
+    ready: Vector<Delivery>,
+    attached: Vector<UInt>,
+    used: Vector<UInt>,
+    marks: Vector<Int>,
+    wakes: Vector<Int>,
+    cancelled: Vector<Int>,
+    faults: Vector<String>,
+    next_claim: Int,
+    posts: Int,
+    attaches: Int,
+    drops: Int,
+    waits: Int,
+    late_marks: Int,
+    full_posts: Int,
+    full_attaches: Int,
+    dead: Bool,
+    me: Int,
+    now: UInt64,
+    wake_pending: Int,
+    last_deadline: UInt64,
+    /// A wake the next `moved` reports, once.
+    moved_next: Bool,
+    /// Whether `moved` has been asked since the last wait, and how many of the
+    /// other calls have been made since it was.
+    looked: Bool,
+    since_look: Int,
+}
+
+public struct FakeKernel: NoCopy {
+    private state: Mutex<FakeState>,
+}
+
+extension FakeKernel {
+    public static func new() -> FakeKernel {
+        FakeKernel(state: Mutex(value: FakeState(
+            claims: Vector<FakeClaim>(), ready: Vector<Delivery>(), attached: Vector<UInt>(),
+            used: Vector<UInt>(), marks: Vector<Int>(), wakes: Vector<Int>(),
+            cancelled: Vector<Int>(), faults: Vector<String>(), next_claim: 1, posts: 0,
+            attaches: 0, drops: 0, waits: 0, late_marks: 0, full_posts: 0, full_attaches: 0,
+            dead: false, me: 1, now: 0, wake_pending: 0, last_deadline: 0,
+            moved_next: false, looked: false, since_look: 0)))
+    }
+
+    /// The next `moved` answers that a wake came.
+    public func set_moved(&self) {
+        borrow var s = self.state.lock() { s.moved_next = true }
+    }
+
+    /// The thread that makes the calls from now on.
+    public func set_me(&self, thread: Int) {
+        borrow var s = self.state.lock() { s.me = thread }
+    }
+
+    public func set_now(&self, now: UInt64) {
+        borrow var s = self.state.lock() { s.now = now }
+    }
+
+    /// The next `n` posts are refused for want of room.
+    public func refuse_posts(&self, n: Int) {
+        borrow var s = self.state.lock() { s.full_posts = n }
+    }
+
+    /// The next `n` attaches are refused for want of room.
+    public func refuse_attaches(&self, n: Int) {
+        borrow var s = self.state.lock() { s.full_attaches = n }
+    }
+
+    /// No server: every post fails.
+    public func set_dead(&self, dead: Bool) {
+        borrow var s = self.state.lock() { s.dead = dead }
+    }
+
+    /// The task of `token` has been cancelled, and the cancel has returned: a
+    /// mark of it from here on is a late one.
+    public func note_cancelled(&self, token: Int) {
+        borrow var s = self.state.lock() { try! s.cancelled.push(token) }
+    }
+
+    /// The server answers the oldest question not yet answered on `fd` and the
+    /// direction. Answers whether there was one.
+    public func answer(&self, fd: Int, write: Bool, answer: Answer) -> Bool {
+        borrow var s = self.state.lock() {
+            var i = 0
+            while i < s.claims.len() {
+                let c = s.claims[i]
+                if c.fd == fd && c.write == write && not c.answered && not c.let_go {
+                    s.claims[i].answered = true
+                    s.claims[i].answer = answer
+                    if c.key != 0 {
+                        try! s.ready.push(Delivery(key: c.key, answer: answer))
+                    }
+                    return true
+                }
+                i = i + 1
+            }
+            return false
+        }
+    }
+
+    /// How many questions were posted.
+    public func posts(&self) -> Int {
+        borrow var s = self.state.lock() { s.posts }
+    }
+
+    public func attaches(&self) -> Int {
+        borrow var s = self.state.lock() { s.attaches }
+    }
+
+    public func drops(&self) -> Int {
+        borrow var s = self.state.lock() { s.drops }
+    }
+
+    public func waits(&self) -> Int {
+        borrow var s = self.state.lock() { s.waits }
+    }
+
+    public func marks(&self) -> Int {
+        borrow var s = self.state.lock() { s.marks.len() }
+    }
+
+    /// How many times `token` was marked.
+    public func marks_of(&self, token: Int) -> Int {
+        borrow var s = self.state.lock() {
+            var n = 0
+            var i = 0
+            while i < s.marks.len() {
+                if s.marks[i] == token {
+                    n = n + 1
+                }
+                i = i + 1
+            }
+            return n
+        }
+    }
+
+    public func wakes(&self) -> Int {
+        borrow var s = self.state.lock() { s.wakes.len() }
+    }
+
+    /// How many times thread `thread` was woken.
+    public func wakes_of(&self, thread: Int) -> Int {
+        borrow var s = self.state.lock() {
+            var n = 0
+            var i = 0
+            while i < s.wakes.len() {
+                if s.wakes[i] == thread {
+                    n = n + 1
+                }
+                i = i + 1
+            }
+            return n
+        }
+    }
+
+    /// Marks of a task whose cancel had returned.
+    public func late_marks(&self) -> Int {
+        borrow var s = self.state.lock() { s.late_marks }
+    }
+
+    /// The faults the kernel would have ended the process for.
+    public func faults(&self) -> Int {
+        borrow var s = self.state.lock() { s.faults.len() }
+    }
+
+    /// How many keys are attached, and how many answers wait to be taken.
+    public func attached(&self) -> Int {
+        borrow var s = self.state.lock() { s.attached.len() }
+    }
+
+    public func ready(&self) -> Int {
+        borrow var s = self.state.lock() { s.ready.len() }
+    }
+
+    /// The deadline of the last wait.
+    public func last_deadline(&self) -> UInt64 {
+        borrow var s = self.state.lock() { s.last_deadline }
+    }
+}
+
+func index_of(keys: &Vector<UInt>, key: UInt) -> Int {
+    var i = 0
+    while i < keys.len() {
+        if keys[i] == key {
+            return i
+        }
+        i = i + 1
+    }
+    -1
+}
+
+extension FakeKernel: Questions {
+    func post(&self, fd: Int, write: Bool) unsafe -> Result<Claim, PostError> {
+        borrow var s = self.state.lock() {
+            s.since_look = s.since_look + 1
+            if s.dead {
+                return PostError.Dead
+            }
+            if s.full_posts > 0 {
+                s.full_posts = s.full_posts - 1
+                return PostError.Full
+            }
+            let id = s.next_claim
+            s.next_claim = s.next_claim + 1
+            s.posts = s.posts + 1
+            try! s.claims.push(FakeClaim(id: id, fd: fd, write: write, key: 0, answered: false,
+                                         answer: Answer.Ready, let_go: false, consumed: false))
+            return Claim(id: id)
+        }
+    }
+
+    func attach(&self, claim: Claim, key: UInt) unsafe -> Result<Void, AttachError> {
+        borrow var s = self.state.lock() {
+            s.since_look = s.since_look + 1
+            var at = 0
+            while at < s.claims.len() && s.claims[at].id != claim.id {
+                at = at + 1
+            }
+            if at == s.claims.len() {
+                try! s.faults.push("a claim that is not there")
+                return
+            }
+            if s.claims[at].consumed {
+                try! s.faults.push("a claim consumed twice")
+                return
+            }
+            s.claims[at].consumed = true
+            if s.full_attaches > 0 {
+                s.full_attaches = s.full_attaches - 1
+                s.claims[at].let_go = true
+                s.drops = s.drops + 1
+                return AttachError.Full
+            }
+            if index_of(&s.used, key) >= 0 {
+                try! s.faults.push("a key attached twice")
+            }
+            try! s.used.push(key)
+            s.attaches = s.attaches + 1
+            s.claims[at].key = key
+            try! s.attached.push(key)
+            if s.claims[at].answered {
+                try! s.ready.push(Delivery(key: key, answer: s.claims[at].answer))
+            }
+            return
+        }
+    }
+
+    func remove(&self, key: UInt) unsafe {
+        borrow var s = self.state.lock() {
+            s.since_look = s.since_look + 1
+            let at = index_of(&s.attached, key)
+            if at < 0 {
+                try! s.faults.push("remove of a key that is gone")
+                return
+            }
+            let _ = s.attached.remove(at: at)
+        }
+    }
+
+    func moved(&self) unsafe -> Bool {
+        borrow var s = self.state.lock() {
+            s.looked = true
+            s.since_look = 0
+            let was = s.moved_next
+            s.moved_next = false
+            return was
+        }
+    }
+
+    func wait(&self, deadline: UInt64) unsafe -> Waited {
+        borrow var s = self.state.lock() {
+            if not s.looked {
+                try! s.faults.push("a wait with no look at the wake before it")
+            }
+            if s.since_look != 0 {
+                try! s.faults.push("a call between the look at the wake and the wait")
+            }
+            s.looked = false
+            s.waits = s.waits + 1
+            s.last_deadline = deadline
+            if s.ready.len() > 0 {
+                let d = s.ready.remove(at: 0)
+                let at = index_of(&s.attached, d.key)
+                if at >= 0 {
+                    let _ = s.attached.remove(at: at)
+                }
+                return Waited.Delivery(key: d.key, answer: d.answer)
+            }
+            if s.wake_pending > 0 {
+                s.wake_pending = s.wake_pending - 1
+                return Waited.Woken
+            }
+            return Waited.TimedOut
+        }
+    }
+
+    func wake(&self, thread: Int) unsafe {
+        borrow var s = self.state.lock() {
+            s.since_look = s.since_look + 1
+            try! s.wakes.push(thread)
+            s.wake_pending = s.wake_pending + 1
+        }
+    }
+
+    func me(&self) unsafe -> Int {
+        borrow var s = self.state.lock() {
+            s.since_look = s.since_look + 1
+            s.me
+        }
+    }
+
+    func now(&self) unsafe -> UInt64 {
+        borrow var s = self.state.lock() {
+            s.since_look = s.since_look + 1
+            s.now
+        }
+    }
+
+    func mark(&self, token: Int) unsafe {
+        borrow var s = self.state.lock() {
+            s.since_look = s.since_look + 1
+            try! s.marks.push(token)
+            if index_of_int(&s.cancelled, token) >= 0 {
+                s.late_marks = s.late_marks + 1
+            }
+        }
+    }
+}
+
+func index_of_int(items: &Vector<Int>, item: Int) -> Int {
+    var i = 0
+    while i < items.len() {
+        if items[i] == item {
+            return i
+        }
+        i = i + 1
+    }
+    -1
+}

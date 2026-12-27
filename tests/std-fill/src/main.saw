@@ -1,0 +1,55 @@
+// A task that writes more than a pipe holds, beside a task that ticks. The ticker
+// says `ticking` on standard error once it has ticked five times after the write
+// began, and whoever reads the pipe reads nothing before that: a write that held
+// the thread would never let it be said.
+
+import std.data.{Data}
+import std.file.{File}
+import std.path.{Path}
+
+struct Shared: NoCopy {
+    began: Atomic<Int>,
+    stop: Atomic<Int>,
+}
+
+static TOTAL: Int = 200_000
+
+func ticker(s: Arc<Shared>) {
+    var n = 0
+    while s.value().stop.load() == 0 {
+        sleep(Duration.ms(2))
+        if s.value().began.load() == 0 { continue }
+        n += 1
+        if n == 5 { print_error("ticking") }
+    }
+}
+
+/// Byte `i` is `i % 251`, so a piece that is lost, doubled or out of its place
+/// shows.
+func pattern() -> Data {
+    var data = Data()
+    for i in 0..TOTAL { try! data.push((i % 251) as UInt8) }
+    data
+}
+
+func write_all(s: Arc<Shared>, data: Data) -> Int {
+    s.value().began.store(1)
+    let out = try! File.open_append(Path("/dev/stdout"))
+    let n = try out.write(data) catch {
+        print_error("error: {error}")
+        return -1
+    }
+    n
+}
+
+func main() {
+    let s = try! Arc(value: Shared(began: Atomic(0), stop: Atomic(0)))
+    let data = pattern()
+    let group = TaskGroup()
+    let tick = group.spawn(ticker(s))
+    let writing = group.spawn(write_all(s, data))
+    let n = writing.join()
+    s.value().stop.store(1)
+    tick.join()
+    print_error("wrote {n}")
+}

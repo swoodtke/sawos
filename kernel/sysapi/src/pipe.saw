@@ -897,6 +897,35 @@ func wait_wakeably(handle: WaiterHandle) unsafe -> Result<WaitResult, SosStatus>
     return decode_wait(&buf)
 }
 
+extension Waiter {
+    /// The wait an installed reactor wait makes (`sos.install`): the thread's
+    /// wait word is the one the poll wrote, a deadline or a wakeable wait with
+    /// none, and it is left as it was. It drives no task, since the poll that
+    /// called the installed wait is the thread's task driver already. A wake of
+    /// the reactor ends it `Err(SosStatus.Woken)` and the deadline
+    /// `Err(SosStatus.TimedOut)`, and nothing was taken then; a delivery is
+    /// taken as `wait` takes it.
+    public func wait_in_poll(&self) -> Result<WaitResult, SosStatus> {
+        wait_as_armed(self.handle)
+    }
+}
+
+/// The `unsafe` half of `Waiter.wait_in_poll`, as `wait_into_frame` is of
+/// `wait` with no drive and no wait word of its own.
+func wait_as_armed(handle: WaiterHandle) unsafe -> Result<WaitResult, SosStatus> {
+    var buf = WaitBuffer(header: [0; WAIT_HEADER_WORDS],
+                         meta: PipeMsgMeta(len: 0, kinds: [0; PIPE_MSG_HANDLES],
+                                           areas: [0; PIPE_MSG_AREAS]),
+                         handles: [NO_HANDLE; WAIT_HANDLE_SLOTS],
+                         areas: [0; PIPE_MSG_AREAS],
+                         sender: 0,
+                         body: [0; PIPE_BODY_BYTES])
+    let raw = sos_waiter_wait(handle, (&var buf.header) as UnsafePointer<UInt>,
+                              wait_record_bytes() as UInt)
+    try checked(raw)
+    return decode_wait(&buf)
+}
+
 /// A handle to a PipeInlet, the client end of a connection, where requests flow
 /// in (spec §2.1).
 ///
@@ -1774,6 +1803,18 @@ extension PipeReply {
         resolve_wakeably(&var self.handle)
     }
 
+    /// `resolve`, ended by the calling thread's wait word as the caller wrote it
+    /// (`sos.exec.rt_wait_until`): a deadline, or a wake with none. `Err(TimedOut)`
+    /// at the deadline and `Err(Woken)` at a wake, latched or not, consume
+    /// nothing: the claim is still the caller's, and the same call can be made
+    /// again, which goes round a wake until the deadline. Every other answer
+    /// spends the claim. It drives no task and does not touch the word, so it
+    /// serves a caller that may be inside a panic, or in a thread whose word is
+    /// armed already; a word of 0 parks without end.
+    public func resolve_in_word(&var self) -> Result<PipeMsg, SosStatus> {
+        resolve_as_armed(&var self.handle)
+    }
+
     /// Take the reply if it is there, and let the claim go if it is not.
     /// Requires `PipeReplyRight.Resolve`.
     ///
@@ -1875,6 +1916,31 @@ func resolve_wakeably(handle: &var PipeReplyHandle) unsafe -> Result<PipeMsg, So
     wake_disarm(armed)
     if armed && ended_early(raw) {
         return SosStatus.Woken
+    }
+    handle = PipeReplyHandle(NO_HANDLE)
+    try checked(raw)
+    return msg_of(&rec.meta, &rec.handles, &rec.areas, rec.sender, &rec.bytes)
+}
+
+/// The `unsafe` half of `PipeReply.resolve_in_word`: `Resolve` on the claim
+/// `handle` names with the wait word as the caller left it. A `TimedOut` or a
+/// `Woken` answer leaves the claim in place; any other spends it, and the word
+/// is replaced with `NO_HANDLE`.
+func resolve_as_armed(handle: &var PipeReplyHandle) unsafe -> Result<PipeMsg, SosStatus> {
+    var rec = PipeMsgRecord(meta: PipeMsgMeta(len: 0,
+                                              kinds: [0; PIPE_MSG_HANDLES],
+                                              areas: [0; PIPE_MSG_AREAS]),
+                            handles: [NO_HANDLE; PIPE_MSG_HANDLES],
+                            areas: [0; PIPE_MSG_AREAS],
+                            sender: 0,
+                            bytes: [0; PIPE_BODY_BYTES])
+    var value: UInt = 0
+    let raw = sos_pipe_reply_resolve(handle,
+                                     (&var rec) as UnsafePointer<UInt>,
+                                     pipe_msg_record_bytes() as UInt,
+                                     (&var value) as UnsafePointer<UInt>)
+    if ended_early(raw) {
+        try checked(raw)
     }
     handle = PipeReplyHandle(NO_HANDLE)
     try checked(raw)

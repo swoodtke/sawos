@@ -1,0 +1,140 @@
+// Which requests are sent flagged to be answered now (`FLAG_NOWAIT`): a read
+// or write of a pipe, a terminal or a device that this process marked, and
+// every read of descriptor 0; never a regular file's; and the two questions a
+// reactor's task asks, whether a read would be answered and a write that does
+// not wait.
+
+import nscore.testfs.{TestFs}
+import nsproto.{FLAG_NOWAIT, FileKind}
+import sosstd.core.{Core}
+import sosstd.fake.{FakeKernel}
+import sosstd.kernel.{Conn}
+import sosstd.harness.{bytes, check, code_of, core_for, filled}
+import sosstd.meta.{Access, OpenFlags}
+
+static NOWAIT: UInt8 = 32
+static POLLIN_BIT: UInt64 = 1
+
+func tree() -> TestFs {
+    var t = TestFs.new()
+    let _ = t.add_file("/file", "abc")
+    let _ = t.add_node("/pipe", FileKind.Pipe)
+    let _ = t.add_node("/term", FileKind.Terminal)
+    t
+}
+
+func main() {
+    marked()
+    standard_input()
+    regular_file()
+    readable()
+    write_now()
+    the_mark_does_not_outlive_its_description()
+}
+
+func flagged(core: &Core<FakeKernel>) -> Bool {
+    (core.kernel.last_flags() & NOWAIT) != 0
+}
+
+func marked() {
+    let core = core_for(tree())
+    // Descriptor 0 is the shared standard input, so the first is not it.
+    let _zero = try! core.open(&bytes("/file")[..], OpenFlags.of(Access.ReadOnly), 0)
+    let fd = try! core.open(&bytes("/pipe")[..], OpenFlags.of(Access.ReadWrite), 0)
+    var buf = filled(8, 0)
+    let _ = core.read(fd, &var buf[..])
+    check(not flagged(&core), "a read of an unmarked pipe is held as it always was")
+    try! core.set_nonblocking(fd, true)
+    let _ = core.read(fd, &var buf[..])
+    check(flagged(&core), "a read of a marked pipe is flagged")
+    let _ = core.write(fd, &bytes("x")[..])
+    check(flagged(&core), "and so is a write")
+    let again = try! core.dup(fd)
+    let _ = core.read(again, &var buf[..])
+    check(flagged(&core), "the descriptors that name the description share the mark")
+    try! core.set_nonblocking(fd, false)
+    let _ = core.read(fd, &var buf[..])
+    check(not flagged(&core), "a cleared mark sends none")
+    let _ = core.write(fd, &bytes("x")[..])
+    check(not flagged(&core), "of a write too")
+    check(code_of(&core.set_nonblocking(77, true)) == 9, "a descriptor that is not open is EBADF")
+    let term = try! core.open(&bytes("/term")[..], OpenFlags.of(Access.ReadWrite), 0)
+    try! core.set_nonblocking(term, true)
+    let _ = core.read(term, &var buf[..])
+    check(flagged(&core), "a terminal too")
+}
+
+/// Descriptor 0 is shared with the parent, and never marked: its reads are
+/// flagged all the same, and its writes are not.
+func standard_input() {
+    let core = core_for(tree())
+    try! core.adopt(0, Conn(id: 3), FileKind.Pipe, 0)
+    var buf = filled(8, 0)
+    let _ = core.read(0, &var buf[..])
+    check(flagged(&core), "a read of descriptor 0 is flagged")
+    let _ = core.write(0, &bytes("x")[..])
+    check(not flagged(&core), "a write to it is not")
+}
+
+/// A regular file is answered at once but for another's long write, behind
+/// which a flagged request would be refused without end: never flagged, marked
+/// or not.
+func regular_file() {
+    let core = core_for(tree())
+    let fd = try! core.open(&bytes("/file")[..], OpenFlags.of(Access.ReadWrite), 0)
+    try! core.set_nonblocking(fd, true)
+    var buf = filled(2, 0)
+    check(try! core.read(fd, &var buf[..]) == 2, "a read of a marked regular file")
+    check(not flagged(&core), "is not flagged")
+    let _ = core.write(fd, &bytes("x")[..])
+    check(not flagged(&core), "nor is a write")
+}
+
+func readable() {
+    let core = core_for(tree())
+    let file = try! core.open(&bytes("/file")[..], OpenFlags.of(Access.ReadOnly), 0)
+    let before = core.kernel.calls()
+    check(try! core.readable(file, false), "a regular file can always be read")
+    check(core.kernel.calls() == before && core.kernel.trail_is(""), "with no request, no Poll either")
+    let pipe = try! core.open(&bytes("/pipe")[..], OpenFlags.of(Access.ReadOnly), 0)
+    check(try! core.readable(pipe, false), "a pipe the server calls ready")
+    check(core.kernel.poll_word(0) == POLLIN_BIT && core.kernel.poll_word(1) == 0,
+          "is asked by a Poll for reading that is answered at once")
+    check(try! core.readable(pipe, true), "and one that is waited for")
+    check(core.kernel.poll_word(1) != 0, "by a Poll that is held")
+    core.kernel.set_poll_events(0)
+    check(not (try! core.readable(pipe, false)), "and one it calls not ready is not")
+    core.kernel.set_poll_events(24)
+    check(try! core.readable(pipe, false), "a hang-up and an error are as ready as bytes")
+    check(code_of(&core.readable(88, false)) == 9, "a descriptor that is not open is EBADF")
+}
+
+func write_now() {
+    let core = core_for(tree())
+    let file = try! core.open(&bytes("/file")[..], OpenFlags.of(Access.ReadWrite), 0)
+    check(try! core.write_now(file, &bytes("zz")[..]) == 2, "a regular file's write goes")
+    check(not flagged(&core), "as a plain write")
+    let pipe = try! core.open(&bytes("/pipe")[..], OpenFlags.of(Access.ReadWrite), 0)
+    check(try! core.write_now(pipe, &bytes("hello")[..]) == 5, "a pipe's write that is taken")
+    check(flagged(&core), "is flagged to be answered now")
+    core.kernel.set_again(1)
+    check(code_of(&core.write_now(pipe, &bytes("hello")[..])) == 11, "and one the pipe cannot take is EAGAIN")
+    let big = filled(20000, 0x41)
+    let n = try! core.write_now(pipe, &big[..])
+    check(n > 0 && n <= 8192, "a long one is cut to a request")
+    check(code_of(&core.write_now(99, &bytes("x")[..])) == 9, "a descriptor that is not open is EBADF")
+}
+
+/// A description made after another was closed takes its table slot, and not
+/// its mark.
+func the_mark_does_not_outlive_its_description() {
+    let core = core_for(tree())
+    let _zero = try! core.open(&bytes("/file")[..], OpenFlags.of(Access.ReadOnly), 0)
+    let first = try! core.open(&bytes("/pipe")[..], OpenFlags.of(Access.ReadWrite), 0)
+    try! core.set_nonblocking(first, true)
+    try! core.close(first)
+    let second = try! core.open(&bytes("/pipe")[..], OpenFlags.of(Access.ReadWrite), 0)
+    var buf = filled(4, 0)
+    let _ = core.read(second, &var buf[..])
+    check(not flagged(&core), "a new description of the same pipe is not marked")
+}

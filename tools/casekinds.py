@@ -536,7 +536,7 @@ SUITE_KEYS = {
 SAME_AS_HOST_KEYS = {
     "package": must(path), "args": listed(text), "files": table_of(path),
     "dirs": listed(text), "prefix": must(text), "then": must(text),
-    "after": text, "status": count}
+    "after": text, "status": count, "stdin": text}
 
 # The gate's keys, in the groups `docs/formats.md` lists them in.
 CASE_KEYS = {

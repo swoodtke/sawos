@@ -372,11 +372,37 @@ component `.`, has to name a directory, as on a Mac: a file there is
 resolved with the name before it, which is not looked at. `/dev/stdin`,
 `/dev/stdout` and `/dev/stderr` are copies of descriptors 0, 1 and 2, which no
 server serves. There are no locks on an open file (`File.lock` is
-`Unsupported`), no symbolic links, and no owner. A read of a pipe or a terminal
-waits in the call until the reactor and threads of the next units; a task that
-waits on a descriptor, or a call that hands itself to a thread, ends in a panic
-that names it. `tests/std-files` is a program that works on files, built for the
-host and for arm64, and the case that runs both holds the two outputs equal.
+`Unsupported`), no symbolic links, and no owner. `tests/std-files` is a program
+that works on files, built for the host and for arm64, and the case that runs
+both holds the two outputs equal.
+
+**Its tasks wait on descriptors through one reactor.** A task that waits for a
+pipe, the terminal or a device asks the server one `Poll`, which the server holds
+until the descriptor is ready; the claim of the question goes to the process's one
+Waiter, and the thread that polls waits on the Waiter, takes the answer and marks
+the task (`rt/stdreactor`, `rt/stdport/src/reactor.saw`). A task that is
+cancelled leaves its question with the server, and the next task that waits on the
+descriptor finds it asked. A regular file or a directory is ready at once. A read
+of descriptor 0 and a read or write of a descriptor the program marked
+non-blocking is sent flagged to be answered now (`FLAG_NOWAIT`) and is `EAGAIN`
+where it would be held, so a task never holds the thread in the server; the mark
+is the program's own table's and no server or other process sees it. A server
+that has no room for the question answers it `ENOMEM`, and the question is asked
+again after a pause that doubles to 32 ms. A read of a terminal with `VMIN` and
+`VTIME` both 0 answers 0 when nothing is typed, as it does on a host, and std
+takes that for the end of the file. A close forgets what the reactor keeps of
+the number before the number can be had again (`Kernel.closing`), so that another
+thread's new descriptor of the same number keeps its question. A process whose
+tasks only sleep makes no Waiter, and parks, by the table's own deadline, as a
+native program does.
+
+**What it does not have yet.** The seams of `std.signal` and `std.process` are
+all answered `Unsupported` (`rt/stdport/src/unsupported.saw`), so that a program
+that names a signal watch or a command links and says so where it asks; the
+system's own signal watches and processes replace them. `tools/stdseams.py`
+holds the list to what the toolchain's std asks for, so a release that asks for
+one more is found by its name. Sockets are not in the list: a program that names
+one does not link.
 
 **Its threads** (`Thread.spawn`, `join` and `detach`, a `Mutex` and a `Channel`
 between them) are kernel threads of the process, each on a stack of 512 KiB from

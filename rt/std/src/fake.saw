@@ -78,6 +78,10 @@ public struct World: NoCopy {
     trail: Vector<UInt8>,
     /// The events and the wait of the last `Poll` the test answered.
     poll_words: [UInt64; 2],
+    /// The events the test answers a `Poll` with.
+    poll_events: UInt64,
+    /// How many closes the kernel side was told of.
+    closings: Int,
 }
 
 public struct FakeKernel: NoCopy {
@@ -87,6 +91,12 @@ public struct FakeKernel: NoCopy {
     entered: Channel<Int>,
     gate: Channel<Int>,
     hold: Atomic<Int>,
+    /// The same at a `closing`: a close that has reached it says so on
+    /// `closing_entered` and waits for a word on `closing_gate`, when
+    /// `hold_close` is on.
+    closing_entered: Channel<Int>,
+    closing_gate: Channel<Int>,
+    hold_close: Atomic<Int>,
 }
 
 extension FakeKernel {
@@ -96,8 +106,11 @@ extension FakeKernel {
                                              released: 0, open: 0, calls: 0, begins: 0,
                                              dropped: 0, open_flags: 0, open_mode: 0, words: [0; 4], gone: false,
                                              absent: false, gone_after: -1, over_by: 0, waits: 0, flags: 0, lent: 0, room: 0, claim_over: 0,
-                                             open_fault: 0, dir_fault: 0, again: 0, unread: false, trail: Vector<UInt8>(), poll_words: [0; 2])),
-                   entered: try! Channel<Int>(), gate: try! Channel<Int>(), hold: Atomic(0))
+                                             open_fault: 0, dir_fault: 0, again: 0, unread: false, trail: Vector<UInt8>(), poll_words: [0; 2],
+                                             poll_events: 4, closings: 0)),
+                   entered: try! Channel<Int>(), gate: try! Channel<Int>(), hold: Atomic(0),
+                   closing_entered: try! Channel<Int>(), closing_gate: try! Channel<Int>(),
+                   hold_close: Atomic(0))
     }
 
     /// Connections released.
@@ -178,6 +191,11 @@ extension FakeKernel {
     }
 
     /// The events (word 0) and the wait (word 1) of the last `Poll`.
+    /// A `Poll` is answered with `events` from now on.
+    public func set_poll_events(&self, events: UInt64) {
+        borrow var w = self.world.lock() { w.poll_events = events }
+    }
+
     public func poll_word(&self, i: Int) -> UInt64 {
         borrow var w = self.world.lock() { w.poll_words[i] }
     }
@@ -217,6 +235,26 @@ extension FakeKernel {
     /// Wait until a read is at the door.
     public func wait_entered(&self) {
         let _ = try! self.entered.receive()
+    }
+
+    /// A close stops at its `closing` until the test lets it go on.
+    public func hold_closes(&self, on: Bool) {
+        self.hold_close.store(if on { 1 } else { 0 })
+    }
+
+    /// Wait until a close is at `closing`, and answer its descriptor.
+    public func wait_closing(&self) -> Int {
+        try! self.closing_entered.receive()
+    }
+
+    /// Let one close go on.
+    public func let_close(&self) {
+        try! self.closing_gate.send(1)
+    }
+
+    /// How many times `closing` was called.
+    public func closings(&self) -> Int {
+        borrow var w = self.world.lock() { w.closings }
     }
 
     /// Let one read in.
@@ -340,7 +378,7 @@ extension World {
         if req.op == NsOp.Poll {
             self.poll_words = [req.a, req.b]
             try! self.trail.push(0x50)
-            return Reply.count(4)
+            return Reply.count(self.poll_events)
         }
         None
     }
@@ -526,6 +564,14 @@ extension FakeKernel: Kernel {
 
     func drop_claim(&self, claim: Claim) {
         borrow var w = self.world.lock() { w.let_go(claim.id) }
+    }
+
+    func closing(&self, fd: Int) unsafe {
+        borrow var w = self.world.lock() { w.closings = w.closings + 1 }
+        if self.hold_close.load() != 0 {
+            try! self.closing_entered.send(fd)
+            let _ = try! self.closing_gate.receive()
+        }
     }
 
     func release(&self, conn: Conn) {

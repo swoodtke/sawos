@@ -1,0 +1,458 @@
+//! The table of questions: what each task that waits on a descriptor has
+//! asked, and who is told when the server answers.
+//!
+//! An entry is for one descriptor and one direction. It holds the key its
+//! question was handed to the Waiter under, whether the question is with the
+//! server, and the token of the task that waits for the answer (0 for none),
+//! with the thread that task runs on.
+//!
+//! # The operations
+//!
+//! Every operation is a fixed order of steps, and the table's lock is held
+//! across none of the calls that can wait. `Between.before` is called before
+//! each step that follows a lock's release, so that a test runs another
+//! thread's operation at each of them, in every order (the same argument
+//! `sigstate` makes for its arrivals). The steps of `register`:
+//!
+//! ```text
+//! 1. take a key: a number that is never used twice, so an answer that comes
+//!    after its descriptor was closed finds nothing under it
+//! 2. under the lock, write the entry (key, asked, token), or find it asked
+//! 3. post the question, and hand its claim to the Waiter under the key
+//! ```
+//!
+//! The entry is written before the claim is given. A delivery that is taken
+//! the moment the claim is attached finds the entry under its key; the other
+//! order lets another thread take the answer, find nobody under the key and
+//! drop it, and the task then waits for good.
+//!
+//! `unregister` clears the token and nothing else: the question stays with the
+//! server, and the next task that waits there finds it asked. It makes no call
+//! of the kernel, so it cannot take back a key the kernel has just detached.
+//!
+//! A delivery marks the task under the lock, and a cancel that has returned is
+//! never followed by a mark: the token's task may be gone by then.
+//!
+//! A question a server refuses (no room in its table of held requests) is not
+//! an answer: the entry keeps its token and the question is asked again after a
+//! pause that doubles to `PAUSE_MAX_NS`. A task that were told "ready" would
+//! read, be told to wait, ask again and spin.
+
+import sosstdreactor.questions.{Answer, AttachError, Claim, PostError, Questions, Waited}
+
+extern "C" {
+    // The runtime's one-word lock: it waits in the kernel, never parks a task,
+    // and its release calls nothing of the executor's (runtime/ABI.md).
+    func __saw_rt_lock_acquire(state: UnsafePointer<Int>)
+    func __saw_rt_lock_release(state: UnsafePointer<Int>)
+}
+
+/// A deadline that never comes.
+public static NEVER_NS: UInt64 = UInt64.max
+
+/// The first pause before a refused question is asked again, and the longest.
+public static PAUSE_MIN_NS: UInt64 = 1_000_000
+public static PAUSE_MAX_NS: UInt64 = 32_000_000
+
+/// Why an operation of the table failed.
+public enum ReactorError {
+    /// The table has no room for another entry.
+    case NoMemory,
+}
+
+/// What a `poll` ended in.
+public enum Polled {
+    /// An answer was taken and handled.
+    case Delivered,
+    /// The deadline came.
+    case TimedOut,
+    /// The wait ended for no answer, or a pause that a refused question waits
+    /// out is over: the caller looks again at all it waits for.
+    case Woken,
+}
+
+@synthesize
+extension Polled: Equatable {}
+
+/// Called before each step that follows a release of the table's lock.
+public trait Between {
+    func before(&var self, step: Int) unsafe
+}
+
+/// A `Between` that does nothing.
+public struct NoBetween {}
+
+extension NoBetween: Between {
+    func before(&var self, step: Int) unsafe {}
+}
+
+/// One question's row.
+struct Entry {
+    fd: Int,
+    write: Bool,
+    /// The key of the question that is with the server, or was last.
+    key: UInt,
+    /// The event word of the task that waits, or 0.
+    token: Int,
+    /// The thread that task runs on.
+    owner: Int,
+    /// Whether the question is with the server.
+    asked: Bool,
+    /// When a refused question is asked again, or 0.
+    retry_at: UInt64,
+    /// The pause the next refusal waits.
+    pause: UInt64,
+}
+
+/// A question to put to the server.
+struct Ask {
+    fd: Int,
+    write: Bool,
+    key: UInt,
+}
+
+/// What `want` found.
+enum Plan {
+    /// The question is with the server, or a pause before it is asked again is
+    /// running: the token is written and that is all.
+    case Done,
+    /// The entry holds the new key, and the question is to be posted.
+    case Post,
+}
+
+/// What an answer left to do outside the lock.
+struct Taken {
+    /// The thread to wake, or -1.
+    wake: Int,
+}
+
+struct Inner: NoCopy {
+    entries: Vector<Entry>,
+    next_key: UInt,
+}
+
+extension Inner {
+    /// The row of descriptor `fd` and direction, or -1.
+    func find(&self, fd: Int, write: Bool) -> Int {
+        var i = 0
+        while i < self.entries.len() {
+            if self.entries[i].fd == fd && self.entries[i].write == write {
+                return i
+            }
+            i = i + 1
+        }
+        -1
+    }
+
+    /// The row whose last question has `key`, or -1.
+    func find_key(&self, key: UInt) -> Int {
+        var i = 0
+        while i < self.entries.len() {
+            if self.entries[i].key == key {
+                return i
+            }
+            i = i + 1
+        }
+        -1
+    }
+
+    func fresh(&var self) -> UInt {
+        self.next_key = self.next_key + 1
+        self.next_key
+    }
+
+    /// Step 2 of `register`.
+    func want(&var self, fd: Int, write: Bool, token: Int, me: Int,
+              key: UInt) -> Result<Plan, ReactorError> {
+        let at = self.find(fd, write)
+        if at >= 0 {
+            // A second task on the descriptor and direction replaces the first's
+            // token, as a second `EV_ADD` of the same pair does on a Mac, and a
+            // cancel by either clears the entry, which is what a Mac does too.
+            self.entries[at].token = token
+            self.entries[at].owner = me
+            if self.entries[at].asked || self.entries[at].retry_at != 0 {
+                return Plan.Done
+            }
+            self.entries[at].key = key
+            self.entries[at].asked = true
+            return Plan.Post
+        }
+        let entry = Entry(fd: fd, write: write, key: key, token: token, owner: me, asked: true,
+                          retry_at: 0, pause: PAUSE_MIN_NS)
+        try self.entries.push(entry) catch { return ReactorError.NoMemory }
+        return Plan.Post
+    }
+
+    /// A cancel: the task no longer waits. The answer to a question that is
+    /// with the server is dropped when it comes. It answers the key of that
+    /// question, 0 when none is.
+    func cancel(&var self, fd: Int, write: Bool) -> UInt {
+        let at = self.find(fd, write)
+        if at < 0 {
+            return 0
+        }
+        self.entries[at].token = 0
+        if self.entries[at].asked {
+            return self.entries[at].key
+        }
+        0
+    }
+
+    /// The server answered the question under `key`, at `now`. What a ready
+    /// answer says is done by the caller under the same lock: the token of the
+    /// task to mark, or 0.
+    func answered(&var self, key: UInt, answer: Answer, now: UInt64,
+                  me: Int) -> (Int, Taken) {
+        let at = self.find_key(key)
+        if at < 0 {
+            return (0, Taken(wake: -1))
+        }
+        if answer == Answer.Refused {
+            let owner = self.refused(at, now, me)
+            return (0, Taken(wake: owner))
+        }
+        self.entries[at].asked = false
+        self.entries[at].pause = PAUSE_MIN_NS
+        let token = self.entries[at].token
+        self.entries[at].token = 0
+        var wake = -1
+        if token != 0 && self.entries[at].owner != me {
+            wake = self.entries[at].owner
+        }
+        (token, Taken(wake: wake))
+    }
+
+    /// The question of row `at` was not taken: it waits a pause, which grows,
+    /// and is asked again.
+    /// It answers the thread to tell that it has an instant to wait for, which
+    /// is the entry's when its task waits on another thread than `me`, else -1.
+    func refused(&var self, at: Int, now: UInt64, me: Int) -> Int {
+        let pause = self.entries[at].pause
+        self.entries[at].asked = false
+        self.entries[at].retry_at = now &+ pause
+        var next = pause &* 2
+        if next > PAUSE_MAX_NS {
+            next = PAUSE_MAX_NS
+        }
+        self.entries[at].pause = next
+        if self.entries[at].token != 0 && self.entries[at].owner != me {
+            return self.entries[at].owner
+        }
+        -1
+    }
+
+    /// A refused question whose pause is over and whose task still waits,
+    /// given a new key, or none. Each call hands out one, so that nothing is
+    /// allocated.
+    func next_due(&var self, now: UInt64) -> Ask? {
+        var i = 0
+        while i < self.entries.len() {
+            let e = self.entries[i]
+            if e.token != 0 && not e.asked && e.retry_at != 0 && e.retry_at <= now {
+                let key = self.fresh()
+                self.entries[i].key = key
+                self.entries[i].asked = true
+                self.entries[i].retry_at = 0
+                return Ask(fd: e.fd, write: e.write, key: key)
+            }
+            i = i + 1
+        }
+        None
+    }
+
+    /// The first instant a refused question of a task that waits is asked
+    /// again, or `NEVER_NS`.
+    func next_retry(&self) -> UInt64 {
+        var soonest = NEVER_NS
+        var i = 0
+        while i < self.entries.len() {
+            let e = self.entries[i]
+            if e.token != 0 && not e.asked && e.retry_at != 0 && e.retry_at < soonest {
+                soonest = e.retry_at
+            }
+            i = i + 1
+        }
+        soonest
+    }
+}
+
+/// The table of one process, behind the runtime's one-word lock. The table is
+/// reached from the seams of the executor itself, a task's registration and a
+/// thread's poll, where std's `Mutex` could park the task or call the
+/// executor's own wake from its release; this lock does neither, and a window
+/// of it calls nothing that waits.
+public struct Reactor: NoCopy {
+    private word: UnsafeMutableInterior<Int>,
+    private inner: UnsafeMutableInterior<Inner>,
+}
+
+extension Reactor: UnsafeSync {}
+
+extension Reactor {
+    public static func new() unsafe -> Reactor {
+        Reactor(word: UnsafeMutableInterior(0),
+                inner: UnsafeMutableInterior(Inner(entries: Vector<Entry>(), next_key: 0)))
+    }
+
+    /// Takes the lock and lends the table for the window, which gives it back
+    /// on every way out.
+    func lock(&self) unsafe sync borrows(sync) -> &var Inner {
+        __saw_rt_lock_acquire(self.word.ptr())
+        lend self.inner.ptr()[0]
+        __saw_rt_lock_release(self.word.ptr())
+    }
+
+    /// A task waits on descriptor `fd` for `write` or reading, and `token` is
+    /// its event word: the question is asked unless it is with the server
+    /// already.
+    public func register<Q: Questions>(&self, q: &Q, fd: Int, write: Bool,
+                                       token: Int) -> Result<Void, ReactorError> {
+        var between = NoBetween()
+        self.register_via(&q, fd, write, token, &var between)
+    }
+
+    public func register_via<Q: Questions, B: Between>(&self, q: &Q, fd: Int, write: Bool, token: Int,
+                                                       between: &var B) -> Result<Void, ReactorError> {
+        let me = q.me()
+        let key = borrow var t = self.lock() { t.fresh() }
+        let planned = borrow var t = self.lock() { t.want(fd, write, token, me, key) }
+        let plan = try planned
+        match plan {
+            case Done -> return,
+            case Post -> {},
+        }
+        between.before(0)
+        self.ask(&q, fd, write, key, &var between)
+        return
+    }
+
+    /// Post the question of `key` and hand its claim to the Waiter. A server
+    /// with no room, or a Waiter with none, leaves the entry to be asked again
+    /// after a pause; a server that is gone leaves the task marked, to find out
+    /// when it reads.
+    func ask<Q: Questions, B: Between>(&self, q: &Q, fd: Int, write: Bool, key: UInt,
+                                       between: &var B) {
+        let claim = try q.post(fd, write) catch {
+            if error == PostError.Full {
+                self.put_off(&q, key)
+            } else {
+                self.answer(&q, key, Answer.Ready, &var between)
+            }
+            return
+        }
+        between.before(1)
+        try q.attach(claim, key) catch {
+            self.put_off(&q, key)
+            return
+        }
+        between.before(2)
+    }
+
+    /// The question of `key` was not taken: it is asked again after a pause.
+    /// It answers the thread to tell, as `refused` does.
+    func ask_later<Q: Questions>(&self, q: &Q, key: UInt) -> Int {
+        let now = q.now()
+        let me = q.me()
+        borrow var t = self.lock() {
+            let at = t.find_key(key)
+            if at >= 0 {
+                return t.refused(at, now, me)
+            }
+            return -1
+        }
+    }
+
+    /// `ask_later`, and the wake it owes: a thread that waits for a question
+    /// the pause now holds back has an instant to wait for.
+    func put_off<Q: Questions>(&self, q: &Q, key: UInt) {
+        let owner = self.ask_later(&q, key)
+        if owner >= 0 {
+            q.wake(owner)
+        }
+    }
+
+    /// The task no longer waits. It calls nothing of the kernel `q` is: the
+    /// question stays attached under its key, which a delivery detaches.
+    public func unregister<Q: Questions>(&self, q: &Q, fd: Int, write: Bool) {
+        let _asked = borrow var t = self.lock() { t.cancel(fd, write) }
+    }
+
+    /// Descriptor `fd` is closed: its entries go. A question of it that is with
+    /// the server is answered when the server gives it back, and finds nothing
+    /// under its key.
+    public func forget(&self, fd: Int) sync {
+        borrow var t = self.lock() {
+            var i = t.entries.len()
+            while i > 0 {
+                i = i - 1
+                if t.entries[i].fd == fd {
+                    let last = t.entries.len() - 1
+                    t.entries.swap(i, last)
+                    let _ = t.entries.pop()
+                }
+            }
+        }
+    }
+
+    /// Wait on the Waiter until a delivery, a wake or `deadline`, and take what
+    /// came.
+    public func poll<Q: Questions>(&self, q: &Q, deadline: UInt64) -> Polled {
+        var between = NoBetween()
+        self.poll_via(&q, deadline, &var between)
+    }
+
+    public func poll_via<Q: Questions, B: Between>(&self, q: &Q, deadline: UInt64,
+                                                   between: &var B) -> Polled {
+        let now = q.now()
+        while {
+            let due = borrow var t = self.lock() { t.next_due(now) }
+            guard let one = due else {
+                break
+            }
+            self.ask(&q, one.fd, one.write, one.key, &var between)
+        }
+        let retry = borrow var t = self.lock() { t.next_retry() }
+        var limit = deadline
+        if retry < limit {
+            limit = retry
+        }
+        // The last look before the park: a wake that came during the work
+        // above is not lost to it.
+        if q.moved() {
+            return Polled.Woken
+        }
+        let waited = q.wait(limit)
+        match waited {
+            case Delivery(key, answer) -> {
+                self.answer(&q, key, answer, &var between)
+                return Polled.Delivered
+            },
+            case Woken -> return Polled.Woken,
+            case TimedOut -> {
+                if retry < deadline {
+                    return Polled.Woken
+                }
+                return Polled.TimedOut
+            },
+        }
+    }
+
+    /// The server answered the question of `key`.
+    func answer<Q: Questions, B: Between>(&self, q: &Q, key: UInt, answer: Answer,
+                                          between: &var B) {
+        let now = q.now()
+        let me = q.me()
+        let taken = borrow var t = self.lock() {
+            let (token, taken) = t.answered(key, answer, now, me)
+            if token != 0 {
+                q.mark(token)
+            }
+            taken
+        }
+        between.before(3)
+        if taken.wake >= 0 {
+            q.wake(taken.wake)
+        }
+    }
+}

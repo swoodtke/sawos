@@ -1622,6 +1622,9 @@ passed is booted again when it changes.
   relative to it. The image's archive holds the same files.
 - `dirs` -- array of strings, optional. Directories made in the scratch
   directory, empty.
+- `stdin` -- string, optional. Default: empty, as `/dev/null` is. What the
+  host's program has on its standard input, all of it from the start. The image
+  gives the guest's the same lines at its own pace.
 - `status` -- count, optional. Default: 0. How the host's program must end.
 
 ### `[case.slab-block]`
