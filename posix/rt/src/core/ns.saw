@@ -11,7 +11,7 @@
 //! paths ride a `Rename` or a `Link`) and lent as a `Read` area, so a path is
 //! never more than `PATH_MAX - 1` bytes and one area.
 
-import nsproto.{Frame, NAME_MAX, NsErr, Request}
+import nsproto.{Frame, NAME_MAX, NsErr, Reply, Request}
 import sosposix.cabi.views.{Fd, PATH_MAX, Path}
 import sosposix.core.errno.{Errno}
 import sosposix.core.io.{CALL, CALL_OK, CALL_PEER_CLOSED, NAMESPACE, NO_ADOPT, call_at,
@@ -125,6 +125,9 @@ public func resolve(dir: Dir, rel: Path, which: Int) unsafe -> Result<Int, Errno
             if entry.kind != (FdKind.Directory as UInt8) {
                 return Errno.ENOTDIR
             }
+            if entry.path_len == NO_PATH {
+                return Errno.ENAMETOOLONG
+            }
             build(which, entry.path_at, entry.path_len, rel)
         },
     }
@@ -148,6 +151,121 @@ public func is_plain(rel: Path) unsafe -> Bool {
     }
     not (rel.len == 2 && r[0] == DOT && r[1] == DOT)
 }
+
+/// The connection of the directory `dir` holds when `path` is one plain name
+/// taken from it, which the directory's own server works in: -1 when it is
+/// not (the working directory, or a path of more components), and `ENOTDIR`
+/// for a descriptor that is no directory.
+public func plain_in(dir: Dir, path: Path) unsafe -> Result<Int, Errno> {
+    match dir {
+        case Cwd -> -1,
+        case Fd(fd) -> {
+            if not is_plain(path) {
+                return -1
+            }
+            let entry = fd_entry(fd.number)
+            if not entry.open {
+                return Errno.EBADF
+            }
+            if entry.kind != (FdKind.Directory as UInt8) {
+                return Errno.ENOTDIR
+            }
+            if path.len > NAME_MAX {
+                return Errno.ENAMETOOLONG
+            }
+            entry.conn
+        },
+    }
+}
+
+/// `req` on the connection `conn` of a directory, with the name `path` as area
+/// 0 and, when `second` is given, another as area 1.
+public func at_op(conn: Int, req: &Request, path: Path, second: Path?) unsafe -> Result<Frame, Errno> {
+    clear_lends()
+    lend_read(0, path.addr, path.len)
+    if let other = second {
+        lend_read(1, other.addr, other.len)
+    }
+    exchange(conn, &req, NO_ADOPT)
+}
+
+/// Whether the path the directory `dir` was opened by still names the
+/// directory its connection `conn` holds: the record of the one, asked of the
+/// namespace, is the other's by device and inode. A directory that has moved
+/// may have another at its old path, and a way back by that path would act in
+/// it, so a pair that differs is `EXDEV` and the caller goes no further. It
+/// costs two requests, made only on the way back.
+public func same_directory(dir: Dir, conn: Int) unsafe -> Result<Void, Errno> {
+    match dir {
+        case Cwd -> return,
+        case Fd(fd) -> {
+            let entry = fd_entry(fd.number)
+            if entry.path_len == NO_PATH {
+                return Errno.ENAMETOOLONG
+            }
+            clear_lends()
+            let held = try exchange(conn, &Request.fstat(), NO_ADOPT)
+            let here = try Reply.stat_of(&held) catch { return Errno.EIO }
+            clear_lends()
+            lend_read(0, entry.path_at, entry.path_len)
+            let named = try exchange(NAMESPACE, &Request.stat(0), NO_ADOPT)
+            let there = try Reply.stat_of(&named) catch { return Errno.EIO }
+            if here.dev != there.dev || here.ino != there.ino {
+                return Errno.EXDEV
+            }
+            return
+        },
+    }
+}
+
+/// The reply of the directory's own server to `req` by the plain name `path`,
+/// or none when the name is one the namespace holds apart (a mount point, an
+/// alias: `EXDEV`) and the caller goes by the path: which it may only when the
+/// path still names the directory (`same_directory`).
+public func at_asked(dir: Dir, conn: Int, req: &Request, path: Path) unsafe -> Result<Frame?, Errno> {
+    match at_op(conn, &req, path, None) {
+        case Ok(r) -> r,
+        case Err(e) -> {
+            if e == Errno.EXDEV {
+                try same_directory(dir, conn)
+                return None
+            }
+            return e
+        },
+    }
+}
+
+/// `at_asked`'s answer as a Bool: true when the server answered.
+public func at_done(dir: Dir, conn: Int, req: &Request, path: Path) unsafe -> Result<Bool, Errno> {
+    let r = try at_asked(dir, conn, &req, path)
+    return r.is_some()
+}
+
+/// The server's device and the word that names the directory on `conn`, to
+/// give a second directory's server.
+public func dir_ref(conn: Int) unsafe -> Result<(UInt64, UInt64), Errno> {
+    clear_lends()
+    let reply = try exchange(conn, &Request.dir_ref(), NO_ADOPT)
+    let (word, dev) = try Reply.dir_ref_of(&reply) catch {
+        return Errno.EIO
+    }
+    return (word, dev)
+}
+
+/// Whether `rel` is `..` alone, which a directory's server answers for an open
+/// (the directory that holds this one now).
+public func is_parent(rel: Path) unsafe -> Bool {
+    if rel.len != 2 {
+        return false
+    }
+    let r = rel.addr as UnsafePointer<UInt8>
+    r[0] == DOT && r[1] == DOT
+}
+
+/// The path length that says a directory descriptor has no path: its
+/// directory lies deeper than a path can be, and only names taken from it are
+/// asked, each of its server.
+public static NO_PATH: Int = -1
 
 /// Lend `len` bytes of path buffer `which` as the request's area `slot`.
 public func lend_path(slot: Int, which: Int, len: Int) {

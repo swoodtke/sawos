@@ -365,6 +365,9 @@ extension State {
         self.cwd.copy()
     }
 
+    /// `mode` less the umask, as the permission bits of a file made.
+    func masked(&self, mode: UInt32) -> UInt32 { (mode & ~self.umask) & PERM_BITS }
+
     func swap_umask(&var self, mask: UInt32) -> UInt32 {
         let old = self.umask
         self.umask = mask & 0o777
@@ -399,6 +402,32 @@ extension IoError {
             case Pending -> IoError.Failed,
         }
     }
+}
+
+/// Whether `t` is before the epoch, which the wire has no word for.
+func negative_time(t: &TimeSpec) -> Bool { t.sec < 0 || t.nsec < 0 }
+
+/// Whether `name` is one plain name of a directory: not empty, not `.` or `..`,
+/// and with no `/`. A server refuses the others, and std never asks.
+func plain_name(name: &[UInt8]) -> Bool {
+    let n = name.len()
+    if n == 0 || n > NAME_MAX {
+        return false
+    }
+    if n == 1 && name[0] == 0x2E {
+        return false
+    }
+    if n == 2 && name[0] == 0x2E && name[1] == 0x2E {
+        return false
+    }
+    var i = 0
+    while i < n {
+        if name[i] == 0x2F || name[i] == 0 {
+            return false
+        }
+        i = i + 1
+    }
+    true
 }
 
 /// The reply, once its status is `Ok`; the server's own status otherwise.
@@ -1093,6 +1122,166 @@ extension Core<K> {
                                   UInt64.from(truncating: mtime.nsec))
         let _ = try self.on_path(&path, &req)
         return
+    }
+
+    // Names in a directory a descriptor holds. The directory is the
+    // description's, wherever it is now, and the server works in it by the
+    // name alone (`nsproto`, "Names in a directory"): nothing here makes a path,
+    // so a tree deeper than `PATH_MAX` is walked. A name the server's namespace
+    // holds apart (a mount point, an alias) is `EXDEV`, which the caller
+    // answers by the path it opened the directory by.
+
+    /// A request on the directory `fd` holds, with `name` as area 0 and, for
+    /// `Rename` and `Link`, `second` as area 1.
+    func in_dir(&self, fd: Int, req: &Request, name: &[UInt8],
+                second: &[UInt8]) -> Result<Frame, IoError> {
+        if not plain_name(&name) {
+            return IoError.of(NsErr.EINVAL)
+        }
+        let lease = try self.hold(fd)
+        let result = self.in_held(&lease, &req, &name, &second)
+        self.unhold(&lease)
+        return move result
+    }
+
+    func in_held(&self, lease: &Lease, req: &Request, name: &[UInt8],
+                 second: &[UInt8]) -> Result<Frame, IoError> {
+        if lease.kind != FileKind.Directory {
+            return IoError.of(NsErr.ENOTDIR)
+        }
+        let reply = try self.kernel.exchange_pair(Target.Description(lease.conn), &req, &name,
+                                                  &second) catch {
+            return IoError.failed(&error)
+        }
+        try said(&reply)
+        return reply
+    }
+
+    /// The record of the file `name` names in the directory `fd` holds.
+    public func stat_in(&self, fd: Int, name: &[UInt8]) -> Result<Metadata, IoError> {
+        let nothing = Vector<UInt8>()
+        let reply = try self.in_dir(fd, &Request.stat(0), &name, &nothing[..])
+        return try self.metadata_of(&reply)
+    }
+
+    /// Make the directory `name` in the directory `fd` holds, with `mode` less
+    /// the umask.
+    public func mkdir_in(&self, fd: Int, name: &[UInt8], mode: UInt32) -> Result<Void, IoError> {
+        let nothing = Vector<UInt8>()
+        let bits = borrow var s = self.state.lock() { s.masked(mode) }
+        let _ = try self.in_dir(fd, &Request.mkdir(bits), &name, &nothing[..])
+        return
+    }
+
+    /// Remove the name `name` of the directory `fd` holds: a file, or with
+    /// `directory` an empty directory.
+    public func remove_in(&self, fd: Int, name: &[UInt8], directory: Bool) -> Result<Void, IoError> {
+        let nothing = Vector<UInt8>()
+        var flags: UInt32 = 0
+        if directory {
+            flags = W_REMOVEDIR
+        }
+        let _ = try self.in_dir(fd, &Request.unlink(flags), &name, &nothing[..])
+        return
+    }
+
+    /// Whether `name` in the directory `fd` holds exists and may be accessed as
+    /// `mode` says.
+    public func access_in(&self, fd: Int, name: &[UInt8], mode: UInt32) -> Result<Void, IoError> {
+        if (mode & ~7) != 0 {
+            return IoError.of(NsErr.EINVAL)
+        }
+        let nothing = Vector<UInt8>()
+        let _ = try self.in_dir(fd, &Request.access(mode), &name, &nothing[..])
+        return
+    }
+
+    /// Set the permission bits of `name` in the directory `fd` holds.
+    public func chmod_in(&self, fd: Int, name: &[UInt8], mode: UInt32) -> Result<Void, IoError> {
+        let nothing = Vector<UInt8>()
+        let bits = mode & PERM_BITS
+        let _ = try self.in_dir(fd, &Request.chmod(bits), &name, &nothing[..])
+        return
+    }
+
+    /// Set the times of `name` in the directory `fd` holds.
+    public func set_times_in(&self, fd: Int, name: &[UInt8], atime: TimeSpec,
+                             mtime: TimeSpec) -> Result<Void, IoError> {
+        if negative_time(&atime) || negative_time(&mtime) {
+            return IoError.of(NsErr.EINVAL)
+        }
+        let req = Request.utimens(UInt64.from(truncating: atime.sec),
+                                  UInt64.from(truncating: atime.nsec),
+                                  UInt64.from(truncating: mtime.sec),
+                                  UInt64.from(truncating: mtime.nsec))
+        let nothing = Vector<UInt8>()
+        let _ = try self.in_dir(fd, &req, &name, &nothing[..])
+        return
+    }
+
+    /// Rename `from` of the directory `from_fd` holds to `to` of the directory
+    /// `to_fd` holds.
+    public func rename_in(&self, from_fd: Int, from: &[UInt8], to_fd: Int,
+                          to: &[UInt8]) -> Result<Void, IoError> {
+        return try self.two_in(from_fd, &from, to_fd, &to, true)
+    }
+
+    /// Make `to` of the directory `to_fd` holds another name of `from` of the
+    /// directory `from_fd` holds.
+    public func link_in(&self, from_fd: Int, from: &[UInt8], to_fd: Int,
+                        to: &[UInt8]) -> Result<Void, IoError> {
+        return try self.two_in(from_fd, &from, to_fd, &to, false)
+    }
+
+    /// A `Rename` or a `Link` between two directories: the same description is
+    /// the same directory and names no word; two are asked for the word of the
+    /// second and the device of both, and two servers are `EXDEV` without the
+    /// first being asked.
+    func two_in(&self, from_fd: Int, from: &[UInt8], to_fd: Int, to: &[UInt8],
+                rename: Bool) -> Result<Void, IoError> {
+        if not plain_name(&from) || not plain_name(&to) {
+            return IoError.of(NsErr.EINVAL)
+        }
+        let first = try self.hold(from_fd)
+        let second = try self.hold(to_fd) catch {
+            self.unhold(&first)
+            return error
+        }
+        let result = self.two_held(&first, &second, &from, &to, rename, first.desc == second.desc)
+        self.unhold(&second)
+        self.unhold(&first)
+        return move result
+    }
+
+    func two_held(&self, first: &Lease, second: &Lease, from: &[UInt8], to: &[UInt8],
+                  rename: Bool, same: Bool) -> Result<Void, IoError> {
+        if first.kind != FileKind.Directory || second.kind != FileKind.Directory {
+            return IoError.of(NsErr.ENOTDIR)
+        }
+        var req = if rename { Request.rename() } else { Request.link() }
+        if not same {
+            let (word, dev) = try self.dir_ref(&second)
+            let (_mine, mine_dev) = try self.dir_ref(&first)
+            if dev != mine_dev {
+                return IoError.of(NsErr.EXDEV)
+            }
+            req = if rename { Request.rename_into(word, dev) } else { Request.link_into(word, dev) }
+        }
+        let reply = try self.kernel.exchange_pair(Target.Description(first.conn), &req, &from,
+                                                  &to) catch {
+            return IoError.failed(&error)
+        }
+        return try said(&reply)
+    }
+
+    /// The word that names the directory `lease` holds on its server, and the
+    /// server's device.
+    func dir_ref(&self, lease: &Lease) -> Result<(UInt64, UInt64), IoError> {
+        let reply = try self.on_desc(&lease, &Request.dir_ref())
+        let (word, dev) = try Reply.dir_ref_of(&reply) catch {
+            return IoError.Failed
+        }
+        return (word, dev)
     }
 
     // The working directory.

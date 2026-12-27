@@ -34,7 +34,8 @@ import sosposix.cabi.views.{CBytes, CBytesMut, Fd, IoVecs, Path}
 import sosposix.core.errno.{Errno}
 import sosposix.core.io.{NAMESPACE, NO_ADOPT, begin_transfer, clear_lends, end_transfer,
                          is_transfer, lend_read, lend_write, moved, partial, piece_req, transact, transact_in}
-import sosposix.core.ns.{Dir, built_at, exchange, is_plain, lend_path, path_op, resolve}
+import sosposix.core.ns.{Dir, NO_PATH, at_asked, built_at, exchange, is_parent, is_plain, lend_path,
+                         path_op, plain_in, resolve, same_directory}
 import sosposix.core.ops.{finish}
 import sosposix.core.state.{FdEntry, STATE}
 import sosposix.core.work.{DIR_WIRE_AT, work_at}
@@ -147,7 +148,7 @@ public(package) func open_new(dir: Dir, path: Path, flags: OpenFlags,
     var plain_dir = -1
     match dir {
         case Fd(d) -> {
-            if is_plain(path) {
+            if is_plain(path) || is_parent(path) {
                 let entry = try open_entry(d)
                 if entry.kind != (FdKind.Directory as UInt8) {
                     return Errno.ENOTDIR
@@ -174,6 +175,9 @@ public(package) func open_new(dir: Dir, path: Path, flags: OpenFlags,
                 if e != Errno.EXDEV {
                     return e
                 }
+                if is_plain(path) {
+                    try same_directory(dir, plain_dir)
+                }
             },
         }
     }
@@ -197,15 +201,35 @@ public(package) func open_new(dir: Dir, path: Path, flags: OpenFlags,
     var entry = open_entry_for(opened.kind, conn, flags.cloexec)
     fresh_conn(conn, wire & (W_ACCMODE | W_APPEND | W_NONBLOCK))
     if opened.kind == FileKind.Directory {
+        var kept = true
         if found {
             // The path of a directory a `Lookup` opened is made from the
-            // directory it was taken from.
-            abs_len = try resolve(dir, path, 0) catch {
-                drop_conn(conn)
-                return error
+            // directory it was taken from, and when that is longer than a path
+            // can be the directory has none: names are asked of its server.
+            match resolve(dir, path, 0) {
+                case Ok(n) -> { abs_len = n },
+                case Err(e) -> {
+                    if e != Errno.ENAMETOOLONG {
+                        drop_conn(conn)
+                        return e
+                    }
+                    kept = false
+                },
             }
         }
+        if not kept {
+            entry.path_at = 0
+            entry.path_len = NO_PATH
+            return entry
+        }
         let at = try keep_dir_path(conn, built_path(), abs_len) catch {
+            // The store holds a path of so many bytes: a directory below one
+            // that is longer has none, and is worked in by names.
+            if found && error == Errno.ENAMETOOLONG {
+                entry.path_at = 0
+                entry.path_len = NO_PATH
+                return entry
+            }
             drop_conn(conn)
             return error
         }
@@ -545,11 +569,17 @@ public func stat_at(dir: Dir, path: Path, follow: Bool) -> Result<Stat, Errno> {
 static AT_NOFOLLOW: UInt32 = 0x100
 
 public(package) func stat_at_checked(dir: Dir, path: Path, follow: Bool) -> Result<Stat, Errno> {
-    let len = try resolve(dir, path, 0)
     var flags: UInt32 = 0
     if not follow {
         flags = AT_NOFOLLOW
     }
+    let conn = try plain_in(dir, path)
+    if conn >= 0 {
+        if let r = try at_asked(dir, conn, &Request.stat(flags), path) {
+            return try stat_from(&r)
+        }
+    }
+    let len = try resolve(dir, path, 0)
     let reply = try path_op(&Request.stat(flags), len)
     return try stat_from(&reply)
 }

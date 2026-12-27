@@ -174,6 +174,8 @@ static const struct {
 	{ "names_files", names_files },
 	{ "names_cwd", names_cwd },
 	{ "names_args", names_args },
+	{ "names_deep", names_deep },
+	{ "names_held", names_held },
 	{ "malloc_grow", malloc_grow },
 	{ "malloc_zero", malloc_zero },
 	{ "malloc_exhaust", malloc_exhaust },

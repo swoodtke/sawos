@@ -26,6 +26,7 @@ import nsproto.{FileKind, NsErr, O_EXEC}
 public static O_ACCMODE: UInt32 = 3
 public static O_WRONLY: UInt32 = 1
 public static O_RDWR: UInt32 = 2
+public static O_CREAT: UInt32 = 0x40
 public static O_TRUNC: UInt32 = 0x200
 public static O_APPEND: UInt32 = 0x400
 public static O_NONBLOCK: UInt32 = 0x800
@@ -43,8 +44,14 @@ public struct Desc {
     /// Opened to execute (`O_EXEC`): the only description `Image` answers on.
     exec: Bool,
     offset: UInt64,
-    /// A directory's path relative to the server's root.
+    /// A directory's path relative to the server's root, where it was opened:
+    /// empty for a directory whose path is longer than `POINT_MAX`, which no
+    /// mount point lies below (`deep`).
     dir: Point,
+    deep: Bool,
+    /// Counts the times the slot has been given: a `DirRef` word holds it,
+    /// and never 0.
+    gen: UInt32,
 }
 
 public struct Descs {
@@ -61,7 +68,7 @@ extension Descs {
     public static func new(places: Int) -> Result<Descs, AllocError> {
         let blank = Desc(used: false, client: 0, file: FileId(id: 0), kind: FileKind.Regular,
                          readable: false, writable: false, append: false, nonblock: false,
-                         exec: false, offset: 0, dir: Point.of(""))
+                         exec: false, offset: 0, dir: Point.of(""), deep: false, gen: 0)
         var items = try Vector<Desc>(capacity: places)
         var i = 0
         while i < places {
@@ -103,17 +110,20 @@ extension Descs {
     /// Makes the description of `file` that `client` opened with `flags`, on
     /// `conn`, whose number is its slot.
     public func add(&var self, conn: Conn, client: UInt32, file: FileId, kind: FileKind,
-                    flags: UInt32, dir: Point) -> Int {
+                    flags: UInt32, dir: Point, deep: Bool) -> Int {
         let i = conn.id
         assert(i >= 0 && i < self.items.len() && not self.items[i].used,
                "a description's connection is the port's, and new")
         let acc = flags & O_ACCMODE
+        var gen = self.items[i].gen &+ 1
+        if gen == 0 { gen = 1 }
         self.items[i] = Desc(used: true, client: client, file: file, kind: kind,
                              readable: acc != O_WRONLY,
                              writable: acc == O_WRONLY || acc == O_RDWR,
                              append: (flags & O_APPEND) != 0,
                              nonblock: (flags & O_NONBLOCK) != 0,
-                             exec: (flags & O_EXEC) != 0, offset: 0, dir: dir)
+                             exec: (flags & O_EXEC) != 0, offset: 0, dir: dir, deep: deep,
+                             gen: gen)
         self.open = self.open + 1
         if i >= self.end { self.end = i + 1 }
         i

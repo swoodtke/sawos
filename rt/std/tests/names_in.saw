@@ -1,0 +1,101 @@
+// Names in a directory a descriptor holds: each op is one request on the
+// directory's own connection with the name alone, a rename or a link between
+// two directories names the second by its server's word, a name that is no
+// plain one is refused before a request is made, and a closed descriptor or a
+// file's is refused by its kind.
+
+import nscore.testfs.{TestFs}
+import nsproto.{NsOp}
+import sosstd.core.{Core}
+import sosstd.fake.{FakeKernel}
+import sosstd.harness.{bytes, check, code_of, core_for}
+import sosstd.meta.{Access, OpenFlags, TimeSpec}
+
+static EINVAL: Int = 22
+static ENOTDIR: Int = 20
+static EBADF: Int = 9
+
+func tree() -> TestFs {
+    var t = TestFs.new()
+    let _ = t.add_dir("/d")
+    let _ = t.add_file("/d/x", "xx")
+    let _ = t.add_dir("/e")
+    t
+}
+
+func dir(core: &Core<FakeKernel>, path: String) -> Int {
+    var flags = OpenFlags.of(Access.ReadOnly)
+    flags.directory = true
+    try! core.open(&bytes(path)[..], flags, 0)
+}
+
+func main() {
+    one_directory()
+    two_directories()
+    refused_names()
+}
+
+func one_directory() {
+    let core = core_for(tree())
+    let d = dir(&core, "/d")
+    let before = core.kernel.calls()
+    let m = try! core.stat_in(d, &bytes("x")[..])
+    check(m.size == 2, "stat of a name in the directory")
+    check(core.kernel.calls() == before + 1 && core.kernel.last_op() == NsOp.Stat &&
+          core.kernel.last_a_is("/d/x"), "is one Stat, of the name in the directory")
+    check(code_of(&core.mkdir_in(d, &bytes("sub")[..], 0o755)) == 0 &&
+          core.kernel.last_op() == NsOp.Mkdir && core.kernel.last_a_is("/d/sub"), "mkdir by a name")
+    check(code_of(&core.access_in(d, &bytes("x")[..], 4)) == 0 &&
+          core.kernel.last_op() == NsOp.Access && core.kernel.word(0) == 4, "access")
+    check(code_of(&core.chmod_in(d, &bytes("x")[..], 0o4600)) == 0 &&
+          core.kernel.last_op() == NsOp.Chmod && core.kernel.word(0) == 0o4600, "chmod")
+    check(code_of(&core.set_times_in(d, &bytes("x")[..], TimeSpec(sec: 1, nsec: 2),
+                                     TimeSpec(sec: 3, nsec: 4))) == 0 &&
+          core.kernel.last_op() == NsOp.Utimens && core.kernel.word(2) == 3, "times")
+    check(code_of(&core.remove_in(d, &bytes("sub")[..], true)) == 0 &&
+          core.kernel.last_op() == NsOp.Unlink && core.kernel.word(0) == 0x200, "rmdir by a name")
+    check(code_of(&core.remove_in(d, &bytes("x")[..], false)) == 0 && core.kernel.word(0) == 0,
+          "unlink by a name")
+    check(code_of(&core.stat_in(99, &bytes("x")[..])) == EBADF, "a closed descriptor is EBADF")
+    let file = try! core.open(&bytes("/d/x")[..], OpenFlags.of(Access.ReadOnly), 0)
+    check(code_of(&core.stat_in(file, &bytes("y")[..])) == ENOTDIR, "a file's is ENOTDIR")
+}
+
+func two_directories() {
+    let core = core_for(tree())
+    let d = dir(&core, "/d")
+    let e = dir(&core, "/e")
+    let before = core.kernel.calls()
+    check(code_of(&core.rename_in(d, &bytes("x")[..], e, &bytes("y")[..])) == 0,
+          "a rename into a second directory")
+    check(core.kernel.calls() == before + 3 && core.kernel.last_op() == NsOp.Rename &&
+          core.kernel.last_a_is("/d/x") && core.kernel.last_b_is("/e/y"),
+          "asks the second for its word, the first for its device, then renames")
+    check(core.kernel.word(0) != 0, "with the word")
+    check(code_of(&core.link_in(e, &bytes("y")[..], d, &bytes("z")[..])) == 0 &&
+          core.kernel.last_op() == NsOp.Link && core.kernel.last_b_is("/d/z"), "a link the other way")
+    let calls = core.kernel.calls()
+    check(code_of(&core.rename_in(d, &bytes("z")[..], d, &bytes("w")[..])) == 0 &&
+          core.kernel.calls() == calls + 1 && core.kernel.word(0) == 0 && core.kernel.last_b_is("/d/w"),
+          "a rename within one directory is one request and no word")
+    let file = try! core.open(&bytes("/d/x")[..], OpenFlags.of(Access.ReadOnly), 0)
+    check(code_of(&core.rename_in(d, &bytes("w")[..], file, &bytes("q")[..])) == ENOTDIR,
+          "a second directory that is a file is ENOTDIR")
+}
+
+func refused_names() {
+    let core = core_for(tree())
+    let d = dir(&core, "/d")
+    let before = core.kernel.calls()
+    check(code_of(&core.stat_in(d, &bytes("")[..])) == EINVAL &&
+          code_of(&core.stat_in(d, &bytes(".")[..])) == EINVAL &&
+          code_of(&core.stat_in(d, &bytes("..")[..])) == EINVAL &&
+          code_of(&core.stat_in(d, &bytes("a/b")[..])) == EINVAL,
+          "an empty name, `.`, `..` and one with a slash are refused")
+    check(code_of(&core.mkdir_in(d, &bytes("a/b")[..], 0o755)) == EINVAL &&
+          code_of(&core.remove_in(d, &bytes("..")[..], false)) == EINVAL &&
+          code_of(&core.rename_in(d, &bytes("x")[..], d, &bytes("a/b")[..])) == EINVAL &&
+          code_of(&core.link_in(d, &bytes("")[..], d, &bytes("y")[..])) == EINVAL,
+          "by each op, in either name")
+    check(core.kernel.calls() == before, "and no request was made")
+}

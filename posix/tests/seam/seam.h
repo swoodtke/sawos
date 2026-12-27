@@ -88,6 +88,8 @@ void dirent_scan(void);
 void names_files(void);
 void names_cwd(void);
 void names_args(void);
+void names_deep(void);
+void names_held(void);
 void malloc_grow(void);
 void malloc_zero(void);
 void malloc_exhaust(void);

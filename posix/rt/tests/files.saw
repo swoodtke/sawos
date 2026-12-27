@@ -592,6 +592,8 @@ func main() {
     raw_names()
     lookups()
     names()
+    at_names()
+    at_names_moved()
     working_directory()
     owners()
     failures()
@@ -610,6 +612,7 @@ func main() {
     transfers_that_stop()
     broken_calls()
     fresh_connections()
+    paths_outlive_a_read()
     open_modes()
     shared_writes()
     stat_records()
@@ -1662,14 +1665,16 @@ func lookups() unsafe {
     check(fd_entry(deep).open, "it opens")
     let before3 = SEEN_N
     let _ = open_at(Dir.Fd(Fd(number: dir)), cstr(0, ".."), ro, Mode(bits: 0))
-    check(SEEN[before3].op == NsOp.Open, ".. is not a plain name: an Open")
+    check(SEEN[before3].op == NsOp.Lookup && SEEN[before3 + 1].op == NsOp.Open,
+          ".. alone is a Lookup, and a server with no parent leaves the path's Open")
 
     // A covered name.
     let before4 = SEEN_N
     let m = try! open_at(Dir.Fd(Fd(number: dir)), cstr(0, "m"), d2, Mode(bits: 0))
-    check(SEEN_N == before4 + 2 && SEEN[before4].op == NsOp.Lookup && SEEN[before4 + 1].op == NsOp.Open,
-          "a covered name's EXDEV is retried as an Open")
-    check(SEEN[before4 + 1].conn == NAMESPACE, "through the namespace")
+    check(SEEN_N == before4 + 4 && SEEN[before4].op == NsOp.Lookup && SEEN[before4 + 1].op == NsOp.Fstat &&
+          SEEN[before4 + 2].op == NsOp.Stat && SEEN[before4 + 3].op == NsOp.Open,
+          "a covered name's EXDEV is retried as an Open, once the path is held to the descriptor")
+    check(SEEN[before4 + 3].conn == NAMESPACE, "through the namespace")
     check(fd_entry(m).path_len == 4, "the directory it opens is /d/m")
 
     // A name covered and not mounted by this server stays held by it: the
@@ -1678,7 +1683,7 @@ func lookups() unsafe {
     let before5 = SEEN_N
     check(fails(open_at(Dir.Fd(Fd(number: dir)), cstr(0, "c"), d2, Mode(bits: 0)), Errno.EXDEV),
           "a covered name that is not mounted here is refused")
-    check(SEEN_N == before5 + 2 && SEEN[before5].op == NsOp.Lookup && SEEN[before5 + 1].op == NsOp.Open,
+    check(SEEN_N == before5 + 4 && SEEN[before5].op == NsOp.Lookup && SEEN[before5 + 3].op == NsOp.Open,
           "after the Lookup's EXDEV and the retry")
 
     // The directory descriptor is held to be one.
@@ -1695,6 +1700,151 @@ func lookups() unsafe {
     let _ = try! stat_at(Dir.Fd(Fd(number: dir)), cstr(0, "x"), true)
     check(last_path_is(&fs, "/d/x"), "a stat of a name is taken from the directory's path")
     check(fails(stat_at(Dir.Fd(Fd(number: x)), cstr(0, "x"), true), Errno.ENOTDIR), "a file is ENOTDIR")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// A name operation by a plain name in a directory a descriptor holds is one
+/// request on the directory's own connection, with the name as its area 0; a
+/// `Rename` or `Link` into a second directory asks that directory's server for
+/// its word first. A name the namespace holds apart goes by its path, and a
+/// pair of two servers is `EXDEV` without the first being asked.
+func at_names() unsafe {
+    var net = Net.new()
+    var core = test_core(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = fs.add_dir("/d")
+    let _ = fs.add_file("/d/x", "xx")
+    let _ = fs.add_dir("/d/m")
+    let _ = fs.add_dir("/e")
+    var far = test_core_as(false, TEST_DEV + 1)
+    var far_fs = TestFs.new()
+    let _ = far_fs.add_file("/y", "yy")
+    rig_far("/d/m", &var far, &var far_fs)
+    let _ = try! core.learn_cover("/d/c")
+    var dirf = flags(Access.ReadOnly)
+    dirf.directory = true
+    let dir = try! open_at(Dir.Cwd, cstr(0, "/d"), dirf, Mode(bits: 0))
+    let other = try! open_at(Dir.Cwd, cstr(0, "/e"), dirf, Mode(bits: 0))
+    let conn = fd_entry(dir).conn
+    let at = Dir.Fd(Fd(number: dir))
+
+    var before = SEEN_N
+    let _ = try! stat_at(at, cstr(0, "x"), true)
+    check(SEEN_N == before + 1 && SEEN[before].op == NsOp.Stat && SEEN[before].conn == conn &&
+          SEEN[before].a0 == 1, "a stat of a plain name is a Stat on the directory's connection")
+    before = SEEN_N
+    check(make_dir_at(at, cstr(0, "n"), Mode(bits: 0o777)).is_ok() &&
+          SEEN[before].op == NsOp.Mkdir && SEEN[before].conn == conn, "mkdir")
+    check(unlink_at(at, cstr(0, "n"), true).is_ok() && SEEN[before + 1].op == NsOp.Unlink &&
+          SEEN[before + 1].conn == conn && LAST.a == 0x200, "rmdir")
+    check(chmod_at(at, cstr(0, "x"), Mode(bits: 0o644)).is_ok() &&
+          access_at(at, cstr(0, "x"), Mode(bits: 4)).is_ok() &&
+          times_at(at, cstr(0, "x"), TimeSpec(sec: 1, nsec: 2), TimeSpec(sec: 3, nsec: 4)).is_ok(),
+          "chmod, access and times")
+    check(SEEN[before + 2].conn == conn && SEEN[before + 3].conn == conn &&
+          SEEN[before + 4].conn == conn && SEEN_N == before + 5, "each one request on the connection")
+
+    // Within one directory: one request, no word.
+    before = SEEN_N
+    check(rename_at(at, cstr(0, "x"), at, cstr(1, "z")).is_ok() && SEEN_N == before + 1 &&
+          SEEN[before].op == NsOp.Rename && SEEN[before].conn == conn && SEEN[before].a1 == 1 &&
+          LAST.a == 0 && LAST.b == 0, "a rename within a directory has no word")
+    // Into another: each server is asked for its word, and the rename carries it.
+    before = SEEN_N
+    check(rename_at(at, cstr(0, "z"), Dir.Fd(Fd(number: other)), cstr(1, "w")).is_ok(),
+          "a rename into a second directory")
+    check(SEEN_N == before + 3 && SEEN[before].op == NsOp.DirRef &&
+          SEEN[before].conn == fd_entry(other).conn && SEEN[before + 1].op == NsOp.DirRef &&
+          SEEN[before + 1].conn == conn && SEEN[before + 2].op == NsOp.Rename &&
+          SEEN[before + 2].conn == conn, "asks the second for its word, the first for its device, then renames")
+    check(LAST.a != 0 && LAST.b == TEST_DEV, "the rename carries the word and the device")
+    check(link_at(Dir.Fd(Fd(number: other)), cstr(0, "w"), at, cstr(1, "v")).is_ok() &&
+          LAST.a != 0 && last_path_is(&fs, "/e/w"), "a link into a directory the other way")
+
+    // A second directory of another server: EXDEV, the first is not asked.
+    var dirf2 = flags(Access.ReadOnly)
+    dirf2.directory = true
+    let far_dir = try! open_at(Dir.Cwd, cstr(0, "/d/m"), dirf2, Mode(bits: 0))
+    before = SEEN_N
+    check(fails(rename_at(at, cstr(0, "v"), Dir.Fd(Fd(number: far_dir)), cstr(1, "q")), Errno.EXDEV),
+          "a rename into another server's directory is EXDEV")
+    check(SEEN_N == before + 2 && SEEN[before].op == NsOp.DirRef && SEEN[before + 1].op == NsOp.DirRef,
+          "after the two words and with no Rename")
+
+    // A name the namespace holds apart is the path's to answer.
+    before = SEEN_N
+    check(fails(unlink_at(at, cstr(0, "c"), false), Errno.EXDEV), "a covered name is refused")
+    check(SEEN_N == before + 4 && SEEN[before].conn == conn && SEEN[before + 1].op == NsOp.Fstat &&
+          SEEN[before + 1].conn == conn && SEEN[before + 2].op == NsOp.Stat &&
+          SEEN[before + 2].conn == NAMESPACE && SEEN[before + 3].conn == NAMESPACE &&
+          SEEN[before + 3].op == NsOp.Unlink,
+          "after the directory's EXDEV, the path is held to the descriptor, then goes by the path")
+    // A name with a slash is the path's from the start.
+    before = SEEN_N
+    let _ = try! stat_at(at, cstr(0, "x/.."), true)
+    check(SEEN[before].conn == NAMESPACE, "a path of more components is asked by the namespace")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// Whether a request other than a `Stat` went to the namespace since request
+/// `from`: a change was asked of a path.
+func changed_since(from: Int) unsafe -> Bool {
+    var i = from
+    while i < SEEN_N {
+        if SEEN[i].conn == NAMESPACE && SEEN[i].op != NsOp.Stat {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+/// A name the namespace holds apart, in a directory that has moved: the way
+/// back by the path it was opened by names another directory now, and nothing
+/// is done there.
+func at_names_moved() unsafe {
+    var net = Net.new()
+    var core = test_core(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let old = fs.add_dir("/d")
+    let _ = fs.add_file("/d/x", "xx")
+    let _ = fs.add_dir("/e")
+    let _ = fs.add_file("/e/f", "ff")
+    let _ = try! core.learn_cover("/d/c")
+    var dirf = flags(Access.ReadOnly)
+    dirf.directory = true
+    let dir = try! open_at(Dir.Cwd, cstr(0, "/d"), dirf, Mode(bits: 0))
+    let other = try! open_at(Dir.Cwd, cstr(0, "/e"), dirf, Mode(bits: 0))
+    let at = Dir.Fd(Fd(number: dir))
+    let conn = fd_entry(dir).conn
+    // The directory moves away and another takes its path, with a name of the
+    // same spelling in it.
+    fs.nodes[(old.id as Int) - 1].path = Point.of("/moved")
+    let _ = fs.add_dir("/d")
+    let _ = fs.add_file("/d/c", "cc")
+    let start = SEEN_N
+
+    var before = SEEN_N
+    check(fails(unlink_at(at, cstr(0, "c"), false), Errno.EXDEV), "an unlink by a covered name is EXDEV")
+    check(SEEN_N == before + 3 && SEEN[before].conn == conn && SEEN[before + 1].op == NsOp.Fstat &&
+          SEEN[before + 2].op == NsOp.Stat, "after the descriptor and its path are compared, and no further")
+    check(not changed_since(start), "the directory at that path is not acted in")
+    check(fails(make_dir_at(at, cstr(0, "c"), Mode(bits: 0o777)), Errno.EXDEV) &&
+          fails(access_at(at, cstr(0, "c"), Mode(bits: 4)), Errno.EXDEV) &&
+          fails(chmod_at(at, cstr(0, "c"), Mode(bits: 0o644)), Errno.EXDEV) &&
+          fails(times_at(at, cstr(0, "c"), TimeSpec(sec: 1, nsec: 2), TimeSpec(sec: 3, nsec: 4)),
+                Errno.EXDEV), "nor by mkdir, access, chmod or times")
+    check(fails(rename_at(at, cstr(0, "c"), at, cstr(1, "e")), Errno.EXDEV) &&
+          fails(link_at(at, cstr(0, "e"), at, cstr(1, "c")), Errno.EXDEV),
+          "nor by rename or link, by either name")
+    check(fails(stat_at(at, cstr(0, "c"), true), Errno.EXDEV), "nor by stat")
+    check(fails(open_at(at, cstr(0, "c"), flags(Access.ReadOnly), Mode(bits: 0)), Errno.EXDEV),
+          "nor by an open, which would give the other directory's file")
+    check(fails(rename_at(Dir.Fd(Fd(number: other)), cstr(0, "f"), at, cstr(1, "c")), Errno.EXDEV),
+          "nor into it, when the other directory is where its path says")
+    check(not changed_since(start), "none of them reached the tree to change it")
     check(net.violations == 0, "no area op outside what was lent")
 }
 
@@ -1993,6 +2143,25 @@ func fresh_connections() {
     let list = try! read_dir(Fd(number: again), 4096, 19)
     check(list.len() == 3 && is_named(&list[0], "a") && list[0].ino == 1 && list[2].ino == 3,
           "opened again it lists every entry, numbered from 1")
+}
+
+/// A directory's path is kept apart from what a read of a directory answers: a
+/// path of two names taken from it is still one of its own after the read.
+func paths_outlive_a_read() {
+    var net = Net.new()
+    var core = test_core(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = fs.add_dir("/dir")
+    let _ = fs.add_dir("/dir/sub")
+    let _ = fs.add_file("/dir/sub/x", "xx")
+    let _ = fs.add_file("/dir/another", "")
+    var dirf = flags(Access.ReadOnly)
+    dirf.directory = true
+    let dir = try! open_at(Dir.Cwd, cstr(0, "/dir"), dirf, Mode(bits: 0))
+    check((try! read_dir(Fd(number: dir), 4096, 19)).len() == 2, "a directory read")
+    check(stat_at(Dir.Fd(Fd(number: dir)), cstr(0, "sub/x"), true).is_ok() && last_path_is(&fs, "/dir/sub/x"),
+          "and a path from it is made of its own path")
 }
 
 /// The flags an open sends and keeps.

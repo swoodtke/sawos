@@ -1,0 +1,183 @@
+// The path ops by a name in a directory a description holds, as the core
+// serves them over a tree that does not change (the default path ops of
+// `NsTree`): each op is the path op of the name in the directory's path, a name
+// that is no plain one is refused before the tree is asked, a covered name is
+// `EXDEV`, `Rename` and `Link` name their second directory by the word `DirRef`
+// answered (its device checked first, its slot's generation after), and `..` is
+// refused at the root of a server.
+
+import nscore.{NsCore, Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{TEST_DEV, check, open_at, serve, test_core, test_core_as}
+import nscore.testfs.{TestFs}
+import nsproto.{NsErr, NsOp, Reply, Request}
+
+/// An op by `name` and `name2` in directory `slot`, served: its status.
+func at(net: &var Net, core: &var NsCore, fs: &var TestFs, slot: Int, req: &Request, name: String,
+        name2: String) -> NsErr {
+    let e = net.call(0, Source.Desc(slot), &req, 7, Lent.text(name), Lent.text(name2))
+    serve(&var net, 0, &var core, &var fs)
+    check(net.answered(e), "the op on {name} was answered")
+    let st = net.status(e)
+    net.release(e)
+    st
+}
+
+func dir_ref(net: &var Net, core: &var NsCore, fs: &var TestFs, slot: Int) -> (UInt64, UInt64) {
+    let e = net.call(0, Source.Desc(slot), &Request.dir_ref(), 7, Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(net.status(e) == NsErr.Ok, "DirRef answers")
+    let (word, dev) = try! Reply.dir_ref_of(&net.reply(e))
+    net.release(e)
+    (word, dev)
+}
+
+func rig() -> (Net, TestFs, NsCore) {
+    var fs = TestFs.new()
+    let _ = fs.add_dir("/d")
+    let _ = fs.add_file("/d/x", "xx")
+    let _ = fs.add_dir("/e")
+    (Net.new(), move fs, test_core(true))
+}
+
+func main() {
+    ops_go_by_the_path()
+    refused_names()
+    covered_names()
+    second_directory()
+    stale_words()
+    no_parent_at_the_root()
+    not_on_a_namespace_connection()
+}
+
+func ops_go_by_the_path() {
+    var (net, fs, core) = rig()
+    let dir = open_at(&var net, 0, &var core, &var fs, 7, "/d", 0)
+    check(at(&var net, &var core, &var fs, dir, &Request.stat(0), "x", "") == NsErr.Ok &&
+          fs.last_op == NsOp.Stat && fs.last_a.is_text("/d/x"), "a Stat is the Stat of /d/x")
+    check(at(&var net, &var core, &var fs, dir, &Request.mkdir(0x1ED), "n", "") == NsErr.Ok &&
+          fs.last_op == NsOp.Mkdir && fs.last_a.is_text("/d/n"), "a Mkdir")
+    check(at(&var net, &var core, &var fs, dir, &Request.unlink(0x200), "n", "") == NsErr.Ok &&
+          fs.last_op == NsOp.Unlink, "an Unlink")
+    check(at(&var net, &var core, &var fs, dir, &Request.chmod(0x1A4), "x", "") == NsErr.Ok &&
+          fs.last_op == NsOp.Chmod, "a Chmod")
+    check(at(&var net, &var core, &var fs, dir, &Request.rename(), "x", "y") == NsErr.Ok &&
+          fs.last_op == NsOp.Rename && fs.last_a.is_text("/d/x") && fs.last_b.is_text("/d/y"),
+          "a Rename within the directory has both names in it")
+    check(at(&var net, &var core, &var fs, dir, &Request.link(), "x", "z") == NsErr.Ok &&
+          fs.last_op == NsOp.Link && fs.last_b.is_text("/d/z"), "a Link")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func refused_names() {
+    var (net, fs, core) = rig()
+    let dir = open_at(&var net, 0, &var core, &var fs, 7, "/d", 0)
+    let asked = fs.path_ops
+    check(at(&var net, &var core, &var fs, dir, &Request.stat(0), "", "") == NsErr.EINVAL,
+          "an empty name")
+    check(at(&var net, &var core, &var fs, dir, &Request.stat(0), ".", "") == NsErr.EINVAL,
+          "`.`")
+    check(at(&var net, &var core, &var fs, dir, &Request.stat(0), "..", "") == NsErr.EINVAL,
+          "`..`")
+    check(at(&var net, &var core, &var fs, dir, &Request.stat(0), "a/b", "") == NsErr.EINVAL,
+          "a name with a slash")
+    check(at(&var net, &var core, &var fs, dir, &Request.rename(), "x", "a/b") == NsErr.EINVAL,
+          "a second name with a slash")
+    check(fs.path_ops == asked, "the tree is not asked")
+    let file = open_at(&var net, 0, &var core, &var fs, 7, "/d/x", 0)
+    check(at(&var net, &var core, &var fs, file, &Request.stat(0), "x", "") == NsErr.ENOTDIR,
+          "a file's description is no directory")
+}
+
+func covered_names() {
+    var (net, fs, core) = rig()
+    let _ = try! core.declare("/d/m")
+    let dir = open_at(&var net, 0, &var core, &var fs, 7, "/d", 0)
+    let asked = fs.path_ops
+    check(at(&var net, &var core, &var fs, dir, &Request.stat(0), "m", "") == NsErr.EXDEV,
+          "a mount point's name is EXDEV")
+    check(at(&var net, &var core, &var fs, dir, &Request.rename(), "x", "m") == NsErr.EXDEV,
+          "so is the second name")
+    check(fs.path_ops == asked, "and the tree is not asked")
+    check(at(&var net, &var core, &var fs, dir, &Request.stat(0), "x", "") == NsErr.Ok,
+          "a name beside it is as it was")
+}
+
+func second_directory() {
+    var (net, fs, core) = rig()
+    let a = open_at(&var net, 0, &var core, &var fs, 7, "/d", 0)
+    let b = open_at(&var net, 0, &var core, &var fs, 7, "/e", 0)
+    let (word, dev) = dir_ref(&var net, &var core, &var fs, b)
+    check(word != 0 && dev == TEST_DEV, "the word is not 0 and the device is the server's")
+    check(at(&var net, &var core, &var fs, a, &Request.rename_into(word, dev), "x", "y") == NsErr.Ok &&
+          fs.last_a.is_text("/d/x") && fs.last_b.is_text("/e/y"), "a Rename into the second directory")
+    check(at(&var net, &var core, &var fs, a, &Request.link_into(word, dev), "x", "y") == NsErr.Ok &&
+          fs.last_op == NsOp.Link && fs.last_b.is_text("/e/y"), "a Link into it")
+    check(at(&var net, &var core, &var fs, a, &Request.rename_into(word, dev + 1), "x", "y") ==
+          NsErr.EXDEV, "another server's device is EXDEV")
+    let file = open_at(&var net, 0, &var core, &var fs, 7, "/d/x", 0)
+    let e = net.call(0, Source.Desc(file), &Request.dir_ref(), 7, Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(net.status(e) == NsErr.ENOTDIR, "DirRef of a file is ENOTDIR")
+    net.release(e)
+    let file_word = ((core.descs.items[file].gen as UInt64) << 32) | (file as UInt64)
+    check(at(&var net, &var core, &var fs, a, &Request.rename_into(file_word, dev), "x", "y") ==
+          NsErr.ENOTDIR, "a word that names a file is ENOTDIR")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func stale_words() {
+    var (net, fs, core) = rig()
+    let a = open_at(&var net, 0, &var core, &var fs, 7, "/d", 0)
+    let b = open_at(&var net, 0, &var core, &var fs, 7, "/e", 0)
+    let (word, dev) = dir_ref(&var net, &var core, &var fs, b)
+    core.desc_closed(&var net, &var fs, b)
+    check(at(&var net, &var core, &var fs, a, &Request.rename_into(word, dev), "x", "y") == NsErr.EBADF,
+          "a word of a description that is closed")
+    let again = open_at(&var net, 0, &var core, &var fs, 7, "/e", 0)
+    check(again == b, "the slot is given again")
+    check(at(&var net, &var core, &var fs, a, &Request.rename_into(word, dev), "x", "y") == NsErr.EBADF,
+          "a word of the slot's earlier holder is EBADF")
+    let (fresh, _d) = dir_ref(&var net, &var core, &var fs, again)
+    check(fresh != word && (fresh & 0xFFFF_FFFF) == (word & 0xFFFF_FFFF), "the generation changed, the slot did not")
+    check(at(&var net, &var core, &var fs, a, &Request.rename_into(fresh, dev), "x", "y") == NsErr.Ok,
+          "the new word names the new description")
+    // Another server's word, with that server's device and with this one's.
+    var other = test_core_as(true, TEST_DEV + 1)
+    var net2 = Net.new()
+    var fs2 = TestFs.new()
+    let _ = fs2.add_dir("/o")
+    let o = open_at(&var net2, 0, &var other, &var fs2, 7, "/o", 0)
+    let (foreign, fdev) = dir_ref(&var net2, &var other, &var fs2, o)
+    check(at(&var net, &var core, &var fs, a, &Request.rename_into(foreign, fdev), "x", "y") == NsErr.EXDEV,
+          "another server's word and device are EXDEV")
+    check(at(&var net, &var core, &var fs, a, &Request.rename_into(foreign + 9, dev), "x", "y") == NsErr.EBADF,
+          "and its word with this server's device names nothing here")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+func no_parent_at_the_root() {
+    var (net, fs, core) = rig()
+    let root = open_at(&var net, 0, &var core, &var fs, 7, "/", 0)
+    let e = net.call(0, Source.Desc(root), &Request.lookup(0, 0), 7, Lent.text(".."), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(net.status(e) == NsErr.EXDEV, "`..` of the root is EXDEV")
+    net.release(e)
+    let dir = open_at(&var net, 0, &var core, &var fs, 7, "/d", 0)
+    let w = net.call(0, Source.Desc(dir), &Request.lookup(1, 0), 7, Lent.text(".."), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(net.status(w) != NsErr.Ok, "and `..` is never opened for writing")
+    net.release(w)
+}
+
+func not_on_a_namespace_connection() {
+    var (net, fs, core) = rig()
+    let asked = fs.path_ops
+    var wrong = Request.rename()
+    wrong.a = 5
+    let e = net.call(0, Source.Ns, &wrong, 7, Lent.text("/d/x"), Lent.text("/d/y"))
+    serve(&var net, 0, &var core, &var fs)
+    check(net.status(e) == NsErr.EINVAL && fs.path_ops == asked,
+          "a second directory's word means nothing on the namespace connection")
+    net.release(e)
+}

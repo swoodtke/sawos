@@ -1,0 +1,410 @@
+// The path ops by a name in a directory a description holds: the directory is
+// the description's, wherever it is now, so one renamed since it was opened is
+// worked in where it is and one removed has no name in it. A second directory
+// is named by the word `DirRef` answered; a covered name is `EXDEV`; a name that
+// is no plain one is refused.
+
+import nscore.areas.{Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{TEST_DEV, check, serve, test_core, test_core_as}
+import nscore.path.{Path}
+import nscore.port.{Conn}
+import nscore.tree.{FileId, NsTree}
+import nscore.serve.{NsCore}
+import nsproto.{FileKind, NsErr, Reply, Request}
+import tmpfs.harness.{new_tree, open_status, status_of, status_of2}
+import tmpfs.tree.{TmpTree}
+
+static CREATE: UInt32 = 0x42
+
+/// An op by `name` (and `name2`) in directory `slot`, served: its status.
+func at(net: &var Net, core: &var NsCore, tree: &var TmpTree, slot: Int, req: &Request,
+        name: String, name2: String) -> NsErr {
+    let e = net.call(0, Source.Desc(slot), &req, 7, Lent.text(name), Lent.text(name2))
+    serve(&var net, 0, &var core, &var tree)
+    check(net.answered(e), "the op on {name} was answered")
+    let st = net.status(e)
+    net.release(e)
+    st
+}
+
+/// A one-name op by `name` in `slot`.
+func at1(net: &var Net, core: &var NsCore, tree: &var TmpTree, slot: Int, req: &Request,
+         name: String) -> NsErr {
+    at(&var net, &var core, &var tree, slot, &req, name, "")
+}
+
+/// The word and the device `DirRef` of `slot` answers.
+func dir_ref(net: &var Net, core: &var NsCore, tree: &var TmpTree, slot: Int) -> (UInt64, UInt64) {
+    let e = net.call(0, Source.Desc(slot), &Request.dir_ref(), 7, Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var core, &var tree)
+    check(net.status(e) == NsErr.Ok, "DirRef answers")
+    let (word, dev) = try! Reply.dir_ref_of(&net.reply(e))
+    net.release(e)
+    (word, dev)
+}
+
+/// A `Lookup` of `name` in `slot`: the status and the new slot or -1.
+func lookup(net: &var Net, core: &var NsCore, tree: &var TmpTree, slot: Int, name: String,
+            flags: UInt32) -> (NsErr, Int) {
+    let e = net.call(0, Source.Desc(slot), &Request.lookup(flags, 0x1ED), 7, Lent.text(name),
+                     Lent.absent())
+    serve(&var net, 0, &var core, &var tree)
+    let st = net.status(e)
+    let conn = net.carried(e)
+    net.release(e)
+    if st != NsErr.Ok { return (st, -1) }
+    (st, core.descs.slot_of(Conn(id: conn)))
+}
+
+func id_of(tree: &TmpTree, path: String) -> FileId {
+    tree.file_at(&Path.of(path))!.file
+}
+
+func exists(net: &var Net, core: &var NsCore, tree: &var TmpTree, path: String) -> Bool {
+    status_of(&var net, &var core, &var tree, &Request.stat(0), path) == NsErr.Ok
+}
+
+func main() {
+    ops()
+    renamed()
+    removed()
+    second_directory()
+    stale_and_foreign()
+    plain_names()
+    covered()
+    parents()
+    deep()
+}
+
+func ops() {
+    var net = Net.new()
+    var tree = new_tree()
+    var core = test_core(true)
+    let (_r, root) = open_status(&var net, &var core, &var tree, "/", 0)
+    check(at1(&var net, &var core, &var tree, root, &Request.mkdir(0x1ED), "d") == NsErr.Ok,
+          "mkdir by a name")
+    check(exists(&var net, &var core, &var tree, "/d"), "it is a directory of the tree")
+    check(at1(&var net, &var core, &var tree, root, &Request.mkdir(0x1ED), "d") == NsErr.EEXIST,
+          "mkdir of a name that is there")
+    let (_s, f) = lookup(&var net, &var core, &var tree, root, "f", CREATE)
+    check(f >= 0, "a file is made by a lookup")
+    let e = net.call(0, Source.Desc(root), &Request.stat(0), 7, Lent.text("d"), Lent.absent())
+    serve(&var net, 0, &var core, &var tree)
+    let st = try! Reply.stat_of(&net.reply(e))
+    check(net.status(e) == NsErr.Ok, "stat by a name is the directory's, and carries the server's device (1 of 3)")
+    check(st.kind == FileKind.Directory, "stat by a name is the directory's, and carries the server's device (2 of 3)")
+    check(st.dev == TEST_DEV, "stat by a name is the directory's, and carries the server's device (3 of 3)")
+    net.release(e)
+    check(at1(&var net, &var core, &var tree, root, &Request.stat(0), "nope") == NsErr.ENOENT,
+          "stat of a name that is not there")
+    check(at1(&var net, &var core, &var tree, root, &Request.chmod(0x1A0), "f") == NsErr.Ok, "chmod, access and utimens by a name (1 of 3)")
+    check(at1(&var net, &var core, &var tree, root, &Request.access(2), "f") == NsErr.Ok, "chmod, access and utimens by a name (2 of 3)")
+    check(at1(&var net, &var core, &var tree, root, &Request.utimens(1, 2, 3, 4), "f") == NsErr.Ok, "chmod, access and utimens by a name (3 of 3)")
+    check(at1(&var net, &var core, &var tree, root, &Request.chmod(0x1A0), "nope") == NsErr.ENOENT,
+          "chmod of a name that is not there")
+    check(at1(&var net, &var core, &var tree, root, &Request.unlink(0), "d") == NsErr.EISDIR,
+          "unlink of a directory")
+    check(at1(&var net, &var core, &var tree, root, &Request.unlink(0x200), "d") == NsErr.Ok,
+          "rmdir by a name")
+    check(not exists(&var net, &var core, &var tree, "/d"), "it is gone")
+    check(at1(&var net, &var core, &var tree, root, &Request.unlink(0), "f") == NsErr.Ok,
+          "unlink by a name")
+    check(at(&var net, &var core, &var tree, root, &Request.rename(), "nope", "x") == NsErr.ENOENT,
+          "rename of a name that is not there")
+    let (_t, g) = lookup(&var net, &var core, &var tree, root, "g", CREATE)
+    check(g >= 0, "rename within the directory (1 of 4)")
+    check(at(&var net, &var core, &var tree, root, &Request.rename(), "g", "h") == NsErr.Ok, "rename within the directory (2 of 4)")
+    check(exists(&var net, &var core, &var tree, "/h"), "rename within the directory (3 of 4)")
+    check(not exists(&var net, &var core, &var tree, "/g"), "rename within the directory (4 of 4)")
+    check(at(&var net, &var core, &var tree, root, &Request.link(), "h", "i") == NsErr.Ok, "link within the directory (1 of 2)")
+    check(exists(&var net, &var core, &var tree, "/i"), "link within the directory (2 of 2)")
+    check(at(&var net, &var core, &var tree, root, &Request.link(), "h", "i") == NsErr.EEXIST,
+          "link to a name that is there")
+    check(status_of2(&var net, &var core, &var tree, &Request.rename(), "/nope", "/h/x") == NsErr.ENOENT,
+          "a rename by paths of a name that is not there, to one below a file, is the first's ENOENT")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// A directory renamed after it was opened is worked in where it is.
+func renamed() {
+    var net = Net.new()
+    var tree = new_tree()
+    var core = test_core(true)
+    status_of(&var net, &var core, &var tree, &Request.mkdir(0x1ED), "/a")
+    status_of(&var net, &var core, &var tree, &Request.mkdir(0x1ED), "/a/sub")
+    let (_a, dir) = open_status(&var net, &var core, &var tree, "/a", 0)
+    check(status_of2(&var net, &var core, &var tree, &Request.rename(), "/a", "/b") == NsErr.Ok,
+          "the directory is renamed")
+    check(at1(&var net, &var core, &var tree, dir, &Request.stat(0), "sub") == NsErr.Ok,
+          "stat by a name finds what is in it")
+    check(at1(&var net, &var core, &var tree, dir, &Request.mkdir(0x1ED), "more") == NsErr.Ok, "mkdir by a name makes it where the directory is now (1 of 3)")
+    check(exists(&var net, &var core, &var tree, "/b/more"), "mkdir by a name makes it where the directory is now (2 of 3)")
+    check(not exists(&var net, &var core, &var tree, "/a/more"), "mkdir by a name makes it where the directory is now (3 of 3)")
+    check(at1(&var net, &var core, &var tree, dir, &Request.chmod(0x1C0), "sub") == NsErr.Ok, "chmod and rmdir by a name go there too (1 of 3)")
+    check(at1(&var net, &var core, &var tree, dir, &Request.unlink(0x200), "sub") == NsErr.Ok, "chmod and rmdir by a name go there too (2 of 3)")
+    check(not exists(&var net, &var core, &var tree, "/b/sub"), "chmod and rmdir by a name go there too (3 of 3)")
+    check(at(&var net, &var core, &var tree, dir, &Request.rename(), "more", "moved") == NsErr.Ok, "so does a rename (1 of 2)")
+    check(exists(&var net, &var core, &var tree, "/b/moved"), "so does a rename (2 of 2)")
+    // A directory put in another's place is not the one that was opened.
+    status_of(&var net, &var core, &var tree, &Request.mkdir(0x1ED), "/a")
+    check(at1(&var net, &var core, &var tree, dir, &Request.stat(0), "sub") == NsErr.ENOENT, "a new directory at the old name is not the held one (1 of 2)")
+    check(at1(&var net, &var core, &var tree, dir, &Request.stat(0), "moved") == NsErr.Ok, "a new directory at the old name is not the held one (2 of 2)")
+}
+
+/// A directory that has been removed has no name in it, whatever is asked.
+func removed() {
+    var net = Net.new()
+    var tree = new_tree()
+    var core = test_core(true)
+    status_of(&var net, &var core, &var tree, &Request.mkdir(0x1ED), "/d")
+    status_of(&var net, &var core, &var tree, &Request.mkdir(0x1ED), "/live")
+    let (_a, dir) = open_status(&var net, &var core, &var tree, "/d", 0)
+    let (_b, live) = open_status(&var net, &var core, &var tree, "/live", 0)
+    let (word, dev) = dir_ref(&var net, &var core, &var tree, dir)
+    check(status_of(&var net, &var core, &var tree, &Request.unlink(0x200), "/d") == NsErr.Ok,
+          "the directory is removed")
+    let names = tree.names_free()
+    check(at1(&var net, &var core, &var tree, dir, &Request.stat(0), "x") == NsErr.ENOENT, "each op by a name in it is ENOENT (1 of 6)")
+    check(at1(&var net, &var core, &var tree, dir, &Request.mkdir(0x1ED), "x") == NsErr.ENOENT, "each op by a name in it is ENOENT (2 of 6)")
+    check(at1(&var net, &var core, &var tree, dir, &Request.unlink(0), "x") == NsErr.ENOENT, "each op by a name in it is ENOENT (3 of 6)")
+    check(at1(&var net, &var core, &var tree, dir, &Request.access(4), "x") == NsErr.ENOENT, "each op by a name in it is ENOENT (4 of 6)")
+    check(at1(&var net, &var core, &var tree, dir, &Request.chmod(0), "x") == NsErr.ENOENT, "each op by a name in it is ENOENT (5 of 6)")
+    check(at1(&var net, &var core, &var tree, dir, &Request.utimens(1, 2, 3, 4), "x") == NsErr.ENOENT, "each op by a name in it is ENOENT (6 of 6)")
+    check(at(&var net, &var core, &var tree, dir, &Request.rename(), "x", "y") == NsErr.ENOENT, "so are rename and link out of it (1 of 2)")
+    check(at(&var net, &var core, &var tree, dir, &Request.link(), "x", "y") == NsErr.ENOENT, "so are rename and link out of it (2 of 2)")
+    let (_c, f) = lookup(&var net, &var core, &var tree, live, "f", CREATE)
+    check(f >= 0, "and into it (1 of 3)")
+    check(at(&var net, &var core, &var tree, live, &Request.rename_into(word, dev), "f", "f") == NsErr.ENOENT, "and into it (2 of 3)")
+    check(at(&var net, &var core, &var tree, live, &Request.link_into(word, dev), "f", "g") == NsErr.ENOENT, "and into it (3 of 3)")
+    check(tree.names_free() == names - 1, "and nothing was made, but the file in the live one")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// Rename and link into a second directory, which `DirRef` names.
+func second_directory() {
+    var net = Net.new()
+    var tree = new_tree()
+    var core = test_core(true)
+    status_of(&var net, &var core, &var tree, &Request.mkdir(0x1ED), "/a")
+    status_of(&var net, &var core, &var tree, &Request.mkdir(0x1ED), "/b")
+    let (_x, da) = open_status(&var net, &var core, &var tree, "/a", 0)
+    let (_y, db) = open_status(&var net, &var core, &var tree, "/b", 0)
+    let (_z, f) = lookup(&var net, &var core, &var tree, da, "f", CREATE)
+    check(f >= 0, "a file in /a")
+    let (word, dev) = dir_ref(&var net, &var core, &var tree, db)
+    check(word != 0, "the word is not 0 and the device is the server's (1 of 2)")
+    check(dev == TEST_DEV, "the word is not 0 and the device is the server's (2 of 2)")
+    let (word2, _d2) = dir_ref(&var net, &var core, &var tree, db)
+    check(word2 == word, "the same description answers the same word")
+    check(at(&var net, &var core, &var tree, da, &Request.link_into(word, dev), "f", "g") == NsErr.Ok, "link into the second directory (1 of 3)")
+    check(exists(&var net, &var core, &var tree, "/b/g"), "link into the second directory (2 of 3)")
+    check(exists(&var net, &var core, &var tree, "/a/f"), "link into the second directory (3 of 3)")
+    check(at(&var net, &var core, &var tree, da, &Request.rename_into(word, dev), "f", "h") == NsErr.Ok, "rename into the second directory (1 of 3)")
+    check(exists(&var net, &var core, &var tree, "/b/h"), "rename into the second directory (2 of 3)")
+    check(not exists(&var net, &var core, &var tree, "/a/f"), "rename into the second directory (3 of 3)")
+    check(at(&var net, &var core, &var tree, da, &Request.rename_into(word, dev), "f", "h") == NsErr.ENOENT,
+          "rename of what is no longer there")
+    // A directory moved below itself.
+    let (wa, da_dev) = dir_ref(&var net, &var core, &var tree, da)
+    status_of(&var net, &var core, &var tree, &Request.mkdir(0x1ED), "/b/in")
+    let (_w, din) = lookup(&var net, &var core, &var tree, db, "in", 0)
+    let (win, in_dev) = dir_ref(&var net, &var core, &var tree, din)
+    check(at(&var net, &var core, &var tree, db, &Request.rename_into(win, in_dev), "in", "in") ==
+          NsErr.EINVAL, "a directory is not moved below itself")
+    check(wa != win, "two directories have two words and one device (1 of 2)")
+    check(da_dev == in_dev, "two directories have two words and one device (2 of 2)")
+    // The device first, then the word.
+    check(at(&var net, &var core, &var tree, da, &Request.rename_into(word, dev + 1), "x", "y") ==
+          NsErr.EXDEV, "a device that is not the server's is EXDEV")
+    // A word of a file's description.
+    let (_v, file) = lookup(&var net, &var core, &var tree, db, "h", 0)
+    let e = net.call(0, Source.Desc(file), &Request.dir_ref(), 7, Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var core, &var tree)
+    check(net.status(e) == NsErr.ENOTDIR, "DirRef of a file is ENOTDIR")
+    net.release(e)
+    // No word is the same directory.
+    check(at(&var net, &var core, &var tree, db, &Request.rename(), "h", "k") == NsErr.Ok, "no word names the same directory (1 of 2)")
+    check(exists(&var net, &var core, &var tree, "/b/k"), "no word names the same directory (2 of 2)")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// A word a slot given again does not name, and another server's.
+func stale_and_foreign() {
+    var net = Net.new()
+    var tree = new_tree()
+    var core = test_core(true)
+    status_of(&var net, &var core, &var tree, &Request.mkdir(0x1ED), "/a")
+    status_of(&var net, &var core, &var tree, &Request.mkdir(0x1ED), "/b")
+    let (_x, da) = open_status(&var net, &var core, &var tree, "/a", 0)
+    let (_y, db) = open_status(&var net, &var core, &var tree, "/b", 0)
+    let (_z, f) = lookup(&var net, &var core, &var tree, da, "f", CREATE)
+    check(f >= 0, "a file in /a")
+    let (word, dev) = dir_ref(&var net, &var core, &var tree, db)
+    // The description is closed and its slot given to another directory, between
+    // the two requests.
+    core.desc_closed(&var net, &var tree, db)
+    status_of(&var net, &var core, &var tree, &Request.mkdir(0x1ED), "/c")
+    let (_w, dc) = open_status(&var net, &var core, &var tree, "/c", 0)
+    check(dc == db, "the slot is given again")
+    check(at(&var net, &var core, &var tree, da, &Request.rename_into(word, dev), "f", "f") == NsErr.EBADF,
+          "a word of a slot given again is EBADF")
+    check(not exists(&var net, &var core, &var tree, "/c/f"), "and moves nothing (1 of 2)")
+    check(exists(&var net, &var core, &var tree, "/a/f"), "and moves nothing (2 of 2)")
+    let (fresh, _d) = dir_ref(&var net, &var core, &var tree, dc)
+    check(fresh != word, "the slot's number is the same and its generation is not (1 of 2)")
+    check((fresh & 0xFFFF_FFFF) == (word & 0xFFFF_FFFF), "the slot's number is the same and its generation is not (2 of 2)")
+    check(at(&var net, &var core, &var tree, da, &Request.rename_into(fresh, dev), "f", "f") == NsErr.Ok,
+          "the new word names the new description")
+    // A description that is closed and not given again.
+    let (gone, _g) = dir_ref(&var net, &var core, &var tree, dc)
+    core.desc_closed(&var net, &var tree, dc)
+    check(at(&var net, &var core, &var tree, da, &Request.link_into(gone, dev), "f", "f") == NsErr.EBADF,
+          "a word of a closed description is EBADF")
+    // Another server's word: its device is not this one's, and with this one's
+    // device it still names nothing of this server's.
+    var other = test_core_as(true, TEST_DEV + 1)
+    var net2 = Net.new()
+    var tree2 = new_tree()
+    status_of(&var net2, &var other, &var tree2, &Request.mkdir(0x1ED), "/o")
+    let (_o, d2) = open_status(&var net2, &var other, &var tree2, "/o", 0)
+    let (foreign, fdev) = dir_ref(&var net2, &var other, &var tree2, d2)
+    check(at(&var net, &var core, &var tree, da, &Request.rename_into(foreign, fdev), "f", "f") == NsErr.EXDEV,
+          "another server's word and device are EXDEV")
+    check(at(&var net, &var core, &var tree, da, &Request.rename_into(foreign + 5, dev), "f", "f") == NsErr.EBADF,
+          "a word that is no description of this server's is EBADF")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// A name that is not one plain component is refused before the tree is asked.
+func plain_names() {
+    var net = Net.new()
+    var tree = new_tree()
+    var core = test_core(true)
+    let (_r, root) = open_status(&var net, &var core, &var tree, "/", 0)
+    let free = tree.names_free()
+    var long = ""
+    for _ in 0..256 { long = "{long}x" }
+    check(at1(&var net, &var core, &var tree, root, &Request.mkdir(0x1ED), "") == NsErr.EINVAL, "mkdir of an empty name, `.`, `..`, one with a slash and one too long (1 of 5)")
+    check(at1(&var net, &var core, &var tree, root, &Request.mkdir(0x1ED), ".") == NsErr.EINVAL, "mkdir of an empty name, `.`, `..`, one with a slash and one too long (2 of 5)")
+    check(at1(&var net, &var core, &var tree, root, &Request.mkdir(0x1ED), "..") == NsErr.EINVAL, "mkdir of an empty name, `.`, `..`, one with a slash and one too long (3 of 5)")
+    check(at1(&var net, &var core, &var tree, root, &Request.mkdir(0x1ED), "a/b") == NsErr.EINVAL, "mkdir of an empty name, `.`, `..`, one with a slash and one too long (4 of 5)")
+    check(at1(&var net, &var core, &var tree, root, &Request.mkdir(0x1ED), long) == NsErr.ENAMETOOLONG, "mkdir of an empty name, `.`, `..`, one with a slash and one too long (5 of 5)")
+    check(at1(&var net, &var core, &var tree, root, &Request.stat(0), "..") == NsErr.EINVAL, "and each of the other ops, the second name of two as well (1 of 5)")
+    check(at1(&var net, &var core, &var tree, root, &Request.unlink(0), "a/b") == NsErr.EINVAL, "and each of the other ops, the second name of two as well (2 of 5)")
+    check(at1(&var net, &var core, &var tree, root, &Request.access(4), "") == NsErr.EINVAL, "and each of the other ops, the second name of two as well (3 of 5)")
+    check(at(&var net, &var core, &var tree, root, &Request.rename(), "a", "..") == NsErr.EINVAL, "and each of the other ops, the second name of two as well (4 of 5)")
+    check(at(&var net, &var core, &var tree, root, &Request.link(), "a", "b/c") == NsErr.EINVAL, "and each of the other ops, the second name of two as well (5 of 5)")
+    check(tree.names_free() == free, "and nothing was made")
+    // A path op needs a directory.
+    status_of(&var net, &var core, &var tree, &Request.mkdir(0x1ED), "/d")
+    let (_f, file) = lookup(&var net, &var core, &var tree, root, "f", CREATE)
+    check(at1(&var net, &var core, &var tree, file, &Request.stat(0), "x") == NsErr.ENOTDIR,
+          "an op by a name in a file's description is ENOTDIR")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// A covered name, a mount point below the directory, is what `Lookup` has it:
+/// `EXDEV`, for the client to go by the path.
+func covered() {
+    var net = Net.new()
+    var tree = new_tree()
+    var core = test_core(true)
+    let _ = try! core.declare("/ab/m")
+    status_of(&var net, &var core, &var tree, &Request.mkdir(0x1ED), "/ab")
+    let (_a, dir) = open_status(&var net, &var core, &var tree, "/ab", 0)
+    check(lookup(&var net, &var core, &var tree, dir, "m", 0).0 == NsErr.EXDEV,
+          "a Lookup of the mount point")
+    check(at1(&var net, &var core, &var tree, dir, &Request.stat(0), "m") == NsErr.EXDEV, "so is each op by it, as a new name too (1 of 6)")
+    check(at1(&var net, &var core, &var tree, dir, &Request.unlink(0), "m") == NsErr.EXDEV, "so is each op by it, as a new name too (2 of 6)")
+    check(at1(&var net, &var core, &var tree, dir, &Request.mkdir(0x1ED), "m") == NsErr.EXDEV, "so is each op by it, as a new name too (3 of 6)")
+    check(at1(&var net, &var core, &var tree, dir, &Request.access(4), "m") == NsErr.EXDEV, "so is each op by it, as a new name too (4 of 6)")
+    check(at(&var net, &var core, &var tree, dir, &Request.rename(), "m", "n") == NsErr.EXDEV, "so is each op by it, as a new name too (5 of 6)")
+    check(at(&var net, &var core, &var tree, dir, &Request.link(), "x", "m") == NsErr.EXDEV, "so is each op by it, as a new name too (6 of 6)")
+    check(at1(&var net, &var core, &var tree, dir, &Request.stat(0), "n") == NsErr.ENOENT,
+          "and a name beside it is as it was")
+    // The directory moves: the mount point is a path, and is not below it now.
+    status_of2(&var net, &var core, &var tree, &Request.rename(), "/ab", "/cd")
+    check(at1(&var net, &var core, &var tree, dir, &Request.stat(0), "m") == NsErr.ENOENT,
+          "a directory that has moved is not above the mount point")
+    status_of2(&var net, &var core, &var tree, &Request.rename(), "/cd", "/ab")
+    check(at1(&var net, &var core, &var tree, dir, &Request.stat(0), "m") == NsErr.EXDEV,
+          "and is again when it comes back")
+}
+
+/// `..` alone is the directory that holds this one now.
+func parents() {
+    var net = Net.new()
+    var tree = new_tree()
+    var core = test_core(true)
+    status_of(&var net, &var core, &var tree, &Request.mkdir(0x1ED), "/a")
+    status_of(&var net, &var core, &var tree, &Request.mkdir(0x1ED), "/a/sub")
+    status_of(&var net, &var core, &var tree, &Request.mkdir(0x1ED), "/b")
+    let (_r, root) = open_status(&var net, &var core, &var tree, "/", 0)
+    let (_s, sub) = open_status(&var net, &var core, &var tree, "/a/sub", 0)
+    let (st, up) = lookup(&var net, &var core, &var tree, sub, "..", 0)
+    check(st == NsErr.Ok, "`..` is the directory above (1 of 3)")
+    check(up >= 0, "`..` is the directory above (2 of 3)")
+    check(core.descs.items[up].file == id_of(&tree, "/a"), "`..` is the directory above (3 of 3)")
+    check(at1(&var net, &var core, &var tree, up, &Request.stat(0), "sub") == NsErr.Ok,
+          "which can be worked in")
+    check(lookup(&var net, &var core, &var tree, root, "..", 0).0 == NsErr.EXDEV,
+          "`..` of the root is EXDEV")
+    check(lookup(&var net, &var core, &var tree, sub, "..", 1).0 == NsErr.EISDIR,
+          "`..` is not opened for writing")
+    // Moved since it was opened.
+    check(status_of2(&var net, &var core, &var tree, &Request.rename(), "/a/sub", "/b/sub") == NsErr.Ok,
+          "the directory moves")
+    let (st2, now) = lookup(&var net, &var core, &var tree, sub, "..", 0)
+    check(st2 == NsErr.Ok, "`..` is the one that holds it now (1 of 2)")
+    check(core.descs.items[now].file == id_of(&tree, "/b"), "`..` is the one that holds it now (2 of 2)")
+    // A removed directory has none.
+    status_of(&var net, &var core, &var tree, &Request.unlink(0x200), "/b/sub")
+    check(lookup(&var net, &var core, &var tree, sub, "..", 0).0 == NsErr.ENOENT,
+          "a removed directory has no parent")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// A tree deeper than a path can be, made and walked by names alone.
+func deep() {
+    var net = Net.new()
+    var tree = new_tree()
+    var core = test_core(true)
+    let (_r, root) = open_status(&var net, &var core, &var tree, "/", 0)
+    var here = root
+    var made = 0
+    // Forty levels of a hundred bytes each is more than PATH_MAX.
+    var name = ""
+    for _ in 0..100 { name = "{name}d" }
+    for i in 0..40 {
+        let mk = at1(&var net, &var core, &var tree, here, &Request.mkdir(0x1ED), name)
+        if mk != NsErr.Ok { break }
+        let (st, next) = lookup(&var net, &var core, &var tree, here, name, 0)
+        if st != NsErr.Ok { break }
+        if here != root { core.desc_closed(&var net, &var tree, here) }
+        here = next
+        made = made + 1
+    }
+    check(made == 40, "forty levels of a hundred bytes are made and opened")
+    check(core.descs.items[here].deep, "the last description has no path kept")
+    check(at1(&var net, &var core, &var tree, here, &Request.mkdir(0x1ED), "leaf") == NsErr.Ok,
+          "mkdir by a name at the bottom")
+    check(at1(&var net, &var core, &var tree, here, &Request.stat(0), "leaf") == NsErr.Ok,
+          "stat by a name at the bottom")
+    check(at1(&var net, &var core, &var tree, here, &Request.unlink(0x200), "leaf") == NsErr.Ok,
+          "rmdir by a name at the bottom")
+    // And back up by `..`, each level removed by its name from the one above.
+    var level = 40
+    while level > 0 {
+        let (st, up) = lookup(&var net, &var core, &var tree, here, "..", 0)
+        check(st == NsErr.Ok, "`..` from level {level}")
+        core.desc_closed(&var net, &var tree, here)
+        check(at1(&var net, &var core, &var tree, up, &Request.unlink(0x200), name) == NsErr.Ok,
+              "the level below is removed by its name")
+        here = up
+        level = level - 1
+    }
+    check(here != root, "the walk is back at a description of the root")
+    check(not exists(&var net, &var core, &var tree, "/{name}"), "and nothing is left")
+    check(net.violations == 0, "no area op outside what was lent")
+}

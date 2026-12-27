@@ -39,8 +39,8 @@
 //! Chmod     a mode                             status
 //! Utimens   a atime sec, b atime nsec,         status
 //!           c mtime sec, d mtime nsec
-//! Rename    - (two paths: areas 0 and 1)       status; EXDEV across mounts
-//! Link      - (two paths: areas 0 and 1)       status; EXDEV across mounts
+//! Rename    a, b: 0 (two paths: areas 0 and 1) status; EXDEV across mounts
+//! Link      a, b: 0 (two paths: areas 0 and 1) status; EXDEV across mounts
 //! Statfs    -                                  the counts
 //! ```
 //!
@@ -51,6 +51,13 @@
 //! ```text
 //! op        words                              answers
 //! Lookup    a flags, b mode; name: area 0      as Open, in this directory
+//! DirRef    -                                  the server's device and a word that
+//!                                              names this directory's description
+//! Stat, Mkdir, Unlink, Access, Chmod, Utimens, Rename, Link
+//!           the words of the path op; name: area 0 (Rename and Link: the new
+//!                                              name in area 1)
+//!                                              as the path op, of the name in
+//!                                              this directory
 //! Read      a len, b offset (FLAG_OFFSET),     the count, the bytes in the
 //!           token (FLAG_TOKEN); Write areas    areas or inline
 //! Write     a len, b offset (FLAG_OFFSET),     the count
@@ -138,6 +145,29 @@ public static AREAS: Int = 2
 /// The most bytes of one area: the kernel's `PIPE_AREA_LEN_MAX`.
 public static AREA_BYTES: Int = 4096
 
+// # Names in a directory
+//
+// A directory's description (`Lookup`'s, `Readdir`'s) also takes the path ops
+// that name something: `Stat`, `Mkdir`, `Unlink`, `Access`, `Chmod`,
+// `Utimens`, `Rename` and `Link`, each with the name, one plain component, in
+// area 0 (a second name in area 1). The directory is the description's, wherever
+// it is now: one renamed since it was opened is worked in where it is, and one
+// removed has no name in it (`ENOENT`). A name that is empty, `.`, `..` or has a
+// `/` is `EINVAL`. A covered name, one a mount lies on or that is an alias, is
+// `EXDEV`, as it is for `Lookup`, and the client goes by the path.
+//
+// `Rename` and `Link` name their second directory by `a`, a word `DirRef`
+// answered on that directory's own connection, and `b`, the server's device
+// that answer carried: 0 in `a` is the same directory. A device that is not the
+// server's is `EXDEV`, and a word of a description that is gone or that the
+// slot has been given again to is `EBADF`.
+//
+// The word asks the server for nothing the path would not: nothing is kept for
+// it, a client may keep it as long as it keeps the descriptor, and one that
+// names another client's description by a guess gets what it could by the
+// description's path, and in a directory no path reaches any more every op is
+// `ENOENT`.
+
 /// The most bytes of a path.
 public static PATH_MAX: Int = 4096
 
@@ -203,6 +233,7 @@ public enum NsOp: UInt8 {
     case Ioctl = 25,
     case Poll = 26,
     case Image = 27,
+    case DirRef = 28,
     case Mount = 32,
     case Covers = 33,
     case Unmount = 34,
@@ -254,6 +285,7 @@ extension NsOp {
             case Ioctl -> OpClass.Desc,
             case Poll -> OpClass.Desc,
             case Image -> OpClass.Desc,
+            case DirRef -> OpClass.Desc,
             case Mount -> OpClass.Mount,
             case Covers -> OpClass.Mount,
             case Unmount -> OpClass.Mount,
@@ -272,8 +304,8 @@ extension NsOp {
             case Access -> 1,
             case Chmod -> 1,
             case Utimens -> 4,
-            case Rename -> 0,
-            case Link -> 0,
+            case Rename -> 2,
+            case Link -> 2,
             case Statfs -> 0,
             case Lookup -> 2,
             case Read -> 2,
@@ -287,11 +319,28 @@ extension NsOp {
             case Ioctl -> 1,
             case Poll -> 2,
             case Image -> 0,
+            case DirRef -> 0,
             case Mount -> 0,
             case Covers -> 0,
             case Unmount -> 0,
             case MakePipe -> 1,
             case Serve -> 0,
+        }
+    }
+
+    /// Whether the op, a path op, may also be sent on a directory's own
+    /// connection, naming something in that directory.
+    public func at_dir(&self) -> Bool {
+        match self {
+            case Stat -> true,
+            case Mkdir -> true,
+            case Unlink -> true,
+            case Access -> true,
+            case Chmod -> true,
+            case Utimens -> true,
+            case Rename -> true,
+            case Link -> true,
+            case _ -> false,
         }
     }
 
@@ -526,6 +575,25 @@ extension Request {
     public static func rename() -> Request { Request(op: NsOp.Rename) }
 
     public static func link() -> Request { Request(op: NsOp.Link) }
+
+    /// A `Rename` on a directory's connection into the directory that `word`
+    /// (a `DirRef` answer) names on the server `dev`.
+    public static func rename_into(word: UInt64, dev: UInt64) -> Request {
+        var r = Request(op: NsOp.Rename)
+        r.a = word
+        r.b = dev
+        r
+    }
+
+    /// A `Link` on a directory's connection into the directory `word` names.
+    public static func link_into(word: UInt64, dev: UInt64) -> Request {
+        var r = Request(op: NsOp.Link)
+        r.a = word
+        r.b = dev
+        r
+    }
+
+    public static func dir_ref() -> Request { Request(op: NsOp.DirRef) }
 
     public static func statfs() -> Request { Request(op: NsOp.Statfs) }
 
@@ -904,6 +972,7 @@ extension DirRead: Equatable {}
 /// statfs     status, block_size 8, blocks 16, free 24, files 32,
 ///            files_free 40                                  48
 /// readdir    status, count u64 at 8, next cookie u64 at 16  24
+/// dirref     status, word u64 at 8, device u64 at 16        24
 /// ```
 public struct Reply {}
 
@@ -1025,6 +1094,21 @@ extension Reply {
         return NsStatfs(block_size: f.word(8), blocks: f.word(16),
                         blocks_free: f.word(24), files: f.word(32),
                         files_free: f.word(40))
+    }
+
+    /// A `DirRef` answer: the server's device and the word that names the
+    /// description, 24 bytes.
+    public static func dir_ref(dev: UInt64, word: UInt64) -> Frame {
+        var f = Frame.zeroed(24)
+        f.put_word(8, word)
+        f.put_word(16, dev)
+        f
+    }
+
+    /// The word and the device of a `DirRef` answer, in that order.
+    public static func dir_ref_of(f: &Frame) -> Result<(UInt64, UInt64), WireError> {
+        if f.len != 24 { return WireError.Length(f.len) }
+        return (f.word(8), f.word(16))
     }
 
     public static func readdir(d: &DirRead) -> Frame {

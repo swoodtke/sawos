@@ -12,7 +12,8 @@ import sosposix.cabi.views.{CBytesMut, Fd, Path}
 import sosposix.core.errno.{Errno}
 import sosposix.core.files.{PERM_BITS, made_mode, stat_at_checked}
 import sosposix.core.info.{TimeSpec}
-import sosposix.core.ns.{Dir, built_at, path2_op, path_op, resolve}
+import sosposix.core.ns.{Dir, NO_PATH, at_done, at_op, built_at, dir_ref, path2_op, path_op, plain_in,
+                         resolve, same_directory}
 import sosposix.core.ops.{finish}
 import sosposix.core.state.{STATE}
 import sosposix.core.table.{Mode, open_entry, set_cwd}
@@ -35,12 +36,57 @@ public struct FsStat {
     files_free: UInt64,
 }
 
+/// A `Rename` (`rename`) or a `Link` by two plain names in two directories
+/// that descriptors hold, sent to the first one's server: true when it
+/// answered, false when either name is not plain or the namespace holds one
+/// apart, and the caller goes by the paths. A pair with one name from the
+/// working directory, or a name of more than one component, is not asked and
+/// goes by both paths. The second directory is named by the word its own
+/// server's `DirRef` answers, so the two are compared by the device first: a
+/// pair of two servers is `EXDEV` without a request to the first. The same
+/// descriptor is the same directory and needs no word. The way back by the
+/// paths is taken only when each directory is still where its path says
+/// (`same_directory`).
+func two_done(old_dir: Dir, old: Path, new_dir: Dir, new: Path, rename: Bool) unsafe -> Result<Bool, Errno> {
+    let from = try plain_in(old_dir, old)
+    let into = try plain_in(new_dir, new)
+    if from < 0 || into < 0 {
+        return false
+    }
+    var req = if rename { Request.rename() } else { Request.link() }
+    if from != into {
+        let (word, dev) = try dir_ref(into)
+        let (_mine, mine_dev) = try dir_ref(from)
+        if dev != mine_dev {
+            return Errno.EXDEV
+        }
+        req = if rename { Request.rename_into(word, dev) } else { Request.link_into(word, dev) }
+    }
+    match at_op(from, &req, old, new) {
+        case Ok(_) -> true,
+        case Err(e) -> {
+            if e == Errno.EXDEV {
+                try same_directory(old_dir, from)
+                if from != into {
+                    try same_directory(new_dir, into)
+                }
+                return false
+            }
+            return e
+        },
+    }
+}
+
 /// Make the directory `path`, with `mode` less the umask.
 public func make_dir_at(dir: Dir, path: Path, mode: Mode) -> Result<Void, Errno> {
     finish(make_dir_checked(dir, path, mode))
 }
 
 func make_dir_checked(dir: Dir, path: Path, mode: Mode) -> Result<Void, Errno> {
+    let conn = try plain_in(dir, path)
+    if conn >= 0 {
+        if try at_done(dir, conn, &Request.mkdir(made_mode(mode)), path) { return }
+    }
     let len = try resolve(dir, path, 0)
     let _ = try path_op(&Request.mkdir(made_mode(mode)), len)
     return
@@ -52,11 +98,15 @@ public func unlink_at(dir: Dir, path: Path, directory: Bool) -> Result<Void, Err
 }
 
 func unlink_checked(dir: Dir, path: Path, directory: Bool) -> Result<Void, Errno> {
-    let len = try resolve(dir, path, 0)
     var flags: UInt32 = 0
     if directory {
         flags = W_REMOVEDIR
     }
+    let conn = try plain_in(dir, path)
+    if conn >= 0 {
+        if try at_done(dir, conn, &Request.unlink(flags), path) { return }
+    }
+    let len = try resolve(dir, path, 0)
     let _ = try path_op(&Request.unlink(flags), len)
     return
 }
@@ -67,6 +117,7 @@ public func rename_at(old_dir: Dir, old: Path, new_dir: Dir, new: Path) -> Resul
 }
 
 func rename_checked(old_dir: Dir, old: Path, new_dir: Dir, new: Path) -> Result<Void, Errno> {
+    if try two_done(old_dir, old, new_dir, new, true) { return }
     let old_len = try resolve(old_dir, old, 0)
     let new_len = try resolve(new_dir, new, 1)
     let _ = try path2_op(&Request.rename(), old_len, new_len)
@@ -79,6 +130,7 @@ public func link_at(old_dir: Dir, old: Path, new_dir: Dir, new: Path) -> Result<
 }
 
 func link_checked(old_dir: Dir, old: Path, new_dir: Dir, new: Path) -> Result<Void, Errno> {
+    if try two_done(old_dir, old, new_dir, new, false) { return }
     let old_len = try resolve(old_dir, old, 0)
     let new_len = try resolve(new_dir, new, 1)
     let _ = try path2_op(&Request.link(), old_len, new_len)
@@ -95,6 +147,10 @@ func access_checked(dir: Dir, path: Path, mode: Mode) -> Result<Void, Errno> {
     if (mode.bits & ~7) != 0 {
         return Errno.EINVAL
     }
+    let conn = try plain_in(dir, path)
+    if conn >= 0 {
+        if try at_done(dir, conn, &Request.access(mode.bits), path) { return }
+    }
     let len = try resolve(dir, path, 0)
     let _ = try path_op(&Request.access(mode.bits), len)
     return
@@ -106,6 +162,10 @@ public func chmod_at(dir: Dir, path: Path, mode: Mode) -> Result<Void, Errno> {
 }
 
 func chmod_checked(dir: Dir, path: Path, mode: Mode) -> Result<Void, Errno> {
+    let conn = try plain_in(dir, path)
+    if conn >= 0 {
+        if try at_done(dir, conn, &Request.chmod(mode.bits & PERM_BITS), path) { return }
+    }
     let len = try resolve(dir, path, 0)
     let _ = try path_op(&Request.chmod(mode.bits & PERM_BITS), len)
     return
@@ -131,9 +191,13 @@ public func times_at(dir: Dir, path: Path, atime: TimeSpec,
 
 func times_checked(dir: Dir, path: Path, atime: TimeSpec,
                    mtime: TimeSpec) -> Result<Void, Errno> {
-    let len = try resolve(dir, path, 0)
     let req = Request.utimens(UInt64.from(truncating: atime.sec), UInt64.from(truncating: atime.nsec),
                               UInt64.from(truncating: mtime.sec), UInt64.from(truncating: mtime.nsec))
+    let conn = try plain_in(dir, path)
+    if conn >= 0 {
+        if try at_done(dir, conn, &req, path) { return }
+    }
+    let len = try resolve(dir, path, 0)
     let _ = try path_op(&req, len)
     return
 }
@@ -218,6 +282,9 @@ func chdir_fd_checked(fd: Fd) -> Result<Void, Errno> {
     let entry = try open_entry(fd)
     if entry.kind != (FdKind.Directory as UInt8) {
         return Errno.ENOTDIR
+    }
+    if entry.path_len == NO_PATH {
+        return Errno.ENAMETOOLONG
     }
     set_cwd(entry.path_at, entry.path_len)
     return
