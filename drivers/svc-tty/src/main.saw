@@ -25,6 +25,13 @@
 // claim while the read was held leaves the line for the next reader. A reader
 // whose claim is dropped is forgotten.
 //
+// A mode a description holds (`TCSETSHELD`) is the discipline's (`Tty.holder`):
+// a second description that asks while one is held is answered `EBUSY` and
+// changes nothing, an ordinary `TCSETS` takes effect at once, and when the
+// description's last client is gone (`desc_closed`, however it went: `exit`, a
+// signal, a fault) the settings from before its first hold are set as an
+// ordinary set sets them, and the reads held are tried again by them.
+//
 // A write is never held: its bytes go through the output ring, which is
 // emptied into the driver as often as it fills, and the driver holds a write
 // its transmit ring has no room for.
@@ -71,7 +78,7 @@ import nsproto
 import nsproto.{FileKind, MAX_REPLY_INLINE, NsErr, Reply, Request}
 import procproto.{ProcBody, ProcRequest}
 import sosmain
-import tree.{TermTree}
+import tree.{TermTree, terminal_name}
 import ttycore.{Link, NCCS, Termios, Tty, VTIME, answer_read, serve_read}
 import uartpipe.{PipeTransport, uart}
 import uartproto
@@ -116,6 +123,20 @@ static TIOCGWINSZ: UInt32 = 0x5413
 static TIOCSWINSZ: UInt32 = 0x5414
 static FIONREAD: UInt32 = 0x541B
 static TIOCNOTTY: UInt32 = 0x5422
+
+// Two commands of this system's own, beside Linux's. Linux's numbers stop below
+// them.
+//
+// `TIOCGNAME` answers the terminal's name in this server's tree, in
+// `NAME_BYTES` bytes, the name's and then zeros: a client that wants the path
+// puts the server's place in the namespace in front of it, which only the
+// image knows. `TCSETSHELD` is `TCSETS` for as long as the description it is
+// asked on lives: the settings in force before the description's first such
+// request come back when its last holder has gone, however it went, so a
+// program that sets a raw mode on a description of its own leaves none behind.
+static TIOCGNAME: UInt32 = 0x54A0
+static TCSETSHELD: UInt32 = 0x54A1
+static NAME_BYTES: Int = 16
 
 static POLLIN: UInt64 = 1
 static POLLOUT: UInt64 = 4
@@ -213,6 +234,22 @@ func word32(b: &[UInt8; nsproto.MAX_INLINE_DATA], at: Int) -> UInt32 {
     let low = (b[at] as UInt32) | ((b[at + 1] as UInt32) << 8)
     let high = ((b[at + 2] as UInt32) << 16) | ((b[at + 3] as UInt32) << 24)
     low | high
+}
+
+/// The settings a `TCSETS` request carries.
+func termios_of(req: &Request) -> Termios {
+    var t = Termios.standard()
+    t.iflag = word32(&req.inline, 0)
+    t.oflag = word32(&req.inline, 4)
+    t.cflag = word32(&req.inline, 8)
+    t.lflag = word32(&req.inline, 12)
+    t.line = req.inline[16]
+    var i = 0
+    while i < NCCS {
+        t.cc[i] = req.inline[17 + i]
+        i = i + 1
+    }
+    t
 }
 
 extension Term {
@@ -376,7 +413,7 @@ extension Term {
 
     // Ioctls.
 
-    func serve_ioctl(&var self, inc: &Incoming, req: &Request) {
+    func serve_ioctl(&var self, inc: &Incoming, req: &Request, slot: Int) {
         let cmd = req.a as UInt32
         var out: [UInt8; MAX_REPLY_INLINE] = [0; MAX_REPLY_INLINE]
         if cmd == TCGETS {
@@ -392,27 +429,32 @@ extension Term {
                 i = i + 1
             }
             self.port.reply(inc.ob, &Reply.data(&out, TERMIOS_BYTES))
-        } else if cmd == TCSETS || cmd == TCSETSW || cmd == TCSETSF {
+        } else if cmd == TCSETS || cmd == TCSETSW || cmd == TCSETSF || cmd == TCSETSHELD {
             if req.inline_len < TERMIOS_BYTES {
                 self.port.reply(inc.ob, &Reply.status(NsErr.EINVAL))
                 return
             }
-            var t = Termios.standard()
-            t.iflag = word32(&req.inline, 0)
-            t.oflag = word32(&req.inline, 4)
-            t.cflag = word32(&req.inline, 8)
-            t.lflag = word32(&req.inline, 12)
-            t.line = req.inline[16]
-            var i = 0
-            while i < NCCS {
-                t.cc[i] = req.inline[17 + i]
-                i = i + 1
+            let t = termios_of(&req)
+            if cmd == TCSETSHELD {
+                try self.tty.hold_termios(slot, &t) catch {
+                    self.port.reply(inc.ob, &Reply.status(NsErr.EBUSY))
+                    return
+                }
+            } else {
+                self.tty.set_termios(&t)
             }
-            self.tty.set_termios(&t)
             if cmd == TCSETSF { self.tty.flush_input() }
             self.port.reply(inc.ob, &Reply.status(NsErr.Ok))
             // A change of mode can make what was typed readable.
             self.retry(false)
+        } else if cmd == TIOCGNAME {
+            let name = terminal_name()
+            var i = 0
+            while i < name.len() && i < NAME_BYTES {
+                out[i] = name.byte_at(i)
+                i = i + 1
+            }
+            self.port.reply(inc.ob, &Reply.data(&out, NAME_BYTES))
         } else if cmd == TIOCGWINSZ {
             out[0] = UInt8.from(truncating: self.rows)
             out[1] = UInt8.from(truncating: self.rows >> 8)
@@ -516,7 +558,7 @@ extension Term {
                 if req.has_token() { return false }
                 self.serve_write(&inc, &req, slot)
             },
-            case Ioctl -> self.serve_ioctl(&inc, &req),
+            case Ioctl -> self.serve_ioctl(&inc, &req, slot),
             case Poll -> self.serve_poll(&inc, &req, slot),
             case _ -> { return false },
         }
@@ -530,6 +572,9 @@ extension Term {
         var tree = TermTree.new()
         if kind_of(&wake) == KIND_GONE {
             self.core.desc_closed(&var self.port, &var tree, slot)
+            // The settings a description held come back as an ordinary set
+            // brings them, so a read held meanwhile is tried again by them.
+            if self.tty.release(slot) { self.retry(false) }
             return
         }
         let w = move wake

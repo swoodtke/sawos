@@ -59,6 +59,15 @@ public enum Readiness {
     case HoldTimed,
 }
 
+/// Why a mode cannot be held.
+public enum HoldError {
+    /// Another description holds one.
+    case Busy,
+}
+
+/// The holder of no mode.
+public static NO_HOLDER: Int = -1
+
 public enum ReadError {
     /// The read is not ready.
     case NotReady,
@@ -137,6 +146,11 @@ public struct Tty<const N: Int, const O: Int> {
     /// and echo bytes dropped for the same.
     dropped: Int,
     echo_dropped: Int,
+    /// The description whose mode is held (`hold_termios`), or `NO_HOLDER`,
+    /// and the settings that were in force when it first held one, which
+    /// come back when it lets go.
+    holder: Int,
+    before: Termios,
 }
 
 extension Tty<N, O> {
@@ -146,7 +160,8 @@ extension Tty<N, O> {
         Tty<N, O>(termios: Termios.standard(), ring: [0; N], head: 0, count: 0,
                   lens: [0; LINES_MAX], lhead: 0, lcount: 0, edit: [0; N], elen: 0,
                   out: [0; O], ohead: 0, ocount: 0, column: 0, line_column: 0,
-                  sigs: 0, dropped: 0, echo_dropped: 0)
+                  sigs: 0, dropped: 0, echo_dropped: 0, holder: NO_HOLDER,
+                  before: Termios.standard())
     }
 
     // The settings.
@@ -177,6 +192,36 @@ extension Tty<N, O> {
                 self.lcount = 1
             }
         }
+    }
+
+    /// Sets the settings to `t` for as long as the description `owner` lives:
+    /// the first call keeps the settings now in force for `release` to put
+    /// back, and the holder asking again replaces its mode and keeps what it
+    /// kept. A mode held by another description is `Busy`, and nothing
+    /// changes. The settings are set as `set_termios` sets them.
+    public func hold_termios(&var self, owner: Int, t: &Termios) -> Result<Void, HoldError> {
+        if self.holder != NO_HOLDER && self.holder != owner {
+            return HoldError.Busy
+        }
+        if self.holder == NO_HOLDER {
+            self.before = self.termios
+            self.holder = owner
+        }
+        self.set_termios(&t)
+        return
+    }
+
+    /// The description `owner` has gone: when it held a mode, the settings
+    /// from before it held it are set, as `set_termios` sets them, and the
+    /// answer is true. Whatever other descriptions set meanwhile is replaced.
+    public func release(&var self, owner: Int) -> Bool {
+        if self.holder == NO_HOLDER || self.holder != owner {
+            return false
+        }
+        self.holder = NO_HOLDER
+        let back = self.before
+        self.set_termios(&back)
+        true
     }
 
     /// Discards the input waiting, the line being edited included

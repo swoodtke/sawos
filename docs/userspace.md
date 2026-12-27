@@ -188,6 +188,19 @@ terminal's foreground group, which is group 1 until a program sets another. A
 program that leads a session of its own is in another group, and `^C` does not
 reach it.
 
+A program that wants a raw mode opens the terminal once more (`/dev/term/0`),
+for itself, and asks `TCSETSHELD` on that description: `TCSETS` for as long as
+the description lives. When its last holder is gone, by `exit`, a signal or a
+fault, `ttyd` sets the settings from before the first such request, as an
+ordinary `TCSETS` sets them. A second description that asks meanwhile is
+refused with `EBUSY`; an ordinary `TCSETS` by anybody is taken at once, and is
+replaced when the holder's description ends; the holder asking again replaces
+its mode and the settings to come back stay those from before its first. A
+description opened close-on-exec ends at an exec as any other does. `TIOCGNAME`
+answers the terminal's name in `ttyd`'s tree (`0`), 16 bytes, and musl's
+`ttyname` puts `/dev/term/` in front of it, since there is no `/proc/self/fd`
+to read it from.
+
 An image may also name one `uartproto` server as its console, with
 `[image] console`. Every other process of the image is then given a client end
 of it, and the output of `print` in a Saw program written with `main` goes

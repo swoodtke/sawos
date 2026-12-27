@@ -1,0 +1,133 @@
+// A mode a description holds is put back when the description is gone: what
+// was in force before the first hold comes back whole, by the path an ordinary
+// set takes. Another description is refused while it is held, and an ordinary
+// set by anybody takes effect at once and is replaced when the holder goes.
+
+import ttycore.{ECHO, HoldError, ICANON, Termios, Tty}
+import ttycore.fake.{reads, type_text}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func raw() -> Termios {
+    var t = Termios.standard()
+    t.lflag = t.lflag & ~(ICANON | ECHO)
+    t
+}
+
+func finds(t: &Tty<64, 128>) -> Int {
+    match t.poll_read(64) {
+        case Ready(n) -> n,
+        case _ -> -1,
+    }
+}
+
+func busy(r: Result<Void, HoldError>) -> Bool {
+    match r {
+        case Ok(_) -> false,
+        case Err(_) -> true,
+    }
+}
+
+func is_standard(t: &Tty<64, 128>) -> Bool {
+    let s = Termios.standard()
+    t.termios.lflag == s.lflag && t.termios.iflag == s.iflag && t.termios.oflag == s.oflag
+}
+
+func holder_goes() {
+    var t = Tty<64, 128>.new()
+    let mode = raw()
+    check(not busy(t.hold_termios(3, &mode)), "a mode is held")
+    check(not t.termios.local(ICANON) && not t.termios.local(ECHO), "it is in force")
+    check(t.release(3), "the holder's end is told")
+    check(is_standard(&t), "what was there comes back")
+    check(not t.release(3), "a second end is nothing")
+}
+
+func second_description() {
+    var t = Tty<64, 128>.new()
+    let mode = raw()
+    let _ = t.hold_termios(3, &mode)
+    var other = Termios.standard()
+    other.lflag = other.lflag & ~ICANON
+    check(busy(t.hold_termios(4, &other)), "another description is refused")
+    check(not t.termios.local(ICANON) && not t.termios.local(ECHO), "and the holder's mode stands")
+    check(not t.release(4), "the refused one's end changes nothing")
+    check(not t.termios.local(ECHO), "the mode is still held")
+    check(t.release(3), "the holder's end")
+    check(is_standard(&t), "puts back what was before the holder's")
+    check(not busy(t.hold_termios(4, &other)), "and another may hold it after")
+}
+
+func holder_again() {
+    var t = Tty<64, 128>.new()
+    let first = raw()
+    var second = Termios.standard()
+    second.lflag = second.lflag & ~ECHO
+    let _ = t.hold_termios(3, &first)
+    check(not busy(t.hold_termios(3, &second)), "the holder asks again")
+    check(t.termios.local(ICANON) && not t.termios.local(ECHO), "the new mode replaces the old")
+    check(t.release(3), "the end")
+    check(is_standard(&t), "what comes back is what was before the first")
+}
+
+func ordinary_set_meanwhile() {
+    var t = Tty<64, 128>.new()
+    let mode = raw()
+    let _ = t.hold_termios(3, &mode)
+    var other = Termios.standard()
+    other.lflag = other.lflag & ~ECHO
+    t.set_termios(&other)
+    check(t.termios.local(ICANON) && not t.termios.local(ECHO), "an ordinary set takes effect at once")
+    check(t.release(3), "the holder's end")
+    check(is_standard(&t), "puts back what was before the holder's, not the other's")
+}
+
+func typed_bytes_stay() {
+    var t = Tty<64, 128>.new()
+    let mode = raw()
+    let _ = t.hold_termios(3, &mode)
+    type_text(&var t, "xy")
+    check(finds(&t) == 2, "bytes are readable in the held mode")
+    let _ = t.release(3)
+    check(finds(&t) == 2, "and are not thrown away when it ends: they are one line now")
+    check(reads(&var t, 64, "xy"), "readable whole")
+    // A canonical line not yet ended when the mode is held stays too: the
+    // bytes waiting are one line when canonical mode comes back, as for an
+    // ordinary set.
+    var u = Tty<64, 128>.new()
+    type_text(&var u, "ab")
+    let _ = u.hold_termios(3, &mode)
+    check(finds(&u) == 2, "the edited line is bytes in the held mode")
+    let _ = u.release(3)
+    check(finds(&u) == 2, "and one line when it ends")
+    check(reads(&var u, 64, "ab"), "readable whole")
+}
+
+func held_read_judged_by_settings_then() {
+    var t = Tty<64, 128>.new()
+    let mode = raw()
+    let _ = t.hold_termios(3, &mode)
+    type_text(&var t, "q")
+    check(finds(&t) == 1, "one byte is a read's answer in the raw mode")
+    let _ = t.release(3)
+    check(finds(&t) == 1, "bytes typed in raw mode are one line when canonical comes back")
+    var u = Tty<64, 128>.new()
+    let _ = u.hold_termios(3, &mode)
+    let _ = u.release(3)
+    type_text(&var u, "q")
+    check(finds(&u) == -1, "a read waits for the line, as the settings in force now say")
+}
+
+func main() {
+    holder_goes()
+    second_description()
+    holder_again()
+    ordinary_set_meanwhile()
+    typed_bytes_stay()
+    held_read_judged_by_settings_then()
+}

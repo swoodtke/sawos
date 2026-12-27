@@ -44,7 +44,9 @@ aarch64. `VENDOR.toml` is the pin; `tools/vendor` holds the tree to it.
   `posix_spawnattr_setflags.c` also admits `POSIX_SPAWN_NOSPAWN_NP` (declared in
   `sos_spawn.h`, which a program that spawns with it includes through the
   `sos` directory). `killpg.c` names a group to the backend's `__sos_killpg`
-  by its number, since `kill` reads the negative of group 1 as everyone. Each
+  by its number, since `kill` reads the negative of group 1 as everyone.
+  `ttyname_r.c` asks the terminal's server its name (`TIOCGNAME`) in place of
+  reading `/proc/self/fd`, and puts `/dev/term/` in front of it. Each
   says what it does.
 - `Saw.toml`: the sources, by directory, and by name in a directory where a
   patch changes one. The block between the `vendor:` marker lines is the tool's.

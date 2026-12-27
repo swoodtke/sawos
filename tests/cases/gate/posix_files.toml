@@ -719,3 +719,128 @@ package = "posix/rt"
 file = "src/core/sigstate.saw"
 old = "    if FIRST.load(order: .Relaxed) {"
 new = "    if false {"
+
+[[case]]
+name = "posix_tty_held"
+# The terminal's name and a mode a description holds (`posix/tests/ttyheld`),
+# as `procd`'s first program with the terminal as its fds 0, 1 and 2. The name:
+# `ttyname` is `/dev/term/0`, asked of the terminal's server (`TIOCGNAME`), and
+# a file and a closed fd are refused with their errors. The mode: a child holds
+# a raw mode on a description of its own (`TCSETSHELD`) and the parent, on
+# another, is refused with `EBUSY` and changes nothing, an ordinary `tcsetattr`
+# takes effect at once, and when the child is ended by `SIGKILL` the settings
+# from before its hold come back, which the parent sees by asking until they
+# have. A holder that asks again replaces its mode, and closing its description
+# puts back what was before its first. A read that the held mode holds back is
+# answered when the mode ends. The line typed next, with an erase in it,
+# is echoed and edited. Each step waits for what the program printed, never for
+# time.
+arches = ["arm64"]
+image-file = { arm64 = "posix_tty_held_arm64.toml" }
+dialogue = [
+  { after = "ttyh: type hi", type = "hi" },
+  { after = "ttyh: ready for a line", type = "abX\u007Fc\n" },
+]
+expect-out = [
+  "{banner}",
+  "ttyh: ttyname of fd 0 is /dev/term/0",
+  "ttyh: a name that does not fit is ERANGE",
+  "ttyh: ttyname of a file is ENOTTY",
+  "ttyh: ttyname of a closed fd is EBADF",
+  "ttyh: the terminal reads canonical and echoing",
+  "ttyh: the child holds a raw mode",
+  "ttyh: which is in force",
+  "ttyh: a second holder is EBUSY",
+  "ttyh: and nothing changed",
+  "ttyh: an ordinary tcsetattr is taken",
+  "ttyh: and in force at once",
+  "ttyh: the child is ended by SIGKILL",
+  "ttyh: the settings from before the child's come back",
+  "ttyh: this description holds one now",
+  "ttyh: in force",
+  "ttyh: and asks again",
+  "ttyh: the new mode replaces the old",
+  "ttyh: closing the description puts back what was before its first",
+  "ttyh: a mode that waits for five bytes",
+  "ttyh: type hi",
+  "ttyh: two are typed, and a read waits for the rest",
+  "ttyh: the mode ends, and the read has the two",
+  "ttyh: ready for a line",
+  "ttyh: the line typed next is edited, and echoed",
+  "ttyh: done",
+  "root: procd ended status=65536",
+]
+expect-absent = ["FAILED"]
+
+[[case]]
+name = "posix_tty_held_mutant_stays"
+# The settings stay when the holder's description is gone.
+like = "posix_tty_held"
+red-by = ["ttyh: the settings from before the child's come back"]
+
+[[case.mutate]]
+package = "drivers/svc-tty"
+file = "src/main.saw"
+old = "            if self.tty.release(slot) { self.retry(false) }\n"
+new = ""
+
+[[case]]
+name = "posix_tty_held_mutant_read_left"
+# The reads held are not tried again when a held mode ends: the read waits for
+# the next key, though what is typed is a whole line by then.
+like = "posix_tty_held"
+red-by = ["ttyh: the mode ends, and the read has the two"]
+
+[[case.mutate]]
+package = "drivers/svc-tty"
+file = "src/main.saw"
+old = "            if self.tty.release(slot) { self.retry(false) }\n"
+new = "            let _ = self.tty.release(slot)\n"
+
+[[case]]
+name = "posix_tty_held_mutant_shared"
+# A second description is let hold the mode as well.
+like = "posix_tty_held"
+red-by = ["ttyh: FAILED a second holder is EBUSY"]
+
+[[case.mutate]]
+package = "drivers/ttycore"
+file = "src/tty.saw"
+old = "        if self.holder != NO_HOLDER && self.holder != owner {\n            return HoldError.Busy\n        }\n"
+new = ""
+
+[[case]]
+name = "posix_tty_held_mutant_set_refused"
+# An ordinary set is not taken while a mode is held.
+like = "posix_tty_held"
+red-by = ["missing expected output 'ttyh: and in force at once'"]
+
+[[case.mutate]]
+package = "drivers/svc-tty"
+file = "src/main.saw"
+old = "            } else {\n                self.tty.set_termios(&t)\n            }"
+new = "            } else if self.tty.holder < 0 {\n                self.tty.set_termios(&t)\n            }"
+
+[[case]]
+name = "posix_tty_held_mutant_first_lost"
+# A holder that asks again loses what was in force before its first.
+like = "posix_tty_held"
+red-by = ["ttyh: closing the description puts back what was before its first"]
+
+[[case.mutate]]
+package = "drivers/ttycore"
+file = "src/tty.saw"
+old = "        if self.holder == NO_HOLDER {\n            self.before = self.termios"
+new = "        if true {\n            self.before = self.termios"
+
+[[case]]
+name = "posix_tty_held_mutant_name"
+# The terminal's server answers a name that is not its own.
+like = "posix_tty_held"
+red-by = ["ttyh: FAILED ttyname of fd 0 is /dev/term/0"]
+
+[[case.mutate]]
+package = "drivers/svc-tty"
+file = "src/main.saw"
+old = "                out[i] = name.byte_at(i)\n"
+new = "                out[i] = name.byte_at(i) + 1\n"
