@@ -929,28 +929,33 @@ func said_text(f: &Frame) -> String {
 /// How many bytes a read answered.
 func data_count(f: &Frame) -> Int { try Reply.data_len(&f) catch { -1 } }
 
-/// Waits, in turns, until the terminal has `want` bytes to read.
+/// Waits until the terminal has `want` bytes to read, or more. The host types
+/// them when it can, so no number of turns says that they will not come: that
+/// is the run's time limit to say.
 func typed_by_now(term: &PipeInlet?, want: Int) -> Bool {
-    var n = 0
-    while n < POLLS {
+    while true {
         let (st, f) = ioc(&term, FIONREAD, &noarg(), 0)
-        if st == 0 && f.u32(8) == (want as UInt32) { return true }
+        if st != 0 { return false }
+        if f.u32(8) >= (want as UInt32) { return true }
         let me = try sosmain.context().process().thread_self() catch { return false }
         let _ = me.yield_now()
-        n = n + 1
     }
     false
 }
 
-/// A read with no line typed, beside a read that is held for one.
+/// A read with no line typed, beside a read that is held for one. False when
+/// that read is not held: then nobody is asked for a line, since no read waits
+/// for it.
 @inline(never)
-func nowait_line(term: &PipeInlet?) {
+func nowait_line(term: &PipeInlet?) -> Bool {
     let read = flagged_read(64)
     let (a, _) = answer(&term!, &read)
     check(&term, a == EAGAIN, "a flagged read of the terminal with no line is EAGAIN")
     let plain = Request.read(64).encode()
-    let held = try term!.post(&plain.bytes, plain.len) catch { return }
-    check(&term, parked(&held), "the read after it, without the flag, is held")
+    let held = try term!.post(&plain.bytes, plain.len) catch { return false }
+    let waits = parked(&held)
+    check(&term, waits, "the read after it, without the flag, is held")
+    if not waits { return false }
     let (b, _) = answer(&term!, &read)
     check(&term, b == EAGAIN, "a flagged read beside the held one is EAGAIN too")
     tell(&term, "ttyc: a read is held, type a line")
@@ -960,6 +965,7 @@ func nowait_line(term: &PipeInlet?) {
     tell(&term, "ttyc: the held read got {line}")
     let (c, _) = answer(&term!, &read)
     check(&term, c == EAGAIN, "and with the line gone a flagged read is EAGAIN again")
+    true
 }
 
 /// Leaves canonical mode with `vmin` and `vtime`.
@@ -1153,7 +1159,7 @@ func mode_nowait(ns: &PipeInlet, piped: &PipeInlet) -> Int {
     let term = open_terminal(&ns, "/dev/term/0")
     if term.is_none() { return EXIT_FAILED }
     tell(&term, "ttyc: ready")
-    nowait_line(&term)
+    if not nowait_line(&term) { return EXIT_FAILED }
     nowait_raw(&term)
     nowait_files(&ns, &term)
     nowait_pipe(&piped, &term)
