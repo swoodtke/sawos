@@ -38,16 +38,18 @@ func node_kind(id: Int) -> FileKind {
 struct Walk {
     id: Int,
     through: Bool,
+    /// Whether the directory that the last name is in is there.
+    placed: Bool,
 }
 
 func walk(path: &Path) -> Walk {
-    if path.is_root() { return Walk(id: 0, through: false) }
+    if path.is_root() { return Walk(id: 0, through: false, placed: true) }
     let first = path.component(0)
     var id = -1
     if path.component_is(first, term_name()) { id = N_TERM }
-    if path.count() == 1 { return Walk(id: id, through: false) }
-    if id >= 1 { return Walk(id: -1, through: true) }
-    Walk(id: -1, through: false)
+    if path.count() == 1 { return Walk(id: id, through: false, placed: true) }
+    if id >= 1 { return Walk(id: -1, through: true, placed: false) }
+    Walk(id: -1, through: false, placed: false)
 }
 
 func missing(w: &Walk) -> NsErr {
@@ -84,7 +86,7 @@ extension TermTree {
         let w = walk(&path)
         if w.id < 0 {
             if w.through { return NsErr.ENOTDIR }
-            if create { return NsErr.EROFS }
+            if create && w.placed { return NsErr.EROFS }
             return NsErr.ENOENT
         }
         if create { return NsErr.EEXIST }
@@ -105,7 +107,7 @@ extension TermTree: NsTree {
         let w = walk(&path)
         if w.id < 0 {
             if w.through { return NsErr.ENOTDIR }
-            if (flags & O_CREAT) != 0 { return NsErr.EROFS }
+            if (flags & O_CREAT) != 0 && w.placed { return NsErr.EROFS }
             return NsErr.ENOENT
         }
         if (flags & O_CREAT) != 0 && (flags & O_EXCL) != 0 { return NsErr.EEXIST }
@@ -143,6 +145,22 @@ extension TermTree: NsTree {
             },
             case Mkdir -> {
                 return self.refuse_change(&a, true)
+            },
+            // The old name is looked at before the new: a new name that is
+            // there is `EEXIST`, and one that is not is refused.
+            case Link -> {
+                let w = walk(&a)
+                if w.id < 0 { return missing(&w) }
+                return self.refuse_change(&b, true)
+            },
+            // Both names are looked at: what the new one is changes nothing,
+            // but the directory it would be in has to be there.
+            case Rename -> {
+                let w = walk(&a)
+                if w.id < 0 { return missing(&w) }
+                let to = walk(&b)
+                if to.id < 0 && not to.placed { return missing(&to) }
+                return NsErr.EROFS
             },
             case _ -> {
                 return self.refuse_change(&a, false)

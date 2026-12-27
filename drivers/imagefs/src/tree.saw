@@ -3,7 +3,13 @@
 //! A file's id is its data bearer's entry plus one, so every name of a hard
 //! link is the one file; a directory's is its own entry plus one; the root is
 //! 0. Nothing here changes: an open for writing, a create, a truncate and every
-//! path op that would change a name or an attribute answer `EROFS`.
+//! path op that would change a name or an attribute answer `EROFS`, once the
+//! names it asks about have been looked at. The directory of each name comes
+//! first, as everywhere: `ENOENT` when it is not there, `ENOTDIR` when it is a
+//! file. A `Mkdir`'s or a `Link`'s new name that is there is then `EEXIST`, as
+//! on a host. A name to change that is missing is `ENOENT`, which says more
+//! than `EROFS` would: Linux says so of a mode or a time, and answers `EROFS`
+//! before it looks for an `Unlink` and a `Rename`.
 
 import imagefs.newc.{Bytes, Index, IndexError}
 import nscore.path.{Path}
@@ -38,7 +44,11 @@ extension ImageTree<B: Bytes> {
     /// The entry named by the first `n` components of `path`: its index, -1
     /// for the root, or the status that says why there is none.
     func resolve(&self, path: &Path) -> Result<Int, NsErr> {
-        let n = path.count()
+        self.resolve_first(&path, path.count())
+    }
+
+    /// The same for the first `n` components of `path`.
+    func resolve_first(&self, path: &Path, n: Int) -> Result<Int, NsErr> {
         var at = -1
         var k = 0
         while k < n {
@@ -111,6 +121,37 @@ extension ImageTree<B: Bytes> {
                  files: (self.index.count as UInt64) + 1, files_free: 0)
     }
 
+    /// What a change of the name `path` answers in a tree that never changes:
+    /// the name's absence is what `resolve` says (`ENOENT`, `ENOTDIR`), and its
+    /// presence is `EROFS`.
+    func refuse_change(&self, path: &Path) -> NsErr {
+        let _ = try self.resolve(&path) catch { return error }
+        NsErr.EROFS
+    }
+
+    /// What making the name `path` answers: `EEXIST` where it is, `EROFS`
+    /// where only its place in a directory that is there is missing, and
+    /// `resolve`'s refusal where the directory is not.
+    func refuse_make(&self, path: &Path) -> NsErr {
+        let found = self.resolve(&path)
+        match found {
+            case Ok(_) -> return NsErr.EEXIST,
+            case Err(why) -> {
+                if why != NsErr.ENOENT || path.count() == 0 { return why }
+            },
+        }
+        let parent = self.resolve_first(&path, path.count() - 1)
+        match parent {
+            case Ok(i) -> {
+                if i >= 0 && self.index.entries[i].kind != FileKind.Directory {
+                    return NsErr.ENOTDIR
+                }
+                return NsErr.EROFS
+            },
+            case Err(why) -> return why,
+        }
+    }
+
     /// The entry a file id names, or -1 for the root.
     func entry_of(&self, file: FileId) -> Int { (file.id as Int) - 1 }
 }
@@ -130,7 +171,7 @@ extension ImageTree<B: Bytes>: NsTree {
         let found = self.resolve(&path)
         match found {
             case Err(why) -> {
-                if why == NsErr.ENOENT && (flags & O_CREAT) != 0 { return NsErr.EROFS }
+                if (flags & O_CREAT) != 0 { return self.refuse_make(&path) }
                 return why
             },
             case Ok(i) -> {
@@ -176,7 +217,20 @@ extension ImageTree<B: Bytes>: NsTree {
                 }
                 return Reply.status(NsErr.Ok)
             },
-            case _ -> return NsErr.EROFS,
+            case Mkdir -> return self.refuse_make(&a),
+            case Link -> {
+                // The old name is looked at before the new.
+                let _ = try self.resolve(&a)
+                return self.refuse_make(&b)
+            },
+            case Rename -> {
+                // What the new name is changes nothing, but the directory it
+                // would be in has to be there.
+                let _ = try self.resolve(&a)
+                let why = self.refuse_make(&b)
+                return if why == NsErr.EEXIST { NsErr.EROFS } else { why }
+            },
+            case _ -> return self.refuse_change(&a),
         }
     }
 

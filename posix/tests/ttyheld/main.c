@@ -4,6 +4,8 @@
  * The name: `ttyname(0)` is "/dev/term/0", and a descriptor that is not a
  * terminal and one that is not open are refused with their errors.
  *
+ * The terminal's directory: what a link, a rename and a mkdir there answer.
+ *
  * The held mode: a child (this program again, "child") opens the terminal for
  * itself, asks for a raw mode with `TCSETSHELD` and tells its parent through a
  * pipe. Then the parent, on a description of its own, is refused (`EBUSY`) and
@@ -31,6 +33,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
@@ -251,6 +254,24 @@ static int names(void)
 	return 0;
 }
 
+static int is(int r, int err)
+{
+	return r == -1 && errno == err;
+}
+
+/* The terminal's directory never changes: the names are looked at, the
+ * directory of each first, and then a change is refused. */
+static void directory(void)
+{
+	check(is(link("/dev/term/0", "/dev/term/0"), EEXIST), "a link to a name that is there is EEXIST");
+	check(is(link("/dev/term/0", "/dev/term/1"), EROFS), "and to one that is not EROFS");
+	check(is(rename("/dev/term/0", "/dev/term/1"), EROFS), "a rename of the terminal is EROFS");
+	check(is(rename("/dev/term/0", "/dev/term/nope/x"), ENOENT) &&
+	      is(mkdir("/dev/term/nope/d", 0755), ENOENT) &&
+	      is(mkdir("/dev/term/0/d", 0755), ENOTDIR),
+	      "a directory that is not there comes first");
+}
+
 int main(int argc, char **argv)
 {
 	char line[64];
@@ -261,6 +282,7 @@ int main(int argc, char **argv)
 	if (argc > 1 && strcmp(argv[1], "reader") == 0)
 		return reader(argc > 2 ? atoi(argv[2]) : 1);
 	names();
+	directory();
 	held_by_a_child();
 	held_read();
 	say("ttyh: ", "ready for a line");
