@@ -15,7 +15,8 @@ hold, so that an entry never covers a failure of another kind.
   - the tests of a shard's list, the C sources of its program's `Saw.toml` and
     the links of its image to that program are the same tests, each once, and
     the image's `/etc/posixrun.list` is that list: a test that is not there
-    ends in a failure of its own, which no reason is about;
+    ends in a failure of its own, which no reason is about. No two tests of a
+    program have one file name, by which `common/main.c` knows them;
   - a program compiles the patched form of each file that has one;
   - no test that a shard runs does nothing on this target: a math test whose
     table of rows is empty (libc-test has none for aarch64's `long double`), or
@@ -144,6 +145,12 @@ def part_problems(shard, listed, sources, links, astray):
     for name, held in parts:
         out += [f"{shard}: {t} is twice in {name}"
                 for t in sorted({t for t in held if held.count(t) > 1})]
+    files = {}
+    for test in sorted(set(sources)):
+        files.setdefault(test.rpartition("/")[2], []).append(test)
+    out += [f"{shard}: {' and '.join(tests)} have one file name, by which the "
+            f"program knows a test" for tests in files.values()
+            if len(tests) > 1]
     for test in sorted(set(listed) | set(sources) | set(links)):
         lost = [name for name, held in parts if test not in held]
         if lost:
@@ -384,6 +391,11 @@ def _part_rows():
         ("a source twice", parts(manifest=cut(
             _MANIFEST, a_source, a_source * 2)),
          "functional/a is twice in the program's sources"),
+        ("two tests of one file name", parts(
+            listed=["functional/a", "math/a"],
+            manifest=cut(_MANIFEST, "math/b", "math/a"),
+            image=cut(_IMAGE, "math/b", "math/a")),
+         "functional/a and math/a have one file name"),
         ("a link to another program", parts(image=cut(
             _IMAGE, a_link, a_link.replace("/bin/t", "/bin/toybox"))),
          "functional/a is linked in the image to something"),

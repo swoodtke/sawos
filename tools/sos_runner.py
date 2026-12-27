@@ -9620,10 +9620,28 @@ def _build_asked(case, arch, profile):
     _BUILD_KEYS[(name, case["name"])] = (built, arch["triple"])
 
 
+def _tree_in(image):
+    """The first text in the file `image` that begins with the tree's path, or
+    None: C that uses `__FILE__` puts one there when its source lies outside
+    its package, whose directory alone Blade takes out."""
+    with open(image, "rb") as f:
+        data = f.read()
+    at = data.find(REPO_ROOT.encode() + b"/")
+    if at < 0:
+        return None
+    return data[at:at + 300].split(b"\0")[0].decode(errors="replace")
+
+
 def _built(case, image):
     """After the build of `case`, whose image is the file `image`: hold it to
     the table. A build that made other bytes than the table has of its key has
-    an input the key does not name, and is refused by name."""
+    an input the key does not name, and is refused by name. An image that
+    holds the path of the tree is refused whether or not there is a table: it
+    is another image in another checkout."""
+    text = _tree_in(image)
+    if text is not None:
+        raise ToolError(f"{case['name']}: the image holds the path of the "
+                        f"tree it was built in: {text!r}")
     asked = _TIMING_LOCAL.rec.pop("_key", None)
     if asked is None:
         return

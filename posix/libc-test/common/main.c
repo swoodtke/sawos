@@ -14,15 +14,19 @@ struct libctest_test {
 
 struct libctest_test *libctest_tests;
 
-/* Whether `file`, a source as the compiler was given it, is the test `name`,
- * its `DIR/NAME`. */
+/* Whether `file`, a source's file name, is the test `name`, its `DIR/NAME`. No
+ * two tests of a program have one file name (`tools/libctest.py`), so the
+ * directory, which `file` does not say, is not asked. */
 static int is_test(const char *file, const char *name)
 {
-	size_t f = strlen(file), n = strlen(name);
+	const char *last = strrchr(name, '/');
+	size_t n;
 
-	return f > n + 3 && file[f - n - 3] == '/' &&
-	       memcmp(file + f - n - 2, name, n) == 0 &&
-	       strcmp(file + f - 2, ".c") == 0;
+	if (!last)
+		return 0;
+	n = strlen(++last);
+	return strlen(file) == n + 2 && memcmp(file, last, n) == 0 &&
+	       strcmp(file + n, ".c") == 0;
 }
 
 int main(int argc, char **argv)

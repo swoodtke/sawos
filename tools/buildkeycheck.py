@@ -684,8 +684,16 @@ def _check_run(runner, scratch):
           "it: " in complaint and "pkg/top as root" in complaint
           and verdicts.digest({"image": verdicts.file_digest(image)})[:12]
           in complaint and "files were" in complaint, complaint)
-    _write(image, "image")
+    # What an image says of where it was built is another image elsewhere.
+    _write(image, f"image\0{runner.REPO_ROOT}/pkg/a.c\0more")
     shutil.rmtree(base)
+    for mode in ("gate", "off"):
+        complaint, _store, _ = run(mode=mode)
+        _need("an image that holds the path of the tree is refused",
+              complaint is not None and "holds the path of the tree" in complaint
+              and "pkg/a.c'" in complaint, (mode, complaint))
+    _write(image, "image")
+    shutil.rmtree(base, ignore_errors=True)
     run(ok=False)
     _need("a case that failed leaves no entry", run()[1].builds["known"] == 0)
     shutil.rmtree(base)
@@ -1932,6 +1940,10 @@ def check_red(runner, scratch):
         _must_fail("the peer left out of a skipped case's verdict",
                    "a network case is built when the peer is not",
                    lambda: _check_skipping(runner, scratch))
+    with _with(runner, _tree_in=lambda image: None):
+        _must_fail("an image not searched for the tree's path",
+                   "an image that holds the path of the tree is refused",
+                   lambda: _check_run(runner, scratch))
     with _with(runner, _always_built=lambda case, arch: None):
         _must_fail("no case built whatever the table says",
                    "a case built whatever the table says is handed",
