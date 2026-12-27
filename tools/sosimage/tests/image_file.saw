@@ -6,6 +6,7 @@
 import sosimage.board.{Board}
 import sosimage.declaration.{Declaration}
 import sosimage.imagefile.{ImageFile, InputSource, bind, image_board}
+import sosimage.product.{image_declarations}
 
 func join(lines: &Vector<String>) -> String {
     "{lines.join("\n")}\n"
@@ -419,7 +420,7 @@ func main() {
     expect_read_refusal(with_line(box_lines(), 30, "on-exit = \"halt\""),
                         "i.toml: line 30, column 1: `on-exit` is \"halt\", not one of \"report\", \"shutdown\"")
     expect_read_refusal(with_line(box_lines(), 30, "exit = \"report\""),
-                        "i.toml: line 30, column 1: `exit` is not a key of [[process]], which takes `name`, `package`, `device`, `inputs`, `ram`, `quota`, `clients`, `pools`, `heap-ram`, `on-exit`, `ceilings`, `bands`, `cores`, `core`, `arena`")
+                        "i.toml: line 30, column 1: `exit` is not a key of [[process]], which takes `name`, `package`, `device`, `inputs`, `ram`, `quota`, `clients`, `pools`, `heap-ram`, `on-exit`, `ceilings`, `bands`, `cores`, `core`, `arena`, `std`")
     expect_read_refusal(with_line(service_lines(), 4, "board = \"esp32c3\""),
                         "i.toml: line 4, column 1: the image is for the board esp32c3, and it is being read against esp32s3")
 
@@ -556,6 +557,30 @@ func main() {
     let named = try! ImageFile.parse(with_line(logger_lines(), 20, "package = \"logger\"\nram = \"sram\""), "i.toml", &slow_default, 4)
     let placed_named = try! bind(&named, &slow_default, &ldecls, 4)
     assert(placed_named.ranges.join(" ").equals("sram sram sram"), "the range the image names")
+    // A process that says `std = true` is read as one, and a `stack` beside it
+    // is refused: root grants the stack of a process it launches.
+    let std_logger = try! ImageFile.parse(with_line(logger_lines(), 20, "package = \"logger\"\nstd = true"), "i.toml", &slow_default, 4)
+    assert(std_logger.processes.get(2)!.std, "a process that says std")
+    assert(not named.processes.get(2)!.std, "and one that does not")
+    let stacked = match ImageFile.parse(with_line(logger_lines(), 20, "package = \"logger\"\nstd = true\nstack = 0x1000"),
+                                        "i.toml", &slow_default, 4) {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+    assert(stacked.contains("`stack`"), "a stack on a process is refused: {stacked}")
+    // A process whose package has no declaration is told of `std = true`.
+    let nowhere = "../../.build/sosimage-tests/no-sawos"
+    let told = match image_declarations(&on_default, nowhere, "") {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+    assert(told.contains("says `std = true` in its `[[process]]`"), "a package with no declaration: {told}")
+    let std_off = match ImageFile.parse(with_line(logger_lines(), 20, "package = \"logger\"\nstack = 0x1000"),
+                                        "i.toml", &slow_default, 4) {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+    assert(std_off.contains("`stack`"), "a stack without std is refused: {std_off}")
     let no_fast = board_with("[ram.sram]\nuse = \"process\"\nspeed = \"fast\"", "[ram.sram]\nuse = \"process\"\nspeed = \"slow\"")
     let on_no_fast = try! ImageFile.parse(join(&logger_lines()), "i.toml", &no_fast, 4)
     let unplaced = match bind(&on_no_fast, &no_fast, &ldecls, 4) {
@@ -651,7 +676,7 @@ func main() {
     expect_read_refusal(with_extra(service_lines(), "pools = [\"a\"]\n[[pool]]\nname = \"a\"\nlen = 0x1000\nsize = 4"),
                         "i.toml: line 20, column 1: `size` is not a key of [[pool]], which takes `name`, `len`, `ram`, `unused`")
     expect_read_refusal(with_line(service_lines(), 13, "pakage = \"sawos:tests/svc-client\""),
-                        "i.toml: line 13, column 1: `pakage` is not a key of [[process]], which takes `name`, `package`, `device`, `inputs`, `ram`, `quota`, `clients`, `pools`, `heap-ram`, `on-exit`, `ceilings`, `bands`, `cores`, `core`, `arena`")
+                        "i.toml: line 13, column 1: `pakage` is not a key of [[process]], which takes `name`, `package`, `device`, `inputs`, `ram`, `quota`, `clients`, `pools`, `heap-ram`, `on-exit`, `ceilings`, `bands`, `cores`, `core`, `arena`, `std`")
 
     // A reserved RAM name; a pool past the 32-bit word; a pool binding
     // naming no [[pool]].

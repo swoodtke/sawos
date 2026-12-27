@@ -1,0 +1,96 @@
+//! The arguments and the environment on the new stack.
+//!
+//! C's `main(argc, argv)` reads `argv`, a vector of pointers ending in a null,
+//! and `envp` follows it the same way. Both point at the strings of the spawn
+//! block, which are already contiguous and each end in a NUL, so the area is
+//! the block's strings copied once and the two vectors below them:
+//!
+//! ```text
+//! low      sp, argv   argc + 1 words: the arguments' addresses, then 0
+//!          envp       envc + 1 words: the environment's, then 0
+//!          padding    to the alignment
+//! top      the strings: every argument, then every environment entry
+//! ```
+
+import procproto.{RecordView, RECORD_HEADER_BYTES}
+
+/// The bytes of a pointer.
+public static WORD_BYTES: Int = 8
+
+/// The alignment of the stack pointer, and so of the area's low end.
+public static STACK_ALIGN: Int = 16
+
+/// Where the area's parts are: addresses in the process.
+public struct Layout {
+    argc: Int,
+    argv: UInt,
+    envp: UInt,
+    /// The stack pointer the program starts with: the area's low end.
+    sp: UInt,
+}
+
+/// The bytes of the strings: arguments then environment, each with its NUL.
+func strings_bytes(view: &RecordView) -> Int {
+    view.block.cwd_at - view.block.argv_at
+}
+
+/// The bytes of the two pointer vectors.
+func vectors_bytes(view: &RecordView) -> Int {
+    (view.block.argc + 1 + view.block.envc + 1) * WORD_BYTES
+}
+
+/// How many bytes the area takes, from `top` down to `sp`, for a `top` that
+/// is `STACK_ALIGN`-aligned.
+public func area_bytes(view: &RecordView) -> Int {
+    let used = strings_bytes(&view) + vectors_bytes(&view)
+    ((used + STACK_ALIGN - 1) / STACK_ALIGN) * STACK_ALIGN
+}
+
+/// Writes the little-endian word `value` at `at` of `out`.
+func put_word(out: &var [UInt8], at: Int, value: UInt) {
+    var v = value
+    var i = 0
+    while i < WORD_BYTES {
+        out[at + i] = UInt8.from(truncating: v)
+        v = v >> 8
+        i = i + 1
+    }
+}
+
+/// Lays the arguments and the environment of `record` into `area`, the
+/// `area_bytes` bytes that end at `top` in the process, and answers where
+/// each part is. `record` is the whole spawn record, `view` its parse.
+public func lay(record: &[UInt8], view: &RecordView, top: UInt,
+                area: &var [UInt8]) -> Layout {
+    let block = view.block
+    let strings = strings_bytes(&view)
+    let strings_at = area.len() - strings
+    let origin = RECORD_HEADER_BYTES + block.argv_at
+    var i = 0
+    while i < strings {
+        area[strings_at + i] = record[origin + i]
+        i = i + 1
+    }
+    let base = top - (area.len() as UInt)
+    let string_base = base + (strings_at as UInt)
+    let vectors = (block.argc + 1) * WORD_BYTES
+    var at = block.argv_at
+    var n = 0
+    while n < block.argc {
+        let one = block.string_at(&record[RECORD_HEADER_BYTES..record.len()], at)
+        put_word(&var area, n * WORD_BYTES, string_base + ((one.offset - block.argv_at) as UInt))
+        at = one.next()
+        n = n + 1
+    }
+    put_word(&var area, block.argc * WORD_BYTES, 0)
+    n = 0
+    while n < block.envc {
+        let one = block.string_at(&record[RECORD_HEADER_BYTES..record.len()], at)
+        put_word(&var area, vectors + n * WORD_BYTES,
+                 string_base + ((one.offset - block.argv_at) as UInt))
+        at = one.next()
+        n = n + 1
+    }
+    put_word(&var area, vectors + block.envc * WORD_BYTES, 0)
+    Layout(argc: block.argc, argv: base, envp: base + (vectors as UInt), sp: base)
+}

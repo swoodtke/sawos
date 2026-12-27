@@ -80,6 +80,19 @@ FILES = {
                            'package = "sawos:pkg/top"\n'
                            'inputs = { k = "tests/data.bin" }\n',
     "tests/data.bin": "data",
+    # A program built over the standard library's runtime: its description
+    # says `std = true`, and the runtime, the board's script and the C of the
+    # floor are what it is made of beside its own package.
+    "tests/images/s.toml": 'format = 1\n[root]\npackage = "stock"\n'
+                           '[archive]\nfiles = [ { path = "/bin/p", '
+                           'package = "sawos:pkg/solo", std = true } ]\n',
+    "rt/stdport/Saw.toml": '[package]\nname = "sosstdport"\n[native]\n'
+                           'c-sources = ["start.c"]\n',
+    "rt/stdport/start.c": "the runtime's C", "rt/stdport/src/lib.saw": "its Saw",
+    "rt/stdport/process.toml": "unread",
+    "hal/arm64/user/user.ld": "the board's script",
+    "hal/arm64/user/syscall.c": "the board's syscall",
+    "rt/common_c/support.c": "the shared floor C",
     "tools/sosimage/src/m.saw": "builder",
     "tools/sosimage/Saw.toml": '[package]\nname = "sosimage"\n',
     "tools/sosimage/tests/t.saw": "the builder's own test",
@@ -276,6 +289,39 @@ def _check_key(scratch):
                       if was_described.parts[p] != now.parts[p])
         _need(f"{what} changes `{part}` of the key and no more",
               diff == [part], diff)
+    # A program built over the standard library's runtime is made of the
+    # runtime, the board's script and the C of the floor as well.
+    std = _spec(description="tests/images/s.toml", processes=[])
+    was_std = _key(at, std)
+    for what, rel, part in (
+            ("a std program's package", "pkg/solo/main.saw", "image"),
+            ("the runtime a std program is built over",
+             "rt/stdport/src/lib.saw", "image"),
+            ("the runtime's C", "rt/stdport/start.c", "image"),
+            ("the runtime's manifest", "rt/stdport/Saw.toml", "image"),
+            ("the board's script a std program is linked through",
+             "hal/arm64/user/user.ld", "image"),
+            ("the C of the board's syscall", "hal/arm64/user/syscall.c",
+             "image")):
+        now = _edit(at, rel, lambda: _key(at, std))
+        diff = sorted(p for p in was_std.parts
+                      if was_std.parts[p] != now.parts[p])
+        _need(f"{what} changes `{part}` of the key and no more",
+              diff == [part], diff)
+    now = _edit(at, "rt/common_c/support.c", lambda: _key(at, std))
+    _need("the shared floor C, which every build reads and a std program "
+          "names, changes `image` and `kernel` of the key and no more", [
+              p for p in was_std.parts if was_std.parts[p] != now.parts[p]]
+          == ["image", "kernel"])
+    for what, rel in (("the runtime of std programs, to an image that has "
+                       "none", "rt/stdport/src/lib.saw"),
+                      ("the board's script, to an image that has no std "
+                       "program", "hal/arm64/user/user.ld"),
+                      ("the declaration every root-launched std program has, "
+                       "to an image of an archive", "rt/stdport/process.toml")):
+        _need(f"{what} changes no part of the key",
+              _edit(at, rel, lambda: _key(at, described)).parts
+              == was_described.parts)
     for what, change, part in (
             ("the case's row", {"row": {"name": "d"}}, "row"),
             ("the profile", {"profile": ["q", "t"]}, "profile"),
@@ -1692,6 +1738,22 @@ def check_red(runner, scratch):
         _must_fail("the C file's directory covered whole by the reads",
                    "a file beside the C a manifest names",
                    lambda: _check_reads_held(scratch))
+    names = buildkey.description_names
+
+    def with_runtime(path, root):
+        found, others = names(path, root)
+        return sorted({*found, buildkey.STD_RUNTIME}), others
+    with _with(buildkey, description_names=with_runtime):
+        _must_fail("every description given the std runtime",
+                   "to an image that has none",
+                   lambda: _check_key(scratch))
+    for what, rule, values in (
+            ("the std runtime not named", "the runtime a std program is "
+             "built over", {"STD_RUNTIME": "pkg/solo"}),
+            ("the std floor not named", "the board's script a std program is "
+             "linked through", {"STD_FLOOR": ()})):
+        with _with(buildkey, **values):
+            _must_fail(what, rule, lambda: _check_key(scratch))
     script = buildkey._script
     for what, rule, broken in (
             ("a linker script left out", "a linker script beside a package",

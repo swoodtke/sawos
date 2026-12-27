@@ -58,7 +58,7 @@ import sosimage.failure.{BuildError}
 import sosimage.flash.{has_relro, load_segments, page_layout_findings}
 import sosimage.fields.{Fields}
 import sosimage.hex.{hex}
-import sosimage.layout.{FlashWindows, Placement, Stagger, process_script}
+import sosimage.layout.{FlashWindows, Placement, Stagger, process_script, std_script}
 import sosimage.mounts.{MountPoint, mount_config}
 import sosimage.plan.{ImagePlan, plan_module, root_arena}
 import sosimage.profile.{Profile}
@@ -120,6 +120,21 @@ public func optimize_word(how: Optimize) -> String {
     return "speed"
 }
 
+/// What a std program's build adds to a process's: it is an ordinary package,
+/// built over the runtime of `rt/stdport` through a file the builder writes for
+/// `blade build --image` (`build_std`), and its main stack is `stack` bytes.
+public struct StdBuild {
+    /// The main stack's length in bytes, which the link script gives the
+    /// runtime's start.
+    stack: UInt64
+    /// The tree the runtime and the board's user files are in.
+    sawos: String
+    /// The program's arena in bytes: its heap in a process root starts, which
+    /// has no pool, and what serves the start before the heap grows in one
+    /// `procd` starts.
+    arena: UInt64
+}
+
 /// What a process's build takes beyond its placement: the arena its
 /// declaration states, or a stock root's plan needs, and the modules the
 /// image gives it (its inputs, or a stock root's plan).
@@ -133,6 +148,8 @@ public struct Extras {
     uncached: Bool
     /// The optimization its build runs the compiler with.
     optimize: Optimize
+    /// For a program built over the standard library's runtime, how.
+    std: StdBuild?
 }
 
 @synthesize
@@ -142,7 +159,7 @@ extension Extras {
     /// Nothing beyond the placement.
     public static func none() -> Extras {
         Extras(arena: None, modules: Vector<ModulePath>(), uncached: false,
-               optimize: Optimize.Size)
+               optimize: Optimize.Size, std: None)
     }
 }
 
@@ -272,7 +289,7 @@ public func manifest_script(dir: String, triple: String) -> Result<String, Build
             }
             return BuildError(message: "{manifest} has no [sos.{triple}]: the package builds no image for {triple}")
         }
-        return BuildError(message: "{manifest} has no [sos]: the package builds no process image")
+        return BuildError(message: "{manifest} has no [sos]: the package builds no process image; to build an ordinary Saw program over the standard library, add `std = true` to its entry in the image description")
     }
 }
 
@@ -495,6 +512,9 @@ public func build_process(profile: &Profile, name: String, package: String, out:
     }
     let dir = try absolute(package, "the package of the process {name},")
     let pkg = try package_name(dir)
+    if let std = extras.std {
+        return try build_std(&profile, name, dir, pkg, out, &p, &extras, &std)
+    }
     let manifest_named = try manifest_script(dir, profile.triple)
     let included = if manifest_named.starts_with("/") { manifest_named } else { "{dir}/{manifest_named}" }
     let script_named = try absolute(included, "the script {dir}/Saw.toml names,")
@@ -594,6 +614,180 @@ public func build_process(profile: &Profile, name: String, package: String, out:
         try check_page_layout(elf_path, name, pkg, manifest_named)
     }
     return Built(image: image, elf: elf_path)
+}
+
+/// The triple a std program is built for: the runtime's start is arm64's.
+func std_triple() -> String {
+    "aarch64-unknown-none-elf"
+}
+
+/// The runtime and the board's user files a std program is built over, as paths
+/// from the root of the tree.
+func std_runtime() -> String {
+    "rt/stdport"
+}
+func std_user_script() -> String {
+    "hal/arm64/user/user.ld"
+}
+func std_native() -> String {
+    "hal/arm64/user/syscall.c rt/common_c/support.c"
+}
+
+/// The arena a std program is linked with: 64 KiB, which serves what the start
+/// allocates before the heap grows in the program's pool, the image's `arena`
+/// being for the programs that have no pool.
+public func std_arena() -> UInt64 {
+    0x10000
+}
+
+/// The path of the absolute `to` from the directory `from`, which is absolute
+/// too: the two share a prefix of whole components, and the rest of `from` is
+/// `..` each.
+public func relative_path(from: String, to: String) -> String {
+    let a = try! from.split("/")
+    let b = try! to.split("/")
+    var common = 0
+    while common < a.len() && common < b.len() && (a.get(common) ?? "").equals(b.get(common) ?? "") {
+        common = common + 1
+    }
+    var parts = Vector<String>()
+    var i = common
+    while i < a.len() {
+        if not (a.get(i) ?? "").is_empty() {
+            try! parts.push("..")
+        }
+        i = i + 1
+    }
+    i = common
+    while i < b.len() {
+        try! parts.push(b.get(i) ?? "")
+        i = i + 1
+    }
+    if parts.len() == 0 {
+        return "."
+    }
+    return parts.join("/")
+}
+
+/// The file `blade build --image` is given for a std program built in the
+/// directory `at`: the runtime, the board's script for this process (`script`,
+/// beside it in `at`), the C that names the program (`name_unit`) and the C of
+/// the floor, each a path from the file, so that
+/// nothing in it names the checkout it was written in.
+public func std_image_file(triple: String, script: String, at: String, sawos: String,
+                           name_unit: String) -> Vector<String> {
+    var natives = Vector<String>()
+    try! natives.push(relative_path(at, name_unit))
+    let units = try! std_native().split(" ")
+    var i = 0
+    while i < units.len() {
+        try! natives.push(relative_path(at, "{sawos}/{units.get(i) ?? ""}"))
+        i = i + 1
+    }
+    var out = Vector<String>()
+    try! out.push("[sos]")
+    try! out.push("emit = \"sosimg\"")
+    try! out.push("target = \"{triple}\"")
+    try! out.push("linker-script = \"{relative_path(at, script)}\"")
+    try! out.push("native = \"{natives.join(" ")}\"")
+    try! out.push("runtime = \"{relative_path(at, "{sawos}/{std_runtime()}")}\"")
+    move out
+}
+
+/// Builds the ordinary Saw package in `dir` as the std program `name` placed at
+/// `p`, into `out`: the package has no `[sos]` table and no word of this
+/// system, and is compiled hosted over the runtime of `rt/stdport` for the
+/// board's triple (`blade build --image`). The builder writes the file Blade is
+/// given, `OUT/NAME.image.toml`, beside the script the program is linked
+/// through, `OUT/NAME.ld` (`sosimage.layout.std_script`, which carries the
+/// stack's length), and the image is `OUT/NAME.sosimg`.
+func build_std(profile: &Profile, name: String, dir: String, pkg: String, out: String,
+               p: &Placement, extras: &Extras, std: &StdBuild) -> Result<Built, BuildError> {
+    if not profile.triple.equals(std_triple()) {
+        return BuildError(message: "the process {name} is built over the standard library (`std = true`), which runs on arm64 alone; the board's triple is {profile.triple}")
+    }
+    try refuse_sos_table(dir, name)
+    try ensure_directory(out)
+    let at = try absolute(out, "the output directory")
+    let sawos = try absolute(std.sawos, "the tree")
+    let script = "{at}/{name}.ld"
+    let included = "{sawos}/{std_user_script()}"
+    let placed = Placement(region: p.region, stack: p.stack, slot: None, stagger: p.stagger)
+    let lines = try std_script(name, &placed, None, std.arena, included, std.stack)
+    try write_lines(script, &lines)
+    // The program's name, for a program root starts: its one argument.
+    let name_unit = "{at}/{name}.name.c"
+    let name_lines: Vector<String> = ["const char sos_std_name[] = \"{name}\";"]
+    try write_lines(name_unit, &name_lines)
+    let file = "{at}/{name}.image.toml"
+    let described = std_image_file(profile.triple, script, at, sawos, name_unit)
+    try write_lines(file, &described)
+    let image = "{at}/{name}.sosimg"
+    if File.exists(Path(s: image)) {
+        try File.remove(Path(s: image)) catch {
+            return BuildError(message: "could not remove the previous image {image}: {error}")
+        }
+    }
+    let blade_out = "{at}/{name}"
+    var argv = Vector<String>()
+    try! argv.push("/bin/sh")
+    try! argv.push("-c")
+    try! argv.push("cd \"$0\" && exec \"$@\"")
+    try! argv.push(dir)
+    try! argv.push(profile.blade)
+    try! argv.push("build")
+    try! argv.push("--image")
+    try! argv.push(file)
+    try! argv.push("--optimize")
+    try! argv.push(optimize_word(extras.optimize))
+    try! argv.push("--out-dir")
+    try! argv.push(blade_out)
+    let cpu_args = try process_cpu_args(&profile, name, "", "")
+    var c = 0
+    while c < cpu_args.len() {
+        try! argv.push(cpu_args.get(c) ?? "")
+        c = c + 1
+    }
+    let said = try tool_said(&argv)
+    let made = "{blade_out}/{pkg}.sosimg"
+    if not File.exists(Path(s: made)) {
+        return BuildError(message: "Blade built {dir} as the std process {name} and left no {made}")
+    }
+    try write_file(image, try read_file(made))
+    print_blade_said(name, said)
+    let elf_path = "{blade_out}/{pkg}.elf"
+    let elf = try read_file(elf_path)
+    let loads = try load_segments(&elf, "the std process {name}'s ELF")
+    var fixed: UInt64 = 0
+    var writable: UInt64 = 0
+    var l = 0
+    while l < loads.len() {
+        let one = loads.get(l)!
+        if one.writable {
+            writable = writable + one.memsz
+        } else {
+            fixed = fixed + one.memsz
+        }
+        l = l + 1
+    }
+    let image_bytes = (try read_file(made)).len()
+    print("std {pkg} ({name}): image {image_bytes} bytes, {fixed} of code and constants, {writable} of data and zeroed memory, of which the arena is {std.arena}")
+    return Built(image: image, elf: elf_path)
+}
+
+/// Refuses a package with an `[sos]` table where the image says `std = true`:
+/// a package that names its own image is built by that table.
+public func refuse_sos_table(dir: String, name: String) -> Result<Void, BuildError> {
+    let manifest = "{dir}/Saw.toml"
+    let doc = try TomlDoc.parse(try read_text(manifest)) catch {
+        return BuildError(message: "{manifest}: {error}")
+    }
+    borrow let root = doc.root() {
+        if root.table("sos") != None {
+            return BuildError(message: "the process {name} says `std = true`, and {manifest} has an [sos] table: remove the table, `std = true` builds the package as an ordinary program; a package with its own [sos] table is built as that")
+        }
+    }
+    return
 }
 
 /// Holds the linked ELF of a process built through `posix.ld` to the layout

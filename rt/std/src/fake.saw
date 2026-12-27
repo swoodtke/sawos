@@ -68,6 +68,16 @@ public struct World: NoCopy {
     dir_fault: Int,
     /// Bytes a count's answer claims beyond what was moved.
     over_by: UInt64,
+    /// The next `again` writes are refused with `EAGAIN`, as a full pipe whose
+    /// description does not wait refuses them; a `Poll` is answered at once,
+    /// ready. `trail` holds an `W` for each write the server was asked and a
+    /// `P` for each `Poll`, in order.
+    again: Int,
+    /// Every write is refused with `EPIPE`, as a pipe nobody reads refuses it.
+    unread: Bool,
+    trail: Vector<UInt8>,
+    /// The events and the wait of the last `Poll` the test answered.
+    poll_words: [UInt64; 2],
 }
 
 public struct FakeKernel: NoCopy {
@@ -86,7 +96,7 @@ extension FakeKernel {
                                              released: 0, open: 0, calls: 0, begins: 0,
                                              dropped: 0, open_flags: 0, open_mode: 0, words: [0; 4], gone: false,
                                              absent: false, gone_after: -1, over_by: 0, waits: 0, flags: 0, lent: 0, room: 0, claim_over: 0,
-                                             open_fault: 0, dir_fault: 0)),
+                                             open_fault: 0, dir_fault: 0, again: 0, unread: false, trail: Vector<UInt8>(), poll_words: [0; 2])),
                    entered: try! Channel<Int>(), gate: try! Channel<Int>(), hold: Atomic(0))
     }
 
@@ -155,6 +165,38 @@ extension FakeKernel {
     /// Make the server misanswer a `Readdir`.
     public func set_dir_fault(&self, fault: Int) {
         borrow var w = self.world.lock() { w.dir_fault = fault }
+    }
+
+    /// Refuse the next `writes` writes with `EAGAIN`.
+    public func set_again(&self, writes: Int) {
+        borrow var w = self.world.lock() { w.again = writes }
+    }
+
+    /// Refuse every write with `EPIPE`.
+    public func set_unread(&self, on: Bool) {
+        borrow var w = self.world.lock() { w.unread = on }
+    }
+
+    /// The events (word 0) and the wait (word 1) of the last `Poll`.
+    public func poll_word(&self, i: Int) -> UInt64 {
+        borrow var w = self.world.lock() { w.poll_words[i] }
+    }
+
+    /// The writes and polls the server was asked, in order, as `W` and `P`.
+    public func trail_is(&self, text: String) -> Bool {
+        borrow var w = self.world.lock() {
+            if w.trail.len() != text.len() {
+                return false
+            }
+            var i = 0
+            while i < text.len() {
+                if w.trail[i] != text.byte_at(i) {
+                    return false
+                }
+                i = i + 1
+            }
+            true
+        }
     }
 
     /// The server is gone after `calls` more calls.
@@ -281,6 +323,28 @@ extension World {
         return e
     }
 
+    /// The answer the test gives a write or a `Poll` in the server's place, or
+    /// none: the trail takes note of both, and the writes `again` refuses are
+    /// not served.
+    func scripted(&var self, req: &Request) -> Frame? {
+        if req.op == NsOp.Write {
+            try! self.trail.push(0x57)
+            if self.unread {
+                return Reply.status(NsErr.EPIPE)
+            }
+            if self.again > 0 {
+                self.again = self.again - 1
+                return Reply.status(NsErr.EAGAIN)
+            }
+        }
+        if req.op == NsOp.Poll {
+            self.poll_words = [req.a, req.b]
+            try! self.trail.push(0x50)
+            return Reply.count(4)
+        }
+        None
+    }
+
     func answer(&var self, e: Int) -> Result<Frame, Failure> {
         if not self.net.answered(e) {
             return Failure.Broken
@@ -317,6 +381,10 @@ extension FakeKernel {
 
 extension FakeKernel: Kernel {
     func exchange(&self, to: Target, req: &Request, out: &[UInt8]) -> Result<Frame, Failure> {
+        let scripted = borrow var w = self.world.lock() { w.scripted(&req) }
+        if let frame = scripted {
+            return frame
+        }
         let first = lent_from(&out, 0, if out.len() > AREA_BYTES { AREA_BYTES } else { out.len() })
         let second = lent_from(&out, AREA_BYTES, out.len())
         let asked = borrow var w = self.world.lock() { w.serve(&to, &req, first, second) }

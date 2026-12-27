@@ -1,0 +1,661 @@
+//! `sosstdport`: the kernel's side of `sosstd`, the runtime of a Saw program.
+//!
+//! The program is an ordinary hosted program: its entry is the C `main` that
+//! the compiler defines, and it names nothing of this system. This package is
+//! compiled into its image as the runtime (`blade build --image`), exports the
+//! image's `_start`, and defines the runtime seams `sos` leaves open.
+//!
+//! # The start
+//!
+//! `_start` adopts the System handle in its argument register, derives the
+//! Process and the main thread's handles and drains the boot set into static
+//! storage, and then there are two ways on:
+//!
+//!   - **Started by `procd`**, which gives a spawn record (`TAG_RECORD`): the
+//!     start reads it, makes the main stack from the pool with a guard below it
+//!     (below), lays the arguments and the environment at its top, keeps the
+//!     descriptors' inlets in `sosstd`'s table, tells `procd` which signals to
+//!     end the process by and where its stack's guard is (`Default`), and
+//!     switches to the new stack to call `main`.
+//!   - **Started by root**, which gives none: one argument, the program's name,
+//!     an empty environment, and the stack the kernel granted. Standard output
+//!     goes to the image's console, as `sosmain`'s does.
+//!
+//! # The main stack's guard
+//!
+//! A page is mapped read-only below the stack and never unmapped, with a
+//! `room` of unmapped addresses above it that no later mapping may take, so an
+//! access just below the stack faults in the room, a load as a store, and a
+//! frame that steps over the room lands on the page. The stack must begin where
+//! the room ends, and the kernel places a mapping at the first gap that holds
+//! it, so the start compares the two addresses and, when the stack is not
+//! there, keeps that guard where it is, makes another, and unmaps the ones it
+//! kept once it has a pair that meets.
+
+import bootplan.{CONSOLE_TAG}
+import nsproto.{FileKind, MAX_INLINE_DATA, Request}
+import procproto.{ProcBody, ProcRequest, RECORD_HEADER_BYTES, RecordView, TAG_NAMESPACE, TAG_POOL, TAG_PROC,
+                  TAG_RECORD, fd_tag, read_record}
+import sos.{System, Process, Pool, Clock, Memory, Mapping, MapAccess, PipeInlet, SosStatus, BootSet,
+            BootHandleKind, HandleInfo, HandleKind, SystemRight, ProcessRight, ThreadRight,
+            BOOT_SET_STORAGE_WORDS, adopt_shared_pool, sos_handle_info, sos_park}
+import sos.install.{install, STREAM_OUT, STREAM_ERR, STREAM_PANIC}
+import sos.rt.{ThreadBlock, enter_thread_block, adopt_console}
+import sos.exec.{end_thread_tasks}
+import sosstd.core.{Core, Settings}
+import sosstd.meta.{OpenFlags}
+import std.alloc.{GlobalAllocator}
+import sosstdstart.{EnvError, EnvTable, Layout, SIGABRT, SIGPIPE, area_bytes, default_set,
+                    ends_by, exit_word, lay, signaled_word}
+import sosstd.kernel.{Conn}
+import sosstd.core.{Streamed}
+import sosstdport.kernel.{PortKernel}
+import uartproto.{UartOp}
+
+extern "C" {
+    // Switch to the stack at `sp` and run the program (`start.c`).
+    func sosstd_enter(sp: UInt, argc: UInt, argv: UInt) -> Never
+    // Run the program on this stack, for a process started with no record.
+    func sosstd_run(argc: UInt, argv: UInt) -> Never
+    // The main stack's length, from the link script.
+    func sosstd_stack_len() -> UInt
+    // The argument and environment vectors of a process with no record.
+    func sosstd_root_argv() -> UInt
+    func sosstd_root_envp() -> UInt
+}
+
+/// The grain of a mapping, and the room kept free above the guard page: the
+/// frame of one probe's reach, 16 pages.
+static PAGE_BYTES: UInt = 4096
+static ROOM_BYTES: UInt = 65536
+
+/// How many pairs of guard and stack the start tries before it gives up.
+static PLACEMENTS: Int = 8
+
+/// How many descriptors the table holds, and the bytes of one listing's answer.
+static DESCRIPTORS: Int = 256
+static LIST_BYTES: Int = 4096
+static TRANSFER_TOKENS: Int = 4
+
+/// Set by the start's first act.
+static STARTED: Atomic<Int> = Atomic(0)
+
+/// The boot set's storage, drained in place.
+unsafe static var SET_STORE: [UInt; BOOT_SET_STORAGE_WORDS] = ([0; BOOT_SET_STORAGE_WORDS])
+
+/// The start's `Kept` and the core, by address, once they are published.
+unsafe static var KEPT_AT: UInt = 0
+unsafe static var CORE_AT: UInt = 0
+
+/// What the process holds for its life. The start's frame holds it, and the
+/// start never returns.
+struct Kept: NoCopy {
+    system: System?,
+    process: Process?,
+    proc: PipeInlet?,
+    process_rights: UInt32,
+    clock: Clock?,
+    pool: Pool?,
+    guard_memory: Memory?,
+    guard_map: Mapping?,
+    stack_memory: Memory?,
+    stack_map: Mapping?,
+    env: Mutex<EnvTable>,
+    pid: Int,
+    /// The signals the parent left ignored.
+    ignored: UInt64,
+}
+
+import std.mutex.{Mutex}
+
+/// The image entry. It never returns: the process ends through `finish` or a
+/// panic.
+@export("_start")
+func _start(boot: UInt) unsafe -> Never {
+    if STARTED.compare_exchange(0, 1).is_err() {
+        panic("sosstd: a thread entered the image entry")
+    }
+    var block = ThreadBlock()
+    enter_thread_block((&var block) as UnsafePointer<ThreadBlock>)
+    var kept = Kept(system: None, process: None, proc: None, process_rights: 0, clock: None, pool: None,
+                    guard_memory: None, guard_map: None, stack_memory: None, stack_map: None,
+                    env: Mutex(value: EnvTable.empty()), pid: 0, ignored: 0)
+    KEPT_AT = ((&var kept) as UnsafePointer<Kept>) as UInt
+    let settings = Settings(descriptors: DESCRIPTORS, list_bytes: LIST_BYTES,
+                            tokens: TRANSFER_TOKENS)
+    let core = try Core.new(PortKernel.new(), &settings) catch {
+        panic("sosstd: the descriptor table cannot be made: {}", error.code())
+    }
+    CORE_AT = ((&core) as UnsafeConstPointer<Core<PortKernel>>) as UInt
+    var layout = Layout(argc: 0, argv: 0, envp: 0, sp: 0)
+    let child = begin(boot, (&var block) as UnsafePointer<ThreadBlock>, &var kept, &core, &var layout)
+    if child {
+        sosstd_enter(layout.sp, layout.argc as UInt, layout.argv)
+    }
+    sosstd_run(1, sosstd_root_argv())
+}
+
+/// Adopt the System handle, derive the process's handles, drain the boot set
+/// and take what the start is for. Answers whether a spawn record was given:
+/// then `layout` says where the program's arguments are and the stack is the
+/// start's own, and otherwise the program runs on the kernel's.
+func begin(boot: UInt, block: UnsafePointer<ThreadBlock>, kept: &var Kept, core: &Core<PortKernel>,
+           layout: &var Layout) unsafe -> Bool {
+    let kind = kind_of(boot)
+    if kind != (HandleKind.System as UInt) {
+        panic("sosstd: the boot word is not a System")
+    }
+    let system = System(boot_handle: boot)
+    let system_rights = try system.rights() catch {
+        panic("sosstd: the System handle's rights cannot be read: {}", error)
+    }
+    if (system_rights & (SystemRight.ProcessSelf as UInt32)) == 0 {
+        panic("sosstd: the System handle lacks ProcessSelf")
+    }
+    let process = try system.process_self() catch {
+        panic("sosstd: no process handle: {}", error)
+    }
+    let rights = try process.rights() catch {
+        panic("sosstd: the Process handle's rights cannot be read: {}", error)
+    }
+    if (rights & (ProcessRight.ThreadSelf as UInt32)) == 0 || (rights & (ProcessRight.BootHandles as UInt32)) == 0 {
+        panic("sosstd: the Process handle lacks ThreadSelf or BootHandles")
+    }
+    let thread = try process.thread_self() catch {
+        panic("sosstd: no thread handle: {}", error)
+    }
+    block[0].keep(move thread)
+    let set = set_at()
+    try BootSet.drain_into(at: set, process: &process) catch {
+        panic("sosstd: the boot set's drain answered {}", error)
+    }
+    kept.process_rights = rights
+    if (system_rights & (SystemRight.ClockGet as UInt32)) != 0 {
+        kept.clock = try system.clock_get() catch {
+            panic("sosstd: no clock: {}", error)
+        }
+    }
+    var child = false
+    if var record_handle = set[0].take(TAG_RECORD) {
+        guard let record_memory = record_handle.take_memory() else {
+            panic("sosstd: the spawn record is not a Memory")
+        }
+        let record_map = try process.map(&record_memory, MapAccess.Read as UInt32) catch {
+            panic("sosstd: the spawn record cannot be mapped: {}", error)
+        }
+        let base = try record_map.base() catch { panic("sosstd: the record has no base") }
+        let len = try record_map.len() catch { panic("sosstd: the record has no length") }
+        borrow let bytes = (base as UnsafePointer<UInt8>)[0..(len as Int)] {
+            stage(&bytes, &process, set, &var kept, &core, &var layout)
+        }
+        try record_map.unmap() catch {
+            panic("sosstd: the spawn record cannot be unmapped: {}", error)
+        }
+        child = true
+    } else {
+        take_console(&var set[0])
+    }
+    kept.process = move process
+    kept.system = move system
+    let rest = move set[0]
+    let _ = rest.len()
+    child
+}
+
+/// The part of a child's start that reads the record: the stack and the
+/// arguments on it, the descriptors, the environment, and `Default`.
+func stage(bytes: &[UInt8], process: &Process, set: UnsafePointer<BootSet>, kept: &var Kept,
+           core: &Core<PortKernel>, layout: &var Layout) unsafe {
+    let record = try read_record(&bytes) catch {
+        panic("sosstd: the spawn record is not one")
+    }
+    kept.pid = record.header.pid
+    kept.ignored = record.header.ignored
+    guard var pool_handle = set[0].take(TAG_POOL) else {
+        panic("sosstd: no pool was given")
+    }
+    guard let pool = pool_handle.take_pool() else {
+        panic("sosstd: the pool is not a Pool")
+    }
+    // The default heap grows by chunks in the program's own pool, which
+    // other processes allocate from too: a sibling of the pool is the heap's,
+    // and the pool itself stays for the stack.
+    var heap_pool = try pool.mint() catch {
+        panic("sosstd: the heap's pool cannot be made: {}", error)
+    }
+    try adopt_shared_pool(0, &var heap_pool, &process) catch {
+        panic("sosstd: the heap cannot be adopted: {}", error)
+    }
+    let stack_len = sosstd_stack_len()
+    let top = make_stack(&pool, &process, stack_len, &var kept)
+    let size = area_bytes(&record)
+    let area_at = top - (size as UInt)
+    borrow var area = (area_at as UnsafePointer<UInt8>)[0..size] {
+        layout = lay(&bytes, &record, top, &var area)
+    }
+    kept.env = Mutex(value: try EnvTable.of(&bytes, &record) catch {
+        panic("sosstd: the environment cannot be kept")
+    })
+    adopt_descriptors(&bytes, &record, set, &core)
+    if var one = set[0].take(TAG_NAMESPACE) {
+        guard let inlet = one.take_inlet() else {
+            panic("sosstd: the namespace connection is not an inlet")
+        }
+        core.kernel.adopt_namespace(move inlet)
+    }
+    if var one = set[0].take(TAG_PROC) {
+        guard let inlet = one.take_inlet() else {
+            panic("sosstd: the process server's connection is not an inlet")
+        }
+        kept.proc = move inlet
+    }
+    kept.pool = move pool
+    let guard_at = top - stack_len - ROOM_BYTES - PAGE_BYTES
+    default_signals(&var kept, record.header.ignored, guard_at, top - stack_len, stack_len)
+    install_hooks()
+}
+
+/// Make the main stack: its memory, mapped writable, with the guard below it.
+/// Answers the stack's top.
+func make_stack(pool: &Pool, process: &Process, len: UInt, kept: &var Kept) unsafe -> UInt {
+    let access = (MapAccess.Read as UInt32) | (MapAccess.Write as UInt32)
+    var rejected_memory = Vector<Memory>()
+    var rejected_map = Vector<Mapping>()
+    var tries = 0
+    while tries < PLACEMENTS {
+        let guard_memory = try pool.allocate(len: PAGE_BYTES) catch {
+            panic("sosstd: the guard page cannot be allocated: {}", error)
+        }
+        let guard_map = try process.map(&guard_memory, MapAccess.Read as UInt32, room: ROOM_BYTES) catch {
+            panic("sosstd: the guard page cannot be mapped: {}", error)
+        }
+        let stack_memory = try pool.allocate(len: len) catch {
+            panic("sosstd: a stack of {} bytes cannot be allocated: {}", len, error)
+        }
+        let stack_map = try process.map(&stack_memory, access) catch {
+            panic("sosstd: the stack cannot be mapped: {}", error)
+        }
+        let guard_base = try guard_map.base() catch { panic("sosstd: the guard has no base") }
+        let stack_base = try stack_map.base() catch { panic("sosstd: the stack has no base") }
+        if stack_base == guard_base + PAGE_BYTES + ROOM_BYTES {
+            kept.guard_memory = move guard_memory
+            kept.guard_map = move guard_map
+            kept.stack_memory = move stack_memory
+            kept.stack_map = move stack_map
+            var i = 0
+            while i < rejected_map.len() {
+                try rejected_map[i].unmap() catch {
+                    panic("sosstd: a guard that was kept cannot be unmapped: {}", error)
+                }
+                i = i + 1
+            }
+            return stack_base + len
+        }
+        try stack_map.unmap() catch {
+            panic("sosstd: a stack that was misplaced cannot be unmapped: {}", error)
+        }
+        try rejected_memory.push(move guard_memory) catch { panic("sosstd: out of memory") }
+        try rejected_map.push(move guard_map) catch { panic("sosstd: out of memory") }
+        tries = tries + 1
+    }
+    panic("sosstd: no place was found for a guard and a stack that meet")
+}
+
+/// Give each descriptor the record names its inlet in the table.
+func adopt_descriptors(bytes: &[UInt8], record: &RecordView, set: UnsafePointer<BootSet>,
+                       core: &Core<PortKernel>) unsafe {
+    var i = 0
+    while i < record.block.fd_count {
+        let one = record.block.fd(&bytes[RECORD_HEADER_BYTES..bytes.len()], i)
+        guard var handle = set[0].take(fd_tag(one.number)) else {
+            panic("sosstd: no connection was given for descriptor {}", one.number)
+        }
+        guard let inlet = handle.take_inlet() else {
+            panic("sosstd: descriptor {}'s connection is not an inlet", one.number)
+        }
+        let conn = try core.kernel.adopt(move inlet) catch {
+            panic("sosstd: descriptor {}'s connection cannot be kept", one.number)
+        }
+        guard let kind = FileKind.from(raw: one.kind as UInt8) else {
+            panic("sosstd: descriptor {} has a kind that is none", one.number)
+        }
+        try core.adopt(one.number, conn, kind, one.flags) catch {
+            panic("sosstd: descriptor {} cannot be adopted: {}", one.number, error.code())
+        }
+        i = i + 1
+    }
+}
+
+/// Tell `procd` the signals to end the process by and where its stack's guard
+/// is, the first request it sends. A process with no connection to `procd`
+/// sends none.
+func default_signals(kept: &var Kept, ignored: UInt64, guard_at: UInt, stack: UInt,
+                     stack_len: UInt) unsafe {
+    if kept.proc == None {
+        return
+    }
+    var body = ProcBody.empty()
+    let request = ProcRequest.Default(default_set(ignored), guard_at as UInt64, stack as UInt64,
+                                      stack_len as UInt64)
+    let len = request.encode(&var body)
+    let answer = try kept.proc!.send(&body.bytes, len) catch {
+        panic("sosstd: the process server did not take the signals: {}", error)
+    }
+    if answer.bytes[0] != 0 {
+        panic("sosstd: the process server refused the signals: {}", answer.bytes[0])
+    }
+}
+
+/// Give the console record, when the set holds one, to `print`'s writer.
+func take_console(set: &var BootSet) {
+    guard var record = set.take(CONSOLE_TAG) else {
+        return
+    }
+    guard let inlet = record.take_inlet() else {
+        panic("sosstd: the console record is not an inlet")
+    }
+    adopt_console(move inlet, UartOp.Write as UInt8, UartOp.Sync as UInt8)
+}
+
+func set_at() unsafe -> UnsafePointer<BootSet> {
+    let words = (&var SET_STORE) as UnsafePointer<UInt>
+    (words as UInt) as UnsafePointer<BootSet>
+}
+
+func kind_of(word: UInt) unsafe -> UInt {
+    var kind: UInt = 0
+    let _ = sos_handle_info(word, HandleInfo.Kind as UInt, (&var kind) as UnsafePointer<UInt>)
+    kind
+}
+
+/// The process's end with `status`: the tasks of the main thread are closed,
+/// then the process exits with the status's low byte.
+@export("sosstd_finish")
+func finish(status: Int32) unsafe -> Never {
+    end_thread_tasks()
+    end(status as Int)
+}
+
+func end(status: Int) unsafe -> Never {
+    let kept = KEPT_AT as UnsafePointer<Kept>
+    if kept[0].process == None || (kept[0].process_rights & (ProcessRight.Exit as UInt32)) == 0 {
+        panic("sosstd: the process cannot exit: no Process handle with Exit")
+    }
+    let code = exit_word(status)
+    try kept[0].process!.exit(code) catch {
+        panic("sosstd: the exit was refused: {}", error)
+    }
+    while { }
+}
+
+/// `__saw_rt_exit`: the process's end at once, no task cancelled or joined.
+@export("__saw_rt_exit")
+func rt_exit(status: Int) unsafe -> Never {
+    end(status)
+}
+
+@export("__saw_rt_main_start")
+func main_start() {
+}
+
+/// The writer's calls, each under the output lock, which a write that waits
+/// for room holds for as long as it waits: another thread's `print` waits for
+/// it, and `procd`'s signals end the process as they end any wait. A panic's
+/// text goes by the path below, which takes nothing the thread could hold.
+func write_stream(stream: UInt, at: UInt, len: UInt) unsafe sync -> Int {
+    if stream == STREAM_PANIC {
+        return panic_text(at, len)
+    }
+    let fd = if stream == STREAM_OUT { 1 } else { 2 }
+    let core = CORE_AT as UnsafeConstPointer<Core<PortKernel>>
+    let total = len as Int
+    let ended = borrow let all = (at as UnsafePointer<UInt8>)[0..total] {
+        core[0].write_stream(fd, &all)
+    }
+    match ended {
+        case Done -> return 0,
+        case Unread -> {
+            // A write to a pipe nobody reads ends the program as the signal
+            // would, as on a host, unless its parent left the signal ignored:
+            // the write is then refused and the program goes on from there.
+            let kept = KEPT_AT as UnsafePointer<Kept>
+            if ends_by(SIGPIPE as Int, kept[0].ignored) {
+                end_signaled(SIGPIPE)
+            }
+            return 1
+        },
+        case Refused -> return 1,
+    }
+}
+
+/// How long a panic's text may take to be taken, in all: the ABI's own bound
+/// for a standard error that takes nothing.
+static PANIC_NS: UInt64 = 1_000_000_000
+
+/// The keys the panic's Waiter tells its Timer and a request's answer by.
+static PANIC_TIMER: UInt = 1
+static PANIC_REPLY: UInt = 2
+
+/// End the process by `signal`, as `procd` reads the word. It returns only
+/// when the process cannot end itself: a caller then refuses the write, and the
+/// kernel's panic op ends the process.
+func end_signaled(signal: UInt) unsafe sync {
+    let kept = KEPT_AT as UnsafePointer<Kept>
+    if kept[0].process == None || (kept[0].process_rights & (ProcessRight.Exit as UInt32)) == 0 {
+        return
+    }
+    let _ = kept[0].process!.exit(signaled_word(signal))
+}
+
+/// A panic's text, to standard error, and then the end of the process by
+/// `SIGABRT` when it was taken: answers 1, and the kernel's op carries the text
+/// to `procd`, when it was not. It looks no descriptor up: it asks the table
+/// once whether it is being changed (`panic_conn`, which does not wait for its
+/// lock and holds no connection) and reads descriptor 2's only if it is not. It
+/// allocates nothing, and it waits for the one second in all.
+func panic_text(at: UInt, len: UInt) unsafe sync -> Int {
+    let kept = KEPT_AT as UnsafePointer<Kept>
+    let core = CORE_AT as UnsafeConstPointer<Core<PortKernel>>
+    var inlet: UInt = 0
+    if let conn = core[0].panic_conn(2) {
+        inlet = core[0].kernel.conn_address(conn)
+    }
+    if inlet == 0 || kept[0].process == None || kept[0].clock == None {
+        return 1
+    }
+    if not send_panic(inlet, kept, at, len) {
+        return 1
+    }
+    end_signaled(SIGABRT)
+    1
+}
+
+/// The text as requests of inline bytes on the inlet at `inlet`, each waited
+/// for until the one second is over: whether every one was taken.
+func send_panic(inlet: UInt, kept: UnsafePointer<Kept>, at: UInt, len: UInt) unsafe sync -> Bool {
+    let waiter = try kept[0].process!.waiter_create() catch { return false }
+    let timer = try kept[0].clock!.timer_create() catch { return false }
+    try timer.arm(after_ns: PANIC_NS) catch { return false }
+    try waiter.give(timer: move timer, key: PANIC_TIMER) catch { return false }
+    let to = inlet as UnsafePointer<PipeInlet>
+    var done: UInt = 0
+    while done < len {
+        var n = len - done
+        if n > (MAX_INLINE_DATA as UInt) {
+            n = MAX_INLINE_DATA as UInt
+        }
+        var bytes: [UInt8; MAX_INLINE_DATA] = [0; MAX_INLINE_DATA]
+        var i: UInt = 0
+        while i < n {
+            bytes[i as Int] = UnsafeMemory<UInt8, Normal>(at + done + i).read()
+            i = i + 1
+        }
+        let frame = Request.write(n as UInt32).with_inline(&bytes, n as Int).encode()
+        let claim = try to[0].post(&frame.bytes, frame.len) catch { return false }
+        try waiter.give(reply: move claim, key: PANIC_REPLY) catch { return false }
+        let woke = try waiter.wait() catch { return false }
+        let (_, what) = (move woke).open()
+        match what {
+            case Reply(outcome) -> {
+                if not outcome.arrived() || outcome.byte(0) != 0 {
+                    return false
+                }
+            },
+            case _ -> return false,
+        }
+        done = done + n
+    }
+    true
+}
+
+/// The wait the reactor's poll makes: the thread's bare park, which ends at the
+/// deadline in its wait word or at a wake.
+func park_wait(deadline: UInt64, seen: Int) unsafe sync -> UInt {
+    sos_park()
+}
+
+func install_hooks() unsafe {
+    let wait: FuncPointer<(UInt64, Int) sync -> UInt> = park_wait
+    let write: FuncPointer<(UInt, UInt, UInt) sync -> Int> = write_stream
+    try install(wait, write) catch {
+        panic("sosstd: the wait and writer are installed already")
+    }
+}
+
+// -----------------------------------------------------------------------------
+// The environment and the process's facts
+// -----------------------------------------------------------------------------
+//
+// The seams std's `Env` reaches. The environment is `Kept.env`, the record's
+// table, which a set or an unset changes for this process alone. A string a
+// seam hands out is the caller's to give back through `__saw_rt_release_text`:
+// it is allocated with a word before it that holds the allocation's length,
+// since the release is given the pointer alone.
+
+/// The portable tags a seam answers (runtime/ABI.md, "Errors").
+static TAG_INVALID: Int = 14
+static TAG_NOT_FOUND: Int = 10
+static TAG_EXHAUSTED: Int = 15
+
+/// The bytes of the word that holds a handed-out string's length.
+static TEXT_HEADER: Int = 8
+
+/// The length of the C string at `text`.
+func c_len(text: UInt) unsafe -> Int {
+    var n = 0
+    while UnsafeMemory<UInt8, Normal>(text + (n as UInt)).read() != 0 {
+        n = n + 1
+    }
+    n
+}
+
+/// Whether `name` is set, `1` or `0`.
+@export("__saw_rt_env_contains")
+func rt_env_contains(name: UnsafeConstPointer<Int8>) unsafe -> Int {
+    let kept = KEPT_AT as UnsafePointer<Kept>
+    let at = name as UInt
+    borrow let key = (at as UnsafePointer<UInt8>)[0..c_len(at)] {
+        let found = borrow var table = kept[0].env.lock() { table.contains(&key) }
+        return if found { 1 } else { 0 }
+    }
+}
+
+/// `name`'s value as a string to give back, or NULL with why in `status_out`:
+/// 0 for a name that is not set, `TAG_EXHAUSTED` when there was no room for the
+/// copy.
+@export("__saw_rt_env_get")
+func rt_env_get(name: UnsafeConstPointer<Int8>, status_out: UnsafePointer<Int>) unsafe -> UnsafePointer<Int8> {
+    let kept = KEPT_AT as UnsafePointer<Kept>
+    let at = name as UInt
+    status_out[0] = 0
+    borrow let key = (at as UnsafePointer<UInt8>)[0..c_len(at)] {
+        let value = borrow var table = kept[0].env.lock() { table.get(&key) }
+        match value {
+            case Err(e) -> {
+                if e == EnvError.NoMemory {
+                    status_out[0] = TAG_EXHAUSTED
+                }
+                return 0 as UnsafePointer<Int8>
+            },
+            case Ok(bytes) -> return hand_out(&bytes[..], status_out),
+        }
+    }
+}
+
+/// A copy of `bytes` as a C string with the word before it that
+/// `__saw_rt_release_text` reads, or NULL with `TAG_EXHAUSTED` in `status_out`
+/// when there is no room for it.
+func hand_out(bytes: &[UInt8], status_out: UnsafePointer<Int>) unsafe -> UnsafePointer<Int8> {
+    let total = TEXT_HEADER + bytes.len() + 1
+    guard let base = GlobalAllocator().alloc(total, TEXT_HEADER) else {
+        status_out[0] = TAG_EXHAUSTED
+        return 0 as UnsafePointer<Int8>
+    }
+    let word = base as UInt
+    UnsafeMemory<UInt, Normal>(word).write(total as UInt)
+    var i = 0
+    while i < bytes.len() {
+        UnsafeMemory<UInt8, Normal>(word + (TEXT_HEADER as UInt) + (i as UInt)).write(bytes[i])
+        i = i + 1
+    }
+    UnsafeMemory<UInt8, Normal>(word + (TEXT_HEADER as UInt) + (bytes.len() as UInt)).write(0)
+    return (word + (TEXT_HEADER as UInt)) as UnsafePointer<Int8>
+}
+
+/// Gives back a string `__saw_rt_env_get` or `__saw_rt_executable_path` made.
+@export("__saw_rt_release_text")
+func rt_release_text(text: UnsafePointer<Int8>) unsafe {
+    let word = text as UInt
+    if word == 0 {
+        return
+    }
+    let base = word - (TEXT_HEADER as UInt)
+    let total = UnsafeMemory<UInt, Normal>(base).read() as Int
+    GlobalAllocator().dealloc(base as UnsafePointer<Int8>, total, TEXT_HEADER)
+}
+
+/// Sets `name`: 0, or the negated tag.
+@export("__saw_rt_env_set")
+func rt_env_set(name: UnsafeConstPointer<Int8>, value: UnsafeConstPointer<Int8>, overwrite: Int) unsafe -> Int {
+    let kept = KEPT_AT as UnsafePointer<Kept>
+    let name_at = name as UInt
+    let value_at = value as UInt
+    borrow let key = (name_at as UnsafePointer<UInt8>)[0..c_len(name_at)] {
+        borrow let text = (value_at as UnsafePointer<UInt8>)[0..c_len(value_at)] {
+            let set = borrow var table = kept[0].env.lock() { table.set(&key, &text, overwrite != 0) }
+            match set {
+                case Ok(_) -> return 0,
+                case Err(e) -> return if e == EnvError.NoMemory { 0 - TAG_EXHAUSTED } else { 0 - TAG_INVALID },
+            }
+        }
+    }
+}
+
+/// Removes `name`: 0, or the negated tag.
+@export("__saw_rt_env_unset")
+func rt_env_unset(name: UnsafeConstPointer<Int8>) unsafe -> Int {
+    let kept = KEPT_AT as UnsafePointer<Kept>
+    let at = name as UInt
+    borrow let key = (at as UnsafePointer<UInt8>)[0..c_len(at)] {
+        let removed = borrow var table = kept[0].env.lock() { table.unset(&key) }
+        match removed {
+            case Ok(_) -> return 0,
+            case Err(_) -> return 0 - TAG_INVALID,
+        }
+    }
+}
+
+/// The processors the process may use: one, since `procd` gives no process a
+/// second core.
+@export("__saw_rt_core_count")
+func rt_core_count() -> Int {
+    1
+}
+
+/// The executable's path: there is none to report, so `NotFound`, which is what
+/// the ABI says of a system with no such path.
+@export("__saw_rt_executable_path")
+func rt_executable_path(status_out: UnsafePointer<Int>) unsafe -> UnsafePointer<Int8> {
+    status_out[0] = TAG_NOT_FOUND
+    0 as UnsafePointer<Int8>
+}

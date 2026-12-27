@@ -53,6 +53,12 @@ SAWLANG = ("std", "libs", "runtime", "blade", "bin")
 # build: its own tests.
 BUILDER = "tools/sosimage"
 BUILDER_OWN = ("tests", "mutants.toml")
+# What a package built as an ordinary Saw program (`std = true`) is made over
+# beside itself: the runtime package, and the board's script and the C of the
+# floor, which its image file names.
+STD_RUNTIME = "rt/stdport"
+STD_FLOOR = ("hal/arm64/user/user.ld", "hal/arm64/user/syscall.c",
+             "rt/common_c/support.c")
 # The pin of the files the radio links.
 PIN = "espressif.pin"
 PINNED = ".espressif"
@@ -163,6 +169,11 @@ def description_names(path, root):
 
     def walk(value):
         if isinstance(value, dict):
+            if value.get("std") is True and "package" in value:
+                # An archive's std program is built over the runtime and the
+                # board's user files, which no manifest of the program names.
+                packages.append(STD_RUNTIME)
+                others.extend(STD_FLOOR)
             for v in value.values():
                 walk(v)
         elif isinstance(value, list):

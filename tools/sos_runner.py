@@ -6646,8 +6646,21 @@ made = read(os.path.join(base, "unnamed"))
 if args[0] == "build":
     out = args[args.index("--out-dir") + 1]
     os.makedirs(out, exist_ok=True)
-    made += read(args[args.index("--linker-script") + 1])
+    units = []
     todo = [os.getcwd()]
+    if "--image" in args:
+        image = args[args.index("--image") + 1]
+        found = tomllib.loads(read(image))["sos"]
+        here = os.path.dirname(image)
+        made += read(os.path.join(here, found["linker-script"]))
+        todo.append(os.path.normpath(os.path.join(here, found["runtime"])))
+        units = [os.path.normpath(os.path.join(here, u))
+                 for u in found["native"].split()]
+        made += found["target"]
+        for unit in units:
+            made += read(unit)
+    else:
+        made += read(args[args.index("--linker-script") + 1])
     while todo:
         package = todo.pop(0)
         manifest = tomllib.loads(read(os.path.join(package, "Saw.toml")))
@@ -6676,7 +6689,7 @@ if args[0] == "build":
                     + os.path.relpath(header) + "\\n")
     elif mode != "hidden":
         with open(os.path.join(out, "p.o.d"), "w") as f:
-            f.write("p.o: \\\\\\n  " + header + "\\n")
+            f.write("p.o: \\\\\\n  " + " ".join([header] + units) + "\\n")
     path = os.path.join(out, "p.sosimg")
 else:
     path = args[args.index("-o") + 1]
@@ -6739,6 +6752,13 @@ def _check_build_store(part=None, broken=None, meet=0.5):
     which refuses one that hid the edit; and a copy that does not say what was
     changed is refused.
 
+    `std`: a program built over the standard library's runtime, by the file
+    Blade is given instead of a script, is known by the file's parts but its
+    paths, its script, the unit that names it, its runtime's package and the C
+    of the floor, and its triple is the file's, so that the check of what it
+    read looks at its own; in a mutant's tree an edit in the runtime, the
+    floor or the program is built there and any other leaves the tree's build.
+
     `stored`: the same for objects Blade took from its own store, which have a
     list of their inputs and no depfile; and C with neither, or with a list of
     another form, is refused.
@@ -6793,6 +6813,12 @@ def _check_build_store(part=None, broken=None, meet=0.5):
         package("middle", "middle.h", "leaf")
         package("leaf", "leaf.h")
         package("two", "two.h")
+        # A std program is an ordinary package, built over the runtime `rtm`
+        # and the C of the floor, which the file Blade is given names.
+        package("prog", "prog.h")
+        package("rtm", "rtm.h")
+        write("floor/syscall.c", "the floor's syscall")
+        write("floor/support.c", "the floor's support")
         package("clib", "clib.h", native='[native.t]\narchive = true\n'
                                          'c-sources = [\n    "c.c",\n]\n')
         write("pkg/clib/c.c", "the C")
@@ -6842,6 +6868,29 @@ def _check_build_store(part=None, broken=None, meet=0.5):
                     flag, "--runtime-provider", "--module-path",
                     f"{name}={os.path.join(scratch, module)}"], \
                 REPO_ROOT, env, path
+
+        def std(out, tree="", unit="prog", script="script a", target="t",
+                **env):
+            """A std program built as the image builder has Blade build it: in
+            the output directory `out` below `tree`'s `out`, with the file
+            Blade is given, its script and the unit that names the program
+            beside it, and every path in the file a path from it."""
+            where = os.path.join(tree, "out", out)
+            write(os.path.join(where, "prog.ld"), script)
+            write(os.path.join(where, "prog.name.c"), unit)
+            file = write(os.path.join(where, "prog.image.toml"),
+                         '[sos]\nemit = "sosimg"\n'
+                         f'target = "{target}"\n'
+                         'linker-script = "prog.ld"\n'
+                         'native = "prog.name.c ../../floor/syscall.c '
+                         '../../floor/support.c"\n'
+                         'runtime = "../../pkg/rtm"\n')
+            # Blade's own output is a directory of its own beside the file.
+            path = os.path.join(scratch, where, "o")
+            return [*tool, "blade", stub, "build", "--image", file,
+                    "--out-dir", path], \
+                os.path.join(scratch, tree, "pkg", "prog"), env, \
+                os.path.join(path, "p.sosimg")
 
         def ask(store, command):
             """The status, what was said and what was made of one build."""
@@ -6976,7 +7025,7 @@ def _check_build_store(part=None, broken=None, meet=0.5):
         def mutant(name, edits):
             """A changed copy of the tree: `edits` is `{file: text}`."""
             at = os.path.join(".build", "pkg-mutants", name)
-            for folder in ("pkg", "shared"):
+            for folder in ("pkg", "shared", "floor"):
                 shutil.copytree(os.path.join(scratch, folder),
                                 os.path.join(scratch, at, "tree", folder))
             for file, text in edits.items():
@@ -7108,6 +7157,97 @@ def _check_build_store(part=None, broken=None, meet=0.5):
                          f"asked for in the order {order}, {name} given the "
                          "tree's `one`, which its edit reaches, was accepted")
 
+        def check_std():
+            # A std program's build is known by what it is made of and by
+            # nothing of where it was made: the file Blade is given, its
+            # script, the unit that names the program, the runtime and the C
+            # of the floor, and its triple is the file's.
+            store = reset()
+            first = ask(store, std("a"))
+            need(first[0] == 0 and first[2],
+                 f"a std build was not made: {first}")
+            # The first build taken from the store is held to one made apart.
+            ask(store, std("held"))
+            before = runs()
+            need(ask(store, std("b"))[2:] == first[2:] and runs() == before,
+                 "a std build asked for again, with its output elsewhere, "
+                 "was built again")
+            with open(os.path.join(store, buildstore.READ_LOG)) as f:
+                said = [json.loads(line) for line in f]
+            need(said and said[-1][2] == "t",
+                 "a std build's reads do not say its triple, so the check of "
+                 f"them looks at none: {said}")
+            for what, change in (("the unit that names it", {"unit": "other"}),
+                                 ("its script's bytes", {"script": "script b"}),
+                                 ("its triple", {"target": "u"})):
+                before = runs()
+                status, said_now, made = ask(store, std("changed", **change))
+                need(status == 0 and made and made != first[2]
+                     and runs() > before,
+                     f"a std build with {what} changed was answered with the "
+                     f"first build: {status} {said_now}")
+            # What the build is made over, changed in place.
+            for what, rel, text in (
+                    ("the runtime's source", "pkg/rtm/src/lib.saw",
+                     "rtm edited rtm.h"),
+                    ("the C of the floor", "floor/support.c",
+                     "edited floor C")):
+                path = os.path.join(scratch, rel)
+                with open(path) as f:
+                    kept = f.read()
+                write(rel, text)
+                try:
+                    status, said_now, made = ask(store, std("edited"))
+                finally:
+                    write(rel, kept)
+                need(status == 0 and made and text in made
+                     and made != first[2],
+                     f"a std build with {what} changed was answered with "
+                     f"the first build: {status} {said_now}")
+            # A mutant's tree: the edits that reach what the build is made of
+            # are built there, and any other leaves the tree's own, whatever
+            # the output directories are called.
+            trees = {name: mutant(f"std-{name}", edits) for name, edits in (
+                ("runtime", {"pkg/rtm/src/lib.saw": "rtm edit rtm.h"}),
+                ("floor", {"floor/syscall.c": "edit-floor"}),
+                ("program", {"shared/prog.h": "edit-prog"}),
+                ("elsewhere", {"shared/two.h": "edit-else"}))}
+            own = ask(store, std("own"))[2]
+            for name, edited in (("runtime", "rtm edit"),
+                                 ("floor", "edit-floor"),
+                                 ("program", "edit-prog"),
+                                 ("elsewhere", None)):
+                status, said_now, made = ask(store, std(f"m-{name}",
+                                                        tree=trees[name]))
+                need(status == 0 and made
+                     and (edited in made if edited else made == own)
+                     and (edited is None or edited not in own),
+                     f"a std build in the mutant whose edit is in the {name} "
+                     f"was {made!r}, where the tree's is {own!r}: {status} "
+                     f"{said_now}")
+            # A mutant asked first has the tree's build made for it, with the
+            # key the tree's own has.
+            store = reset()
+            status, said_now, theirs = ask(store, std("m-first",
+                                                      tree=trees["elsewhere"]))
+            need(status == 0 and theirs == own,
+                 "a std build in a mutant that does not reach it, asked "
+                 "before the tree's, was refused or was not the tree's: "
+                 f"{status} {said_now}")
+            need(ask(store, std("after"))[2] == own,
+                 "the tree's std build, after a mutant's, was not the same")
+            store = reset()
+            ask(store, std("own"))
+            # What the mutant does not reach is not built again.
+            ask(store, std("once", tree=trees["elsewhere"]))
+            before = runs()
+            need(ask(store, std("again", tree=trees["elsewhere"]))[2] == own
+                 and runs() == before,
+                 "a std build in a mutant that does not reach it was built "
+                 "again")
+
+        if part in (None, "std"):
+            check_std()
         if part in (None, "mutants"):
             check_mutants()
         if part in (None, "stored"):
@@ -7165,6 +7305,29 @@ BUILD_STORE_BROKEN = {
     "C with no inputs kept":
         ("stored", 'raise StoreError(f"nothing says what {path} was made '
                    'of")', "pass", "inputs are untold"),
+    "a std build's reads without its triple":
+        ("std", "        return build.target\n", '        return ""\n',
+         "do not say its triple"),
+    "a std build's runtime not in its key":
+        ("std", "for where, _manifest in self.made_of()[1:]:",
+         "for where, _manifest in []:", "with the runtime's source changed"),
+    "a std build's floor not reached by an edit":
+        ("std", '"files": [os.path.relpath(f, build.tree) for f in '
+                'build.floor\n                         if os.path.dirname(f)'
+                ' != build.made_in]}', '"files": []}',
+         "in the mutant whose edit is in the floor"),
+    "a std build's name unit by its place":
+        ("std", "        if os.path.dirname(path) == self.made_in:\n"
+                "            return os.path.basename(path)\n",
+         "", "with its output elsewhere"),
+    "a std build's name unit not copied":
+        ("std", "        if os.path.dirname(path) != self.made_in:\n"
+                "            return self.at_home(path)\n",
+         "        if True:\n            return self.at_home(path)\n",
+         "asked before the tree's"),
+    "a std build's file's bytes not in its key":
+        ("std", 'modules.append(["image file", self.said])',
+         'pass', "its triple changed"),
     "a list of another form read":
         ("stored", 'if head != "inputs":', "if False:",
          "inputs are strange"),
@@ -11075,6 +11238,7 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
         name = case["name"]
         carch = arch_of(case)
         refusal = case.get("expect_build_error")
+        sizes = []
         try:
             skipped = _skipped(case, carch)
             if skipped is not None:
@@ -11090,8 +11254,14 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
                 # changed copy of the core.
                 use = (_mutant_profile(carch, profile, case)
                        if _kernel_mutate(case) else profile)
-                elf, _printed = _build_image_file(packager, use, carch,
-                                                  case, _blade_env(clang))
+                elf, printed = _build_image_file(packager, use, carch, case,
+                                                 _blade_env(clang))
+                # The size of each program built over the standard library's
+                # runtime, which the builder says as it builds it: a detail of
+                # the row, and of no mutant's.
+                if not case.get("expect_red"):
+                    sizes = [f"    {line}" for line in printed.splitlines()
+                             if line.startswith("std ")]
             elif builder is None:
                 elf = _build_elf(case, carch, shared_objs, lld, clang)
             else:
@@ -11103,9 +11273,9 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
                 if carch.get("kernel_fp_free"):
                     _check_kernel_fp_free(elf, clang)
             _built(case, elf)
-            frames = []
+            frames = list(sizes)
             if case.get("startup_frame"):
-                frames = [f"    {line}" for line in _startup_frame_lines(
+                frames += [f"    {line}" for line in _startup_frame_lines(
                     case, carch, dirs["build"], clang)]
         except ToolError as e:
             # A case that asserts the build's refusal passes on it, and only

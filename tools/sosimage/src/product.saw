@@ -87,8 +87,8 @@ import sosimage.flash.{load_segments}
 import sosimage.layout.{Ask, Placement, SlotAsk, Stagger, check_slot_pages, check_window,
                         child_slots, choose_range, first_placement, measured_root, place,
                         ram_span, region_align, root_trial, stagger_offset}
-import sosimage.archive.{ArchiveKind, archive_nodes, archive_packages, newc}
-import sosimage.package.{Extras, ModulePath, Optimize, build_process, check_header_bands, stock_root_extras, write_input,
+import sosimage.archive.{ArchiveKind, archive_nodes, archive_packages, newc, std_of}
+import sosimage.package.{Extras, ModulePath, Optimize, StdBuild, build_process, std_arena, check_header_bands, stock_root_extras, write_input,
                          write_mount_input, write_wifi_input}
 import sosimage.plan.{ImagePlan, PlanSlabs, check_plan, plan_image, quota_of}
 import sosimage.declaration.{Declaration}
@@ -151,6 +151,16 @@ public func package_dir(package: String, sawos: String, product: String) -> Stri
     "{product}/{package}"
 }
 
+/// The file that declares the process `process`: its package's `process.toml`,
+/// or for a std program, which has none of its own, the runtime's
+/// (`rt/stdport/process.toml`), the one declaration every such program has.
+public func declaration_file(process: &ProcessEntry, sawos: String, product: String) -> String {
+    if process.std {
+        return "{sawos}/rt/stdport/process.toml"
+    }
+    "{package_dir(process.package, sawos, product)}/process.toml"
+}
+
 /// The declarations of a stock-root image's processes, in its order: each
 /// package's `process.toml`, read with the `Saw.toml` beside it
 /// (`Declaration.load`), each package from the product's root `product`.
@@ -161,7 +171,10 @@ public func image_declarations(image: &ImageFile, sawos: String,
     while i < image.processes.len() {
         let process = image.processes.get(i)!
         i = i + 1
-        let file = "{package_dir(process.package, sawos, product)}/process.toml"
+        let file = declaration_file(&process, sawos, product)
+        if not File.exists(Path(s: file)) {
+            return BuildError(message: "the process {process.name} has no declaration, {file}: a package that is an ordinary Saw program, with no `[sos]` table, says `std = true` in its `[[process]]`, which gives it the runtime's")
+        }
         try! decls.push(try Declaration.load(file))
     }
     return move decls
@@ -181,7 +194,7 @@ public func refuse_console_right(image: &ImageFile, sawos: String,
     while i < image.processes.len() {
         let p = image.processes.get(i)!
         i = i + 1
-        let file = "{package_dir(p.package, sawos, product)}/process.toml"
+        let file = declaration_file(&p, sawos, product)
         if not File.exists(Path(s: file)) {
             continue
         }
@@ -207,7 +220,7 @@ public func refuse_spawner_right(image: &ImageFile, sawos: String,
     while i < image.processes.len() {
         let p = image.processes.get(i)!
         i = i + 1
-        let file = "{package_dir(p.package, sawos, product)}/process.toml"
+        let file = declaration_file(&p, sawos, product)
         if not File.exists(Path(s: file)) {
             continue
         }
@@ -230,7 +243,7 @@ public func refuse_foreign_board(image: &ImageFile, board: String, sawos: String
     while i < image.processes.len() {
         let p = image.processes.get(i)!
         i = i + 1
-        let file = "{package_dir(p.package, sawos, product)}/process.toml"
+        let file = declaration_file(&p, sawos, product)
         if not File.exists(Path(s: file)) {
             continue
         }
@@ -417,9 +430,14 @@ public func build_image(profile: &Profile, sawos: String, product: String, path:
         while i < count {
             let process = image.processes.get(i)!
             borrow let d = decls[i] {
-                try! extras.push(try process_extras(&d, &bound, &board, process.name,
-                                                    process_arena(&d, &process, &image), sawos,
-                                                    product, out))
+                var made = try process_extras(&d, &bound, &board, process.name,
+                                              process_arena(&d, &process, &image), sawos,
+                                              product, out)
+                if process.std {
+                    made.std = StdBuild(stack: process.stack, sawos: sawos,
+                                    arena: process_arena(&d, &process, &image))
+                }
+                try! extras.push(move made)
             }
             var bytes: UInt64 = 0
             var h = 0
@@ -632,6 +650,10 @@ func build_archive(profile: &Profile, board: &Board, image: &ImageFile, sawos: S
                                             None, Stagger.none(), name, file, image.archive_at)
         var extras = Extras.none()
         extras.arena = image.arena
+        let (std, stack_len) = std_of(&image.archive, package)
+        if std {
+            extras.std = StdBuild(stack: stack_len, sawos: sawos, arena: std_arena())
+        }
         let built = try build_process(&profile, name, package_dir(package, sawos, product), out,
                                       &placement, &extras)
         try! images.push(try read_file(built.image))
@@ -876,7 +898,7 @@ public func process_extras(d: &Declaration, bound: &Bindings, board: &Board, pro
         try! modules.push(try write_input(out, process, value.input, from))
     }
     return Extras(arena: arena, modules: move modules, uncached: uncached,
-                  optimize: if d.oz { Optimize.Size } else { Optimize.Plain })
+                  optimize: if d.oz { Optimize.Size } else { Optimize.Plain }, std: None)
 }
 
 /// Where an input's value `path` is, by where it came from: an image's from

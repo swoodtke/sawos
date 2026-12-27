@@ -339,6 +339,28 @@ and marks it pending, and the handler runs on the program's thread as its next
 call ends, or cuts short a call that is waiting. `SIGKILL` is `procd` killing
 the process.
 
+## How a Saw program reaches them
+
+A program written in Saw against its standard library is built for sawos as it
+is, with no `[sos]` table and no word of this system in it: an image names its
+package with `std = true` (`docs/formats.md`), and the builder compiles it over
+a runtime, `rt/stdport`, in which std's calls to its host are calls to these
+servers. It has no musl and none of the POSIX backend. arm64 alone has it.
+
+**It starts from the same spawn record** as a POSIX program, or from root with
+one argument and no environment. The start makes the main stack from the
+process's pool, 1 MiB unless the image says otherwise, with a guard below it: a
+program that runs over its stack ends by `SIGSEGV`, and `procd` says on the
+console that it did. The heap grows in the same pool, by chunks, beside the
+other processes'.
+
+**What it says goes to its descriptors.** `print` writes to descriptor 1, and a
+write to a pipe nobody reads ends the program as `SIGPIPE` would. A panic's text
+goes to descriptor 2 in a bounded time, and the process ends by `SIGABRT`; when
+there is no descriptor 2, or it takes nothing, the text is in the kernel's line
+on the console. The program has no signal handlers yet, so it tells `procd` at
+its start which signals end it, `^C`'s among them.
+
 ## Where it runs
 
 The POSIX userspace is for boards whose hardware translates addresses, since a

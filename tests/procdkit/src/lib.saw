@@ -16,6 +16,10 @@ import sosmain
 
 static_assert(nsproto.BODY_BYTES == PIPE_BODY_BYTES, "the wire's body is the kernel's")
 
+/// The signals the spawns that follow leave ignored, as the set `SpawnBegin`
+/// takes (signal n is bit n - 1).
+public static IGNORED: Atomic<Int> = Atomic(0)
+
 /// What a call that no server answered reads as.
 public static NO_ANSWER: Int = 255
 
@@ -244,7 +248,7 @@ public func send_block(proc: &PipeInlet, handles: &var PipeHandles, flags: UInt3
         lend_piece(&var areas, taken, piece)
         var errno = 0
         if taken == 0 {
-            let req = ProcRequest.SpawnBegin(flags, 0, 0, 0, 0o022, 0, 0, length, arg_bytes, fd_count)
+            let req = ProcRequest.SpawnBegin(flags, 0, 0, UInt64.from(truncating: IGNORED.load()), 0o022, 0, 0, length, arg_bytes, fd_count)
             let r = call(&proc, &req, &var handles, &areas)
             errno = answered(&r, ProcOp.SpawnBegin).0
         } else {
@@ -297,6 +301,47 @@ func stall_begin(ns: &PipeInlet, proc: &PipeInlet, argv: &Vector<String>,
     if not image_handles(&ns, argv.get(0) ?? "", &var handles) { return NO_ANSWER }
     let block = try build_fds(&argv, count) catch { return NO_ANSWER }
     send_block(&proc, &var handles, 0, block.len(), block.arg_bytes(), block.fds_written(), 0)
+}
+
+/// `stall`, with the strings of `env` as the program's environment.
+public func stall_env(ns: &PipeInlet, proc: &PipeInlet, argv: &Vector<String>, env: &Vector<String>,
+                      source: &PipeInlet?, count: Int) unsafe -> Int {
+    let begun = stall_begin_env(&ns, &proc, &argv, &env, count)
+    if begun != 0 { return begun }
+    stall_fds(&proc, &source, count)
+}
+
+@inline(never)
+func stall_begin_env(ns: &PipeInlet, proc: &PipeInlet, argv: &Vector<String>,
+                     env: &Vector<String>, count: Int) unsafe -> Int {
+    var handles = PipeHandles.none()
+    if not image_handles(&ns, argv.get(0) ?? "", &var handles) { return NO_ANSWER }
+    let block = try build_fds_env(&argv, &env, count) catch { return NO_ANSWER }
+    send_block(&proc, &var handles, 0, block.len(), block.arg_bytes(), block.fds_written(), 0)
+}
+
+/// `build_fds`, with the strings of `env` after the arguments.
+func build_fds_env(argv: &Vector<String>, env: &Vector<String>,
+                   count: Int) unsafe -> Result<BlockBuilder, SosStatus> {
+    var block = try BlockBuilder("/") catch { return SosStatus.NoResource }
+    var i = 0
+    while i < argv.len() {
+        try block.arg(argv.get(i) ?? "") catch { return SosStatus.NoResource }
+        i = i + 1
+    }
+    i = 0
+    while i < env.len() {
+        try block.env(env.get(i) ?? "") catch { return SosStatus.NoResource }
+        i = i + 1
+    }
+    i = 0
+    while i < count {
+        try block.fd(i, FdKind.CharDevice, "") catch { return SosStatus.NoResource }
+        i = i + 1
+    }
+    let len = block.len()
+    try block.write_into(&var BLOCK[0..len]) catch { return SosStatus.NoResource }
+    return move block
 }
 
 /// The `SpawnFds` messages of the `count` fds, each a sibling of `source`.
@@ -727,6 +772,79 @@ public func answered_yet(claim: &PipeReply) -> Bool {
     let ready = try claim.ready() catch { return false }
     ready
 }
+
+/// Answers every request to the sink with `EPIPE`, as a pipe nobody reads
+/// does, until the program's last handle to it is gone.
+public func serve_broken(waiter: &Waiter) {
+    while {
+        let wake = try waiter.wait() catch { return }
+        if kind_gone(&wake) { return }
+        let w = move wake
+        let (_, what) = (move w).open()
+        match what {
+            case Message(m, r) -> {
+                let _ = move m
+                reply_status(move r, &Reply.status(NsErr.EPIPE))
+            },
+            case _ -> {},
+        }
+    }
+}
+
+/// Serves a sink whose description does not wait and is full at first: the
+/// first write is refused with `EAGAIN`, and the next request must be a
+/// `Poll`, which is answered ready, and every write after it is taken and said
+/// on `up` as a line. A write asked again before the poll is refused again
+/// (and the third is let through, so a program that asks over and over ends).
+/// Answers how many writes were refused, how many polls were answered, and how
+/// many writes came before the poll.
+public func serve_again(waiter: &Waiter, up: &PipeInlet?) -> (Int, Int, Int) {
+    var refused = 0
+    var polled = 0
+    var early = 0
+    var state = 0
+    while {
+        let wake = try waiter.wait() catch { return (refused, polled, early) }
+        if kind_gone(&wake) { return (refused, polled, early) }
+        let w = move wake
+        let (_, what) = (move w).open()
+        match what {
+            case Message(m, r) -> {
+                let frame = Frame(len: m.len, bytes: m.bytes)
+                let req = try Request.decode(&frame) catch {
+                    reply_status(move r, &Reply.status(NsErr.EINVAL))
+                    continue
+                }
+                let op = req.op
+                if state == 0 && op == nsproto.NsOp.Write {
+                    reply_status(move r, &Reply.status(NsErr.EAGAIN))
+                    refused = refused + 1
+                    state = 1
+                } else if state == 1 && op == nsproto.NsOp.Poll {
+                    reply_status(move r, &Reply.count(POLLOUT))
+                    polled = polled + 1
+                    state = 2
+                } else if state == 1 && op == nsproto.NsOp.Write {
+                    reply_status(move r, &Reply.status(NsErr.EAGAIN))
+                    early = early + 1
+                    if early >= 3 { state = 2 }
+                } else {
+                    let line = sink_bytes(move m, move r)
+                    relay(&up, &line)
+                }
+            },
+            case _ -> {},
+        }
+    }
+}
+
+/// A line said on `up`.
+func relay(up: &PipeInlet?, line: &Vector<UInt8>) {
+    say_bytes(&up, &line)
+}
+
+/// The event of a `Poll` for room to write.
+static POLLOUT: UInt64 = 4
 
 /// `serve_with`, saying each line on `up`.
 public func serve_up(waiter: &Waiter, until: String, up: &PipeInlet?) -> Bool {

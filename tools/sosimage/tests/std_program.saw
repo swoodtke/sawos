@@ -1,0 +1,200 @@
+// A package built as an ordinary Saw program over the standard library's
+// runtime: the archive entry's `std` and `stack`, each refusal, the script
+// that carries the stack's length, the file `blade build --image` is given
+// and the package that may not have an `[sos]` table.
+
+import sosimage.archive.{ArchiveEntry, DEFAULT_STACK, read_archive, std_of}
+import sosimage.build.{ensure_directory}
+import sosimage.failure.{BuildError}
+import sosimage.layout.{Placement, Stagger, std_script}
+import sosimage.board.{Span}
+import sosimage.package.{Extras, StdBuild, build_process, refuse_sos_table, relative_path,
+                         std_image_file}
+import sosimage.profile.{Profile}
+import sosimage.rules.{parse_description}
+import sosimage.tool.{write_lines}
+
+func read(files: String) -> Result<Vector<ArchiveEntry>, BuildError> {
+    let doc = try parse_description("format = 1\n[archive]\nfiles = [{files}]\n", "a.toml")
+    borrow let root = doc.root() {
+        if let t = root.table("archive") {
+            return read_archive(&t, "a.toml")
+        }
+    }
+    return BuildError(message: "the test's archive vanished")
+}
+
+func refusal(files: String) -> String {
+    match read(files) {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+}
+
+func expect_refusal(files: String, needle: String) {
+    let got = refusal(files)
+    if not got.contains(needle) {
+        print("expected: {needle}")
+        print("got:      {got}")
+    }
+    assert(got.contains(needle), "the refusal holds [{needle}]")
+}
+
+func expect(got: String, want: String) {
+    if not got.equals(want) {
+        print("expected: {want}")
+        print("got:      {got}")
+    }
+    assert(got.equals(want), "the text")
+}
+
+func main() {
+    entries_say_std()
+    refusals()
+    paths()
+    script_and_file()
+    sos_table()
+    stack_edges()
+    built_as_std()
+}
+
+func entries_say_std() {
+    let got = try! read("\{ path = \"/bin/a\", package = \"sawos:p/a\", std = true \}, \{ path = \"/bin/b\", package = \"sawos:p/b\", std = true, stack = 0x40000 \}, \{ path = \"/bin/c\", package = \"sawos:p/c\" \}, \{ path = \"/bin/d\", link = \"/bin/a\" \}")
+    let (a_std, a_stack) = std_of(&got, "sawos:p/a")
+    assert(a_std && a_stack == DEFAULT_STACK, "std without a stack has the default")
+    assert(DEFAULT_STACK == 0x100000, "the default is 1 MiB")
+    let (b_std, b_stack) = std_of(&got, "sawos:p/b")
+    assert(b_std && b_stack == 0x40000, "the stack the entry states")
+    let (c_std, c_stack) = std_of(&got, "sawos:p/c")
+    assert(not c_std && c_stack == 0, "a package that is not std has no stack")
+    let (n_std, _) = std_of(&got, "sawos:p/none")
+    assert(not n_std, "a package that is no entry")
+}
+
+func refusals() {
+    expect_refusal("\{ path = \"/bin/a\", package = \"sawos:p/a\", stack = 0x40000 \}",
+                   "`stack` of `/bin/a` is stated, and the entry does not say `std = true`")
+    expect_refusal("\{ path = \"/etc/a\", file = \"sawos:p/a\", std = true \}",
+                   "`std` of `/etc/a` is on an entry that is not a package")
+    expect_refusal("\{ path = \"/bin/a\", package = \"sawos:p/a\", std = true, stack = 0 \}",
+                   "`stack` of `/bin/a` is 0x0")
+    expect_refusal("\{ path = \"/bin/a\", package = \"sawos:p/a\", std = true, stack = 0x40001 \}",
+                   "a whole number of 4096-byte pages")
+    expect_refusal("\{ path = \"/bin/a\", package = \"sawos:p/a\", std = true, stack = 0x20000000 \}",
+                   "at most 0x10000000 bytes")
+    expect_refusal("\{ path = \"/bin/a\", package = \"sawos:p/a\", std = true \}, \{ path = \"/bin/b\", package = \"sawos:p/a\" \}",
+                   "is given at `/bin/b` and at `/bin/a`")
+    expect_refusal("\{ path = \"/bin/a\", package = \"sawos:p/a\", std = true, stack = 0x40000 \}, \{ path = \"/bin/b\", package = \"sawos:p/a\", std = true \}",
+                   "with another `std` or `stack`")
+}
+
+func paths() {
+    expect(relative_path("/t/out", "/t/rt/stdport"), "../rt/stdport")
+    expect(relative_path("/t/out", "/t/out/a.ld"), "a.ld")
+    expect(relative_path("/t/a/b/c", "/t/x"), "../../../x")
+    expect(relative_path("/t", "/t"), ".")
+    expect(relative_path("/t/out", "/u/rt"), "../../u/rt")
+}
+
+func script_and_file() {
+    let placed = Placement(region: Span(base: 0x4000_0000, len: 0x40_0000), stack: 0x5000, slot: None,
+                           stagger: Stagger.none())
+    let lines = try! std_script("box", &placed, None, 0x10000, "/s/hal/arm64/user/user.ld", 0x40000)
+    var found = -1
+    var include = -1
+    var i = 0
+    while i < lines.len() {
+        if lines[i].equals("STD_STACK_LEN = 0x40000;") {
+            found = i
+        }
+        if lines[i].starts_with("INCLUDE ") {
+            include = i
+        }
+        i = i + 1
+    }
+    assert(found >= 0, "the script carries the stack's length")
+    assert(include == lines.len() - 1 && found < include, "the length comes before the board's script")
+    assert(lines[0].contains("Generated by sosimage"), "the script's first line")
+    var has_arena = false
+    var w = 0
+    while w < lines.len() {
+        if lines[w].equals("ARENA_SIZE = 0x10000;") {
+            has_arena = true
+        }
+        w = w + 1
+    }
+    assert(has_arena, "the arena the program is linked with is the one given")
+
+    let file = std_image_file("aarch64-unknown-none-elf", "/t/out/box.ld", "/t/out", "/t", "/t/out/box.name.c")
+    let joined = file.join("\n")
+    assert(joined.contains("linker-script = \"box.ld\""), "the script is beside the file")
+    assert(joined.contains("runtime = \"../rt/stdport\""), "the runtime is a path from the file")
+    assert(joined.contains("native = \"box.name.c ../hal/arm64/user/syscall.c ../rt/common_c/support.c\""), "the C of the floor")
+    assert(joined.contains("target = \"aarch64-unknown-none-elf\""), "the triple")
+    assert(not joined.contains("/t/"), "nothing in the file names where it was written")
+}
+
+func sos_table() {
+    let dir = "../../.build/sosimage-tests/std-package"
+    try! ensure_directory(dir)
+    let plain: Vector<String> = ["[package]", "name = \"tool\"", "version = \"0.1.0\""]
+    try! write_lines("{dir}/Saw.toml", &plain)
+    try! refuse_sos_table(dir, "tool")
+    let own: Vector<String> = ["[package]", "name = \"tool\"", "version = \"0.1.0\"", "[sos]", "emit = \"sosimg\""]
+    try! write_lines("{dir}/Saw.toml", &own)
+    let got = match refuse_sos_table(dir, "tool") {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+    assert(got.contains("the process tool says `std = true`, and"), "an [sos] table is refused: {got}")
+    assert(got.contains("an [sos] table: remove the table"), "and the fix is said: {got}")
+}
+
+// The most a stack may be, and one page more; `std = false` is no std.
+func stack_edges() {
+    let most = try! read("\{ path = \"/bin/a\", package = \"sawos:p/a\", std = true, stack = 0x10000000 \}")
+    let (_, taken) = std_of(&most, "sawos:p/a")
+    assert(taken == 0x1000_0000, "a stack of exactly the most is taken")
+    expect_refusal("\{ path = \"/bin/a\", package = \"sawos:p/a\", std = true, stack = 0x10001000 \}",
+                   "at most 0x10000000 bytes")
+    let least = try! read("\{ path = \"/bin/a\", package = \"sawos:p/a\", std = true, stack = 0x1000 \}")
+    let (_, one) = std_of(&least, "sawos:p/a")
+    assert(one == 0x1000, "a stack of one page is taken")
+    let off = try! read("\{ path = \"/bin/a\", package = \"sawos:p/a\", std = false \}")
+    let (off_std, off_stack) = std_of(&off, "sawos:p/a")
+    assert(not off_std && off_stack == 0, "`std = false` is no std program")
+}
+
+func profile_of(triple: String) -> Profile {
+    try! Profile.parse("\{\"version\": 1, \"triple\": \"{triple}\", \"word_bytes\": 8, \"sawc\": [\"/bin/sawc\"], \"clang\": \"/bin/clang\", \"lld\": \"/bin/ld.lld\", \"cc_args\": [], \"module_paths\": [], \"linker_script\": \"/virt.ld\", \"blade\": \"/usr/bin/false\"\}", "p.json")
+}
+
+// A std program is refused where the build makes it: on a triple that is not
+// arm64's, and with an `[sos]` table, each before Blade is run (the Blade here
+// is `false`, and a build that reached it would say it failed).
+func built_as_std() {
+    let dir = "../../.build/sosimage-tests/std-built"
+    try! ensure_directory(dir)
+    let own: Vector<String> = ["[package]", "name = \"tool\"", "version = \"0.1.0\"", "[sos]", "emit = \"sosimg\""]
+    try! write_lines("{dir}/Saw.toml", &own)
+    let placement = Placement(region: Span(base: 0x4000_0000, len: 0x40_0000), stack: 0x5000, slot: None,
+                              stagger: Stagger.none())
+    var extras = Extras.none()
+    extras.std = StdBuild(stack: 0x10_0000, sawos: "../..", arena: 0x10000)
+    let table = match build_process(&profile_of("aarch64-unknown-none-elf"), "tool", dir, "{dir}/out",
+                                    &placement, &extras) {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+    assert(table.contains("says `std = true`, and") && table.contains("has an [sos] table"),
+           "an [sos] table is refused where the build is made: {table}")
+    let plain: Vector<String> = ["[package]", "name = \"tool\"", "version = \"0.1.0\""]
+    try! write_lines("{dir}/Saw.toml", &plain)
+    let other = match build_process(&profile_of("riscv32-unknown-none-elf"), "tool", dir, "{dir}/out",
+                                    &placement, &extras) {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+    assert(other.contains("runs on arm64 alone") && other.contains("riscv32-unknown-none-elf"),
+           "another triple is refused by name: {other}")
+}

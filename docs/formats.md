@@ -574,6 +574,16 @@ peripheral's clock. Exactly one of `set`, `clear` and `write` is given.
   the process's built-in heap in this image. Set it with `quota` for a server
   that makes its tables as long as its rows, as the namespace servers do
   (`drivers/nsport/src/rows.saw`): a longer row needs a larger heap.
+- `std` -- boolean, optional. `true` builds the package as an ordinary Saw
+  program over the standard library's runtime, as an `[archive]` entry does
+  (see `[archive] files`), and has the declaration of the runtime
+  (`rt/stdport/process.toml`) in place of one of its own: its System handle, and
+  the console of an image that names one. The program starts from root with one
+  argument, the process's `name`, an empty environment, the root directory as
+  its own and the stack the board grants, which is why `stack` is not a key
+  here. Its heap is its arena: the entry's `arena`, else the declaration's
+  64 KiB. Standard output and error are the console, and standard input is at
+  its end.
 - `clients` -- table of record name to `PROCESS.RECORD`, optional. Binds each
   client record of the declaration to the serve record of another process.
   Every client record is bound but an `optional` one.
@@ -720,6 +730,26 @@ One entry of `files`. Exactly one of `package`, `link`, `dir` and `file`.
   whose bytes are the entry's. Mode 0o644.
 - `mode` -- integer, optional. The permission bits, at most 0o7777. Not on a
   `link`.
+- `std` -- boolean, optional, only on a `package`. `true` builds the package as
+  an ordinary Saw program over the standard library, as `procd` runs it: the
+  package is the one a Mac builds with `blade build`, with no `[sos]` table, no
+  `process.toml` and no word of this system in it, and the builder compiles it
+  hosted over the runtime package `rt/stdport` through a file of its own for
+  `blade build --image` (`OUT/NAME.image.toml`, whose paths are all relative to
+  itself). A package with an `[sos]` table is refused with `std = true`, and one
+  without is refused without it, each saying which to write. arm64 alone: a
+  board whose triple is another's refuses it by name. Such a program has no
+  declaration of its own: the process server gives it the descriptors its
+  parent names, the runtime's one start reads the spawn record, and the
+  program's `Saw.toml` is all it brings.
+- `stack` -- integer, optional, only with `std = true`. The main stack's length
+  in bytes: a whole number of 4096-byte pages, at most 0x10000000, and 0x100000
+  (1 MiB) when the entry says none. The builder writes it into the program's
+  link script (`STD_STACK_LEN`), the runtime's start makes a stack of that
+  length from the process's pool with a guard below it, and `procd` says on the
+  console that the program overflowed it. A package is built once, so two
+  entries of it agree on `std` and `stack`. The program's arena is 64 KiB
+  whatever the image's `arena` says: its heap grows in its pool.
 
 ### `[[mount]]`
 

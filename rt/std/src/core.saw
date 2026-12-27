@@ -62,6 +62,12 @@ static W_DIRECTORY: UInt32 = 0x4000
 static W_REMOVEDIR: UInt32 = 0x200
 static AT_NOFOLLOW: UInt32 = 0x100
 
+/// The events of `Poll` a writer waits for, as Linux numbers them, and the
+/// codes of the two refusals a stream's writer tells apart.
+static POLLOUT: UInt32 = 4
+static EAGAIN_CODE: Int = 11
+static EPIPE_CODE: Int = 32
+
 /// How many transfers one process has in flight at once.
 public static TOKENS: Int = 256
 
@@ -117,6 +123,16 @@ public struct Lease {
     conn: Conn,
     kind: FileKind,
     flags: UInt32,
+}
+
+/// How a stream's write ended.
+public enum Streamed {
+    /// Every byte was taken.
+    case Done,
+    /// The pipe has no reader: a host ends the writer by `SIGPIPE`.
+    case Unread,
+    /// The write was refused, or took nothing.
+    case Refused,
 }
 
 /// What a look at a descriptor without waiting finds.
@@ -520,6 +536,17 @@ extension Core<K> {
         borrow var s = self.state.lock() { s.peek(fd) }
     }
 
+    /// The connection of descriptor `fd` as a panic's text needs it: the look
+    /// of `peek`, which waits for nothing and holds nothing, and so is the one
+    /// way a panic inside a window of the table may ask. `None` when the
+    /// descriptor is closed or the table is being changed.
+    public func panic_conn(&self, fd: Int) -> Conn? {
+        match self.peek(fd) {
+            case Found(conn) -> conn,
+            case _ -> None,
+        }
+    }
+
     /// Make `fd` open the description of `conn`, which the process was born
     /// with or was given: its kind and status flags as the caller knows them.
     /// `fd` must be free: `EEXIST`, or `EBADF` past the table.
@@ -778,6 +805,51 @@ extension Core<K> {
         let result = self.write_held(&lease, &from, true, offset)
         self.unhold(&lease)
         return result
+    }
+
+    /// Wait until the server says the description can take a write: a `Poll`
+    /// for `POLLOUT` that it holds until then, so that a writer whose write was
+    /// refused with `EAGAIN` asks again once, when there is room, and not over
+    /// and over. Any answer ends the wait: an error condition is the next
+    /// write's to say.
+    public func wait_writable(&self, fd: Int) -> Result<Void, IoError> {
+        let lease = try self.hold(fd)
+        let result = self.on_desc(&lease, &Request.poll(POLLOUT, 1))
+        self.unhold(&lease)
+        let _ = try result
+        return
+    }
+
+    /// Write all of `bytes` to `fd` as a stream does, from the description's
+    /// offset: a write that the description's non-blocking mode refuses with
+    /// `EAGAIN` is waited out (`wait_writable`) and tried again, a short answer
+    /// goes on with the rest, and the first refusal that is not `EAGAIN` ends
+    /// it.
+    public func write_stream(&self, fd: Int, bytes: &[UInt8]) -> Streamed {
+        var done = 0
+        while done < bytes.len() {
+            match self.write(fd, &bytes[done..bytes.len()]) {
+                case Ok(n) -> {
+                    if n <= 0 {
+                        return Streamed.Refused
+                    }
+                    done = done + n
+                },
+                case Err(e) -> {
+                    if e.code() == EPIPE_CODE {
+                        return Streamed.Unread
+                    }
+                    if e.code() != EAGAIN_CODE {
+                        return Streamed.Refused
+                    }
+                    match self.wait_writable(fd) {
+                        case Ok(_) -> {},
+                        case Err(_) -> return Streamed.Refused,
+                    }
+                },
+            }
+        }
+        Streamed.Done
     }
 
     func write_held(&self, lease: &Lease, from: &[UInt8], explicit: Bool,

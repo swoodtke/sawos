@@ -1,0 +1,242 @@
+// What the program does is its first argument's word: `args` prints each
+// argument, `exit N` ends with status N, `exit256` ends the process with the
+// status 256 through the seam std's `Process.exit` ends through, `deep K`
+// recurses until it has used about K KiB of stack, `frame` takes one frame of
+// 120 KiB and writes the bottom of it, `heap` holds 8 MB in small blocks and
+// then in one, `panic` panics, `spin` computes for ever and `env` says what the
+// environment holds. `err` writes to the error stream and then to the output,
+// `wild` reads an address no mapping holds, `longpanic` panics with a text of
+// several requests, `dup` shows a name given twice and the facts the runtime
+// answers, `full` asks for a variable when no memory is left and then asks
+// again and again once there is some. With no argument it says hello.
+
+import std.env.{Env}
+
+extern "C" {
+    func __saw_rt_exit(status: Int) safe -> Never
+}
+
+// A frame of about 1 KiB, and K of them.
+func burn(n: Int) -> Int {
+    var pad: [Int; 128] = [0; 128]
+    pad[n % 128] = n
+    if n == 0 {
+        return pad[0]
+    }
+    let below = burn(n - 1)
+    return below + pad[(n * 7) % 128]
+}
+
+// One frame of 120 KiB, whose far end is written and read back.
+func frame(at: Int) -> Int {
+    var big: [UInt8; 122880] = [0; 122880]
+    big[at % 122880] = 7
+    return big[at % 122880] as Int
+}
+
+// 8 MB in blocks of a KiB, each its own allocation, then as one block, filled
+// with a pattern and read back.
+static BLOCKS: Int = 8192
+static WORDS: Int = 128
+
+func fill(v: &var Vector<Int>, n: Int, seed: Int) {
+    var i = 0
+    while i < n {
+        try! v.push(seed + i)
+        i = i + 1
+    }
+}
+
+func held(v: &Vector<Int>, seed: Int) -> Bool {
+    var i = 0
+    while i < v.len() {
+        if v[i] != seed + i {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+func heap_work() -> Bool {
+    var blocks = Vector<Vector<Int>>()
+    var b = 0
+    while b < BLOCKS {
+        var one = Vector<Int>()
+        try! one.reserve(WORDS)
+        fill(&var one, WORDS, b)
+        try! blocks.push(move one)
+        b = b + 1
+    }
+    b = 0
+    while b < BLOCKS {
+        if not held(&blocks[b], b) {
+            return false
+        }
+        b = b + 1
+    }
+    blocks.clear()
+    var big = Vector<Int>()
+    try! big.reserve(BLOCKS * WORDS)
+    fill(&var big, BLOCKS * WORDS, 5)
+    return held(&big, 5)
+}
+
+func main() unsafe -> Int {
+    if Env.argument_count() < 2 {
+        print("hello")
+        return 0
+    }
+    let mode = try Env.argument(1) catch { "?" }
+    if mode == "args" {
+        var i = 0
+        while i < Env.argument_count() {
+            let one = try Env.argument(i) catch { "?" }
+            print("arg {}: {}", i, one)
+            i = i + 1
+        }
+        return 0
+    }
+    if mode == "exit" {
+        let text = try Env.argument(2) catch { "0" }
+        return text.to_int() ?? 99
+    }
+    if mode == "exit256" {
+        __saw_rt_exit(256)
+    }
+    if mode == "deep" {
+        let text = try Env.argument(2) catch { "1" }
+        let kib = text.to_int() ?? 1
+        print("deep {}: {}", kib, burn(kib))
+        return 0
+    }
+    if mode == "frame" {
+        print("frame: {}", frame(122879))
+        return 0
+    }
+    if mode == "heap" {
+        print("heap: {}", if heap_work() { "held" } else { "lost" })
+        return 0
+    }
+    if mode == "panic" {
+        panic("boom {}", 7)
+    }
+    if mode == "spin" {
+        print("spinning")
+        var n = 1
+        while {
+            n = (n * 31 + 7) % 1_000_003
+            if n < 0 {
+                break
+            }
+        }
+        return n
+    }
+    if mode == "env" {
+        print("A {}", Env.contains("A"))
+        print("NOPE {}", Env.contains("NOPE"))
+        let home = try Env.get("HOME") catch { "(unset)" }
+        print("HOME {}", home)
+        let _ = Env.set("NEW", "1")
+        let new = try Env.get("NEW") catch { "(unset)" }
+        print("NEW {}", new)
+        return 0
+    }
+    if mode == "err" {
+        print_error("to the error stream")
+        print("after the error stream")
+        return 0
+    }
+    if mode == "wild" {
+        print("wild: {}", wild())
+        return 0
+    }
+    if mode == "longpanic" {
+        panic("long {}", long_text())
+    }
+    if mode == "dup" {
+        return dup_mode()
+    }
+    if mode == "full" {
+        return full_mode()
+    }
+    print("unknown mode {}", mode)
+    return 2
+}
+
+// The modes below were added after the ones above so that the lines a panic
+// names stay where the cases expect them.
+
+// A read of an address no mapping holds, which is no stack's overflow.
+func wild() unsafe -> UInt8 {
+    UnsafeMemory<UInt8, Normal>(0x10).read()
+}
+
+// A text of 250 bytes: a panic's text of three requests.
+func long_text() -> String {
+    var text = StringBuilder()
+    for _ in 0..25 { try! text.append("0123456789") }
+    text.build()
+}
+
+// A name given twice is its first value, a set changes the first and an unset
+// takes out both; and what the runtime says of the machine: one core, and no
+// path to the executable.
+func dup_mode() unsafe -> Int {
+    let first = try Env.get("A") catch { "(unset)" }
+    print("A {}", first)
+    let _ = Env.set("A", "third")
+    let third = try Env.get("A") catch { "(unset)" }
+    print("A {}", third)
+    let _ = Env.unset("A")
+    print("A gone {}", not Env.contains("A"))
+    print("cores {}", Env.core_count())
+    match Env.executable_path() {
+        case Ok(path) -> print("exe {}", path),
+        case Err(e) -> print("exe: {}", e),
+    }
+    return 0
+}
+
+static BIG_BYTES: Int = 160_000
+static GETS: Int = 40
+
+// A variable of 160,000 bytes, every block of memory the program can get held,
+// and a `get`: it says that there was no room, and not that the name is not
+// set. One of the blocks given back, `get` is asked for GETS times: every
+// answer is given back, so none of them runs out the room the one block left.
+func full_mode() unsafe -> Int {
+    var text = StringBuilder()
+    for _ in 0..(BIG_BYTES / 4) { try! text.append("abcd") }
+    let _ = Env.set("BIG", text.build())
+    var held = Vector<Vector<UInt8>>()
+    try! held.reserve(4096)
+    var size = 4_000_000
+    while size >= 4096 && held.len() < 4000 {
+        var one = Vector<UInt8>()
+        if one.reserve(size).is_ok() {
+            try! held.push(move one)
+        } else {
+            size = size / 2
+        }
+    }
+    print("BIG is set: {}", Env.contains("BIG"))
+    match Env.get("BIG") {
+        case Ok(v) -> print("with no room get gave {} bytes", v.len()),
+        case Err(e) -> print("with no room get says: {}", e),
+    }
+    let _ = held.remove(at: 0)
+    var failed = 0
+    var i = 0
+    while i < GETS {
+        match Env.get("BIG") {
+            case Ok(v) -> {
+                if v.len() != BIG_BYTES { failed = failed + 1 }
+            },
+            case Err(_) -> { failed = failed + 1 },
+        }
+        i = i + 1
+    }
+    print("{} gets, {} failed", GETS, failed)
+    return 0
+}

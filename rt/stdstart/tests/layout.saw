@@ -1,0 +1,110 @@
+// The arguments and the environment as C's `main` reads them: the vectors end
+// in a null, each pointer names its string in the copy on the new stack, the
+// stack pointer is aligned, and nothing is written outside the area.
+
+import sosstdstart.harness.{check, record, string_at, view_of, word_at}
+import sosstdstart.layout.{Layout, STACK_ALIGN, WORD_BYTES, area_bytes, lay}
+
+static TOP: UInt = 0x7000_0000
+
+func strings(items: [String; 3]) -> Vector<String> {
+    var v = Vector<String>()
+    var i = 0
+    while i < 3 {
+        try! v.push(items[i])
+        i = i + 1
+    }
+    move v
+}
+
+func main() {
+    arguments_and_environment()
+    nothing_given()
+    one_empty_argument()
+}
+
+func arguments_and_environment() {
+    let args = strings(["prog", "-x", "a b"])
+    let envs = strings(["HOME=/h", "A=", "LONG=0123456789abcdefghij"])
+    let rec = record(&args, &envs, 0)
+    let view = view_of(&rec)
+    let size = area_bytes(&view)
+    check(size % STACK_ALIGN == 0, "the area is a whole number of alignments")
+    // A guard of 0xAA bytes on both sides of the area.
+    var arena: Vector<UInt8> = Vector()
+    var i = 0
+    while i < size + 32 {
+        try! arena.push(0xAA)
+        i = i + 1
+    }
+    let found = lay(&rec[..], &view, TOP, &var arena[16..(16 + size)])
+    check(found.argc == 3, "argc")
+    check(found.sp == TOP - (size as UInt), "sp is the area's low end")
+    check(found.sp % (STACK_ALIGN as UInt) == 0, "sp is aligned")
+    check(found.argv == found.sp, "argv is at sp")
+    check(found.envp == found.argv + ((3 + 1) * WORD_BYTES) as UInt, "envp follows argv")
+    borrow let area = arena[16..(16 + size)] {
+        arguments_checked(&area, found, size)
+    }
+    check(arena[15] == 0xAA && arena[16 + size] == 0xAA, "nothing outside the area is written")
+}
+
+func arguments_checked(area: &[UInt8], found: Layout, size: Int) {
+    let names = ["prog", "-x", "a b"]
+    var n = 0
+    while n < 3 {
+        let at = word_at(&area, n * WORD_BYTES)
+        check(at >= found.sp && at < TOP, "argument {n} points into the area")
+        check(string_at(&area, (at - found.sp) as Int) == names[n], "argument {n}")
+        n = n + 1
+    }
+    check(word_at(&area, 3 * WORD_BYTES) == 0, "argv ends in a null")
+    let values = ["HOME=/h", "A=", "LONG=0123456789abcdefghij"]
+    n = 0
+    while n < 3 {
+        let at = word_at(&area, 4 * WORD_BYTES + n * WORD_BYTES)
+        check(string_at(&area, (at - found.sp) as Int) == values[n], "environment {n}")
+        n = n + 1
+    }
+    check(word_at(&area, 7 * WORD_BYTES) == 0, "envp ends in a null")
+}
+
+func nothing_given() {
+    let none = Vector<String>()
+    let rec = record(&none, &none, 0)
+    let view = view_of(&rec)
+    let size = area_bytes(&view)
+    check(size == STACK_ALIGN, "two null words take one alignment")
+    var area: Vector<UInt8> = Vector()
+    var i = 0
+    while i < size {
+        try! area.push(0xAA)
+        i = i + 1
+    }
+    let found = lay(&rec[..], &view, TOP, &var area[..])
+    check(found.argc == 0, "argc 0")
+    check(word_at(&area[..], 0) == 0 && word_at(&area[..], WORD_BYTES) == 0, "both vectors are bare nulls")
+    check(found.envp == found.argv + (WORD_BYTES as UInt), "envp follows the first null")
+}
+
+func one_empty_argument() {
+    let args = strings(["", "", ""])
+    let none = Vector<String>()
+    let rec = record(&args, &none, 0)
+    let view = view_of(&rec)
+    let size = area_bytes(&view)
+    var area: Vector<UInt8> = Vector()
+    var i = 0
+    while i < size {
+        try! area.push(0xAA)
+        i = i + 1
+    }
+    let found = lay(&rec[..], &view, TOP, &var area[..])
+    check(found.argc == 3, "three empty arguments")
+    var n = 0
+    while n < 3 {
+        let at = word_at(&area[..], n * WORD_BYTES)
+        check(string_at(&area[..], (at - found.sp) as Int) == "", "empty argument {n}")
+        n = n + 1
+    }
+}

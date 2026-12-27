@@ -84,6 +84,10 @@ IGNORED_ENV = (STORE_ENV, "SOSIMAGE_KERNEL")
 # Blade's words that name a file or a directory of the build's own, each
 # followed by its value.
 SCRIPT, OUT_DIR, MODULE = "--linker-script", "--out-dir", "--module-path"
+# A std program's build gives Blade the file the builder wrote instead of a
+# script: its script, its runtime package and the C of the floor are named in
+# it, by paths from the file.
+IMAGE = "--image"
 
 
 class StoreError(Exception):
@@ -323,20 +327,26 @@ class ProcessBuild:
         self.args, self.tree, self.rel, self.env = list(args), tree, rel, env
         self.own = tree == TREE
         self.directory = os.path.join(tree, rel)
-        self.script = self.out = None
+        self.script = self.out = self.image = None
+        self.target = self.made_in = ""
+        self.runtime = None  # the directory of an image build's runtime
+        self.floor = []      # the C files of the floor an image file names
         self.flags = []     # the arguments the package's objects depend on
         self.modules = []   # (place in args, name, directory, its digest)
         at = 0
         while at < len(args):
             word, value = args[at], (args[at + 1:at + 2] or [None])[0]
             at += 1
-            if word not in (SCRIPT, OUT_DIR, MODULE):
+            if word not in (SCRIPT, OUT_DIR, MODULE, IMAGE):
                 self.flags.append(self.at_home(word))
                 continue
             if value is None:
                 raise StoreError(f"{word} names nothing")
             if word == SCRIPT:
                 self.script = value
+            elif word == IMAGE:
+                self.image = value
+                self.script = self.read_image(value)
             elif word == OUT_DIR:
                 self.out = value
             else:
@@ -347,12 +357,56 @@ class ProcessBuild:
             return
         with open(self.script) as f:
             self.script_text = self.at_home(f.read())
-        # What the objects are made from, and what the image is.
+        # What the objects are made from, and what the image is. An image
+        # file's bytes are part of both, and so is each package of the runtime
+        # and each file of the floor it names, by theirs: nothing of them is
+        # an argument.
         modules = [[name, known] for _at, name, _where, known in self.modules]
+        if self.image is not None:
+            modules.append(["image file", self.said])
+            for where, _manifest in self.made_of()[1:]:
+                modules.append([os.path.relpath(where, self.tree),
+                                tree_digest(where)])
+            for path in self.floor:
+                with open(path, "rb") as f:
+                    modules.append([self.place(path),
+                                    hashlib.sha256(f.read()).hexdigest()])
         self.objects_key = digest("objects", rel, self.flags, modules)
         self.key = digest("process", rel, self.flags, modules,
                           self.script_text, [[k, self.at_home(v)] for k, v in
                                              environment(env)])
+
+    def read_image(self, path):
+        """Read the image file `path`, which names its linker script, its
+        runtime and the C of the floor by paths from itself: answers the
+        script's, and keeps the runtime's directory and the C's files."""
+        import tomllib
+        with open(path, "rb") as f:
+            found = tomllib.load(f).get("sos", {})
+        here = os.path.dirname(os.path.abspath(path))
+        self.made_in, self.target = here, found.get("target", "")
+        self.said = [[k, v] for k, v in sorted(found.items())
+                     if k not in ("linker-script", "native", "runtime")]
+        self.runtime = os.path.normpath(os.path.join(here, found["runtime"]))
+        self.floor = [os.path.normpath(os.path.join(here, name))
+                      for name in found.get("native", "").split()]
+        return os.path.normpath(os.path.join(here, found["linker-script"]))
+
+    def place(self, path):
+        """`path` for the key: a file the builder made for this build by its
+        name, any other by its place in the tree."""
+        if os.path.dirname(path) == self.made_in:
+            return os.path.basename(path)
+        return os.path.relpath(path, self.tree)
+
+    def made_of(self):
+        """The packages the build is made of: the program's, and for an image
+        build the runtime's after them, `[(directory, manifest)]`."""
+        made = packages(self.directory)
+        if self.runtime is not None:
+            made += [one for one in packages(self.runtime)
+                     if one[0] not in [m[0] for m in made]]
+        return made
 
     def at_home(self, text):
         """`text` with the places of this build's tree named as the tree's."""
@@ -369,12 +423,45 @@ class ProcessBuild:
         with open(script, "w") as f:
             f.write(self.script_text)
         args = [self.at_home(word) for word in self.args]
-        args[args.index(SCRIPT) + 1] = script
+        if self.image is not None:
+            args[args.index(IMAGE) + 1] = self.moved_image(scratch)
+        else:
+            args[args.index(SCRIPT) + 1] = script
         args[args.index(OUT_DIR) + 1] = os.path.join(scratch, "out")
         for at, name, where, _known in self.modules:
             args[at] = f"{name}={where}"
         return ProcessBuild(args, TREE, self.rel, {
             k: self.at_home(v) for k, v in self.env.items()})
+
+    def moved_file(self, path, scratch):
+        """Where the moved build finds `path`: a copy in `scratch` of a file
+        the builder made for this build, else the tree's own."""
+        if os.path.dirname(path) != self.made_in:
+            return self.at_home(path)
+        return shutil.copy(path, os.path.join(scratch, os.path.basename(path)))
+
+    def moved_image(self, scratch):
+        """The image file as a copy in `scratch`, which names the script there
+        and everything else where it was."""
+        import tomllib
+        with open(self.image, "rb") as f:
+            found = tomllib.load(f)["sos"]
+        here = os.path.dirname(os.path.abspath(self.image))
+        lines = ["[sos]"]
+        for key, value in found.items():
+            if key == "linker-script":
+                value = os.path.join(scratch, "process.ld")
+            elif key == "runtime":
+                value = self.at_home(os.path.normpath(os.path.join(here, value)))
+            elif key == "native":
+                value = " ".join(self.moved_file(
+                    os.path.normpath(os.path.join(here, name)), scratch)
+                                 for name in value.split())
+            lines.append(f"{key} = {json.dumps(value)}")
+        path = os.path.join(scratch, "process.image.toml")
+        with open(path, "w") as f:
+            f.write("\n".join(lines) + "\n")
+        return path
 
     def run(self, blade, out=None, compile_all=False):
         """Run Blade as the build asks, or into the directory `out`; returns
@@ -414,7 +501,7 @@ def packages(directory):
 def target_of(build):
     """The triple a build is for, or "" when its command names none."""
     if "--target" not in build.flags:
-        return ""
+        return build.target
     return build.flags[build.flags.index("--target") + 1]
 
 
@@ -422,7 +509,7 @@ def shared_c(build):
     """The packages `build` depends on that hold C, by name: their C is
     compiled alike for every process of its flags that reaches them."""
     names = []
-    for where, manifest in packages(build.directory):
+    for where, manifest in build.made_of():
         native = manifest.get("native", {})
         if where != build.directory and any(
                 "c-sources" in table for table in
@@ -495,7 +582,7 @@ def what_was_read(build):
     other file outside the tree is listed apart, by its path. C that nothing
     says the inputs of is refused."""
     base = build.tree
-    made_of = packages(build.directory)
+    made_of = build.made_of()
     dirs = sorted(os.path.relpath(where, base) for where, _manifest in made_of)
     places = {manifest.get("package", {}).get("name", ""): where
               for where, manifest in made_of}
@@ -681,7 +768,9 @@ def answer_mutant(store, blade, build):
     edits = edits_of(build.tree)
     mutant = os.path.basename(os.path.dirname(build.tree))
     made_of = {"dirs": [os.path.relpath(where, build.tree) for where, _manifest
-                        in packages(build.directory)], "files": []}
+                        in build.made_of()],
+               "files": [os.path.relpath(f, build.tree) for f in build.floor
+                         if os.path.dirname(f) != build.made_in]}
     if (not reached(edits, made_of) and make_for_mutant(store, blade, build)
             and not reached(edits, json.loads(store.read("reads",
                                                          build.key)))):

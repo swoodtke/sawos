@@ -247,6 +247,18 @@ rt/std/            # `sosstd`: the core of Saw's standard library on sawos,
                    # path may ask about without waiting; its tests are in
                    # `tests/`, `tests/paths.txt` the table of paths that
                    # `posix/rt`'s test reads too
+rt/stdstart/       # `sosstdstart`: what the start of a Saw program works out,
+                   # hosted: the arguments and the environment laid out on its
+                   # stack from the spawn record, the environment's table, the
+                   # signals `procd` ends it by, its exit word
+rt/stdport/        # `sosstdport`: the runtime an ordinary Saw program, which
+                   # has no word of sawos in it, is built over (`std = true` in
+                   # an image, `blade build --image`), arm64 only: `_start`,
+                   # its stack with a guard below it, its heap in its pool,
+                   # `print` and a panic's text over descriptors 1 and 2,
+                   # `sosstd`'s `Kernel` over `sos` and the seams of std that
+                   # sawos has; process.toml is the one declaration of such a
+                   # program that root starts
 rt/common_c/       # support.c — the arena accessors + word atomics, one copy
 rt/main/           # `sosmain`: the `_start` of a program written with `main`
                    # and the boot context `main` reads; a package opts in by

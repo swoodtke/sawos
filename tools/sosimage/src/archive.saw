@@ -22,6 +22,14 @@
 //! description lists the entries in, a file's links following the file. After
 //! the last entry comes the trailer, `TRAILER!!!`.
 //!
+//! A `package` entry may say `std = true`: the package is an ordinary Saw
+//! program, with no `[sos]` table and no word of this system, and the builder
+//! builds it over the runtime of `rt/stdport` (`sosimage.package.build_std`).
+//! Its `stack` is the main stack's length in bytes, `DEFAULT_STACK` when the
+//! entry states none. `stack` without `std` is refused, and so is `std` on any
+//! entry that is not a package. One package is one build, so two entries of it
+//! that state another `std` or `stack` are refused.
+//!
 //! Refused by name: a path that is not canonical and absolute, or is `/`; a
 //! path two entries give; an entry that is not exactly one of `package`,
 //! `link`, `dir` and `file`, a `dir` that is not `true`, a `mode` past 0o7777
@@ -61,6 +69,11 @@ public struct ArchiveEntry {
     source: String
     /// The permission bits.
     mode: UInt32
+    /// Whether the package is an ordinary Saw program built over `sosstdport`,
+    /// and its main stack's length in bytes: `DEFAULT_STACK` unless the entry
+    /// states one, and 0 for an entry that is not a std package.
+    std: Bool
+    stack: UInt64
     at: TomlPosition
 }
 
@@ -92,6 +105,17 @@ static PACKAGE_MODE: UInt32 = 0x1ED
 static FILE_MODE: UInt32 = 0x1A4
 static MODE_MAX: UInt64 = 0xFFF
 
+/// A std program's main stack when its entry states none: 1 MiB, which a
+/// program that runs on a Mac with room to spare also runs in here.
+public static DEFAULT_STACK: UInt64 = 1 << 20
+
+/// The most a main stack may be: it is real memory from the program's first
+/// moment, and a pool holds no more than this.
+public static STACK_MAX: UInt64 = 1 << 28
+
+/// The grain a stack's length is a multiple of: a mapping's.
+public static STACK_GRAIN: UInt64 = 4096
+
 /// The file-type bits of a directory and of a regular file.
 static TYPE_DIR: UInt64 = 0x4000
 static TYPE_FILE: UInt64 = 0x8000
@@ -103,7 +127,7 @@ public func archive_table_keys() -> Vector<String> {
 
 /// The keys of one `[archive] files` entry.
 public func archive_entry_keys() -> Vector<String> {
-    ["path", "package", "link", "dir", "file", "mode"]
+    ["path", "package", "link", "dir", "file", "mode", "std", "stack"]
 }
 
 /// Reads `[archive]`: its `files`, in file order, each held to the rules above.
@@ -191,7 +215,39 @@ func read_entry(e: &TomlTable, file: String) -> Result<ArchiveEntry, BuildError>
         }
         mode = word as UInt32
     }
-    return ArchiveEntry(path: path, kind: kind, source: source, mode: mode, at: at)
+    let (std, stack) = try read_std(&e, file, "`{path}`", kind == ArchiveKind.Package)
+    return ArchiveEntry(path: path, kind: kind, source: source, mode: mode, std: std, stack: stack, at: at)
+}
+
+/// The `std` and `stack` of the table `e`, which describes `what`: whether it
+/// is a std program and its main stack's length in bytes, 0 for a table that
+/// states neither. `program` says whether `what` can be one; `std` on another
+/// is refused.
+public func read_std(e: &TomlTable, file: String, what: String,
+                     program: Bool) -> Result<(Bool, UInt64), BuildError> {
+    var std = false
+    var stack: UInt64 = 0
+    if e.contains("std") {
+        if not program {
+            return refused(file, where_is(&e, "std"),
+                           "`std` of {what} is on an entry that is not a package: only a program is built over the standard library's runtime")
+        }
+        std = try flag(&e, "std", false, file)
+    }
+    if e.contains("stack") {
+        if not std {
+            return refused(file, where_is(&e, "stack"),
+                           "`stack` of {what} is stated, and the entry does not say `std = true`: only a std program has a stack of its own to size, a package with a `[sos]` table has its script's")
+        }
+        stack = try size(&e, "stack", 8, file, "the table of {what}")
+        if stack == 0 || stack % STACK_GRAIN != 0 || stack > STACK_MAX {
+            return refused(file, where_is(&e, "stack"),
+                           "`stack` of {what} is {hex(stack)}: a stack is a whole number of {STACK_GRAIN}-byte pages, at least one and at most {hex(STACK_MAX)} bytes")
+        }
+    } else if std {
+        stack = DEFAULT_STACK
+    }
+    return (std, stack)
 }
 
 /// Holds `entries` to the rules between entries: a path once, a link's
@@ -208,6 +264,18 @@ public func check_entries(entries: &Vector<ArchiveEntry>,
             if other.path.equals(entry.path) {
                 return refused(file, entry.at,
                                "the archive path `{entry.path}` is given twice, here and at {other.at}")
+            }
+        }
+        if entry.kind == ArchiveKind.Package {
+            j = 0
+            while j < i {
+                let other = entries.get(j)!
+                j = j + 1
+                if other.kind == ArchiveKind.Package && other.source.equals(entry.source) &&
+                   (other.std != entry.std || other.stack != entry.stack) {
+                    return refused(file, entry.at,
+                                   "the package `{entry.source}` is given at `{entry.path}` and at `{other.path}` ({other.at}) with another `std` or `stack`: a package is built once, so its entries agree")
+                }
             }
         }
         if entry.kind == ArchiveKind.Link {
@@ -310,6 +378,20 @@ public func archive_packages(entries: &Vector<ArchiveEntry>) -> Vector<String> {
         }
     }
     move out
+}
+
+/// Whether the package `source` is built as a std program, and its stack:
+/// the first entry of it says, and every entry agrees (`check_entries`).
+public func std_of(entries: &Vector<ArchiveEntry>, source: String) -> (Bool, UInt64) {
+    var i = 0
+    while i < entries.len() {
+        let entry = entries.get(i)!
+        i = i + 1
+        if entry.kind == ArchiveKind.Package && entry.source.equals(source) {
+            return (entry.std, entry.stack)
+        }
+    }
+    (false, 0)
 }
 
 /// The mode a directory at `path` is written with: the one an entry states,

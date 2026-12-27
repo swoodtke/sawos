@@ -1,0 +1,214 @@
+//! Runs a program of the standard library's runtime the way `argv[1]` says,
+//! with `argv[2..]` as the program's own argv:
+//!
+//!   - `plain`: fd 1 is a sink this program serves, and its lines are written
+//!     on this program's own fd 1;
+//!   - `none`: no descriptor at all;
+//!   - `served`: fds 0, 1 and 2 are the one sink, served;
+//!   - `stalled`: the same sink, which nobody serves, so a request to it is
+//!     never answered;
+//!   - `broken`: `plain`, but the sink answers each write as a pipe nobody
+//!     reads does, with `EPIPE`;
+//!   - `env`: `served`, with `A=1` and `HOME=/h` as the environment;
+//!   - `pair`: `plain` twice at once, the two programs both running before
+//!     either sink is served;
+//!   - `int`: `plain`, and a `SIGINT` sent to the program once it has said it
+//!     is running;
+//!   - `intign`: `int`, with `SIGINT` left ignored by the parent, and a
+//!     `SIGTERM` sent after it, which ends the program where `SIGINT` did not;
+//!   - `ignored`: `broken`, with `SIGPIPE` left ignored by the parent;
+//!   - `again`: `plain`, but the sink refuses the first write with `EAGAIN`,
+//!     as a full pipe whose description does not wait does, and wants a held
+//!     `Poll` before it takes the next, and says what it saw;
+//!   - `refusing`: `served`, but the sink refuses every request with `EPIPE`;
+//!   - `dupenv`: `served`, with `A` twice in the environment.
+//!
+//! Then the program's status word is written as `posixrun: PROGRAM ARG status N`.
+
+import sos.{MapAccess, PipeInlet}
+import procproto.{TAG_NAMESPACE, TAG_PROC, TAG_RECORD, fd_tag, read_record}
+import procdkit
+import sosmain
+
+static EXIT_OK: Int = 0
+static EXIT_FAILED: Int = 1
+
+/// `SIGINT` and `SIGTERM`, and the bits of the set that leave `SIGINT` and
+/// `SIGPIPE` ignored.
+static INT: Int = 2
+static TERM: Int = 15
+static SIGINT_BIT: Int = 1 << 1
+static SIGPIPE_BIT: Int = 1 << 12
+
+func main() unsafe -> Int {
+    var set = sosmain.take_boot_set()
+    guard var rec = set.take(TAG_RECORD) else { return EXIT_FAILED }
+    guard let memory = rec.take_memory() else { return EXIT_FAILED }
+    var fd: PipeInlet? = None
+    if var out = set.take(fd_tag(1)) {
+        fd = out.take_inlet()
+    }
+    guard var ns_rec = set.take(TAG_NAMESPACE) else { return EXIT_FAILED }
+    guard let ns = ns_rec.take_inlet() else { return EXIT_FAILED }
+    guard var proc_rec = set.take(TAG_PROC) else { return EXIT_FAILED }
+    guard let proc = proc_rec.take_inlet() else { return EXIT_FAILED }
+
+    let mapping = try sosmain.context().process().map(&memory, MapAccess.Read as UInt32) catch {
+        return EXIT_FAILED
+    }
+    let base = try mapping.base() catch { return EXIT_FAILED }
+    let len = try mapping.len() catch { return EXIT_FAILED }
+    var argv = Vector<String>()
+    borrow let bytes = (base as UnsafePointer<UInt8>)[0..(len as Int)] {
+        match read_record(&bytes) {
+            case Ok(view) -> {
+                var i = 1
+                while i < view.block.argc {
+                    try! argv.push(procdkit.arg_text(&view, &bytes, i))
+                    i = i + 1
+                }
+            },
+            case Err(_) -> {},
+        }
+    }
+    if argv.len() < 2 {
+        procdkit.say(&fd, "posixrun: FAILED: no program")
+        return EXIT_FAILED
+    }
+    let how = argv[0]
+    var program = Vector<String>()
+    var i = 1
+    while i < argv.len() {
+        try! program.push(argv[i])
+        i = i + 1
+    }
+    if how == "pair" {
+        run_pair(&ns, &proc, &fd, &program)
+    } else {
+        run(&ns, &proc, &fd, &program, how)
+    }
+    EXIT_OK
+}
+
+/// The line that says how `program` ended.
+func status_line(fd: &PipeInlet?, program: &Vector<String>, status: Int) {
+    if program.len() > 1 {
+        procdkit.say(&fd, "posixrun: {program[0]} {program[1]} status {status}")
+    } else {
+        procdkit.say(&fd, "posixrun: {program[0]} status {status}")
+    }
+}
+
+/// Spawn `program` as `how` says, answering its pid, or 0 after saying why not.
+/// A sink the driver serves is `sink`.
+func start(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?, program: &Vector<String>, how: String,
+           sink: &var procdkit.Sink) -> Int {
+    var errno = 0
+    var pid = 0
+    // A signal the parent left ignored is a word of the spawn.
+    var ignored = 0
+    if how == "ignored" { ignored = SIGPIPE_BIT }
+    if how == "intign" { ignored = SIGINT_BIT }
+    procdkit.IGNORED.store(ignored)
+    if how == "none" {
+        let (e, p) = procdkit.spawn(&ns, &proc, &program, 0, 0, None)
+        errno = e
+        pid = p
+    } else if how == "plain" || how == "int" || how == "broken" || how == "again" || how == "ignored" || how == "intign" {
+        let (e, p) = procdkit.spawn(&ns, &proc, &program, 0, 0, sink.inlet.take())
+        errno = e
+        pid = p
+    } else {
+        var env = Vector<String>()
+        if how == "env" {
+            try! env.push("A=1")
+            try! env.push("HOME=/h")
+        }
+        if how == "dupenv" {
+            try! env.push("A=first")
+            try! env.push("A=second")
+        }
+        errno = procdkit.stall_env(&ns, &proc, &program, &env, &sink.inlet, 3)
+        if errno == 0 {
+            let (e, p) = procdkit.spawn_go(&proc)
+            errno = e
+            pid = p
+        }
+        // The program holds the sink's ends now; the driver's own is let go so
+        // that the sink says when the program's last is.
+        if how != "stalled" {
+            let _ = sink.inlet.take()
+        }
+    }
+    if errno != 0 {
+        procdkit.say(&fd, "posixrun: FAILED: the spawn of {program[0]} is {errno}")
+        return 0
+    }
+    pid
+}
+
+func run(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?, program: &Vector<String>, how: String) {
+    var sink = try procdkit.sink_make() catch {
+        procdkit.say(&fd, "posixrun: FAILED: the sink is not made")
+        return
+    }
+    let pid = start(&ns, &proc, &fd, &program, how, &var sink)
+    if pid == 0 { return }
+    if how == "int" || how == "intign" {
+        // Said once the program is computing: the signal is the terminal's `^C`
+        // as `procd` takes it.
+        let running = procdkit.serve_up(&sink.waiter, "spinning\n", &fd)
+        if running {
+            let sent = procdkit.kill(&proc, pid, INT)
+            if sent != 0 {
+                procdkit.say(&fd, "posixrun: FAILED: the signal is {sent}")
+            }
+            if how == "intign" {
+                // The `SIGINT` the program ignores does nothing; this one
+                // ends it, so a program that `SIGINT` ended was never given
+                // the choice.
+                let ended = procdkit.kill(&proc, pid, TERM)
+                if ended != 0 {
+                    procdkit.say(&fd, "posixrun: FAILED: the signal is {ended}")
+                }
+            }
+        }
+    } else if how == "again" {
+        let (refused, polled, early) = procdkit.serve_again(&sink.waiter, &fd)
+        procdkit.say(&fd, "posixrun: again: refused {refused}, polled {polled}, early {early}")
+    } else if how == "refusing" {
+        procdkit.serve_broken(&sink.waiter)
+    } else if how == "broken" || how == "ignored" {
+        procdkit.serve_broken(&sink.waiter)
+    } else if how != "none" && how != "stalled" {
+        let _ = procdkit.serve_up(&sink.waiter, "", &fd)
+    }
+    let ended = procdkit.wait(&proc, pid, 0)
+    if ended.errno != 0 {
+        procdkit.say(&fd, "posixrun: FAILED: the wait for {program[0]} is {ended.errno}")
+        return
+    }
+    status_line(&fd, &program, ended.status)
+}
+
+/// Two of `program` running at once, each with a sink of its own.
+func run_pair(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?, program: &Vector<String>) {
+    var first = try procdkit.sink_make() catch {
+        procdkit.say(&fd, "posixrun: FAILED: the sink is not made")
+        return
+    }
+    var second = try procdkit.sink_make() catch {
+        procdkit.say(&fd, "posixrun: FAILED: the sink is not made")
+        return
+    }
+    let one = start(&ns, &proc, &fd, &program, "plain", &var first)
+    if one == 0 { return }
+    let two = start(&ns, &proc, &fd, &program, "plain", &var second)
+    if two == 0 { return }
+    let _ = procdkit.serve_up(&first.waiter, "", &fd)
+    let _ = procdkit.serve_up(&second.waiter, "", &fd)
+    let a = procdkit.wait(&proc, one, 0)
+    let b = procdkit.wait(&proc, two, 0)
+    status_line(&fd, &program, a.status)
+    status_line(&fd, &program, b.status)
+}

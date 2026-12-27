@@ -1,0 +1,97 @@
+// A stream's write: every byte goes, a write the description refuses with
+// `EAGAIN` is waited out by a held `Poll` and tried again once, a pipe nobody
+// reads and every other refusal end it, and a short answer goes on with the
+// rest. The fake answers `EAGAIN` for as many writes as the test says and
+// writes down, in order, each write and each poll it was asked.
+
+import nscore.testfs.{NODE_BYTES, TestFs}
+import sosstd.core.{Streamed}
+import sosstd.harness.{bytes, check, core_for}
+import sosstd.meta.{Access, OpenFlags, Whence}
+
+func main() {
+    whole()
+    waited_out()
+    unread()
+    refused()
+    short_answers()
+}
+
+func tree() -> TestFs {
+    var t = TestFs.new()
+    let _ = t.add_file("/f", "")
+    let _ = t.add_filled("/full", NODE_BYTES - 3, 0x41)
+    let _ = t.add_dir("/d")
+    t
+}
+
+func is_done(s: &Streamed) -> Bool {
+    match s {
+        case Done -> true,
+        case _ -> false,
+    }
+}
+
+func is_unread(s: &Streamed) -> Bool {
+    match s {
+        case Unread -> true,
+        case _ -> false,
+    }
+}
+
+func is_refused(s: &Streamed) -> Bool {
+    match s {
+        case Refused -> true,
+        case _ -> false,
+    }
+}
+
+func whole() {
+    let core = core_for(tree())
+    let fd = try! core.open(&bytes("/f")[..], OpenFlags.of(Access.WriteOnly), 0)
+    let text = bytes("hello, stream")
+    check(is_done(&core.write_stream(fd, &text[..])), "every byte goes")
+    check(core.kernel.file_size(0) == 13 && core.kernel.file_byte(0, 12) == 0x6D, "and is the file's")
+    check(core.kernel.trail_is("W"), "in one write")
+}
+
+func waited_out() {
+    let core = core_for(tree())
+    let fd = try! core.open(&bytes("/f")[..], OpenFlags.of(Access.WriteOnly), 0)
+    core.kernel.set_again(2)
+    let text = bytes("abc")
+    check(is_done(&core.write_stream(fd, &text[..])), "a write that is refused for room goes in the end")
+    check(core.kernel.trail_is("WPWPW"), "each refusal is waited out by a poll, and the write is asked again once after it")
+    check(core.kernel.file_size(0) == 3 && core.kernel.file_byte(0, 0) == 0x61, "the bytes are the file's once")
+    check(core.kernel.poll_word(0) == 4 && core.kernel.poll_word(1) != 0, "the poll is for room to write, held until there is")
+}
+
+func unread() {
+    let core = core_for(tree())
+    let fd = try! core.open(&bytes("/f")[..], OpenFlags.of(Access.WriteOnly), 0)
+    core.kernel.set_unread(true)
+    let text = bytes("x")
+    check(is_unread(&core.write_stream(fd, &text[..])), "a pipe nobody reads is told apart")
+    check(core.kernel.trail_is("W"), "and is not tried again")
+}
+
+func refused() {
+    let core = core_for(tree())
+    let text = bytes("x")
+    check(is_refused(&core.write_stream(9, &text[..])), "a closed descriptor refuses")
+    let dir = try! core.open(&bytes("/d")[..], OpenFlags.of(Access.ReadOnly), 0)
+    check(is_refused(&core.write_stream(dir, &text[..])), "a directory refuses")
+    check(core.kernel.trail_is(""), "before a request is made")
+}
+
+/// A file with room for 3 bytes more: the first answer is short and the rest
+/// has no room, which is no write that went.
+func short_answers() {
+    let core = core_for(tree())
+    let fd = try! core.open(&bytes("/full")[..], OpenFlags.of(Access.ReadWrite), 0)
+    let _ = try! core.seek(fd, 0, Whence.End)
+    let text = bytes("0123456789")
+    check(is_refused(&core.write_stream(fd, &text[..])), "a write that cannot go whole is not done")
+    check(core.kernel.file_size(1) == NODE_BYTES, "the 3 bytes that fitted are the file's")
+    check(core.kernel.trail_is("WW"), "and the rest was asked for")
+}

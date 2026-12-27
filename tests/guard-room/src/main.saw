@@ -1,0 +1,90 @@
+// The room beside a stack's guard (spec §2.5): a page mapped read-only with a
+// `room` of 64 KiB above it, and a stack mapped after it. The stack begins
+// where the room ends, and nothing mapped later, of one page or of the room's
+// whole length, is placed inside the room.
+
+import sos.{System, MapAccess, Mapping, Pool}
+
+static PAGE: UInt = 4096
+static ROOM: UInt = 65536
+static STACK: UInt = 0x8000
+static LATER: Int = 4
+static EXIT_FAILED: UInt = 1
+
+static RW: UInt32 = MapAccess.Read | MapAccess.Write
+
+func fail(system: &System, what: String) {
+    print("SOS guardroom: FAILED {}", what)
+    let _ = system.shutdown(EXIT_FAILED)
+}
+
+@export("_start")
+func _start(boot_handle: UInt) {
+    let system = System(boot_handle: boot_handle)
+    let proc = try system.process_self() catch {
+        fail(&system, "no process handle")
+        return
+    }
+    var found: Pool? = None
+    while found == None {
+        var record = try proc.boot_handle_next() catch {
+            fail(&system, "no pool")
+            return
+        }
+        found = record.take_pool()
+    }
+    guard let pool = found.take() else {
+        fail(&system, "no pool")
+        return
+    }
+    let guard_memory = try pool.allocate(len: PAGE) catch {
+        fail(&system, "the guard page is not allocated")
+        return
+    }
+    let guard_map = try proc.map(&guard_memory, MapAccess.Read as UInt32, room: ROOM) catch {
+        fail(&system, "the guard page is not mapped")
+        return
+    }
+    let stack_memory = try pool.allocate(len: STACK) catch {
+        fail(&system, "the stack is not allocated")
+        return
+    }
+    let stack_map = try proc.map(&stack_memory, RW) catch {
+        fail(&system, "the stack is not mapped")
+        return
+    }
+    let guard_base = try guard_map.base() catch { 0 }
+    let stack_base = try stack_map.base() catch { 0 }
+    if stack_base == guard_base + PAGE + ROOM {
+        print("SOS guardroom: the stack begins where the room ends")
+    } else {
+        fail(&system, "the stack is not where the room ends")
+        return
+    }
+    let low = guard_base + PAGE
+    let high = low + ROOM
+    var inside = 0
+    var held = Vector<Mapping>()
+    var n = 0
+    while n < LATER {
+        // A page, and the room's whole length: the sizes that would fit.
+        let len = if n % 2 == 0 { PAGE } else { ROOM }
+        let memory = try pool.allocate(len: len) catch {
+            fail(&system, "a later allocation is refused")
+            return
+        }
+        let map = try proc.map(&memory, RW) catch {
+            fail(&system, "a later mapping is refused")
+            return
+        }
+        let base = try map.base() catch { 0 }
+        if base + len > low && base < high {
+            inside = inside + 1
+        }
+        // Held for the process's life, so the next lands elsewhere.
+        try! held.push(move map)
+        n = n + 1
+    }
+    print("SOS guardroom: {} of {} later mappings were placed in the room", inside, LATER)
+    let _ = system.shutdown(0)
+}

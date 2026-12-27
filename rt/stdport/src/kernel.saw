@@ -1,0 +1,248 @@
+//! `sosstd`'s `Kernel` over the floor: requests on the process's inlets.
+//!
+//! The namespace server's inlet is connection 0, and each description the core
+//! opens takes the next free number. An inlet lives in a box of its own, so
+//! its address holds while the table grows, and a call reads the address under
+//! the table's lock and makes the call outside it: the core does not release a
+//! connection a call is using. Claims are kept the same way.
+
+import nsproto.{Frame, Request, BODY_BYTES, AREA_BYTES}
+import sos.{PipeInlet, PipeReply, PipeMsg, PipeHandles, PipeAreas, SosStatus}
+import sosstd.kernel.{Claim, Conn, Failure, Kernel, Opened, Resolve, Target}
+import sosstdstart.{Slots}
+import std.mutex.{Mutex}
+
+/// The namespace server's connection number.
+static NAMESPACE: Int = 0
+
+/// The inlets and claims the kernel side holds.
+struct Table: NoCopy {
+    inlets: Slots<PipeInlet>,
+    claims: Vector<PipeReply?>,
+}
+
+/// The kernel side of one process.
+public struct PortKernel: NoCopy {
+    private table: Mutex<Table>,
+}
+
+/// The first byte of an `Ok` reply.
+static STATUS_OK: UInt8 = 0
+
+extension PortKernel {
+    /// A kernel side with no connection.
+    public static func new() -> PortKernel {
+        PortKernel(table: Mutex(value: Table(inlets: Slots.new(), claims: Vector<PipeReply?>())))
+    }
+
+    /// Keep `inlet` as the namespace server's connection.
+    public func adopt_namespace(&self, inlet: PipeInlet) {
+        let boxed = try! Box.make(move inlet)
+        borrow var t = self.table.lock() {
+            t.inlets.put_first(move boxed)
+        }
+    }
+
+    /// Keep `inlet` as a new connection, and answer its number.
+    public func adopt(&self, inlet: PipeInlet) -> Result<Conn, Failure> {
+        let boxed = try Box.make(move inlet) catch { return Failure.Broken }
+        let put = borrow var t = self.table.lock() { t.inlets.put(move boxed) }
+        let id = try put catch { return Failure.Broken }
+        return Conn(id: id)
+    }
+
+    /// The address of the inlet of connection `conn`, or 0: the panic path's
+    /// look, which it makes once the descriptor table has said it is free.
+    public func conn_address(&self, conn: Conn) -> UInt {
+        borrow var t = self.table.lock() {
+            if conn.id > 0 { t.inlets.address(conn.id) } else { 0 }
+        }
+    }
+
+    /// The address of the inlet of `to`.
+    func inlet_at(&self, to: &Target) -> Result<UInt, Failure> {
+        let id = match to {
+            case Namespace -> NAMESPACE,
+            case Description(conn) -> conn.id,
+        }
+        let found = borrow var t = self.table.lock() { t.inlets.address(id) }
+        if found == 0 {
+            return if id == NAMESPACE { Failure.Absent } else { Failure.Broken }
+        }
+        return found
+    }
+}
+
+/// The failure a status stands for.
+func failure_of(status: SosStatus) -> Failure {
+    if status == SosStatus.PeerClosed {
+        return Failure.Gone
+    }
+    return Failure.Broken
+}
+
+/// The reply as a frame.
+func frame_of(msg: &PipeMsg) -> Frame {
+    Frame(len: msg.len as UInt, bytes: msg.bytes)
+}
+
+/// The address of `bytes`, which are not empty.
+func address_of_bytes(bytes: &[UInt8]) unsafe -> UInt {
+    ((&bytes[0]) as UnsafeConstPointer<UInt8>) as UInt
+}
+
+/// The inlet a message carries in handle slot 0, none for anything else.
+func take_carried(msg: &var PipeMsg) -> PipeInlet? {
+    if let h = msg.handles[0].take() {
+        match h {
+            case Inlet(i) -> { return move i },
+            case _ -> {},
+        }
+    }
+    None
+}
+
+/// A request sent on the inlet at `at`, reading `out`.
+func send_reading_at(at: UInt, frame: &Frame, out: &[UInt8]) unsafe -> Result<PipeMsg, SosStatus> {
+    let inlet = at as UnsafePointer<PipeInlet>
+    return inlet[0].send_reading(&frame.bytes, frame.len, &out)
+}
+
+/// A request sent on the inlet at `at`, the server writing `into`.
+func send_writing_at(at: UInt, frame: &Frame, into: &var [UInt8]) unsafe -> Result<PipeMsg, SosStatus> {
+    let inlet = at as UnsafePointer<PipeInlet>
+    return inlet[0].send_writing(&frame.bytes, frame.len, &var into)
+}
+
+/// A request sent on the inlet at `at`, reading `first` and `second` as its
+/// two areas.
+func send_pair_at(at: UInt, frame: &Frame, first: &[UInt8],
+                  second: &[UInt8]) unsafe -> Result<PipeMsg, SosStatus> {
+    let inlet = at as UnsafePointer<PipeInlet>
+    var areas = PipeAreas.none()
+    if first.len() > 0 {
+        areas.lend_read(0, address_of_bytes(&first), first.len() as UInt)
+    }
+    if second.len() > 0 {
+        areas.lend_read(1, address_of_bytes(&second), second.len() as UInt)
+    }
+    var none = PipeHandles.none()
+    return inlet[0].send_areas(&frame.bytes, frame.len, &var none, &areas)
+}
+
+/// A request posted on the inlet at `at`.
+func post_at(at: UInt, frame: &Frame) unsafe -> Result<PipeReply, SosStatus> {
+    let inlet = at as UnsafePointer<PipeInlet>
+    return inlet[0].post(&frame.bytes, frame.len)
+}
+
+extension PortKernel {
+    /// The open of `req`: the reply, and the connection it carries when the
+    /// server accepted.
+    func open_at(&self, at: UInt, frame: &Frame, out: &[UInt8]) -> Result<Opened, Failure> {
+        var sent = try send_reading_at(at, &frame, &out) catch {
+            return failure_of(error)
+        }
+        let reply = frame_of(&sent)
+        if sent.bytes[0] != STATUS_OK {
+            return Opened.Refused(reply)
+        }
+        guard let inlet = take_carried(&var sent) else {
+            return Failure.Broken
+        }
+        let conn = try self.adopt(move inlet)
+        return Opened.Made(reply, conn)
+    }
+
+    /// The claim `claim` names, out of the table.
+    func take_claim(&self, claim: &Claim) -> PipeReply? {
+        var taken: PipeReply? = None
+        borrow var t = self.table.lock() {
+            if claim.id >= 0 && claim.id < t.claims.len() {
+                taken = t.claims[claim.id].take()
+            }
+        }
+        return move taken
+    }
+}
+
+extension PortKernel: Kernel {
+    func exchange(&self, to: Target, req: &Request, out: &[UInt8]) -> Result<Frame, Failure> {
+        let at = try self.inlet_at(&to)
+        let frame = req.encode()
+        let sent = try send_reading_at(at, &frame, &out) catch { return failure_of(error) }
+        return frame_of(&sent)
+    }
+
+    func exchange_pair(&self, to: Target, req: &Request, first: &[UInt8],
+                       second: &[UInt8]) -> Result<Frame, Failure> {
+        let at = try self.inlet_at(&to)
+        let frame = req.encode()
+        let sent = try send_pair_at(at, &frame, &first, &second) catch { return failure_of(error) }
+        return frame_of(&sent)
+    }
+
+    func exchange_into(&self, to: Target, req: &Request, into: &var [UInt8]) -> Result<Frame, Failure> {
+        let at = try self.inlet_at(&to)
+        let frame = req.encode()
+        let sent = try send_writing_at(at, &frame, &var into) catch { return failure_of(error) }
+        return frame_of(&sent)
+    }
+
+    func open(&self, to: Target, req: &Request, out: &[UInt8]) -> Result<Opened, Failure> {
+        let at = try self.inlet_at(&to)
+        let frame = req.encode()
+        return self.open_at(at, &frame, &out)
+    }
+
+    func post(&self, conn: Conn, req: &Request) -> Result<Claim, Failure> {
+        let at = try self.inlet_at(&Target.Description(conn))
+        let frame = req.encode()
+        let reply = try post_at(at, &frame) catch { return failure_of(error) }
+        let id = borrow var t = self.table.lock() {
+            var found = 0
+            while found < t.claims.len() && t.claims[found] != None {
+                found = found + 1
+            }
+            if found == t.claims.len() {
+                try t.claims.push(None) catch { return Failure.Broken }
+            }
+            t.claims[found] = move reply
+            found
+        }
+        return Claim(id: id)
+    }
+
+    func resolve(&self, claim: Claim, wait: Resolve) -> Result<Frame, Failure> {
+        guard var reply = self.take_claim(&claim) else {
+            return Failure.Broken
+        }
+        if wait == Resolve.OrDrop {
+            let got = (move reply).resolve_or_drop()
+            match got {
+                case Ok(msg) -> return frame_of(&msg),
+                case Err(status) -> {
+                    if status == SosStatus.WouldBlock {
+                        return Failure.Pending
+                    }
+                    return failure_of(status)
+                },
+            }
+        }
+        let got = (move reply).resolve()
+        match got {
+            case Ok(msg) -> return frame_of(&msg),
+            case Err(status) -> return failure_of(status),
+        }
+    }
+
+    func drop_claim(&self, claim: Claim) {
+        let gone = self.take_claim(&claim)
+        let _ = move gone
+    }
+
+    func release(&self, conn: Conn) {
+        let gone = borrow var t = self.table.lock() { t.inlets.take(conn.id) }
+        let _ = move gone
+    }
+}
