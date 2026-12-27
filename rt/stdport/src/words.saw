@@ -1,0 +1,120 @@
+//! The two words a thread has of its own: the raw code of its last failure,
+//! which `__saw_rt_last_raw_code` answers, and the budget of operations that
+//! never wait, which `__saw_rt_op_budget_tick` spends.
+//!
+//! Saw has no thread-local segment, so they are in a table, a row for each
+//! thread that has entered, found by what the thread is by (`thread_key`, the
+//! word its register holds). A thread that has no row, one the runtime made with
+//! no word of ours, shares a spare, which a program with only such threads
+//! never tells apart.
+
+import sos.exec.{thread_key}
+import sosstdstart.{BUDGET_START, budget_reset, budget_tick}
+
+/// The rows: one more than the threads a process may have.
+static ROWS: Int = 16
+
+unsafe static var KEYS: [Int; ROWS] = [0; ROWS]
+unsafe static var CODES: [Int; ROWS] = [0; ROWS]
+unsafe static var BUDGETS: [Int; ROWS] = [128; ROWS]
+unsafe static var SPARE_CODE: Int = 0
+static SPARE_BUDGET: Atomic<Int> = Atomic(BUDGET_START)
+
+/// Row `i` of a table of words, as atomics.
+func word(table: UInt, i: Int) unsafe -> UnsafePointer<Atomic<Int>> {
+    (table + (i as UInt) * (sizeof<Int>() as UInt)) as UnsafePointer<Atomic<Int>>
+}
+
+func keys() unsafe -> UInt { ((&var KEYS) as UnsafePointer<Int>) as UInt }
+func codes() unsafe -> UInt { ((&var CODES) as UnsafePointer<Int>) as UInt }
+func budgets() unsafe -> UInt { ((&var BUDGETS) as UnsafePointer<Int>) as UInt }
+
+/// The calling thread's row, or -1.
+func own() unsafe -> Int {
+    let key = Int.from(truncating: thread_key())
+    var i = 0
+    while i < ROWS {
+        if word(keys(), i)[0].load() == key {
+            return i
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// Give the calling thread a row, with a code of 0 and a full budget: the
+/// thread's first act. A thread that finds none shares the spare.
+public func enter() unsafe {
+    let key = Int.from(truncating: thread_key())
+    var i = 0
+    while i < ROWS {
+        if word(keys(), i)[0].compare_exchange(0, key).is_ok() {
+            word(codes(), i)[0].store(0)
+            word(budgets(), i)[0].store(BUDGET_START)
+            return
+        }
+        i = i + 1
+    }
+}
+
+/// Give the row back: the thread's last act.
+public func leave() unsafe {
+    let at = own()
+    if at >= 0 {
+        word(keys(), at)[0].store(0)
+    }
+}
+
+/// How a seam answers a failure: the negated `tag`, with `code` kept as the raw
+/// code of the calling thread's last failure (0 where the failure has no number
+/// of its own). It is the one way a seam of this runtime answers one, so that no
+/// failure leaves the code of the one before it.
+public func answer(tag: Int, code: Int) unsafe -> Int {
+    stamp(code)
+    0 - tag
+}
+
+/// The same for a seam that leaves its tag, positive, in `status_out`.
+public func answer_out(status_out: UnsafePointer<Int>, tag: Int, code: Int) unsafe {
+    stamp(code)
+    status_out[0] = tag
+}
+
+/// Keep `code` as the raw code of the calling thread's last failure.
+public func stamp(code: Int) unsafe {
+    let at = own()
+    if at >= 0 {
+        word(codes(), at)[0].store(code)
+    } else {
+        SPARE_CODE = code
+    }
+}
+
+/// The raw code of the calling thread's last failure, 0 before one.
+public func raw_code() unsafe -> Int {
+    let at = own()
+    if at >= 0 {
+        return word(codes(), at)[0].load()
+    }
+    SPARE_CODE
+}
+
+/// Spend one operation of the calling thread's budget (`sosstdstart.budget`
+/// over the thread's row): 1, and a full budget again, when it ran out, else 0.
+public func tick() unsafe -> Int {
+    let at = own()
+    if at < 0 {
+        return budget_tick(&SPARE_BUDGET)
+    }
+    budget_tick(&word(budgets(), at)[0])
+}
+
+/// Give the calling thread its full budget: a park ceded already.
+public func reset() unsafe {
+    let at = own()
+    if at < 0 {
+        budget_reset(&SPARE_BUDGET)
+        return
+    }
+    budget_reset(&word(budgets(), at)[0])
+}

@@ -1090,3 +1090,90 @@ SOS: process teardown handles=''',
 ]
 expect-clean-exit = false
 expect-status = 64
+
+[[case]]
+name = "console_held_first"
+# A process with a console adopted and a writer installed, whose other thread
+# is held in the writer for good, panics (`tests/console-held`, `first`). The
+# panic cannot have the output lock, which the held thread keeps, so it does not
+# sync the console, which takes it: it goes on to the kernel's op with its text.
+expect-out = [
+  "{banner}",
+  "SOS: process fault: the program panicked process={two} text=panic at main.saw:",
+  ": SOS consoleheld: first\nSOS: process teardown handles=",
+  " process={two}\n",
+  "root: client ended status=131086",
+]
+timeout-s = 120
+
+[case.image-file]
+riscv32 = "console_held_first.toml"
+riscv32-flat = "console_held_first_flat.toml"
+arm64 = "console_held_first_arm64.toml"
+
+[[case]]
+name = "console_held_second"
+# The same process, whose panic is in the writer for good, and another thread
+# panics meanwhile (`tests/console-held`, `second`): the second panic does not
+# sync the console either, and goes to the kernel's op alone.
+expect-out = [
+  "{banner}",
+  "SOS: process fault: the program panicked process={two} text=panic at main.saw:",
+  ": SOS consoleheld: second\nSOS: process teardown handles=",
+  " process={two}\n",
+  "root: client ended status=131086",
+]
+timeout-s = 120
+
+[case.image-file]
+riscv32 = "console_held_second.toml"
+riscv32-flat = "console_held_second_flat.toml"
+arm64 = "console_held_second_arm64.toml"
+
+[[case]]
+name = "console_held_mutant_first_syncs"
+# The first panic that did not get the output lock syncs the console by a plain
+# take of it.
+like = "console_held_first"
+red-by = ["QEMU hung"]
+timeout-s = 40
+timeout-red = "the panic takes the output lock in the console's sync, which the held thread keeps for good, so only the harness's timeout ends the process"
+
+[[case.mutate]]
+package = "kernel/sysapi"
+file = "src/install.saw"
+old = '''
+import sos.rt.{set_abort_hook, console_sync_held}'''
+new = '''
+import sos.rt.{set_abort_hook, console_sync_held, console_sync}'''
+
+[[case.mutate]]
+package = "kernel/sysapi"
+file = "src/install.saw"
+old = '''
+        let _ = console_sync_held()
+    }'''
+new = '''
+        let _ = console_sync_held()
+    } else {
+        let _ = console_sync()
+    }'''
+
+[[case]]
+name = "console_held_mutant_second_syncs"
+# Every panic syncs the console by a plain take of the output lock before the
+# writer is offered the text, as when no writer is installed.
+like = "console_held_second"
+red-by = ["QEMU hung"]
+timeout-s = 40
+timeout-red = "the second panic takes the output lock in the console's sync, which the first holds while its writer waits for good, so only the harness's timeout ends the process"
+
+[[case.mutate]]
+package = "kernel/sysapi"
+file = "src/rt.saw"
+old = '''
+    if ABORT_HOOK.load() == 0 {
+        let _ = console_sync()
+    }'''
+new = '''
+    let _ = console_sync()'''

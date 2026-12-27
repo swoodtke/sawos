@@ -10,20 +10,18 @@ import nsproto.{Frame, Request, BODY_BYTES, AREA_BYTES}
 import sos.{PipeInlet, PipeReply, PipeMsg, PipeHandles, PipeAreas, SosStatus}
 import sosstd.kernel.{Claim, Conn, Failure, Kernel, Opened, Resolve, Target}
 import sosstdstart.{Slots}
+import sosstd.gate.{Inlets}
 import std.mutex.{Mutex}
 
 /// The namespace server's connection number.
 static NAMESPACE: Int = 0
 
-/// The inlets and claims the kernel side holds.
-struct Table: NoCopy {
-    inlets: Slots<PipeInlet>,
-    claims: Vector<PipeReply?>,
-}
-
-/// The kernel side of one process.
+/// The kernel side of one process: the inlets and the claims it holds. The
+/// inlets are behind a gate, which a panic's text asks without waiting
+/// (`conn_address`).
 public struct PortKernel: NoCopy {
-    private table: Mutex<Table>,
+    private inlets: Inlets<PipeInlet>,
+    private claims: Mutex<Vector<PipeReply?>>,
 }
 
 /// The first byte of an `Ok` reply.
@@ -32,31 +30,31 @@ static STATUS_OK: UInt8 = 0
 extension PortKernel {
     /// A kernel side with no connection.
     public static func new() -> PortKernel {
-        PortKernel(table: Mutex(value: Table(inlets: Slots.new(), claims: Vector<PipeReply?>())))
+        PortKernel(inlets: Inlets<PipeInlet>.new(),
+                   claims: Mutex(value: Vector<PipeReply?>()))
     }
 
     /// Keep `inlet` as the namespace server's connection.
     public func adopt_namespace(&self, inlet: PipeInlet) {
         let boxed = try! Box.make(move inlet)
-        borrow var t = self.table.lock() {
-            t.inlets.put_first(move boxed)
-        }
+        self.inlets.put_first(move boxed)
     }
 
     /// Keep `inlet` as a new connection, and answer its number.
     public func adopt(&self, inlet: PipeInlet) -> Result<Conn, Failure> {
         let boxed = try Box.make(move inlet) catch { return Failure.Broken }
-        let put = borrow var t = self.table.lock() { t.inlets.put(move boxed) }
+        let put = self.inlets.put(move boxed)
         let id = try put catch { return Failure.Broken }
         return Conn(id: id)
     }
 
     /// The address of the inlet of connection `conn`, or 0: the panic path's
-    /// look, which it makes once the descriptor table has said it is free.
+    /// look, which it makes once the descriptor table has said it is free. It
+    /// does not wait for the inlets' lock: a panic of the thread that holds it,
+    /// or of another while it is held, has 0 and sends its text by the
+    /// kernel's own line (`sosstd.gate.address_unless_held`).
     public func conn_address(&self, conn: Conn) -> UInt {
-        borrow var t = self.table.lock() {
-            if conn.id > 0 { t.inlets.address(conn.id) } else { 0 }
-        }
+        self.inlets.conn_address(conn.id)
     }
 
     /// The address of the inlet of `to`.
@@ -65,7 +63,7 @@ extension PortKernel {
             case Namespace -> NAMESPACE,
             case Description(conn) -> conn.id,
         }
-        let found = borrow var t = self.table.lock() { t.inlets.address(id) }
+        let found = self.inlets.address(id)
         if found == 0 {
             return if id == NAMESPACE { Failure.Absent } else { Failure.Broken }
         }
@@ -157,9 +155,9 @@ extension PortKernel {
     /// The claim `claim` names, out of the table.
     func take_claim(&self, claim: &Claim) -> PipeReply? {
         var taken: PipeReply? = None
-        borrow var t = self.table.lock() {
-            if claim.id >= 0 && claim.id < t.claims.len() {
-                taken = t.claims[claim.id].take()
+        borrow var claims = self.claims.lock() {
+            if claim.id >= 0 && claim.id < claims.len() {
+                taken = claims[claim.id].take()
             }
         }
         return move taken
@@ -199,15 +197,15 @@ extension PortKernel: Kernel {
         let at = try self.inlet_at(&Target.Description(conn))
         let frame = req.encode()
         let reply = try post_at(at, &frame) catch { return failure_of(error) }
-        let id = borrow var t = self.table.lock() {
+        let id = borrow var claims = self.claims.lock() {
             var found = 0
-            while found < t.claims.len() && t.claims[found] != None {
+            while found < claims.len() && claims[found] != None {
                 found = found + 1
             }
-            if found == t.claims.len() {
-                try t.claims.push(None) catch { return Failure.Broken }
+            if found == claims.len() {
+                try claims.push(None) catch { return Failure.Broken }
             }
-            t.claims[found] = move reply
+            claims[found] = move reply
             found
         }
         return Claim(id: id)
@@ -242,7 +240,7 @@ extension PortKernel: Kernel {
     }
 
     func release(&self, conn: Conn) {
-        let gone = borrow var t = self.table.lock() { t.inlets.take(conn.id) }
+        let gone = self.inlets.take(conn.id)
         let _ = move gone
     }
 }

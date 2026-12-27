@@ -12,6 +12,7 @@
 //! thread that panics inside a window sets the flag itself and, being the
 //! one that asks next, is told it is held and never waits for itself.
 
+import sosstdstart.{Slots}
 import std.mutex.{Mutex}
 
 /// A value behind a lock, with a flag that says a window is open.
@@ -37,5 +38,67 @@ extension Gate<T> {
     /// Whether a window is open now, in any thread or task.
     public func is_held(&self) -> Bool {
         self.inside.load() != 0
+    }
+}
+
+/// The address of the box in slot `id` of the table behind `gate`, or 0: for the
+/// panic path, which may be in a window of the table itself (the thread that
+/// panics holds the lock, and a lock is not reentrant) or in another's. It asks
+/// whether a window is open first and answers 0, the text then going by the
+/// kernel's own line, and never waits on a window that is not its own.
+public func address_unless_held<T>(gate: &Gate<Slots<T>>, id: Int) unsafe -> UInt {
+    if gate.is_held() {
+        return 0
+    }
+    borrow var slots = gate.lock() { slots.address(id) }
+}
+
+/// The connections of a process behind a gate: each in a box of its own, so its
+/// address holds while the table grows, and the panic's look at one
+/// (`conn_address`) waits for no window.
+public struct Inlets<T>: NoCopy {
+    table: Gate<Slots<T>>,
+}
+
+extension Inlets<T> {
+    public static func new() -> Inlets<T> {
+        Inlets(table: Gate.new(Slots<T>.new()))
+    }
+
+    /// Keep `boxed` as connection 0.
+    public func put_first(&self, boxed: Box<T>) {
+        borrow var slots = self.table.lock() {
+            slots.put_first(move boxed)
+        }
+    }
+
+    /// Keep `boxed` as a new connection and answer its number.
+    public func put(&self, boxed: Box<T>) -> Result<Int, AllocError> {
+        borrow var slots = self.table.lock() { slots.put(move boxed) }
+    }
+
+    /// The box of connection `id`, taken out of the table.
+    public func take(&self, id: Int) -> Box<T>? {
+        borrow var slots = self.table.lock() { slots.take(id) }
+    }
+
+    /// The address of the box of connection `id`, or 0, once the lock is had.
+    public func address(&self, id: Int) unsafe -> UInt {
+        borrow var slots = self.table.lock() { slots.address(id) }
+    }
+
+    /// The same for the panic path, which does not wait: 0 while a window of the
+    /// table is open, whose it is whoever's, and for connection 0 too, which is
+    /// the namespace server's.
+    public func conn_address(&self, id: Int) unsafe -> UInt {
+        if id > 0 { address_unless_held(&self.table, id) } else { 0 }
+    }
+
+    /// A window of the table, as `Gate.lock` has: waits for the lock, then lends
+    /// the table.
+    public func lock(&self) borrows(sync) -> &var Slots<T> {
+        borrow var slots = self.table.lock() {
+            lend slots
+        }
     }
 }

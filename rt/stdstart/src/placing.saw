@@ -1,0 +1,97 @@
+//! Where a stack and its guard go.
+//!
+//! A guard is a page mapped read-only for the process's life, with a `room` of
+//! addresses above it that no later mapping may take, and the stack must begin
+//! where the room ends: an access just below the stack then faults in the
+//! room, a load as a store, and a frame that steps over the room lands on the
+//! page. The kernel places a mapping at the first gap that holds it, so once the
+//! heap has given something back, the two need not meet. A placing maps the
+//! guard and the stack and compares their addresses; when they do not meet it
+//! keeps that guard where it is, which also keeps the gap it lay in from the
+//! next one, takes the stack out again and tries a new pair, and at the end
+//! gives the guards it kept back.
+
+/// Why the system refused a mapping.
+public enum Refusal {
+    /// A quota row, or the handle table.
+    case Quota,
+    /// Memory or a place for it.
+    case NoRoom,
+}
+
+@synthesize
+extension Refusal: Equatable {}
+
+/// Why a placing did not make a pair.
+public enum NoPlace {
+    /// The system refused a mapping.
+    case Refused(why: Refusal),
+    /// Every try made a guard and a stack that do not meet.
+    case Apart,
+}
+
+@synthesize
+extension NoPlace: Equatable {}
+
+/// The bytes of a guard page and of the room above it.
+public static GUARD_PAGE: UInt = 4096
+public static GUARD_ROOM: UInt = 65536
+
+/// How many pairs a placing tries.
+public static PLACEMENTS: Int = 8
+
+/// The mappings a placing makes, over the system or over a fake of it. Each
+/// answers the mapping's base address.
+public trait Mapper {
+    /// Make what the placing needs that is not a mapping, before any is made.
+    func prepare(&var self) unsafe -> Result<Void, Refusal>
+    /// Map the guard page, with its room, and keep the mapping as the current
+    /// guard.
+    func map_guard(&var self) unsafe -> Result<UInt, Refusal>
+    /// Map the stack, and keep the mapping as the current stack.
+    func map_stack(&var self) unsafe -> Result<UInt, Refusal>
+    /// Give up the current stack's mapping: it is not where the guard's room
+    /// ends.
+    func unmap_stack(&var self) unsafe
+    /// Keep the current guard's mapping out of the way of the next, and
+    /// forget it as the current one.
+    func set_guard_aside(&var self) unsafe
+    /// Take the current guard's mapping out too: the pair it lay in is not made.
+    func unmap_guard(&var self) unsafe
+    /// Unmap each guard set aside.
+    func release_aside(&var self) unsafe
+}
+
+/// Make a guard and a stack that meet. On success the mapper holds them as its
+/// current guard and its current stack, and the base of each is answered.
+///
+/// What the placing needs besides mappings (the stack's memory, the heap's room
+/// for the guards it may set aside, the thread's record) is made first
+/// (`Mapper.prepare`), so that no step after a mapping can be refused for want of
+/// it, and a mapping is never left with nothing to hold it.
+public func place<M: Mapper>(mapper: &var M) unsafe -> Result<UInt, NoPlace> {
+    try mapper.prepare() catch {
+        return NoPlace.Refused(error)
+    }
+    var tries = 0
+    while tries < PLACEMENTS {
+        let guard_base = try mapper.map_guard() catch {
+            mapper.release_aside()
+            return NoPlace.Refused(error)
+        }
+        let stack_base = try mapper.map_stack() catch {
+            mapper.unmap_guard()
+            mapper.release_aside()
+            return NoPlace.Refused(error)
+        }
+        if stack_base == guard_base + GUARD_PAGE + GUARD_ROOM {
+            mapper.release_aside()
+            return stack_base
+        }
+        mapper.unmap_stack()
+        mapper.set_guard_aside()
+        tries = tries + 1
+    }
+    mapper.release_aside()
+    return NoPlace.Apart
+}

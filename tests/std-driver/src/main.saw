@@ -4,6 +4,8 @@
 //!   - `plain`: fd 1 is a sink this program serves, and its lines are written
 //!     on this program's own fd 1;
 //!   - `none`: no descriptor at all;
+//!   - `split`: fd 1 is a sink that nobody serves, and fds 0 and 2 are another,
+//!     served: a program's output is held and its errors are read;
 //!   - `served`: fds 0, 1 and 2 are the one sink, served;
 //!   - `stalled`: the same sink, which nobody serves, so a request to it is
 //!     never answered;
@@ -102,7 +104,7 @@ func status_line(fd: &PipeInlet?, program: &Vector<String>, status: Int) {
 /// Spawn `program` as `how` says, answering its pid, or 0 after saying why not.
 /// A sink the driver serves is `sink`.
 func start(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?, program: &Vector<String>, how: String,
-           sink: &var procdkit.Sink) -> Int {
+           sink: &var procdkit.Sink, dead: &var procdkit.Sink) -> Int {
     var errno = 0
     var pid = 0
     // A signal the parent left ignored is a word of the spawn.
@@ -118,6 +120,15 @@ func start(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?, program: &Vector<S
         let (e, p) = procdkit.spawn(&ns, &proc, &program, 0, 0, sink.inlet.take())
         errno = e
         pid = p
+    } else if how == "split" {
+        let env = Vector<String>()
+        errno = procdkit.stall_split(&ns, &proc, &program, &env, &dead.inlet, &sink.inlet)
+        if errno == 0 {
+            let (e, p) = procdkit.spawn_go(&proc)
+            errno = e
+            pid = p
+        }
+        let _ = sink.inlet.take()
     } else {
         var env = Vector<String>()
         if how == "env" {
@@ -152,7 +163,12 @@ func run(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?, program: &Vector<Str
         procdkit.say(&fd, "posixrun: FAILED: the sink is not made")
         return
     }
-    let pid = start(&ns, &proc, &fd, &program, how, &var sink)
+    // The sink of `split`'s fd 1, which stays unserved and open until the end.
+    var dead = try procdkit.sink_make() catch {
+        procdkit.say(&fd, "posixrun: FAILED: the sink is not made")
+        return
+    }
+    let pid = start(&ns, &proc, &fd, &program, how, &var sink, &var dead)
     if pid == 0 { return }
     if how == "int" || how == "intign" {
         // Said once the program is computing: the signal is the terminal's `^C`
@@ -201,9 +217,10 @@ func run_pair(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?, program: &Vecto
         procdkit.say(&fd, "posixrun: FAILED: the sink is not made")
         return
     }
-    let one = start(&ns, &proc, &fd, &program, "plain", &var first)
+    var spare = try! procdkit.sink_make()
+    let one = start(&ns, &proc, &fd, &program, "plain", &var first, &var spare)
     if one == 0 { return }
-    let two = start(&ns, &proc, &fd, &program, "plain", &var second)
+    let two = start(&ns, &proc, &fd, &program, "plain", &var second, &var spare)
     if two == 0 { return }
     let _ = procdkit.serve_up(&first.waiter, "", &fd)
     let _ = procdkit.serve_up(&second.waiter, "", &fd)

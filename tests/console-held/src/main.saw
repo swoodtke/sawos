@@ -1,0 +1,93 @@
+// A process written with `main`, in an image that names a console with no
+// tick, with a writer installed (`sos.install`) and its panic's wait for the
+// output lock bounded. The image chooses the role (`heldrole`):
+//
+//   first   another thread is held in the writer for good, and `main` panics:
+//           the panic cannot take the output lock, so it does not sync the
+//           console, which takes it, and goes on to the kernel's op with its
+//           text;
+//   second  `main`'s panic is in the writer for good, which holds the lock,
+//           and another thread panics meanwhile: it does not sync either, and
+//           goes to the kernel's op alone.
+//
+// Nothing it does allocates.
+
+import heldrole.{ROLE}
+import sos.install.{install, set_panic_bound, STREAM_PANIC}
+import sos.{SosStatus}
+import sosmain
+
+extern "C" {
+    func sos_rt_write(ptr: UnsafePointer<Int8>, len: UInt)
+    func sos_rt_yield()
+}
+
+/// The bound of a panic's wait, in nanoseconds.
+static BOUND_NS: UInt64 = 1000000000
+
+/// Nonzero once the line that is held in the writer is there, and once the
+/// panic's request is.
+static HELD: Atomic<Int>
+static WAITING: Atomic<Int>
+
+/// Nonzero once the first line has passed.
+static PASSED: Atomic<Int>
+
+func writer(stream: UInt, at: UInt, len: UInt) unsafe sync -> Int {
+    if stream == STREAM_PANIC {
+        if ROLE == 1 {
+            return -1
+        }
+        WAITING.store(1)
+        while { sos_rt_yield() }
+    }
+    if ROLE == 1 && PASSED.compare_exchange(0, 1).is_err() {
+        HELD.store(1)
+        while { sos_rt_yield() }
+    }
+    sos_rt_write(at as UnsafePointer<Int8>, len)
+    0
+}
+
+func wait(deadline: UInt64, seen: Int) sync -> UInt {
+    0
+}
+
+static STACK_WORDS: Int = 4096
+unsafe static var STACK: [UInt; STACK_WORDS] = [0; STACK_WORDS]
+
+func top() unsafe -> UInt {
+    ((&var STACK) as UnsafePointer<UInt>) as UInt +
+        (STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
+}
+
+/// The thread held in the writer (`first`), or the one that panics beside the
+/// panic that waits for good (`second`).
+func other(arg: UInt) unsafe sync -> UInt {
+    if ROLE == 1 {
+        print("SOS consoleheld: a line held in the writer")
+        return 0
+    }
+    while WAITING.load() == 0 {
+        sos_rt_yield()
+    }
+    panic("SOS consoleheld: second")
+}
+
+func main() unsafe -> Result<Void, SosStatus> {
+    try install(wait: wait, write: writer) catch {
+        print("SOS consoleheld: the install was refused")
+        return
+    }
+    set_panic_bound(BOUND_NS)
+    print("SOS consoleheld: installed")
+    let thread = try sosmain.context().process().thread_create(
+        run: other, arg: 0, stack_top: top())
+    try thread.start()
+    if ROLE == 1 {
+        while HELD.load() == 0 {
+            sos_rt_yield()
+        }
+    }
+    panic("SOS consoleheld: first")
+}

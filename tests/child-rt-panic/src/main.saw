@@ -18,21 +18,76 @@
 //   second   the writer, on this thread, waits for good; another thread
 //            panics meanwhile, and goes to the kernel's op without the lock
 //            the first holds, and without calling the writer.
+//   plain    a plain `print` of a second thread waits for the lock for as long
+//            as the first thread holds it in the writer, past the bound of a
+//            panic's text, and is not a claim: the writer is never in two
+//            threads' lines at once;
+//   report   a thread that claims the output lock while another is held in the
+//            writer for good gives up at the bound, and its `print_error`'s
+//            text goes to the writer's bounded send, which refuses it; the
+//            claim's end drops that text, and the report of a panic that
+//            follows, whose sink is handed no text, has the report's own;
+//   claims   two threads fail their claims together, and each goes on;
+//   taken    as `report`, but the writer takes the error text it is given
+//            (`STREAM_REPORT`): the program goes on;
+//   ends     the instant that a text without the lock is bounded by is the
+//            failed claim's, and the panic's is the same;
+//   once     a text that the writer refused is not tried again by the same
+//            claim's later writes;
+//   woken    a wake that came before the claim does not end it: it waits for
+//            the lock, which is free in a while, and has it;
+//   mark     a thread held in the writer is still inside it after another
+//            thread's bounded send (a write after a failed claim) has been
+//            made, so a `print` it makes there does not reach the writer
+//            again.
 //
 // The writer says each request of the panic's stream, and how the text it was
 // given ends; a line of `print` is forwarded as it is.
 
 import ritrial.{TRIAL}
 import sos.{SosStatus}
-import sos.install.{install, STREAM_PANIC}
+import sos.exec.{now_ns}
+import sos.install.{install, set_panic_bound, panic_ends, send_ends, failed_claim_ends, STREAM_PANIC,
+                    STREAM_REPORT}
 import sosmain
 
 extern "C" {
     func sos_rt_write(ptr: UnsafePointer<Int8>, len: UInt)
     func sos_rt_yield()
+    func sos_thread_id() safe -> UInt
+    func sos_thread_wake(id: UInt) safe -> UInt
     func __saw_rt_write(ptr: UnsafePointer<Int8>, len: Int) -> Int
     func __saw_rt_write_line(parts: UnsafePointer<Int8>, count: UInt) -> Int
+    func __saw_rt_output_lock()
+    func __saw_rt_output_unlock()
+    func __saw_rt_write_error(ptr: UnsafePointer<Int8>, len: Int)
+    func __saw_rt_panic(ptr: UnsafePointer<Int8>, len: Int) -> Never
 }
+
+/// The bound of a panic's text and of a claim, in nanoseconds, and a wait past
+/// it.
+static BOUND_NS: UInt64 = 1000000000
+static PAST_NS: UInt64 = 3000000000
+static HOLD_NS: UInt64 = 300000000
+static PAST_32_BITS_NS: UInt64 = 4400000000
+
+/// How many threads are in the writer for a line, whether two were at once, and
+/// the progress of the trials' threads.
+static IN: Atomic<Int>
+static OVERLAP: Atomic<Int>
+static FIRST: Atomic<Int>
+static ARMED: Atomic<Int>
+static B_READY: Atomic<Int>
+static B_DONE: Atomic<Int>
+static HELD: Atomic<Int>
+static DONE: Atomic<Int>
+static SENT: Atomic<Int>
+static REPORTS: Atomic<Int>
+unsafe static var CLAIM_AT: UInt64 = 0
+static DEPTH: Atomic<Int>
+static NESTED: Atomic<Int>
+static HOLDER_DONE: Atomic<Int>
+
 
 /// How many requests of the panic's stream the writer has had.
 static CALLS: Atomic<Int>
@@ -66,7 +121,86 @@ func tail(at: UInt, len: UInt) unsafe -> UInt32 {
 static BIG_BYTES: Int = 5000
 unsafe static var BIG: [UInt8; BIG_BYTES] = [0x78u8; BIG_BYTES]
 
+/// The writer of `plain`: a line takes the processor for a while, and the first
+/// holds it past the bound of a claim.
+func writer_plain(at: UInt, len: UInt) unsafe sync -> Int {
+    if IN.fetch_add(1) != 0 {
+        OVERLAP.store(1)
+    }
+    if ARMED.load() != 0 && FIRST.compare_exchange(0, 1).is_ok() {
+        while B_READY.load() == 0 {
+            sos_rt_yield()
+        }
+        let began = now_ns()!
+        while now_ns()! < began + PAST_NS {
+            sos_rt_yield()
+        }
+    }
+    sos_rt_write(at as UnsafePointer<Int8>, len)
+    let _ = IN.fetch_sub(1)
+    0
+}
+
+/// The writer of `report` and `claims`: the first line passes, the second is
+/// held for good, and the panic's stream refuses everything it is given.
+func writer_held(stream: UInt, at: UInt, len: UInt) unsafe sync -> Int {
+    if stream == STREAM_PANIC {
+        if TRIAL == 14 {
+            says(2, panic_ends() == CLAIM_AT)
+        }
+        return -1
+    }
+    if stream == STREAM_REPORT {
+        let _ = REPORTS.fetch_add(1)
+        if TRIAL == 13 {
+            let taken = "SOS rtclaim: the report was taken\n"
+            sos_rt_write(taken.c_string()!, taken.len() as UInt)
+            return 0
+        }
+        if TRIAL == 14 {
+            says(1, send_ends() == CLAIM_AT)
+        }
+        return -1
+    }
+    if FIRST.compare_exchange(0, 1).is_ok() {
+        sos_rt_write(at as UnsafePointer<Int8>, len)
+        return 0
+    }
+    HELD.store(1)
+    while { sos_rt_yield() }
+}
+
+/// The writer of `mark`: the second line is held until the other thread's send
+/// has been made, and then prints a line of its own, inside the writer.
+func writer_mark(stream: UInt, at: UInt, len: UInt) unsafe sync -> Int {
+    if stream == STREAM_PANIC || stream == STREAM_REPORT {
+        return -1
+    }
+    if DEPTH.fetch_add(1) != 0 {
+        NESTED.store(1)
+    }
+    if FIRST.compare_exchange(0, 1).is_err() && ARMED.compare_exchange(0, 1).is_ok() {
+        HELD.store(1)
+        while SENT.load() == 0 {
+            sos_rt_yield()
+        }
+        print("SOS rtclaim: a line inside the writer")
+    }
+    sos_rt_write(at as UnsafePointer<Int8>, len)
+    let _ = DEPTH.fetch_sub(1)
+    0
+}
+
 func writer(stream: UInt, at: UInt, len: UInt) unsafe sync -> Int {
+    if TRIAL == 12 {
+        return writer_mark(stream, at, len)
+    }
+    if TRIAL == 9 {
+        return writer_plain(at, len)
+    }
+    if TRIAL == 10 || TRIAL == 11 || (TRIAL >= 13 && TRIAL <= 15) {
+        return writer_held(stream, at, len)
+    }
     if stream != STREAM_PANIC {
         if (TRIAL == 5 || TRIAL == 8) && REFUSING.load() != 0 {
             print("SOS rtpanic: a request of {} bytes, refused", len)
@@ -109,12 +243,84 @@ func wait(deadline: UInt64, seen: Int) sync -> UInt {
     0
 }
 
-static STACK_WORDS: Int = 1024
+static STACK_WORDS: Int = 4096
 unsafe static var STACK: [UInt; STACK_WORDS] = [0; STACK_WORDS]
+unsafe static var STACK_B: [UInt; STACK_WORDS] = [0; STACK_WORDS]
+unsafe static var STACK_C: [UInt; STACK_WORDS] = [0; STACK_WORDS]
 
 func top() unsafe -> UInt {
     ((&var STACK) as UnsafePointer<UInt>) as UInt +
         (STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
+}
+
+func top_b() unsafe -> UInt {
+    ((&var STACK_B) as UnsafePointer<UInt>) as UInt +
+        (STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
+}
+
+func top_c() unsafe -> UInt {
+    ((&var STACK_C) as UnsafePointer<UInt>) as UInt +
+        (STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
+}
+
+/// The second thread of `plain`: it prints a line, which waits for the first's.
+func plain_second(arg: UInt) unsafe sync -> UInt {
+    B_READY.store(1)
+    print("SOS rtclaim: line B")
+    B_DONE.store(1)
+    0
+}
+
+/// The thread of `mark` that the writer holds until the send is made.
+func marked(arg: UInt) unsafe sync -> UInt {
+    print("SOS rtclaim: the held line")
+    HOLDER_DONE.store(1)
+    0
+}
+
+/// The thread of `woken` that holds the output lock for a while.
+func lock_holder(arg: UInt) unsafe sync -> UInt {
+    __saw_rt_output_lock()
+    HELD.store(1)
+    let began = now_ns()!
+    while now_ns()! < began + HOLD_NS {
+        sos_rt_yield()
+    }
+    __saw_rt_output_unlock()
+    0
+}
+
+/// Say whether the instant a send is bounded by is the failed claim's: written
+/// straight to the console, since `print` waits for the lock that is held for
+/// good by another thread.
+func says(kind: Int, same: Bool) unsafe sync {
+    var line = "SOS rtclaim: the report's instant is the claim's: false\n"
+    if kind == 1 && same {
+        line = "SOS rtclaim: the report's instant is the claim's: true\n"
+    }
+    if kind == 2 {
+        line = if same { "SOS rtclaim: the panic's instant is the claim's: true\n" } else {
+            "SOS rtclaim: the panic's instant is the claim's: false\n"
+        }
+    }
+    sos_rt_write(line.c_string()!, line.len() as UInt)
+}
+
+/// The thread of `report` and `claims` that the writer holds for good.
+func holder(arg: UInt) unsafe sync -> UInt {
+    print("SOS rtclaim: the held line")
+    0
+}
+
+/// A thread of `claims`: it claims the lock while the holder has it, which
+/// fails, writes the text of a `print_error`, and ends its claim.
+func claimer(arg: UInt) unsafe sync -> UInt {
+    __saw_rt_output_lock()
+    let text = "SOS rtclaim: a claim that failed\n"
+    __saw_rt_write_error(text.c_string()!, text.len())
+    __saw_rt_output_unlock()
+    let _ = DONE.fetch_add(1)
+    0
 }
 
 /// The other thread: it waits for the writer to wait, and panics.
@@ -131,6 +337,125 @@ func main() unsafe -> Result<Void, SosStatus> {
         return
     }
     print("SOS rtpanic: installed, trial {}", TRIAL)
+    if TRIAL >= 9 {
+        set_panic_bound(BOUND_NS)
+    }
+    if TRIAL == 9 {
+        ARMED.store(1)
+        let thread = try sosmain.context().process().thread_create(
+            run: plain_second, arg: 0, stack_top: top())
+        try thread.start()
+        print("SOS rtclaim: line A")
+        while B_DONE.load() == 0 {
+            sos_rt_yield()
+        }
+        print("SOS rtclaim: overlap={}", OVERLAP.load())
+        return
+    }
+    if TRIAL == 12 {
+        let held = try sosmain.context().process().thread_create(
+            run: marked, arg: 0, stack_top: top())
+        try held.start()
+        while HELD.load() == 0 {
+            sos_rt_yield()
+        }
+        __saw_rt_output_lock()
+        let text = "SOS rtclaim: a claim that failed\n"
+        __saw_rt_write_error(text.c_string()!, text.len())
+        __saw_rt_output_unlock()
+        SENT.store(1)
+        while HOLDER_DONE.load() == 0 {
+            sos_rt_yield()
+        }
+        print("SOS rtclaim: nested={}", NESTED.load())
+        return
+    }
+    if TRIAL == 16 {
+        let held = try sosmain.context().process().thread_create(
+            run: lock_holder, arg: 0, stack_top: top())
+        try held.start()
+        while HELD.load() == 0 {
+            sos_rt_yield()
+        }
+        let _ = sos_thread_wake(sos_thread_id())
+        __saw_rt_output_lock()
+        let got = failed_claim_ends() == 0
+        __saw_rt_output_unlock()
+        let said = if got { "SOS rtclaim: the claim waited and has the lock\n" } else {
+            "SOS rtclaim: a wake that was latched ended the claim\n"
+        }
+        sos_rt_write(said.c_string()!, said.len() as UInt)
+        return
+    }
+    if TRIAL == 10 || TRIAL == 11 || (TRIAL >= 13 && TRIAL <= 15) {
+        let held = try sosmain.context().process().thread_create(
+            run: holder, arg: 0, stack_top: top())
+        try held.start()
+        while HELD.load() == 0 {
+            sos_rt_yield()
+        }
+    }
+    if TRIAL == 10 {
+        // The clock is past what 32 bits of nanoseconds hold, as it is on
+        // riscv32 four seconds into a boot, before the claims are made.
+        let begun = now_ns()!
+        while now_ns()! < begun + PAST_32_BITS_NS {
+            sos_rt_yield()
+        }
+        let said = "SOS rtclaim: print_error text\n"
+        let report = "SOS rtclaim: the report"
+        __saw_rt_output_lock()
+        __saw_rt_write_error(said.c_string()!, said.len())
+        __saw_rt_output_unlock()
+        __saw_rt_output_lock()
+        __saw_rt_write_error(report.c_string()!, report.len())
+        __saw_rt_panic(report.c_string()!, 0)
+    }
+    if TRIAL == 13 {
+        let said = "SOS rtclaim: print_error text\n"
+        __saw_rt_output_lock()
+        __saw_rt_write_error(said.c_string()!, said.len())
+        __saw_rt_output_unlock()
+        let went = "SOS rtclaim: the program went on\n"
+        sos_rt_write(went.c_string()!, went.len() as UInt)
+        return
+    }
+    if TRIAL == 14 {
+        let said = "SOS rtclaim: print_error text\n"
+        let report = "SOS rtclaim: the report"
+        __saw_rt_output_lock()
+        CLAIM_AT = failed_claim_ends()
+        __saw_rt_write_error(said.c_string()!, said.len())
+        __saw_rt_write_error(report.c_string()!, report.len())
+        __saw_rt_panic(report.c_string()!, report.len())
+    }
+    if TRIAL == 15 {
+        let said = "SOS rtclaim: print_error text\n"
+        __saw_rt_output_lock()
+        __saw_rt_write_error(said.c_string()!, said.len())
+        __saw_rt_write_error(said.c_string()!, said.len())
+        __saw_rt_write_error(said.c_string()!, said.len())
+        __saw_rt_output_unlock()
+        let once = if REPORTS.load() == 1 { "SOS rtclaim: the writer was asked once\n" } else {
+            "SOS rtclaim: the writer was asked again\n"
+        }
+        sos_rt_write(once.c_string()!, once.len() as UInt)
+        return
+    }
+    if TRIAL == 11 {
+        let first = try sosmain.context().process().thread_create(
+            run: claimer, arg: 0, stack_top: top_b())
+        let second = try sosmain.context().process().thread_create(
+            run: claimer, arg: 0, stack_top: top_c())
+        try first.start()
+        try second.start()
+        while DONE.load() < 2 {
+            sos_rt_yield()
+        }
+        let both = "SOS rtclaim: both claims failed and returned\n"
+        sos_rt_write(both.c_string()!, both.len() as UInt)
+        panic("SOS rtpanic: end")
+    }
     if TRIAL == 4 {
         let thread = try sosmain.context().process().thread_create(
             run: other, arg: 0, stack_top: top())

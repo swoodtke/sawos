@@ -1,0 +1,123 @@
+//! The mutex and the condition a blocked thread waits on (`runtime/ABI.md`,
+//! "The operations on an initialized gate"): the two slots std reserves, 64
+//! bytes each, and the operations on them.
+//!
+//! A mutex is the one-word lock of spec §7, in the slot's first word. A
+//! condition is a list of the threads waiting on it (`sosstdstart.Waiters`)
+//! behind a lock word of its own, and no kernel object: a waiter puts itself on
+//! the list, gives up the mutex, parks wakeable, and a broadcast takes the IDs
+//! and wakes each, the kernel keeping a wake that comes before the park. A wait
+//! may return with no broadcast, and every caller asks its condition again.
+
+import sos.{sos_park, sos_thread_id, sos_thread_wake}
+import sosstdstart.{WAITERS, Waiters}
+
+extern "C" {
+    func __saw_rt_lock_acquire(state: UnsafePointer<Int>)
+    func __saw_rt_lock_release(state: UnsafePointer<Int>)
+    func __saw_rt_lock_try_acquire(state: UnsafePointer<Int>) -> Int
+    func sos_rt_wait_until(deadline: UInt64)
+    func sos_rt_wait_clear()
+}
+
+/// What std reserves for each, and what a condition holds of it.
+static SLOT_BYTES: Int = 64
+
+struct CondSlot {
+    held: Int,
+    list: Waiters,
+}
+
+static_assert(sizeof<CondSlot>() <= SLOT_BYTES, "a condition lies in its slot")
+
+/// A wait word that names no instant and parks wakeable.
+static NEVER: UInt64 = 0xFFFF_FFFF_FFFF_FFFF
+
+static OK: Int = 0
+
+func lock_word(slot: UInt) unsafe -> UnsafePointer<Int> {
+    slot as UnsafePointer<Int>
+}
+
+@export("__saw_rt_pthread_mutex_init_default")
+func rt_mutex_init(m: UnsafePointer<UInt8>) unsafe -> Int {
+    UnsafeMemory<Int, Normal>(m as UInt).write(0)
+    OK
+}
+
+@export("__saw_rt_pthread_mutex_lock")
+func rt_mutex_lock(m: UnsafePointer<UInt8>) unsafe {
+    __saw_rt_lock_acquire(lock_word(m as UInt))
+}
+
+@export("__saw_rt_pthread_mutex_unlock")
+func rt_mutex_unlock(m: UnsafePointer<UInt8>) unsafe {
+    __saw_rt_lock_release(lock_word(m as UInt))
+}
+
+@export("__saw_rt_pthread_mutex_try_lock")
+func rt_mutex_try_lock(m: UnsafePointer<UInt8>) unsafe -> Int {
+    __saw_rt_lock_try_acquire(lock_word(m as UInt))
+}
+
+@export("__saw_rt_pthread_mutex_destroy")
+func rt_mutex_destroy(m: UnsafePointer<UInt8>) unsafe {
+}
+
+@export("__saw_rt_pthread_cond_init_default")
+func rt_cond_init(c: UnsafePointer<UInt8>) unsafe -> Int {
+    UnsafeMemory<CondSlot, Normal>(c as UInt).write(CondSlot(held: 0, list: Waiters.empty()))
+    OK
+}
+
+func cond_at(c: UnsafePointer<UInt8>) unsafe -> UnsafePointer<CondSlot> {
+    (c as UInt) as UnsafePointer<CondSlot>
+}
+
+func held_word(slot: UnsafePointer<CondSlot>) unsafe -> UnsafePointer<Int> {
+    (&var slot[0].held) as UnsafePointer<Int>
+}
+
+@export("__saw_rt_pthread_cond_wait")
+func rt_cond_wait(c: UnsafePointer<UInt8>, m: UnsafePointer<UInt8>) unsafe {
+    let slot = cond_at(c)
+    let me = UInt32.from(truncating: sos_thread_id())
+    __saw_rt_lock_acquire(held_word(slot))
+    let added = slot[0].list.add(me)
+    __saw_rt_lock_release(held_word(slot))
+    if not added {
+        panic("sosstd: more threads wait on a condition than a process has")
+    }
+    rt_mutex_unlock(m)
+    sos_rt_wait_until(NEVER)
+    let _ = sos_park()
+    sos_rt_wait_clear()
+    __saw_rt_lock_acquire(held_word(slot))
+    let _ = slot[0].list.remove(me)
+    __saw_rt_lock_release(held_word(slot))
+    rt_mutex_lock(m)
+}
+
+@export("__saw_rt_pthread_cond_broadcast")
+func rt_cond_broadcast(c: UnsafePointer<UInt8>) unsafe {
+    let slot = cond_at(c)
+    var ids: [UInt32; WAITERS] = [0; WAITERS]
+    __saw_rt_lock_acquire(held_word(slot))
+    let n = slot[0].list.len()
+    var i = 0
+    while i < n {
+        ids[i] = slot[0].list.at(i)
+        i = i + 1
+    }
+    slot[0].list.clear()
+    __saw_rt_lock_release(held_word(slot))
+    i = 0
+    while i < n {
+        let _ = sos_thread_wake(ids[i] as UInt)
+        i = i + 1
+    }
+}
+
+@export("__saw_rt_pthread_cond_destroy")
+func rt_cond_destroy(c: UnsafePointer<UInt8>) unsafe {
+}

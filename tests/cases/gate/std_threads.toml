@@ -1,0 +1,364 @@
+format = 1
+
+[[case]]
+name = "std_threads"
+# An ordinary Saw program that has threads (`tests/std-threads`), built over the
+# standard library's runtime and started by `procd`
+# (`tests/images/std_threads_arm64.toml`), four times. As a Mac runs it (the
+# first), its output is the host's, line for line: two threads that add under a
+# `Mutex`, a channel, each thread's own error code, a thread joined for its
+# result thirty times and thirty detached, which sixty stacks at once would not
+# fit, and a condition that wakes five. Then to the limit of the threads a
+# process has, 8 with `main`, and the error of the one past it; with a thread
+# that runs over its stack, where the kernel's fault line has its stack pointer
+# for the address and the process ends by `SIGSEGV`, beside a
+# thread that does not; a panic while another thread is held in a line that
+# nothing reads, which ends the program, by `SIGABRT`, with its text on the
+# kernel's line; with standard output held and standard error read, error lines
+# that do not end the program, and a panic after one, and beside five, whose text
+# is on standard error; error lines beside a thread that prints and two that talk
+# over channels; and what each thread has of its own.
+arches = ["arm64"]
+image-file = { arm64 = "std_threads_arm64.toml" }
+timeout-s = 180
+expect-out = [
+  "{banner}",
+  "SOS posixrun: fd1: posixrun: /bin/std-threads a status 0\n",
+  "SOS posixrun: fd1: limit: 7 threads, then resources exhausted\n",
+  "SOS posixrun: fd1: limit: joined 7\n",
+  "SOS posixrun: fd1: posixrun: /bin/std-threads limit status 0\n",
+  "SOS posixrun: fd1: posixrun: /bin/std-threads overflow status 11\n",
+  "SOS: process fault: the program panicked process=",
+  "SOS posixrun: fd1: posixrun: /bin/std-threads held status 6\n",
+  "SOS posixrun: fd1: errors: the first, 42 with a part\n",
+  "SOS posixrun: fd1: errors: the second\n",
+  "SOS posixrun: fd1: posixrun: /bin/std-threads errors status 1792\n",
+  "SOS posixrun: fd1: second: a claim that fails\n",
+  "SOS posixrun: fd1: posixrun: /bin/std-threads second status 6\n",
+  "SOS posixrun: fd1: posixrun: /bin/std-threads crowd status 6\n",
+  "SOS posixrun: fd1: natural: the program goes on\n",
+  "SOS posixrun: fd1: posixrun: /bin/std-threads natural status 1792\n",
+  "SOS posixrun: fd1: words: codes 2 17 0\n",
+  "SOS posixrun: fd1: words: budgets 0 1\n",
+  "SOS posixrun: fd1: words: spawn 0, join of itself -14, join 0\n",
+  "SOS posixrun: fd1: words: deep true\n",
+  "SOS posixrun: fd1: words: after a mkdir 17, a realpath 2, a listing 2\n",
+  "SOS posixrun: fd1: posixrun: /bin/std-threads words status 0\n",
+]
+expect-regex = [
+  'SOS: fault store-access-fault cause=0x[0-9a-f]+ epc=0x[0-9a-f]+ tval=(0x[0-9a-f]+) ra=0x[0-9a-f]+ sp=\1\n',
+  'text=panic at main.saw:\d+: held: the panic that cannot have the lock',
+  'SOS posixrun: fd1: panic at main.saw:\d+: second: the panic after it\n',
+  'SOS posixrun: fd1: panic at main.saw:\d+: crowd: the panic beside 5 claims\n',
+]
+expect-absent = ["FAILED", "overflow: not reached"]
+
+[case.same-as-host]
+package = "tests/std-threads"
+args = ["a", "b c"]
+files = { "data/words.txt" = "tests/std-threads/data/words.txt" }
+dirs = ["tmp"]
+prefix = "SOS posixrun: fd1: "
+then = "posixrun: /bin/std-threads a status 0"
+
+[[case]]
+name = "std_threads_mutant_stack_reused"
+# A stack is given to a thread while another is on it.
+like = "std_threads"
+red-by = ["/bin/std-threads a status 0"]
+timeout-s = 60
+timeout-red = "two threads on one stack run over each other's frames, and where they end is the machine's to say: a thread that returns into another's frame, or waits for a wake that no one sends, and the harness's timeout is what ends the case"
+
+[[case.mutate]]
+package = "rt/stdstart"
+file = "src/stacks.saw"
+old = '''
+if self.states[i] == SlotState.Free && free == SLOTS {'''
+new = '''
+if (self.states[i] == SlotState.Free || self.states[i] == SlotState.Running) && free == SLOTS {'''
+
+[[case]]
+name = "std_threads_mutant_room"
+# The guard's room is not asked of the system, so a stack that is made after it does not meet it.
+like = "std_threads"
+red-by = ["missing expected output"]
+
+[[case.mutate]]
+package = "rt/stdport"
+file = "src/threads.saw"
+old = '''
+let map = try self.kept[0].process!.map(&memory, MapAccess.Read as UInt32, room: GUARD_ROOM) catch {'''
+new = '''
+let map = try self.kept[0].process!.map(&memory, MapAccess.Read as UInt32) catch {'''
+
+[[case]]
+name = "std_threads_mutant_error_code"
+# Two threads share the raw code of their last failure.
+like = "std_threads"
+red-by = ["the guest"]
+
+[[case.mutate]]
+package = "rt/stdport"
+file = "src/words.saw"
+old = '''
+        if word(keys(), i)[0].load() == key {
+            return i
+        }'''
+new = '''
+        if true {
+            return i
+        }'''
+
+[[case]]
+name = "std_threads_mutant_limit_tag"
+# A spawn refused for want of a thread's row is not `Exhausted`.
+like = "std_threads"
+red-by = ["limit: 7 threads, then resources exhausted"]
+
+[[case.mutate]]
+package = "rt/stdport"
+file = "src/threads.saw"
+old = '''
+    if status == SosStatus.QuotaExceeded || status == SosStatus.NoResource || status == SosStatus.NoMemory {'''
+new = '''
+    if false {'''
+
+[[case]]
+name = "std_threads_mutant_panic_bound"
+# The first panic waits for the output lock for good.
+like = "std_threads"
+red-by = ["the program panicked"]
+timeout-s = 60
+timeout-red = "the panic waits for an output lock that a thread holds in a line nothing reads, and nothing ends the process but the harness's timeout"
+
+[[case.mutate]]
+package = "rt/stdport"
+file = "src/lib.saw"
+old = '''
+    set_panic_bound(PANIC_NS)
+'''
+new = '''
+    set_panic_bound(0)
+'''
+
+[[case]]
+name = "std_threads_mutant_detached_kept"
+# A detached thread's stack is not taken back by the next spawn: thirty of them need sixty mappings, more than the program has.
+like = "std_threads"
+red-by = ["missing expected output"]
+
+[[case.mutate]]
+package = "rt/stdport"
+file = "src/threads.saw"
+old = '''
+    let kept = kept_at()
+    reap(kept)
+'''
+new = '''
+    let kept = kept_at()
+'''
+
+[[case]]
+name = "std_threads_mutant_joined_kept"
+# A joined thread's stack is not free when its join returns.
+like = "std_threads"
+red-by = ["missing expected output"]
+
+[[case.mutate]]
+package = "rt/stdport"
+file = "src/threads.saw"
+old = '''
+    borrow var t = kept_at()[0].threads.lock() {
+        retire(&var t, slot)
+    }
+    0
+}
+
+/// Settle with'''
+new = '''
+    0
+}
+
+/// Settle with'''
+
+[[case]]
+name = "std_threads_mutant_claim_unbounded"
+# The output lock is not a claim: a panic whose report takes it while another
+# thread is held in a write that nobody serves waits for good.
+like = "std_threads"
+red-by = ["the program panicked"]
+timeout-s = 60
+timeout-red = "the report of the panic takes the output lock, which the held thread keeps for good, and nothing wakes either thread, so the kernel's deadlock stop or the harness's timeout is what ends the case"
+
+[[case.mutate]]
+package = "kernel/sysapi"
+file = "src/install.saw"
+old = '''
+    let _ = set_claim_hook(Int.from(truncating: claim.address()))
+'''
+new = '''
+    let _ = claim.address()
+'''
+
+[[case]]
+name = "std_threads_mutant_text_lost"
+# The message the report wrote is not given back to the panic's end, which the
+# report's sink hands none.
+like = "std_threads"
+red-by = ["the program panicked"]
+
+[[case.mutate]]
+package = "rt/common"
+file = "src/lib.saw"
+old = '''
+        if len == 0 && stashed != 0 && STASH_OWNER'''
+new = '''
+        if false && STASH_OWNER'''
+
+[[case]]
+name = "std_threads_mutant_leave_keeps_row"
+# A thread that has ended keeps its row of words: after sixteen the rows are all taken.
+like = "std_threads"
+red-by = ["words: codes 2 17 0"]
+
+[[case.mutate]]
+package = "rt/stdport"
+file = "src/words.saw"
+old = '''
+        word(keys(), at)[0].store(0)
+'''
+new = '''
+        word(keys(), at)[0].load()
+'''
+
+[[case]]
+name = "std_threads_mutant_row_keeps_code"
+# A new thread has the code of the one that had its row before.
+like = "std_threads"
+red-by = ["words: codes 2 17 0"]
+
+[[case.mutate]]
+package = "rt/stdport"
+file = "src/words.saw"
+old = '''
+            word(codes(), i)[0].store(0)
+'''
+new = '''
+            word(codes(), i)[0].load()
+'''
+
+[[case]]
+name = "std_threads_mutant_one_budget"
+# Every thread spends one budget.
+like = "std_threads"
+red-by = ["words: budgets 0 1"]
+
+[[case.mutate]]
+package = "rt/stdport"
+file = "src/words.saw"
+old = '''
+    budget_tick(&word(budgets(), at)[0])'''
+new = '''
+    budget_tick(&SPARE_BUDGET)'''
+
+[[case]]
+name = "std_threads_mutant_self_join"
+# A thread that joins itself is let through.
+like = "std_threads"
+red-by = ["join of itself -14"]
+timeout-s = 60
+timeout-red = "a thread that joins itself waits for its own end for good, and the harness's timeout ends the case"
+
+[[case.mutate]]
+package = "rt/stdport"
+file = "src/threads.saw"
+old = '''
+    if rec[0].key == thread_key() {
+        return answer(TAG_INVALID, 0)
+    }
+'''
+new = '''
+'''
+
+[[case]]
+name = "std_threads_mutant_small_stack"
+# A thread has 256 KiB of stack.
+like = "std_threads"
+red-by = ["words: deep true"]
+
+[[case.mutate]]
+package = "rt/stdport"
+file = "src/threads.saw"
+old = '''
+static STACK_LEN: UInt = 0x80000'''
+new = '''
+static STACK_LEN: UInt = 0x40000'''
+
+[[case]]
+name = "std_threads_mutant_tag_unstamped"
+# A tag left in a status word keeps the code of the failure before.
+like = "std_threads"
+red-by = ["a realpath 2"]
+
+[[case.mutate]]
+package = "rt/stdport"
+file = "src/files.saw"
+old = '''
+    stamp(error.code())
+    tag_of(error.code())'''
+new = '''
+    tag_of(error.code())'''
+
+[[case]]
+name = "std_threads_mutant_answer_unstamped"
+# A failure answered by tag keeps the code of the one before.
+like = "std_threads"
+red-by = ["words: codes 2 17 0"]
+
+[[case.mutate]]
+package = "rt/stdport"
+file = "src/words.saw"
+old = '''
+    stamp(code)
+    0 - tag'''
+new = '''
+    0 - tag'''
+
+[[case]]
+name = "std_threads_mutant_report_ends"
+# The error text sent without the lock ends the program as a panic does.
+like = "std_threads"
+red-by = ["errors: the second"]
+
+[[case.mutate]]
+package = "rt/stdport"
+file = "src/lib.saw"
+old = '''
+        return panic_text(at, len, false)'''
+new = '''
+        return panic_text(at, len, true)'''
+
+[[case]]
+name = "std_threads_mutant_few_rows"
+# A claim has a row for four threads, and a fifth has none.
+like = "std_threads"
+red-by = ["QEMU hung"]
+timeout-s = 60
+timeout-red = "the fifth claim has no row, so its error text waits for the lock that the held thread keeps for good, and the panic beside it waits behind it"
+
+[[case.mutate]]
+package = "rt/common"
+file = "src/lib.saw"
+old = '''
+public static CLAIM_ROWS: Int = 16'''
+new = '''
+public static CLAIM_ROWS: Int = 4'''
+
+[[case.mutate]]
+package = "rt/stdport"
+file = "src/threads.saw"
+old = '''
+static_assert(CLAIM_ROWS >= SLOTS, "a claim of the output lock has a row for each thread a process may have")
+'''
+new = '''
+'''

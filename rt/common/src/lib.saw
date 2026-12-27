@@ -320,10 +320,16 @@ func rt_write_line(parts: UnsafePointer<Int8>, count: UInt) unsafe -> Int {
 @export("__saw_rt_write_error")
 func rt_write_error(ptr: UnsafePointer<Int8>, len: UInt) unsafe {
     if OUTPUT_HOOK.load() != 0 {
-        rt_output_lock()
-        let answer = through_hook(HOOK_ERROR, ptr as UInt, len)
-        rt_output_unlock()
-        if answer != HOOK_NATIVE {
+        let me = sos_rt_thread_id()
+        let row = if (OUTPUT.load() & ~waiters_bit()) == me { -1 } else { claim_find(me) }
+        if row < 0 {
+            rt_output_lock()
+            let answer = through_hook(HOOK_ERROR, ptr as UInt, len)
+            rt_output_unlock()
+            if answer != HOOK_NATIVE {
+                return
+            }
+        } else if try_bounded(row, me, ptr, len) {
             return
         }
     }
@@ -334,26 +340,185 @@ func rt_write_error(ptr: UnsafePointer<Int8>, len: UInt) unsafe {
 /// it, and std's `systemerror`, `net`, `thread` and `taskgroup` call it. It
 /// answers 0 because nothing is stamped: SOS keeps no errno.
 @export("__saw_rt_last_raw_code")
-func rt_last_raw_code() -> Int {
-    0
+func rt_last_raw_code() unsafe -> Int {
+    let address = RAW_CODE_HOOK.load()
+    if address == 0 {
+        return 0
+    }
+    let read = FuncPointer<() sync -> Int>.from_raw(UInt.from(truncating: address) as UnsafePointer<UInt8>)
+    read()
+}
+
+/// The function that takes the output lock as a claim, or 0 (`sos.install`).
+/// It answers 0 when the lock is taken, and the instant it gave up at, in
+/// nanoseconds on the Monotonic clock, when it is not (never 0).
+static CLAIM_HOOK: Atomic<Int>
+
+/// Install the claim at `address`, once: answers whether this call did.
+public func set_claim_hook(address: Int) -> Bool {
+    CLAIM_HOOK.compare_exchange(0, address).is_ok()
+}
+
+/// The claims that failed, a row for each thread that holds one, of two words:
+/// the thread, and how its writes went (and `CLAIM_ENDS`, the instant its claim
+/// gave up at). A claim that failed is that thread's own fact, which its next
+/// `__saw_rt_output_unlock` ends, and which no other thread's claim touches.
+/// There is a row for each thread a process may have, so that a claim always
+/// finds one (`sos.install` holds the number to the program's threads).
+public static CLAIM_ROWS: Int = 16
+static CLAIM_ROW_WORDS: Int = 2
+unsafe static var CLAIMS: [Int; 32] = [0; 32]
+
+/// The instant each row's claim gave up at, which only the row's thread reads
+/// and writes: a full 64 bits, which the clock passes 32 of in four seconds.
+unsafe static var CLAIM_ENDS: [UInt64; 16] = [0; 16]
+
+/// How the writes of a failed claim go: none yet, one taken since (the
+/// writer's bounded send took it), one refused with its text kept, and one
+/// refused after that, from which nothing more is tried.
+static CLAIM_FRESH: Int = 0
+static CLAIM_LIVE: Int = 2
+static CLAIM_KEPT: Int = 1
+static CLAIM_WEDGED: Int = 3
+
+/// The text a failed claim's first refused write left, for the panic's end of
+/// the same thread: its thread, its length and a copy of its bytes (the most the
+/// kernel reads of a panic's text), so that nothing refers to the writer's
+/// memory after the call.
+static STASH_BYTES: Int = 256
+static STASH_OWNER: Atomic<Int>
+static STASH_LEN: Atomic<Int>
+unsafe static var STASH: [UInt8; 256] = [0; 256]
+
+/// Word `k` of row `i` of the claims, as an atomic.
+func claim_word(i: Int, k: Int) unsafe -> UnsafePointer<Atomic<Int>> {
+    let base = ((&var CLAIMS) as UnsafePointer<Int>) as UInt
+    (base &+ (((i * CLAIM_ROW_WORDS + k) as UInt) &* (sizeof<Int>() as UInt))) as UnsafePointer<Atomic<Int>>
+}
+
+/// The row of thread `me`, or -1.
+func claim_find(me: Int) unsafe -> Int {
+    var i = 0
+    while i < CLAIM_ROWS {
+        if claim_word(i, 0)[0].load() == me {
+            return i
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// Take a row for thread `me`, or -1 when all are taken.
+func claim_reserve(me: Int) unsafe -> Int {
+    var i = 0
+    while i < CLAIM_ROWS {
+        if claim_word(i, 0)[0].compare_exchange(0, me).is_ok() {
+            CLAIM_ENDS[i] = 0
+            claim_word(i, 1)[0].store(CLAIM_FRESH)
+            return i
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// End row `i`'s claim, and the text it kept.
+func claim_free(i: Int, me: Int) unsafe {
+    if STASH_OWNER.load() == me {
+        STASH_LEN.store(0)
+        STASH_OWNER.store(0)
+    }
+    claim_word(i, 0)[0].store(0)
+}
+
+/// The instant the calling thread's failed claim gave up at, or 0 when it has
+/// none.
+public func claim_failed_ends() unsafe -> UInt64 {
+    let row = claim_find(sos_rt_thread_id())
+    if row < 0 {
+        return 0
+    }
+    CLAIM_ENDS[row]
+}
+
+/// Keep a copy of `len` bytes at `ptr` for thread `me`'s panic, unless a text
+/// is kept already.
+func keep_text(me: Int, ptr: UnsafePointer<Int8>, len: UInt) unsafe {
+    if STASH_OWNER.compare_exchange(0, me).is_err() {
+        return
+    }
+    var n = len
+    let most = STASH_BYTES as UInt
+    if n > most {
+        n = most
+    }
+    let dst = ((&var STASH) as UnsafePointer<UInt8>) as UInt
+    var i: UInt = 0
+    while i != n {
+        UnsafeMemory<UInt8, Normal>(dst &+ i).write(UnsafeMemory<UInt8, Normal>((ptr as UInt) &+ i).read())
+        i = i &+ 1
+    }
+    STASH_LEN.store(Int.from(truncating: n))
+}
+
+/// A write of a failed claim's: the writer's bounded send, which does not wait
+/// for the lock another thread keeps. Whether it was taken. A refusal keeps a
+/// copy of the first one's text for the panic's end, and ends the tries.
+func try_bounded(row: Int, me: Int, ptr: UnsafePointer<Int8>, len: UInt) unsafe -> Bool {
+    let state = claim_word(row, 1)
+    let how = state[0].load()
+    if how == CLAIM_KEPT || how == CLAIM_WEDGED {
+        return false
+    }
+    let answer = through_hook(HOOK_BOUNDED, ptr as UInt, len)
+    if answer == 0 {
+        state[0].store(CLAIM_LIVE)
+        return true
+    }
+    if answer == HOOK_NATIVE {
+        return false
+    }
+    if how == CLAIM_FRESH {
+        keep_text(me, ptr, len)
+        state[0].store(CLAIM_KEPT)
+    } else {
+        state[0].store(CLAIM_WEDGED)
+    }
+    false
+}
+
+/// The function that answers the raw code of the calling thread's last failure,
+/// or 0: a runtime that stamps one installs it (`sos.install`).
+static RAW_CODE_HOOK: Atomic<Int>
+
+/// Install the function at `address`, once: answers whether this call did.
+public func set_raw_code_hook(address: Int) -> Bool {
+    RAW_CODE_HOOK.compare_exchange(0, address).is_ok()
 }
 
 /// The panic sink: claim the output lock, and hand the text to this side's
 /// end. The lock is never given back, so no other thread's line is written
 /// after the panic began; a line another thread is writing is finished first.
-/// The first panic waits for the lock as long as that takes, even while the
-/// holder is inside an installed writer that does not return (a line into a
-/// pipe nobody reads). A panic that comes while another thread's is under
-/// way waits for nothing, once a writer is installed.
+/// With a writer installed the panic's end takes the lock by the bound of a
+/// panic's text (`sos.install`), so a holder that is inside the writer for good
+/// (a line into a pipe nobody reads) does not hold the panic back; a panic that
+/// comes while another thread's is under way waits for nothing.
 ///
 /// Check-free by construction, like the hooks under it: it does no arithmetic
 /// at all, so there is nothing here that could raise the panic it is in the
 /// middle of reporting.
 @export("__saw_rt_panic")
 func rt_panic(ptr: UnsafePointer<Int8>, len: UInt) unsafe -> Never {
-    if OUTPUT_HOOK.load() != 0 && not claim_panic() {
-        // Another thread's panic is under way and holds the lock, possibly
-        // for good: this one goes to the end without waiting for it.
+    if OUTPUT_HOOK.load() != 0 {
+        // With an output installed the lock is the end's to take: it waits for
+        // it for the bound of a panic's text and goes on without it
+        // (`rt_output_lock_bounded`), and a second thread's panic, which
+        // another's holds up, waits for nothing.
+        let stashed = STASH_LEN.load()
+        if len == 0 && stashed != 0 && STASH_OWNER.load() == sos_rt_thread_id() {
+            sos_rt_abort((((&var STASH) as UnsafePointer<UInt8>) as UInt) as UnsafePointer<Int8>,
+                         UInt.from(truncating: stashed), AbortCode.Panic as UInt32)
+        }
         sos_rt_abort(ptr, len, AbortCode.Panic as UInt32)
     }
     rt_output_lock()
@@ -379,6 +544,10 @@ public static HOOK_LINE: UInt = 0
 public static HOOK_WRITE: UInt = 1
 public static HOOK_ERROR: UInt = 2
 
+/// What the error stream is asked for after a claim of the output lock failed,
+/// which is without the lock: the writer's bounded send of a panic's text.
+public static HOOK_BOUNDED: UInt = 3
+
 /// What a hook answers but for 0, the write's done: `HOOK_NATIVE` leaves the
 /// write to this side's own writer, and `HOOK_REFUSED` ends the process. A
 /// program's writer has a refusal of any other number than 0, so what installs
@@ -388,9 +557,6 @@ public static HOOK_REFUSED: Int = 2
 
 /// The installed function's address, or 0.
 static OUTPUT_HOOK: Atomic<Int>
-
-/// The thread whose panic is under way, or 0.
-static PANIC_BY: Atomic<Int>
 
 /// End the process: the installed function refused a write. The seams answer
 /// 0 always, which is what lets the compiler leave `print`'s check of their
@@ -415,19 +581,6 @@ func through_hook(kind: UInt, a: UInt, b: UInt) unsafe -> Int {
     let hook = FuncPointer<(UInt, UInt, UInt) sync -> Int>.from_raw(
         UInt.from(truncating: address) as UnsafePointer<UInt8>)
     hook(kind, a, b)
-}
-
-/// Claim the process's panic for the calling thread: whether it is the first
-/// to panic, or panics again while it is in its own panic.
-func claim_panic() unsafe -> Bool {
-    let me = sos_rt_thread_id()
-    PANIC_BY.compare_exchange(0, me).is_ok() || PANIC_BY.load() == me
-}
-
-/// Whether another thread's panic is under way while a hook is installed.
-public func panic_is_foreign() unsafe -> Bool {
-    let by = PANIC_BY.load()
-    by != 0 && by != sos_rt_thread_id()
 }
 
 // -----------------------------------------------------------------------------
@@ -637,9 +790,10 @@ func rt_dealloc(ptr: UnsafePointer<Int8>, size: UInt, align: UInt) unsafe {
 // The kernel answers the wait with a refusal, being one context that never
 // finds the lock held by another, and the hand-off with nothing.
 //
-// The ABI's claim priority (a claim is served before plain writes) and its
-// bound on a claim's wait are not kept: the only claimer is the panic sink,
-// and it waits only for a line already being written.
+// The ABI's claim priority (a claim is served before plain writes) is not kept.
+// Its bound on a claim's wait is, with a writer installed: `__saw_rt_output_lock`
+// and the panic's end wait by it (`rt_output_claim`, `rt_output_lock_bounded`),
+// and a plain write waits for as long as it takes.
 
 extern "C" {
     func sos_rt_thread_id() -> Int
@@ -676,6 +830,11 @@ static OUTPUT_REVOKED: Atomic<Int>
 /// at compile time.
 public static OUTPUT_WAITERS_BIT: UInt = UInt.max ^ (UInt.max >> 1)
 
+/// What a lock wait answers when another thread's wake ended it early
+/// (`SosStatus.Woken`, spec §7), which says nothing of the lock. This is written
+/// below `sosabi`, so `sos.rt` holds the two equal at compile time.
+public static LOCK_WAIT_WOKEN: UInt = 13
+
 func waiters_bit() -> Int {
     Int.from(truncating: OUTPUT_WAITERS_BIT)
 }
@@ -687,7 +846,6 @@ func output_word() unsafe -> UInt {
 
 /// Take the output lock, waiting while another thread holds it. A thread that
 /// holds it already takes it again.
-@export("__saw_rt_output_lock")
 public func rt_output_lock() unsafe {
     let me = sos_rt_thread_id()
     if (OUTPUT.load() & ~waiters_bit()) == me {
@@ -695,7 +853,8 @@ public func rt_output_lock() unsafe {
         return
     }
     while OUTPUT.compare_exchange(0, me).is_err() {
-        if sos_rt_lock_wait(output_word()) != 0 {
+        let answer = sos_rt_lock_wait(output_word())
+        if answer != 0 && answer != LOCK_WAIT_WOKEN {
             output_revoked()
             return
         }
@@ -709,6 +868,34 @@ public func rt_output_lock() unsafe {
     OUTPUT_DEPTH.store(1)
 }
 
+/// Take the output lock as `rt_output_lock` does, but answer `false` where that
+/// would wait for good: the wait is as long as the calling thread's wait word
+/// says (spec §7), and one that the kernel ends early, by the word's deadline or
+/// the holder's end, is a lock not taken. The panic's end takes the lock this
+/// way, with the deadline of the text's bound, so a thread held in a write that
+/// nobody serves does not hold the panic back.
+public func rt_output_lock_bounded() unsafe -> Bool {
+    let me = sos_rt_thread_id()
+    if (OUTPUT.load() & ~waiters_bit()) == me {
+        OUTPUT_DEPTH.store(OUTPUT_DEPTH.load() &+ 1)
+        return true
+    }
+    while OUTPUT.compare_exchange(0, me).is_err() {
+        // A wake that was latched ends a wakeable wait early with `Woken`,
+        // which is no word on the lock: go round, until the deadline or the
+        // holder's end says it.
+        let answer = sos_rt_lock_wait(output_word())
+        if answer != 0 && answer != LOCK_WAIT_WOKEN {
+            return false
+        }
+        if (OUTPUT.load() & ~waiters_bit()) == me {
+            break
+        }
+    }
+    OUTPUT_DEPTH.store(1)
+    true
+}
+
 /// The holder is gone: panic, once. A later wait, the panic sink's included,
 /// goes on without the lock.
 func output_revoked() {
@@ -717,14 +904,58 @@ func output_revoked() {
     }
 }
 
+/// The output lock as the runtime's own seam gives it, which is a claim: a
+/// panic's report takes it first, `print_error` takes it round its parts, and
+/// a dump round its pieces. It waits for the bound of a panic's text, as far as
+/// the process can read a clock, and goes on without the lock past it, as
+/// runtime/ABI.md says of a claim; the thread then has a failed claim, which its
+/// next `__saw_rt_output_unlock` ends. A plain write waits for as long as it
+/// takes (`rt_output_lock`).
+@export("__saw_rt_output_lock")
+func rt_output_claim() unsafe {
+    let at = CLAIM_HOOK.load()
+    if at == 0 {
+        rt_output_lock()
+        return
+    }
+    let me = sos_rt_thread_id()
+    if (OUTPUT.load() & ~waiters_bit()) == me {
+        OUTPUT_DEPTH.store(OUTPUT_DEPTH.load() &+ 1)
+        return
+    }
+    var row = claim_find(me)
+    if row < 0 {
+        row = claim_reserve(me)
+    }
+    if row < 0 {
+        // Every row is a thread's, and a process has no more threads than rows:
+        // a claim that has none has nothing to say of a failure, and ends.
+        return
+    }
+    let take = FuncPointer<() sync -> UInt64>.from_raw(UInt.from(truncating: at) as UnsafePointer<UInt8>)
+    let gave_up = take()
+    if gave_up == 0 {
+        claim_free(row, me)
+        return
+    }
+    CLAIM_ENDS[row] = gave_up
+    claim_word(row, 1)[0].store(CLAIM_FRESH)
+}
+
 /// Give the output lock back once: the last give of a holder frees it, or,
 /// when the kernel has set the waiters bit, has the kernel hand it to the
-/// highest waiter. A give by a thread that does not hold the lock changes
-/// nothing.
+/// highest waiter. A give by a thread that does not hold the lock ends its
+/// failed claim, if it has one, and changes nothing else.
 @export("__saw_rt_output_unlock")
 public func rt_output_unlock() unsafe {
     let me = sos_rt_thread_id()
     if (OUTPUT.load() & ~waiters_bit()) != me {
+        if CLAIM_HOOK.load() != 0 {
+            let row = claim_find(me)
+            if row >= 0 {
+                claim_free(row, me)
+            }
+        }
         return
     }
     let depth = OUTPUT_DEPTH.load()

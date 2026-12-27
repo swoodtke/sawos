@@ -330,7 +330,7 @@ red-by = ["SOS rtpanic: writer call 1: the text ends in boom: true"]
 package = "kernel/sysapi"
 file = "src/install.saw"
 old = '''
-    let answer = call_writer(STREAM_PANIC, ptr, len)
+    let answer = send_bounded(STREAM_PANIC, me, ptr, len)
 '''
 new = '''
     let answer = call_writer(STREAM_ERR, ptr, len)
@@ -367,7 +367,7 @@ red-by = ["missing expected output"]
 package = "kernel/sysapi"
 file = "src/install.saw"
 old = '''
-    if WRITER_IN.load() == me || PANIC_OFFERED.compare_exchange(0, 1).is_err() {
+    if inside_writer(me) || PANIC_OFFERED.compare_exchange(0, 1).is_err() {
         return len
     }
 '''
@@ -388,10 +388,11 @@ timeout-red = "the second panic waits for the output lock, which the first threa
 package = "rt/common"
 file = "src/lib.saw"
 old = '''
-    if OUTPUT_HOOK.load() != 0 && not claim_panic() {
+        let stashed = STASH_LEN.load()
 '''
 new = '''
-    if false {
+        rt_output_lock()
+        let stashed = STASH_LEN.load()
 '''
 
 [[case]]
@@ -420,28 +421,10 @@ red-by = ["SOS rtpanic: installed, trial 7"]
 package = "kernel/sysapi"
 file = "src/install.saw"
 old = '''
-    if WRITER_IN.load() == me || PANIC_OFFERED.compare_exchange(0, 1).is_err() {
+    if inside_writer(me) || PANIC_OFFERED.compare_exchange(0, 1).is_err() {
 '''
 new = '''
     if PANIC_OFFERED.compare_exchange(0, 1).is_err() {
-'''
-
-[[case]]
-name = "rt_panic_mutant_foreign_syncs"
-# The second thread's panic waits for the console's sync, which takes the lock the first holds.
-like = "rt_panic_second_thread"
-timeout-s = 10
-timeout-red = "the second panic takes the output lock in the console's sync while the first thread holds it in its writer for good, so only the harness's timeout ends the process"
-red-by = ["SOS rtpanic: writer call 1: the text ends in boom: true"]
-
-[[case.mutate]]
-package = "rt/common"
-file = "src/lib.saw"
-old = '''
-    by != 0 && by != sos_rt_thread_id()
-'''
-new = '''
-    false
 '''
 
 [[case]]
@@ -454,7 +437,7 @@ red-by = ["SOS rtinstall: the two lines were 2 requests"]
 package = "kernel/sysapi"
 file = "src/install.saw"
 old = '''
-    if WRITER_IN.load() == me {
+    if inside_writer(me) {
         return HOOK_NATIVE
     }
 '''
@@ -539,12 +522,10 @@ package = "rt/common"
 file = "src/lib.saw"
 old = '''
     if OUTPUT_HOOK.load() != 0 {
-        rt_output_lock()
-        let answer = through_hook(HOOK_ERROR'''
+        let me = sos_rt_thread_id()'''
 new = '''
     if false {
-        rt_output_lock()
-        let answer = through_hook(HOOK_ERROR'''
+        let me = sos_rt_thread_id()'''
 
 [[case]]
 name = "rt_panic_bytes"
@@ -654,16 +635,318 @@ red-by = ["SOS edges: refused error of 9000"]
 package = "rt/common"
 file = "src/lib.saw"
 old = '''
-        if answer != HOOK_NATIVE {
-            return
-        }
-    }
-    sos_rt_write(ptr, len)
-'''
+            if answer != HOOK_NATIVE {
+                return
+            }
+        } else if try_bounded'''
 new = '''
-        if answer == 0 {
-            return
-        }
-    }
-    sos_rt_write(ptr, len)
-'''
+            if answer == 0 {
+                return
+            }
+        } else if try_bounded'''
+
+[[case]]
+name = "rt_claim_plain"
+# A plain `print` waits for the output lock for as long as its holder is in the
+# writer, past the bound of a claim, and is not a claim: the writer is never in
+# two lines at once. The first line holds the writer until the second thread
+# has begun and a span three times the bound has passed on the clock, which is
+# only ever short on a stalled host (and then the case passes untested).
+# `tests/child-rt-panic` says how, and what `plain` is.
+root-pkg = "tests/lock-launch"
+children = ["tests/child-rt-panic"]
+inputs = { ritrial = "tests/child-rt-panic/trials/plain.saw" }
+timeout-s = 120
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS rtpanic: installed, trial 9\n",
+  "SOS rtclaim: overlap=0\n",
+]
+expect-absent = ["overlap=1"]
+
+[[case]]
+name = "rt_claim_mutant_plain_claims"
+# The line seam takes the lock as a claim: it gives up at the bound and writes
+# its line while the first is in the writer.
+like = "rt_claim_plain"
+red-by = ["overlap=0"]
+
+[[case.mutate]]
+package = "rt/common"
+file = "src/lib.saw"
+old = '''
+    rt_output_lock()
+    let hooked = through_hook(HOOK_LINE'''
+new = '''
+    rt_output_claim()
+    let hooked = through_hook(HOOK_LINE'''
+
+[[case]]
+name = "rt_claim_report"
+# A thread's claim of the output lock, while another is held in the writer for
+# good, gives up at the bound, and the text of its `print_error` goes to the
+# writer's bounded send, which refuses it. The claim's end drops that text: the
+# report of a panic that follows, whose sink is handed none, has its own.
+# `tests/child-rt-panic` says how, and what `report` is.
+root-pkg = "tests/lock-launch"
+children = ["tests/child-rt-panic"]
+inputs = { ritrial = "tests/child-rt-panic/trials/report.saw" }
+timeout-s = 120
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS rtpanic: installed, trial 10\n",
+  "SOS rtclaim: print_error text\n",
+  "SOS: process fault: the program panicked process={one} text=SOS rtclaim: the report\nSOS: process teardown handles=",
+  "SOS heaplaunch: lock ended status=131086\n",
+]
+
+[[case]]
+name = "rt_claim_mutant_text_kept"
+# The claim's end does not drop the text it kept: the report's panic has the
+# print_error's.
+like = "rt_claim_report"
+red-by = ["text=SOS rtclaim: the report"]
+
+[[case.mutate]]
+package = "rt/common"
+file = "src/lib.saw"
+old = '''
+    if STASH_OWNER.load() == me {
+        STASH_LEN.store(0)'''
+new = '''
+    if false {
+        STASH_LEN.store(0)'''
+
+[[case]]
+name = "rt_claim_claims"
+# Two threads fail their claims of the output lock together, and each goes on:
+# a failed claim is the thread's own fact.
+# `tests/child-rt-panic` says how, and what `claims` is.
+root-pkg = "tests/lock-launch"
+children = ["tests/child-rt-panic"]
+inputs = { ritrial = "tests/child-rt-panic/trials/claims.saw" }
+timeout-s = 120
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS rtpanic: installed, trial 11\n",
+  "SOS rtclaim: both claims failed and returned\n",
+  "SOS: process fault: the program panicked process={one} text=panic at main.saw:",
+  ": SOS rtpanic: end\nSOS: process teardown handles=",
+  "SOS heaplaunch: lock ended status=131086\n",
+]
+
+[[case]]
+name = "rt_claim_mutant_one_row"
+# One thread's failed claim has room, and the second's waits for the lock as
+# a plain take, for good.
+like = "rt_claim_claims"
+red-by = ["QEMU hung"]
+timeout-s = 40
+timeout-red = "the second thread's claim has no row and takes the lock as a plain write does, which the held thread keeps for good, so nothing ends the process but the harness's timeout"
+
+[[case.mutate]]
+package = "rt/common"
+file = "src/lib.saw"
+old = '''
+    while i < CLAIM_ROWS {
+        if claim_word(i, 0)[0].compare_exchange(0, me).is_ok() {'''
+new = '''
+    while i < 1 {
+        if claim_word(i, 0)[0].compare_exchange(0, me).is_ok() {'''
+
+[[case]]
+name = "rt_claim_mark"
+# A thread held in the writer is inside it still after another thread's bounded
+# send (a write after a failed claim) has been made: the `print` it makes there
+# does not reach the writer again.
+# `tests/child-rt-panic` says how, and what `mark` is.
+root-pkg = "tests/lock-launch"
+children = ["tests/child-rt-panic"]
+inputs = { ritrial = "tests/child-rt-panic/trials/mark.saw" }
+timeout-s = 120
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS rtpanic: installed, trial 12\n",
+  "SOS rtclaim: nested=0\n",
+]
+expect-absent = ["nested=1"]
+
+[[case]]
+name = "rt_claim_mutant_mark_cleared"
+# The bounded send clears the mark of the thread that is in the writer.
+like = "rt_claim_mark"
+red-by = ["nested=0"]
+
+[[case.mutate]]
+package = "kernel/sysapi"
+file = "src/install.saw"
+old = '''
+            send_word(i)[0].store(0)
+            return answer'''
+new = '''
+            send_word(i)[0].store(0)
+            WRITER_IN.store(0)
+            return answer'''
+
+[[case]]
+name = "rt_claim_taken"
+# A thread's claim of the output lock fails while another is held in the writer
+# for good, and the error text it then writes goes to a writer that takes it: the
+# text is not written another way, and the program goes on (the case
+# `rt_claim_report` has a writer that refuses it).
+# `tests/child-rt-panic` says how, and what `taken` is.
+root-pkg = "tests/lock-launch"
+children = ["tests/child-rt-panic"]
+inputs = { ritrial = "tests/child-rt-panic/trials/claim_taken.saw" }
+timeout-s = 120
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS rtpanic: installed, trial 13\n",
+  "SOS rtclaim: the report was taken\n",
+  "SOS rtclaim: the program went on\n",
+]
+expect-absent = ["print_error text"]
+
+[[case]]
+name = "rt_claim_mutant_taken_written"
+# A text that the writer took is written the other way too.
+like = "rt_claim_taken"
+red-by = ["print_error text"]
+
+[[case.mutate]]
+package = "rt/common"
+file = "src/lib.saw"
+old = '''
+    if answer == 0 {
+        state[0].store(CLAIM_LIVE)
+        return true
+    }'''
+new = '''
+    if answer == 0 {
+        state[0].store(CLAIM_LIVE)
+        return false
+    }'''
+
+[[case]]
+name = "rt_claim_ends"
+# The instant that a text sent without the lock is bounded by is the failed
+# claim's, and the panic's is the same one: the lock and the text share the one
+# bound. The writer reads the instants it is given, and says whether they are the
+# claim's.
+# `tests/child-rt-panic` says how, and what `ends` is.
+root-pkg = "tests/lock-launch"
+children = ["tests/child-rt-panic"]
+inputs = { ritrial = "tests/child-rt-panic/trials/claim_ends.saw" }
+timeout-s = 120
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS rtpanic: installed, trial 14\n",
+  "SOS rtclaim: the report's instant is the claim's: true\n",
+  "SOS rtclaim: the panic's instant is the claim's: true\n",
+  "SOS: process fault: the program panicked process={one} text=SOS rtclaim: the report\nSOS: process teardown handles=",
+]
+
+[[case]]
+name = "rt_claim_mutant_send_own_instant"
+# A text sent without the lock has the instant of the panic alone.
+like = "rt_claim_ends"
+red-by = ["the report's instant is the claim's: true"]
+
+[[case.mutate]]
+package = "kernel/sysapi"
+file = "src/install.saw"
+old = '''
+    let ends = failed_claim_ends()
+    if ends != 0 { ends } else { PANIC_ENDS }'''
+new = '''
+    PANIC_ENDS'''
+
+[[case]]
+name = "rt_claim_mutant_panic_own_instant"
+# The panic begins its own bound after the claim's.
+like = "rt_claim_ends"
+red-by = ["the panic's instant is the claim's: true"]
+
+[[case.mutate]]
+package = "kernel/sysapi"
+file = "src/install.saw"
+old = '''
+    var ends = claim_failed_ends()
+    if ends <= 1 {'''
+new = '''
+    var ends: UInt64 = 0
+    if ends <= 1 {'''
+
+[[case]]
+name = "rt_claim_once"
+# A text that the writer refused is not offered again by the claim's later
+# writes: three error lines are one request.
+# `tests/child-rt-panic` says how, and what `once` is.
+root-pkg = "tests/lock-launch"
+children = ["tests/child-rt-panic"]
+inputs = { ritrial = "tests/child-rt-panic/trials/once.saw" }
+timeout-s = 120
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS rtpanic: installed, trial 15\n",
+  "SOS rtclaim: the writer was asked once\n",
+]
+
+[[case]]
+name = "rt_claim_mutant_asked_again"
+# A refused text is offered again by each later write.
+like = "rt_claim_once"
+red-by = ["asked once"]
+
+[[case.mutate]]
+package = "rt/common"
+file = "src/lib.saw"
+old = '''
+    if how == CLAIM_KEPT || how == CLAIM_WEDGED {
+        return false
+    }'''
+new = ''''''
+
+[[case]]
+name = "rt_claim_woken"
+# A wake that came before a claim of the output lock does not end it: the claim
+# waits for the lock, which its holder gives back in a while, and has it. The
+# wait is by the clock only in that the holder gives the lock back after a span;
+# a stalled host can only make the case pass without testing it.
+# `tests/child-rt-panic` says how, and what `woken` is.
+root-pkg = "tests/lock-launch"
+children = ["tests/child-rt-panic"]
+inputs = { ritrial = "tests/child-rt-panic/trials/woken.saw" }
+timeout-s = 120
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={two}",
+  "SOS rtpanic: installed, trial 16\n",
+  "SOS rtclaim: the claim waited and has the lock\n",
+]
+
+[[case]]
+name = "rt_claim_mutant_woken_ends"
+# A claim takes a wake for its lock having been given up by the holder.
+like = "rt_claim_woken"
+red-by = ["waited and has the lock"]
+
+[[case.mutate]]
+package = "rt/common"
+file = "src/lib.saw"
+old = '''
+        if answer != 0 && answer != LOCK_WAIT_WOKEN {
+            return false
+        }'''
+new = '''
+        if answer != 0 {
+            return false
+        }'''
+

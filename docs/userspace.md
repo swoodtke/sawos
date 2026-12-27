@@ -378,6 +378,42 @@ waits on a descriptor, or a call that hands itself to a thread, ends in a panic
 that names it. `tests/std-files` is a program that works on files, built for the
 host and for arm64, and the case that runs both holds the two outputs equal.
 
+**Its threads** (`Thread.spawn`, `join` and `detach`, a `Mutex` and a `Channel`
+between them) are kernel threads of the process, each on a stack of 512 KiB from
+the process's pool with a guard below it, as the main stack has: a page mapped
+read-only for the process's life, with a room of unmapped addresses above it that
+no later mapping may take, placed where the stack begins at the room's end
+(`rt/stdstart/src/placing.saw`). A stack that was made is kept, and the next
+thread takes the stack of one that has finished: at its join, or, for a detached
+thread, at the next spawn. A process has 8 threads and 48 mappings (a stack takes
+two), so the ninth thread is refused as `ResourcesExhausted`, as at a limit on a
+Mac. Each thread has the raw code of its last failure and its budget of
+operations that never wait to itself. A thread that runs over its stack ends the
+process by `SIGSEGV`, and `procd` says it by the address, `box (12): fault at
+0x7f0000`, as it says any data or instruction abort that the kernel's own line
+does not (the main stack's overflow keeps its own line). The output lock of a
+panic is waited for by one bound, one second in all, from the instant a claim of
+it began, and a panic goes on without the lock when a thread holds it in a line
+that nothing reads. Only the runtime's own `__saw_rt_output_lock` and the
+panic's end are claims (runtime/ABI.md): a claim waits for the bound, going
+round again at a wake that was latched, and goes on without the lock past it,
+and the thread then has a failed claim, which is its own (a row for each thread
+a process may have) and which its next `__saw_rt_output_unlock` ends. A plain
+`print` is not a claim and waits for as long as it takes. A write of the error
+stream after a failed claim is the writer's bounded send (`STREAM_REPORT`, which
+never ends the process, as the panic's text, `STREAM_PANIC`, does): it has what
+is left of the second, and never less than 250 ms; a send that the writer
+refuses is not tried again by that claim, and the first is kept, a copy, for the
+panic's end of that thread, whose sink is handed no text after a report. The
+claim's end drops it. The instants are 64 bits. A panic with a writer installed
+syncs the console only once it holds the lock, and not at all when it did not get
+it or is not the first. The text's look at the connection of descriptor 2 does
+not wait for the table's lock either: it answers none while a window of the table
+is open, whoever's it is, and the text goes by the kernel's op
+(`sosstd.gate.Inlets.conn_address`). The mutex and the condition std
+makes for a blocked thread are the one-word lock of spec §7 and a list of the
+threads that wait, woken by their IDs (`rt/stdport/src/gates.saw`).
+
 ## Where it runs
 
 The POSIX userspace is for boards whose hardware translates addresses, since a

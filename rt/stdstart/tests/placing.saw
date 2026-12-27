@@ -1,0 +1,266 @@
+// A guard and a stack that meet, over a model of the system's placing: a
+// mapping goes at the first gap that holds it, so a gap that holds the guard
+// and its room and not the stack breaks a pair, and the guard that was put
+// there stays, so the next pair is placed past it.
+
+import sosstdstart.harness.{check}
+import sosstdstart.placing.{GUARD_PAGE, GUARD_ROOM, Mapper, NoPlace, PLACEMENTS, Refusal, place}
+
+static LOW: UInt = 0x10_0000
+static HIGH: UInt = 0x100_0000_0000
+static STACK_LEN: UInt = 0x8_0000
+
+/// An address space: the ranges taken, in no order, each a start and an end.
+struct Space {
+    starts: Vector<UInt>,
+    ends: Vector<UInt>,
+    /// Mappings the model has seen, and unmapped.
+    maps: Int,
+    unmaps: Int,
+    /// The current guard and stack, and the guards set aside, by start.
+    at_guard: UInt,
+    at_stack: UInt,
+    aside: Vector<UInt>,
+    /// The refusal to make at the nth map (counted from 0), or none.
+    refuse_at: Int,
+    why: Refusal,
+    /// Whether the preparing is refused, how often it was made and how many
+    /// ranges were taken when it was.
+    prepare_refused: Bool,
+    prepares: Int,
+    mapped_at_prepare: Int,
+}
+
+extension Space: NoCopy {}
+
+extension Space {
+    static func new() -> Space {
+        Space(starts: Vector<UInt>(), ends: Vector<UInt>(), maps: 0, unmaps: 0, at_guard: 0, at_stack: 0,
+              aside: Vector<UInt>(), refuse_at: -1, why: Refusal.Quota, prepare_refused: false, prepares: 0,
+              mapped_at_prepare: 0)
+    }
+
+    /// Take `len` bytes at the first gap that holds them, from `LOW`.
+    func put(&var self, len: UInt) -> UInt {
+        var at = LOW
+        var moved = true
+        while moved {
+            moved = false
+            var i = 0
+            while i < self.starts.len() {
+                if at < self.ends[i] && at + len > self.starts[i] {
+                    at = self.ends[i]
+                    moved = true
+                }
+                i = i + 1
+            }
+        }
+        try! self.starts.push(at)
+        try! self.ends.push(at + len)
+        at
+    }
+
+    /// Give back the range that starts at `at`.
+    func take_out(&var self, at: UInt) {
+        var i = 0
+        while i < self.starts.len() {
+            if self.starts[i] == at {
+                self.starts.swap(i, self.starts.len() - 1)
+                self.ends.swap(i, self.ends.len() - 1)
+                let _ = self.starts.pop()
+                let _ = self.ends.pop()
+                self.unmaps = self.unmaps + 1
+                return
+            }
+            i = i + 1
+        }
+        check(false, "an unmap of what is not mapped")
+    }
+
+    /// How many ranges are taken.
+    func mapped(&self) -> Int {
+        self.starts.len()
+    }
+}
+
+extension Space: Mapper {
+    func prepare(&var self) unsafe -> Result<Void, Refusal> {
+        self.prepares = self.prepares + 1
+        self.mapped_at_prepare = self.mapped_at_prepare + self.mapped()
+        if self.prepare_refused {
+            return Refusal.NoRoom
+        }
+        return
+    }
+
+    func map_guard(&var self) unsafe -> Result<UInt, Refusal> {
+        self.maps = self.maps + 1
+        if self.maps - 1 == self.refuse_at {
+            return self.why
+        }
+        self.at_guard = self.put(GUARD_PAGE + GUARD_ROOM)
+        self.at_guard
+    }
+
+    func map_stack(&var self) unsafe -> Result<UInt, Refusal> {
+        self.maps = self.maps + 1
+        if self.maps - 1 == self.refuse_at {
+            return self.why
+        }
+        self.at_stack = self.put(STACK_LEN)
+        self.at_stack
+    }
+
+    func unmap_stack(&var self) unsafe {
+        self.take_out(self.at_stack)
+        self.at_stack = 0
+    }
+
+    func set_guard_aside(&var self) unsafe {
+        try! self.aside.push(self.at_guard)
+        self.at_guard = 0
+    }
+
+    func unmap_guard(&var self) unsafe {
+        self.take_out(self.at_guard)
+        self.at_guard = 0
+    }
+
+    func release_aside(&var self) unsafe {
+        while self.aside.len() > 0 {
+            let one = self.aside.pop()!
+            self.take_out(one)
+        }
+    }
+}
+
+func main() unsafe {
+    meets_at_once()
+    gap_that_breaks_a_pair()
+    gaps_everywhere()
+    refusals()
+    two_stacks()
+    preparing_comes_first()
+}
+
+/// What is made besides mappings is made before any, and when it is refused
+/// nothing is mapped: no mapping is left without what holds it.
+func preparing_comes_first() unsafe {
+    var s = Space.new()
+    let _ = try! place(&var s)
+    check(s.prepares == 1, "the placing prepares once: {s.prepares}")
+    check(s.mapped_at_prepare == 0, "and before any mapping: {s.mapped_at_prepare}")
+    var t = Space.new()
+    t.prepare_refused = true
+    match place(&var t) {
+        case Ok(_) -> check(false, "a preparing that is refused is a placing refused"),
+        case Err(why) -> check(why == NoPlace.Refused(Refusal.NoRoom), "its refusal is the placing's"),
+    }
+    check(t.maps == 0 && t.mapped() == 0, "nothing was mapped: {t.maps} {t.mapped()}")
+    // A placing that tries again prepares once, not for each pair.
+    var u = Space.new()
+    try! u.starts.push(LOW)
+    try! u.ends.push(LOW + 0x1000)
+    try! u.starts.push(LOW + 0x1000 + GUARD_PAGE + GUARD_ROOM)
+    try! u.ends.push(LOW + 0x2000 + GUARD_PAGE + GUARD_ROOM)
+    let _ = try! place(&var u)
+    check(u.prepares == 1, "a second pair does not prepare again: {u.prepares}")
+}
+
+/// Nothing in the way: the guard, then the stack where its room ends.
+func meets_at_once() unsafe {
+    var s = Space.new()
+    let base = try! place(&var s)
+    check(base == s.at_guard + GUARD_PAGE + GUARD_ROOM, "the stack begins where the guard's room ends")
+    check(s.mapped() == 2 && s.unmaps == 0, "two mappings, none given up")
+}
+
+/// A hole that holds the guard and its room and not the stack: the guard goes
+/// there, the stack does not follow it, and the next pair is placed past both.
+func gap_that_breaks_a_pair() unsafe {
+    var s = Space.new()
+    // A range at `LOW`, a hole of exactly the guard and its room, and a range
+    // past it, so the first guard lies in the hole and the stack after the rest.
+    try! s.starts.push(LOW)
+    try! s.ends.push(LOW + 0x1000)
+    try! s.starts.push(LOW + 0x1000 + GUARD_PAGE + GUARD_ROOM)
+    try! s.ends.push(LOW + 0x2000 + GUARD_PAGE + GUARD_ROOM)
+    let base = try! place(&var s)
+    check(base == s.at_guard + GUARD_PAGE + GUARD_ROOM, "the pair that was made meets")
+    check(s.at_guard >= LOW + 0x2000 + GUARD_PAGE + GUARD_ROOM, "it is past the hole")
+    // The hole is gone to nobody: the first guard was given back at the end,
+    // with the stack that did not follow it, and the two ranges are taken.
+    check(s.mapped() == 4, "the two ranges, and the guard and the stack: {s.mapped()}")
+    check(s.unmaps == 2, "the stack that missed and the guard that was set aside: {s.unmaps}")
+    check(s.aside.len() == 0, "none is left aside")
+}
+
+/// A model in which no pair meets: every stack lands where a guard's room does
+/// not end.
+func gaps_everywhere() unsafe {
+    var s = Space.new()
+    // A wall of one-guard holes that the stack does not fit, a lot of them.
+    var at = LOW
+    var n = 0
+    while n < PLACEMENTS + 1 {
+        try! s.starts.push(at)
+        try! s.ends.push(at + 0x1000)
+        at = at + 0x1000 + GUARD_PAGE + GUARD_ROOM
+        n = n + 1
+    }
+    let before = s.mapped()
+    match place(&var s) {
+        case Ok(_) -> check(false, "a pair that does not meet is not a placing"),
+        case Err(why) -> {
+            match why {
+                case Apart -> {},
+                case Refused(_) -> check(false, "apart, not refused"),
+            }
+        },
+    }
+    check(s.mapped() == before, "everything made was given back: {s.mapped()} of {before}")
+    check(s.maps == 2 * PLACEMENTS, "each try made a guard and a stack: {s.maps}")
+}
+
+/// A refusal ends the placing and gives back what it made, a guard and a stack
+/// among them.
+func refusals() unsafe {
+    var s = Space.new()
+    s.refuse_at = 0
+    match place(&var s) {
+        case Ok(_) -> check(false, "refused"),
+        case Err(why) -> check(why == NoPlace.Refused(Refusal.Quota), "the guard's refusal"),
+    }
+    check(s.mapped() == 0, "nothing was made")
+    var t = Space.new()
+    t.refuse_at = 1
+    t.why = Refusal.NoRoom
+    match place(&var t) {
+        case Ok(_) -> check(false, "refused"),
+        case Err(why) -> check(why == NoPlace.Refused(Refusal.NoRoom), "the stack's refusal"),
+    }
+    check(t.mapped() == 0, "the guard that was made is given back: {t.mapped()}")
+    // A refusal on the second pair gives back the first pair's guard, which was
+    // set aside.
+    var u = Space.new()
+    try! u.starts.push(LOW)
+    try! u.ends.push(LOW + 0x1000)
+    try! u.starts.push(LOW + 0x1000 + GUARD_PAGE + GUARD_ROOM)
+    try! u.ends.push(LOW + 0x2000 + GUARD_PAGE + GUARD_ROOM)
+    u.refuse_at = 3
+    match place(&var u) {
+        case Ok(_) -> check(false, "refused"),
+        case Err(_) -> {},
+    }
+    check(u.mapped() == 2, "the first pair's guard is given back: {u.mapped()}")
+}
+
+/// Two placings in one space: the second is past the first.
+func two_stacks() unsafe {
+    var s = Space.new()
+    let first = try! place(&var s)
+    let g1 = s.at_guard
+    let second = try! place(&var s)
+    check(second == s.at_guard + GUARD_PAGE + GUARD_ROOM, "the second meets too")
+    check(s.at_guard > first && g1 < first, "past the first stack: {s.at_guard} {first}")
+}

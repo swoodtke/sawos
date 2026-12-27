@@ -357,6 +357,71 @@ func a_fault_elsewhere_is_not_an_overflow() {
     check(r.core.host.lines_said() == 0, "nor are those: {r.core.host.lines_said()}")
 }
 
+static INSTRUCTION_ABORT: UInt64 = 0x20 << 26
+
+/// A trap of `esr` at `addr` that the kernel held back.
+func held(esr: UInt64, addr: UInt64) -> DeathRecord {
+    var record = DeathRecord.trap_at(esr, addr)
+    record.printed = false
+    record
+}
+
+func a_fault_the_kernel_held_back_is_said() {
+    var r = Rig.new()
+    let a = r.boot()
+    // A thread's overflow is a data abort below the main stack's guard, and a
+    // wild jump is an instruction abort: each is said by its address.
+    let b = guarded(&var r, a, "box")
+    r.end(b, held(DATA_ABORT, 0x7F_0000))
+    check(r.core.host.said_times("box ({b}): fault at 0x7f0000") == 1, "a data abort, by its address")
+    check(r.core.host.lines_said() == 1, "one line")
+    let c = guarded(&var r, a, "box")
+    r.end(c, held(INSTRUCTION_ABORT, 0))
+    check(r.core.host.said_times("box ({c}): fault at 0x0") == 1, "an instruction abort, at address 0")
+    let d = guarded(&var r, a, "box")
+    r.end(d, held(DATA_ABORT, 0xDEAD_BEEF_CAFE_F00D))
+    check(r.core.host.said_times("box ({d}): fault at 0xdeadbeefcafef00d") == 1, "the whole of an address")
+    let w = call_as(&var r, a, ProcRequest.Wait(b, 0))
+    check(r.reply(&w).status == status_signaled(11), "the status is SIGSEGV")
+}
+
+func a_fault_the_kernel_printed_is_not_said_twice() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = guarded(&var r, a, "box")
+    r.end(b, DeathRecord.trap_at(DATA_ABORT, 0x7F_0000))
+    let c = guarded(&var r, a, "box")
+    r.end(c, DeathRecord.trap_at(INSTRUCTION_ABORT, 0x7F_0000))
+    check(r.core.host.lines_said() == 0, "neither: {r.core.host.lines_said()}")
+}
+
+func only_an_abort_is_a_fault_to_say() {
+    var r = Rig.new()
+    let a = r.boot()
+    // An illegal instruction, a misaligned access and an end that is no trap,
+    // held back, with an address of a data abort's in the record.
+    let b = guarded(&var r, a, "box")
+    r.end(b, held(0x00 << 26, 0x7F_0000))
+    let c = guarded(&var r, a, "box")
+    r.end(c, held(0x22 << 26, 0x7F_0000))
+    let d = guarded(&var r, a, "box")
+    var odd = DeathRecord.fault(1)
+    odd.trap_cause = DATA_ABORT
+    odd.trap_addr = 0x7F_0000
+    odd.printed = false
+    r.end(d, odd)
+    check(r.core.host.lines_said() == 0, "none: {r.core.host.lines_said()}")
+}
+
+func an_overflow_of_the_main_stack_keeps_its_line() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = guarded(&var r, a, "box")
+    r.end(b, held(DATA_ABORT, 0x1_8000))
+    check(r.core.host.said_times("box ({b}): stack overflow on the main thread (1024 KiB)") == 1, "its own line")
+    check(r.core.host.lines_said() == 1, "and no more")
+}
+
 func a_process_with_no_guard_has_no_overflow() {
     var r = Rig.new()
     let a = r.boot()
@@ -497,7 +562,10 @@ func a_panic_is_said_only_for_a_panic() {
     trap.printed = false
     trap.text = "boom"
     r.end(c, trap)
-    check(r.core.host.lines_said() == 0, "a fault with a text is no panic")
+    // The trap is a data abort, which the kernel held back: its line is a
+    // fault's, by its address, and never the text of a panic.
+    check(r.core.host.lines_said() == 1, "a fault with a text says a fault")
+    check(r.core.host.said_times("prog ({c}): fault at 0x18000") == 1, "and not a panic")
 }
 
 func a_panics_text_is_printable() {
@@ -527,6 +595,10 @@ func main() {
     a_data_abort_in_the_guard_is_a_stack_overflow()
     the_guards_ends_are_told_apart()
     a_fault_elsewhere_is_not_an_overflow()
+    a_fault_the_kernel_held_back_is_said()
+    a_fault_the_kernel_printed_is_not_said_twice()
+    only_an_abort_is_a_fault_to_say()
+    an_overflow_of_the_main_stack_keeps_its_line()
     a_process_with_no_guard_has_no_overflow()
     a_childs_fault_is_not_judged_by_its_parents_guard()
     an_exec_ends_the_guard()

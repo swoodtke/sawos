@@ -156,18 +156,17 @@ static CUT_MARK_BYTES: UInt = 3
 @export("sos_rt_abort")
 func rt_abort(ptr: UnsafePointer<Int8>, len: UInt,
               code: UInt32) unsafe -> Never {
-    // A thread whose panic comes while another thread's is under way (only
-    // with a writer installed) makes no wait for the lock that one holds, the
-    // console's sync included, and goes to the kernel's op alone.
-    let foreign = panic_is_foreign()
-    if not foreign {
-        // A driver that is gone has nothing left to write, so its answer is
-        // not read.
+    // A driver that is gone has nothing left to write, so its answer is not
+    // read. A process with no console has nothing to sync, and takes no lock.
+    // With a writer installed the sync is the hook's, which makes it once it
+    // holds the output lock by the bound of a panic's text, and not at all
+    // when it does not or when this is not the first panic.
+    if ABORT_HOOK.load() == 0 {
         let _ = console_sync()
     }
     // The text the kernel's line gets: all of it, or none of it when the
     // installed writer took it.
-    let kept = if foreign { len } else { text_after_writer(ptr, len) }
+    let kept = text_after_writer(ptr, len)
     var buf: [UInt; PANIC_COPY_WORDS] = [0; PANIC_COPY_WORDS]
     let dst = ((&var buf) as UnsafePointer<UInt>) as UInt
     let bound = UInt.from(truncating: PANIC_TEXT_BYTES)
@@ -485,13 +484,14 @@ import sos.floor.{sos_pipe_inlet_post, sos_pipe_inlet_call, sos_handle_release}
 import sosabi.{PIPE_BODY_BYTES, PIPE_MSG_HANDLES, PIPE_MSG_AREAS, PipeSendRecord,
                PipeMsgRecord, PipeMsgMeta, PipeInletHandle,
                pipe_send_record_bytes}
-import sosrt.{LINE_CHUNK, OUTPUT_WAITERS_BIT, rt_output_lock, rt_output_unlock,
-              panic_is_foreign}
+import sosrt.{LINE_CHUNK, LOCK_WAIT_WOKEN, OUTPUT_WAITERS_BIT, rt_output_lock, rt_output_unlock}
 
 // The output lock is written below `sosabi`, so it states the waiters bit
 // itself; the two must be the one bit the kernel sets.
 static_assert(OUTPUT_WAITERS_BIT == LOCK_WAITERS_BIT,
               "the output lock's waiters bit must be LOCK_WAITERS_BIT")
+static_assert(LOCK_WAIT_WOKEN == (SosStatus.Woken as UInt),
+              "the output lock's wait goes on after the status a wake ends it with")
 
 static_assert(LINE_CHUNK == PIPE_BODY_BYTES - 1,
               "a line's piece is a pipe body less the op byte")
@@ -563,10 +563,28 @@ public func console_attached() unsafe -> Bool {
 /// or one posted that it never served, did not reach the console. Every call
 /// after that answers the same, since what was lost stays lost.
 public func console_sync() -> Result<Void, SosStatus> {
+    if no_console() {
+        return
+    }
     rt_output_lock()
     let synced = sync_posted()
     rt_output_unlock()
     synced
+}
+
+/// The sync of a thread that holds the output lock already: the panic's end with
+/// a writer installed, which has taken the lock by a bound.
+public(package) func console_sync_held() unsafe -> Result<Void, SosStatus> {
+    if no_console() {
+        return
+    }
+    sync_posted()
+}
+
+/// Whether no console is adopted: a sync has then nothing to wait for, and takes
+/// no lock.
+func no_console() unsafe -> Bool {
+    CONSOLE == NO_HANDLE
 }
 
 func sync_posted() unsafe -> Result<Void, SosStatus> {

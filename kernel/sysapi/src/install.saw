@@ -20,7 +20,14 @@
 //!     pieces (a task dump), cut by the same bound;
 //!   - for `STREAM_ERR`, the bytes of an error write, cut the same way;
 //!   - for `STREAM_PANIC`, a panic's text whole, in the one request, whatever
-//!     its length, with no line break added.
+//!     its length, with no line break added;
+//!   - for `STREAM_REPORT`, the text of an error write that is made without the
+//!     output lock, because the claim of it (`__saw_rt_output_lock`, as
+//!     `print_error` and a panic's report take it) gave up at the bound of a
+//!     panic's text while another thread held it. It is whole, in the one
+//!     request, with no line break added, and the writer takes it in a bounded
+//!     time or refuses it; it does not end the process. Several threads may be
+//!     in such a request at once, and one may be in a line.
 //!
 //! It answers 0 for taken, and any other status for refused. A refused request
 //! is not written anywhere else, and nothing after it in its line is: the
@@ -36,7 +43,8 @@
 //! inside it ends in the kernel's op alone.
 //!
 //! The first panic of a process calls the writer once, with `STREAM_PANIC`,
-//! with the output lock held and nothing else, after the console's sync. A
+//! with the output lock held if the bound allowed it and nothing else, after the
+//! console's sync when it holds the lock. A
 //! writer is to take a panic's text in a bounded time, since the process ends
 //! behind it, and it may end the process itself from inside that call and not
 //! return, with an exit of its own that the parent sees. If it returns 0 the
@@ -54,14 +62,21 @@
 //! each for the installed wait (`sos.exec`), the installed output (`sosrt`)
 //! and the panic's end (`sos.rt`), and this module sets them.
 
-import sosrt.{set_output_hook, HOOK_LINE, HOOK_WRITE, HOOK_NATIVE, HOOK_REFUSED}
-import sos.exec.{set_wait_hook, own_thread_id}
-import sos.rt.{set_abort_hook}
+import sosrt.{set_output_hook, set_raw_code_hook, set_claim_hook, rt_output_lock_bounded,
+              claim_failed_ends, HOOK_LINE, HOOK_WRITE, HOOK_BOUNDED, HOOK_NATIVE,
+              HOOK_REFUSED}
+import sos.exec.{set_wait_hook, own_thread_id, now_ns, rt_wait_until, rt_wait_clear}
+import sos.rt.{set_abort_hook, console_sync_held}
+
+// `CLAIM_ROWS` is how many threads a claim has a row for: the number the
+// program's threads are held to.
+public import sosrt.{CLAIM_ROWS}
 
 /// The streams a writer is called with.
 public static STREAM_OUT: UInt = 1
 public static STREAM_ERR: UInt = 2
 public static STREAM_PANIC: UInt = 3
+public static STREAM_REPORT: UInt = 4
 
 /// The most bytes of one request a writer is called with, but for a panic's
 /// text.
@@ -103,7 +118,37 @@ public func install(wait: FuncPointer<(UInt64, Int) sync -> UInt>,
     let _ = set_output_hook(Int.from(truncating: hook.address()))
     let end: FuncPointer<(UInt, UInt) sync -> UInt> = text_after_writer
     let _ = set_abort_hook(Int.from(truncating: end.address()))
+    let claim: FuncPointer<() sync -> UInt64> = claim_lock
+    let _ = set_claim_hook(Int.from(truncating: claim.address()))
     return
+}
+
+/// The output lock as a claim, which the runtime's `__saw_rt_output_lock` is (a
+/// panic's report takes it before its text, `print_error` round its parts): 0
+/// once it is taken, and when it is not, the instant it gave up at, for the
+/// lock's holder is held in a write that nobody serves and the time of a claim
+/// is out. A claim waits for the bound of a panic's text, as far as the process
+/// can read a clock; a plain write never comes here.
+func claim_lock() unsafe sync -> UInt64 {
+    var ends: UInt64 = 0
+    let bound = UInt64.from(truncating: PANIC_BOUND_NS.load())
+    if bound != 0 {
+        if let now = now_ns() {
+            ends = now + bound
+            rt_wait_until(ends)
+        }
+    }
+    let got = rt_output_lock_bounded()
+    if ends != 0 {
+        rt_wait_clear()
+    }
+    if got {
+        return 0
+    }
+    if ends == 0 {
+        return 1
+    }
+    ends
 }
 
 /// The function `sosrt` calls for each write, under the output lock: the
@@ -112,8 +157,12 @@ public func install(wait: FuncPointer<(UInt64, Int) sync -> UInt>,
 /// goes no further than this.
 func output_hook(kind: UInt, at: UInt, count: UInt) unsafe sync -> Int {
     let me = Int.from(truncating: own_thread_id())
-    if WRITER_IN.load() == me {
+    if inside_writer(me) {
         return HOOK_NATIVE
+    }
+    if kind == HOOK_BOUNDED {
+        let answer = send_bounded(STREAM_REPORT, me, at, count)
+        return if answer == 0 { 0 } else { HOOK_REFUSED }
     }
     WRITER_IN.store(me)
     let answer = if kind == HOOK_LINE {
@@ -125,6 +174,49 @@ func output_hook(kind: UInt, at: UInt, count: UInt) unsafe sync -> Int {
     }
     WRITER_IN.store(0)
     if answer == 0 { 0 } else { HOOK_REFUSED }
+}
+
+/// Whether thread `me` is inside the writer: in a line, which the output lock
+/// holds to one thread at a time (`WRITER_IN`), or in a send of its own, which is
+/// made with no lock, while another thread may be in a line (`SENDS`).
+func inside_writer(me: Int) unsafe sync -> Bool {
+    if WRITER_IN.load() == me {
+        return true
+    }
+    var i = 0
+    while i < SEND_ROWS {
+        if send_word(i)[0].load() == me {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+/// The threads that are in a send of their own: the panic's text, and a write
+/// after a failed claim. A row for each, 0 while free.
+static SEND_ROWS: Int = 8
+unsafe static var SENDS: [Int; 8] = [0; 8]
+
+func send_word(i: Int) unsafe sync -> UnsafePointer<Atomic<Int>> {
+    let base = ((&var SENDS) as UnsafePointer<Int>) as UInt
+    (base &+ ((i as UInt) &* (sizeof<Int>() as UInt))) as UnsafePointer<Atomic<Int>>
+}
+
+/// Call the writer for thread `me`'s text, which the writer takes or refuses
+/// without the lock, marking this thread as inside it for the call. Answers a
+/// refusal when every row of the table is taken.
+func send_bounded(stream: UInt, me: Int, at: UInt, len: UInt) unsafe sync -> Int {
+    var i = 0
+    while i < SEND_ROWS {
+        if send_word(i)[0].compare_exchange(0, me).is_ok() {
+            let answer = call_writer(stream, at, len)
+            send_word(i)[0].store(0)
+            return answer
+        }
+        i = i + 1
+    }
+    -1
 }
 
 /// Call the writer once.
@@ -200,14 +292,96 @@ func put_line(parts: UInt, count: UInt) unsafe sync -> Int {
 /// still needs: 0 when the writer took it, `len` otherwise.
 func text_after_writer(ptr: UInt, len: UInt) unsafe sync -> UInt {
     let me = Int.from(truncating: own_thread_id())
-    if WRITER_IN.load() == me || PANIC_OFFERED.compare_exchange(0, 1).is_err() {
+    if inside_writer(me) || PANIC_OFFERED.compare_exchange(0, 1).is_err() {
         return len
     }
-    WRITER_IN.store(me)
-    let answer = call_writer(STREAM_PANIC, ptr, len)
-    WRITER_IN.store(0)
+    if take_lock_for_panic() {
+        // The lock is the panic's for good, so the console's lines come
+        // before the kernel's line; a driver that is gone answers at once.
+        let _ = console_sync_held()
+    }
+    let answer = send_bounded(STREAM_PANIC, me, ptr, len)
     if answer == 0 {
         return 0
     }
     len
+}
+
+/// The time a panic has, in nanoseconds, to take the output lock and have the
+/// writer take its text, together: 0 for no bound, which waits for the lock for
+/// good.
+static PANIC_BOUND_NS: Atomic<Int>
+
+/// The instant the first panic's time ends, on the Monotonic clock, or 0 while
+/// there is none.
+unsafe static var PANIC_ENDS: UInt64 = 0
+
+/// Set the time a panic has (`PANIC_BOUND_NS`). A program that installs a
+/// writer whose panic text may wait on something sets it: the first panic then
+/// waits for the output lock, which a thread held in a request that nobody
+/// serves keeps for good, only until the instant `panic_ends` answers, and goes
+/// on without it past that, and the writer's call is told how long it has left.
+public func set_panic_bound(ns: UInt64) {
+    PANIC_BOUND_NS.store(Int.from(truncating: ns))
+}
+
+/// The instant the first panic's time ends, on the Monotonic clock, or 0 when it
+/// has none (no bound is set, or the process cannot read the clock): the panic's
+/// own, which its wait for the lock keeps to, and its failed claim's if it made
+/// one.
+public func panic_ends() unsafe -> UInt64 {
+    PANIC_ENDS
+}
+
+/// The instant the calling thread's claim of the output lock gave up at, or 0
+/// when it has no failed claim (or the process cannot read a clock).
+public func failed_claim_ends() unsafe -> UInt64 {
+    let ends = claim_failed_ends()
+    if ends <= 1 { 0 } else { ends }
+}
+
+/// The instant a text that is sent without the lock is bounded by, which a
+/// writer's call for it reads: the calling thread's failed claim's, which is the
+/// panic's too once it comes, else the panic's, else 0, for a send that has the
+/// whole of its own bound.
+public func send_ends() unsafe -> UInt64 {
+    let ends = failed_claim_ends()
+    if ends != 0 { ends } else { PANIC_ENDS }
+}
+
+/// Install the function that answers the raw code of the calling thread's last
+/// failure, which `__saw_rt_last_raw_code` reads, once: the same refusal as
+/// `install`'s for a second.
+public func install_raw_code(read: FuncPointer<() sync -> Int>) -> Result<Void, InstallError> {
+    if not set_raw_code_hook(Int.from(truncating: read.address())) {
+        return InstallError.AlreadyInstalled
+    }
+    return
+}
+
+/// Take the output lock for the first panic: as far as its bound lets it wait,
+/// the wait word's instant for the kernel's lock wait. The lock is the panic's
+/// for good if it is taken; one that is not is gone without.
+func take_lock_for_panic() unsafe -> Bool {
+    let bound = UInt64.from(truncating: PANIC_BOUND_NS.load())
+    // A claim of this thread's that failed has used some of the bound: the
+    // panic waits to its instant, and the text keeps to it.
+    var ends = claim_failed_ends()
+    if ends <= 1 {
+        ends = 0
+        if bound != 0 {
+            if let now = now_ns() {
+                ends = now + bound
+            }
+        }
+    }
+    if ends != 0 {
+        PANIC_ENDS = ends
+        rt_wait_until(ends)
+    }
+    let got = rt_output_lock_bounded()
+    if ends != 0 {
+        rt_wait_clear()
+    }
+    got
 }

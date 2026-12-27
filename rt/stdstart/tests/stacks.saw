@@ -1,0 +1,109 @@
+// The table of stacks: a stack that a thread is on, or that a thread has not
+// exited from, is not given to another; a stack that one has left is used
+// again, the one that has a stack first; and a detached thread's, which no join
+// will reap, is found by `reapable` once it has run its last Saw code.
+
+import sosstdstart.harness.{check}
+import sosstdstart.stacks.{SLOTS, SlotState, Stacks}
+
+func main() {
+    takes_in_order()
+    never_one_in_use()
+    stacked_first()
+    detached_thread()
+    refusals_give_the_slot_back()
+    a_full_table()
+}
+
+func takes_in_order() {
+    var t = Stacks.empty()
+    let a = t.take()!
+    let b = t.take()!
+    let c = t.take()!
+    check(a.slot == 0 && b.slot == 1 && c.slot == 2, "the slots in order")
+    check(not a.stacked && not b.stacked && not c.stacked, "none has a stack yet")
+    check(t.busy() == 3, "three are in use")
+    check(t.state(0) == SlotState.Running, "a taken slot is running")
+}
+
+func never_one_in_use() {
+    var t = Stacks.empty()
+    let a = t.take()!
+    let b = t.take()!
+    // `a`'s thread has run its last Saw code and has not exited: its stack is
+    // still under it.
+    t.finished(a.slot)
+    check(t.state(a.slot) == SlotState.Done, "done")
+    let c = t.take()!
+    check(c.slot != a.slot && c.slot != b.slot, "neither a running slot nor one not yet exited is taken")
+    check(not c.stacked, "so the new one has no stack")
+    // Once its thread has exited, the slot has a stack for the next.
+    t.exited(a.slot)
+    check(t.state(a.slot) == SlotState.Free, "free")
+    let d = t.take()!
+    check(d.slot == a.slot && d.stacked, "its stack is used again")
+    check(t.state(a.slot) == SlotState.Running, "and it is running")
+    // A thread that finishes twice, or a slot that is free, is no state change.
+    t.exited(b.slot)
+    t.finished(b.slot)
+    check(t.state(b.slot) == SlotState.Free, "a free slot stays free")
+}
+
+func stacked_first() {
+    var t = Stacks.empty()
+    let a = t.take()!
+    let b = t.take()!
+    t.exited(b.slot)
+    let c = t.take()!
+    check(c.slot == b.slot && c.stacked, "a slot with a stack before one without, whatever their order")
+    check(a.slot == 0, "(the first)")
+}
+
+func detached_thread() {
+    var t = Stacks.empty()
+    let a = t.take()!
+    t.detach(a.slot)
+    check(t.reapable() == None, "a running thread is not reaped")
+    t.finished(a.slot)
+    check(t.reapable() == a.slot, "a detached thread that has run its last Saw code is")
+    check(t.reapable() == None, "and the one being joined is not found by a second spawn")
+    let b = t.take()!
+    check(b.slot != a.slot, "and its stack is not taken before its exit")
+    t.exited(a.slot)
+    check(t.reapable() == None, "once it has exited it is no longer one")
+    let c = t.take()!
+    check(c.slot == a.slot && c.stacked, "its stack is used again")
+    // A slot used again has not kept the detach: its new thread is joined,
+    // never reaped.
+    t.finished(c.slot)
+    check(t.reapable() == None, "a slot used again has not kept its detach")
+    // And a thread that was never detached is not reaped either.
+    let d = t.take()!
+    t.finished(d.slot)
+    check(t.reapable() == None, "a thread that was not detached is not reaped")
+}
+
+func refusals_give_the_slot_back() {
+    var t = Stacks.empty()
+    let a = t.take()!
+    t.abandon(a.slot, false)
+    check(t.state(a.slot) == SlotState.Empty, "a thread refused before it had a stack leaves the slot empty")
+    let b = t.take()!
+    t.exited(b.slot)
+    let c = t.take()!
+    t.abandon(c.slot, true)
+    check(t.state(c.slot) == SlotState.Free, "one that had a stack leaves it free")
+    check(t.busy() == 0, "nothing is in use")
+}
+
+func a_full_table() {
+    var t = Stacks.empty()
+    var n = 0
+    while n < SLOTS {
+        check(t.take() != None, "a slot")
+        n = n + 1
+    }
+    check(t.take() == None, "past the table there is none")
+    t.finished(3)
+    check(t.take() == None, "and a slot that is done is none")
+}

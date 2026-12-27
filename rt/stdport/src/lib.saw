@@ -32,6 +32,7 @@
 //! there, keeps that guard where it is, makes another, and unmaps the ones it
 //! kept once it has a pair that meets.
 
+import sosstdport.words.{answer, answer_out}
 import bootplan.{CONSOLE_TAG}
 import nsproto.{FileKind, MAX_INLINE_DATA, Request}
 import procproto.{ProcBody, ProcRequest, RECORD_HEADER_BYTES, RecordView, TAG_NAMESPACE, TAG_POOL, TAG_PROC,
@@ -39,15 +40,21 @@ import procproto.{ProcBody, ProcRequest, RECORD_HEADER_BYTES, RecordView, TAG_NA
 import sos.{System, Process, Pool, Clock, Memory, Mapping, MapAccess, PipeInlet, SosStatus, BootSet,
             BootHandleKind, HandleInfo, HandleKind, SystemRight, ProcessRight, ThreadRight,
             BOOT_SET_STORAGE_WORDS, adopt_shared_pool, sos_handle_info, sos_park}
-import sos.install.{install, STREAM_OUT, STREAM_ERR, STREAM_PANIC}
+import sos.install.{install, install_raw_code, send_ends, set_panic_bound, STREAM_OUT, STREAM_ERR, STREAM_PANIC,
+                    STREAM_REPORT}
 import sos.rt.{ThreadBlock, enter_thread_block, adopt_console}
 import sos.exec.{end_thread_tasks}
 import sosstd.core.{Core, Settings}
 import sosstd.meta.{OpenFlags}
-import sosstdport.files.{bind}
+import sosstdport.files.{bind, read_raw_code}
+import sosstdport.kept.{Kept, bind_kept, kept_at}
+import std.mutex.{Mutex}
 import sosstdport.pending as _
+import sosstdport.gates as _
+import sosstdport.threads as _
+import sosstdport.words.{enter}
 import sosstdport.text.{TAG_EXHAUSTED, c_len, give_back, hand_out}
-import sosstdstart.{EnvError, EnvTable, Layout, SIGABRT, SIGPIPE, area_bytes, default_set,
+import sosstdstart.{text_left, EnvError, EnvTable, Layout, SIGABRT, SIGPIPE, area_bytes, default_set,
                     ends_by, exit_word, lay, signaled_word}
 import sosstd.kernel.{Conn}
 import sosstd.core.{Streamed}
@@ -85,30 +92,9 @@ static STARTED: Atomic<Int> = Atomic(0)
 /// The boot set's storage, drained in place.
 unsafe static var SET_STORE: [UInt; BOOT_SET_STORAGE_WORDS] = ([0; BOOT_SET_STORAGE_WORDS])
 
-/// The start's `Kept` and the core, by address, once they are published.
-unsafe static var KEPT_AT: UInt = 0
+/// The core, by address, once it is published.
 unsafe static var CORE_AT: UInt = 0
 
-/// What the process holds for its life. The start's frame holds it, and the
-/// start never returns.
-struct Kept: NoCopy {
-    system: System?,
-    process: Process?,
-    proc: PipeInlet?,
-    process_rights: UInt32,
-    clock: Clock?,
-    pool: Pool?,
-    guard_memory: Memory?,
-    guard_map: Mapping?,
-    stack_memory: Memory?,
-    stack_map: Mapping?,
-    env: Mutex<EnvTable>,
-    pid: Int,
-    /// The signals the parent left ignored.
-    ignored: UInt64,
-}
-
-import std.mutex.{Mutex}
 
 /// The image entry. It never returns: the process ends through `finish` or a
 /// panic.
@@ -119,10 +105,9 @@ func _start(boot: UInt) unsafe -> Never {
     }
     var block = ThreadBlock()
     enter_thread_block((&var block) as UnsafePointer<ThreadBlock>)
-    var kept = Kept(system: None, process: None, proc: None, process_rights: 0, clock: None, pool: None,
-                    guard_memory: None, guard_map: None, stack_memory: None, stack_map: None,
-                    env: Mutex(value: EnvTable.empty()), pid: 0, ignored: 0)
-    KEPT_AT = ((&var kept) as UnsafePointer<Kept>) as UInt
+    enter()
+    var kept = Kept.new()
+    bind_kept(((&var kept) as UnsafePointer<Kept>) as UInt)
     let settings = Settings(descriptors: DESCRIPTORS, list_bytes: LIST_BYTES,
                             tokens: TRANSFER_TOKENS)
     let core = try Core.new(PortKernel.new(), &settings) catch {
@@ -380,7 +365,7 @@ func finish(status: Int32) unsafe -> Never {
 }
 
 func end(status: Int) unsafe -> Never {
-    let kept = KEPT_AT as UnsafePointer<Kept>
+    let kept = kept_at()
     if kept[0].process == None || (kept[0].process_rights & (ProcessRight.Exit as UInt32)) == 0 {
         panic("sosstd: the process cannot exit: no Process handle with Exit")
     }
@@ -407,7 +392,10 @@ func main_start() {
 /// text goes by the path below, which takes nothing the thread could hold.
 func write_stream(stream: UInt, at: UInt, len: UInt) unsafe sync -> Int {
     if stream == STREAM_PANIC {
-        return panic_text(at, len)
+        return panic_text(at, len, true)
+    }
+    if stream == STREAM_REPORT {
+        return panic_text(at, len, false)
     }
     let fd = if stream == STREAM_OUT { 1 } else { 2 }
     let core = CORE_AT as UnsafeConstPointer<Core<PortKernel>>
@@ -421,7 +409,7 @@ func write_stream(stream: UInt, at: UInt, len: UInt) unsafe sync -> Int {
             // A write to a pipe nobody reads ends the program as the signal
             // would, as on a host, unless its parent left the signal ignored:
             // the write is then refused and the program goes on from there.
-            let kept = KEPT_AT as UnsafePointer<Kept>
+            let kept = kept_at()
             if ends_by(SIGPIPE as Int, kept[0].ignored) {
                 end_signaled(SIGPIPE)
             }
@@ -443,21 +431,25 @@ static PANIC_REPLY: UInt = 2
 /// when the process cannot end itself: a caller then refuses the write, and the
 /// kernel's panic op ends the process.
 func end_signaled(signal: UInt) unsafe sync {
-    let kept = KEPT_AT as UnsafePointer<Kept>
+    let kept = kept_at()
     if kept[0].process == None || (kept[0].process_rights & (ProcessRight.Exit as UInt32)) == 0 {
         return
     }
     let _ = kept[0].process!.exit(signaled_word(signal))
 }
 
-/// A panic's text, to standard error, and then the end of the process by
-/// `SIGABRT` when it was taken: answers 1, and the kernel's op carries the text
-/// to `procd`, when it was not. It looks no descriptor up: it asks the table
-/// once whether it is being changed (`panic_conn`, which does not wait for its
-/// lock and holds no connection) and reads descriptor 2's only if it is not. It
-/// allocates nothing, and it waits for the one second in all.
-func panic_text(at: UInt, len: UInt) unsafe sync -> Int {
-    let kept = KEPT_AT as UnsafePointer<Kept>
+/// A text sent to standard error without the output lock: a panic's, which ends
+/// the process by `SIGABRT` when it was taken (`ends`), and an error write's
+/// after a failed claim, which does not. Answers 0 when it was taken and the
+/// process goes on, and 1 when it was not, or after the end of the process
+/// failed (the kernel's op then carries a panic's text to `procd`). It looks no
+/// descriptor up: it asks the table once whether it is being changed
+/// (`panic_conn`, which does not wait for its lock and holds no connection) and
+/// reads descriptor 2's only if it is not. It allocates nothing, and it waits
+/// for what is left of the one second in all, and never less than the reserve
+/// (`sosstdstart.text_left`).
+func panic_text(at: UInt, len: UInt, ends: Bool) unsafe sync -> Int {
+    let kept = kept_at()
     let core = CORE_AT as UnsafeConstPointer<Core<PortKernel>>
     var inlet: UInt = 0
     if let conn = core[0].panic_conn(2) {
@@ -469,8 +461,23 @@ func panic_text(at: UInt, len: UInt) unsafe sync -> Int {
     if not send_panic(inlet, kept, at, len) {
         return 1
     }
+    if not ends {
+        return 0
+    }
     end_signaled(SIGABRT)
     1
+}
+
+/// How long the text has: what is left of the bound the lock was waited for
+/// under (`sos.install`, `set_panic_bound`), never less than the reserve, or all
+/// of it when no lock was waited for by a clock.
+func panic_left(kept: UnsafePointer<Kept>) unsafe sync -> UInt64 {
+    let ends = send_ends()
+    if ends == 0 {
+        return PANIC_NS
+    }
+    let now = try kept[0].clock!.now() catch { return PANIC_NS }
+    text_left(ends, now, PANIC_NS)
 }
 
 /// The text as requests of inline bytes on the inlet at `inlet`, each waited
@@ -478,7 +485,7 @@ func panic_text(at: UInt, len: UInt) unsafe sync -> Int {
 func send_panic(inlet: UInt, kept: UnsafePointer<Kept>, at: UInt, len: UInt) unsafe sync -> Bool {
     let waiter = try kept[0].process!.waiter_create() catch { return false }
     let timer = try kept[0].clock!.timer_create() catch { return false }
-    try timer.arm(after_ns: PANIC_NS) catch { return false }
+    try timer.arm(after_ns: panic_left(kept)) catch { return false }
     try waiter.give(timer: move timer, key: PANIC_TIMER) catch { return false }
     let to = inlet as UnsafePointer<PipeInlet>
     var done: UInt = 0
@@ -523,6 +530,11 @@ func install_hooks() unsafe {
     try install(wait, write) catch {
         panic("sosstd: the wait and writer are installed already")
     }
+    let raw: FuncPointer<() sync -> Int> = read_raw_code
+    try install_raw_code(raw) catch {
+        panic("sosstd: the raw code's reader is installed already")
+    }
+    set_panic_bound(PANIC_NS)
 }
 
 // -----------------------------------------------------------------------------
@@ -542,7 +554,7 @@ static TAG_NOT_FOUND: Int = 10
 /// Whether `name` is set, `1` or `0`.
 @export("__saw_rt_env_contains")
 func rt_env_contains(name: UnsafeConstPointer<Int8>) unsafe -> Int {
-    let kept = KEPT_AT as UnsafePointer<Kept>
+    let kept = kept_at()
     let at = name as UInt
     borrow let key = (at as UnsafePointer<UInt8>)[0..c_len(at)] {
         let found = borrow var table = kept[0].env.lock() { table.contains(&key) }
@@ -555,7 +567,7 @@ func rt_env_contains(name: UnsafeConstPointer<Int8>) unsafe -> Int {
 /// copy.
 @export("__saw_rt_env_get")
 func rt_env_get(name: UnsafeConstPointer<Int8>, status_out: UnsafePointer<Int>) unsafe -> UnsafePointer<Int8> {
-    let kept = KEPT_AT as UnsafePointer<Kept>
+    let kept = kept_at()
     let at = name as UInt
     status_out[0] = 0
     borrow let key = (at as UnsafePointer<UInt8>)[0..c_len(at)] {
@@ -563,7 +575,7 @@ func rt_env_get(name: UnsafeConstPointer<Int8>, status_out: UnsafePointer<Int>) 
         match value {
             case Err(e) -> {
                 if e == EnvError.NoMemory {
-                    status_out[0] = TAG_EXHAUSTED
+                    answer_out(status_out, TAG_EXHAUSTED, 0)
                 }
                 return 0 as UnsafePointer<Int8>
             },
@@ -581,7 +593,7 @@ func rt_release_text(text: UnsafePointer<Int8>) unsafe {
 /// Sets `name`: 0, or the negated tag.
 @export("__saw_rt_env_set")
 func rt_env_set(name: UnsafeConstPointer<Int8>, value: UnsafeConstPointer<Int8>, overwrite: Int) unsafe -> Int {
-    let kept = KEPT_AT as UnsafePointer<Kept>
+    let kept = kept_at()
     let name_at = name as UInt
     let value_at = value as UInt
     borrow let key = (name_at as UnsafePointer<UInt8>)[0..c_len(name_at)] {
@@ -589,7 +601,7 @@ func rt_env_set(name: UnsafeConstPointer<Int8>, value: UnsafeConstPointer<Int8>,
             let set = borrow var table = kept[0].env.lock() { table.set(&key, &text, overwrite != 0) }
             match set {
                 case Ok(_) -> return 0,
-                case Err(e) -> return if e == EnvError.NoMemory { 0 - TAG_EXHAUSTED } else { 0 - TAG_INVALID },
+                case Err(e) -> return if e == EnvError.NoMemory { answer(TAG_EXHAUSTED, 0) } else { answer(TAG_INVALID, 0) },
             }
         }
     }
@@ -598,13 +610,13 @@ func rt_env_set(name: UnsafeConstPointer<Int8>, value: UnsafeConstPointer<Int8>,
 /// Removes `name`: 0, or the negated tag.
 @export("__saw_rt_env_unset")
 func rt_env_unset(name: UnsafeConstPointer<Int8>) unsafe -> Int {
-    let kept = KEPT_AT as UnsafePointer<Kept>
+    let kept = kept_at()
     let at = name as UInt
     borrow let key = (at as UnsafePointer<UInt8>)[0..c_len(at)] {
         let removed = borrow var table = kept[0].env.lock() { table.unset(&key) }
         match removed {
             case Ok(_) -> return 0,
-            case Err(_) -> return 0 - TAG_INVALID,
+            case Err(_) -> return answer(TAG_INVALID, 0),
         }
     }
 }
@@ -620,6 +632,6 @@ func rt_core_count() -> Int {
 /// the ABI says of a system with no such path.
 @export("__saw_rt_executable_path")
 func rt_executable_path(status_out: UnsafePointer<Int>) unsafe -> UnsafePointer<Int8> {
-    status_out[0] = TAG_NOT_FOUND
+    answer_out(status_out, TAG_NOT_FOUND, 0)
     0 as UnsafePointer<Int8>
 }

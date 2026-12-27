@@ -34,9 +34,9 @@ import sosstd.core.{Core}
 import sosstd.errors.{IoError}
 import sosstd.meta.{Access, OpenFlags, Whence}
 import sosstdport.kernel.{PortKernel}
-import sosstdstart.{BUDGET_START, budget_reset, budget_tick}
 import sosstdstart.tags.{TAG_EXHAUSTED, TAG_INVALID, TAG_UNSUPPORTED, tag_of}
 import sosstdport.text.{c_len, hand_out}
+import sosstdport.words.{answer, answer_out, raw_code, reset, stamp, tick}
 import std.alloc.{GlobalAllocator}
 
 /// The core the start made, by address, once `bind` has it.
@@ -55,9 +55,18 @@ func core() unsafe -> UnsafeConstPointer<Core<PortKernel>> {
 // Errors
 // -----------------------------------------------------------------------------
 
-/// The status a seam answers for `error`: the negated tag.
-func failed(error: &IoError) -> Int {
-    0 - tag_of(error.code())
+/// The status a seam answers for `error`: the negated tag. The server's errno
+/// is kept as the raw code of the calling thread's last failure, which std asks
+/// of `__saw_rt_last_raw_code` after it.
+func failed(error: &IoError) unsafe -> Int {
+    answer(tag_of(error.code()), error.code())
+}
+
+/// The tag a seam leaves in its `status_out` for `error`, positive, and the raw
+/// code kept the same way.
+func tag_for(error: &IoError) unsafe -> Int {
+    stamp(error.code())
+    tag_of(error.code())
 }
 
 // -----------------------------------------------------------------------------
@@ -94,7 +103,7 @@ func flags_of(mode: Int) -> OpenFlags? {
 @export("__saw_rt_fs_open")
 func rt_fs_open(path: UnsafeConstPointer<Int8>, mode: Int, perm: Int) unsafe -> Int {
     guard let flags = flags_of(mode) else {
-        return 0 - TAG_INVALID
+        return answer(TAG_INVALID, 0)
     }
     let at = path as UInt
     borrow let name = (at as UnsafePointer<UInt8>)[0..c_len(at)] {
@@ -109,7 +118,7 @@ func rt_fs_open(path: UnsafeConstPointer<Int8>, mode: Int, perm: Int) unsafe -> 
 @export("__saw_rt_fs_read")
 func rt_fs_read(fd: Int, buf: UnsafePointer<Int8>, count: Int) unsafe -> Int {
     if count < 0 {
-        return 0 - TAG_INVALID
+        return answer(TAG_INVALID, 0)
     }
     if count == 0 {
         return 0
@@ -126,7 +135,7 @@ func rt_fs_read(fd: Int, buf: UnsafePointer<Int8>, count: Int) unsafe -> Int {
 @export("__saw_rt_fs_write")
 func rt_fs_write(fd: Int, buf: UnsafeConstPointer<Int8>, count: Int) unsafe -> Int {
     if count < 0 {
-        return 0 - TAG_INVALID
+        return answer(TAG_INVALID, 0)
     }
     if count == 0 {
         return 0
@@ -144,7 +153,7 @@ func rt_fs_write(fd: Int, buf: UnsafeConstPointer<Int8>, count: Int) unsafe -> I
 @export("__saw_rt_fs_write_now")
 func rt_fs_write_now(fd: Int, bytes: UnsafeConstPointer<Int8>, count: Int) unsafe -> Int {
     if count < 1 {
-        return 0 - TAG_INVALID
+        return answer(TAG_INVALID, 0)
     }
     return rt_fs_write(fd, bytes, count)
 }
@@ -158,7 +167,7 @@ func rt_fs_lseek(fd: Int, offset: Int, whence: Int) unsafe -> Int {
     } else if whence == 2 {
         origin = Whence.End
     } else if whence != 0 {
-        return 0 - TAG_INVALID
+        return answer(TAG_INVALID, 0)
     }
     match core()[0].seek(fd, offset, origin) {
         case Ok(at) -> return at,
@@ -188,33 +197,35 @@ func rt_descriptor_close(fd: Int) unsafe -> Int {
 /// The locks of an open file are not served.
 @export("__saw_rt_fs_lock")
 func rt_fs_lock(fd: Int) -> Int {
-    0 - TAG_UNSUPPORTED
+    answer(TAG_UNSUPPORTED, 0)
 }
 
 @export("__saw_rt_fs_try_lock")
 func rt_fs_try_lock(fd: Int) -> Int {
-    0 - TAG_UNSUPPORTED
+    answer(TAG_UNSUPPORTED, 0)
 }
 
 @export("__saw_rt_fs_unlock")
 func rt_fs_unlock(fd: Int) -> Int {
-    0 - TAG_UNSUPPORTED
+    answer(TAG_UNSUPPORTED, 0)
 }
 
-/// What is left of the budget of operations that never wait: one count for the
-/// process (`sosstdstart.budget`).
-static BUDGET: Atomic<Int> = Atomic(BUDGET_START)
-
-/// Spend one operation of the budget: 1, and a full budget again, when it ran
-/// out, else 0.
+/// Spend one operation of the calling thread's budget of operations that never
+/// wait: 1, and a full budget again, when it ran out, else 0.
 @export("__saw_rt_op_budget_tick")
-func rt_op_budget_tick() -> Int {
-    budget_tick(&BUDGET)
+func rt_op_budget_tick() unsafe -> Int {
+    tick()
 }
 
 @export("__saw_rt_op_budget_reset")
-func rt_op_budget_reset() {
-    budget_reset(&BUDGET)
+func rt_op_budget_reset() unsafe {
+    reset()
+}
+
+/// The raw code of the calling thread's last failure, which std reads after a
+/// seam answered a tag.
+public func read_raw_code() unsafe sync -> Int {
+    raw_code()
 }
 
 // -----------------------------------------------------------------------------
@@ -323,7 +334,7 @@ func rt_fs_realpath(path: UnsafeConstPointer<Int8>, status_out: UnsafePointer<In
     borrow let name = (at as UnsafePointer<UInt8>)[0..c_len(at)] {
         match core()[0].canonical(&name) {
             case Err(e) -> {
-                status_out[0] = tag_of(e.code())
+                status_out[0] = tag_for(&e)
                 return 0 as UnsafePointer<Int8>
             },
             case Ok(absolute) -> return hand_out(&absolute[..], status_out),
@@ -375,14 +386,14 @@ func rt_fs_opendir(name: UnsafeConstPointer<Int8>, status_out: UnsafePointer<Int
         match core()[0].open(&path, flags, 0) {
             case Ok(opened) -> { fd = opened },
             case Err(e) -> {
-                status_out[0] = tag_of(e.code())
+                status_out[0] = tag_for(&e)
                 return 0 as UnsafePointer<Int8>
             },
         }
     }
     guard let block = GlobalAllocator().alloc(DIR_WORDS * (WORD as Int), WORD as Int) else {
         let _ = core()[0].close(fd)
-        status_out[0] = TAG_EXHAUSTED
+        answer_out(status_out, TAG_EXHAUSTED, 0)
         return 0 as UnsafePointer<Int8>
     }
     let dir = block as UInt
@@ -413,7 +424,7 @@ func refill(dir: UInt) unsafe -> Int {
                 i = i + 1
             }
             guard let block = GlobalAllocator().alloc(total, 1) else {
-                return 0 - TAG_EXHAUSTED
+                return answer(TAG_EXHAUSTED, 0)
             }
             let base = block as UInt
             var at: UInt = 0
@@ -446,9 +457,9 @@ func rt_fs_readdir(dirp: UnsafePointer<Int8>, status_out: UnsafePointer<Int>) un
         if dir_word(dir, DIR_END) != 0 {
             return 0 as UnsafePointer<Int8>
         }
-        let answer = refill(dir)
-        if answer != 0 {
-            status_out[0] = 0 - answer
+        let refilled = refill(dir)
+        if refilled != 0 {
+            status_out[0] = 0 - refilled
             return 0 as UnsafePointer<Int8>
         }
         if dir_word(dir, DIR_END) != 0 {

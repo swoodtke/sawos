@@ -1,0 +1,139 @@
+//! Which stacks a program's threads are on.
+//!
+//! A spawned thread runs on a stack of its own, and a stack, once made, is kept:
+//! its guard is never unmapped, and a thread cannot unmap the stack it runs on.
+//! A finished thread's stack is used again by the next that starts. This is the
+//! table of them: a slot for each stack, and where its thread is.
+//!
+//!   - `Empty`: no stack yet;
+//!   - `Running`: a thread is on the stack, and no other may be;
+//!   - `Done`: the thread has run its last Saw code and not yet exited;
+//!   - `Leaving`: a spawn has taken the slot's thread to join, which no other
+//!     spawn may;
+//!   - `Free`: the thread has exited, joined or, once detached, reaped.
+//!
+//! A joined thread is `Free` when its join returns. A detached one is `Done`
+//! when it ends, and the next spawn joins it, which waits only for the exit of a
+//! thread that has run its last Saw code, and then takes its stack.
+
+/// How many stacks the table has room for: one more than the most threads a
+/// process may have.
+public static SLOTS: Int = 16
+
+/// Where a slot's thread is.
+public enum SlotState {
+    case Empty,
+    case Running,
+    case Done,
+    case Leaving,
+    case Free,
+}
+
+@synthesize
+extension SlotState: Equatable {}
+
+/// What `take` found.
+public struct Taken {
+    slot: Int,
+    /// Whether the slot has a stack to use again.
+    stacked: Bool,
+}
+
+/// The table.
+public struct Stacks {
+    states: [SlotState; SLOTS],
+    detached: [Bool; SLOTS],
+}
+
+extension Stacks {
+    /// A table with no stack.
+    public static func empty() -> Stacks {
+        Stacks(states: [SlotState.Empty; SLOTS], detached: [false; SLOTS])
+    }
+
+    /// The state of slot `slot`.
+    public func state(&self, slot: Int) -> SlotState {
+        self.states[slot]
+    }
+
+    /// A slot for a thread that is to begin: one with a stack that no thread is
+    /// on if there is one, else one with none, which is then `Running` (and the
+    /// caller makes its stack). None when every slot is taken.
+    public func take(&var self) -> Taken? {
+        var free = SLOTS
+        var empty = SLOTS
+        var i = 0
+        while i < SLOTS {
+            if self.states[i] == SlotState.Free && free == SLOTS {
+                free = i
+            }
+            if self.states[i] == SlotState.Empty && empty == SLOTS {
+                empty = i
+            }
+            i = i + 1
+        }
+        if free < SLOTS {
+            self.states[free] = SlotState.Running
+            return Taken(slot: free, stacked: true)
+        }
+        if empty < SLOTS {
+            self.states[empty] = SlotState.Running
+            return Taken(slot: empty, stacked: false)
+        }
+        None
+    }
+
+    /// The thread of `slot` was refused before it ran: the slot is as it was
+    /// before `take`, with its stack if it had one (`stacked`).
+    public func abandon(&var self, slot: Int, stacked: Bool) {
+        self.states[slot] = if stacked { SlotState.Free } else { SlotState.Empty }
+    }
+
+    /// The thread of `slot` has run its last Saw code.
+    public func finished(&var self, slot: Int) {
+        if self.states[slot] == SlotState.Running {
+            self.states[slot] = SlotState.Done
+        }
+    }
+
+    /// The thread of `slot` was given to the process.
+    public func detach(&var self, slot: Int) {
+        self.detached[slot] = true
+    }
+
+    /// The thread of `slot` has exited: its join returned.
+    public func exited(&var self, slot: Int) {
+        self.states[slot] = SlotState.Free
+        self.detached[slot] = false
+    }
+
+    /// A slot whose thread is detached and has run its last Saw code: the next
+    /// to be joined and taken back, or none. The slot is the caller's, as
+    /// `Leaving`, until `exited`: another look does not find it.
+    public func reapable(&var self) -> Int? {
+        var i = 0
+        while i < SLOTS {
+            if self.states[i] == SlotState.Done && self.detached[i] {
+                self.states[i] = SlotState.Leaving
+                return i
+            }
+            i = i + 1
+        }
+        None
+    }
+
+    /// How many slots have a thread on their stack, or one that has not yet
+    /// exited.
+    public func busy(&self) -> Int {
+        var n = 0
+        var i = 0
+        while i < SLOTS {
+            let there = self.states[i]
+            if there == SlotState.Running || there == SlotState.Done || there == SlotState.Leaving {
+                n = n + 1
+            }
+            i = i + 1
+        }
+        n
+    }
+}

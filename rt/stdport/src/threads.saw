@@ -1,0 +1,326 @@
+//! The threads of a Saw program: `Thread.spawn`'s seams (runtime/ABI.md,
+//! "Threads").
+//!
+//! A thread is a kernel thread on a stack of 512 KiB that the runtime makes from
+//! the process's pool, with a guard below it: a page mapped read-only for the
+//! process's life, with a room of unmapped addresses above it, as the main
+//! stack has, placed so that the stack begins where the room ends
+//! (`sosstdstart.place`). A thread cannot unmap the stack it runs on, and a
+//! guard is never unmapped, so a stack that was made is kept, and the next thread
+//! to begin takes the stack of one that has finished (`sosstdstart.Stacks`).
+//!
+//! The handle `__saw_rt_thread_spawn` stores is the address of the thread's
+//! record (`kept.Rec`), which lives as long as its stack. A thread that is
+//! joined has its stack free when the join returns. A thread that is detached
+//! has it free when the next spawn has joined it, which waits for nothing but
+//! the exit of a thread that has run its last Saw code.
+//!
+//! What a spawn is refused for is `Exhausted`: the thread's row, the mapping's,
+//! the memory's, or the pool's.
+
+import sosstdport.words.{answer}
+import sos.{Memory, Mapping, MapAccess, Pool, SosStatus, Thread}
+import sos.exec.{thread_key}
+import sosstdstart.{SLOTS, GUARD_PAGE, GUARD_ROOM, Mapper, NoPlace, PLACEMENTS, Refusal, place}
+import sos.install.{CLAIM_ROWS}
+import sosstdport.kept.{Kept, Rec, kept_at}
+import sosstdport.kept.{Threads}
+import sosstdport.words.{enter, leave}
+import sosstdstart.tags.{TAG_EXHAUSTED, TAG_INVALID, TAG_OTHER}
+
+static_assert(CLAIM_ROWS >= SLOTS, "a claim of the output lock has a row for each thread a process may have")
+
+/// The stack of a thread, as the thread's body lays out its frames; a thread
+/// that prints wants 4 KiB at least.
+static STACK_LEN: UInt = 0x80000
+
+/// The status a refused spawn is answered as: every refusal of a row, a table
+/// or a pool is `Exhausted`.
+func refused(status: SosStatus) -> Int {
+    if status == SosStatus.QuotaExceeded || status == SosStatus.NoResource || status == SosStatus.NoMemory {
+        return answer(TAG_EXHAUSTED, 0)
+    }
+    answer(TAG_OTHER, 0)
+}
+
+/// What a failed spawn is answered as: the negated tag.
+struct Failure {
+    tag: Int,
+}
+
+/// The mappings of one try at a stack, over the system: the guard's page and the
+/// stack's memory are the mapper's own until the placing is made, and it moves
+/// them to the thread's record.
+struct StackMapper: NoCopy {
+    kept: UnsafePointer<Kept>,
+    slot: Int,
+    /// The thread's record, made before anything is mapped: the mappings go
+    /// into it when the placing is made.
+    record: Box<Rec>?,
+    guard_memory: Memory?,
+    guard_map: Mapping?,
+    stack_memory: Memory?,
+    stack_map: Mapping?,
+    aside_memories: Vector<Memory>,
+    aside_maps: Vector<Mapping>,
+}
+
+func refusal_of(status: SosStatus) -> Refusal {
+    if status == SosStatus.QuotaExceeded || status == SosStatus.NoResource {
+        return Refusal.Quota
+    }
+    Refusal.NoRoom
+}
+
+extension StackMapper: Mapper {
+    func prepare(&var self) unsafe -> Result<Void, Refusal> {
+        // The heap's room for the guards that may be set aside, for the slot's
+        // place in the table, and for the record, and the stack's memory:
+        // everything a refusal could come of that is not a mapping.
+        try self.aside_memories.reserve(PLACEMENTS) catch { return Refusal.NoRoom }
+        try self.aside_maps.reserve(PLACEMENTS) catch { return Refusal.NoRoom }
+        let slot = self.slot
+        let room = borrow var t = self.kept[0].threads.lock() {
+            var more = true
+            if t.recs.len() <= slot {
+                try t.recs.reserve(slot + 1 - t.recs.len()) catch { more = false }
+            }
+            more
+        }
+        if not room {
+            return Refusal.NoRoom
+        }
+        self.record = try Box.make(Rec.new(slot)) catch { return Refusal.NoRoom }
+        self.stack_memory = try self.kept[0].pool!.allocate(len: STACK_LEN) catch { return refusal_of(error) }
+        return
+    }
+
+    func map_guard(&var self) unsafe -> Result<UInt, Refusal> {
+        let memory = try self.kept[0].pool!.allocate(len: GUARD_PAGE) catch { return refusal_of(error) }
+        let map = try self.kept[0].process!.map(&memory, MapAccess.Read as UInt32, room: GUARD_ROOM) catch {
+            return refusal_of(error)
+        }
+        let base = try map.base() catch { return Refusal.NoRoom }
+        self.guard_memory = move memory
+        self.guard_map = move map
+        base
+    }
+
+    func map_stack(&var self) unsafe -> Result<UInt, Refusal> {
+        let access = (MapAccess.Read as UInt32) | (MapAccess.Write as UInt32)
+        let map = try self.kept[0].process!.map(&self.stack_memory!, access) catch { return refusal_of(error) }
+        let base = try map.base() catch { return Refusal.NoRoom }
+        self.stack_map = move map
+        base
+    }
+
+    func unmap_stack(&var self) unsafe {
+        if let one = self.stack_map.take() {
+            let _ = one.unmap()
+        }
+    }
+
+    func set_guard_aside(&var self) unsafe {
+        if let memory = self.guard_memory.take() {
+            if let map = self.guard_map.take() {
+                // The room for them was reserved before anything was mapped
+                // (`make_stack`), so these do not fail.
+                try self.aside_memories.push(move memory) catch { return }
+                try self.aside_maps.push(move map) catch { return }
+            }
+        }
+    }
+
+    func unmap_guard(&var self) unsafe {
+        if let one = self.guard_map.take() {
+            let _ = one.unmap()
+        }
+        let _ = self.guard_memory.take()
+    }
+
+    func release_aside(&var self) unsafe {
+        while self.aside_maps.len() > 0 {
+            if let one = self.aside_maps.pop() {
+                let _ = one.unmap()
+            }
+        }
+        while self.aside_memories.len() > 0 {
+            let _ = self.aside_memories.pop()
+        }
+    }
+}
+
+/// The address of the record in `slot`.
+func rec_address(t: &var Threads, slot: Int) unsafe -> UInt {
+    borrow var one = t.recs[slot]!.value() {
+        return ((&var one) as UnsafePointer<Rec>) as UInt
+    }
+}
+
+/// Keep `thread` as the thread of `slot`'s record: a write that the record's
+/// address cannot make, since it owns the handle, and is made through the box
+/// that holds it, in the table's window.
+func put_thread(t: &var Threads, slot: Int, thread: Thread?) unsafe {
+    borrow var one = t.recs[slot]!.value() {
+        one.thread = move thread
+    }
+}
+
+/// The thread of `slot` has exited and is let go: its record keeps the stack,
+/// and the slot is free.
+func retire(t: &var Threads, slot: Int) unsafe {
+    put_thread(&var t, slot, None)
+    t.table.exited(slot)
+}
+
+/// Make a stack for a thread: a guard and a stack that meet, in a record the
+/// slot then has. Answers the record's address, or the tag.
+func make_stack(kept: UnsafePointer<Kept>, slot: Int) unsafe -> Result<UInt, Failure> {
+    var mapper = StackMapper(kept: kept, slot: slot, record: None, guard_memory: None, guard_map: None,
+                             stack_memory: None, stack_map: None, aside_memories: Vector<Memory>(),
+                             aside_maps: Vector<Mapping>())
+    let base = try place(&var mapper) catch {
+        return Failure(tag: answer(TAG_EXHAUSTED, 0))
+    }
+    // Nothing below is refused: the record, the table's room and the memory were
+    // made before any mapping, and these only move what was made into the record.
+    var boxed = mapper.record.take()!
+    borrow var rec = boxed.value() {
+        rec.stack_memory = mapper.stack_memory.take()
+        rec.stack_map = mapper.stack_map.take()
+        rec.guard_map = mapper.guard_map.take()
+        rec.top = base + STACK_LEN
+    }
+    // The guard's memory is let go: the mapping keeps the page.
+    let address = borrow var t = kept[0].threads.lock() {
+        while t.recs.len() <= slot {
+            try t.recs.push(None) catch { return Failure(tag: answer(TAG_EXHAUSTED, 0)) }
+        }
+        t.recs[slot] = move boxed
+        rec_address(&var t, slot)
+    }
+    return address
+}
+
+/// Join and take back each detached thread that has run its last Saw code, so
+/// that its stack is free.
+func reap(kept: UnsafePointer<Kept>) unsafe {
+    while true {
+        let found = borrow var t = kept[0].threads.lock() {
+            let one = t.table.reapable()
+            if one != None {
+                (one!, rec_address(&var t, one!))
+            } else {
+                (-1, 0)
+            }
+        }
+        if found.0 < 0 {
+            return
+        }
+        let rec = found.1 as UnsafePointer<Rec>
+        let _ = rec[0].thread!.join()
+        borrow var t = kept[0].threads.lock() {
+            retire(&var t, found.0)
+        }
+    }
+}
+
+/// The thread's body: it enters its words, runs the entry the spawn was given
+/// with its argument, gives its words back and says its slot has run its last
+/// Saw code. The runtime's thread entry closes what is left of the thread's
+/// tasks and exits.
+func thread_run(at: UInt) unsafe sync -> UInt {
+    let rec = at as UnsafePointer<Rec>
+    rec[0].key = thread_key()
+    enter()
+    let entry = FuncPointer<(UInt) sync -> UInt>.from_raw(rec[0].entry as UnsafePointer<UInt8>)
+    let _ = entry(rec[0].env)
+    leave()
+    let slot = rec[0].slot
+    borrow var t = kept_at()[0].threads.lock() {
+        t.table.finished(slot)
+    }
+    0
+}
+
+/// Start a thread that runs `entry(env)`, a C function of one pointer. Stores
+/// the thread's handle and answers 0, or answers `-tag` and stores nothing.
+@export("__saw_rt_thread_spawn")
+func rt_thread_spawn(entry: UInt, env: UInt, handle_out: UnsafePointer<Int>) unsafe -> Int {
+    let kept = kept_at()
+    reap(kept)
+    let taken = borrow var t = kept[0].threads.lock() { t.table.take() }
+    guard let one = taken else {
+        return answer(TAG_EXHAUSTED, 0)
+    }
+    var at: UInt = 0
+    if one.stacked {
+        at = borrow var t = kept[0].threads.lock() { rec_address(&var t, one.slot) }
+    } else {
+        let made = try make_stack(kept, one.slot) catch {
+            borrow var t = kept[0].threads.lock() { t.table.abandon(one.slot, false) }
+            return error.tag
+        }
+        at = made
+    }
+    let rec = at as UnsafePointer<Rec>
+    rec[0].entry = entry
+    rec[0].env = env
+    rec[0].key = 0
+    let run: FuncPointer<(UInt) sync -> UInt> = thread_run
+    let thread = try kept[0].process!.thread_create(run: run, arg: at, stack_top: rec[0].top) catch {
+        borrow var t = kept[0].threads.lock() { t.table.abandon(one.slot, true) }
+        return refused(error)
+    }
+    borrow var t = kept[0].threads.lock() { put_thread(&var t, one.slot, move thread) }
+    try rec[0].thread!.start() catch {
+        // A thread that was made and not started has nothing to run: it is let
+        // go with its handle, and its stack is free again.
+        borrow var t = kept[0].threads.lock() {
+            put_thread(&var t, one.slot, None)
+            t.table.abandon(one.slot, true)
+        }
+        return refused(error)
+    }
+    handle_out[0] = at as Int
+    0
+}
+
+/// Wait for the thread whose record is `handle` to exit, and take its stack
+/// back.
+@export("__saw_rt_thread_join")
+func rt_thread_join(handle: Int) unsafe -> Int {
+    let rec = (handle as UInt) as UnsafePointer<Rec>
+    if rec[0].key == thread_key() {
+        return answer(TAG_INVALID, 0)
+    }
+    let _ = rec[0].thread!.join()
+    let slot = rec[0].slot
+    borrow var t = kept_at()[0].threads.lock() {
+        retire(&var t, slot)
+    }
+    0
+}
+
+/// Settle with the thread's own exit who frees the control block `ctrl`, as the
+/// handshake says (runtime/ABI.md): its `state` word, two words in, is the
+/// block's size while the thread runs, and the thread leaves it negative at its
+/// exit. 1 when the thread has finished, so the caller frees the block, else 0.
+@export("__saw_rt_thread_detach")
+func rt_thread_detach(ctrl: UnsafePointer<Int8>) unsafe -> Int {
+    let word = ((ctrl as UInt) + 2 * (sizeof<UInt>() as UInt)) as UnsafePointer<Atomic<Int>>
+    let handle = UnsafeMemory<Int, Normal>(ctrl as UInt).read()
+    let rec = (handle as UInt) as UnsafePointer<Rec>
+    let slot = rec[0].slot
+    borrow var t = kept_at()[0].threads.lock() {
+        t.table.detach(slot)
+    }
+    var seen = word[0].load()
+    while word[0].compare_exchange(seen, 0).is_err() {
+        seen = word[0].load()
+    }
+    if seen < 0 {
+        return 1
+    }
+    0
+}

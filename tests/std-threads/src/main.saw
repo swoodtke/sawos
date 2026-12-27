@@ -1,0 +1,550 @@
+// Threads through Saw's standard library, and nothing of this system.
+//
+// With no argument it does what a Mac and sawos both do, and prints the same
+// lines: two threads that add to a sum under a `Mutex`; a channel between a
+// thread and `main`; each thread's own raw error code, through the seams
+// that report it, in an order that the threads make; a thread that is joined
+// for its result thirty times in a row, and thirty that are detached, each of
+// which needs a stack that a thread before it has left (sixty stacks would not
+// be had at once); and a condition that wakes every thread that waits on it.
+//
+// Where an order is needed, a thread waits for what another has done, with a
+// nap between looks that gives the processor up; no line says how long
+// anything took.
+//
+// The first argument says one thing more, for sawos alone, whose rows a
+// program does not know on a Mac:
+//   `limit`     threads that are held until `main` has counted them, as many as
+//               the system gives, and the error that stops it;
+//   `overflow`  a thread that runs over its stack, beside one that does not;
+//   `held`      a thread held in a line that nothing reads, and `main`'s panic;
+//   `errors`    with standard output held, two error lines and an exit of 7;
+//   `second`    the same with a panic after the first error line;
+//   `crowd K`   K threads write an error line each, beside the held line, and
+//               `main` panics;
+//   `natural`   a thread that prints in a loop, two that talk over channels,
+//               and an error line from `main` for each round;
+//   `words`     what each thread has of its own: the code of its last failure
+//               and its budget, the answer to a join of itself, a stack that
+//               holds 300 KiB, and the code after a failed `realpath` and
+//               listing.
+
+import std.channel.{Channel}
+import std.data.{Data}
+import std.env.{Env}
+import std.mutex.{Mutex}
+import std.thread.{Thread}
+
+extern "C" {
+    func __saw_rt_last_raw_code() safe -> Int
+    func __saw_rt_exit(status: Int) safe -> Never
+    func __saw_rt_sleep_ns(ns: UInt64) safe
+    func __saw_rt_op_budget_tick() safe -> Int
+    func __saw_rt_thread_spawn(entry: UInt, env: UInt, handle_out: UnsafePointer<Int>) -> Int
+    func __saw_rt_thread_join(handle: Int) -> Int
+    func __saw_rt_fs_realpath(path: UnsafePointer<Int8>, status_out: UnsafePointer<Int>) -> UnsafePointer<Int8>?
+    func __saw_rt_fs_opendir(name: UnsafePointer<Int8>, status_out: UnsafePointer<Int>) -> UnsafePointer<Int8>?
+    func __saw_rt_thread_yield() safe
+    func __saw_rt_fs_open(path: UnsafePointer<Int8>, mode: Int, perm: Int) -> Int
+    func __saw_rt_fs_mkdir(path: UnsafePointer<Int8>, mode: Int) -> Int
+    func __saw_rt_descriptor_close(fd: Int) -> Int
+}
+
+func new_channel() -> Channel<Int> {
+    try! Channel<Int>()
+}
+
+/// Wait for a value on `ch`: a thread waits on what another sends, never on the
+/// clock.
+func take(ch: &Channel<Int>) -> Int {
+    try! ch.receive()
+}
+
+func put(ch: &Channel<Int>, value: Int) {
+    try! ch.send(value)
+}
+
+func sum_under_a_mutex() {
+    let shared = try! Arc<Mutex<Int>>(value: Mutex<Int>(value: 0))
+    var a = try! Thread.spawn { [shared] in
+        var k = 0
+        while k < 500 {
+            borrow var c = shared.value().lock() {
+                c = c + 1
+                true
+            }
+            k = k + 1
+        }
+        true
+    }
+    var b = try! Thread.spawn { [shared] in
+        var k = 0
+        while k < 500 {
+            borrow var c = shared.value().lock() {
+                c = c + 2
+                true
+            }
+            k = k + 1
+        }
+        true
+    }
+    let _a = a.join()
+    let _b = b.join()
+    var total = 0
+    borrow var c = shared.value().lock() {
+        total = c
+        true
+    }
+    print("sum {}", total)
+}
+
+func channel_between_threads() {
+    let ch = new_channel()
+    var producer = try! Thread.spawn { [ch] in
+        var i = 1
+        while i <= 50 {
+            put(&ch, i)
+            i = i + 1
+        }
+        true
+    }
+    var sum = 0
+    var n = 0
+    while n < 50 {
+        sum = sum + take(&ch)
+        n = n + 1
+    }
+    let _p = producer.join()
+    print("channel {}", sum)
+}
+
+/// A path as a C string.
+func c_path(text: String) -> Data {
+    var data = try! text.to_data()
+    try! data.push(0)
+    data
+}
+
+/// Threads that fail in turn, each reading its raw code after the other has
+/// failed, so that the code is its own and not the last one's: the first opens
+/// what is not there, the second makes a directory under a file, and `main`
+/// makes one that is there before either has begun, and reads its own code once
+/// both are done.
+func each_threads_own_code() unsafe {
+    let a_failed = new_channel()
+    let b_failed = new_channel()
+    // A file and a directory of its own to fail against: `tmp` is writable on
+    // both, and the archive's files are not.
+    let plain = c_path("tmp/plain")
+    let fd = __saw_rt_fs_open(plain.byte_ptr(), 1, 0o644)
+    let _ = __saw_rt_descriptor_close(fd)
+    let dir = c_path("tmp/dir")
+    let _ = __saw_rt_fs_mkdir(dir.byte_ptr(), 0o755)
+    let own_status = __saw_rt_fs_mkdir(dir.byte_ptr(), 0o755)
+    let mine = __saw_rt_last_raw_code()
+    var first = try! Thread.spawn { [a_failed, b_failed] in
+        let missing = c_path("tmp/missing")
+        let opened = __saw_rt_fs_open(missing.byte_ptr(), 0, 0)
+        put(&a_failed, 1)
+        let _ = take(&b_failed)
+        __saw_rt_last_raw_code()
+    }
+    var second = try! Thread.spawn { [a_failed, b_failed] in
+        let _ = take(&a_failed)
+        let under = c_path("tmp/plain/inner")
+        let made = __saw_rt_fs_mkdir(under.byte_ptr(), 0o755)
+        put(&b_failed, 1)
+        __saw_rt_last_raw_code()
+    }
+    let a = first.join()
+    let b = second.join()
+    print("codes: the first's {}, the second's {}, main's {} of {}", a, b, __saw_rt_last_raw_code(), mine)
+    print("status {}", own_status)
+}
+
+func joined_thirty_times() {
+    var total = 0
+    var n = 0
+    while n < 30 {
+        var t = try! Thread.spawn { [n] in n * 2 }
+        total = total + t.join()
+        n = n + 1
+    }
+    print("joined {}", total)
+}
+
+func detached_thirty_times() {
+    let done = new_channel()
+    var n = 0
+    while n < 30 {
+        var t = try! Thread.spawn { [done] in
+            put(&done, 1)
+            true
+        }
+        t.detach()
+        let _ = take(&done)
+        n = n + 1
+    }
+    print("detached {}", n)
+}
+
+/// Threads that wait on one channel, which `main` closes: each is woken.
+func a_condition_wakes_all() {
+    let gate = new_channel()
+    let ready = new_channel()
+    var ts = Vector<Thread<Int>>()
+    var n = 0
+    while n < 5 {
+        try! ts.push(try! Thread.spawn { [gate, ready] in
+            put(&ready, 1)
+            match gate.receive() {
+                case Ok(_) -> 0,
+                case Err(_) -> 1,
+            }
+        })
+        n = n + 1
+    }
+    n = 0
+    while n < 5 {
+        let _ = take(&ready)
+        n = n + 1
+    }
+    try! gate.close()
+    var woken = 0
+    var i = 0
+    while i < ts.len() {
+        woken = woken + ts[i].join()
+        i = i + 1
+    }
+    print("woken {}", woken)
+}
+
+func everything() unsafe {
+    let args = try! Env.args()
+    print("args {}", args.len())
+    sum_under_a_mutex()
+    channel_between_threads()
+    each_threads_own_code()
+    joined_thirty_times()
+    detached_thirty_times()
+    a_condition_wakes_all()
+}
+
+func limit() {
+    let hold = new_channel()
+    let up = new_channel()
+    var ts = Vector<Thread<Bool>>()
+    var made = 0
+    var stopped = "no limit"
+    while made < 12 {
+        let one = Thread.spawn { [hold, up] in
+            put(&up, 1)
+            let _ = hold.receive()
+            true
+        }
+        match one {
+            case Ok(t) -> {
+                try! ts.push(move t)
+                let _ = take(&up)
+                made = made + 1
+            },
+            case Err(e) -> {
+                stopped = "{e.kind()}"
+                break
+            },
+        }
+    }
+    print("limit: {} threads, then {}", made, stopped)
+    try! hold.close()
+    var i = 0
+    while i < ts.len() {
+        let _ = ts[i].join()
+        i = i + 1
+    }
+    print("limit: joined {}", ts.len())
+}
+
+func deep(n: Int) -> Int {
+    var pad: [Int; 128] = [0; 128]
+    pad[n % 128] = n
+    if n == 0 {
+        return pad[0]
+    }
+    let below = deep(n - 1)
+    return below + pad[(n * 7) % 128]
+}
+
+func overflow() {
+    let hold = new_channel()
+    var calm = try! Thread.spawn { [hold] in
+        let _ = hold.receive()
+        true
+    }
+    var over = try! Thread.spawn { [hold] in
+        // A frame of about 1 KiB, a million times: far past 512 KiB.
+        deep(1_000_000) > 0
+    }
+    let _ = over.join()
+    try! hold.close()
+    let _ = calm.join()
+    print("overflow: not reached")
+}
+
+func held() {
+    let ready = new_channel()
+    var writer = try! Thread.spawn { [ready] in
+        put(&ready, 1)
+        // Written to a descriptor that nothing reads: the line does not end.
+        print("held: a line nobody reads")
+        true
+    }
+    let _ = take(&ready)
+    // A yield returns once the thread has run until it blocked, which it does
+    // in the line that nothing reads, holding the output.
+    __saw_rt_thread_yield()
+    panic("held: the panic that cannot have the lock")
+}
+
+static STARTED: Atomic<Int> = Atomic(0)
+static ENDED: Atomic<Int> = Atomic(0)
+static RUNS: Atomic<Int> = Atomic(0)
+
+func nap(ms: Int) {
+    __saw_rt_sleep_ns((ms * 1_000_000) as UInt64)
+}
+
+/// A thread held in a line that nothing reads, which has begun it.
+func hold_a_line() {
+    var one = try! Thread.spawn {
+        STARTED.store(1)
+        print("held: a line nobody reads")
+        true
+    }
+    while STARTED.load() == 0 {
+        nap(1)
+    }
+    nap(20)
+    one.detach()
+}
+
+func errors() {
+    hold_a_line()
+    let n = 41
+    print_error("errors: the first, {n + 1} with a part")
+    print_error("errors: the second")
+    __saw_rt_exit(7)
+}
+
+func second() {
+    hold_a_line()
+    print_error("second: a claim that fails")
+    panic("second: the panic after it")
+}
+
+func crowd(k: Int) {
+    hold_a_line()
+    var i = 0
+    while i < k {
+        var one = try! Thread.spawn {
+            let _ = RUNS.fetch_add(1)
+            print_error("crowd: a claim")
+            nap(60_000)
+            true
+        }
+        one.detach()
+        i = i + 1
+    }
+    while RUNS.load() < k {
+        nap(1)
+    }
+    nap(20)
+    panic("crowd: the panic beside {k} claims")
+}
+
+func natural() {
+    let ch = new_channel()
+    let back = new_channel()
+    var printer = try! Thread.spawn {
+        while ENDED.load() == 0 {
+            print("natural: a line of the printer")
+        }
+        true
+    }
+    var sender = try! Thread.spawn { [ch, back] in
+        var i = 0
+        while i < 200 {
+            put(&ch, i)
+            put(&ch, i)
+            let _ = take(&back)
+            i = i + 1
+        }
+        true
+    }
+    var i = 0
+    while i < 200 {
+        let _ = take(&ch)
+        put(&back, i)
+        let _ = take(&ch)
+        print_error("natural: error line {i}")
+        i = i + 1
+    }
+    ENDED.store(1)
+    let _ = printer.join()
+    let _ = sender.join()
+    print("natural: the program goes on")
+    __saw_rt_exit(7)
+}
+
+static HANDLE: Atomic<Int> = Atomic(0)
+static SELF_JOIN: Atomic<Int> = Atomic(99)
+
+/// The body of a thread made through the seam itself: it joins itself.
+func joins_itself(env: UInt) unsafe sync -> UInt {
+    while HANDLE.load() == 0 {
+        __saw_rt_thread_yield()
+    }
+    SELF_JOIN.store(__saw_rt_thread_join(HANDLE.load()))
+    0
+}
+
+/// A frame of about 1 KiB, `n` of them.
+func deep_to(n: Int) -> Int {
+    var pad: [Int; 128] = [0; 128]
+    pad[n % 128] = n
+    if n == 0 {
+        return pad[0]
+    }
+    let below = deep_to(n - 1)
+    return below + pad[(n * 7) % 128]
+}
+
+/// The tags the code of a failure after a failed `realpath` and a failed
+/// listing, each after a `mkdir` that failed with another.
+func words_of_failures() unsafe {
+    let dir = c_path("tmp/words")
+    let _ = __saw_rt_fs_mkdir(dir.byte_ptr(), 0o755)
+    let _ = __saw_rt_fs_mkdir(dir.byte_ptr(), 0o755)
+    let before = __saw_rt_last_raw_code()
+    var status = 0
+    let missing = c_path("/nonexistent")
+    let _ = __saw_rt_fs_realpath(missing.byte_ptr(), (&var status) as UnsafePointer<Int>)
+    let real = __saw_rt_last_raw_code()
+    let _ = __saw_rt_fs_mkdir(dir.byte_ptr(), 0o755)
+    let _ = __saw_rt_fs_opendir(missing.byte_ptr(), (&var status) as UnsafePointer<Int>)
+    let listed = __saw_rt_last_raw_code()
+    print("words: after a mkdir {}, a realpath {}, a listing {}", before, real, listed)
+}
+
+func words() unsafe {
+    // Sixteen threads that have ended, each after a failure.
+    var n = 0
+    while n < 16 {
+        var t = try! Thread.spawn {
+            let missing = c_path("tmp/missing")
+            let _ = __saw_rt_fs_open(missing.byte_ptr(), 0, 0)
+            __saw_rt_last_raw_code()
+        }
+        let _ = t.join()
+        n = n + 1
+    }
+    // Three that come after: each is its own, and one that failed nothing has 0.
+    var one = try! Thread.spawn {
+        let missing = c_path("tmp/missing")
+        let _ = __saw_rt_fs_open(missing.byte_ptr(), 0, 0)
+        __saw_rt_last_raw_code()
+    }
+    let first = one.join()
+    var two = try! Thread.spawn {
+        let dir = c_path("tmp/dir")
+        let _ = __saw_rt_fs_mkdir(dir.byte_ptr(), 0o755)
+        let _ = __saw_rt_fs_mkdir(dir.byte_ptr(), 0o755)
+        __saw_rt_last_raw_code()
+    }
+    let second = two.join()
+    var three = try! Thread.spawn { __saw_rt_last_raw_code() }
+    let third = three.join()
+    print("words: codes {} {} {}", first, second, third)
+    // The budget of each thread is its own: 100 ticks of two threads in turn are
+    // no tick of a budget of 128, and 128 of a third are one.
+    var spent = 0
+    var a = try! Thread.spawn {
+        var k = 0
+        var sum = 0
+        while k < 100 {
+            sum = sum + __saw_rt_op_budget_tick()
+            k = k + 1
+        }
+        sum
+    }
+    spent = spent + a.join()
+    var b = try! Thread.spawn {
+        var k = 0
+        var sum = 0
+        while k < 100 {
+            sum = sum + __saw_rt_op_budget_tick()
+            k = k + 1
+        }
+        sum
+    }
+    spent = spent + b.join()
+    var c = try! Thread.spawn {
+        var k = 0
+        var sum = 0
+        while k < 128 {
+            sum = sum + __saw_rt_op_budget_tick()
+            k = k + 1
+        }
+        sum
+    }
+    print("words: budgets {} {}", spent, c.join())
+    // A thread joined by itself, through the seam: invalid.
+    let entry: FuncPointer<(UInt) sync -> UInt> = joins_itself
+    var handle = 0
+    let made = __saw_rt_thread_spawn(entry.address(), 0, (&var handle) as UnsafePointer<Int>)
+    HANDLE.store(handle)
+    let joined = __saw_rt_thread_join(handle)
+    print("words: spawn {}, join of itself {}, join {}", made, SELF_JOIN.load(), joined)
+    // A stack of 512 KiB holds frames of 300 KiB.
+    var big = try! Thread.spawn { deep_to(300) > 0 }
+    print("words: deep {}", big.join())
+    words_of_failures()
+}
+
+func main() unsafe {
+    let args = try! Env.args()
+    if args.len() > 1 {
+        if args[1] == "errors" {
+            errors()
+            return
+        }
+        if args[1] == "second" {
+            second()
+            return
+        }
+        if args[1] == "crowd" {
+            crowd(args[2].to_int() ?? 0)
+            return
+        }
+        if args[1] == "natural" {
+            natural()
+            return
+        }
+        if args[1] == "words" {
+            words()
+            return
+        }
+        if args[1] == "limit" {
+            limit()
+            return
+        }
+        if args[1] == "overflow" {
+            overflow()
+            return
+        }
+        if args[1] == "held" {
+            held()
+            return
+        }
+    }
+    everything()
+}
