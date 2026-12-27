@@ -95,6 +95,22 @@ wait
 echo "m6: wait went on past the subshell"
 PATH=$path
 
+echo "m6: the device of a file"
+a=$(stat -c %d /tmp)
+b=$(stat -c %d /dev/null)
+test -n "$a" && test "$a" != 0 && echo "m6: a file has a device"
+test "$a" != "$b" && echo "m6: /tmp and /dev/null are of two servers"
+test /tmp -ef /dev/null || echo "m6: /tmp is not /dev/null"
+echo x > /tmp/one
+ln /tmp/one /tmp/two
+test /tmp/one -ef /tmp/two && echo "m6: a hard link is one file"
+test /tmp/one -ef /tmp/greeting || echo "m6: two files are two"
+rm /tmp/one /tmp/two
+echo "m6: null is $(stat -c %t:%T /dev/null)"
+echo "m6: zero is $(stat -c %t:%T /dev/zero)"
+echo "m6: urandom is $(stat -c %t:%T /dev/urandom)"
+echo "m6: the console is $(stat -c %t:%T /dev/console)"
+
 echo "m6: process substitution is cut"
 cat <(echo x)
 echo "m6: process substitution status $?"

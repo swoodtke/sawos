@@ -799,8 +799,46 @@ extension Request {
     }
 }
 
-/// The stat record of `Stat` and `Fstat`.
+/// The number of a mounted server, which a stat answers as the device of
+/// every file the server has. It is never 0, and a `DeviceNumber` of 0 cannot
+/// be made, so a server that has no number of its own cannot be started
+/// without being told so.
+public struct DeviceNumber {
+    value: UInt64,
+}
+
+/// Why a `DeviceNumber` was refused.
+public enum DeviceError {
+    case Zero,
+}
+
+extension DeviceError: Printable {
+    func format(&self, into: &var StringBuilder) {
+        try! into.append("a device number is never 0")
+    }
+}
+
+extension DeviceNumber {
+    /// The number `value`, or `Zero`.
+    public init(value: UInt64) -> Result<DeviceNumber, DeviceError> {
+        if value == 0 { return DeviceError.Zero }
+        DeviceNumber(value: value)
+    }
+}
+
+/// The `rdev` of a character device: its major number above its minor, which
+/// a reader makes the number its own system gives a device. 0 is no device.
+public func device_id(major: UInt32, minor: UInt32) -> UInt64 {
+    ((major as UInt64) << 32) | (minor as UInt64)
+}
+
+/// The stat record of `Stat` and `Fstat`. A tree leaves `dev` 0: the core that
+/// answers for the server puts the server's `DeviceNumber` there (`stamp_dev`),
+/// so no tree has to remember it. `rdev` is the tree's own: `device_id` of a
+/// device, 0 of anything else.
 public struct NsStat {
+    dev: UInt64,
+    rdev: UInt64,
     kind: FileKind,
     mode: UInt32,
     nlink: UInt32,
@@ -858,7 +896,7 @@ extension DirRead: Equatable {}
 /// opened     status, kind at 1, size u64 at 8               16
 /// stat       status, kind 1, mode u32 4, nlink u32 8, ino 16, size 24,
 ///            blocks 32, atime 40 (nsec u32 48), mtime 56 (64),
-///            ctime 72 (80)                                  84
+///            ctime 72 (80), dev 88, rdev 96                 104
 ///
 /// A reader takes a stat's file type from `kind` and only the permission bits,
 /// the low twelve, from `mode`: whether a server also sets the type bits in
@@ -869,7 +907,11 @@ extension DirRead: Equatable {}
 /// ```
 public struct Reply {}
 
-public static STAT_REPLY_BYTES: Int = 84
+public static STAT_REPLY_BYTES: Int = 104
+
+/// Where a stat record's device and its device's number are.
+public static STAT_DEV_AT: Int = 88
+public static STAT_RDEV_AT: Int = 96
 
 extension Reply {
     /// A reply of the status alone.
@@ -942,7 +984,17 @@ extension Reply {
         f.put_u32(64, s.mtime_nsec)
         f.put_word(72, s.ctime_sec)
         f.put_u32(80, s.ctime_nsec)
+        f.put_word(STAT_DEV_AT, s.dev)
+        f.put_word(STAT_RDEV_AT, s.rdev)
         f
+    }
+
+    /// Puts `dev` in a stat record's device: a server's core does it to the
+    /// stat a tree answered, whatever the tree wrote there. A frame that is
+    /// not a whole record is refused.
+    public static func stamp_dev(f: &var Frame, dev: &DeviceNumber) -> Result<Void, WireError> {
+        if f.len != (STAT_REPLY_BYTES as UInt) { return WireError.Length(f.len) }
+        f.put_word(STAT_DEV_AT, dev.value)
     }
 
     public static func stat_of(f: &Frame) -> Result<NsStat, WireError> {
@@ -950,7 +1002,8 @@ extension Reply {
         guard let kind = FileKind.from(raw: f.bytes[1]) else {
             return WireError.UnknownKind(f.bytes[1])
         }
-        return NsStat(kind: kind, mode: f.u32(4), nlink: f.u32(8), ino: f.word(16),
+        return NsStat(dev: f.word(STAT_DEV_AT), rdev: f.word(STAT_RDEV_AT), kind: kind,
+                      mode: f.u32(4), nlink: f.u32(8), ino: f.word(16),
                       size: f.word(24), blocks: f.word(32), atime_sec: f.word(40),
                       atime_nsec: f.u32(48), mtime_sec: f.word(56),
                       mtime_nsec: f.u32(64), ctime_sec: f.word(72),

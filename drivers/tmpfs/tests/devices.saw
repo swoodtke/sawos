@@ -1,0 +1,70 @@
+// The device a stat answers: the number of the server the file is of, the
+// core's and not the tree's, the same for a path, for an open description and
+// for a stat that waited for a transfer, never 0, and told apart by two
+// servers whose first files have one inode number.
+
+import nscore.areas.{Source}
+import nscore.fake.{Lent}
+import nscore.harness.{check, send_begin, send_write_piece, serve}
+import nsproto.{NsErr, Reply, Request}
+import tmpfs.harness.{Rig}
+import tmpfs.tree.{SPACE_MIN}
+
+static CREATE: UInt32 = 0x42
+static FIRST: UInt64 = 0x51
+static SECOND: UInt64 = 0x52
+
+func main() {
+    two_servers()
+    one_file_two_names()
+    a_stat_that_waited()
+}
+
+/// Two servers whose first files have one inode number: the pair of numbers
+/// tells them apart, and a server's own number is on every record.
+func two_servers() {
+    var a = Rig.new_as(SPACE_MIN, FIRST)
+    var b = Rig.new_as(SPACE_MIN, SECOND)
+    let da = a.open("/f", CREATE)
+    let db = b.open("/f", CREATE)
+    let sa = a.stat_at("/f")
+    let sb = b.stat_at("/f")
+    check(sa.ino == sb.ino, "the first file of each server has one inode number")
+    check(sa.dev == FIRST && sb.dev == SECOND, "and each stat says whose it is")
+    check(sa.dev != sb.dev, "so the pairs differ")
+    check(a.stat_at("/").dev == FIRST, "the root's too")
+    check(a.stat_at("/").ino != sa.ino, "and the root is a file of its own")
+    check(a.fstat(da).dev == FIRST && b.fstat(db).dev == SECOND, "an open description's too")
+    check(a.fstat(da) == sa, "and its whole record is the path's")
+    check(sa.rdev == 0, "a file is no device")
+}
+
+/// A hard link's two names are one file: one pair, by path and by description.
+func one_file_two_names() {
+    var r = Rig.new_as(SPACE_MIN, FIRST)
+    let d = r.open("/f", CREATE)
+    check(r.link("/f", "/g") == NsErr.Ok, "a second name")
+    let f = r.stat_at("/f")
+    let g = r.stat_at("/g")
+    check(f.dev == g.dev && f.ino == g.ino, "is the same device and inode")
+    check(r.fstat(d).dev == f.dev && r.fstat(d).ino == f.ino, "as an open description's")
+    let other = r.open("/h", CREATE)
+    check(r.stat_at("/h").ino != f.ino && r.fstat(other).dev == f.dev,
+          "another file has its own inode on the same device")
+}
+
+/// A stat that arrives under a write transfer is answered when it ends, with
+/// the same number.
+func a_stat_that_waited() {
+    var r = Rig.new_as(SPACE_MIN, FIRST)
+    let d = r.open("/f", CREATE)
+    let _begin = send_begin(&var r.net, 0, d, 100, 0, true, 8192)
+    serve(&var r.net, 0, &var r.core, &var r.tree)
+    let e = r.net.call(0, Source.Ns, &Request.stat(0), 200, Lent.text("/f"), Lent.absent())
+    serve(&var r.net, 0, &var r.core, &var r.tree)
+    check(not r.net.answered(e), "a stat under a write transfer waits")
+    let _piece = send_write_piece(&var r.net, 0, d, 100, 0, 8192, 0x41)
+    serve(&var r.net, 0, &var r.core, &var r.tree)
+    check(r.net.answered(e) && r.net.status(e) == NsErr.Ok, "and is answered when it ends")
+    check((try! Reply.stat_of(&r.net.reply(e))).dev == FIRST, "with the server's number")
+}

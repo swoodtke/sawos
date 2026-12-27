@@ -8,14 +8,14 @@ import nscore.areas.{Source}
 import nscore.{Link}
 import nscore.fake.{Lent, Net}
 import nscore.descs.{O_APPEND}
-import nscore.harness.{open_at as server_open, serve, test_core}
+import nscore.harness.{TEST_DEV, open_at as server_open, serve, test_core, test_core_as}
 import nscore.mounts.{Point}
 import nscore.port.{Conn, Ob}
 import nscore.serve.{NsCore}
 import nscore.testfs.{TestFs}
 import nscore.tree.{FileId}
 import nsproto.{DirRead, FLAG_OFFSET, FLAG_TOKEN, FLAG_WRITE, FileKind, Frame, NsErr, NsOp, NsStat, Reply,
-                Request}
+                Request, device_id}
 import sosposix.cabi.views.{CBytes, CBytesMut, Fd, IoVecs, Path, iovecs}
 import sosposix.core.errno.{Errno}
 import sosposix.core.files.{DIR_ANSWER_MAX, DirEntry, Whence, open_at, read, read_at, read_dir,
@@ -586,6 +586,7 @@ func main() {
     held()
     seeking()
     truncating()
+    devices()
     stats()
     directories()
     raw_names()
@@ -1410,6 +1411,32 @@ func truncating() unsafe {
     check(fails(truncate_at(cstr(0, "/missing"), 0 - 1), Errno.EINVAL), "is EINVAL before the name is looked up")
 }
 
+/// Two servers' files that have one inode number are told apart by the device
+/// of a stat, by a path and by a descriptor alike; a file's two names are one.
+func devices() unsafe {
+    var net = Net.new()
+    var core = test_core(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = make_file(&var fs, "/f", 10)
+    let _ = fs.add_dir("/m")
+    var far = test_core_as(false, 0x5252)
+    var far_fs = TestFs.new()
+    let _ = make_file(&var far_fs, "/y", 10)
+    rig_far("/m", &var far, &var far_fs)
+    let near = try! stat_at(Dir.Cwd, cstr(0, "/f"), true)
+    let beyond = try! stat_at(Dir.Cwd, cstr(0, "/m/y"), true)
+    check(near.ino == beyond.ino, "the first file of each server has one inode number")
+    check(near.dev == TEST_DEV && beyond.dev == 0x5252, "and each stat has its own server's device")
+    check(near.dev != beyond.dev, "so the pairs differ")
+    let a = try! open_at(Dir.Cwd, cstr(0, "/f"), flags(Access.ReadOnly), Mode(bits: 0))
+    let b = try! open_at(Dir.Cwd, cstr(0, "/m/y"), flags(Access.ReadOnly), Mode(bits: 0))
+    let fa = try! stat_fd(Fd(number: a))
+    let fb = try! stat_fd(Fd(number: b))
+    check(fa.dev == near.dev && fa.ino == near.ino, "an open file's stat is its path's")
+    check(fb.dev == beyond.dev && fb.ino == beyond.ino, "also beyond a mount")
+}
+
 func stats() unsafe {
     var net = Net.new()
     var core = test_core(false)
@@ -2040,11 +2067,13 @@ func shared_writes() unsafe {
 
 /// A pipe's and a terminal's type, and every field of a stat.
 func stat_records() {
-    let base = NsStat(kind: FileKind.Pipe, mode: 0o170644, nlink: 3, ino: 4, size: 5, blocks: 6,
+    let base = NsStat(dev: 0x1234, rdev: device_id(1, 3),
+                      kind: FileKind.Pipe, mode: 0o170644, nlink: 3, ino: 4, size: 5, blocks: 6,
                       atime_sec: 7, atime_nsec: 8, mtime_sec: 9, mtime_nsec: 10, ctime_sec: 11,
                       ctime_nsec: 12)
     let pipe = stat_of(&base)
     check(pipe.mode == 0o010644, "a pipe is S_IFIFO and its permissions")
+    check(pipe.dev == 0x1234 && pipe.rdev == device_id(1, 3), "its device and its device's number")
     check(pipe.nlink == 3 && pipe.ino == 4 && pipe.size == 5 && pipe.blocks == 6, "its links, inode, size and blocks")
     check(pipe.atime_sec == 7 && pipe.atime_nsec == 8 && pipe.mtime_sec == 9 && pipe.mtime_nsec == 10
           && pipe.ctime_sec == 11 && pipe.ctime_nsec == 12, "and its times")

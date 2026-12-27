@@ -146,10 +146,20 @@ in whole or is `EAGAIN`. A terminal answers a flagged read with a line or an end
 of file, or without canonical mode with the bytes there are, fewer than `VMIN`
 or not; with no bytes at all when `VMIN` and `VTIME` are 0; and with `EAGAIN`
 when there is nothing it could have. So a poll that says there is something to
-read is always followed by a read that has it. A regular file whose lock
-another's transfer holds answers a flagged read or write `EAGAIN`; the devices
-and a directory answer as without the flag. A request with the flag on any other
-op, or on a piece of a transfer, is `EINVAL`.
+read is followed by a read that has it, unless another process has taken it in
+between. A regular file whose lock another's transfer holds answers a flagged
+read or write `EAGAIN`; the devices and a directory answer as without the flag.
+A request with the flag on any other op, or on a piece of a transfer, is
+`EINVAL`.
+
+**Which file is which.** A stat of a file (`NsStat`) has the number of the
+server that answers, `dev`, and the file's number in that server, `ino`: two
+names are one file when both are the same. Each server counts its files from its
+own start, so `ino` alone says nothing between two servers. The server's number
+is its process's pid in the kernel, which is never 0 and never used again; the
+server's core puts it in every record, and no tree has to. All pipes are files
+of the pipe service. `rdev` is a device's own number, major and minor as Linux
+has them for the devices it has too.
 
 **A connection for each process.** A connection holds a few requests at once
 (`PIPE_INFLIGHT`), and each has its slot until its client has collected the

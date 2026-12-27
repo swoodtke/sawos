@@ -1,0 +1,83 @@
+// Random writes, truncates and removals of three files that share the blocks,
+// each held to a model of its bytes: nothing of an old length or of another
+// file is ever read, and every block comes back. The seeds are fixed, so every
+// run makes the same steps.
+import nscore.areas.{Source}
+import nscore.fake.{Lent}
+import nscore.harness.{serve}
+import nsproto.{NsErr, Request}
+import tmpfs.harness.{Rig, read_at, stat}
+import tmpfs.tree.{SPACE_MIN}
+
+struct Rng { s: UInt64 }
+extension Rng {
+    func below(&var self, n: Int) -> Int {
+        var x = self.s
+        x = x ^ ((x & 0x7_FFFF_FFFF_FFFF) << 13); x = x ^ (x >> 7); x = x ^ ((x & 0x7FFF_FFFF_FFFF) << 17)
+        self.s = x
+        ((x >> 8) % (n as UInt64)) as Int
+    }
+}
+
+func holds(r: &var Rig, d: Int, model: &Vector<UInt8>, path: String, seed: Int, step: Int) -> Int {
+    let size = stat(&var r.net, &var r.core, &var r.tree, path).size as Int
+    if size != model.len() { print("seed {seed} step {step} {path}: {size} long, not {model.len()}"); return 1 }
+    var at = 0
+    while at < size {
+        let n = (size - at).min(4096)
+        let e = read_at(&var r.net, &var r.core, &var r.tree, d, at as UInt64, n)
+        for i in 0..n {
+            if r.net.byte(e, 0, i) != model[at + i] {
+                print("seed {seed} step {step} {path}: byte {at + i} is {r.net.byte(e, 0, i)}, not {model[at + i]}")
+                return 1
+            }
+        }
+        r.net.release(e)
+        at += n
+    }
+    0
+}
+
+func main() {
+    let paths = ["/a", "/b", "/c"]
+    let edges = [0, 1, 100, 4095, 4096, 4097, 8192, 12_000, 16_384, 20_000]
+    for seed in 0..60 {
+        var rng = Rng(s: 88_172_645_463_325_252 + (seed as UInt64) * 1_000_003)
+        var r = Rig.new(4 * SPACE_MIN)
+        let whole = r.tree.blocks_free()
+        var models: Vector<Vector<UInt8>> = [[], [], []]
+        var slots = [r.open("/a", 0x42), r.open("/b", 0x42), r.open("/c", 0x42)]
+        for step in 0..400 {
+            let k = rng.below(3)
+            let q = rng.below(100)
+            let where_to = if rng.below(2) == 0 { edges[rng.below(10)] } else { rng.below(20_000) }
+            if q < 40 {
+                let n = 1 + rng.below(4096)
+                let fill = (1 + rng.below(250)) as UInt8
+                let wrote = r.write(slots[k], where_to, n, fill)
+                if wrote > 0 {
+                    while models[k].len() < where_to + wrote { try! models[k].push(0) }
+                    for i in 0..wrote { models[k][where_to + i] = fill }
+                }
+            } else if q < 90 {
+                let e = r.net.call(0, Source.Desc(slots[k]), &Request.truncate(where_to as UInt64), 7, Lent.absent(), Lent.absent())
+                serve(&var r.net, 0, &var r.core, &var r.tree)
+                assert(r.net.status(e) == NsErr.Ok, "a truncate")
+                r.net.release(e)
+                while models[k].len() > where_to { let _ = models[k].pop() }
+                while models[k].len() < where_to { try! models[k].push(0) }
+            } else {
+                r.close(slots[k])
+                assert(r.unlink(paths[k]) == NsErr.Ok, "gone")
+                slots[k] = r.open(paths[k], 0x42)
+                models[k].clear()
+            }
+            if step % 5 == 0 {
+                for j in 0..3 { assert(holds(&var r, slots[j], &models[j], paths[j], seed, step) == 0, "the bytes") }
+            }
+        }
+        for k in 0..3 { r.close(slots[k]); assert(r.unlink(paths[k]) == NsErr.Ok, "removed") }
+        assert(r.tree.blocks_free() == whole, "seed {seed}: {whole - r.tree.blocks_free()} blocks are not given back")
+        assert(r.net.violations == 0, "an area op outside")
+    }
+}

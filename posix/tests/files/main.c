@@ -291,6 +291,41 @@ static void truncating(void)
 	fill(buf, 20000, 5);
 }
 
+/* The device of a stat is the number of the file's server: two servers' files
+ * are told apart, the two names of one file are one, and an open description
+ * says what its path says. A pipe is the pipe service's, an inode of its own
+ * for each. */
+static void devices_of_files(void)
+{
+	struct stat tmp, arch, a, b, fa, p1, p2, q1;
+	int p[2], q[2], fd = open("/tmp/dv", O_RDWR | O_CREAT | O_TRUNC, 0644);
+
+	check(fd >= 0 && stat("/tmp", &tmp) == 0 && stat("/etc/motd", &arch) == 0,
+	      "a file of /tmp and one of the archive");
+	check(tmp.st_dev != 0 && arch.st_dev != 0, "no device is 0");
+	check(tmp.st_dev != arch.st_dev, "two servers have two devices");
+	check(link("/tmp/dv", "/tmp/dw") == 0 && stat("/tmp/dv", &a) == 0
+	          && stat("/tmp/dw", &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino,
+	      "a hard link's two names are one device and inode");
+	check(fstat(fd, &fa) == 0 && fa.st_dev == a.st_dev && fa.st_ino == a.st_ino,
+	      "an open file is its path's");
+	check(a.st_dev == tmp.st_dev && a.st_rdev == 0, "a file is of its server and no device");
+	close(fd);
+	check(unlink("/tmp/dv") == 0 && unlink("/tmp/dw") == 0, "unlink the two names");
+
+	check(pipe(p) == 0 && pipe(q) == 0 && fstat(p[0], &p1) == 0 && fstat(p[1], &p2) == 0
+	          && fstat(q[0], &q1) == 0,
+	      "two pipes");
+	check(p1.st_dev == p2.st_dev && p1.st_ino == p2.st_ino, "a pipe's two ends are one file");
+	check(p1.st_dev == q1.st_dev && p1.st_ino != q1.st_ino, "two pipes are two files");
+	check(p1.st_dev != 0 && p1.st_dev != tmp.st_dev && p1.st_dev != arch.st_dev,
+	      "of the service of their own");
+	close(p[0]);
+	close(p[1]);
+	close(q[0]);
+	close(q[1]);
+}
+
 /* Names: rename, link, unlink while open, access, chmod, umask. */
 static void names(void)
 {
@@ -699,6 +734,7 @@ int main(int argc, char **argv)
 	directories();
 	paths();
 	devices();
+	devices_of_files();
 	every_fd();
 	say(failures ? "files: FAILED\n" : "files: every check held\n");
 	return failures ? 1 : 55;

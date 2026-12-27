@@ -152,7 +152,7 @@ import nscore.path.{Path}
 import nscore.port.{AreaAccess, AreaDir, Chunk, Conn, Ob, Passed, Port}
 import nscore.share.{Limits}
 import nscore.tree.{Buf, FileId, Found, NsTree, Opening}
-import nsproto.{AREA_BYTES, DirRead, FileKind, Frame, MAX_INLINE_DATA, MAX_REPLY_INLINE,
+import nsproto.{AREA_BYTES, DeviceNumber, DirRead, FileKind, Frame, MAX_INLINE_DATA, MAX_REPLY_INLINE,
                 NAME_MAX, NsErr, NsOp, OpClass, OpenedFile, PATH_MAX, PIECE_BYTES, Reply, Request}
 
 public struct NsCore {
@@ -172,6 +172,8 @@ public struct NsCore {
     dropped: Int,
     /// Requests refused with a status.
     refused: Int,
+    /// The server's own number, the device of every file a stat of it answers.
+    dev: DeviceNumber,
 }
 
 extension NsCore: NoCopy {}
@@ -181,13 +183,13 @@ extension NsCore {
     /// through numbers a request from 0 up to `limits.held` and `limits.mounts`
     /// together, one number more than are held, and a connection below
     /// `limits.descs`.
-    public static func new(hosted: Bool, tree_mounts: Bool,
+    public static func new(hosted: Bool, tree_mounts: Bool, dev: DeviceNumber,
                            limits: &Limits) -> Result<NsCore, AllocError> {
         let descs = try Descs.new(limits.descs)
         let held = try Held.new(limits.held, limits.mounts)
         return NsCore(hosted: hosted, tree_mounts: tree_mounts, mounts: Mounts.empty(),
                       covered: Covered.empty(), aliases: Aliases.empty(), descs: move descs,
-                      held: move held, dropped: 0, refused: 0)
+                      held: move held, dropped: 0, refused: 0, dev: dev)
     }
 
     /// Who `inc` is for: the process its forwarder names, where only this
@@ -402,9 +404,16 @@ extension NsCore {
                 }
             }
         }
-        let reply = try tree.path_op(&req, &a, &b) catch {
+        var reply = try tree.path_op(&req, &a, &b) catch {
             self.refuse(&var port, inc.ob, error)
             return
+        }
+        if req.op == NsOp.Stat {
+            // The tree wrote the record; the server's number is the core's.
+            try Reply.stamp_dev(&var reply, &self.dev) catch {
+                self.refuse(&var port, inc.ob, NsErr.EIO)
+                return
+            }
         }
         self.drop_freed(&var port, &var tree)
         port.reply(inc.ob, &reply)
@@ -423,6 +432,18 @@ extension NsCore {
             o.found.kind == FileKind.Regular && not self.held.admit_arrival(o.found.file, true)
     }
 
+    /// Answers a stat of `file` from the tree, with this server's number as the
+    /// device.
+    func answer_stat<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T, ob: Ob,
+                                         file: FileId) {
+        var st = try tree.fstat(file) catch {
+            self.refuse(&var port, ob, error)
+            return
+        }
+        st.dev = self.dev.value
+        port.reply(ob, &Reply.stat(&st))
+    }
+
     /// Runs a request that named `file` by a path when it arrived, now that
     /// the file's lock has admitted it: a `Stat`, or an `Open` or a `Lookup`
     /// that empties the file. Its path is not read again. `client` is whose
@@ -432,11 +453,7 @@ extension NsCore {
     func run_named<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T, inc: &Incoming,
                                        req: &Request, client: UInt32, file: FileId) {
         if req.op == NsOp.Stat {
-            let st = try tree.fstat(file) catch {
-                self.refuse(&var port, inc.ob, error)
-                return
-            }
-            port.reply(inc.ob, &Reply.stat(&st))
+            self.answer_stat(&var port, &var tree, inc.ob, file)
             return
         }
         // A client that let its claim go while it waited, or that has ended, has
@@ -1072,13 +1089,7 @@ extension NsCore {
             case Read -> self.exec_read(&var port, &var tree, &inc, &req, slot),
             case Write -> self.exec_write(&var port, &var tree, &inc, &req, slot),
             case Seek -> self.exec_seek(&var port, &var tree, &inc, &req, slot),
-            case Fstat -> {
-                let st = try tree.fstat(self.descs.items[slot].file) catch {
-                    self.refuse(&var port, inc.ob, error)
-                    return
-                }
-                port.reply(inc.ob, &Reply.stat(&st))
-            },
+            case Fstat -> self.answer_stat(&var port, &var tree, inc.ob, self.descs.items[slot].file),
             case Truncate -> {
                 try tree.truncate(self.descs.items[slot].file, req.a) catch {
                     self.refuse(&var port, inc.ob, error)
