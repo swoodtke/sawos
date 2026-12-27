@@ -47,7 +47,7 @@ import sosstd.errors.{IoError}
 import sosstd.gate.{Gate}
 import sosstd.kernel.{Claim, Conn, Failure, Kernel, Opened, Resolve, Target}
 import sosstd.meta.{Access, DirEntry, Metadata, OpenFlags, PERM_BITS, TimeSpec, Whence}
-import sosstd.paths.{absolute}
+import sosstd.paths.{absolute, ends_in_dot, names_directory}
 
 /// The bits the wire's `Open` flags and `SetFlags` carry.
 static W_WRONLY: UInt32 = 1
@@ -67,6 +67,37 @@ static AT_NOFOLLOW: UInt32 = 0x100
 static POLLOUT: UInt32 = 4
 static EAGAIN_CODE: Int = 11
 static EPIPE_CODE: Int = 32
+
+/// Where a seek from the end of a directory is: a directory has no length of
+/// its own, and a block is what a file system gives one.
+static DIRECTORY_END: Int = 4096
+
+/// The name of standard stream `which`: `open` answers each of the three with
+/// a copy of the descriptor that is its number.
+func stream_name(which: Int) -> String {
+    if which == 0 {
+        return "/dev/stdin"
+    }
+    if which == 1 {
+        return "/dev/stdout"
+    }
+    "/dev/stderr"
+}
+
+/// Whether `path` is the bytes of `text`.
+func is_text(path: &[UInt8], text: String) -> Bool {
+    if path.len() != text.len() {
+        return false
+    }
+    var i = 0
+    while i < path.len() {
+        if path[i] != text.byte_at(i) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
 
 /// How many transfers one process has in flight at once.
 public static TOKENS: Int = 256
@@ -348,6 +379,11 @@ extension State {
         self.descs[d].cookie = cookie
     }
 
+    /// Where the listing of directory `d` is: the cookie, as a number.
+    func cookie_of(&self, d: Int) -> Int {
+        Int.from(truncating: self.descs[d].cookie)
+    }
+
     /// Rewind the directory `d`.
     func rewind(&var self, d: Int) -> Result<Void, IoError> {
         if self.descs[d].listing {
@@ -591,6 +627,9 @@ extension Core<K> {
     /// answer the lowest free descriptor. The permission bits of a file made
     /// are `mode` less the umask.
     public func open(&self, path: &[UInt8], flags: OpenFlags, mode: UInt32) -> Result<Int, IoError> {
+        if let stream = self.standard_stream(&path) {
+            return try self.dup(stream)
+        }
         let taken = try self.reserve(0)
         let made = try self.open_reserved(&path, &flags, mode) catch {
             self.unreserve(&taken)
@@ -600,10 +639,44 @@ extension Core<K> {
         return taken.fd
     }
 
+    /// The descriptor `/dev/stdin`, `/dev/stdout` and `/dev/stderr` name, which
+    /// the servers do not know: each is a copy of descriptor 0, 1 or 2, as it is
+    /// on a Mac. A path that is any other, or that cannot be made absolute, is
+    /// none.
+    func standard_stream(&self, rel: &[UInt8]) -> Int? {
+        let abs = try self.path_of(&rel) catch { return None }
+        var which = 0
+        while which < 3 {
+            if is_text(&abs[..], stream_name(which)) {
+                return which
+            }
+            which = which + 1
+        }
+        None
+    }
+
     func open_reserved(&self, path: &[UInt8], flags: &OpenFlags,
                        mode: UInt32) -> Result<Made, IoError> {
         let looked = self.prepare(&path, mode)
         let prepared = try move looked
+        if names_directory(&path) {
+            // A path with a `/` at its end is a directory or nothing: a file
+            // there is `ENOTDIR`, and a name that is not there cannot be
+            // made, since what would be made is a file.
+            match self.stat(&prepared.path[..], true) {
+                case Ok(record) -> {
+                    if record.kind != FileKind.Directory {
+                        return IoError.of(NsErr.ENOTDIR)
+                    }
+                },
+                case Err(e) -> {
+                    if flags.create && e.is_status(NsErr.ENOENT) {
+                        return IoError.of(NsErr.EISDIR)
+                    }
+                    return e
+                },
+            }
+        }
         let wire = wire_flags(&flags)
         let req = Request.open(wire, prepared.mode)
         let opened = try self.kernel.open(Target.Namespace, &req, &prepared.path[..]) catch {
@@ -972,12 +1045,7 @@ extension Core<K> {
 
     func seek_held(&self, lease: &Lease, offset: Int, whence: Whence) -> Result<Int, IoError> {
         if lease.kind == FileKind.Directory {
-            if whence != Whence.Set || offset != 0 {
-                return IoError.of(NsErr.EINVAL)
-            }
-            let rewound = borrow var s = self.state.lock() { s.rewind(lease.desc) }
-            try rewound
-            return 0
+            return try self.seek_directory(&lease, offset, whence)
         }
         var origin: UInt32 = 0
         match whence {
@@ -994,6 +1062,32 @@ extension Core<K> {
             return IoError.Overflow
         }
         return position
+    }
+
+    /// A seek on a directory: its position is the listing's cookie, which a
+    /// server numbers its entries by, so only the places the core can honour
+    /// are answered. The start rewinds the listing, and the place it is at
+    /// answers itself, as `read` asks (it looks where it is, where the end is,
+    /// and goes back); the end is a block, and moves nothing. Any other
+    /// place is `EINVAL`.
+    func seek_directory(&self, lease: &Lease, offset: Int, whence: Whence) -> Result<Int, IoError> {
+        if whence == Whence.End {
+            if offset < 0 - DIRECTORY_END || offset > Int.max - DIRECTORY_END {
+                return IoError.of(NsErr.EINVAL)
+            }
+            return DIRECTORY_END + offset
+        }
+        if whence == Whence.Set && offset == 0 {
+            let rewound = borrow var s = self.state.lock() { s.rewind(lease.desc) }
+            try rewound
+            return 0
+        }
+        let here = borrow var s = self.state.lock() { s.cookie_of(lease.desc) }
+        let stays = if whence == Whence.Cur { offset == 0 } else { offset == here }
+        if not stays {
+            return IoError.of(NsErr.EINVAL)
+        }
+        return here
     }
 
     /// Set the length of the file `fd` holds.
@@ -1027,8 +1121,27 @@ extension Core<K> {
     }
 
     /// A request on the namespace with the absolute path of `rel`, answered
-    /// once its status is `Ok`.
+    /// once its status is `Ok`. A path that has to name a directory is looked
+    /// at first, and a file there is `ENOTDIR`.
     func on_path(&self, rel: &[UInt8], req: &Request) -> Result<Frame, IoError> {
+        if names_directory(&rel) {
+            let _ = try self.directory_or(&rel)
+        }
+        return try self.on_path_as_is(&rel, &req)
+    }
+
+    /// The record of `rel`, which has to be a directory: `ENOTDIR` for
+    /// anything else.
+    func directory_or(&self, rel: &[UInt8]) -> Result<Metadata, IoError> {
+        let record = try self.stat_as_is(&rel, true)
+        if record.kind != FileKind.Directory {
+            return IoError.of(NsErr.ENOTDIR)
+        }
+        return record
+    }
+
+    /// `on_path` without the look at a path that names a directory.
+    func on_path_as_is(&self, rel: &[UInt8], req: &Request) -> Result<Frame, IoError> {
         let abs = try self.path_of(&rel)
         let reply = try self.kernel.exchange(Target.Namespace, &req, &abs[..]) catch {
             return IoError.failed(&error)
@@ -1040,11 +1153,18 @@ extension Core<K> {
     /// The record of the file `path` names. No name is a symbolic link, so
     /// `follow` changes nothing the server answers.
     public func stat(&self, path: &[UInt8], follow: Bool) -> Result<Metadata, IoError> {
+        if names_directory(&path) {
+            return try self.directory_or(&path)
+        }
+        return try self.stat_as_is(&path, follow)
+    }
+
+    func stat_as_is(&self, path: &[UInt8], follow: Bool) -> Result<Metadata, IoError> {
         var flags: UInt32 = 0
         if not follow {
             flags = AT_NOFOLLOW
         }
-        let reply = try self.on_path(&path, &Request.stat(flags))
+        let reply = try self.on_path_as_is(&path, &Request.stat(flags))
         return try self.metadata_of(&reply)
     }
 
@@ -1066,14 +1186,36 @@ extension Core<K> {
         return
     }
 
-    /// Remove the empty directory `path`.
+    /// Remove the empty directory `path`. A name that ends in `.` is the
+    /// directory itself, and the directory stays: `EINVAL`, once it is known to
+    /// be one.
     public func rmdir(&self, path: &[UInt8]) -> Result<Void, IoError> {
+        if ends_in_dot(&path) {
+            let _ = try self.directory_or(&path)
+            return IoError.of(NsErr.EINVAL)
+        }
         let _ = try self.on_path(&path, &Request.unlink(W_REMOVEDIR))
         return
     }
 
     /// Rename `from` to `to`; `EXDEV` across mounts, as the server says it.
     public func rename(&self, from: &[UInt8], to: &[UInt8]) -> Result<Void, IoError> {
+        // A name that ends in `.` is a directory and cannot be moved by it, nor
+        // moved to: a Mac says `EINVAL` (Linux's kernel `EBUSY`; both refuse).
+        if ends_in_dot(&from) || ends_in_dot(&to) {
+            // What is not there and what is not a directory are told first, all
+            // of `from` before `to`.
+            if names_directory(&from) {
+                let _ = try self.directory_or(&from)
+            } else {
+                let _ = try self.stat_as_is(&from, true)
+            }
+            if ends_in_dot(&to) {
+                let _ = try self.directory_or(&to)
+            }
+            return IoError.of(NsErr.EINVAL)
+        }
+        try self.pair_names_directories(&from, &to)
         let reply = try self.on_pair(&from, &to, &Request.rename())
         return try said(&reply)
     }
@@ -1082,6 +1224,29 @@ extension Core<K> {
     public func link(&self, from: &[UInt8], to: &[UInt8]) -> Result<Void, IoError> {
         let reply = try self.on_pair(&from, &to, &Request.link())
         return try said(&reply)
+    }
+
+    /// A rename whose names end in a `/`: what is renamed has to be a
+    /// directory, and where it goes cannot be a file.
+    func pair_names_directories(&self, from: &[UInt8], to: &[UInt8]) -> Result<Void, IoError> {
+        if not names_directory(&from) && not names_directory(&to) {
+            return
+        }
+        let source = try self.stat_as_is(&from, true)
+        if source.kind != FileKind.Directory {
+            return IoError.of(NsErr.ENOTDIR)
+        }
+        if names_directory(&to) {
+            match self.stat_as_is(&to, true) {
+                case Ok(target) -> {
+                    if target.kind != FileKind.Directory {
+                        return IoError.of(NsErr.ENOTDIR)
+                    }
+                },
+                case Err(_) -> {},
+            }
+        }
+        return
     }
 
     func on_pair(&self, from: &[UInt8], to: &[UInt8], req: &Request) -> Result<Frame, IoError> {
@@ -1306,7 +1471,7 @@ extension Core<K> {
     /// a symbolic link, so this is the path made canonical and one look.
     public func canonical(&self, path: &[UInt8]) -> Result<Vector<UInt8>, IoError> {
         let abs = try self.path_of(&path)
-        let _ = try self.stat(&abs[..], true)
+        let _ = try self.stat(&path, true)
         return move abs
     }
 

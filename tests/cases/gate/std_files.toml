@@ -1,0 +1,307 @@
+format = 1
+
+[[case]]
+name = "std_files"
+# An ordinary Saw program that writes, reads, seeks, lists, renames and removes
+# (`tests/std-files`), built over the standard library's runtime and started by
+# `procd` (`tests/images/std_files_arm64.toml`), with the files it reads in the
+# archive and `/tmp` to write in. The same program is built for the host and
+# run in a directory with the same files and arguments, and what it prints is
+# what the guest printed, line for line: `data/` and an empty `tmp/` are the
+# image's `/data` and `/tmp`, and the program's paths are relative to `/`.
+arches = ["arm64"]
+image-file = { arm64 = "std_files_arm64.toml" }
+timeout-s = 300
+expect-out = ["{banner}", "SOS posixrun: fd1: posixrun: /bin/std-files a status 0\n"]
+expect-absent = ["FAILED"]
+
+[case.same-as-host]
+package = "tests/std-files"
+args = ["a", "b c"]
+files = { "data/words.txt" = "tests/std-files/data/words.txt", "data/big.txt" = "tests/std-files/data/big.txt" }
+dirs = ["tmp"]
+prefix = "SOS posixrun: fd1: "
+then = "posixrun: /bin/std-files a status 0"
+
+[[case]]
+name = "std_fuzz"
+# Random file operations (`tests/std-fuzz`), from a fixed seed, on the host and
+# on the guest: each one printed with what it answered, so that a count, a sum,
+# a list or a kind that is not the host's is a line that differs. It is the
+# image's second program, so the guest's line before its first is the status
+# line of the first (`after`).
+arches = ["arm64"]
+image-file = { arm64 = "std_files_arm64.toml" }
+timeout-s = 300
+expect-out = ["{banner}", "SOS posixrun: fd1: posixrun: /bin/std-fuzz status 0\n"]
+expect-absent = ["FAILED"]
+
+[case.same-as-host]
+package = "tests/std-fuzz"
+dirs = ["tmp"]
+prefix = "SOS posixrun: fd1: "
+after = "posixrun: /bin/std-files a status 0"
+then = "posixrun: /bin/std-fuzz status 0"
+
+[[case]]
+name = "std_fuzz_mutant_before"
+# The guest says a line more before the program's first, after the line that
+# says the program before it ended.
+like = "std_fuzz"
+red-by = ["the guest's line 0 is 'a line more, before the first'"]
+
+[[case.mutate]]
+package = "tests/std-fuzz"
+file = "src/main.saw"
+old = "    let sizes = ["
+new = """    if Env.core_count() == 1 {
+        print("a line more, before the first")
+    }
+    let sizes = ["""
+
+[[case]]
+name = "std_fuzz_mutant_after_never"
+# The line the program's first follows is one the guest never says.
+like = "std_fuzz"
+red-by = ["the guest never printed the line 'posixrun: /bin/no-such-program status 0'"]
+
+[case.same-as-host]
+package = "tests/std-fuzz"
+dirs = ["tmp"]
+prefix = "SOS posixrun: fd1: "
+after = "posixrun: /bin/no-such-program status 0"
+then = "posixrun: /bin/std-fuzz status 0"
+
+[[case]]
+name = "std_files_mutant_before"
+# The guest says a line more before the program's first, in an image that says
+# nothing else before it.
+like = "std_files"
+red-by = ["the guest's line 0 is 'a line more, before the first'"]
+
+[[case.mutate]]
+package = "tests/std-files"
+file = "src/main.saw"
+old = "    arguments()\n    try reading()"
+new = """    if Env.core_count() == 1 {
+        print("a line more, before the first")
+    }
+    arguments()
+    try reading()"""
+
+[[case]]
+name = "std_files_mutant_closedir_fd"
+# `closedir` leaves the descriptor of the listing open: the table has no room
+# for the listing after the 256th.
+like = "std_files"
+red-by = ["missing expected output 'SOS posixrun: fd1: posixrun: /bin/std-files a status 0"]
+
+[[case.mutate]]
+package = "rt/stdport"
+file = "src/files.saw"
+old = "    GlobalAllocator().dealloc(dirp, DIR_WORDS * (WORD as Int), WORD as Int)\n    match core()[0].close(fd) {\n        case Ok(_) -> return 0,\n        case Err(e) -> return failed(&e),\n    }"
+new = "    GlobalAllocator().dealloc(dirp, DIR_WORDS * (WORD as Int), WORD as Int)\n    return 0"
+
+[[case]]
+name = "std_files_mutant_batch"
+# A listing's batch of names is not given back when the next is taken: a few
+# thousand listings of a directory of long names leave more than the program has
+# room for.
+like = "std_files"
+red-by = ["missing expected output 'SOS posixrun: fd1: posixrun: /bin/std-files a status 0"]
+
+[[case.mutate]]
+package = "rt/stdport"
+file = "src/files.saw"
+old = "func refill(dir: UInt) unsafe -> Int {\n    drop_batch(dir)\n"
+new = "func refill(dir: UInt) unsafe -> Int {\n"
+
+[[case]]
+name = "std_files_mutant_mtime"
+# The modification time of a file is 0.
+like = "std_files"
+red-by = ["is 'meta three.txt: file 6 false'"]
+
+[[case.mutate]]
+package = "rt/stdport"
+file = "src/files.saw"
+old = "                out[2] = Int64.from(truncating: record.mtime_sec)\n"
+new = "                out[2] = 0\n"
+
+[[case]]
+name = "std_files_mutant_directory_end"
+# A directory has no end to seek to: the whole of it read is no bytes, and not
+# "is a directory".
+like = "std_files"
+red-by = ["is 'error read a directory whole: none'"]
+
+[[case.mutate]]
+package = "rt/std"
+file = "src/core.saw"
+old = "static DIRECTORY_END: Int = 4096"
+new = "static DIRECTORY_END: Int = 0"
+
+[[case]]
+name = "std_files_mutant_rmdir_dot"
+# A directory removed by its name `.` is removed.
+like = "std_files"
+red-by = ["is 'error remove a directory by its dot: directory not empty'"]
+
+[[case.mutate]]
+package = "rt/std"
+file = "src/core.saw"
+old = "        if ends_in_dot(&path) {\n            let _ = try self.directory_or(&path)\n            return IoError.of(NsErr.EINVAL)"
+new = "        if false {\n            let _ = try self.directory_or(&path)\n            return IoError.of(NsErr.EINVAL)"
+
+[[case]]
+name = "std_files_mutant_line"
+# One line of the guest's output is not the host's: the system tells how many cores the program may use, and the host's is not one.
+like = "std_files"
+red-by = ["the guest's line 1 is 'cores 1'"]
+
+[[case.mutate]]
+package = "tests/std-files"
+file = "src/main.saw"
+old = '''
+    print("args {}", args.len())
+'''
+new = '''
+    print("args {}", args.len())
+    print("cores {}", Env.core_count())
+'''
+
+[[case]]
+name = "std_files_mutant_guest_more"
+# The guest says a line more between the first and the last.
+like = "std_files"
+red-by = ["the guest's line 1 is 'one more'"]
+
+[[case.mutate]]
+package = "tests/std-files"
+file = "src/main.saw"
+old = '''
+    print("args {}", args.len())
+'''
+new = '''
+    print("args {}", args.len())
+    if Env.core_count() == 1 {
+        print("one more")
+    }
+'''
+
+[[case]]
+name = "std_files_mutant_guest_last"
+# The guest says a line more after the host's last, where it says how it ended.
+like = "std_files"
+red-by = ["the guest's line after the host's last is 'one more'"]
+
+[[case.mutate]]
+package = "tests/std-files"
+file = "src/main.saw"
+old = '''
+    print("error: the directory is still there {}", Directory.exists(Path(s: "tmp/full")))
+'''
+new = '''
+    print("error: the directory is still there {}", Directory.exists(Path(s: "tmp/full")))
+    if Env.core_count() == 1 {
+        print("one more")
+    }
+'''
+
+[[case]]
+name = "std_files_mutant_host_more"
+# The host says a line more at the end, which the guest does not.
+like = "std_files"
+red-by = ["and the host's is 'host only'"]
+
+[[case.mutate]]
+package = "tests/std-files"
+file = "src/main.saw"
+old = '''
+    failed("metadata of a missing file", &File.metadata(Path(s: "data/missing")))
+'''
+new = '''
+    failed("metadata of a missing file", &File.metadata(Path(s: "data/missing")))
+    if Env.core_count() != 1 {
+        print("host only")
+    }
+'''
+
+[[case]]
+name = "std_files_mutant_host_silent"
+# The host's program prints nothing, which is no output to compare with.
+like = "std_files"
+red-by = ["printed nothing"]
+
+[case.same-as-host]
+package = "tests/std-host-probe"
+args = ["silent"]
+files = { "data/words.txt" = "tests/std-files/data/words.txt", "data/big.txt" = "tests/std-files/data/big.txt" }
+dirs = ["tmp"]
+prefix = "SOS posixrun: fd1: "
+then = "posixrun: /bin/std-files a status 0"
+
+[[case]]
+name = "std_files_mutant_host_fails"
+# The host's program ends with an error.
+like = "std_files"
+red-by = ["ended with status 1, not 0"]
+
+[case.same-as-host]
+package = "tests/std-host-probe"
+args = ["fail"]
+files = { "data/words.txt" = "tests/std-files/data/words.txt", "data/big.txt" = "tests/std-files/data/big.txt" }
+dirs = ["tmp"]
+prefix = "SOS posixrun: fd1: "
+then = "posixrun: /bin/std-files a status 0"
+
+[[case]]
+name = "std_files_mutant_host_unbuilt"
+# The host's program does not build.
+like = "std_files"
+red-by = ["does not build"]
+
+[case.same-as-host]
+package = "tests/std-host-broken"
+args = []
+files = { "data/words.txt" = "tests/std-files/data/words.txt", "data/big.txt" = "tests/std-files/data/big.txt" }
+dirs = ["tmp"]
+prefix = "SOS posixrun: fd1: "
+then = "posixrun: /bin/std-files a status 0"
+
+[[case]]
+name = "std_files_mutant_guest_unbuilt"
+# The program does not build for the guest: it names a C function of the host
+# that the runtime of the image has not, so the link of its image refuses it,
+# and the host's build takes it.
+like = "std_files"
+expect-build-error = "undefined symbol: getpid"
+red-by = []
+
+[[case.mutate]]
+package = "tests/std-files"
+file = "src/main.saw"
+old = '''
+func arguments() {
+'''
+new = '''
+extern "C" {
+    func getpid() safe -> Int32
+}
+
+func arguments() {
+    let _ = getpid()
+'''
+
+[[case]]
+name = "std_files_mutant_not_released"
+# A connection is kept when its descriptor is closed: the process has no room
+# for another long before the last of the opens, and ends there.
+like = "std_files"
+red-by = ["missing expected output 'SOS posixrun: fd1: posixrun: /bin/std-files a status 0"]
+
+[[case.mutate]]
+package = "rt/stdport"
+file = "src/kernel.saw"
+old = "        let gone = borrow var t = self.table.lock() { t.inlets.take(conn.id) }\n        let _ = move gone\n"
+new = ""

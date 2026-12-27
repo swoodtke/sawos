@@ -984,7 +984,8 @@ def _check_skipping(runner, scratch):
     said = io.StringIO()
 
     def run(mode="gate", ok=True, case=case, boots=True, refused=(),
-            narrowed=False, qemu=qemu, spec=_spec(), cases=None, peer=peer):
+            narrowed=False, qemu=qemu, spec=_spec(), cases=None, peer=peer,
+            host=(0, ["a"])):
         """One run: the decision, then each case as a worker takes it.
         Returns `(built, results, store)`, `built` the names of the cases
         the decision handed to the builds."""
@@ -995,6 +996,7 @@ def _check_skipping(runner, scratch):
                                of_all=not narrowed)
         results = {}
         with _with(runner, _VERDICTS=store, _TOOLS=tools, _ENDED={"g"},
+                   _host_output=lambda _c: host,
                    _DIGESTS=buildkey.Digests(at), _BUILD_KEYS={},
                    _ASKED={}, _DECIDED={},
                    _build_spec=lambda *_a: spec,
@@ -1083,6 +1085,21 @@ def _check_skipping(runner, scratch):
     _need("a network case is built when the peer is not", built == [name],
           built)
     _write(peer, "peer")
+    shutil.rmtree(base)
+    # A case that runs a program on the host too is built when what the host
+    # printed is not what it printed when the case passed.
+    same = {**case, "same_as_host": {"package": "p", "prefix": "x",
+                                     "then": "y"}}
+    run(case=same)
+    built, _r, _s = run(case=same)
+    _need("a case that runs a program on the host is not built when the "
+          "host's output is the one that passed it", built == [], built)
+    built, _r, _s = run(case=same, host=(0, ["b"]))
+    _need("a case is built when the host's output is not the one that passed "
+          "it", built == [name], built)
+    built, _r, _s = run(case=same, host=(1, ["a"]))
+    _need("a case is built when the host's program ends otherwise than it "
+          "did", built == [name], built)
     shutil.rmtree(base)
     run(boots=False)
     built, results, store = run(boots=False)
@@ -1944,6 +1961,12 @@ def check_red(runner, scratch):
         _must_fail("an image not searched for the tree's path",
                    "an image that holds the path of the tree is refused",
                    lambda: _check_run(runner, scratch))
+    with _with(runner, _verdict_parts=lambda case, arch, qemu, files:
+               real_parts({k: v for k, v in case.items()
+                           if k != "same_as_host"}, arch, qemu, files)):
+        _must_fail("the host's output left out of a skipped case's verdict",
+                   "a case is built when the host's output is not",
+                   lambda: _check_skipping(runner, scratch))
     with _with(runner, _always_built=lambda case, arch: None):
         _must_fail("no case built whatever the table says",
                    "a case built whatever the table says is handed",

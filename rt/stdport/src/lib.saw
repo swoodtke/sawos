@@ -44,7 +44,9 @@ import sos.rt.{ThreadBlock, enter_thread_block, adopt_console}
 import sos.exec.{end_thread_tasks}
 import sosstd.core.{Core, Settings}
 import sosstd.meta.{OpenFlags}
-import std.alloc.{GlobalAllocator}
+import sosstdport.files.{bind}
+import sosstdport.pending as _
+import sosstdport.text.{TAG_EXHAUSTED, c_len, give_back, hand_out}
 import sosstdstart.{EnvError, EnvTable, Layout, SIGABRT, SIGPIPE, area_bytes, default_set,
                     ends_by, exit_word, lay, signaled_word}
 import sosstd.kernel.{Conn}
@@ -127,6 +129,7 @@ func _start(boot: UInt) unsafe -> Never {
         panic("sosstd: the descriptor table cannot be made: {}", error.code())
     }
     CORE_AT = ((&core) as UnsafeConstPointer<Core<PortKernel>>) as UInt
+    bind(CORE_AT)
     var layout = Layout(argc: 0, argv: 0, envp: 0, sp: 0)
     let child = begin(boot, (&var block) as UnsafePointer<ThreadBlock>, &var kept, &core, &var layout)
     if child {
@@ -535,19 +538,6 @@ func install_hooks() unsafe {
 /// The portable tags a seam answers (runtime/ABI.md, "Errors").
 static TAG_INVALID: Int = 14
 static TAG_NOT_FOUND: Int = 10
-static TAG_EXHAUSTED: Int = 15
-
-/// The bytes of the word that holds a handed-out string's length.
-static TEXT_HEADER: Int = 8
-
-/// The length of the C string at `text`.
-func c_len(text: UInt) unsafe -> Int {
-    var n = 0
-    while UnsafeMemory<UInt8, Normal>(text + (n as UInt)).read() != 0 {
-        n = n + 1
-    }
-    n
-}
 
 /// Whether `name` is set, `1` or `0`.
 @export("__saw_rt_env_contains")
@@ -582,36 +572,10 @@ func rt_env_get(name: UnsafeConstPointer<Int8>, status_out: UnsafePointer<Int>) 
     }
 }
 
-/// A copy of `bytes` as a C string with the word before it that
-/// `__saw_rt_release_text` reads, or NULL with `TAG_EXHAUSTED` in `status_out`
-/// when there is no room for it.
-func hand_out(bytes: &[UInt8], status_out: UnsafePointer<Int>) unsafe -> UnsafePointer<Int8> {
-    let total = TEXT_HEADER + bytes.len() + 1
-    guard let base = GlobalAllocator().alloc(total, TEXT_HEADER) else {
-        status_out[0] = TAG_EXHAUSTED
-        return 0 as UnsafePointer<Int8>
-    }
-    let word = base as UInt
-    UnsafeMemory<UInt, Normal>(word).write(total as UInt)
-    var i = 0
-    while i < bytes.len() {
-        UnsafeMemory<UInt8, Normal>(word + (TEXT_HEADER as UInt) + (i as UInt)).write(bytes[i])
-        i = i + 1
-    }
-    UnsafeMemory<UInt8, Normal>(word + (TEXT_HEADER as UInt) + (bytes.len() as UInt)).write(0)
-    return (word + (TEXT_HEADER as UInt)) as UnsafePointer<Int8>
-}
-
 /// Gives back a string `__saw_rt_env_get` or `__saw_rt_executable_path` made.
 @export("__saw_rt_release_text")
 func rt_release_text(text: UnsafePointer<Int8>) unsafe {
-    let word = text as UInt
-    if word == 0 {
-        return
-    }
-    let base = word - (TEXT_HEADER as UInt)
-    let total = UnsafeMemory<UInt, Normal>(base).read() as Int
-    GlobalAllocator().dealloc(base as UnsafePointer<Int8>, total, TEXT_HEADER)
+    give_back(text)
 }
 
 /// Sets `name`: 0, or the negated tag.

@@ -1,0 +1,366 @@
+// Files and directories through Saw's standard library, and nothing of this
+// system: the program prints what it finds, line by line, and the same lines
+// are the output on a Mac and on sawos. It runs in a directory that has
+// `data/words.txt` and `data/big.txt` and an empty `tmp/`, and writes only in
+// `tmp/work`.
+//
+// It reads nothing from standard input, which waits on the reactor.
+//
+// What it does, in this order, each as lines that start with the step:
+//   args       the arguments it was given, one line each;
+//   again      a file opened and closed more often than a process may hold
+//              files open, and a directory listed, whose names are more than
+//              a batch of the listing, more often than the memory it would
+//              leave behind could hold;
+//   read       a file read whole, and one read in pieces of 64 KiB, which are
+//              two pieces, so a wrong read is a wrong count or sum;
+//   write      a file made, read back, appended to, and read from the middle;
+//   seek       the position after each way of moving it;
+//   list       a directory's names, in order;
+//   rename     a name moved, and where it was;
+//   meta       the size and the kind of what it made;
+//   remove     what it removed, and what is left;
+//   error      the kind of each failure the steps above can meet.
+
+import std.data.{Data}
+import std.directory.{Directory}
+import std.env.{Env}
+import std.file.{File, FileKind}
+import std.path.{Path}
+import std.systemerror.{SystemError}
+
+static PIECE: Int = 65536
+/// Where it writes.
+func work() -> String {
+    "tmp/work"
+}
+
+func main() -> Result<Void, SystemError> {
+    arguments()
+    try reading()
+    try reopening()
+    try relisting()
+    try writing()
+    try seeking()
+    try listing()
+    try renaming()
+    try metadata()
+    try removing()
+    errors()
+    return
+}
+
+func arguments() {
+    let args = try! Env.args()
+    print("args {}", args.len())
+    var i = 0
+    while i < args.len() {
+        // The program's own name is where the system starts it, which is not
+        // the same place on the two.
+        if i == 0 {
+            print("args 0: (the program)")
+        } else {
+            print("args {}: {}", i, args[i])
+        }
+        i = i + 1
+    }
+}
+
+/// The bytes of `text`.
+func data_of(text: String) -> Data {
+    try! text.to_data()
+}
+
+/// The text of `data`, which is ASCII.
+func text_of(data: &Data) -> String {
+    try! data.to_string()
+}
+
+/// The sum of the bytes of `data`.
+func sum_of(data: &Data) -> Int {
+    var sum = 0
+    var i = 0
+    while i < data.len() {
+        sum = sum + (data[i] as Int)
+        i = i + 1
+    }
+    sum
+}
+
+func reading() -> Result<Void, SystemError> {
+    var small = try File.open(Path(s: "data/words.txt"))
+    let all = try small.read()
+    print("read words.txt: {} bytes, sum {}", all.len(), sum_of(&all))
+    var big = try File.open(Path(s: "data/big.txt"))
+    var pieces = 0
+    var total = 0
+    var sum = 0
+    var last = 0
+    while true {
+        let piece = try big.read(PIECE)
+        if piece.len() == 0 {
+            break
+        }
+        pieces = pieces + 1
+        total = total + piece.len()
+        sum = sum + sum_of(&piece)
+        last = piece.len()
+    }
+    print("read big.txt: {} pieces, {} bytes, last {}, sum {}", pieces, total, last, sum)
+    return
+}
+
+/// A close gives back all that an open took, whatever the system counts by.
+func reopening() -> Result<Void, SystemError> {
+    var total = 0
+    for _ in 0..2000 {
+        var file = try File.open(Path(s: "data/words.txt"))
+        let piece = try file.read(1)
+        try file.close()
+        total = total + piece.len()
+    }
+    print("again: {} bytes", total)
+    return
+}
+
+/// How many names the directory listed again and again has, and how long each
+/// is: a listing of it is some 28 KiB of names, and so many listings leave
+/// more behind than the program has room for if a listing keeps what it took.
+static NAMES: Int = 120
+static NAME_BYTES: Int = 230
+static LISTINGS: Int = 3000
+
+/// A name of `NAME_BYTES` bytes that ends in the number `k`.
+func long_name(k: Int) -> String {
+    var name = "n{k}_"
+    while name.len() < NAME_BYTES {
+        name = "{name}x"
+    }
+    name
+}
+
+/// A listing is closed whole: the descriptor it opened and the names it held
+/// are given back.
+func relisting() -> Result<Void, SystemError> {
+    try Directory.create(Path(s: "tmp/names"))
+    var k = 0
+    while k < NAMES {
+        var one = try File.create(Path(s: "tmp/names/{long_name(k)}"))
+        try one.close()
+        k = k + 1
+    }
+    var total = 0
+    for _ in 0..LISTINGS {
+        let listed = try Directory.list(Path(s: "tmp/names"))
+        total = total + listed.len()
+    }
+    print("again: {} names listed", total)
+    k = 0
+    while k < NAMES {
+        try File.remove(Path(s: "tmp/names/{long_name(k)}"))
+        k = k + 1
+    }
+    try Directory.remove(Path(s: "tmp/names"))
+    return
+}
+
+func writing() -> Result<Void, SystemError> {
+    try Directory.create_all(Path(s: "{work()}/inner/deeper"))
+    var made = try File.create(Path(s: "{work()}/one.txt"))
+    let wrote = try made.write(data_of("hello\nworld\n"))
+    print("write one.txt: {} bytes", wrote)
+    try made.close()
+    var again = try File.open(Path(s: "{work()}/one.txt"))
+    let back = try again.read()
+    print("write one.txt: read {} bytes: {}", back.len(), text_of(&back).len())
+    var more = try File.open_append(Path(s: "{work()}/one.txt"))
+    let extra = try more.write(data_of("more\n"))
+    try more.close()
+    print("write one.txt: appended {} bytes", extra)
+    var whole = try File.open(Path(s: "{work()}/one.txt"))
+    let both = try whole.read()
+    print("write one.txt: now {} bytes, sum {}", both.len(), sum_of(&both))
+    // A file made again is emptied.
+    var fresh = try File.create(Path(s: "{work()}/one.txt"))
+    let first = try fresh.write(data_of("again\n"))
+    try fresh.close()
+    var once = try File.open(Path(s: "{work()}/one.txt"))
+    let now = try once.read()
+    print("write one.txt: made again, {} written, {} left", first, now.len())
+    return
+}
+
+func seeking() -> Result<Void, SystemError> {
+    var file = try File.create(Path(s: "{work()}/seek.txt"))
+    let _ = try file.write(data_of("0123456789"))
+    try file.close()
+    var f = try File.open(Path(s: "{work()}/seek.txt"))
+    print("seek start: {}", try f.position())
+    print("seek end: {}", try f.seek_end(0))
+    print("seek start 4: {}", try f.seek_start(4))
+    let four = try f.read(3)
+    print("seek read: {} {}", four.len(), text_of(&four))
+    print("seek current: {}", try f.position())
+    print("seek current -2: {}", try f.seek_current(-2))
+    let two = try f.read(10)
+    print("seek read to the end: {} {}", two.len(), text_of(&two))
+    print("seek past the end: {}", try f.seek_start(25))
+    let none = try f.read(4)
+    print("seek read there: {}", none.len())
+    return
+}
+
+/// The names of `dir`, sorted, as one line.
+func names_of(dir: String) -> Result<String, SystemError> {
+    let listed = try Directory.list(Path(s: dir))
+    var names = Vector<String>()
+    var i = 0
+    while i < listed.len() {
+        try! names.push(listed[i].file_name() ?? "?")
+        i = i + 1
+    }
+    // An insertion sort, since the order the system lists in is its own.
+    var a = 1
+    while a < names.len() {
+        var b = a
+        while b > 0 && names[b - 1] > names[b] {
+            let held = names[b]
+            names[b] = names[b - 1]
+            names[b - 1] = held
+            b = b - 1
+        }
+        a = a + 1
+    }
+    var line = ""
+    var n = 0
+    while n < names.len() {
+        line = "{line} {names[n]}"
+        n = n + 1
+    }
+    return "{names.len()}:{line}"
+}
+
+func listing() -> Result<Void, SystemError> {
+    print("list data: {}", try names_of("data"))
+    print("list {}: {}", work(), try names_of(work()))
+    print("list {}/inner: {}", work(), try names_of("{work()}/inner"))
+    return
+}
+
+func renaming() -> Result<Void, SystemError> {
+    try File.rename(Path(s: "{work()}/one.txt"), Path(s: "{work()}/two.txt"))
+    print("rename: one.txt exists {}, two.txt exists {}",
+          File.exists(Path(s: "{work()}/one.txt")), File.exists(Path(s: "{work()}/two.txt")))
+    try File.rename(Path(s: "{work()}/two.txt"), Path(s: "{work()}/inner/three.txt"))
+    print("rename: into inner {}", try names_of("{work()}/inner"))
+    return
+}
+
+func kind_name(kind: FileKind) -> String {
+    match kind {
+        case File -> "file",
+        case Directory -> "directory",
+        case SymbolicLink -> "link",
+        case Other -> "other",
+    }
+}
+
+func metadata() -> Result<Void, SystemError> {
+    let a = try File.metadata(Path(s: "data/words.txt"))
+    print("meta words.txt: {} {}", kind_name(a.kind), a.size)
+    let b = try File.metadata(Path(s: "{work()}/inner/three.txt"))
+    // The time is the system's own, so only that it was set is the same: a
+    // file made a moment ago was changed after the epoch.
+    print("meta three.txt: {} {} {}", kind_name(b.kind), b.size, b.modified > 0)
+    let c = try File.metadata(Path(s: "{work()}/inner"))
+    print("meta inner: {}", kind_name(c.kind))
+    let there = try Path(s: "data/words.txt").canonical()
+    print("meta canonical: {} {}", there.is_absolute(), there.file_name() ?? "?")
+    print("meta directory: {} {}", Directory.exists(Path(s: "{work()}/inner")), Directory.exists(Path(s: "data/words.txt")))
+    return
+}
+
+func removing() -> Result<Void, SystemError> {
+    try File.remove(Path(s: "{work()}/inner/three.txt"))
+    try File.remove(Path(s: "{work()}/seek.txt"))
+    try Directory.remove(Path(s: "{work()}/inner/deeper"))
+    try Directory.remove(Path(s: "{work()}/inner"))
+    print("remove: left {}", try names_of(work()))
+    return
+}
+
+/// One line: `what`, and the kind of the error `result` ends in, or that it
+/// did not.
+func failed<T>(what: String, result: &Result<T, SystemError>) {
+    match result {
+        case Ok(_) -> print("error {}: none", what),
+        case Err(e) -> print("error {}: {}", what, e.kind()),
+    }
+}
+
+func errors() {
+    // What the errors are about, apart from what is not there, is in `tmp`:
+    // the image's archive is read-only, and says so of a change it would
+    // otherwise refuse another way.
+    try! Directory.create(Path(s: "tmp/full"))
+    var inner = try! File.create(Path(s: "tmp/full/x"))
+    try! inner.close()
+    var plain = try! File.create(Path(s: "tmp/file"))
+    try! plain.close()
+    failed("open a missing file", &File.open(Path(s: "data/missing.txt")))
+    failed("open in a missing directory", &File.open(Path(s: "data/missing/x.txt")))
+    failed("create in a missing directory", &File.create(Path(s: "{work()}/missing/x.txt")))
+    failed("open a file as a directory", &File.open(Path(s: "tmp/file/x")))
+    failed("open a file with a slash", &File.open(Path(s: "tmp/file/")))
+    failed("metadata of a file with a slash", &File.metadata(Path(s: "tmp/file/")))
+    failed("remove a file with a slash", &File.remove(Path(s: "tmp/file/")))
+    failed("remove a missing file", &File.remove(Path(s: "{work()}/missing.txt")))
+    failed("rename a missing file", &File.rename(Path(s: "{work()}/missing.txt"), Path(s: "{work()}/x.txt")))
+    failed("rename a file with a slash", &File.rename(Path(s: "tmp/file/"), Path(s: "{work()}/x.txt")))
+    failed("create a directory that is there", &Directory.create(Path(s: "tmp/full")))
+    failed("create a directory under a file", &Directory.create(Path(s: "tmp/file/d")))
+    failed("remove a missing directory", &Directory.remove(Path(s: "{work()}/missing")))
+    failed("remove a file as a directory", &Directory.remove(Path(s: "tmp/file")))
+    failed("remove a directory with entries", &Directory.remove(Path(s: "tmp/full")))
+    failed("list a missing directory", &Directory.list(Path(s: "{work()}/missing")))
+    failed("list a file", &Directory.list(Path(s: "tmp/file")))
+    failed("canonical of a missing file", &Path(s: "{work()}/missing").canonical())
+    failed("set the directory to a file", &Directory.set_current(Path(s: "tmp/file")))
+    failed("metadata of a missing file", &File.metadata(Path(s: "data/missing")))
+    // A directory is read whole as it is read in pieces, and its end is asked.
+    failed("read a directory whole", &whole("tmp/full"))
+    failed("read ten bytes of a directory", &piece("tmp/full"))
+    failed("seek to the end of a directory", &end("tmp/full"))
+    // A directory is not removed by its own name, `.`.
+    failed("rename a missing file to a dot", &File.rename(Path(s: "tmp/missing"), Path(s: "tmp/full/.")))
+    failed("rename a file to a dot", &File.rename(Path(s: "tmp/file"), Path(s: "tmp/full/.")))
+    // Past the last place there is: each host refuses it, by a kind of its own.
+    print("error seek past every place: {}", past("tmp/full"))
+    print("error seek past every place of a file: {}", past("data/words.txt"))
+    failed("remove a directory by its dot", &Directory.remove(Path(s: "tmp/full/.")))
+    print("error: the directory is still there {}", Directory.exists(Path(s: "tmp/full")))
+}
+
+func whole(path: String) -> Result<Data, SystemError> {
+    var file = try File.open(Path(s: path))
+    return try file.read()
+}
+
+func piece(path: String) -> Result<Data, SystemError> {
+    var file = try File.open(Path(s: path))
+    return try file.read(10)
+}
+
+/// Whether a seek to a place past the last there is, is refused.
+func past(path: String) -> Bool {
+    var file = try! File.open(Path(s: path))
+    match file.seek_end(Int.max) {
+        case Ok(_) -> false,
+        case Err(_) -> true,
+    }
+}
+
+func end(path: String) -> Result<Int, SystemError> {
+    var file = try File.open(Path(s: path))
+    return try file.seek_end(0)
+}

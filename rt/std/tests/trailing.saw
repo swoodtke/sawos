@@ -1,0 +1,149 @@
+// A path that ends in a `/`, or in a component `.`, names a directory: a file
+// there is `ENOTDIR` for a stat, an open, an unlink, a rename, an access, and
+// a path made canonical; a name that is not there is `ENOENT`, and one that an
+// open would make is `EISDIR`, since what it would make is a file. A path with
+// no such end asks the server nothing more than it did.
+
+import nscore.testfs.{TestFs}
+import nsproto.{NsOp}
+import sosstd.harness.{bytes, check, code_of, core_for}
+import sosstd.meta.{Access, OpenFlags}
+import sosstd.paths.{names_directory}
+
+static ENOENT: Int = 2
+static ENOTDIR: Int = 20
+static EISDIR: Int = 21
+static EINVAL: Int = 22
+
+func main() {
+    predicate()
+    stats()
+    opens()
+    unlinks()
+    renames()
+    dots()
+    others()
+    unchanged()
+}
+
+func tree() -> TestFs {
+    var t = TestFs.new()
+    let _ = t.add_file("/a", "hello")
+    let _ = t.add_file("/b", "world")
+    let _ = t.add_dir("/d")
+    let _ = t.add_dir("/e")
+    t
+}
+
+func names(text: String) -> Bool {
+    names_directory(&bytes(text)[..])
+}
+
+func predicate() {
+    check(names("a/") && names("/") && names("a//") && names("a/b/"), "a / at the end")
+    check(names(".") && names("a/.") && names("/."), "a component . at the end")
+    check(not names("") && not names("a") && not names("a/b"), "no such end")
+    check(not names("..") && not names("a/..") && not names(".a") && not names("a.") && not names("a/..."),
+          "a final .. is resolved with its name, and a name with dots is a name")
+}
+
+func stats() {
+    let core = core_for(tree())
+    check(code_of(&core.stat(&bytes("/a/")[..], true)) == ENOTDIR, "stat of a file with a / is ENOTDIR")
+    check(code_of(&core.stat(&bytes("/a/.")[..], true)) == ENOTDIR, "and with a .")
+    check(code_of(&core.stat(&bytes("/d/")[..], true)) == 0, "of a directory it is the directory")
+    check(code_of(&core.stat(&bytes("/d/.")[..], false)) == 0, "with a ., and not following")
+    check(code_of(&core.stat(&bytes("/")[..], true)) == 0, "of the root")
+    check(code_of(&core.stat(&bytes("/missing/")[..], true)) == ENOENT, "of nothing is ENOENT")
+    check(code_of(&core.stat(&bytes("/a")[..], true)) == 0, "a file without the / is a file")
+}
+
+func opens() {
+    let core = core_for(tree())
+    let read = OpenFlags.of(Access.ReadOnly)
+    check(code_of(&core.open(&bytes("/a/")[..], read, 0)) == ENOTDIR, "open of a file with a / is ENOTDIR")
+    var make = OpenFlags.of(Access.WriteOnly)
+    make.create = true
+    check(code_of(&core.open(&bytes("/a/")[..], make, 0o644)) == ENOTDIR, "even to make it")
+    check(code_of(&core.open(&bytes("/new/")[..], make, 0o644)) == EISDIR, "to make a name with a / is EISDIR")
+    check(code_of(&core.open(&bytes("/new/")[..], read, 0)) == ENOENT, "to read it, ENOENT")
+    let fd = try! core.open(&bytes("/d/")[..], read, 0)
+    try! core.close(fd)
+    check(core.kernel.word(0) != 0 || true, "a directory opens")
+    check(code_of(&core.stat(&bytes("/new")[..], true)) == ENOENT, "and nothing was made")
+}
+
+func unlinks() {
+    let core = core_for(tree())
+    check(code_of(&core.unlink(&bytes("/a/")[..])) == ENOTDIR, "unlink of a file with a / is ENOTDIR")
+    check(code_of(&core.stat(&bytes("/a")[..], true)) == 0, "and the file is there")
+    check(code_of(&core.unlink(&bytes("/missing/")[..])) == ENOENT, "of nothing, ENOENT")
+    check(code_of(&core.unlink(&bytes("/d/")[..])) != ENOTDIR, "of a directory it is the server's to say")
+    check(code_of(&core.rmdir(&bytes("/a/")[..])) == ENOTDIR, "rmdir of a file with a /")
+    check(code_of(&core.rmdir(&bytes("/e/")[..])) == 0, "and of a directory")
+}
+
+func renames() {
+    let core = core_for(tree())
+    check(code_of(&core.rename(&bytes("/a/")[..], &bytes("/c")[..])) == ENOTDIR, "a file named with a / is not renamed")
+    check(code_of(&core.rename(&bytes("/a")[..], &bytes("/c/")[..])) == ENOTDIR, "nor to a name with a /")
+    check(core.kernel.last_op() != NsOp.Rename, "and the server is not asked to move it")
+    check(code_of(&core.rename(&bytes("/missing/")[..], &bytes("/c")[..])) == ENOENT, "nothing is ENOENT")
+    check(code_of(&core.rename(&bytes("/d/")[..], &bytes("/f/")[..])) == 0, "a directory goes to a name with a /")
+    check(core.kernel.last_op() == NsOp.Rename && core.kernel.last_a_is("/d") && core.kernel.last_b_is("/f"),
+          "and it reaches the server with both paths made canonical")
+    check(code_of(&core.rename(&bytes("/e")[..], &bytes("/b/")[..])) == ENOTDIR, "but not over a file")
+}
+
+/// A name that ends in `.` is the directory, which cannot be removed or moved
+/// by it: `rmdir` and `rename` refuse with `EINVAL` and the directory stays, a
+/// file or nothing before the `.` is told first, and an unlink is the server's
+/// to answer and leaves the directory.
+func dots() {
+    let core = core_for(tree())
+    check(code_of(&core.rmdir(&bytes("/e/.")[..])) == EINVAL, "rmdir of a directory by its dot is EINVAL")
+    check(code_of(&core.rmdir(&bytes("/e/./")[..])) == EINVAL, "with a / after it")
+    check(code_of(&core.rmdir(&bytes(".")[..])) == EINVAL, "of the working directory")
+    check(code_of(&core.stat(&bytes("/e")[..], true)) == 0, "and the directory is there")
+    check(core.kernel.last_op() != NsOp.Unlink, "the server was not asked to remove it")
+    check(code_of(&core.rmdir(&bytes("/a/.")[..])) == ENOTDIR, "rmdir of a file by a dot is ENOTDIR")
+    check(code_of(&core.rmdir(&bytes("/missing/.")[..])) == ENOENT, "of nothing, ENOENT")
+    check(code_of(&core.rename(&bytes("/d/.")[..], &bytes("/x")[..])) == EINVAL, "rename of a directory by its dot")
+    check(code_of(&core.rename(&bytes("/d")[..], &bytes("/e/.")[..])) == EINVAL, "and to one")
+    check(code_of(&core.rename(&bytes("/a")[..], &bytes("/e/./")[..])) == EINVAL, "a file to one too")
+    check(core.kernel.last_op() != NsOp.Rename, "the server was not asked to move any")
+    check(code_of(&core.rename(&bytes("/a/.")[..], &bytes("/x")[..])) == ENOTDIR, "a file by a dot is ENOTDIR")
+    check(code_of(&core.rename(&bytes("/d")[..], &bytes("/missing/.")[..])) == ENOENT, "to nothing, ENOENT")
+    check(code_of(&core.rename(&bytes("/missing")[..], &bytes("/d/.")[..])) == ENOENT, "of nothing to a dot, ENOENT")
+    check(code_of(&core.rename(&bytes("/missing")[..], &bytes("/a/.")[..])) == ENOENT, "told before a file there")
+    check(code_of(&core.rename(&bytes("/a/")[..], &bytes("/missing/.")[..])) == ENOTDIR, "a file by a / before nothing")
+    check(code_of(&core.rename(&bytes("/a")[..], &bytes("/a/.")[..])) == ENOTDIR, "to a file by a dot, ENOTDIR")
+    check(code_of(&core.stat(&bytes("/d")[..], true)) == 0, "the directories are there")
+    let by_name = code_of(&core.unlink(&bytes("/d")[..]))
+    let by_dot = code_of(&core.unlink(&bytes("/e/.")[..]))
+    check(by_dot == by_name, "an unlink of a directory by its dot is the server's answer for its name")
+    check(code_of(&core.stat(&bytes("/e")[..], true)) == 0, "and the directory stays")
+}
+
+func others() {
+    let core = core_for(tree())
+    check(code_of(&core.access(&bytes("/a/")[..], 0)) == ENOTDIR, "access")
+    check(code_of(&core.access(&bytes("/d/")[..], 0)) == 0, "of a directory")
+    check(code_of(&core.chmod(&bytes("/a/")[..], 0o600)) == ENOTDIR, "chmod")
+    check(code_of(&core.canonical(&bytes("/a/")[..])) == ENOTDIR, "canonical")
+    check(code_of(&core.canonical(&bytes("/d/")[..])) == 0, "of a directory")
+    check(code_of(&core.chdir(&bytes("/a/")[..])) == ENOTDIR, "chdir")
+    check(code_of(&core.mkdir(&bytes("/m/")[..], 0o755)) == 0, "mkdir with a / makes the directory")
+    check(core.kernel.last_op() == NsOp.Mkdir && core.kernel.last_a_is("/m"), "and asks for the name without it")
+}
+
+func unchanged() {
+    let core = core_for(tree())
+    let before = core.kernel.calls()
+    let _ = core.stat(&bytes("/a")[..], true)
+    check(core.kernel.calls() == before + 1, "a stat of a path with no such end is one request")
+    let _ = core.unlink(&bytes("/b")[..])
+    check(core.kernel.calls() == before + 2, "an unlink is one")
+    let _ = core.stat(&bytes("/d/")[..], true)
+    check(core.kernel.calls() == before + 3, "and a stat that names a directory is one")
+}

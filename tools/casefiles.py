@@ -585,6 +585,13 @@ REFUSALS = {
                          "name is used twice, here and in "
                          "drivers/one/mutants.toml",
     "mutant_no_package": "drivers/one/mutants.toml: no package here",
+    "same_as_host_no_prefix":
+        _AT + "[[case]] good: `same-as-host` needs `prefix`",
+    "same_as_host_args_wrong":
+        _AT + "[[case]] good: `same-as-host.args` must be an array",
+    "same_as_host_after_empty":
+        _AT + "[[case]] good: `same-as-host.after` must be a string that is "
+        "not empty",
     "count_negative":
         _AT + "[[case]] good: `expect-status` must be a count, an integer "
         "from 0 up",

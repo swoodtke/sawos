@@ -361,6 +361,23 @@ there is no descriptor 2, or it takes nothing, the text is in the kernel's line
 on the console. The program has no signal handlers yet, so it tells `procd` at
 its start which signals end it, `^C`'s among them.
 
+**Its files are the namespace's.** Std's `File`, `Directory` and `Path` reach
+the servers through `rt/stdport/src/files.saw`, each seam a call of `sosstd`'s
+`Core`, which keeps the table of descriptors, makes a path absolute from the
+working directory and speaks `nsproto` to `namespaced`. A failure is the
+server's Linux errno as the portable tag std reads it, so `ENOTDIR`, `EISDIR`,
+`ENOTEMPTY` and `EROFS` are kinds of their own. A path that ends in `/`, or in a
+component `.`, has to name a directory, as on a Mac: a file there is
+`ENOTDIR`, and an open that would make the name is `EISDIR`; a final `..` is
+resolved with the name before it, which is not looked at. `/dev/stdin`,
+`/dev/stdout` and `/dev/stderr` are copies of descriptors 0, 1 and 2, which no
+server serves. There are no locks on an open file (`File.lock` is
+`Unsupported`), no symbolic links, and no owner. A read of a pipe or a terminal
+waits in the call until the reactor and threads of the next units; a task that
+waits on a descriptor, or a call that hands itself to a thread, ends in a panic
+that names it. `tests/std-files` is a program that works on files, built for the
+host and for arm64, and the case that runs both holds the two outputs equal.
+
 ## Where it runs
 
 The POSIX userspace is for boards whose hardware translates addresses, since a

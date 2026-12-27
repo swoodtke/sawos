@@ -533,6 +533,11 @@ SUITE_KEYS = {
     "list": must(path), "expected": must(path), "cut": listed(text),
     "errors": table_of(text), "only": listed(text), "unknown": listed(text)}
 
+SAME_AS_HOST_KEYS = {
+    "package": must(path), "args": listed(text), "files": table_of(path),
+    "dirs": listed(text), "prefix": must(text), "then": must(text),
+    "after": text, "status": count}
+
 # The gate's keys, in the groups `docs/formats.md` lists them in.
 CASE_KEYS = {
     # what is built
@@ -611,6 +616,7 @@ CASE_KEYS = {
     "startup-frame": yes,
     "fault-pc-in": tuple_of(text, text, spelled("ra", "caller")),
     "suite": table(SUITE_KEYS),
+    "same-as-host": table(SAME_AS_HOST_KEYS),
     # what its build must show
     "expect-build-error": one_or(filled(text)),
     "expect-error-absent": listed(text),
@@ -855,6 +861,7 @@ TABLES = {
     "[case.net]": NET_KEYS,
     "[[case.net.on-console]]": CONSOLE_KEYS,
     "[case.suite]": SUITE_KEYS,
+    "[case.same-as-host]": SAME_AS_HOST_KEYS,
     "[case.slab-block]": SLAB_BLOCK_KEYS,
     "[[case.slab-block.rows]]": REGION_ROW_KEYS,
     "[[case.slab-block.areas]]": SLAB_AREA_KEYS,

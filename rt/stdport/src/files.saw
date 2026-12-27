@@ -1,0 +1,482 @@
+//! The file and directory seams of std's `File`, `Directory` and `Path`, each a
+//! thin call of `sosstd`'s `Core` (runtime/ABI.md, "Status-carrying file I/O"
+//! and "filesystem / environment ops").
+//!
+//! A seam answers its natural result or the negated portable tag
+//! (`tag_of`), and a pointer it hands out comes with a status in `status_out`:
+//! 0, or the positive tag. A path arrives as a C string and is passed to the
+//! core as its bytes. The core is the one the start made (`bind`).
+//!
+//! What std has no use for yet is not here: the seams sawlang's main adds
+//! beside these, which no std module calls, take their place in this file when
+//! one does.
+//!
+//! # Directories
+//!
+//! `opendir` opens the description and keeps a record of five words, which is
+//! the `DIR*`: the descriptor, the batch of names the last listing answered as
+//! a block of NUL-terminated names, the batch's length, the offset of the next
+//! name in it and whether the listing is at its end. `readdir` answers a
+//! pointer into the batch, which is the entry and, being a C string, its own
+//! name (`dirent_name` answers it as it is): it stays valid until the next
+//! `readdir` of the stream, which is when the batch is replaced.
+//!
+//! # What is not served
+//!
+//! A lock on an open file (`fs_lock`, `fs_try_lock`, `fs_unlock`) is
+//! `Unsupported`, since `nsproto` has none. `fs_readable` answers 1 for any
+//! open descriptor, so a read of a pipe or a terminal waits in the call, as it
+//! does on a host without the reactor's help, and `fs_write_now` is one write
+//! that may wait.
+
+import nsproto.{FileKind, NsErr}
+import sosstd.core.{Core}
+import sosstd.errors.{IoError}
+import sosstd.meta.{Access, OpenFlags, Whence}
+import sosstdport.kernel.{PortKernel}
+import sosstdstart.{BUDGET_START, budget_reset, budget_tick}
+import sosstdstart.tags.{TAG_EXHAUSTED, TAG_INVALID, TAG_UNSUPPORTED, tag_of}
+import sosstdport.text.{c_len, hand_out}
+import std.alloc.{GlobalAllocator}
+
+/// The core the start made, by address, once `bind` has it.
+unsafe static var CORE_AT: UInt = 0
+
+/// Keep the core of the process: the start's, made before any seam is called.
+public func bind(core: UInt) unsafe {
+    CORE_AT = core
+}
+
+func core() unsafe -> UnsafeConstPointer<Core<PortKernel>> {
+    CORE_AT as UnsafeConstPointer<Core<PortKernel>>
+}
+
+// -----------------------------------------------------------------------------
+// Errors
+// -----------------------------------------------------------------------------
+
+/// The status a seam answers for `error`: the negated tag.
+func failed(error: &IoError) -> Int {
+    0 - tag_of(error.code())
+}
+
+// -----------------------------------------------------------------------------
+// Paths and slices
+// -----------------------------------------------------------------------------
+
+/// How a seam's `open` mode opens: 0 reads an existing file, 1 writes from the
+/// beginning, making the file or emptying it, 2 appends, making it. Anything
+/// else is none.
+func flags_of(mode: Int) -> OpenFlags? {
+    if mode == 0 {
+        return OpenFlags.of(Access.ReadOnly)
+    }
+    if mode == 1 {
+        var flags = OpenFlags.of(Access.WriteOnly)
+        flags.create = true
+        flags.trunc = true
+        return flags
+    }
+    if mode == 2 {
+        var flags = OpenFlags.of(Access.WriteOnly)
+        flags.create = true
+        flags.append = true
+        return flags
+    }
+    None
+}
+
+// -----------------------------------------------------------------------------
+// Files
+// -----------------------------------------------------------------------------
+
+/// The descriptor, or `-tag`.
+@export("__saw_rt_fs_open")
+func rt_fs_open(path: UnsafeConstPointer<Int8>, mode: Int, perm: Int) unsafe -> Int {
+    guard let flags = flags_of(mode) else {
+        return 0 - TAG_INVALID
+    }
+    let at = path as UInt
+    borrow let name = (at as UnsafePointer<UInt8>)[0..c_len(at)] {
+        match core()[0].open(&name, flags, (perm as UInt32) & 0o7777) {
+            case Ok(fd) -> return fd,
+            case Err(e) -> return failed(&e),
+        }
+    }
+}
+
+/// The bytes read, 0 at the end of the file, or `-tag`.
+@export("__saw_rt_fs_read")
+func rt_fs_read(fd: Int, buf: UnsafePointer<Int8>, count: Int) unsafe -> Int {
+    if count < 0 {
+        return 0 - TAG_INVALID
+    }
+    if count == 0 {
+        return 0
+    }
+    borrow var into = (buf as UnsafePointer<UInt8>)[0..count] {
+        match core()[0].read(fd, &var into) {
+            case Ok(n) -> return n,
+            case Err(e) -> return failed(&e),
+        }
+    }
+}
+
+/// The bytes written, or `-tag`.
+@export("__saw_rt_fs_write")
+func rt_fs_write(fd: Int, buf: UnsafeConstPointer<Int8>, count: Int) unsafe -> Int {
+    if count < 0 {
+        return 0 - TAG_INVALID
+    }
+    if count == 0 {
+        return 0
+    }
+    borrow let from = ((buf as UInt) as UnsafePointer<UInt8>)[0..count] {
+        match core()[0].write(fd, &from) {
+            case Ok(n) -> return n,
+            case Err(e) -> return failed(&e),
+        }
+    }
+}
+
+/// One write that may wait: `fs_write`'s, until the reactor can say when a
+/// stream has room. `count` below 1 is `Invalid`.
+@export("__saw_rt_fs_write_now")
+func rt_fs_write_now(fd: Int, bytes: UnsafeConstPointer<Int8>, count: Int) unsafe -> Int {
+    if count < 1 {
+        return 0 - TAG_INVALID
+    }
+    return rt_fs_write(fd, bytes, count)
+}
+
+/// The new offset, or `-tag`. `whence` is 0, 1 or 2 as `lseek(2)` has it.
+@export("__saw_rt_fs_lseek")
+func rt_fs_lseek(fd: Int, offset: Int, whence: Int) unsafe -> Int {
+    var origin = Whence.Set
+    if whence == 1 {
+        origin = Whence.Cur
+    } else if whence == 2 {
+        origin = Whence.End
+    } else if whence != 0 {
+        return 0 - TAG_INVALID
+    }
+    match core()[0].seek(fd, offset, origin) {
+        case Ok(at) -> return at,
+        case Err(e) -> return failed(&e),
+    }
+}
+
+/// 1 for an open descriptor: a read of any kind that may wait waits in the call.
+/// `-tag` for one that is not open.
+@export("__saw_rt_fs_readable")
+func rt_fs_readable(fd: Int, wait: Int) unsafe -> Int {
+    match core()[0].kind(fd) {
+        case Ok(_) -> return 1,
+        case Err(e) -> return failed(&e),
+    }
+}
+
+/// The descriptor is gone whatever the answer.
+@export("__saw_rt_descriptor_close")
+func rt_descriptor_close(fd: Int) unsafe -> Int {
+    match core()[0].close(fd) {
+        case Ok(_) -> return 0,
+        case Err(e) -> return failed(&e),
+    }
+}
+
+/// The locks of an open file are not served.
+@export("__saw_rt_fs_lock")
+func rt_fs_lock(fd: Int) -> Int {
+    0 - TAG_UNSUPPORTED
+}
+
+@export("__saw_rt_fs_try_lock")
+func rt_fs_try_lock(fd: Int) -> Int {
+    0 - TAG_UNSUPPORTED
+}
+
+@export("__saw_rt_fs_unlock")
+func rt_fs_unlock(fd: Int) -> Int {
+    0 - TAG_UNSUPPORTED
+}
+
+/// What is left of the budget of operations that never wait: one count for the
+/// process (`sosstdstart.budget`).
+static BUDGET: Atomic<Int> = Atomic(BUDGET_START)
+
+/// Spend one operation of the budget: 1, and a full budget again, when it ran
+/// out, else 0.
+@export("__saw_rt_op_budget_tick")
+func rt_op_budget_tick() -> Int {
+    budget_tick(&BUDGET)
+}
+
+@export("__saw_rt_op_budget_reset")
+func rt_op_budget_reset() {
+    budget_reset(&BUDGET)
+}
+
+// -----------------------------------------------------------------------------
+// What a file is
+// -----------------------------------------------------------------------------
+
+/// What the system records of the file `path` names: the kind (0 a regular
+/// file, 1 a directory, 3 anything else, since no name is a symbolic link),
+/// the size and the modification time in seconds, in the three words at `out`.
+@export("__saw_rt_fs_metadata")
+func rt_fs_metadata(path: UnsafeConstPointer<Int8>, follow: Int, out: UnsafePointer<Int64>) unsafe -> Int {
+    let at = path as UInt
+    borrow let name = (at as UnsafePointer<UInt8>)[0..c_len(at)] {
+        match core()[0].stat(&name, follow != 0) {
+            case Err(e) -> return failed(&e),
+            case Ok(record) -> {
+                var kind: Int64 = 3
+                if record.kind == FileKind.Regular {
+                    kind = 0
+                } else if record.kind == FileKind.Directory {
+                    kind = 1
+                }
+                out[0] = kind
+                out[1] = Int64.from(truncating: record.size)
+                out[2] = Int64.from(truncating: record.mtime_sec)
+                return 0
+            },
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Names
+// -----------------------------------------------------------------------------
+
+@export("__saw_rt_fs_unlink")
+func rt_fs_unlink(path: UnsafeConstPointer<Int8>) unsafe -> Int {
+    let at = path as UInt
+    borrow let name = (at as UnsafePointer<UInt8>)[0..c_len(at)] {
+        match core()[0].unlink(&name) {
+            case Ok(_) -> return 0,
+            case Err(e) -> return failed(&e),
+        }
+    }
+}
+
+@export("__saw_rt_fs_rename")
+func rt_fs_rename(old: UnsafeConstPointer<Int8>, new: UnsafeConstPointer<Int8>) unsafe -> Int {
+    let from_at = old as UInt
+    let to_at = new as UInt
+    borrow let from = (from_at as UnsafePointer<UInt8>)[0..c_len(from_at)] {
+        borrow let to = (to_at as UnsafePointer<UInt8>)[0..c_len(to_at)] {
+            match core()[0].rename(&from, &to) {
+                case Ok(_) -> return 0,
+                case Err(e) -> return failed(&e),
+            }
+        }
+    }
+}
+
+@export("__saw_rt_fs_mkdir")
+func rt_fs_mkdir(path: UnsafeConstPointer<Int8>, mode: Int) unsafe -> Int {
+    let at = path as UInt
+    borrow let name = (at as UnsafePointer<UInt8>)[0..c_len(at)] {
+        match core()[0].mkdir(&name, (mode as UInt32) & 0o7777) {
+            case Ok(_) -> return 0,
+            case Err(e) -> return failed(&e),
+        }
+    }
+}
+
+@export("__saw_rt_fs_rmdir")
+func rt_fs_rmdir(path: UnsafeConstPointer<Int8>) unsafe -> Int {
+    let at = path as UInt
+    borrow let name = (at as UnsafePointer<UInt8>)[0..c_len(at)] {
+        match core()[0].rmdir(&name) {
+            case Ok(_) -> return 0,
+            case Err(e) -> return failed(&e),
+        }
+    }
+}
+
+@export("__saw_rt_fs_chdir")
+func rt_fs_chdir(path: UnsafeConstPointer<Int8>) unsafe -> Int {
+    let at = path as UInt
+    borrow let name = (at as UnsafePointer<UInt8>)[0..c_len(at)] {
+        match core()[0].chdir(&name) {
+            case Ok(_) -> return 0,
+            case Err(e) -> return failed(&e),
+        }
+    }
+}
+
+/// The working directory, to give back, or NULL with the tag in `status_out`.
+@export("__saw_rt_fs_getcwd")
+func rt_fs_getcwd(status_out: UnsafePointer<Int>) unsafe -> UnsafePointer<Int8> {
+    let here = core()[0].getcwd()
+    return hand_out(&here[..], status_out)
+}
+
+/// `path` made absolute and found there, to give back, or NULL with the tag.
+/// There are no symbolic links to resolve.
+@export("__saw_rt_fs_realpath")
+func rt_fs_realpath(path: UnsafeConstPointer<Int8>, status_out: UnsafePointer<Int>) unsafe -> UnsafePointer<Int8> {
+    let at = path as UInt
+    borrow let name = (at as UnsafePointer<UInt8>)[0..c_len(at)] {
+        match core()[0].canonical(&name) {
+            case Err(e) -> {
+                status_out[0] = tag_of(e.code())
+                return 0 as UnsafePointer<Int8>
+            },
+            case Ok(absolute) -> return hand_out(&absolute[..], status_out),
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Directories
+// -----------------------------------------------------------------------------
+
+/// The words of a `DIR*`'s record.
+static DIR_FD: Int = 0
+static DIR_BATCH: Int = 1
+static DIR_BATCH_LEN: Int = 2
+static DIR_AT: Int = 3
+static DIR_END: Int = 4
+static DIR_WORDS: Int = 5
+static WORD: UInt = 8
+
+func dir_word(dir: UInt, index: Int) unsafe -> UInt {
+    UnsafeMemory<UInt, Normal>(dir + (index as UInt) * WORD).read()
+}
+
+func set_dir_word(dir: UInt, index: Int, value: UInt) unsafe {
+    UnsafeMemory<UInt, Normal>(dir + (index as UInt) * WORD).write(value)
+}
+
+/// Give the batch of `dir` back.
+func drop_batch(dir: UInt) unsafe {
+    let batch = dir_word(dir, DIR_BATCH)
+    if batch != 0 {
+        GlobalAllocator().dealloc(batch as UnsafePointer<Int8>, dir_word(dir, DIR_BATCH_LEN) as Int, 1)
+    }
+    set_dir_word(dir, DIR_BATCH, 0)
+    set_dir_word(dir, DIR_BATCH_LEN, 0)
+    set_dir_word(dir, DIR_AT, 0)
+}
+
+/// The stream of the directory `name` names, or NULL with the tag.
+@export("__saw_rt_fs_opendir")
+func rt_fs_opendir(name: UnsafeConstPointer<Int8>, status_out: UnsafePointer<Int>) unsafe -> UnsafePointer<Int8> {
+    status_out[0] = 0
+    let at = name as UInt
+    var flags = OpenFlags.of(Access.ReadOnly)
+    flags.directory = true
+    var fd = 0
+    borrow let path = (at as UnsafePointer<UInt8>)[0..c_len(at)] {
+        match core()[0].open(&path, flags, 0) {
+            case Ok(opened) -> { fd = opened },
+            case Err(e) -> {
+                status_out[0] = tag_of(e.code())
+                return 0 as UnsafePointer<Int8>
+            },
+        }
+    }
+    guard let block = GlobalAllocator().alloc(DIR_WORDS * (WORD as Int), WORD as Int) else {
+        let _ = core()[0].close(fd)
+        status_out[0] = TAG_EXHAUSTED
+        return 0 as UnsafePointer<Int8>
+    }
+    let dir = block as UInt
+    set_dir_word(dir, DIR_FD, fd as UInt)
+    set_dir_word(dir, DIR_BATCH, 0)
+    set_dir_word(dir, DIR_BATCH_LEN, 0)
+    set_dir_word(dir, DIR_AT, 0)
+    set_dir_word(dir, DIR_END, 0)
+    return block
+}
+
+/// Replace the batch of `dir` with the next listing's names. Answers 0 and sets
+/// the end when the listing has none, or `-tag`.
+func refill(dir: UInt) unsafe -> Int {
+    drop_batch(dir)
+    let fd = dir_word(dir, DIR_FD) as Int
+    match core()[0].read_dir(fd) {
+        case Err(e) -> return failed(&e),
+        case Ok(entries) -> {
+            if entries.len() == 0 {
+                set_dir_word(dir, DIR_END, 1)
+                return 0
+            }
+            var total = 0
+            var i = 0
+            while i < entries.len() {
+                total = total + entries[i].name.len() + 1
+                i = i + 1
+            }
+            guard let block = GlobalAllocator().alloc(total, 1) else {
+                return 0 - TAG_EXHAUSTED
+            }
+            let base = block as UInt
+            var at: UInt = 0
+            i = 0
+            while i < entries.len() {
+                var k = 0
+                while k < entries[i].name.len() {
+                    UnsafeMemory<UInt8, Normal>(base + at).write(entries[i].name[k])
+                    at = at + 1
+                    k = k + 1
+                }
+                UnsafeMemory<UInt8, Normal>(base + at).write(0)
+                at = at + 1
+                i = i + 1
+            }
+            set_dir_word(dir, DIR_BATCH, base)
+            set_dir_word(dir, DIR_BATCH_LEN, total as UInt)
+            return 0
+        },
+    }
+}
+
+/// The next entry of the stream, a pointer to its name, or NULL: with 0 in
+/// `status_out` at the end of the directory, and the tag for a failure.
+@export("__saw_rt_fs_readdir")
+func rt_fs_readdir(dirp: UnsafePointer<Int8>, status_out: UnsafePointer<Int>) unsafe -> UnsafePointer<Int8> {
+    status_out[0] = 0
+    let dir = dirp as UInt
+    if dir_word(dir, DIR_AT) >= dir_word(dir, DIR_BATCH_LEN) {
+        if dir_word(dir, DIR_END) != 0 {
+            return 0 as UnsafePointer<Int8>
+        }
+        let answer = refill(dir)
+        if answer != 0 {
+            status_out[0] = 0 - answer
+            return 0 as UnsafePointer<Int8>
+        }
+        if dir_word(dir, DIR_END) != 0 {
+            return 0 as UnsafePointer<Int8>
+        }
+    }
+    let at = dir_word(dir, DIR_AT)
+    let name = (dir_word(dir, DIR_BATCH) + at) as UnsafePointer<Int8>
+    set_dir_word(dir, DIR_AT, at + (c_len(name as UInt) as UInt) + 1)
+    return name
+}
+
+/// The name of an entry `readdir` answered: the entry is it.
+@export("__saw_rt_fs_dirent_name")
+func rt_fs_dirent_name(entry: UnsafePointer<Int8>) unsafe -> UnsafePointer<Int8> {
+    entry
+}
+
+/// End the stream: its descriptor, its batch and its record are gone whatever
+/// the answer.
+@export("__saw_rt_fs_closedir")
+func rt_fs_closedir(dirp: UnsafePointer<Int8>) unsafe -> Int {
+    let dir = dirp as UInt
+    drop_batch(dir)
+    let fd = dir_word(dir, DIR_FD) as Int
+    GlobalAllocator().dealloc(dirp, DIR_WORDS * (WORD as Int), WORD as Int)
+    match core()[0].close(fd) {
+        case Ok(_) -> return 0,
+        case Err(e) -> return failed(&e),
+    }
+}

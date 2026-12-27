@@ -30,6 +30,13 @@ class CheckError(Exception):
     pass
 
 
+def _answer(value):
+    """`value`, or raised when it is an exception."""
+    if isinstance(value, Exception):
+        raise value
+    return value
+
+
 def _need(rule, ok, more=""):
     if not ok:
         raise CheckError(f"the verdicts: {rule}" + (f": {more}" if more
@@ -301,10 +308,11 @@ def _check_key(runner, scratch):
         __file__ = judge
 
     def parts(case=None, profile=arch, stall=0, words=("os",), red=(),
-              pc=(0, 1)):
+              pc=(0, 1), host=(0, ["a"])):
         with _with(verdicts, libraries=lambda _p: [library],
                    host_words=lambda: list(words)), \
                 _with(runner, _fault_pc_range=lambda _c, _a: pc,
+                      _host_output=lambda _c: _answer(host),
                       _tree_cases=lambda: types.SimpleNamespace(
                           timeouts=dict.fromkeys(red, "why"))):
             tools = verdicts.Tools([(os.path.basename(qemu), qemu,
@@ -362,6 +370,24 @@ def _check_key(runner, scratch):
     # reads from elsewhere, is in `row` beside what the build gives.
     moves("a case's name on the list of those red by their timeout", "row",
           parts(red=("it",)))
+    same = {"same_as_host": {"package": "p", "prefix": "x", "then": "y"}}
+    moves("the output of the host's program", "row",
+          parts(same, host=(0, ["b"])), parts(same))
+    moves("the host's program's status", "row",
+          parts(same, host=(1, ["a"])), parts(same))
+    # A host's program that fails is the judge's to tell, and no case without
+    # a key: some cases are there to see it told.
+    failed = runner.ToolError("the host's program printed nothing")
+    moves("the failure of the host's program", "row",
+          parts(same, host=failed), parts(same))
+    moves("another failure of the host's program", "row",
+          parts(same, host=runner.ToolError("it ended with status 1")),
+          parts(same, host=failed))
+    moves("the line the host's program follows in the guest's", "row",
+          parts({"same_as_host": {**same["same_as_host"], "after": "z"}}),
+          parts(same))
+    _need("the host's output is no part of the key of a case that has no host",
+          parts(host=(0, ["b"])) == was)
     called = {"fault_pc_in": ("p", "f", "x")}
     moves("the range of the function a case calls from", "row",
           parts(called, pc=(2, 3)), parts(called))
@@ -753,6 +779,7 @@ def check_red(runner, scratch):
             _must_fail(f"the key without `{part}`", rule,
                        lambda: _check_key(runner, scratch))
     for name, rule in (("timeout_red", "a case's name on the list of those red"),
+                       ("host_output", "the output of the host's program"),
                        ("fault_pc_range", "the range of the function")):
         with _with(verdicts, digest=unfound(name)):
             _must_fail(f"`{name}` left out of the row", rule,

@@ -1,0 +1,118 @@
+# An ordinary Saw program that works on files, built over the standard
+# library's runtime and started by `procd` (`std = true` on its archive entry):
+# the image of `std_start` with the program `tests/std-files` and the files it
+# reads, `/data/words.txt` and `/data/big.txt` of the archive, beside `/tmp`,
+# where it writes, and then the program `tests/std-fuzz`, which writes in `/tmp`
+# alone. Each program is built for the host too and run in a directory with the
+# same files, and its output is the same (the cases' `same-as-host`).
+#
+# arm64 alone: an archive's packages are linked once, for a board that
+# translates.
+format = 1
+
+[image]
+name = "std_files"
+board = "arm64-virt"
+tick = false
+spawner = "procd"
+arena = 0x20000
+
+# The kernel's slab holds as many connections as the quotas add up to: the
+# processes of the image, the driver and the program, and the descriptions
+# the program holds open.
+[limits]
+processes = 16
+threads = 32
+pipes = 208
+memories = 256
+mappings = 256
+attachments = 1088
+handle-blocks = 400
+waiters = 64
+
+[root]
+package = "stock"
+
+# The pool the archive's file server's images are allocated from, tmpfs's, and
+# the pool the processes `procd` makes are.
+[[pool]]
+name = "images"
+len = 0x100000
+
+[[pool]]
+name = "tmpimages"
+len = 0x40000
+
+[[pool]]
+name = "users"
+len = 0x6000000
+
+# The pool tmpfs's files lie in: 128 of them, 256 names and 1.8 MiB of bytes.
+[[pool]]
+name = "tmpfiles"
+len = 0x200000
+
+# The pool the pipes' rings lie in: 64 KiB for each of the 32 that `piped`'s row
+# of connections allows.
+[[pool]]
+name = "rings"
+len = 0x200000
+
+[[process]]
+name = "namespaced"
+package = "sawos:drivers/svc-namespace"
+on-exit = "shutdown"
+
+[[process]]
+name = "imagefs"
+package = "sawos:drivers/svc-imagefs"
+on-exit = "shutdown"
+pools = { images = "images" }
+
+[[process]]
+name = "tmpfs"
+package = "sawos:drivers/svc-tmpfs"
+clients = { proc = "procd.proc" }
+on-exit = "shutdown"
+pools = { images = "tmpimages", files = "tmpfiles" }
+
+[[process]]
+name = "piped"
+package = "sawos:drivers/svc-pipe"
+on-exit = "shutdown"
+pools = { rings = "rings" }
+
+[[process]]
+name = "procd"
+package = "sawos:drivers/svc-proc"
+on-exit = "shutdown"
+clients = { pipes = "piped.pipes", ns = "namespaced.ns" }
+pools = { users = "users" }
+inputs = { childpipes = "tests/images/childpipes/four.saw" }
+
+[[process]]
+name = "client"
+package = "sawos:tests/posix-run"
+clients = { ns = "namespaced.ns", proc = "procd.proc" }
+inputs = { posixruns = "tests/images/posixrun/std_files.saw" }
+on-exit = "shutdown"
+
+[[mount]]
+host = "namespaced"
+at = "/"
+server = "imagefs"
+
+[[mount]]
+host = "namespaced"
+at = "/tmp"
+server = "tmpfs"
+
+[archive]
+files = [
+  { path = "/bin/posixdriver", package = "sawos:tests/std-driver" },
+  { path = "/bin/std-files", package = "sawos:tests/std-files", std = true },
+  { path = "/bin/std-fuzz", package = "sawos:tests/std-fuzz", std = true },
+  { path = "/data/words.txt", file = "sawos:tests/std-files/data/words.txt" },
+  { path = "/data/big.txt", file = "sawos:tests/std-files/data/big.txt" },
+  { path = "/tmp", dir = true },
+]

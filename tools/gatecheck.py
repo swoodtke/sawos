@@ -358,7 +358,8 @@ READERS = ("tools/casefiles.py", "tools/sosimage/tests/format_doc.saw",
 def _reads(root):
     """Each tool in Python and each test in Saw, `READERS` aside, that names a
     Markdown file in a string, so that a test which begins to read a document
-    is not left out of the short run."""
+    is not left out of the short run. A document under `.sawlang` is the
+    toolchain's: only a new pin changes it, which is no document."""
     done = subprocess.run(
         ["git", "-C", root, "grep", "--untracked", "-nIE",
          r"[\"'][^\"' ]*\.md[\"']", "--", "*.py", ":(glob)**/tests/**/*.saw"],
@@ -367,8 +368,11 @@ def _reads(root):
         return [f"git grep failed: {done.stderr.strip()}"]
     out = []
     for line in done.stdout.splitlines():
-        rel, number, _text = line.split(":", 2)
-        if rel not in READERS:
+        rel, number, text = line.split(":", 2)
+        named = re.findall(r"[\"']([^\"' ]*\.md)[\"']", text)
+        ours = [name for name in named
+                if not re.match(r"(\.\./)*\.sawlang/", name)]
+        if ours and rel not in READERS:
             out.append(f"{rel}:{number} names a Markdown file: a test that "
                        "reads one goes into `make sos-docs`, and the program "
                        "into READERS of tools/gatecheck.py")
@@ -413,8 +417,13 @@ def check_tree(root, scratch):
                      "tools/reader.py": 'A = "docs/plan.md"\n',
                      "tools/x/tests/deep/reader.saw": 'let a = "spec.md"\n',
                      "tools/x/src/reader.saw": 'let a = "spec.md"\n',
+                     "tools/x/tests/pin.saw": 'let a = "../../.sawlang/A.md"\n',
+                     "tools/x/tests/two.saw":
+                     'let a = ["../../.sawlang/A.md", "spec.md"]\n',
+                     "tools/x/tests/up.saw": 'let a = "../../sawlang/A.md"\n',
                      "tools/talk.py": "# spec.md's first part\n"})
     found = [line.split(" ")[0] for line in _reads(scratch)]
-    if found != ["tools/reader.py:1", "tools/x/tests/deep/reader.saw:1"]:
+    if found != ["tools/reader.py:1", "tools/x/tests/deep/reader.saw:1",
+                 "tools/x/tests/two.saw:1", "tools/x/tests/up.saw:1"]:
         out.append(f"a program that names a document is not found: {found}")
     return out

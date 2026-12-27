@@ -1470,6 +1470,9 @@ What the run must show:
   address inside it.
 - `suite` -- table, optional. The case is a run of a suite of C tests. See
   `[case.suite]`.
+- `same-as-host` -- table, optional. A program the case's image runs is also
+  built and run on the host, and the two outputs must be the same. See
+  `[case.same-as-host]`.
 
 What the build must show:
 
@@ -1581,6 +1584,45 @@ An edit of one file. `old` must match the file once.
 - `cut` -- list of strings, optional. Tests whose output the runner cuts.
 - `errors` -- table from test to string, optional. Tests the runner must report
   an error of, and which.
+
+### `[case.same-as-host]`
+
+One ordinary program, an image's guest and the host's: the runner builds
+`package` with Blade for the host, runs it there in a scratch directory made
+for it, and holds what it printed to what the guest printed, line by line. The
+guest's lines are the ones of the transcript that begin with `prefix`; the
+first of them is the program's first, unless `after` says where it begins, and
+the host's `n` lines are matched from there in order and with no other such line
+before the first or between the first and the last (a line the guest says more,
+or one less, is red), and `then` is the next one after them. Lines that do not
+begin with `prefix`, and empty ones, are no matter, and no text is cut from a
+line. The host's program is built and run as a hosted test is: bounded in time
+and in memory, ended whole, and with an environment of its own and not the
+caller's. A program that does not build, that does not end by `status`, or that
+prints nothing is the case's failure, with its text, and never a comparison with
+nothing. The host's output is a part of the case's verdict, so a case that
+passed is booted again when it changes.
+
+- `package` -- path, required. The package to build and run: an ordinary
+  program with no word of this system in it, which the image also has.
+- `prefix` -- string, required. What the guest's line begins with where the
+  guest says what the program printed.
+- `then` -- string, required. What the guest's line after the program's last
+  one is, after `prefix`: how the guest says the program ended.
+- `after` -- string, optional. Default: the program is the first to say
+  anything. The guest's line, after `prefix`, that comes just before the
+  program's first: where an image that runs another program before this one, or
+  says something of its own, ends what it said. The first line of the guest that
+  is it is the one; the lines before it are no matter, and a line between it and
+  the program's first is red. A guest that never says it is red.
+- `args` -- array of strings, optional. Default: none. The arguments the host's
+  program is given, which the image's run gives the guest's.
+- `files` -- table from a path to a path, optional. Each file of the tree (the
+  value) is copied to the scratch directory at the path (the key), which is
+  relative to it. The image's archive holds the same files.
+- `dirs` -- array of strings, optional. Directories made in the scratch
+  directory, empty.
+- `status` -- count, optional. Default: 0. How the host's program must end.
 
 ### `[case.slab-block]`
 

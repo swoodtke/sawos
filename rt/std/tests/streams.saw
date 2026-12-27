@@ -1,0 +1,74 @@
+// `/dev/stdin`, `/dev/stdout` and `/dev/stderr` name a copy of descriptor 0, 1
+// and 2, however the path is spelled and wherever the working directory is; the
+// copy shares the description, so its offset is the original's. Any other name
+// is the server's to answer, and so is one when the descriptor is not open.
+
+import nscore.testfs.{TestFs}
+import sosstd.core.{Core}
+import sosstd.errors.{IoError}
+import sosstd.fake.{FakeKernel}
+import sosstd.harness.{bytes, check, code_of, core_for, filled}
+import sosstd.meta.{Access, OpenFlags}
+
+static EBADF: Int = 9
+
+func main() {
+    names()
+    spelled()
+    others()
+}
+
+func tree() -> TestFs {
+    var t = TestFs.new()
+    let _ = t.add_file("/in", "hello world")
+    let _ = t.add_file("/out", "xyz")
+    let _ = t.add_file("/err", "uvw")
+    let _ = t.add_dir("/dev")
+    let _ = t.add_dir("/d")
+    t
+}
+
+func open_read(core: &Core<FakeKernel>, path: String) -> Result<Int, IoError> {
+    core.open(&bytes(path)[..], OpenFlags.of(Access.ReadOnly), 0)
+}
+
+func names() {
+    let core = core_for(tree())
+    check(try! open_read(&core, "/in") == 0 && try! open_read(&core, "/out") == 1 && try! open_read(&core, "/err") == 2,
+          "descriptors 0, 1 and 2 are the files")
+    let held = core.descriptions()
+    let copy = try! open_read(&core, "/dev/stdin")
+    check(copy == 3, "/dev/stdin is a new descriptor")
+    check(core.descriptions() == held, "of the same description")
+    var two = filled(2, 0)
+    check(try! core.read(0, &var two[..]) == 2, "read of descriptor 0")
+    var rest = filled(20, 0)
+    check(try! core.read(copy, &var rest[..]) == 9, "the copy reads on from where it left off: the offset is shared")
+    let out = try! open_read(&core, "/dev/stdout")
+    let err = try! open_read(&core, "/dev/stderr")
+    check(out == 4 && err == 5, "/dev/stdout and /dev/stderr")
+    var three = filled(3, 0)
+    check(try! core.read(out, &var three[..]) == 3 && three[0] == 0x78, "/dev/stdout is a copy of descriptor 1")
+    check(try! core.read(err, &var three[..]) == 3 && three[0] == 0x75, "/dev/stderr of descriptor 2")
+    check(core.descriptions() == held, "all three share")
+}
+
+func spelled() {
+    let core = core_for(tree())
+    let _ = try! open_read(&core, "/in")
+    check(try! open_read(&core, "/dev//stdin") == 1, "a repeated slash")
+    check(try! open_read(&core, "/d/../dev/./stdin") == 2, "dots")
+    try! core.chdir(&bytes("/dev")[..])
+    check(try! open_read(&core, "stdin") == 3, "relative to /dev")
+    try! core.chdir(&bytes("/")[..])
+    check(try! open_read(&core, "dev/stdin") == 4, "relative to the root")
+}
+
+func others() {
+    let core = core_for(tree())
+    check(code_of(&open_read(&core, "/dev/stdin")) == EBADF, "descriptor 0 not open is EBADF")
+    let _ = try! open_read(&core, "/in")
+    check(code_of(&open_read(&core, "/dev/stdinx")) == 2, "a name that goes on is the server's")
+    check(code_of(&open_read(&core, "/dev/std")) == 2, "and one that stops short")
+    check(code_of(&open_read(&core, "/dev/tty")) == 2, "and /dev/tty")
+}

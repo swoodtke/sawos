@@ -9310,6 +9310,13 @@ def _verdict_parts(case, arch, qemu, files):
     if case.get("suite"):
         for name in ("list", "expected"):
             found[name] = verdicts.file_digest(case["suite"][name])
+    # What the host's program prints is read by the judge and is no file
+    # of the run's. One that fails is the judge's to tell, by the same text.
+    if case.get("same_as_host"):
+        try:
+            found["host_output"] = list(_host_output(case))
+        except ToolError as e:
+            found["host_failed"] = str(e)
     # `timeout-red` is how the row is made and is not in it; the judge reads
     # it from the list of the tree's.
     found["timeout_red"] = case["name"] in _tree_cases().timeouts
@@ -10583,6 +10590,150 @@ def _check_select_cases():
         raise ToolError("the cases a run selects: " + "; ".join(wrong))
 
 
+# =============================================================================
+# One program, the guest's and the host's (`same-as-host`)
+# =============================================================================
+
+# The Blade the run has built, for the programs it builds for the host, and the
+# time the host's program has to run.
+_HOST_BLADE = [None]
+HOST_RUN_TIMEOUT_S = 60
+# What each program printed on the host, by what makes it: the answer, or the
+# failure, so that a program is built and run once for the cases that ask.
+_HOST_RUNS = {}
+_HOST_LOCK = threading.Lock()
+
+
+def _host_key(spec, tree):
+    """What the host's run is made of: the tree it is built in, the package,
+    the arguments, the files and the directories."""
+    return json.dumps([tree, spec["package"], spec.get("args", []),
+                       sorted(spec.get("files", {}).items()),
+                       spec.get("dirs", [])])
+
+
+def _host_output(case):
+    """What the host's program prints on the case's arguments and files, as
+    `(status, lines)`: the package `same_as_host` names is built with the run's
+    Blade and run in a scratch directory that holds the files and directories
+    the case names, bounded as a hosted test is (`_run_ended`) and in an
+    environment made for it. A program that does not build, run or end by its
+    status, or that prints nothing, is a ToolError saying so."""
+    spec = case["same_as_host"]
+    tree = _case_tree(case)
+    key = _host_key(spec, tree)
+    with _HOST_LOCK:
+        if key not in _HOST_RUNS:
+            try:
+                _HOST_RUNS[key] = (True, _host_run(spec, tree))
+            except ToolError as e:
+                _HOST_RUNS[key] = (False, str(e))
+        ok, answer = _HOST_RUNS[key]
+    if not ok:
+        raise ToolError(answer)
+    return answer
+
+
+def _host_run(spec, tree):
+    package = _in_tree(spec["package"], tree)
+    blade = _HOST_BLADE[0]
+    if blade is None:
+        raise ToolError("the host's program is to be built, and this run has "
+                        "no Blade")
+    env = _environ()
+    env["SAWC"] = tc().sawc_env_value()
+    try:
+        _run([blade, "build"], cwd=package, env=env,
+             timeout=HOSTED_TEST_TIMEOUT_S, memory=HOSTED_TEST_MEMORY_BYTES)
+    except ToolError as e:
+        raise ToolError(f"the host's program {package} does not "
+                        f"build: {e}")
+    with open(os.path.join(package, "Saw.toml"), "rb") as f:
+        name = tomllib.load(f)["package"]["name"]
+    program = os.path.join(package, ".build", "host", name)
+    if not os.path.exists(program):
+        raise ToolError(f"Blade built {package} and left no {program}")
+    base = os.path.join(REPO_ROOT, ".build", "host-runs")
+    os.makedirs(base, exist_ok=True)
+    scratch = tempfile.mkdtemp(prefix=name + "-", dir=base)
+    try:
+        for rel in spec.get("dirs", []):
+            os.makedirs(os.path.join(scratch, rel), exist_ok=True)
+        for rel, source in spec.get("files", {}).items():
+            at = os.path.join(scratch, rel)
+            os.makedirs(os.path.dirname(at), exist_ok=True)
+            shutil.copyfile(_in_tree(source, tree), at)
+        try:
+            proc = _run_ended([program, *spec.get("args", [])],
+                              subprocess.DEVNULL, HOST_RUN_TIMEOUT_S,
+                              HOSTED_TEST_MEMORY_BYTES, cwd=scratch,
+                              env=dict(verdicts.EMULATOR_ENV))
+        except ToolError as e:
+            raise ToolError(f"the host's program {name}: {e}")
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    want = spec.get("status", 0)
+    if proc.returncode != want:
+        raise ToolError(f"the host's program {name} ended with status "
+                        f"{proc.returncode}, not {want}:\n"
+                        f"{(proc.stdout or '') + (proc.stderr or '')}")
+    lines = proc.stdout.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    if not lines:
+        raise ToolError(f"the host's program {name} printed nothing, which "
+                        "there is nothing to compare with")
+    return proc.returncode, lines
+
+
+def _same_as_host(case, hay):
+    """Why the guest's transcript `hay` is not the host's output, or None.
+    The guest's lines are the ones that begin with the case's `prefix`, cut
+    of it. The program's first is the first of them, or the one after the
+    first line that is `after` when the case names one (an image that says
+    other things before the program begins); the host's lines are matched
+    there in order, each as the guest printed it, so that a line the guest
+    says before the host's first is red, and none lies between the first and
+    the last that is not one of them; the next one after them is `then`."""
+    spec = case["same_as_host"]
+    try:
+        _status, host = _host_output(case)
+    except ToolError as e:
+        return str(e)
+    prefix = spec["prefix"]
+    guest = [line[len(prefix):] for line in hay.split("\n")
+             if line.startswith(prefix)]
+    first = 0
+    if "after" in spec:
+        place = next((i for i, line in enumerate(guest)
+                      if line == spec["after"]), None)
+        if place is None:
+            return (f"the guest never printed the line {spec['after']!r} "
+                    f"that the program's first follows (the guest's lines: "
+                    f"{guest!r})")
+        first = place + 1
+    for n, line in enumerate(host):
+        at = first + n
+        if at >= len(guest):
+            return (f"the guest's output ends at its line {n}, and the host's "
+                    f"line {n} is {line!r}")
+        if guest[at] != line:
+            # Every line that differs, to the eighth, so that a run says all
+            # there is to mend.
+            more = [f"line {k}: guest {guest[first + k]!r}, host {host[k]!r}"
+                    for k in range(n + 1, len(host))
+                    if first + k < len(guest) and guest[first + k] != host[k]]
+            tail = ("; also " + "; ".join(more[:8])) if more else ""
+            return (f"the guest's line {n} is {guest[at]!r}, and the host's "
+                    f"is {line!r}{tail}")
+    after = first + len(host)
+    if after >= len(guest) or guest[after] != spec["then"]:
+        got = guest[after] if after < len(guest) else None
+        return (f"the guest's line after the host's last is {got!r}, not "
+                f"{spec['then']!r}")
+    return None
+
+
 def _check(case, arch, status, out, timed_out):
     """Return (ok, reason). Validates console output and exit expectations.
 
@@ -10708,6 +10859,12 @@ def _check(case, arch, status, out, timed_out):
     for pattern in case.get("expect_regex", ()):
         if re.search(pattern, hay) is None:
             return False, (f"no match for {pattern!r} (got {out!r})")
+    # A case that runs a program on the host too (`same_as_host`) holds the
+    # transcript to what the host's program printed.
+    if case.get("same_as_host"):
+        why = _same_as_host(case, hay)
+        if why is not None:
+            return False, f"{why} (got {out!r})"
     # A `fault_pc_in` case holds its process's fault line to a call through
     # null: epc zero, and the line's `ra` (or `caller`, on a windowed
     # process) inside the calling function, whose range the process's ELF
@@ -18002,6 +18159,7 @@ def main():
             if packages:
                 print(f"{BOLD}building blade{RESET}")
             blade_bin = _build_blade(shared_build)
+            _HOST_BLADE[0] = blade_bin
             _lap("blade build")
         except ToolError as e:
             print(f"{CROSS} failed to build blade\n{e}", file=sys.stderr)
