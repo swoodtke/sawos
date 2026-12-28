@@ -15,6 +15,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/auxv.h>
+#include <sys/stat.h>
+#include <spawn.h>
 #include <unistd.h>
 #include "seam.h"
 
@@ -329,4 +331,69 @@ void startup_exit(void)
 
 		CHECK(exited(st, atoi(codes[i]) & 0xFF), "exit(%s): %s", codes[i], status_text(st));
 	}
+}
+
+/* A child tells the mask it has, in three octal digits on descriptor 1. */
+void child_umask(void)
+{
+	mode_t mask = umask(0);
+
+	give_byte(1, (char)('0' + ((mask >> 6) & 7)));
+	give_byte(1, (char)('0' + ((mask >> 3) & 7)));
+	give_byte(1, (char)('0' + (mask & 7)));
+}
+
+/* The mask a child has, which it tells in three digits. */
+static int child_mask(void)
+{
+	posix_spawn_file_actions_t fa;
+	char digits[3] = { 0 };
+	int p[2];
+	size_t n = 0;
+	pid_t pid;
+
+	make_pipe(p);
+	posix_spawn_file_actions_init(&fa);
+	posix_spawn_file_actions_adddup2(&fa, p[1], 1);
+	pid = start("child-umask", 0, 0, &fa, 0);
+	close(p[1]);
+	while (n < sizeof digits) {
+		ssize_t r = read(p[0], digits + n, sizeof digits - n);
+
+		if (r < 0 && errno == EINTR)
+			continue;
+		NEED(r > 0, "the child's mask was told in %d digits", (int)n);
+		n += (size_t)r;
+	}
+	close(p[0]);
+	posix_spawn_file_actions_destroy(&fa);
+	CHECK(exited(finish(pid), 0), "the child ends");
+	return (digits[0] - '0') * 64 + (digits[1] - '0') * 8 + (digits[2] - '0');
+}
+
+/* The first program of the image starts with the mask Linux's first process
+ * has, 022, and what it starts has its parent's: one that is changed among
+ * them is the child's. */
+void startup_umask(void)
+{
+	mode_t first = umask(0);
+
+	CHECK(first == 022, "the first program's mask is 0%o, not 022", (unsigned)first);
+	umask(022);
+	{
+		struct stat st;
+		int fd = open("/tmp/umask-made", O_CREAT | O_WRONLY, 0666);
+
+		CHECK(fd >= 0 && fstat(fd, &st) == 0 && (st.st_mode & 0777) == 0644,
+		      "a file made with 0666 under 022 is 0644, not 0%o", (unsigned)(st.st_mode & 0777));
+		close(fd);
+		unlink("/tmp/umask-made");
+	}
+	umask(0);
+	CHECK(child_mask() == 0, "a child of a mask of 0 has 0");
+	umask(077);
+	CHECK(child_mask() == 077, "a child has its parent's mask, 077, not 022");
+	umask(002);
+	CHECK(child_mask() == 002, "and the next its parent's 002");
+	umask((mode_t)first);
 }

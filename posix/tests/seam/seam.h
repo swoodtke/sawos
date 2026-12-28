@@ -98,6 +98,8 @@ void startup_random(void);
 void startup_constructors(void);
 void startup_tls(void);
 void startup_exit(void);
+void startup_umask(void);
+void child_umask(void);
 void spawn_group(void);
 void spawn_session(void);
 void spawn_signals(void);

@@ -117,6 +117,12 @@ What each file server holds:
   under it (`/tmp is empty at the start`), which would wait for the mount while
   the mount waited for the answer; a tmpfs mounted elsewhere than `/tmp` is not
   covered, and a first program under its mount would stand still.
+  A first program starts with the working directory `/`, a creation mask of
+  022 (`FIRST_UMASK` in `procd`: what Linux gives its first process, so a file
+  made with 0666 is 0644), no signal ignored or blocked, and its descriptors 0,
+  1 and 2 on the console or the terminal the image gives it. What it starts has
+  its mask, as it has its signals' state, since a spawn carries the parent's. A
+  Saw program takes the mask from its spawn record as a C program does.
   An image that leaves `proc` unbound, or a board with no RTC, times a file
   from the boot (1970 in a listing), as does an answer that is an error.
   A time a program sets itself (`utimensat`, `touch -d`) is kept as it is
