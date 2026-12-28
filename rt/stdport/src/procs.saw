@@ -1,0 +1,759 @@
+//! The seams of `std.process` over `procd`: a program starts, its children are
+//! looked at, signalled and reaped, and a pipe is made for them.
+//!
+//! The client of `procd` is `sosstdproc`'s `Procs`, which holds the one lock of
+//! the connection and the lists a `SIGCHLD` and a signal mark. This is its kernel
+//! side: the line (`PortLine`), the executable's image, and each descriptor a
+//! child is given as a lease taken before the connection's lock and kept until the
+//! spawn is over.
+//!
+//! # What the thread that polls does here
+//!
+//! It asks `procd` nothing and takes neither the line's lock nor the lock of a
+//! spawn: it takes the signal pipe's messages off (`virtuals.pump`) and marks the
+//! tasks that wait for a child or a signal. Everything that talks to `procd` is
+//! made by the thread that calls the seam.
+
+import nsproto.{FileKind, NsErr, Request}
+import procproto.{ARG_MAX, Errno, FD_ROOM, FLAG_SETPGROUP, FLAG_SETSID, FdKind, ProcBody, ProcOp, ProcRequest, Reply}
+import sos.{Memory, PipeAreas, PipeMsg, PipeHandles, PipeReply, PipeOutlet, SosStatus}
+import sosstd.core.{Core, Lease}
+import sosstd.kernel.{Conn, Failure, Opened, Target}
+import sosstd.meta.{Access, OpenFlags}
+import sosstdproc.{Images, ChildFd, ChildState, Carry, Guard, LineFailure, NoBetween, ProcError, ProcLine, Procs,
+                   SpawnError, SpawnSpec, PlanError}
+import sosstdport.claims.{resolve_by}
+import sosstdport.files.{core, failed}
+import sosstdport.kept.{kept_at}
+import sosstdport.kernel.{NO_CALL, NO_IMAGE, PortKernel}
+import sosstdport.text.{c_len}
+import sosstdport.words.{answer}
+import sosstdstart.{EnvError, EnvTable, ends_by, default_set}
+import sosstdstart.tags.{TAG_BAD_DESCRIPTOR, TAG_DENIED, TAG_EXHAUSTED, TAG_INVALID, TAG_IO_FAILED, TAG_NOT_DIRECTORY,
+                         TAG_NOT_FOUND, TAG_NOT_EXECUTABLE, TAG_OTHER, TAG_TOO_LARGE, TAG_UNSUPPORTED, TAG_WOULD_BLOCK, tag_of}
+import sosstdproc.lock.{Cell}
+
+/// What a launch that could not execute its program answers: its tag biased by
+/// this, and a directory that could not be entered by that.
+static EXEC_FAILED_BIAS: Int = 256
+static DIRECTORY_FAILED_BIAS: Int = 512
+
+/// `O_EXEC`, as the file servers read an open that is for an image.
+static W_EXEC: UInt32 = 0x20_0000
+
+/// The request record's flags, and the words of it.
+static FLAG_NO_INHERIT: Int = 1
+static FLAG_NEW_GROUP: Int = 2
+static FLAG_NEW_SESSION: Int = 4
+static FLAG_JOIN_GROUP: Int = 8
+
+static STREAM_INHERIT: Int = -1
+static STREAM_NULL: Int = -2
+static STREAM_LIKE_OUT: Int = -3
+
+/// The process's client of `procd` and what it keeps beside it, by address once
+/// the start has bound it: the images of executables made ready for a spawn, the
+/// pipe service's connection, and the signal pipe's server end.
+public struct PortProcs: NoCopy {
+    public procs: Procs,
+    /// The images made ready, by id; a slot is taken by the spawn that is given
+    /// its id, and free when empty.
+    public images: Cell<Images<Memory>>,
+    /// The connection of the pipe service, or -1.
+    public piped: Int,
+    /// The pipe the signals `procd` does not end the process by come on.
+    public outlet: PipeOutlet?,
+}
+
+extension PortProcs {
+    public static func new() unsafe -> PortProcs {
+        PortProcs(procs: Procs.new(0, Guard(at: 0, stack: 0, len: 0)),
+                  images: Cell.new(Images<Memory>.new()), piped: -1, outlet: None)
+    }
+}
+
+unsafe static var PORT_AT: UInt = 0
+
+/// Keep the process's `PortProcs`, which the start made.
+public func bind_procs(at: UInt) unsafe {
+    PORT_AT = at
+}
+
+public func port() unsafe -> UnsafePointer<PortProcs> {
+    PORT_AT as UnsafePointer<PortProcs>
+}
+
+// -----------------------------------------------------------------------------
+// The line
+// -----------------------------------------------------------------------------
+
+/// `procd`, as `Procs` calls it: one request on the process's own connection,
+/// with the bytes it lends and the handles it carries, and the whole of its
+/// answer waited for.
+public struct PortLine {}
+
+extension PortLine: ProcLine {
+    func call(&self, req: &ProcRequest, lent: &[UInt8], carry: &Carry) unsafe -> Result<Reply, LineFailure> {
+        let kept = kept_at()
+        if kept[0].proc == None {
+            return LineFailure.Absent
+        }
+        var body = ProcBody.empty()
+        let len = req.encode(&var body)
+        var handles = PipeHandles.none()
+        try put_carried(&var handles, &carry)
+        var areas = PipeAreas.none()
+        if lent.len() > 0 {
+            let at = ((&lent[0]) as UnsafeConstPointer<UInt8>) as UInt
+            let first = lent.len().min(AREA_BYTES)
+            areas.lend_read(0, at, first as UInt)
+            if lent.len() > first {
+                areas.lend_read(1, at + (first as UInt), (lent.len() - first) as UInt)
+            }
+        }
+        // Nothing went out when the post fails; once it has, the answer is
+        // waited for whatever wakes the thread meanwhile.
+        var claim = try kept[0].proc!.post_areas(&body.bytes, len, &var handles, &areas) catch {
+            if error == SosStatus.PeerClosed {
+                return LineFailure.Gone
+            }
+            return LineFailure.Broken
+        }
+        var msg = try resolve_by(&var claim, NO_DEADLINE) catch {
+            if error == SosStatus.PeerClosed {
+                return LineFailure.Gone
+            }
+            return LineFailure.Broken
+        }
+        let reply = ProcBody(bytes: msg.bytes)
+        return try Reply.decode(req.op(), &reply, msg.len) catch { return LineFailure.Broken }
+    }
+}
+
+/// The deadline of a wait that has none.
+static NO_DEADLINE: UInt64 = UInt64.max
+
+/// The most one area lends: a spawn's piece is two of them.
+static AREA_BYTES: Int = 4096
+
+/// Put what `carry` names into `handles`.
+func put_carried(handles: &var PipeHandles, carry: &Carry) unsafe -> Result<Void, LineFailure> {
+    match carry {
+        case Nothing -> return,
+        case Image(id) -> {
+            let at = port()
+            let taken = borrow var images = at[0].images.lock() { images.take(id) }
+            guard let memory = move taken else {
+                return LineFailure.Broken
+            }
+            handles.put(0, move memory)
+            return
+        },
+        case Fds(ids, count) -> {
+            var i = 0
+            while i < count {
+                let sibling = try core()[0].kernel.sibling(ids[i]) catch { return LineFailure.Broken }
+                handles.put(i, move sibling)
+                i = i + 1
+            }
+            return
+        },
+    }
+}
+
+// -----------------------------------------------------------------------------
+// What a child is started from
+// -----------------------------------------------------------------------------
+
+/// A descriptor a child is to have, held: the lease keeps its connection open
+/// whatever becomes of the descriptor in this process meanwhile.
+struct Held {
+    number: Int,
+    lease: Lease,
+}
+
+/// The failure of a launch, as the seam answers it.
+struct Launch {
+    answer: Int,
+}
+
+/// The bytes of a C string.
+func bytes_of(at: UInt) unsafe -> Vector<UInt8> {
+    var out = Vector<UInt8>()
+    let p = at as UnsafePointer<UInt8>
+    var i = 0
+    let n = c_len(at)
+    while i < n {
+        try! out.push(p[i])
+        i = i + 1
+    }
+    move out
+}
+
+/// The strings of a NULL-terminated vector of C strings, as the bytes they are.
+func strings_of(at: UInt) unsafe -> Vector<Vector<UInt8>> {
+    var out = Vector<Vector<UInt8>>()
+    if at == 0 {
+        return move out
+    }
+    let words = at as UnsafePointer<UInt>
+    var i = 0
+    while words[i] != 0 {
+        try! out.push(bytes_of(words[i]))
+        i = i + 1
+    }
+    move out
+}
+
+/// The tag a failure of `procd` stands for.
+public func proc_tag(error: &ProcError) -> Int {
+    match error {
+        case Refused(errno) -> {
+            let code = errno as UInt8 as Int
+            if code == 10 || code == 3 {
+                return TAG_NOT_FOUND
+            }
+            if code == 22 {
+                return TAG_INVALID
+            }
+            if code == 11 || code == 12 {
+                return TAG_EXHAUSTED
+            }
+            if code == 8 {
+                return TAG_NOT_EXECUTABLE
+            }
+            if code == 7 {
+                return TAG_TOO_LARGE
+            }
+            if code == 1 || code == 13 {
+                return TAG_DENIED
+            }
+            return TAG_OTHER
+        },
+        case Absent -> return TAG_UNSUPPORTED,
+        case Gone -> return TAG_IO_FAILED,
+        case Broken -> return TAG_IO_FAILED,
+    }
+}
+
+/// Whether the answer of `procd` to a `SpawnGo` is the program's own failure:
+/// not a want of room, but a program that cannot be run.
+func is_exec_failure(error: &ProcError) -> Bool {
+    match error {
+        case Refused(errno) -> {
+            let code = errno as UInt8 as Int
+            return not (code == 11 || code == 12 || code == 9)
+        },
+        case _ -> return false,
+    }
+}
+
+/// `path` made absolute against `dir`, canonical.
+func absolute(dir: &Vector<UInt8>, path: &[UInt8]) unsafe -> Result<Vector<UInt8>, Int> {
+    if path.len() > 0 && path[0] == 0x2F {
+        return try core()[0].canonical(&path) catch { return tag_of(error.code()) }
+    }
+    var joined = Vector<UInt8>()
+    var i = 0
+    while i < dir.len() {
+        try joined.push(dir[i]) catch { return TAG_EXHAUSTED }
+        i = i + 1
+    }
+    try joined.push(0x2F) catch { return TAG_EXHAUSTED }
+    i = 0
+    while i < path.len() {
+        try joined.push(path[i]) catch { return TAG_EXHAUSTED }
+        i = i + 1
+    }
+    return try core()[0].canonical(&joined[..]) catch { return tag_of(error.code()) }
+}
+
+/// The executable at the absolute path `path`: the image its file server keeps,
+/// made ready as a slot of the images (its id), or the negated tag of what
+/// stopped it.
+func image_at(path: &[UInt8]) unsafe -> Int {
+    let c = core()
+    let opened = try c[0].kernel.open(Target.Namespace, &Request.open(W_EXEC, 0), &path) catch {
+        return answer(TAG_IO_FAILED, 0)
+    }
+    match opened {
+        case Refused(frame) -> {
+            return answer(tag_of(frame.bytes[0] as Int), 0)
+        },
+        case Made(frame, conn) -> {
+            let image = c[0].kernel.image_of(conn)
+            c[0].kernel.release(conn)
+            // The server's own status, whatever it was: want of memory is that,
+            // and not a file that is no program.
+            let memory = try move image catch {
+                if error == NO_IMAGE {
+                    return answer(TAG_NOT_EXECUTABLE, 0)
+                }
+                if error == NO_CALL {
+                    return answer(TAG_IO_FAILED, 0)
+                }
+                // The file server looks at the execute bits, and says of a
+                // directory or a device what it is; a host says of each that it
+                // may not be executed.
+                if error == NsErr.EISDIR as UInt8 as Int || error == NsErr.EINVAL as UInt8 as Int {
+                    return answer(TAG_DENIED, 0)
+                }
+                return answer(tag_of(error), 0)
+            }
+            return keep_image(move memory)
+        },
+    }
+}
+
+/// Keep `memory` among the images and answer its id, which is no other's for
+/// as long as the process lives, or the negated tag.
+func keep_image(memory: Memory) unsafe -> Int {
+    let at = port()
+    borrow var images = at[0].images.lock() {
+        let id = try images.keep(move memory) catch { return answer(TAG_EXHAUSTED, 0) }
+        return id
+    }
+}
+
+/// Give back the entry of `id`, whose image a spawn that went out has taken.
+func drop_image(id: Int) unsafe {
+    let at = port()
+    borrow var images = at[0].images.lock() { images.drop(id) }
+}
+
+/// The program to run, found as `execvp` finds it: a name with a `/`, or none,
+/// as it is; otherwise each entry of `path` in turn. A file that is not there
+/// moves the search on; one that cannot be executed does, and is reported only
+/// if no later entry runs; any other failure stops it. The id of the image, or
+/// the negated tag.
+func find_image(dir: &Vector<UInt8>, program: &[UInt8], path: &[UInt8]) unsafe -> Int {
+    var slash = program.len() == 0
+    var i = 0
+    while i < program.len() {
+        if program[i] == 0x2F {
+            slash = true
+        }
+        i = i + 1
+    }
+    if slash {
+        let whole = try absolute(&dir, &program) catch { return answer(error, 0) }
+        return image_at(&whole[..])
+    }
+    var denied = false
+    var last = TAG_NOT_FOUND
+    var at = 0
+    while at <= path.len() {
+        var end = at
+        while end < path.len() && path[end] != 0x3A {
+            end = end + 1
+        }
+        var name = Vector<UInt8>()
+        if end > at {
+            var k = at
+            while k < end {
+                try! name.push(path[k])
+                k = k + 1
+            }
+            try! name.push(0x2F)
+        }
+        append_bytes(&var name, &program)
+        let whole = absolute(&dir, &name[..])
+        match whole {
+            case Err(tag) -> last = tag,
+            case Ok(found) -> {
+                let id = image_at(&found[..])
+                if id >= 0 {
+                    return id
+                }
+                let tag = 0 - id
+                if tag == TAG_DENIED {
+                    denied = true
+                    last = tag
+                } else if tag == TAG_NOT_FOUND || tag == TAG_NOT_DIRECTORY {
+                    last = tag
+                } else {
+                    return id
+                }
+            },
+        }
+        at = end + 1
+    }
+    if denied {
+        return answer(TAG_DENIED, 0)
+    }
+    return answer(last, 0)
+}
+
+func append_bytes(to: &var Vector<UInt8>, from: &[UInt8]) {
+    var i = 0
+    while i < from.len() {
+        try! to.push(from[i])
+        i = i + 1
+    }
+}
+
+/// `PATH`, and the search path a child that sets none has.
+static PATH_NAME: [UInt8; 4] = [0x50, 0x41, 0x54, 0x48]
+static DEFAULT_PATH: [UInt8; 28] = [0x2F, 0x75, 0x73, 0x72, 0x2F, 0x6C, 0x6F, 0x63, 0x61, 0x6C, 0x2F, 0x62, 0x69,
+                                    0x6E, 0x3A, 0x2F, 0x62, 0x69, 0x6E, 0x3A, 0x2F, 0x75, 0x73, 0x72, 0x2F, 0x62,
+                                    0x69, 0x6E]
+
+/// The value of `PATH` in `env`, or the default.
+func search_path(env: &EnvTable) -> Vector<UInt8> {
+    match env.get(&PATH_NAME[..]) {
+        case Ok(value) -> return move value,
+        case Err(_) -> {},
+    }
+    var out = Vector<UInt8>()
+    append_bytes(&var out, &DEFAULT_PATH[..])
+    move out
+}
+
+/// A descriptor this process names for the child: held, with the kind and
+/// status flags its description has now.
+func hold_one(number: Int, fd: Int, held: &var Vector<Held>) unsafe -> Result<Void, Int> {
+    let lease = try core()[0].lease(fd) catch { return TAG_BAD_DESCRIPTOR }
+    try held.push(Held(number: number, lease: lease)) catch {
+        core()[0].end_lease(&lease)
+        return TAG_EXHAUSTED
+    }
+    return
+}
+
+/// The null device.
+static NULL_DEVICE: [UInt8; 9] = [0x2F, 0x64, 0x65, 0x76, 0x2F, 0x6E, 0x75, 0x6C, 0x6C]
+
+/// The null device, opened to be read or written, held, and the descriptor it
+/// was opened as closed again: the lease keeps the connection.
+func hold_null(number: Int, held: &var Vector<Held>) unsafe -> Result<Void, Int> {
+    let flags = OpenFlags.of(if number == 0 { Access.ReadOnly } else { Access.WriteOnly })
+    let fd = try core()[0].open(&NULL_DEVICE[..], flags, 0) catch { return tag_of(error.code()) }
+    let one = hold_one(number, fd, &var held)
+    let _ = core()[0].close(fd)
+    return try one
+}
+
+/// Take stream `number` as `word` says: a descriptor of this process, this
+/// process's own `from` when inherited (and none if that is closed), or the
+/// null device.
+func hold_stream(number: Int, word: Int, from: Int, held: &var Vector<Held>) unsafe -> Result<Void, Int> {
+    if word == STREAM_INHERIT {
+        if core()[0].kind(from).is_ok() {
+            return hold_one(number, from, &var held)
+        }
+        return
+    }
+    if word == STREAM_NULL {
+        return hold_null(number, &var held)
+    }
+    if word < 0 {
+        return TAG_INVALID
+    }
+    return hold_one(number, word, &var held)
+}
+
+/// Give every lease back.
+func release_all(held: &Vector<Held>) unsafe {
+    var i = 0
+    while i < held.len() {
+        core()[0].end_lease(&held[i].lease)
+        i = i + 1
+    }
+}
+
+/// A launch, from the eleven words of `request`.
+@export("__saw_rt_proc_start")
+func rt_proc_start(request: UnsafePointer<Int>) unsafe -> Int {
+    let words = request
+    let flags = words[9]
+    let known = FLAG_NO_INHERIT | FLAG_NEW_GROUP | FLAG_NEW_SESSION | FLAG_JOIN_GROUP
+    if (flags & ~known) != 0 {
+        return answer(TAG_INVALID, 0)
+    }
+    let leads = (flags & (FLAG_NEW_GROUP | FLAG_NEW_SESSION)) != 0
+    let joins = (flags & FLAG_JOIN_GROUP) != 0
+    if joins && (leads || words[10] < 1) {
+        return answer(TAG_INVALID, 0)
+    }
+    var held = Vector<Held>()
+    let launched = launch(words, flags, &var held)
+    release_all(&held)
+    launched
+}
+
+/// The body of `rt_proc_start`, with every lease in `held` for it to give back:
+/// the child's pid, or the negated tag.
+func launch(words: UnsafePointer<Int>, flags: Int, held: &var Vector<Held>) unsafe -> Int {
+    // The streams and the passed descriptors, held before anything is opened.
+    let count = words[8]
+    let pairs = (words[7] as UInt) as UnsafePointer<Int>
+    if count < 0 || (count > 0 && words[7] == 0) {
+        return answer(TAG_INVALID, 0)
+    }
+    var numbers = Vector<Int>()
+    var at = 0
+    while at < count {
+        let number = pairs[2 * at + 1]
+        if number < 3 {
+            return answer(TAG_INVALID, 0)
+        }
+        if number >= FD_ROOM {
+            return answer(TAG_BAD_DESCRIPTOR, 0)
+        }
+        if numbers.contains(&number) {
+            return answer(TAG_INVALID, 0)
+        }
+        try numbers.push(number) catch { return answer(TAG_EXHAUSTED, 0) }
+        at = at + 1
+    }
+    try hold_stream(0, words[4], 0, &var held) catch { return answer(error, 0) }
+    try hold_stream(1, words[5], 1, &var held) catch { return answer(error, 0) }
+    if words[6] == STREAM_LIKE_OUT {
+        // Wherever standard output goes; and when it is inherited and closed
+        // here, standard error is left as it is, inherited.
+        var like = words[5]
+        var from = 1
+        if like == STREAM_INHERIT && not core()[0].kind(1).is_ok() {
+            from = 2
+        }
+        try hold_stream(2, like, from, &var held) catch { return answer(error, 0) }
+    } else {
+        try hold_stream(2, words[6], 2, &var held) catch { return answer(error, 0) }
+    }
+    at = 0
+    while at < count {
+        try hold_one(pairs[2 * at + 1], pairs[2 * at], &var held) catch { return answer(error, 0) }
+        at = at + 1
+    }
+    // The directory, the environment and the program.
+    let c = core()
+    var dir = c[0].getcwd()
+    if words[3] != 0 {
+        let asked = bytes_of(words[3] as UInt)
+        let place = try absolute(&dir, &asked[..]) catch {
+            return answer(DIRECTORY_FAILED_BIAS + error, 0)
+        }
+        let meta = try c[0].stat(&place[..], true) catch {
+            return answer(DIRECTORY_FAILED_BIAS + tag_of(error.code()), 0)
+        }
+        if meta.kind != FileKind.Directory {
+            return answer(DIRECTORY_FAILED_BIAS + TAG_NOT_DIRECTORY, 0)
+        }
+        dir = move place
+    }
+    var env = try child_env(words[2] as UInt, (flags & FLAG_NO_INHERIT) != 0) catch { return answer(error, 0) }
+    let path = search_path(&env)
+    let program = bytes_of(words[0] as UInt)
+    let image = find_image(&dir, &program[..], &path[..])
+    if image < 0 {
+        return answer(EXEC_FAILED_BIAS + (0 - image), 0)
+    }
+    var fds = Vector<ChildFd>()
+    var i = 0
+    while i < held.len() {
+        guard let kind = FdKind.from(raw: held[i].lease.kind as UInt8) else {
+            drop_image(image)
+            return answer(TAG_BAD_DESCRIPTOR, 0)
+        }
+        try fds.push(ChildFd(number: held[i].number, kind: kind, flags: held[i].lease.flags,
+                             source: held[i].lease.conn.id)) catch {
+            drop_image(image)
+            return answer(TAG_EXHAUSTED, 0)
+        }
+        i = i + 1
+    }
+    var envs = Vector<Vector<UInt8>>()
+    i = 0
+    while i < env.len() {
+        let entry = try env.entry(i) catch {
+            drop_image(image)
+            return answer(TAG_EXHAUSTED, 0)
+        }
+        try envs.push(move entry) catch {
+            drop_image(image)
+            return answer(TAG_EXHAUSTED, 0)
+        }
+        i = i + 1
+    }
+    var pgroup = 0
+    var spawn_flags: UInt32 = 0
+    if (flags & FLAG_NEW_SESSION) != 0 {
+        spawn_flags = FLAG_SETSID
+    } else if (flags & FLAG_NEW_GROUP) != 0 {
+        spawn_flags = FLAG_SETPGROUP
+    } else if (flags & FLAG_JOIN_GROUP) != 0 {
+        spawn_flags = FLAG_SETPGROUP
+        pgroup = words[10]
+    }
+    let spec = SpawnSpec(image: image, args: strings_of(words[1] as UInt), env: move envs,
+                         cwd: move dir, fds: move fds,
+                         flags: spawn_flags, pgroup: pgroup, umask: core()[0].umask())
+    let line = PortLine()
+    let made = port()[0].procs.spawn(&line, &spec)
+    drop_image(image)
+    match made {
+        case Ok(pid) -> return pid,
+        case Err(why) -> {
+            match why {
+                case Plan(p) -> {
+                    if p == PlanError.TooBig {
+                        return answer(EXEC_FAILED_BIAS + TAG_TOO_LARGE, 0)
+                    }
+                    if p == PlanError.Fds {
+                        return answer(TAG_BAD_DESCRIPTOR, 0)
+                    }
+                    return answer(TAG_EXHAUSTED, 0)
+                },
+                case Failed(e) -> {
+                    if is_exec_failure(&e) {
+                        return answer(EXEC_FAILED_BIAS + proc_tag(&e), 0)
+                    }
+                    return answer(proc_tag(&e), 0)
+                },
+            }
+        },
+    }
+}
+
+/// The environment a child gets: this process's (unless `bare`), and the
+/// changes `changes` lists.
+func child_env(changes: UInt, bare: Bool) unsafe -> Result<EnvTable, Int> {
+    let kept = kept_at()
+    var table = EnvTable.empty()
+    if not bare {
+        let copied = borrow var mine = kept[0].env.lock() { mine.duplicate() }
+        table = try move copied catch { return TAG_EXHAUSTED }
+    }
+    if changes != 0 {
+        let words = changes as UnsafePointer<UInt>
+        var i = 0
+        while words[i] != 0 {
+            let text = bytes_of(words[i])
+            try table.change(&text[..]) catch {
+                if error == EnvError.NoMemory {
+                    return TAG_EXHAUSTED
+                }
+                return TAG_INVALID
+            }
+            i = i + 1
+        }
+    }
+    return move table
+}
+
+// -----------------------------------------------------------------------------
+// The children
+// -----------------------------------------------------------------------------
+
+/// How a child ended, as `__saw_rt_proc_exit_status` answers: the exit code, or
+/// 256 and the signal.
+func status_answer(state: &ChildState) unsafe -> Int {
+    match state {
+        case Running -> return answer(TAG_WOULD_BLOCK, 0),
+        case Ended(word) -> {
+            let signal = (word & 0x7F) as Int
+            if signal != 0 {
+                return 256 + signal
+            }
+            return ((word >> 8) & 0xFF) as Int
+        },
+    }
+}
+
+@export("__saw_rt_proc_exit_status")
+func rt_proc_exit_status(pid: Int) unsafe -> Int {
+    let line = PortLine()
+    match port()[0].procs.status(&line, pid) {
+        case Ok(state) -> return status_answer(&state),
+        case Err(e) -> return answer(proc_tag(&e), 0),
+    }
+}
+
+@export("__saw_rt_proc_reap")
+func rt_proc_reap(pid: Int) unsafe -> Int {
+    let line = PortLine()
+    match port()[0].procs.reap(&line, pid) {
+        case Ok(state) -> {
+            match state {
+                case Running -> return answer(TAG_WOULD_BLOCK, 0),
+                case Ended(_) -> return 0,
+            }
+        },
+        case Err(e) -> return answer(proc_tag(&e), 0),
+    }
+}
+
+/// The numbers of the signals the portable tags 1 to 29 name, as Linux has them
+/// (`runtime/ABI.md`, "The signal seams"): the seven a program watches, `SIGKILL`
+/// and `SIGBUS`, and the other nineteen POSIX names, in the order of their names.
+static NUMBERS: [Int; 29] = [15, 2, 1, 3, 10, 12, 28, 9, 7,
+                             6, 14, 17, 18, 8, 4, 13, 29, 27, 11,
+                             19, 31, 5, 20, 21, 22, 23, 26, 24, 25]
+
+/// The number of the signal the portable tag `tag` names, or -1.
+func number_of(tag: Int) -> Int {
+    if tag < 1 || tag > 29 {
+        return -1
+    }
+    NUMBERS[tag - 1]
+}
+
+/// The signals' numbers as Linux has them; the tags are those of
+/// `runtime/ABI.md`.
+@export("__saw_rt_signal_number")
+func rt_signal_number(tag: Int) -> Int {
+    number_of(tag)
+}
+
+@export("__saw_rt_proc_signal")
+func rt_proc_signal(pid: Int, group: Int, signal: Int) unsafe -> Int {
+    let number = number_of(signal)
+    if number < 0 || pid < 1 || (group != 0 && group != 1) {
+        return answer(TAG_INVALID, 0)
+    }
+    let line = PortLine()
+    let sent = if group == 1 {
+        port()[0].procs.signal_group(&line, pid, number)
+    } else {
+        ended_is_sent(port()[0].procs.signal(&line, pid, false, number))
+    }
+    match sent {
+        case Ok(_) -> return 0,
+        case Err(e) -> return answer(proc_tag(&e), 0),
+    }
+}
+
+/// A child that has ended is signalled to no effect, and that is `0`.
+func ended_is_sent(sent: Result<Void, ProcError>) -> Result<Void, ProcError> {
+    match sent {
+        case Ok(_) -> return,
+        case Err(e) -> {
+            if e == ProcError.Refused(Errno.ESRCH) {
+                return
+            }
+            return e
+        },
+    }
+}
+
+@export("__saw_rt_proc_group_running")
+func rt_proc_group_running(group: Int) unsafe -> Int {
+    if group < 1 {
+        return answer(TAG_INVALID, 0)
+    }
+    let line = PortLine()
+    // The child that has the group's number runs wherever it has moved to.
+    match port()[0].procs.status(&line, group) {
+        case Ok(state) -> {
+            match state {
+                case Running -> return 1,
+                case Ended(_) -> {},
+            }
+        },
+        case Err(e) -> return answer(proc_tag(&e), 0),
+    }
+    match port()[0].procs.group_runs(&line, group) {
+        case Ok(runs) -> return if runs { 1 } else { 0 },
+        case Err(e) -> return answer(proc_tag(&e), 0),
+    }
+}

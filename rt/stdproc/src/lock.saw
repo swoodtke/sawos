@@ -1,0 +1,39 @@
+//! A value behind the runtime's one-word lock.
+//!
+//! The tables of this package are reached from the seams of the executor itself
+//! (a task's registration, the thread that polls), where std's `Mutex` could
+//! park the task or call the executor's own wake from its release. The runtime's
+//! lock does neither: it waits in the kernel for a plain park.
+//!
+//! The windows of the children's list and the signals' table are short: they
+//! mark tasks and touch memory, and call nothing that waits. The one window that
+//! waits is the line's, which holds a request to `procd` (a spawn's, a whole
+//! sequence of them): it waits for the answer, which is allowed because no thread
+//! that polls ever takes the line's lock. That thread takes the signal off the
+//! pipe and marks the lists, whose locks no request is made under.
+
+extern "C" {
+    func __saw_rt_lock_acquire(state: UnsafePointer<Int>)
+    func __saw_rt_lock_release(state: UnsafePointer<Int>)
+}
+
+public struct Cell<T>: NoCopy {
+    private word: UnsafeMutableInterior<Int>,
+    private value: UnsafeMutableInterior<T>,
+}
+
+extension Cell<T>: UnsafeSync {}
+
+extension Cell<T> {
+    public static func new(value: T) unsafe -> Cell<T> {
+        Cell(word: UnsafeMutableInterior(0), value: UnsafeMutableInterior(move value))
+    }
+
+    /// Takes the lock and lends the value for the window, which gives it back
+    /// on every way out.
+    public func lock(&self) unsafe sync borrows(sync) -> &var T {
+        __saw_rt_lock_acquire(self.word.ptr())
+        lend self.value.ptr()[0]
+        __saw_rt_lock_release(self.word.ptr())
+    }
+}

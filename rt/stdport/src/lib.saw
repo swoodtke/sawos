@@ -35,8 +35,8 @@
 import sosstdport.words.{answer, answer_out}
 import bootplan.{CONSOLE_TAG}
 import nsproto.{FileKind, MAX_INLINE_DATA, Request}
-import procproto.{ProcBody, ProcRequest, RECORD_HEADER_BYTES, RecordView, TAG_NAMESPACE, TAG_POOL, TAG_PROC,
-                  TAG_RECORD, fd_tag, read_record}
+import procproto.{ProcBody, ProcRequest, RECORD_HEADER_BYTES, RecordView, TAG_NAMESPACE, TAG_PIPED, TAG_POOL, TAG_PROC,
+                  TAG_RECORD, TAG_SIGNALS, fd_tag, read_record}
 import sos.{System, Process, Pool, Clock, Memory, Mapping, MapAccess, PipeInlet, PipeReply, SosStatus, BootSet,
             BootHandleKind, HandleInfo, HandleKind, SystemRight, ProcessRight, ThreadRight,
             BOOT_SET_STORAGE_WORDS, adopt_shared_pool, sos_handle_info, sos_park}
@@ -53,6 +53,11 @@ import sosstdport.claims.{resolve_by}
 import sosstdport.reactor.{bind_core, reactor_wait}
 import sosstdport.gates as _
 import sosstdport.unsupported as _
+import sosstdport.pipes as _
+import sosstdport.signals as _
+import sosstdport.procs.{PortProcs, bind_procs, port}
+import sosstdport.virtuals.{Virtuals, bind_virtuals, first_look}
+import sosstdproc.{Guard}
 import sosstdport.threads as _
 import sosstdport.offload as _
 import sosstdport.status as _
@@ -127,9 +132,19 @@ func _start(boot: UInt) unsafe -> Never {
     bind_reactor(((&reactor) as UnsafeConstPointer<Reactor>) as UInt)
     let offloads = Offloads.new()
     bind_offloads(((&offloads) as UnsafeConstPointer<Offloads>) as UInt)
+    var procs = PortProcs.new()
+    bind_procs(((&var procs) as UnsafePointer<PortProcs>) as UInt)
+    var virtuals = Virtuals.new()
+    bind_virtuals(((&var virtuals) as UnsafePointer<Virtuals>) as UInt)
     bind_core(CORE_AT)
     var layout = Layout(argc: 0, argv: 0, envp: 0, sp: 0)
-    let child = begin(boot, (&var block) as UnsafePointer<ThreadBlock>, &var kept, &core, &var layout)
+    let child = begin(boot, (&var block) as UnsafePointer<ThreadBlock>, &var kept, &core, &var layout, &var procs)
+    if child && procs.outlet != None {
+        // The process can end itself now: a signal that came before `procd` had
+        // its set is looked for once, from the start's own frame, which is the
+        // shallowest place that has the process's handles.
+        first_look(&procs.outlet!, kept.ignored)
+    }
     if child {
         sosstd_enter(layout.sp, layout.argc as UInt, layout.argv)
     }
@@ -141,7 +156,7 @@ func _start(boot: UInt) unsafe -> Never {
 /// then `layout` says where the program's arguments are and the stack is the
 /// start's own, and otherwise the program runs on the kernel's.
 func begin(boot: UInt, block: UnsafePointer<ThreadBlock>, kept: &var Kept, core: &Core<PortKernel>,
-           layout: &var Layout) unsafe -> Bool {
+           layout: &var Layout, procs: &var PortProcs) unsafe -> Bool {
     let kind = kind_of(boot)
     if kind != (HandleKind.System as UInt) {
         panic("sosstd: the boot word is not a System")
@@ -187,7 +202,7 @@ func begin(boot: UInt, block: UnsafePointer<ThreadBlock>, kept: &var Kept, core:
         let base = try record_map.base() catch { panic("sosstd: the record has no base") }
         let len = try record_map.len() catch { panic("sosstd: the record has no length") }
         borrow let bytes = (base as UnsafePointer<UInt8>)[0..(len as Int)] {
-            stage(&bytes, &process, set, &var kept, &core, &var layout)
+            stage(&bytes, &process, set, &var kept, &core, &var layout, &var procs)
         }
         try record_map.unmap() catch {
             panic("sosstd: the spawn record cannot be unmapped: {}", error)
@@ -206,7 +221,7 @@ func begin(boot: UInt, block: UnsafePointer<ThreadBlock>, kept: &var Kept, core:
 /// The part of a child's start that reads the record: the stack and the
 /// arguments on it, the descriptors, the environment, and `Default`.
 func stage(bytes: &[UInt8], process: &Process, set: UnsafePointer<BootSet>, kept: &var Kept,
-           core: &Core<PortKernel>, layout: &var Layout) unsafe {
+           core: &Core<PortKernel>, layout: &var Layout, procs: &var PortProcs) unsafe {
     let record = try read_record(&bytes) catch {
         panic("sosstd: the spawn record is not one")
     }
@@ -253,9 +268,26 @@ func stage(bytes: &[UInt8], process: &Process, set: UnsafePointer<BootSet>, kept
         }
         kept.proc = move inlet
     }
+    if var one = set[0].take(TAG_PIPED) {
+        guard let inlet = one.take_inlet() else {
+            panic("sosstd: the pipe server's connection is not an inlet")
+        }
+        let conn = try core.kernel.adopt(move inlet) catch {
+            panic("sosstd: the pipe server's connection cannot be kept")
+        }
+        procs.piped = conn.id
+    }
+    if var one = set[0].take(TAG_SIGNALS) {
+        guard let outlet = one.take_outlet() else {
+            panic("sosstd: the signal pipe is not an outlet")
+        }
+        procs.outlet = move outlet
+    }
     kept.pool = move pool
     let guard_at = top - stack_len - ROOM_BYTES - PAGE_BYTES
     default_signals(&var kept, record.header.ignored, guard_at, top - stack_len, stack_len)
+    procs.procs.begin(record.header.ignored, Guard(at: guard_at as UInt64, stack: (top - stack_len) as UInt64,
+                                                       len: stack_len as UInt64))
     install_hooks()
 }
 

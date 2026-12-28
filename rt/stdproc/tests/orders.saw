@@ -1,0 +1,149 @@
+// Two threads and one connection: a request made in the middle of a spawn waits
+// for it, and a child that ends at any step of a spawn changes nothing of it.
+
+import procproto.{ProcOp}
+import sosstdproc.fake.{RigLine}
+import sosstdproc.harness.{check}
+import sosstdproc.procs.{Between, ChildState, Guard, NoBetween, Procs}
+import sosstdproc.{text, ChildFd, SpawnSpec}
+import std.channel.{Channel}
+import std.thread.{Thread}
+
+extern "C" {
+    func __saw_rt_thread_yield() safe
+}
+
+static BEGIN: Int = ProcOp.SpawnBegin as Int
+static SPAWN_GO: Int = ProcOp.SpawnGo as Int
+static WAIT: Int = ProcOp.Wait as Int
+
+func spec() -> SpawnSpec {
+    var args = Vector<Vector<UInt8>>()
+    try! args.push(text("prog"))
+    SpawnSpec(image: 1, args: move args, env: Vector<Vector<UInt8>>(), cwd: text("/"), fds: Vector<ChildFd>(),
+              flags: 0, pgroup: 0, umask: 18)
+}
+
+/// What the held spawn and the test say to each other: the spawn is at the
+/// step, and the test lets it go on. A hook is `sync`, so it waits on words.
+static HIT: Atomic<Int> = Atomic(0)
+static GO: Atomic<Int> = Atomic(0)
+
+/// Holds the spawn at `at` until the test lets it go on.
+struct Pause {
+    at: Int,
+}
+
+extension Pause: Between {
+    func before(&var self, step: Int) unsafe sync {
+        if step == self.at {
+            HIT.store(1)
+            while GO.load() == 0 {
+                __saw_rt_thread_yield()
+            }
+        }
+    }
+}
+
+func main() unsafe {
+    a_wait_in_the_middle_of_a_spawn_waits()
+    a_child_ends_at_each_step()
+}
+
+func spawner(line: Arc<RigLine>, procs: Arc<Procs>, at: Int) -> Int {
+    var pause = Pause(at: at)
+    borrow let l = line.value() {
+        borrow let p = procs.value() {
+            match p.spawn_via(&l, &spec(), &var pause) {
+                case Ok(pid) -> return pid,
+                case Err(_) -> return -1,
+            }
+        }
+    }
+}
+
+func asker(line: Arc<RigLine>, procs: Arc<Procs>, started: Channel<Int>) -> Int {
+    try! started.send(1)
+    borrow let l = line.value() {
+        borrow let p = procs.value() {
+            match p.status(&l, 99) {
+                case Ok(_) -> return 0,
+                case Err(_) -> return 1,
+            }
+        }
+    }
+}
+
+/// The spawn is held after `SpawnBegin`. Another thread asks after a child: its
+/// `Wait` is not sent before the spawn's last request, which a connection with a
+/// half-built spawn would answer `EINVAL` and abandon. The test lets the
+/// asker try a great many times before it lets the spawn go on.
+func a_wait_in_the_middle_of_a_spawn_waits() unsafe {
+    let line = try! Arc(value: RigLine.new())
+    let procs = try! Arc(value: Procs.new(0, Guard(at: 0, stack: 0, len: 0)))
+    let started = try! Channel<Int>()
+    var a = try! Thread.spawn { [line, procs] in spawner(line, procs, 0) }
+    while HIT.load() == 0 {
+        __saw_rt_thread_yield()
+    }
+    var b = try! Thread.spawn { [line, procs, started] in asker(line, procs, started) }
+    let _ = try! started.receive()
+    var rounds = 0
+    var waited = false
+    while rounds < 3000 && not waited {
+        let t = line.value().trail()
+        var i = 0
+        while i < t.len() {
+            if t[i] == WAIT {
+                waited = true
+            }
+            i = i + 1
+        }
+        __saw_rt_thread_yield()
+        rounds = rounds + 1
+    }
+    check(not waited, "no Wait is sent while the spawn is half built")
+    GO.store(1)
+    let pid = a.join()
+    let answered = b.join()
+    check(pid == 2, "the spawn is made")
+    check(answered == 1, "and the asker is answered, there being no child 99")
+    let t = line.value().trail()
+    check(t.len() == 3 && t[0] == BEGIN && t[1] == SPAWN_GO && t[2] == WAIT, "its request came after the spawn's last")
+    check(line.value().half_built() == 0, "and nothing was abandoned")
+}
+
+/// Runs at the step: the first child ends.
+struct Death {
+    line: UInt,
+    pid: Int,
+    at: Int,
+}
+
+extension Death: Between {
+    func before(&var self, step: Int) unsafe sync {
+        if step == self.at {
+            let line = self.line as UnsafeConstPointer<RigLine>
+            line[0].exit(self.pid, 5)
+        }
+    }
+}
+
+/// A child of the process ends after `SpawnBegin`, after the block, and before
+/// `SpawnGo`: each time the spawn is made, `SIGCHLD` is posted once, and the
+/// child's status is there to be asked.
+func a_child_ends_at_each_step() unsafe {
+    var at = 0
+    while at < 3 {
+        let line = RigLine.new()
+        let p = Procs.new(0, Guard(at: 0, stack: 0, len: 0))
+        let first = try! p.spawn(&line, &spec())
+        var death = Death(line: ((&line) as UnsafeConstPointer<RigLine>) as UInt, pid: first, at: at)
+        let second = try! p.spawn_via(&line, &spec(), &var death)
+        check(second > first, "a spawn is made though a child ends at step {at}")
+        check(line.posted(1, 17) == 1, "SIGCHLD is posted once")
+        check(try! p.status(&line, first) == ChildState.Ended(0x0500), "the status of the child that ended")
+        check(line.half_built() == 0, "nothing is half built")
+        at = at + 1
+    }
+}

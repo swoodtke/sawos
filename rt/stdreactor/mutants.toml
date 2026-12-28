@@ -11,12 +11,6 @@ old = '''
         let planned = borrow var t = self.lock() { t.want(fd, write, token, me, key) }
         let plan = try planned
         match plan {
-            case Done -> return,
-            case Post -> {},
-        }
-        between.before(0)
-        self.ask(&q, fd, write, key, &var between)
-        return
 '''
 new = '''
         between.before(0)
@@ -24,10 +18,6 @@ new = '''
         let planned = borrow var t = self.lock() { t.want(fd, write, token, me, key) }
         let plan = try planned
         match plan {
-            case Done -> return,
-            case Post -> {},
-        }
-        return
 '''
 
 [[mutant]]
@@ -43,31 +33,31 @@ name = "cancel-keeps-token"
 why = "a cancel leaves the token, so the answer marks a task that has gone"
 test = "orders"
 file = "src/table.saw"
-old = "        self.entries[at].token = 0\n        if self.entries[at].asked {\n            return self.entries[at].key\n        }\n"
-new = "        if self.entries[at].asked {\n            return self.entries[at].key\n        }\n"
+old = '''
+        self.entries[at].token = 0
+        if not write && self.whole_at(fd) >= 0 {
+'''
+new = '''
+        if not write && self.whole_at(fd) >= 0 {
+'''
 
 [[mutant]]
 name = "mark-outside-the-lock"
-why = "the mark is made after the table's lock is given back, where a cancel can come between"
+why = "a mark is made after the table's lock is given back, for a token that is none"
 test = "between"
 file = "src/table.saw"
 old = '''
-        let taken = borrow var t = self.lock() {
-            let (token, taken) = t.answered(key, answer, now, me)
-            if token != 0 {
-                q.mark(token)
-            }
-            taken
+        borrow var t = self.lock() {
+            t.answered(key, answer, now, me, &q, &var wakes)
         }
         between.before(3)
 '''
 new = '''
-        let taken_at = borrow var t = self.lock() { t.answered(key, answer, now, me) }
-        let (token, taken) = taken_at
-        between.before(3)
-        if token != 0 {
-            q.mark(token)
+        borrow var t = self.lock() {
+            t.answered(key, answer, now, me, &q, &var wakes)
         }
+        between.before(3)
+        q.mark(0)
 '''
 
 [[mutant]]
@@ -83,24 +73,46 @@ name = "wake-nobody"
 why = "a delivery for another thread's task wakes nobody"
 test = "between"
 file = "src/table.saw"
-old = "            wake = self.entries[at].owner\n"
-new = "            wake = -1\n"
+old = '''
+            if self.entries[at].owner != me {
+                wakes.add(self.entries[at].owner)
+            }
+'''
+new = '''
+            if false {
+                wakes.add(self.entries[at].owner)
+            }
+'''
 
 [[mutant]]
 name = "wake-own-thread"
 why = "a delivery for the thread's own task wakes the thread"
 test = "between"
 file = "src/table.saw"
-old = "        if token != 0 && self.entries[at].owner != me {"
-new = "        if token != 0 {"
+old = '''
+            if self.entries[at].owner != me {
+                wakes.add(self.entries[at].owner)
+            }
+'''
+new = '''
+            if true {
+                wakes.add(self.entries[at].owner)
+            }
+'''
 
 [[mutant]]
 name = "refused-is-ready"
 why = "a question the server refused is reported as an answer"
 test = "register"
 file = "src/table.saw"
-old = "        if answer == Answer.Refused {\n            let owner = self.refused(at, now, me)"
-new = "        if false {\n            let owner = self.refused(at, now, me)"
+old = '''
+        if answer == Answer.Refused {
+            self.refused(at, now, me, &var wakes)
+'''
+new = '''
+        if false {
+            self.refused(at, now, me, &var wakes)
+'''
 
 [[mutant]]
 name = "refused-pause-fixed"
@@ -123,8 +135,8 @@ name = "refused-asked-early"
 why = "a refused question is asked again before its pause is over"
 test = "register"
 file = "src/table.saw"
-old = "e.token != 0 && not e.asked && e.retry_at != 0 && e.retry_at <= now {"
-new = "e.token != 0 && not e.asked && e.retry_at != 0 {"
+old = "self.wanted(&e) && not e.asked && e.retry_at != 0 && e.retry_at <= now {"
+new = "self.wanted(&e) && not e.asked && e.retry_at != 0 {"
 
 [[mutant]]
 name = "refused-wait-unbounded"
@@ -139,8 +151,12 @@ name = "refused-cancelled-asked"
 why = "a refused question whose task has gone is asked again"
 test = "register"
 file = "src/table.saw"
-old = "            if e.token != 0 && not e.asked && e.retry_at != 0 && e.retry_at <= now {"
-new = "            if not e.asked && e.retry_at != 0 && e.retry_at <= now {"
+old = '''
+            if self.wanted(&e) && not e.asked && e.retry_at != 0 && e.retry_at <= now {
+'''
+new = '''
+            if not e.asked && e.retry_at != 0 && e.retry_at <= now {
+'''
 
 [[mutant]]
 name = "keys-reused"
@@ -219,8 +235,17 @@ name = "unknown-key-found"
 why = "an answer to a key nobody holds marks the first entry"
 test = "register"
 file = "src/table.saw"
-old = "        let at = self.find_key(key)\n        if at < 0 {\n            return (0, Taken(wake: -1))\n        }\n"
-new = "        let at = 0\n"
+old = '''
+        let at = self.find_key(key)
+        if at < 0 {
+            return
+        }
+        if answer == Answer.Refused {
+'''
+new = '''
+        let at = 0
+        if answer == Answer.Refused {
+'''
 
 [[mutant]]
 name = "deadline-lost"
@@ -251,32 +276,46 @@ name = "wake-refused-answer-nobody"
 why = "a refusal that another thread takes wakes nobody"
 test = "between"
 file = "src/table.saw"
-old = "            return (0, Taken(wake: owner))\n"
-new = "            return (0, Taken(wake: -1))\n"
+old = '''
+        if self.entries[at].token != 0 && self.entries[at].owner != me {
+            wakes.add(self.entries[at].owner)
+        }
+        self.wake_up('''
+new = "        self.wake_up("
 
 [[mutant]]
 name = "wake-refused-post-nobody"
 why = "a refused post wakes nobody, though another thread waits on the entry"
 test = "between"
 file = "src/table.saw"
-old = "            if error == PostError.Full {\n                self.put_off(&q, key)"
-new = "            if error == PostError.Full {\n                let _ = self.ask_later(&q, key)"
-
-[[mutant]]
-name = "wake-refused-attach-nobody"
-why = "a refused attach wakes nobody, though another thread waits on the entry"
-test = "between"
-file = "src/table.saw"
-old = "        try q.attach(claim, key) catch {\n            self.put_off(&q, key)\n"
-new = "        try q.attach(claim, key) catch {\n            let _ = self.ask_later(&q, key)\n"
+old = '''
+                t.refused(at, now, me, &var wakes)
+            }
+        }
+        var i = 0
+        while i < wakes.count {'''
+new = '''
+                t.refused(at, now, me, &var wakes)
+            }
+        }
+        var i = 0
+        while i < 0 {'''
 
 [[mutant]]
 name = "wake-refused-own-thread"
 why = "a refusal the owner takes wakes the owner"
 test = "between"
 file = "src/table.saw"
-old = "        if self.entries[at].token != 0 && self.entries[at].owner != me {\n            return self.entries[at].owner\n        }\n        -1\n"
-new = "        if self.entries[at].token != 0 {\n            return self.entries[at].owner\n        }\n        -1\n"
+old = '''
+        if self.entries[at].token != 0 && self.entries[at].owner != me {
+            wakes.add(self.entries[at].owner)
+        }
+        self.wake_up('''
+new = '''
+        if self.entries[at].token != 0 {
+            wakes.add(self.entries[at].owner)
+        }
+        self.wake_up('''
 
 [[mutant]]
 name = "attach-refused-retried"
@@ -309,6 +348,95 @@ test = "register"
 file = "src/questions.saw"
 old = "    if status == NO_MEMORY || status == AGAIN { Answer.Refused } else { Answer.Ready }\n"
 new = "    if status == NO_MEMORY { Answer.Refused } else { Answer.Ready }\n"
+
+[[mutant]]
+name = "stdreactor-deliver-unmarked"
+why = "an answer that is no server's does not mark the task"
+test = "register"
+file = "src/table.saw"
+old = "        self.answer(&q, key, Answer.Ready, &var between)\n    }\n\n    /// The server answered"
+new = "        let _ = key\n    }\n\n    /// The server answered"
+
+[[mutant]]
+name = "whole-not-answered"
+why = "an answer of a pair does not answer the whole that waits on it"
+test = "wholes"
+file = "src/table.saw"
+old = '''
+            if entry >= 0 {
+                self.notice(entry, me, &q, &var wakes)
+            }
+'''
+new = '''
+            if entry >= 0 {
+            }
+'''
+
+[[mutant]]
+name = "whole-inner-not-passed-on"
+why = "a whole in a whole is answered and the whole that waits on it is not"
+test = "wholes"
+file = "src/table.saw"
+old = '''
+            self.finish(whole, false, me, &q, &var wakes, depth + 1)
+'''
+new = ""
+
+[[mutant]]
+name = "whole-asked-itself"
+why = "a whole is asked as a descriptor of a server is"
+test = "wholes"
+file = "src/table.saw"
+old = "        if not write && self.whole_at(fd) >= 0 {\n            // A whole is waited on and never asked: its pairs are.\n"
+new = "        if false {\n"
+
+[[mutant]]
+name = "whole-pair-asked-again"
+why = "a pair that is asked already is asked again by the next whole"
+test = "wholes"
+file = "src/table.saw"
+old = "            if self.entries[at].asked || self.entries[at].retry_at != 0 {\n                return\n            }\n            let key = self.fresh()"
+new = "            let key = self.fresh()"
+
+[[mutant]]
+name = "whole-refusal-not-retried"
+why = "a pair a server refused is asked again only for a task, and not for a whole"
+test = "wholes"
+file = "src/table.saw"
+old = "        e.token != 0 || self.linked(e.fd, e.write)\n"
+new = "        e.token != 0\n"
+
+[[mutant]]
+name = "whole-close-keeps-links"
+why = "closing a whole leaves what it waited on linked to it"
+test = "wholes"
+file = "src/table.saw"
+old = "            t.drop_links_of(fd)\n            var w = t.wholes.len()"
+new = "            var w = t.wholes.len()"
+
+[[mutant]]
+name = "whole-answer-allocates"
+why = "an answer puts a list in memory, which a program whose heap is full cannot"
+test = "noalloc"
+file = "src/table.saw"
+old = "        let at = self.find_key(key)\n        if at < 0 {\n            return\n        }\n        if answer == Answer.Refused {"
+new = "        var spare = Vector<Int>()\n        try! spare.push(key as Int)\n        let at = self.find_key(key)\n        if at < 0 {\n            return\n        }\n        if answer == Answer.Refused {"
+
+[[mutant]]
+name = "whole-refused-wakes-no-outer-owner"
+why = "a refusal of a pair wakes the owner of the whole that waits on it and not of the whole that waits on that"
+test = "wholes"
+file = "src/table.saw"
+old = "                self.wake_up(whole, false, me, &var wakes, depth + 1)\n"
+new = ""
+
+[[mutant]]
+name = "whole-deep-unbounded"
+why = "a whole that holds itself is linked without end"
+test = "wholes"
+file = "src/table.saw"
+old = "        if depth > WHOLES_DEEP {\n            return ReactorError.TooDeep\n        }\n"
+new = ""
 
 [[mutant]]
 name = "offload-wake-before-mark"
@@ -458,3 +586,19 @@ old = '''
             if self.threads[i].left {'''
 new = '''
             if false {'''
+
+[[mutant]]
+name = "whole-refused-asks-nothing"
+why = "a wait that is refused half-way leaves pairs marked as asked that nobody asked"
+test = "wholes"
+file = "src/table.saw"
+old = "                    done\n                }\n                between.before(0)\n"
+new = "                    done\n                }\n                try linked\n                between.before(0)\n"
+
+[[mutant]]
+name = "whole-refused-keeps-its-task"
+why = "the task of a wait that was refused is marked by an answer to one of its pairs"
+test = "wholes"
+file = "src/table.saw"
+old = "                        let _ = t.cancel(fd, false)\n"
+new = ""

@@ -1,0 +1,244 @@
+//! A connection to `procd`'s own core over its fake kernel, for the tests: it
+//! answers each request as the real server does, `EINVAL` in the middle of a
+//! spawn and an abandoned spawn included, and a test ends a child at any
+//! step (`exit`).
+//!
+//! The trail holds the op of each request the core was sent, in order, so that
+//! a test can say which requests came between a spawn's `SpawnBegin` and its end.
+//! `fail_on` makes the call of a number fail on this side before the request is
+//! sent, as a connection that cannot make what a request carries does.
+
+import procproto.{Areas, BlockView, Errno, ProcOp, ProcRequest, Reply, StringAt, AREA_LEN_MAX}
+import procserve.bench.{Rig}
+import procserve.core.{Served}
+import procserve.host.{Handle}
+import sosstdproc.line.{Carry, LineFailure, ProcLine}
+import std.mutex.{Mutex}
+
+struct Inner: NoCopy {
+    rig: Rig,
+    conn: Int,
+    trail: Vector<Int>,
+    /// The descriptors of this process that `SpawnFds` carried siblings of.
+    carried: Vector<Int>,
+    calls: Int,
+    fail_on: Int,
+    /// Whether the process has no connection to `procd` at all.
+    absent: Bool,
+}
+
+public struct RigLine: NoCopy {
+    private inner: Mutex<Inner>,
+}
+
+extension RigLine {
+    /// A server with a first process, pid 1, and a connection for a process
+    /// the first one spawns: `pid` answers its pid.
+    public static func new() -> RigLine {
+        var rig = Rig.new()
+        let first = rig.boot()
+        let conn = rig.conn_of(first)
+        RigLine(inner: Mutex(value: Inner(rig: move rig, conn: conn, trail: Vector<Int>(), carried: Vector<Int>(),
+                                          calls: 0, fail_on: 0, absent: false)))
+    }
+
+    /// The process has no `procd`, as one that root started has none.
+    public func make_absent(&self) {
+        borrow var s = self.inner.lock() { s.absent = true }
+    }
+
+    /// The call of this number from now, the next being 1, fails on this side.
+    public func fail_on(&self, call: Int) {
+        borrow var s = self.inner.lock() { s.fail_on = s.calls + call }
+    }
+
+    /// The ops of the requests sent so far.
+    public func trail(&self) -> Vector<Int> {
+        borrow var s = self.inner.lock() { s.trail.copy() }
+    }
+
+    /// The descriptors whose siblings were carried, in order.
+    public func carried(&self) -> Vector<Int> {
+        borrow var s = self.inner.lock() { s.carried.copy() }
+    }
+
+    public func calls(&self) -> Int {
+        borrow var s = self.inner.lock() { s.calls }
+    }
+
+    /// The child with this pid exits with `code`.
+    public func exit(&self, pid: Int, code: UInt32) {
+        borrow var s = self.inner.lock() { s.rig.exit(pid, code) }
+    }
+
+    /// How many processes `procd` holds.
+    public func process_count(&self) -> Int {
+        borrow var s = self.inner.lock() { s.rig.core.process_count() }
+    }
+
+    /// How many spawns are half built.
+    public func half_built(&self) -> Int {
+        borrow var s = self.inner.lock() { s.rig.core.spawns_pending() }
+    }
+
+    /// How many times `signal` was posted to the process with `pid`.
+    public func posted(&self, pid: Int, signal: Int) -> Int {
+        borrow var s = self.inner.lock() { s.rig.core.host.posts(s.rig.kpid_of(pid), signal) }
+    }
+
+    /// The next `create` of a process fails with `errno`.
+    public func fail_next_create(&self, errno: Errno) {
+        borrow var s = self.inner.lock() { s.rig.core.host.fail_next_create(errno) }
+    }
+
+    /// The signals `procd` ends the process of `pid` by.
+    public func default_set_of(&self, pid: Int) -> UInt64 {
+        borrow var s = self.inner.lock() {
+            match s.rig.core.process(pid) {
+                case Some(p) -> p.default_set,
+                case None -> 0,
+            }
+        }
+    }
+
+    /// The block's bytes of the child `pid`, which `procd` kept.
+    func block_of(&self, pid: Int) -> Vector<UInt8> {
+        borrow var s = self.inner.lock() {
+            let at = s.rig.core.host.made_index(s.rig.kpid_of(pid))
+            if at < 0 {
+                return Vector<UInt8>()
+            }
+            return s.rig.core.host.made[at].block()
+        }
+    }
+
+    /// Argument `i` of the child `pid`, as the block holds it.
+    public func arg_of(&self, pid: Int, i: Int) -> Vector<UInt8> {
+        let bytes = self.block_of(pid)
+        let view = try! BlockView(&bytes)
+        string_bytes(&bytes, view.arg(&bytes, i))
+    }
+
+    /// Environment string `i` of the child `pid`.
+    public func env_of(&self, pid: Int, i: Int) -> Vector<UInt8> {
+        let bytes = self.block_of(pid)
+        let view = try! BlockView(&bytes)
+        string_bytes(&bytes, view.env(&bytes, i))
+    }
+
+    /// The directory of the child `pid`.
+    public func cwd_of(&self, pid: Int) -> Vector<UInt8> {
+        let bytes = self.block_of(pid)
+        let view = try! BlockView(&bytes)
+        string_bytes(&bytes, view.cwd())
+    }
+
+    /// The signals the child `pid` was made ignoring.
+    public func ignored_of(&self, pid: Int) -> UInt64 {
+        borrow var s = self.inner.lock() {
+            let at = s.rig.core.host.made_index(s.rig.kpid_of(pid))
+            if at < 0 {
+                return 0
+            }
+            return s.rig.core.host.made[at].ignored
+        }
+    }
+
+    /// The numbers of the descriptors the child `pid` was made with.
+    public func fds_of(&self, pid: Int) -> Vector<Int> {
+        borrow var s = self.inner.lock() {
+            let at = s.rig.core.host.made_index(s.rig.kpid_of(pid))
+            if at < 0 {
+                return Vector<Int>()
+            }
+            return s.rig.core.host.made[at].numbers.copy()
+        }
+    }
+
+    /// The pid of the connection's process.
+    public func owner(&self) -> Int {
+        1
+    }
+}
+
+extension RigLine: ProcLine {
+    func call(&self, req: &ProcRequest, lent: &[UInt8], carry: &Carry) unsafe -> Result<Reply, LineFailure> {
+        borrow var s = self.inner.lock() {
+            if s.absent {
+                return LineFailure.Absent
+            }
+            s.calls = s.calls + 1
+            if s.fail_on == s.calls {
+                s.fail_on = 0
+                return LineFailure.Broken
+            }
+            try! s.trail.push(req.op() as Int)
+            let conn = s.conn
+            var served = Served.Silent
+            var ticket = 0
+            match req {
+                case SpawnBegin(_, _, _, _, _, _, _, _, _, _) -> {
+                    ticket = lend_bytes(&var s.rig, &lent)
+                    let handles = s.rig.begin_handles()
+                    served = s.rig.core.serve(conn, ticket, &req, &handles[..], &Areas.piece(lent.len()))
+                },
+                case SpawnArgs(_) -> {
+                    ticket = lend_bytes(&var s.rig, &lent)
+                    served = s.rig.core.serve(conn, ticket, &req, &Vector<Handle>()[..],
+                                              &Areas.piece(lent.len()))
+                },
+                case SpawnFds(count, _) -> {
+                    match carry {
+                        case Fds(ids, n) -> {
+                            var k = 0
+                            while k < n {
+                                try! s.carried.push(ids[k])
+                                k = k + 1
+                            }
+                        },
+                        case _ -> {},
+                    }
+                    ticket = s.rig.ticket()
+                    let handles = s.rig.inlets(count)
+                    served = s.rig.core.serve(conn, ticket, &req, &handles[..], &Areas.none())
+                },
+                case _ -> {
+                    ticket = s.rig.ticket()
+                    served = s.rig.core.serve(conn, ticket, &req, &Vector<Handle>()[..], &Areas.none())
+                },
+            }
+            match served {
+                case Now(r) -> return r,
+                case Answered -> {
+                    if let r = s.rig.core.host.take_answer(ticket) {
+                        return r
+                    }
+                    return LineFailure.Broken
+                },
+                case _ -> return LineFailure.Broken,
+            }
+        }
+    }
+}
+
+/// Lend `bytes` as the areas of the next request, up to two, and make its ticket.
+func lend_bytes(rig: &var Rig, bytes: &[UInt8]) -> Int {
+    let t = rig.ticket()
+    if bytes.len() <= AREA_LEN_MAX {
+        rig.core.host.put_area(t, 0, &bytes)
+    } else {
+        rig.core.host.put_area(t, 0, &bytes[0..AREA_LEN_MAX])
+        rig.core.host.put_area(t, 1, &bytes[AREA_LEN_MAX..bytes.len()])
+    }
+    t
+}
+
+func string_bytes(bytes: &Vector<UInt8>, at: StringAt) -> Vector<UInt8> {
+    var out = Vector<UInt8>()
+    var i = 0
+    while i < at.len {
+        try! out.push(bytes[at.offset + i])
+        i = i + 1
+    }
+    move out
+}

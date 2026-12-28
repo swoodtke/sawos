@@ -7,7 +7,7 @@
 //! connection a call is using. Claims are kept the same way.
 
 import nsproto.{Frame, Request, BODY_BYTES, AREA_BYTES}
-import sos.{PipeInlet, PipeReply, PipeMsg, PipeHandles, PipeAreas, SosStatus}
+import sos.{Memory, PipeInlet, PipeReply, PipeMsg, PipeHandles, PipeAreas, SosStatus}
 import sosstd.kernel.{Claim, Conn, Failure, Kernel, Opened, Resolve, Target}
 import sosstdport.kept.{reactor}
 import sosstdreactor.{PostError}
@@ -286,4 +286,88 @@ extension PortKernel: Kernel {
         let gone = self.inlets.take(conn.id)
         let _ = move gone
     }
+}
+
+/// The pipe service's, the process server's and the images' side of the
+/// kernel: what carries a handle beside its words.
+extension PortKernel {
+    /// A sibling of the inlet of connection `conn`: what a child is given of a
+    /// description. The connection must be one the caller holds a lease of, so
+    /// that it is open for as long as the spawn is.
+    public func sibling(&self, conn: Int) unsafe -> Result<PipeInlet, Failure> {
+        let at = self.inlets.address(conn)
+        if at == 0 {
+            return Failure.Broken
+        }
+        let inlet = at as UnsafePointer<PipeInlet>
+        let made = try inlet[0].mint() catch { return Failure.Broken }
+        return move made
+    }
+
+    /// A pipe from the pipe service on connection `piped`: the connections of
+    /// its read end and its write end.
+    public func make_pipe(&self, piped: Int, nonblock: Bool) unsafe -> Result<(Conn, Conn), Failure> {
+        let at = self.inlets.address(piped)
+        if at == 0 {
+            return Failure.Absent
+        }
+        let flags: UInt32 = if nonblock { W_NONBLOCK } else { 0 }
+        let frame = Request.make_pipe(flags).encode()
+        let nothing = Vector<UInt8>()
+        var sent = try send_reading_at(at, &frame, &nothing[..]) catch { return failure_of(error) }
+        if sent.bytes[0] != STATUS_OK {
+            return Failure.Broken
+        }
+        guard let read_end = take_inlet_at(&var sent, 0) else {
+            return Failure.Broken
+        }
+        guard let write_end = take_inlet_at(&var sent, 1) else {
+            return Failure.Broken
+        }
+        let read = try self.adopt(move read_end)
+        let write = try self.adopt(move write_end) catch {
+            self.release(read)
+            return error
+        }
+        return (read, write)
+    }
+
+    /// The `Memory` that the description `conn` answers an `Image` with, which
+    /// is the executable's image; or why not: the server's own status when it
+    /// refused (`ENOMEM` for want of memory is that and no other), `NO_CALL` when
+    /// the call could not be made, `NO_IMAGE` when it answered and gave none.
+    public func image_of(&self, conn: Conn) unsafe -> Result<Memory, Int> {
+        let at = try self.inlet_at(&Target.Description(conn)) catch { return NO_CALL }
+        let frame = Request.image().encode()
+        let nothing = Vector<UInt8>()
+        var sent = try send_reading_at(at, &frame, &nothing[..]) catch { return NO_CALL }
+        if sent.bytes[0] != STATUS_OK {
+            return sent.bytes[0] as Int
+        }
+        if let h = sent.handles[0].take() {
+            match h {
+                case Memory(m) -> { return move m },
+                case _ -> {},
+            }
+        }
+        return NO_IMAGE
+    }
+}
+
+/// What `image_of` answers when there is no status of a server's to carry.
+public static NO_CALL: Int = -1
+public static NO_IMAGE: Int = -2
+
+/// The status of the pipe's open flag, the one the service reads.
+static W_NONBLOCK: UInt32 = 0x800
+
+/// The inlet message slot `slot` carries.
+func take_inlet_at(msg: &var PipeMsg, slot: Int) -> PipeInlet? {
+    if let h = msg.handles[slot].take() {
+        match h {
+            case Inlet(i) -> { return move i },
+            case _ -> {},
+        }
+    }
+    None
 }

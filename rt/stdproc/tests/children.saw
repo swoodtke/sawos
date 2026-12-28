@@ -1,0 +1,203 @@
+// A task that waits for a child's end: it is listed first and `procd` is asked
+// after, so a death between the two is seen by the signal or by the ask; and
+// what a `SIGCHLD` does to the list.
+
+import procproto.{Errno}
+import sosstdproc.error.{ProcError}
+import sosstdproc.fake.{RigLine}
+import sosstdproc.marks.{Marker}
+import sosstdproc.harness.{check}
+import sosstdproc.marker.{Marks}
+import sosstdproc.procs.{Between, ChildState, Guard, NoBetween, Procs}
+import sosstdproc.{text, ChildFd, SpawnSpec}
+
+func spec() -> SpawnSpec {
+    var args = Vector<Vector<UInt8>>()
+    try! args.push(text("prog"))
+    SpawnSpec(image: 1, args: move args, env: Vector<Vector<UInt8>>(), cwd: text("/"), fds: Vector<ChildFd>(),
+              flags: 0, pgroup: 0, umask: 18)
+}
+
+func procs() -> Procs {
+    Procs.new(0, Guard(at: 0, stack: 0, len: 0))
+}
+
+/// Runs at the step between the listing and the ask: the child ends, and the
+/// `SIGCHLD` is taken off the pipe by the thread that polls.
+struct Death {
+    line: UInt,
+    procs: UInt,
+    marks: UInt,
+    pid: Int,
+    fired: Bool,
+}
+
+extension Death: Between {
+    func before(&var self, step: Int) unsafe sync {
+        if step != 0 || self.fired {
+            return
+        }
+        self.fired = true
+        let line = self.line as UnsafeConstPointer<RigLine>
+        let p = self.procs as UnsafeConstPointer<Procs>
+        let m = self.marks as UnsafeConstPointer<Marks>
+        line[0].exit(self.pid, 4)
+        let _ = p[0].children.arrived(&m[0])
+    }
+}
+
+func main() unsafe {
+    ended_between_listing_and_asking()
+    ended_before()
+    ended_after()
+    listed_once()
+    a_task_that_lists_again_from_its_mark()
+    a_refused_question_leaves_no_entry()
+    no_pid_below_one()
+    waits_that_run_out_leave_one_entry()
+}
+
+func ended_between_listing_and_asking() unsafe {
+    let line = RigLine.new()
+    let p = procs()
+    let marks = Marks.new()
+    let pid = try! p.spawn(&line, &spec())
+    var death = Death(line: ((&line) as UnsafeConstPointer<RigLine>) as UInt,
+                      procs: ((&p) as UnsafeConstPointer<Procs>) as UInt,
+                      marks: ((&marks) as UnsafeConstPointer<Marks>) as UInt, pid: pid, fired: false)
+    try! p.listen(&line, &marks, pid, 100, 100, &var death)
+    check(marks.count_of(100) >= 1, "a death between the listing and the ask marks the task")
+    check(p.children.listed() == 0, "and it is not left on the list")
+}
+
+func ended_before() unsafe {
+    let line = RigLine.new()
+    let p = procs()
+    let marks = Marks.new()
+    let pid = try! p.spawn(&line, &spec())
+    line.exit(pid, 1)
+    var none = NoBetween()
+    try! p.listen(&line, &marks, pid, 100, 100, &var none)
+    check(marks.count_of(100) == 1 && p.children.listed() == 0, "a child that has ended marks the task at the ask")
+}
+
+func ended_after() unsafe {
+    let line = RigLine.new()
+    let p = procs()
+    let marks = Marks.new()
+    let pid = try! p.spawn(&line, &spec())
+    var none = NoBetween()
+    try! p.listen(&line, &marks, pid, 100, 100, &var none)
+    check(marks.total() == 0 && p.children.listed() == 1, "a child that runs leaves the task on the list")
+    line.exit(pid, 1)
+    check(line.posted(1, 17) == 1, "procd posts SIGCHLD")
+    check(p.children.arrived(&marks) == 1 && marks.count_of(100) == 1, "which marks the task")
+    check(p.children.listed() == 0, "and empties the list")
+    check(p.children.arrived(&marks) == 0, "a second SIGCHLD finds nobody")
+    try! p.listen(&line, &marks, pid, 100, 100, &var none)
+    check(marks.count_of(100) == 2, "a task that asks again is told at once")
+}
+
+func listed_once() unsafe {
+    let line = RigLine.new()
+    let p = procs()
+    let marks = Marks.new()
+    let pid = try! p.spawn(&line, &spec())
+    var none = NoBetween()
+    try! p.listen(&line, &marks, pid, 100, 100, &var none)
+    try! p.listen(&line, &marks, pid, 100, 100, &var none)
+    try! p.listen(&line, &marks, pid, 101, 101, &var none)
+    check(p.children.listed() == 2, "a token is listed once")
+    p.children.unlist(100)
+    check(p.children.listed() == 1, "and a task that no longer waits is off it")
+}
+
+/// A marked task may run at once on another thread and wait again for the same
+/// token: its new entry is not the old one's to take away.
+struct Relist {
+    procs: UInt,
+    pid: Int,
+}
+
+extension Relist: Marker {
+    func mark(&self, token: Int) unsafe {
+        let p = self.procs as UnsafeConstPointer<Procs>
+        try! p[0].children.list(self.pid, token, token)
+    }
+}
+
+func a_task_that_lists_again_from_its_mark() unsafe {
+    let line = RigLine.new()
+    let p = procs()
+    let pid = try! p.spawn(&line, &spec())
+    let again = try! p.spawn(&line, &spec())
+    line.exit(pid, 0)
+    let m = Relist(procs: ((&p) as UnsafeConstPointer<Procs>) as UInt, pid: again)
+    var none = NoBetween()
+    try! p.listen(&line, &m, pid, 100, 100, &var none)
+    check(p.children.listed() == 1, "the entry the task made when it was marked is its own")
+    let marks = Marks.new()
+    line.exit(again, 0)
+    check(p.children.arrived(&marks) == 1 && marks.count_of(100) == 1, "and its end is heard")
+}
+
+func a_refused_question_leaves_no_entry() unsafe {
+    let line = RigLine.new()
+    let p = procs()
+    let marks = Marks.new()
+    var none = NoBetween()
+    let refused = p.listen(&line, &marks, 99, 100, 100, &var none)
+    check(refused.is_err() && p.children.listed() == 0, "no such child: not on the list")
+    let pid = try! p.spawn(&line, &spec())
+    line.fail_on(1)
+    let broken = p.listen(&line, &marks, pid, 101, 101, &var none)
+    check(broken.is_err() && p.children.listed() == 0, "a line that fails: not on the list")
+    check(marks.total() == 0, "nobody was marked")
+    try! p.listen(&line, &marks, pid, 102, 102, &var none)
+    check(p.children.listed() == 1, "and a child that runs is")
+}
+
+/// To `procd` a pid of 0 or below names a group or everybody: not a child.
+func no_pid_below_one() unsafe {
+    let line = RigLine.new()
+    let p = procs()
+    let marks = Marks.new()
+    var none = NoBetween()
+    let want = ProcError.Refused(Errno.EINVAL)
+    var pid = 0
+    while pid >= -1 {
+        check(p.status(&line, pid).is_err() && p.reap(&line, pid).is_err(), "a look at {pid}")
+        check(p.signal(&line, pid, false, 15).is_err() && p.signal(&line, pid, true, 15).is_err(),
+              "a signal to {pid}")
+        check(p.group_runs(&line, pid).is_err(), "a group {pid}")
+        check(p.listen(&line, &marks, pid, 100, 100, &var none).is_err(), "a wait for {pid}")
+        pid = pid - 1
+    }
+    check(line.calls() == 0 && p.children.listed() == 0, "none reached procd")
+    match p.status(&line, 0) {
+        case Err(e) -> check(e == want, "EINVAL"),
+        case Ok(_) -> check(false, "refused"),
+    }
+}
+
+/// Waits that run out of time leave one entry for each descriptor, whatever key
+/// the table asks them under, and a closed descriptor takes its entry away.
+func waits_that_run_out_leave_one_entry() unsafe {
+    let line = RigLine.new()
+    let p = procs()
+    let marks = Marks.new()
+    var none = NoBetween()
+    let pid = try! p.spawn(&line, &spec())
+    var key = 100
+    while key < 200 {
+        try! p.listen(&line, &marks, pid, key, 7, &var none)
+        key = key + 1
+    }
+    check(p.children.listed() == 1, "a hundred waits of one descriptor are one entry")
+    try! p.listen(&line, &marks, pid, 300, 8, &var none)
+    check(p.children.listed() == 2, "another descriptor has its own")
+    p.children.unlist_owner(7)
+    check(p.children.listed() == 1, "a closed descriptor takes its entry away")
+    p.children.unlist_owner(7)
+    check(p.children.listed() == 1, "and once")
+}

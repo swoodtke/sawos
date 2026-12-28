@@ -1,0 +1,108 @@
+//! What a spawn is made of: the block `SpawnBegin` and `SpawnArgs` send, and the
+//! descriptors `SpawnFds` gives, planned before the connection's lock is taken.
+
+import procproto.{ARG_MAX, BLOCK_MAX, BlockBuilder, FD_ROOM, FdKind, SPAWN_META_MAX}
+
+/// A descriptor of the child's, which is a sibling of one of this process's.
+public struct ChildFd {
+    /// Its number in the child.
+    number: Int,
+    kind: FdKind,
+    /// The access mode and status flags of its description.
+    flags: UInt32,
+    /// The descriptor of this process it is a sibling of.
+    source: Int,
+}
+
+/// The bytes of `text`.
+public func text(text: String) -> Vector<UInt8> {
+    var out = Vector<UInt8>()
+    var i = 0
+    while i < text.len() {
+        try! out.push(text.byte_at(i))
+        i = i + 1
+    }
+    move out
+}
+
+/// A program to start.
+public struct SpawnSpec: NoCopy {
+    /// The image of its executable that the kernel side kept (`Carry.Image`).
+    image: Int,
+    /// Arguments, environment and directory are bytes, as the system keeps them:
+    /// any but a NUL, and not always text (`text` makes them of a `String`).
+    args: Vector<Vector<UInt8>>,
+    env: Vector<Vector<UInt8>>,
+    /// The directory it starts in, an absolute path.
+    cwd: Vector<UInt8>,
+    fds: Vector<ChildFd>,
+    /// `FLAG_SETPGROUP` or `FLAG_SETSID`, or 0.
+    flags: UInt32,
+    /// The group it joins with `FLAG_SETPGROUP`, 0 to lead a new one.
+    pgroup: Int,
+    umask: UInt32,
+}
+
+/// Why a spawn cannot be made, before anything is sent.
+public enum PlanError {
+    /// argv and envp, or the block, are over their bounds.
+    case TooBig,
+    /// The descriptors are more than a process holds, one is numbered outside
+    /// them, or two have one number.
+    case Fds,
+    case NoMemory,
+}
+
+@synthesize
+extension PlanError: Equatable {}
+
+/// The block, and the descriptors, in the order the requests send them.
+public struct Plan: NoCopy {
+    block: Vector<UInt8>,
+    arg_bytes: Int,
+    fd_count: Int,
+    numbers: Vector<Int>,
+    sources: Vector<Int>,
+}
+
+/// Plan `spec`: its block laid out and held to the spawn's bounds.
+public func make_plan(spec: &SpawnSpec) -> Result<Plan, PlanError> {
+    if spec.fds.len() > FD_ROOM {
+        return PlanError.Fds
+    }
+    var numbers = Vector<Int>()
+    var sources = Vector<Int>()
+    var i = 0
+    while i < spec.fds.len() {
+        let one = spec.fds[i]
+        if one.number < 0 || one.number >= FD_ROOM || numbers.contains(&one.number) {
+            return PlanError.Fds
+        }
+        try numbers.push(one.number) catch { return PlanError.NoMemory }
+        try sources.push(one.source) catch { return PlanError.NoMemory }
+        i = i + 1
+    }
+    var b = try BlockBuilder(cwd_bytes: &spec.cwd[..]) catch { return PlanError.NoMemory }
+    i = 0
+    while i < spec.args.len() {
+        try b.arg_raw(&spec.args[i][..]) catch { return PlanError.NoMemory }
+        i = i + 1
+    }
+    i = 0
+    while i < spec.env.len() {
+        try b.env_raw(&spec.env[i][..]) catch { return PlanError.NoMemory }
+        i = i + 1
+    }
+    i = 0
+    while i < spec.fds.len() {
+        let one = spec.fds[i]
+        try b.fd_flags(one.number, one.kind, "", one.flags) catch { return PlanError.NoMemory }
+        i = i + 1
+    }
+    if b.arg_bytes() > ARG_MAX || b.meta_bytes() > SPAWN_META_MAX || b.len() > BLOCK_MAX {
+        return PlanError.TooBig
+    }
+    let block = try b.finish() catch { return PlanError.NoMemory }
+    Plan(block: move block, arg_bytes: b.arg_bytes(), fd_count: b.fds_written(),
+         numbers: move numbers, sources: move sources)
+}

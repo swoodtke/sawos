@@ -1,0 +1,182 @@
+format = 1
+
+[[case]]
+name = "std_spawn"
+# An ordinary Saw program that starts itself as its own children
+# (`tests/std-spawn`), built over the standard library's runtime and started by
+# `procd` (`tests/images/std_spawn_arm64.toml`): a program that is not there, a
+# file that may not be executed (and, in a run of its own, one that may and is
+# no program, which a host's copy of the file cannot show), a directory that is
+# not there, twelve children at once with their output read, a child that ends
+# before anybody asks, a megabyte of lines through a child and back, and two
+# threads that start children and wait for them while a third signals. The same
+# program is built for the host and run in a directory with the same files, and
+# what it prints is what the guest printed, line for line. The program is then
+# run holding a watch on `SIGINT`, which the driver sends it once it has said it
+# holds it: it ends with status 0, where without the watch the signal would have ended it
+# by status 2. Last, threads with no task wait for a child that computes (`tests/std-waits`)
+# by the descriptor of its two pipes: the runtime's count of its pauses by the
+# clock stays small, where a wait that napped would make one after another; the
+# descriptor of a child's end and a pipe, each of the two first; and a wake that
+# is kept stays kept through the wait.
+arches = ["arm64"]
+image-file = { arm64 = "std_spawn_arm64.toml" }
+timeout-s = 300
+expect-out = [
+  "{banner}",
+  "SOS posixrun: fd1: posixrun: /bin/std-spawn status 0\n",
+  { lines = '''
+SOS posixrun: fd1: none: launch "data/notprogram" failed (not an executable)
+SOS posixrun: fd1: posixrun: /bin/std-spawn none status 0
+SOS posixrun: fd1: spinning
+SOS posixrun: fd1: posixrun: /bin/std-spawn watch status 0
+SOS posixrun: fd1: child said: computed 89999995
+SOS posixrun: fd1: few pauses: true
+SOS posixrun: fd1: posixrun: /bin/std-waits status 0
+SOS posixrun: fd1: is a descriptor: true
+SOS posixrun: fd1: duplicate -22
+SOS posixrun: fd1: nonblocking -22
+SOS posixrun: fd1: blocking -22
+SOS posixrun: fd1: read -22
+SOS posixrun: fd1: write -22
+SOS posixrun: fd1: write_now -22
+SOS posixrun: fd1: pipe_write -22
+SOS posixrun: fd1: seek -22
+SOS posixrun: fd1: readable -22
+SOS posixrun: fd1: wait 0
+SOS posixrun: fd1: wait: a wait that timed out 0 kept the wake: true
+SOS posixrun: fd1: close 0
+SOS posixrun: fd1: close again -22
+SOS posixrun: fd1: posixrun: /bin/std-waits virtual status 0
+SOS posixrun: fd1: child first: ready 1
+SOS posixrun: fd1: child first: the pipe has nothing 0
+SOS posixrun: fd1: child first: status exited with code 0
+SOS posixrun: fd1: pipe first: wrote 1
+SOS posixrun: fd1: pipe first: ready 1
+SOS posixrun: fd1: pipe first: the child runs true
+SOS posixrun: fd1: pipe first: killed ended by signal 9 (SIGKILL)
+SOS posixrun: fd1: posixrun: /bin/std-waits any status 0
+SOS posixrun: fd1: task, a child that says its output: 60 lines, 0 on its error
+SOS posixrun: fd1: task, a child that says its error: 60 lines, 0 on its output
+SOS posixrun: fd1: thread, a child that says its output: 60 lines, 0 on its error
+SOS posixrun: fd1: thread, a child that says its error: 60 lines, 0 on its output
+SOS posixrun: fd1: posixrun: /bin/std-waits pipes status 0
+''' },
+]
+expect-absent = ["FAILED"]
+
+[case.same-as-host]
+package = "tests/std-spawn"
+files = { "data/notprogram" = "tests/std-spawn/data/notprogram", "data/plain.txt" = "tests/std-spawn/data/plain.txt" }
+prefix = "SOS posixrun: fd1: "
+then = "posixrun: /bin/std-spawn status 0"
+
+[[case]]
+name = "std_spawn_mutant_folder"
+# A directory in place of a program is told as the file server tells it, and not
+# as a host does.
+like = "std_spawn"
+red-by = ["the guest's line 2 is 'folder: launch"]
+
+[[case.mutate]]
+package = "rt/stdport"
+file = "src/procs.saw"
+old = "                if error == NsErr.EISDIR as UInt8 as Int || error == NsErr.EINVAL as UInt8 as Int {\n"
+new = "                if false {\n"
+
+[[case]]
+name = "std_spawn_mutant_first_look"
+# The start does not look at the signal pipe once `procd` has its set: a
+# `SIGTERM` that came before it was posted to the pipe, where nobody reads, and
+# the child it was meant for runs on to the `SIGKILL` that follows the grace.
+like = "std_spawn"
+red-by = ["the guest's line 19 is 'grouped: "]
+
+[[case.mutate]]
+package = "rt/stdport"
+file = "src/lib.saw"
+old = "        first_look(&procs.outlet!, kept.ignored)"
+new = "        let _ = kept.ignored"
+
+[[case]]
+name = "std_spawn_mutant_watch_kept"
+# A watch leaves its signal in the set `procd` ends the process by: the `SIGUSR1`
+# the program sends itself ends it, by a signal and not by status 0.
+like = "std_spawn"
+red-by = ["missing expected output 'SOS posixrun: fd1: posixrun: /bin/std-spawn status 0"]
+
+[[case.mutate]]
+package = "rt/stdproc"
+file = "src/procs.saw"
+old = "            try self.signals.watch(signal)\n            let set = default_set(self.ignored) & ~self.signals.watched()\n"
+new = "            try self.signals.watch(signal)\n            let set = default_set(self.ignored)\n"
+
+[[case]]
+name = "std_spawn_mutant_no_sigchld"
+# The `SIGCHLD` that comes off the signal pipe marks nobody: a task that waits
+# for a child's end that is still running is never told it came, and the kernel
+# finds every thread of the program parked on nothing.
+like = "std_spawn"
+red-by = ["missing expected output 'SOS posixrun: fd1: posixrun: /bin/std-spawn status 0"]
+
+[[case.mutate]]
+package = "rt/stdport"
+file = "src/virtuals.saw"
+old = "                            let _ = at[0].procs.children.arrived(&m)"
+new = "                            let _ = 0"
+
+[[case]]
+name = "std_spawn_mutant_virtual_wait"
+# A thread's wait for a child's end or for several descriptors is refused: std
+# naps by the clock one pause after another while the child computes.
+like = "std_spawn"
+red-by = ["missing expected output 'SOS posixrun: fd1: few pauses: true"]
+
+[[case.mutate]]
+package = "rt/stdport"
+file = "src/signals.saw"
+old = "public func wait_virtual(fd: Int, ends: UInt64) unsafe -> Int {\n"
+new = "public func wait_virtual(fd: Int, ends: UInt64) unsafe -> Int {\n    if true { return answer(TAG_EXHAUSTED, 0) }\n"
+
+[[case]]
+name = "std_spawn_mutant_wake_taken"
+# A thread's wait for a virtual descriptor does not make again the wake it took:
+# the park that follows it, which waits for nothing else, is never ended.
+like = "std_spawn"
+red-by = ["QEMU hung"]
+timeout-red = "the park that follows a wait for a descriptor was to be ended by the wake that wait took, and nothing else wakes it, so only the harness's timeout ends the machine"
+timeout-s = 60
+
+[[case.mutate]]
+package = "rt/stdport"
+file = "src/signals.saw"
+old = "    if woken {\n        let _ = sos_thread_wake(own_thread_id())\n    }\n"
+new = ""
+
+[[case]]
+name = "std_spawn_mutant_bytes"
+# An argument is made through a String and its replacement on the way to the
+# child: the bytes it says are not the ones it was given.
+like = "std_spawn"
+red-by = ["the guest's line"]
+
+[[case.mutate]]
+package = "rt/stdport"
+file = "src/procs.saw"
+old = "        try! out.push(bytes_of(words[i]))\n"
+new = "        var raw = bytes_of(words[i])\n        var k = 0\n        while k < raw.len() {\n            if raw[k] > 0x7F { raw[k] = 0x3F }\n            k = k + 1\n        }\n        try! out.push(move raw)\n"
+
+[[case]]
+name = "std_spawn_mutant_whole_asks"
+# A descriptor made for each wait asks its pairs as new questions: the pipe that
+# says nothing gains one held `Poll` for each wait, and past the sixteenth a
+# pipe's ring is full and the next call on it waits in the thread that would take
+# the answers. The kernel finds every thread blocked, and stops the machine.
+like = "std_spawn"
+red-by = ["missing expected output 'SOS posixrun: fd1: task, a child that says its output: 60 lines, 0 on its error"]
+
+[[case.mutate]]
+package = "rt/stdreactor"
+file = "src/table.saw"
+old = "            if self.entries[at].asked || self.entries[at].retry_at != 0 {\n                return\n            }\n            let key = self.fresh()"
+new = "            let key = self.fresh()"

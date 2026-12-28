@@ -1,0 +1,77 @@
+//! The pipe seams: a pipe between this process and a child it is about to start.
+//!
+//! The pipe service makes both ends in one request, and the core keeps each as a
+//! descriptor of its own, the lowest free ones from 3 up (a program started with
+//! a standard stream closed would otherwise hand a child an end as that stream).
+//! The end this process keeps is marked not to wait, as the ABI says, and the
+//! other blocks. Nothing here closes on exec: a child is given the descriptors
+//! it is told of and no others.
+
+import nsproto.{FileKind}
+import sosstd.core.{Core}
+import sosstdport.files.{core, failed}
+import sosstdport.procs.{port}
+import sosstdstart.tags.{TAG_EXHAUSTED, TAG_INVALID, TAG_UNSUPPORTED, TAG_WOULD_BLOCK, TAG_BROKEN_PIPE, tag_of}
+import sosstdport.words.{answer}
+
+/// The write end's access mode, in the flags of a description.
+static W_WRONLY: UInt32 = 1
+
+/// The first descriptor a pipe's end may have.
+static FIRST_END: Int = 3
+
+/// A pipe: the read end in `ends_out[0]` and the write end in `ends_out[1]`,
+/// `ours` (0 the read end, 1 the write end) the one this process keeps.
+@export("__saw_rt_pipe_open")
+func rt_pipe_open(ends_out: UnsafePointer<Int>, ours: Int) unsafe -> Int {
+    if ours != 0 && ours != 1 {
+        return answer(TAG_INVALID, 0)
+    }
+    let piped = port()[0].piped
+    if piped < 0 {
+        return answer(TAG_UNSUPPORTED, 0)
+    }
+    let c = core()
+    let made = try c[0].kernel.make_pipe(piped, false) catch { return answer(TAG_EXHAUSTED, 0) }
+    let (read_conn, write_conn) = made
+    let read_fd = try c[0].adopt_from(FIRST_END, read_conn, FileKind.Pipe, 0) catch {
+        c[0].kernel.release(read_conn)
+        c[0].kernel.release(write_conn)
+        return failed(&error)
+    }
+    let write_fd = try c[0].adopt_from(FIRST_END, write_conn, FileKind.Pipe, W_WRONLY) catch {
+        let _ = c[0].close(read_fd)
+        c[0].kernel.release(write_conn)
+        return failed(&error)
+    }
+    let mine = if ours == 0 { read_fd } else { write_fd }
+    try c[0].set_nonblocking(mine, true) catch {
+        let _ = c[0].close(read_fd)
+        let _ = c[0].close(write_fd)
+        return failed(&error)
+    }
+    ends_out[0] = read_fd
+    ends_out[1] = write_fd
+    return 0
+}
+
+/// One write of `count` bytes to the write end this process kept: how many it
+/// took, or `-WouldBlock` when the pipe is full and `-BrokenPipe` when nobody
+/// can read it. It raises no signal.
+@export("__saw_rt_pipe_write")
+func rt_pipe_write(fd: Int, bytes: UnsafeConstPointer<Int8>, count: Int) unsafe -> Int {
+    if count < 1 {
+        return answer(TAG_INVALID, 0)
+    }
+    borrow let from = ((bytes as UInt) as UnsafePointer<UInt8>)[0..count] {
+        match core()[0].write_now(fd, &from) {
+            case Ok(n) -> return n,
+            case Err(e) -> {
+                if e.code() == 11 {
+                    return answer(TAG_WOULD_BLOCK, 0)
+                }
+                return failed(&e)
+            },
+        }
+    }
+}

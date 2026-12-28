@@ -1,0 +1,385 @@
+// A spawn through the client, over `procd`'s core: the requests in order, the
+// pid, the descriptors the child has, and what is left behind when a step is
+// refused or this side fails in the middle.
+
+import procproto.{Errno, FLAG_SETPGROUP, FdKind, ProcOp}
+import sosstdproc.fake.{RigLine}
+import sosstdproc.harness.{check}
+import sosstdproc.error.{ProcError}
+import sosstdproc.procs.{ChildState, Guard, Procs, SpawnError}
+import sosstdproc.signals.{WatchError}
+import sosstdproc.{text, ChildFd, PlanError, SpawnSpec}
+
+static BEGIN: Int = ProcOp.SpawnBegin as Int
+static ARGS: Int = ProcOp.SpawnArgs as Int
+static FDS: Int = ProcOp.SpawnFds as Int
+static GO: Int = ProcOp.SpawnGo as Int
+static CLEAR: Int = ProcOp.GroupRuns as Int
+
+func spec_with(extra: Int, fds: Vector<ChildFd>) -> SpawnSpec {
+    var args = Vector<Vector<UInt8>>()
+    try! args.push(text("prog"))
+    var i = 0
+    while i < extra {
+        try! args.push(text("an argument that makes the block longer, and longer, and longer"))
+        i = i + 1
+    }
+    SpawnSpec(image: 1, args: move args, env: Vector<Vector<UInt8>>(), cwd: text("/"), fds: move fds,
+              flags: 0, pgroup: 0, umask: 18)
+}
+
+func fd(number: Int, source: Int) -> ChildFd {
+    ChildFd(number: number, kind: FdKind.Pipe, flags: 0, source: source)
+}
+
+func procs() -> Procs {
+    Procs.new(0, Guard(at: 0, stack: 0, len: 0))
+}
+
+func main() unsafe {
+    in_order()
+    long_block_is_pieces()
+    only_the_descriptors_it_is_given()
+    refused_by_procd()
+    refused_in_the_middle_leaves_nothing()
+    this_side_fails_in_the_middle()
+    this_side_fails_at_the_descriptors_and_at_the_end()
+    plan_refusals()
+    the_status_of_a_child()
+    signalling()
+    what_a_child_ignores()
+    a_signal_to_a_leaders_group()
+    bytes_go_as_they_are()
+    no_procd()
+}
+
+func is_trail(line: &RigLine, want: &[Int]) -> Bool {
+    let t = line.trail()
+    if t.len() != want.len() {
+        return false
+    }
+    var i = 0
+    while i < want.len() {
+        if t[i] != want[i] {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+func in_order() unsafe {
+    let line = RigLine.new()
+    let p = procs()
+    let pid = try! p.spawn(&line, &spec_with(0, Vector<ChildFd>()))
+    check(pid == 2 && line.process_count() == 2, "a pid, and procd holds the child")
+    check(is_trail(&line, &[BEGIN, GO]), "SpawnBegin, then SpawnGo")
+    check(line.half_built() == 0, "nothing is half built")
+}
+
+func long_block_is_pieces() unsafe {
+    let line = RigLine.new()
+    let p = procs()
+    let pid = try! p.spawn(&line, &spec_with(300, Vector<ChildFd>()))
+    check(pid == 2, "a block of many pieces is spawned")
+    let t = line.trail()
+    check(t[0] == BEGIN && t[t.len() - 1] == GO && t.len() > 3, "SpawnArgs between")
+    var args = 0
+    var i = 1
+    while i < t.len() - 1 {
+        if t[i] == ARGS {
+            args = args + 1
+        }
+        i = i + 1
+    }
+    check(args == t.len() - 2, "and nothing else between")
+}
+
+/// The child has the descriptors it is given, each at its own number, and no
+/// other.
+func only_the_descriptors_it_is_given() unsafe {
+    let line = RigLine.new()
+    let p = procs()
+    var fds = Vector<ChildFd>()
+    try! fds.push(fd(0, 5))
+    try! fds.push(fd(1, 6))
+    try! fds.push(fd(2, 7))
+    try! fds.push(fd(9, 8))
+    try! fds.push(fd(12, 10))
+    let pid = try! p.spawn(&line, &spec_with(0, move fds))
+    let got = line.fds_of(pid)
+    check(got.len() == 5 && got[0] == 0 && got[1] == 1 && got[2] == 2 && got[3] == 9 && got[4] == 12,
+          "the numbers it was given, in order")
+    check(is_trail(&line, &[BEGIN, FDS, FDS, GO]), "four to a message")
+    let sources = line.carried()
+    check(sources.len() == 5 && sources[0] == 5 && sources[1] == 6 && sources[2] == 7 && sources[3] == 8
+              && sources[4] == 10, "a sibling of each descriptor named, in order")
+    let none = try! p.spawn(&line, &spec_with(0, Vector<ChildFd>()))
+    check(line.fds_of(none).len() == 0, "and a child given none has none")
+}
+
+func refused_by_procd() unsafe {
+    let line = RigLine.new()
+    let p = procs()
+    line.fail_next_create(Errno.EAGAIN)
+    match p.spawn(&line, &spec_with(0, Vector<ChildFd>())) {
+        case Ok(_) -> check(false, "a spawn procd cannot make"),
+        case Err(e) -> {
+            match e {
+                case Failed(why) -> check(why == ProcError.Refused(Errno.EAGAIN), "is its errno"),
+                case Plan(_) -> check(false, "not a plan's"),
+            }
+        },
+    }
+    check(line.half_built() == 0, "nothing is left half built")
+    let pid = try! p.spawn(&line, &spec_with(0, Vector<ChildFd>()))
+    check(pid > 1, "and the next spawn is made")
+}
+
+/// A step that `procd` refuses (a descriptor number twice is refused by the
+/// plan, a count that disagrees by the server) leaves the next spawn free.
+func refused_in_the_middle_leaves_nothing() unsafe {
+    let line = RigLine.new()
+    let p = procs()
+    var i = 0
+    while i < 3 {
+        line.fail_on(2 + i)
+        let tried = p.spawn(&line, &spec_with(300, Vector<ChildFd>()))
+        check(tried.is_err(), "a spawn whose call {2 + i} fails on this side is refused")
+        i = i + 1
+    }
+    check(line.half_built() == 0, "none is left half built")
+    let pid = try! p.spawn(&line, &spec_with(300, Vector<ChildFd>()))
+    check(pid > 1 && line.process_count() == 2, "and the next one is made")
+}
+
+/// This side fails after procd took `SpawnBegin`: the next request is the one
+/// that clears it.
+func this_side_fails_in_the_middle() unsafe {
+    let line = RigLine.new()
+    let p = procs()
+    line.fail_on(2)
+    let tried = p.spawn(&line, &spec_with(300, Vector<ChildFd>()))
+    check(tried.is_err(), "refused")
+    check(line.half_built() == 0, "and procd holds no half-built spawn")
+    let t = line.trail()
+    check(t[0] == BEGIN && t[t.len() - 1] == CLEAR, "the last request cleared it")
+    let pid = try! p.spawn(&line, &spec_with(300, Vector<ChildFd>()))
+    check(pid > 1, "the next is made")
+}
+
+func plan_refusals() unsafe {
+    let line = RigLine.new()
+    let p = procs()
+    var twice = Vector<ChildFd>()
+    try! twice.push(fd(3, 5))
+    try! twice.push(fd(3, 6))
+    match p.spawn(&line, &spec_with(0, move twice)) {
+        case Ok(_) -> check(false, "one number twice"),
+        case Err(e) -> {
+            match e {
+                case Plan(why) -> check(why == PlanError.Fds, "is the plan's"),
+                case Failed(_) -> check(false, "not the server's"),
+            }
+        },
+    }
+    var far = Vector<ChildFd>()
+    try! far.push(fd(500, 5))
+    check(p.spawn(&line, &spec_with(0, move far)).is_err(), "a number outside the table")
+    var huge = Vector<Vector<UInt8>>()
+    var big = StringBuilder()
+    var i = 0
+    while i < 140_000 {
+        try! big.append("a")
+        i = i + 1
+    }
+    try! huge.push(text(big.build()))
+    let long = SpawnSpec(image: 1, args: move huge, env: Vector<Vector<UInt8>>(), cwd: text("/"),
+                         fds: Vector<ChildFd>(), flags: 0, pgroup: 0, umask: 18)
+    match p.spawn(&line, &long) {
+        case Ok(_) -> check(false, "an argument over ARG_MAX"),
+        case Err(e) -> {
+            match e {
+                case Plan(why) -> check(why == PlanError.TooBig, "is too big"),
+                case Failed(_) -> check(false, "not the server's"),
+            }
+        },
+    }
+    check(line.calls() == 0, "nothing was sent for any of them")
+}
+
+func the_status_of_a_child() unsafe {
+    let line = RigLine.new()
+    let p = procs()
+    let pid = try! p.spawn(&line, &spec_with(0, Vector<ChildFd>()))
+    check(try! p.status(&line, pid) == ChildState.Running, "a child that runs")
+    line.exit(pid, 3)
+    check(try! p.status(&line, pid) == ChildState.Ended(0x0300), "its status, without the reap")
+    check(try! p.status(&line, pid) == ChildState.Ended(0x0300), "and again")
+    check(try! p.reap(&line, pid) == ChildState.Ended(0x0300), "the reap answers it")
+    check(p.status(&line, pid).is_err(), "and then there is no such child")
+    match p.status(&line, pid) {
+        case Err(e) -> check(e == ProcError.Refused(Errno.ECHILD), "ECHILD"),
+        case Ok(_) -> check(false, "no child"),
+    }
+}
+
+/// A signal to the child, or to the group it leads; and whether the group runs.
+func signalling() unsafe {
+    let line = RigLine.new()
+    let p = procs()
+    var args = Vector<Vector<UInt8>>()
+    try! args.push(text("prog"))
+    let leader = SpawnSpec(image: 1, args: move args, env: Vector<Vector<UInt8>>(), cwd: text("/"),
+                           fds: Vector<ChildFd>(), flags: FLAG_SETPGROUP, pgroup: 0, umask: 18)
+    let pid = try! p.spawn(&line, &leader)
+    var more = Vector<Vector<UInt8>>()
+    try! more.push(text("prog"))
+    let joiner = SpawnSpec(image: 1, args: move more, env: Vector<Vector<UInt8>>(), cwd: text("/"),
+                           fds: Vector<ChildFd>(), flags: FLAG_SETPGROUP, pgroup: pid, umask: 18)
+    let other = try! p.spawn(&line, &joiner)
+    check(try! p.group_runs(&line, pid), "the group the child leads runs")
+    try! p.signal(&line, pid, false, 15)
+    check(line.posted(pid, 15) == 1 && line.posted(other, 15) == 0, "a signal to the child is posted to it alone")
+    try! p.signal(&line, pid, true, 15)
+    check(line.posted(pid, 15) == 2 && line.posted(other, 15) == 1, "and one to its group reaches both")
+    check(p.signal(&line, 99, false, 15).is_err(), "no such child")
+    check(p.signal(&line, 99, true, 15).is_err(), "no such group")
+    line.exit(pid, 0)
+    check(try! p.group_runs(&line, pid), "a group runs while a member does")
+    line.exit(other, 0)
+    check(not (try! p.group_runs(&line, pid)), "and not once both ended")
+}
+
+/// The same where the failing call is a `SpawnFds`, and where it is `SpawnGo`.
+func this_side_fails_at_the_descriptors_and_at_the_end() unsafe {
+    let line = RigLine.new()
+    let p = procs()
+    var fds = Vector<ChildFd>()
+    var i = 0
+    while i < 6 {
+        try! fds.push(fd(i, 5 + i))
+        i = i + 1
+    }
+    line.fail_on(2)
+    let first = p.spawn(&line, &spec_with(0, fds.copy()))
+    check(first.is_err() && line.half_built() == 0, "a failure at the first SpawnFds leaves nothing half built")
+    line.fail_on(3)
+    let second = p.spawn(&line, &spec_with(0, fds.copy()))
+    check(second.is_err() && line.half_built() == 0, "and at the second")
+    line.fail_on(4)
+    let third = p.spawn(&line, &spec_with(0, fds.copy()))
+    check(third.is_err() && line.half_built() == 0, "and at SpawnGo")
+    let t = line.trail()
+    check(t[t.len() - 1] == CLEAR, "which is cleared")
+    let pid = try! p.spawn(&line, &spec_with(0, move fds))
+    check(pid > 1 && line.process_count() == 2, "and the next is made")
+}
+
+/// A child starts with every signal at its default, whatever this process ignores
+/// or has taken to watch: `nohup` makes a program that ignores `SIGHUP`, and the
+/// program it starts is ended by it.
+func what_a_child_ignores() unsafe {
+    let line = RigLine.new()
+    let hup = 1 as UInt64
+    let p = Procs.new(hup | 4, Guard(at: 0, stack: 0, len: 0))
+    let first = try! p.spawn(&line, &spec_with(0, Vector<ChildFd>()))
+    check(line.ignored_of(first) == 0, "a child ignores nothing the process ignores")
+    try! p.watch(&line, 2)
+    let second = try! p.spawn(&line, &spec_with(0, Vector<ChildFd>()))
+    check(line.ignored_of(second) == 0, "nor what it watches")
+}
+
+/// The group a child leads, and the child, are signalled; one that has ended
+/// and is reaped, or that nobody is left in, is no error.
+func a_signal_to_a_leaders_group() unsafe {
+    let line = RigLine.new()
+    let p = procs()
+    var args = Vector<Vector<UInt8>>()
+    try! args.push(text("prog"))
+    let leader = SpawnSpec(image: 1, args: move args, env: Vector<Vector<UInt8>>(), cwd: text("/"),
+                           fds: Vector<ChildFd>(), flags: FLAG_SETPGROUP, pgroup: 0, umask: 18)
+    let pid = try! p.spawn(&line, &leader)
+    var more = Vector<Vector<UInt8>>()
+    try! more.push(text("prog"))
+    let joiner = SpawnSpec(image: 1, args: move more, env: Vector<Vector<UInt8>>(), cwd: text("/"),
+                           fds: Vector<ChildFd>(), flags: FLAG_SETPGROUP, pgroup: pid, umask: 18)
+    let member = try! p.spawn(&line, &joiner)
+    try! p.signal_group(&line, pid, 15)
+    check(line.posted(pid, 15) == 1 && line.posted(member, 15) == 1, "the leader and its members")
+    line.exit(pid, 0)
+    line.exit(member, 0)
+    try! p.signal_group(&line, pid, 15)
+    check(try! p.reap(&line, pid) == ChildState.Ended(0), "reaped")
+    try! p.signal_group(&line, pid, 15)
+    check(p.signal_group(&line, 0, 15).is_err(), "pid 0 is no child")
+}
+
+/// An argument, a variable and the directory are bytes from the spec to the
+/// block procd reads, and none of them is changed for being no text.
+func bytes_go_as_they_are() unsafe {
+    let line = RigLine.new()
+    let p = procs()
+    var args = Vector<Vector<UInt8>>()
+    var word = Vector<UInt8>()
+    try! word.push(0x61)
+    try! word.push(0xFF)
+    try! word.push(0x80)
+    try! args.push(word.copy())
+    var env = Vector<Vector<UInt8>>()
+    var one = text("K=")
+    try! one.push(0xFE)
+    try! env.push(one.copy())
+    var dir = text("/")
+    try! dir.push(0xC3)
+    let spec = SpawnSpec(image: 1, args: move args, env: move env, cwd: dir.copy(), fds: Vector<ChildFd>(),
+                         flags: 0, pgroup: 0, umask: 18)
+    let pid = try! p.spawn(&line, &spec)
+    check(same(&line.arg_of(pid, 0), &word), "the argument is the bytes it was")
+    check(same(&line.env_of(pid, 0), &one), "so is the variable")
+    check(same(&line.cwd_of(pid), &dir), "and the directory")
+}
+
+func same(a: &Vector<UInt8>, b: &Vector<UInt8>) -> Bool {
+    if a.len() != b.len() {
+        return false
+    }
+    var i = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+/// A process with no connection to `procd` is told so, as a refusal that is not
+/// an ended one: nothing is asked of it.
+func no_procd() unsafe {
+    let line = RigLine.new()
+    let p = procs()
+    line.make_absent()
+    match p.spawn(&line, &spec_with(0, Vector<ChildFd>())) {
+        case Ok(_) -> check(false, "a spawn with no procd"),
+        case Err(e) -> {
+            match e {
+                case Failed(why) -> check(why == ProcError.Absent, "is Absent"),
+                case Plan(_) -> check(false, "not the plan's"),
+            }
+        },
+    }
+    match p.status(&line, 2) {
+        case Err(e) -> check(e == ProcError.Absent, "a look is Absent"),
+        case Ok(_) -> check(false, "a look with no procd"),
+    }
+    match p.signal(&line, 2, false, 15) {
+        case Err(e) -> check(e == ProcError.Absent, "a signal is Absent"),
+        case Ok(_) -> check(false, "a signal with no procd"),
+    }
+    match p.watch(&line, 2) {
+        case Err(e) -> check(e == WatchError.Procd(ProcError.Absent), "a watch is Absent"),
+        case Ok(_) -> check(false, "a watch with no procd"),
+    }
+    check(not (p.signals.watched() != 0), "and nothing is left watched")
+}

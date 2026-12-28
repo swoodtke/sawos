@@ -1,7 +1,7 @@
 // `SetPgid`, `SetSid`, `GetPgid` and `GetSid`: each refusal, and what a group
 // is once its members are gone.
 
-import procproto.{Errno, FLAG_EXEC, ProcRequest}
+import procproto.{Errno, FLAG_EXEC, FLAG_SETPGROUP, ProcRequest}
 import procserve.bench.{Plan, Rig}
 
 func check(ok: Bool, what: String) {
@@ -199,4 +199,130 @@ func main() {
     a_session_is_refused_while_its_number_is_a_group_others_are_in()
     a_parent_may_not_place_a_child_of_another_session_that_stayed_behind()
     an_exec_keeps_the_session_and_group_the_process_began()
+    a_group_counts_a_member_that_is_half_built()
+    a_spawn_abandoned_tells_nobody()
+    a_kill_by_pid_reaches_a_member_that_is_half_built()
+    a_half_built_child_that_was_sent_sigkill_does_not_run()
+}
+
+/// A group a spawn is half-way into: the child is counted by a look at the
+/// group, and told what the group is sent, never a child that outlives the
+/// kill.
+func a_group_counts_a_member_that_is_half_built() {
+    var r = Rig.new()
+    let a = r.boot()
+    let ca = r.conn_of(a)
+    let x = r.child_of(a)
+    let b = r.child_of(a)
+    let cb = r.conn_of(b)
+    check(errno_of(&var r, ca, ProcRequest.SetPgid(x, 0)) == Errno.Ok, "x leads a group")
+    r.exit(x, 0)
+    check(id_of(&var r, ca, ProcRequest.GroupRuns(x)) == 0, "a group of the dead does not run")
+    var plan = Plan.minimal()
+    plan.pgroup = x
+    var s = r.begin(cb, &plan, FLAG_SETPGROUP)
+    check(r.is_ok(&s), "b begins a spawn into the group")
+    check(id_of(&var r, ca, ProcRequest.GroupRuns(x)) == 1, "the child is counted")
+    check(errno_of(&var r, ca, ProcRequest.KillGroup(x, 15)) == Errno.Ok, "a signal to the group")
+    s = r.rest(cb, &plan)
+    s = r.fds(cb, &plan)
+    s = r.go(cb, 0)
+    check(r.is_ok(&s), "the spawn is made")
+    let c = r.reply(&s).id
+    check(r.core.host.posts(r.kpid_of(c), 15) == 1, "the child was told")
+    check(id_of(&var r, ca, ProcRequest.GroupRuns(x)) == 1, "and it runs")
+}
+
+/// The other ways to name a group, and everybody, reach the half-built child
+/// as `KillGroup` does.
+func a_kill_by_pid_reaches_a_member_that_is_half_built() {
+    var which = 0
+    while which < 3 {
+        var r = Rig.new()
+        let a = r.boot()
+        let ca = r.conn_of(a)
+        let b = r.child_of(a)
+        let cb = r.conn_of(b)
+        var plan = Plan.minimal()
+        var s = r.begin(cb, &plan, 0)
+        check(r.is_ok(&s), "b begins a spawn into the group it is in")
+        var who = 0
+        if which == 1 { who = -1 }
+        if which == 2 {
+            // b leads a group of its own, which the half-built child joins.
+            check(errno_of(&var r, ca, ProcRequest.SetPgid(b, 0)) == Errno.Ok, "b leads a group")
+            who = -b
+        }
+        check(errno_of(&var r, ca, ProcRequest.Kill(who, 15)) == Errno.Ok, "a signal to {who}")
+        s = r.rest(cb, &plan)
+        s = r.fds(cb, &plan)
+        s = r.go(cb, 0)
+        check(r.is_ok(&s), "the spawn is made")
+        let c = r.reply(&s).id
+        check(r.core.host.posts(r.kpid_of(c), 15) == 1, "the child was told: {who}")
+        which = which + 1
+    }
+    // A signal to one process is not the half-built child's.
+    var r = Rig.new()
+    let a = r.boot()
+    let ca = r.conn_of(a)
+    let b = r.child_of(a)
+    let cb = r.conn_of(b)
+    var plan = Plan.minimal()
+    var s = r.begin(cb, &plan, 0)
+    check(errno_of(&var r, ca, ProcRequest.Kill(b, 15)) == Errno.Ok, "a signal to b")
+    s = r.rest(cb, &plan)
+    s = r.fds(cb, &plan)
+    s = r.go(cb, 0)
+    let c = r.reply(&s).id
+    check(r.core.host.posts(r.kpid_of(c), 15) == 0, "is not the child's")
+}
+
+/// The same for a group that is only the spawner's own, and for one with no
+/// signal.
+func a_spawn_abandoned_tells_nobody() {
+    var r = Rig.new()
+    let a = r.boot()
+    let ca = r.conn_of(a)
+    let b = r.child_of(a)
+    let cb = r.conn_of(b)
+    var plan = Plan.minimal()
+    var s = r.begin(cb, &plan, 0)
+    check(r.is_ok(&s), "b begins a spawn into its group")
+    check(errno_of(&var r, ca, ProcRequest.KillGroup(1, 15)) == Errno.Ok, "a signal to the group")
+    check(errno_of(&var r, cb, ProcRequest.GroupRuns(1)) == Errno.EINVAL, "a request that is not a spawn's abandons it")
+    s = r.begin(cb, &plan, 0)
+    s = r.rest(cb, &plan)
+    s = r.fds(cb, &plan)
+    s = r.go(cb, 0)
+    let c = r.reply(&s).id
+    check(r.core.host.posts(r.kpid_of(c), 15) == 0, "the next spawn is not told of it")
+}
+
+/// A child that is half built and has been sent `SIGKILL` is dead at its start:
+/// a look at its group does not count it from then on, so that a program that
+/// stops after `SpawnBegin` does not keep another's kill of the group waiting. The
+/// spawn, if it goes on, answers a pid whose status is that signal.
+func a_half_built_child_that_was_sent_sigkill_does_not_run() {
+    var r = Rig.new()
+    let a = r.boot()
+    let ca = r.conn_of(a)
+    let x = r.child_of(a)
+    let b = r.child_of(a)
+    let cb = r.conn_of(b)
+    check(errno_of(&var r, ca, ProcRequest.SetPgid(x, 0)) == Errno.Ok, "x leads a group")
+    r.exit(x, 0)
+    var plan = Plan.minimal()
+    plan.pgroup = x
+    var s = r.begin(cb, &plan, FLAG_SETPGROUP)
+    check(r.is_ok(&s), "b begins a spawn into the group")
+    check(id_of(&var r, ca, ProcRequest.GroupRuns(x)) == 1, "the child is counted")
+    check(errno_of(&var r, ca, ProcRequest.KillGroup(x, 9)) == Errno.Ok, "SIGKILL to the group")
+    check(id_of(&var r, ca, ProcRequest.GroupRuns(x)) == 0, "it is not counted from then on")
+    s = r.rest(cb, &plan)
+    s = r.fds(cb, &plan)
+    s = r.go(cb, 0)
+    check(r.is_ok(&s), "the spawn goes on")
+    let c = r.reply(&s).id
+    check(r.core.host.kills(r.kpid_of(c)) == 1, "and the child it makes is ended at its start")
 }

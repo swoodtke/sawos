@@ -1,0 +1,107 @@
+//! The children whose end a task waits for.
+//!
+//! A task that waits for a child's end puts it on this list and then asks `procd`
+//! once, without waiting. `procd` posts `SIGCHLD` at each death and keeps it while
+//! a process's pipe is full, so the signal marks every task on the list and
+//! empties it, and each task asks again. The task lists first and asks after: a
+//! death between the two is the signal's to see, when the task is already on the
+//! list, or the ask's.
+//!
+//! The list has a lock of its own, which is held across no call of `procd`: the
+//! thread that takes the signal off the pipe marks the tasks and asks nothing,
+//! so it is not held up by a spawn.
+
+import sosstdproc.lock.{Cell}
+import sosstdproc.marks.{Marker}
+
+struct Listed {
+    pid: Int,
+    token: Int,
+    /// The descriptor the question belongs to: one entry for each, whatever key
+    /// the table has asked it under since, so that a wait that runs out of time
+    /// leaves nothing behind.
+    owner: Int,
+}
+
+public struct Children: NoCopy {
+    private list: Cell<Vector<Listed>>,
+}
+
+extension Children {
+    public static func new() unsafe -> Children {
+        Children(list: Cell.new(Vector<Listed>()))
+    }
+
+    /// Put the task of `token`, which waits for child `pid`'s end on the
+    /// descriptor `owner`, on the list. A task is on it once, and a descriptor
+    /// has one entry: a later wait of the same token, or of the same descriptor
+    /// under another key, takes its place.
+    public func list(&self, pid: Int, token: Int, owner: Int) unsafe -> Result<Void, AllocError> {
+        borrow var l = self.list.lock() {
+            var i = l.len()
+            while i > 0 {
+                i = i - 1
+                if l[i].token == token || (owner >= 0 && l[i].owner == owner) {
+                    let last = l.len() - 1
+                    l.swap(i, last)
+                    let _ = l.pop()
+                }
+            }
+            try l.push(Listed(pid: pid, token: token, owner: owner))
+            return
+        }
+    }
+
+    /// The descriptor `owner` is closed: its entry goes.
+    public func unlist_owner(&self, owner: Int) unsafe {
+        borrow var l = self.list.lock() {
+            var i = l.len()
+            while i > 0 {
+                i = i - 1
+                if l[i].owner == owner {
+                    let last = l.len() - 1
+                    l.swap(i, last)
+                    let _ = l.pop()
+                }
+            }
+        }
+    }
+
+    /// The task of `token` waits no longer.
+    public func unlist(&self, token: Int) unsafe {
+        borrow var l = self.list.lock() {
+            var i = l.len()
+            while i > 0 {
+                i = i - 1
+                if l[i].token == token {
+                    let last = l.len() - 1
+                    l.swap(i, last)
+                    let _ = l.pop()
+                }
+            }
+        }
+    }
+
+    /// A `SIGCHLD` has come off the signal pipe: mark every task on the list, in
+    /// place and under the list's lock, and empty it. The tasks ask again. Answers
+    /// how many were marked. A mark takes no lock of this list and needs no
+    /// memory: it is a delivery to the reactor, whose table takes no lock of any
+    /// list, so the locks are taken in one order, the list's and then the table's.
+    public func arrived<M: Marker>(&self, m: &M) unsafe -> Int {
+        borrow var l = self.list.lock() {
+            let n = l.len()
+            var i = 0
+            while i < n {
+                m.mark(l[i].token)
+                i = i + 1
+            }
+            l.clear()
+            return n
+        }
+    }
+
+    /// How many tasks are on the list.
+    public func listed(&self) unsafe -> Int {
+        borrow var l = self.list.lock() { l.len() }
+    }
+}

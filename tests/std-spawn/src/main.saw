@@ -1,0 +1,333 @@
+// Processes through Saw's standard library, and nothing of this system: the
+// program starts itself as its children (the first argument names what a child
+// does), and says what it finds, line by line. The same lines are the output on
+// a Mac and on sawos. It runs in a directory that has `data/plain.txt`, which
+// may not be executed.
+//
+// With `none` it starts a file that may be executed and is no program. With
+// `watch` it holds a watch on `SIGINT` and says so, and ends when the signal
+// comes. With no argument it is the parent, and what it does is, in this order:
+//   missing    a program that is not there, a file that may not be executed, a
+//              directory in place of a program, and a directory that is not there;
+//   twelve     twelve children at once, each said hello on its standard
+//              output, which is read whole;
+//   early      a child that ends before anybody has asked after it;
+//   napper     a task that waits for a child that is still running, and is told
+//              when it ends;
+//   killed     a child that never ends, killed;
+//   grouped    one that leads a group, ended with a grace;
+//   arguments  an argument that is not text, whose bytes the child says;
+//   megabyte   a megabyte of lines through a child that says them back;
+//   storm      threads and tasks that start children, each of which ends by a number
+//              of its own, so that an answer that is another's shows;
+//   threads    two threads that each start a child and wait for it, many
+//              times, while a third sends this process a signal it watches;
+
+import std.console
+import std.data.{Data}
+import std.env.{Env}
+import std.path.{Path, SystemText}
+import std.process.{Child, Command, ExitStatus}
+import std.signal.{Signal, SignalWatch}
+import std.thread.{Thread}
+
+static CHILDREN: Int = 12
+static ROUNDS: Int = 20
+static LINES: Int = 150000
+
+func main() -> Int {
+    let mode = try Env.argument(1) catch { "parent" }
+    if mode == "echo" {
+        let which = try Env.argument(2) catch { "?" }
+        print("child {} says hello", which)
+        return 0
+    }
+    if mode == "quick" {
+        return 7
+    }
+    if mode == "hang" {
+        while true {
+            sleep(Duration.ms(5))
+        }
+    }
+    if mode == "none" {
+        // A file that may be executed and is no program. It is not in the
+        // parent's run: a host's copy of the file keeps no execute bit.
+        let text = Command(program: "data/notprogram")
+        match text.wait() {
+            case Ok(status) -> print("none: ran, {}", status),
+            case Err(e) -> print("none: {}", e),
+        }
+        return 0
+    }
+    if mode == "bytes" {
+        // Says the bytes of the argument it was given, which are not text.
+        let all = try! Env.system_args()
+        let raw = all[2].bytes()
+        var line = StringBuilder()
+        var i = 0
+        while i < raw.len() {
+            try! line.append(" ")
+            try! line.append(raw[i] as Int)
+            i = i + 1
+        }
+        print("bytes:{}", line.build())
+        return 0
+    }
+    if mode == "code" {
+        let text = try Env.argument(2) catch { "0" }
+        return text.to_int() ?? 0
+    }
+    if mode == "nap" {
+        sleep(Duration.ms(50))
+        return 3
+    }
+    if mode == "watch" {
+        // Says it is running once the watch is held, so that a `^C` that follows
+        // the line finds the signal taken out of what ends the process.
+        let watch = try! SignalWatch.watch(Signal.Interrupt)
+        print("spinning")
+        // Says nothing after it: whoever sent the signal reads no more.
+        try! watch.next()
+        return 0
+    }
+    if mode == "cat" {
+        let all = try console.read_all() catch {
+            print("cat: {}", error)
+            return 1
+        }
+        let text = try all.to_string() catch { return 2 }
+        print(text, terminator: "")
+        return 0
+    }
+    parent()
+    return 0
+}
+
+/// This program's path, which names the children.
+func me() -> String {
+    try! Env.argument(0)
+}
+
+func command(mode: String, extra: String) -> Command {
+    var c = Command(program: me())
+    try! c.arg(mode)
+    if extra != "" {
+        try! c.arg(extra)
+    }
+    move c
+}
+
+func parent() {
+    missing()
+    twelve()
+    early()
+    napper()
+    killed()
+    grouped()
+    arguments()
+    megabyte()
+    threads()
+    storm()
+}
+
+func missing() {
+    let nowhere = Command(program: "/no/such/program")
+    match nowhere.wait() {
+        case Ok(status) -> print("missing: ran, {}", status),
+        case Err(e) -> print("missing: {}", e),
+    }
+    let locked = Command(program: "data/plain.txt")
+    match locked.wait() {
+        case Ok(status) -> print("locked: ran, {}", status),
+        case Err(e) -> print("locked: {}", e),
+    }
+    let folder = Command(program: "./data")
+    match folder.wait() {
+        case Ok(status) -> print("folder: ran, {}", status),
+        case Err(e) -> print("folder: {}", e),
+    }
+    var there = command("quick", "")
+    there.working_directory(Path(s: "/no/such/directory"))
+    match there.wait() {
+        case Ok(status) -> print("directory: ran, {}", status),
+        case Err(e) -> print("directory: {}", e),
+    }
+}
+
+func twelve() {
+    var children = Vector<Child>()
+    var n = 0
+    while n < CHILDREN {
+        var c = command("echo", "{n}")
+        c.pipe_stdout()
+        let child = try c.spawn() catch {
+            print("twelve {}: spawn: {}", n, error)
+            return
+        }
+        try! children.push(move child)
+        n = n + 1
+    }
+    n = 0
+    while n < CHILDREN {
+        let out = try! children[n].output()
+        print("twelve {}: {} {}", n, out.stdout.trim_end(), out.exit_code)
+        n = n + 1
+    }
+}
+
+func early() {
+    let child = try! command("quick", "").spawn()
+    // Let it end before anybody asks.
+    var waited = 0
+    while waited < 50 {
+        sleep(Duration.ms(2))
+        waited = waited + 1
+    }
+    print("early: {}", try! child.wait())
+}
+
+func napper() {
+    let child = try! command("nap", "").spawn()
+    print("napper: {}", try! child.wait())
+}
+
+func killed() {
+    let child = try! command("hang", "").spawn()
+    print("killed: {}", try! child.kill())
+}
+
+/// A child that leads a group, signalled the instant it is started: the signal
+/// ends it as it does a child that has been running, whether it has told
+/// `procd` what ends it by yet or not.
+func grouped() {
+    var ended = 0
+    var round = 0
+    while round < 10 {
+        var c = command("hang", "")
+        c.new_process_group()
+        let child = try! c.spawn()
+        let done = try! child.terminate(Duration.ms(5000))
+        if done.status == ExitStatus.Signaled(number: 15) && not done.killed {
+            ended = ended + 1
+        }
+        round = round + 1
+    }
+    print("grouped: {} of 10 ended by SIGTERM", ended)
+}
+
+/// An argument that is not text reaches the child as it is: 0xFF is not changed.
+func arguments() {
+    var c = command("bytes", "")
+    var odd = Data()
+    let bytes: [UInt8; 4] = [0x61, 0xFF, 0x80, 0x62]
+    for k in 0..bytes.len() {
+        try! odd.push(bytes[k])
+    }
+    try! c.arg(try! SystemText(bytes: odd))
+    c.pipe_stdout()
+    let out = try! c.output()
+    print("arguments: {}", out.stdout.trim_end())
+}
+
+func megabyte() {
+    var input = StringBuilder()
+    var k = 0
+    while k < LINES {
+        try! input.append("line ")
+        try! input.append(k)
+        try! input.append("\n")
+        k = k + 1
+    }
+    let sent = input.build()
+    let c = command("cat", "")
+    let out = try! c.output(try! sent.to_data())
+    print("megabyte: sent {} got {} same {} status {}", sent.len(), out.stdout.len(), out.stdout == sent,
+          out.exit_code)
+}
+
+func threads() {
+    let watch = try! SignalWatch.watch(Signal.User1)
+    var a = try! Thread.spawn { loop_of("a") }
+    var b = try! Thread.spawn { loop_of("b") }
+    var c = try! Thread.spawn { signaller() }
+    let ra = a.join()
+    let rb = b.join()
+    let rc = c.join()
+    // The signals were sent to this process, and the watch has them: one came,
+    // or `next` would wait for good.
+    try! watch.next()
+    print("threads: a {} b {} signals sent {} and one came", ra, rb, rc > 0)
+    let _ = move watch
+}
+
+func loop_of(name: String) blocking -> Int {
+    var ok = 0
+    var n = 0
+    while n < ROUNDS {
+        let status = try! command("quick", "").wait()
+        if status == ExitStatus.Exited(code: 7) {
+            ok = ok + 1
+        }
+        n = n + 1
+    }
+    ok
+}
+
+func signaller() blocking -> Int {
+    var sent = 0
+    var n = 0
+    while n < ROUNDS {
+        try! Signal.User1.send_to_self()
+        sent = sent + 1
+        n = n + 1
+    }
+    sent
+}
+
+static STORM_ROUNDS: Int = 10
+
+/// The number a child of `who` in round `round` ends by.
+func code_of(who: Int, round: Int) -> Int {
+    (who * 31 + round * 7) % 250 + 1
+}
+
+func storm_task(who: Int) -> Int {
+    var wrong = 0
+    var round = 0
+    while round < STORM_ROUNDS {
+        let code = code_of(who, round)
+        let status = try! command("code", "{code}").wait()
+        if status != ExitStatus.Exited(code: code as Int32) {
+            wrong = wrong + 1
+        }
+        round = round + 1
+    }
+    wrong
+}
+
+func storm_thread(who: Int) blocking -> Int {
+    var wrong = 0
+    var round = 0
+    while round < STORM_ROUNDS {
+        let code = code_of(who, round)
+        let status = try! command("code", "{code}").wait()
+        if status != ExitStatus.Exited(code: code as Int32) {
+            wrong = wrong + 1
+        }
+        round = round + 1
+    }
+    wrong
+}
+
+/// Two threads and two tasks start children and wait for them at once, each child
+/// ending by a number that is its own: a status that is another child's is wrong.
+func storm() {
+    var a = try! Thread.spawn { storm_thread(1) }
+    var b = try! Thread.spawn { storm_thread(2) }
+    let group = TaskGroup()
+    let first = group.spawn(storm_task(3))
+    let second = group.spawn(storm_task(4))
+    let wrong = first.join() + second.join() + a.join() + b.join()
+    print("storm: {} children, {} wrong", 4 * STORM_ROUNDS, wrong)
+}

@@ -1,0 +1,135 @@
+// The signals `procd` ends the process by, and a watch that takes one out and
+// puts it back; what comes off the signal pipe and whom it marks.
+
+import procproto.{Errno}
+import sosstdproc.fake.{RigLine}
+import sosstdproc.harness.{check}
+import sosstdproc.marker.{Marks}
+import sosstdproc.procs.{Guard, Procs}
+import sosstdproc.error.{ProcError}
+import sosstdproc.signals.{WatchError}
+import sosstdstart.{default_set}
+
+static INT: Int = 2
+static TERM: Int = 15
+static USR1: Int = 10
+
+func bit(signal: Int) -> UInt64 {
+    (1 as UInt64) << ((signal - 1) as UInt64)
+}
+
+func main() unsafe {
+    a_watch_takes_a_signal_out()
+    a_refused_set_leaves_no_watch()
+    what_comes_off_the_pipe()
+    waits_that_run_out_leave_one_entry()
+}
+
+/// How a watch ended: 0 for taken, else the refusal's number.
+func code_of(r: &Result<Void, WatchError>) -> Int {
+    match r {
+        case Ok(_) -> 0,
+        case Err(e) -> {
+            if e == WatchError.Invalid {
+                return 1
+            }
+            if e == WatchError.Exists {
+                return 2
+            }
+            match e {
+                case Procd(why) -> {
+                    if why == ProcError.Refused(Errno.EINVAL) {
+                        return 3
+                    }
+                    if why == ProcError.Broken {
+                        return 4
+                    }
+                    return 5
+                },
+                case _ -> return 6,
+            }
+        },
+    }
+}
+
+func guard_of() -> Guard {
+    Guard(at: 0x1000, stack: 0x2000, len: 0x1000)
+}
+
+func a_watch_takes_a_signal_out() unsafe {
+    let marks = Marks.new()
+    let line = RigLine.new()
+    let p = Procs.new(0, guard_of())
+    try! p.watch(&line, INT)
+    check((line.default_set_of(1) & bit(INT)) == 0, "a watched signal is not procd's")
+    check((line.default_set_of(1) & bit(TERM)) != 0, "another still is")
+    try! p.watch(&line, TERM)
+    check((line.default_set_of(1) & (bit(INT) | bit(TERM))) == 0, "two watches take two out")
+    check(code_of(&p.watch(&line, INT)) == 2, "a signal is watched once")
+    check(code_of(&p.watch(&line, 0)) == 1 && code_of(&p.watch(&line, 65)) == 1,
+          "a number that is no signal")
+    p.unwatch(&line, &marks, INT)
+    check((line.default_set_of(1) & bit(INT)) != 0, "the end of a watch puts it back")
+    check((line.default_set_of(1) & bit(TERM)) == 0, "and the other stays out")
+    p.unwatch(&line, &marks, TERM)
+    check(line.default_set_of(1) == default_set(0), "both back")
+    try! p.watch(&line, INT)
+    check(p.default_signals() == (default_set(0) & ~bit(INT)), "the set the client holds is the one procd has")
+}
+
+/// `procd` refuses the set (a guard that lies past its stack): the watch is
+/// refused and no signal is left watched.
+func a_refused_set_leaves_no_watch() unsafe {
+    let line = RigLine.new()
+    let p = Procs.new(0, Guard(at: 0x3000, stack: 0x2000, len: 0x1000))
+    check(code_of(&p.watch(&line, INT)) == 3, "refused, and the answer is procd's")
+    check(p.signals.watched() == 0, "nothing is left watched")
+    line.fail_on(1)
+    let again = Procs.new(0, guard_of())
+    check(code_of(&again.watch(&line, INT)) == 4, "a line that fails is not a refusal")
+    check(code_of(&again.watch(&line, 0)) == 1, "a number that is no signal is the signal's own")
+    check(p.watch(&line, INT).is_err(), "and the signal can be asked for again")
+}
+
+func what_comes_off_the_pipe() unsafe {
+    let line = RigLine.new()
+    let p = Procs.new(0, guard_of())
+    let marks = Marks.new()
+    p.signals.arrived(INT, &marks)
+    check(marks.total() == 0 && p.signals.drain(INT) == 0, "a signal nobody watches is dropped")
+    try! p.watch(&line, INT)
+    p.signals.listen(INT, 100, &marks)
+    check(marks.total() == 0, "a task that waits is not marked yet")
+    p.signals.arrived(INT, &marks)
+    check(marks.count_of(100) == 1, "it is when the signal comes")
+    p.signals.arrived(INT, &marks)
+    check(marks.count_of(100) == 1, "and only once, being no longer on the list")
+    check(p.signals.drain(INT) == 2, "the deliveries are counted")
+    check(p.signals.drain(INT) == 0, "and taken")
+    p.signals.listen(INT, 101, &marks)
+    p.signals.arrived(INT, &marks)
+    p.signals.listen(INT, 102, &marks)
+    check(marks.count_of(102) == 1, "a task that waits for one that has come is marked at once")
+    let _ = p.signals.drain(INT)
+    p.signals.listen(INT, 103, &marks)
+    p.signals.listen(INT, 103, &marks)
+    p.unwatch(&line, &marks, INT)
+    check(marks.count_of(103) == 1, "a task that waits is marked when the watch ends, once")
+    check(p.signals.drain(INT) == 0, "the deliveries of an ended watch are forgotten")
+}
+
+/// A signal has one waiter: a hundred waits that run out of time, under a hundred
+/// keys, leave one entry, and the signal marks the last.
+func waits_that_run_out_leave_one_entry() unsafe {
+    let line = RigLine.new()
+    let p = Procs.new(0, guard_of())
+    let marks = Marks.new()
+    try! p.watch(&line, INT)
+    var key = 100
+    while key < 200 {
+        p.signals.listen(INT, key, &marks)
+        key = key + 1
+    }
+    p.signals.arrived(INT, &marks)
+    check(marks.total() == 1 && marks.count_of(199) == 1, "one mark, the last wait's")
+}

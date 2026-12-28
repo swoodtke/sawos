@@ -1,0 +1,192 @@
+//! The seams of `std.signal`, and the two descriptors `std.process` waits for a
+//! child by.
+//!
+//! A watch takes a signal out of the set `procd` ends the process by, so that it
+//! is posted to the signal pipe instead; what comes off the pipe is counted for
+//! the signal (`sosstdproc`'s `Signals`) and marks the tasks that wait for it. The
+//! descriptor a watch answers is virtual (`virtuals`), and lives for the process:
+//! ending a watch closes nothing.
+//!
+//! What came for an earlier watch is not the next one's. There is no generation
+//! in a post, so the signal pipe is taken off before a watch begins, which drops
+//! what a signal nobody watches brought, and only then is the table set and
+//! `Default` sent. In that order no signal is lost either: until `Default` is
+//! answered, a signal the process is not yet watching still ends it.
+
+import procproto.{Errno}
+import sosstdproc.{ProcError, WatchError}
+import sosstdport.procs.{PortLine, port}
+import sosstdport.reactor.{Deliver, PortQuestions}
+import sosstdport.virtuals.{VIRTUAL_BASE, close_virtual, is_virtual, open_any, open_child, pump,
+                            signal_descriptor}
+import sosstdport.words.{answer}
+import sosstdreactor.{Polled}
+import sosstdstart.tags.{TAG_BAD_DESCRIPTOR, TAG_EXHAUSTED, TAG_EXISTS, TAG_INVALID, TAG_UNSUPPORTED, TAG_WOULD_BLOCK}
+import sosstdport.procs.{proc_tag}
+import sosstdport.files.{core, failed}
+import sosstdport.kept.{kept_at, reactor}
+import sos.{sos_thread_wake}
+import sos.exec.{own_thread_id, sleep_calls, now_ns, reactor_generation, rt_wait_clear}
+
+/// The signal pipe's messages taken off now.
+func taken_off() unsafe {
+    pump(&Deliver())
+}
+
+/// The descriptor a watch of `signo` is waited on by, or `-tag`.
+@export("__saw_rt_signal_watch")
+func rt_signal_watch(signo: Int) unsafe -> Int {
+    if signo < 1 || signo > 64 {
+        return answer(TAG_INVALID, 0)
+    }
+    taken_off()
+    let line = PortLine()
+    let watched = port()[0].procs.watch(&line, signo)
+    match watched {
+        case Ok(_) -> return signal_descriptor(signo),
+        case Err(e) -> {
+            match e {
+                case Invalid -> return answer(TAG_INVALID, 0),
+                case Exists -> return answer(TAG_EXISTS, 0),
+                case NoMemory -> return answer(TAG_EXHAUSTED, 0),
+                case Procd(why) -> return answer(proc_tag(&why), 0),
+            }
+        },
+    }
+}
+
+/// The disposition the watch replaced is restored: `procd` ends the process by
+/// the signal again, and a task that waited for it is told, for none will come.
+@export("__saw_rt_signal_unwatch")
+func rt_signal_unwatch(signo: Int) unsafe {
+    if signo < 1 || signo > 64 {
+        return
+    }
+    let line = PortLine()
+    port()[0].procs.unwatch(&line, &Deliver(), signo)
+}
+
+/// The signal, sent to this process.
+@export("__saw_rt_signal_raise")
+func rt_signal_raise(signo: Int) unsafe -> Int {
+    if signo < 1 || signo > 64 {
+        return answer(TAG_INVALID, 0)
+    }
+    let line = PortLine()
+    let me = kept_at()[0].pid
+    match port()[0].procs.signal(&line, me, false, signo) {
+        case Ok(_) -> return 0,
+        case Err(e) -> return answer(proc_tag(&e), 0),
+    }
+}
+
+/// What came of `signo` since the last: a count, or `-WouldBlock`.
+@export("__saw_rt_signal_drain")
+func rt_signal_drain(signo: Int) unsafe -> Int {
+    if signo < 1 || signo > 64 {
+        return answer(TAG_INVALID, 0)
+    }
+    taken_off()
+    let n = port()[0].procs.signals.drain(signo)
+    if n > 0 {
+        return n
+    }
+    return answer(TAG_WOULD_BLOCK, 0)
+}
+
+/// A descriptor that is readable once child `pid` has ended.
+@export("__saw_rt_proc_exit_fd")
+func rt_proc_exit_fd(pid: Int) unsafe -> Int {
+    if pid < 1 {
+        return answer(TAG_INVALID, 0)
+    }
+    let fd = open_child(pid)
+    if fd < 0 {
+        return answer(TAG_EXHAUSTED, 0)
+    }
+    return fd
+}
+
+/// A descriptor that is readable once any of `count` (descriptor, write) pairs
+/// is ready.
+@export("__saw_rt_descriptors_ready_fd")
+func rt_descriptors_ready_fd(pairs: UnsafePointer<Int>, count: Int) unsafe -> Int {
+    let fd = open_any(pairs, count)
+    if fd == -2 {
+        return answer(TAG_INVALID, 0)
+    }
+    if fd < 0 {
+        return answer(TAG_EXHAUSTED, 0)
+    }
+    return fd
+}
+
+/// Closes a descriptor this runtime made: `0`, or `-tag`. A virtual one is given
+/// back, and the signals' stay: ending a watch closes nothing.
+@export("__saw_rt_descriptor_close")
+func rt_descriptor_close(fd: Int) unsafe -> Int {
+    if is_virtual(fd) {
+        if fd - VIRTUAL_BASE <= 64 {
+            return 0
+        }
+        if close_virtual(fd) < 0 {
+            return answer(TAG_BAD_DESCRIPTOR, 0)
+        }
+        return 0
+    }
+    match core()[0].close(fd) {
+        case Ok(_) -> return 0,
+        case Err(e) -> return failed(&e),
+    }
+}
+
+/// A thread's wait for the virtual descriptor `fd` (`__saw_rt_descriptor_wait`):
+/// `1` once it is ready, `0` at `ends`. The thread asks the reactor's table for
+/// a word of its own and polls until the word is marked or the instant has come,
+/// so that it needs nobody else to be polling and no sleep is made: whoever polls
+/// takes the messages off the signal pipe, and a thread that waits here is one.
+///
+/// The word is on this thread's stack, which is safe where the ABI's rule (a
+/// token's word is never freed) is the other way to be: the table marks a token
+/// only under its lock and for one that is registered, and `unregister` takes the
+/// same lock, so no mark follows the one that returns.
+///
+/// A poll that answers `Woken` may have taken a wake that was kept for the
+/// thread's next park, which the poll's own park would end at once; so the wake is
+/// made again when the wait is over, as `resolve_by` does, and costs the next
+/// park an early return at worst.
+public func wait_virtual(fd: Int, ends: UInt64) unsafe -> Int {
+    let word: Atomic<Int> = Atomic(-1)
+    var woken = false
+    let token = ((&word) as UnsafeConstPointer<Atomic<Int>>) as Int
+    try reactor()[0].register(&PortQuestions(seen: 0, polling: false), fd, false, token) catch {
+        return answer(TAG_EXHAUSTED, 0)
+    }
+    var ready = 0
+    while {
+        if word.load() == 0 {
+            ready = 1
+            break
+        }
+        if ends <= (now_ns() ?? 0) {
+            break
+        }
+        rt_wait_clear()
+        let seen = reactor_generation()
+        if reactor()[0].poll(&PortQuestions(seen: seen, polling: true), ends) == Polled.Woken {
+            woken = true
+        }
+    }
+    reactor()[0].unregister(&PortQuestions(seen: 0, polling: false), fd, false)
+    if woken {
+        let _ = sos_thread_wake(own_thread_id())
+    }
+    return ready
+}
+
+/// How many pauses the runtime has made by the clock, which a program that
+/// checks a wait made none reads (`tests/std-waits`).
+@export("sosstd_sleep_calls")
+func rt_sleep_calls() -> Int {
+    sleep_calls()
+}

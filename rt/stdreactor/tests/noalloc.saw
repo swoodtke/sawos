@@ -1,0 +1,118 @@
+// An answer needs no memory: the table is told by a key, and the task of the
+// entry, of a whole that waited on it, and of the whole that waited on that are
+// marked, with the allocator refusing every allocation after the entries are
+// made.
+
+import sosstdreactor.fake.{FakeKernel}
+import sosstdreactor.harness.{check}
+import sosstdreactor.{AttachError, Claim, PostError, Questions, Reactor, Waited}
+
+extern "C" {
+    // Permits that many more allocations and refuses every one after; a negative
+    // number disarms it (runtime/ABI.md).
+    func __saw_rt_alloc_deny_after(allow: Int)
+}
+
+static A: Int = 5
+static B: Int = 6
+static C: Int = 7
+static W1: Int = 1000
+static W2: Int = 1001
+
+/// What was marked and woken, in places that need no allocation to write.
+unsafe static var MARKS: [Int; 16] = [0; 16]
+unsafe static var WAKES: [Int; 16] = [0; 16]
+
+/// A kernel that marks and wakes in place and asks nothing.
+struct Silent {}
+
+extension Silent: Questions {
+    func post(&self, fd: Int, write: Bool) unsafe -> Result<Claim, PostError> {
+        return PostError.Dead
+    }
+
+    func attach(&self, claim: Claim, key: UInt) unsafe -> Result<Void, AttachError> {
+        return AttachError.Full
+    }
+
+    func remove(&self, key: UInt) unsafe {}
+
+    func wait(&self, deadline: UInt64) unsafe -> Waited {
+        Waited.TimedOut
+    }
+
+    func wake(&self, thread: Int) unsafe {
+        WAKES[thread % 16] = WAKES[thread % 16] + 1
+    }
+
+    func moved(&self) unsafe -> Bool {
+        false
+    }
+
+    func me(&self) unsafe -> Int {
+        9
+    }
+
+    func now(&self) unsafe -> UInt64 {
+        0
+    }
+
+    func mark(&self, token: Int) unsafe {
+        MARKS[token % 16] = MARKS[token % 16] + 1
+    }
+}
+
+func pairs_of(fds: &[Int]) -> Vector<Int> {
+    var out = Vector<Int>()
+    var i = 0
+    while i < fds.len() {
+        try! out.push(fds[i])
+        try! out.push(0)
+        i = i + 1
+    }
+    move out
+}
+
+func main() unsafe {
+    a_plain_entry()
+    a_whole()
+    a_whole_in_a_whole()
+}
+
+/// Answer the question under `key` with the allocator refusing everything.
+func answer_without_memory(r: &Reactor, key: UInt) unsafe {
+    let silent = Silent()
+    __saw_rt_alloc_deny_after(0)
+    r.deliver(&silent, key)
+    __saw_rt_alloc_deny_after(-1)
+}
+
+func a_plain_entry() unsafe {
+    let k = FakeKernel.new()
+    let r = Reactor.new()
+    try! r.register(&k, A, false, 3)
+    let key = k.key_of(A, false)
+    answer_without_memory(&r, key)
+    check(MARKS[3] == 1, "the task of a plain entry is marked, with no memory")
+    check(WAKES[1] == 1, "and its thread woken")
+}
+
+func a_whole() unsafe {
+    let k = FakeKernel.new()
+    let r = Reactor.new()
+    try! r.open_whole(W1, &pairs_of(&[A, B])[..])
+    try! r.register(&k, W1, false, 4)
+    answer_without_memory(&r, k.key_of(B, false))
+    check(MARKS[4] == 1, "the task of a whole is marked, with no memory")
+}
+
+func a_whole_in_a_whole() unsafe {
+    let k = FakeKernel.new()
+    let r = Reactor.new()
+    try! r.open_whole(W1, &pairs_of(&[A, B])[..])
+    try! r.open_whole(W2, &pairs_of(&[W1, C])[..])
+    try! r.register(&k, W2, false, 5)
+    try! r.register(&k, W1, false, 6)
+    answer_without_memory(&r, k.key_of(A, false))
+    check(MARKS[5] == 1 && MARKS[6] == 1, "the tasks of a whole and of the whole it is in are marked, with no memory")
+}

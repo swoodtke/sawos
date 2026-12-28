@@ -366,8 +366,8 @@ other processes'.
 write to a pipe nobody reads ends the program as `SIGPIPE` would. A panic's text
 goes to descriptor 2 in a bounded time, and the process ends by `SIGABRT`; when
 there is no descriptor 2, or it takes nothing, the text is in the kernel's line
-on the console. The program has no signal handlers yet, so it tells `procd` at
-its start which signals end it, `^C`'s among them.
+on the console. It tells `procd` at its start which signals end it, `^C`'s
+among them, and a signal it watches is taken out of them.
 
 **Its files are the namespace's.** Std's `File`, `Directory` and `Path` reach
 the servers through `rt/stdport/src/files.saw`, each seam a call of `sosstd`'s
@@ -404,13 +404,46 @@ thread's new descriptor of the same number keeps its question. A process whose
 tasks only sleep makes no Waiter, and parks, by the table's own deadline, as a
 native program does.
 
-**What it does not have yet.** The seams of `std.signal` and `std.process` are
-all answered `Unsupported` (`rt/stdport/src/unsupported.saw`), so that a program
-that names a signal watch or a command links and says so where it asks; the
-system's own signal watches and processes replace them. `tools/stdseams.py`
-holds the list to what the toolchain's std asks for, so a release that asks for
-one more is found by its name. Sockets are not in the list: a program that names
-one does not link.
+**It starts programs and watches signals.** `Command` and `Child` are `procd`'s
+spawn, as a POSIX program's `posix_spawn` is: the program is found as `execvp`
+finds it, with the file server's image fetched before anything is held, and a
+launch is `SpawnBegin`, the arguments, a sibling of each descriptor the child is
+given, and `SpawnGo`. One lock holds the process's one connection to `procd` from
+the first of those to the answer of the last, and every other request (a look at
+a child, a signal, a group's look, the set of signals `procd` ends the process
+by) is made under the same lock, since a request in the middle of a spawn is
+answered `EINVAL` and abandons it. A spawn that fails on this side after
+`SpawnBegin` sends one request more, whose `EINVAL` leaves nothing half built. A
+child is given the descriptors it is told of and no other, each a lease of its
+description taken before the lock and kept until the answer, so that no number is
+read after its descriptor has been closed and another opened under it. A child
+starts with every signal at its default and none blocked, whatever its parent
+ignores, catches or watches: a child of `nohup` is ended by `SIGHUP`, as any
+program is.
+
+A task waits for a child by a descriptor of its own (`rt/stdport/src/virtuals.saw`),
+which no server holds: the reactor's question is answered when the `SIGCHLD`
+that `procd` posts comes off the signal pipe, and a task that asks after the
+death has begun finds it by a look that is made after it was listed. A watch on a
+signal takes it out of the set `procd` ends the process by, and what comes of it
+off the signal pipe is counted for the signal and marks the tasks that wait; the
+pipe is taken off before a watch begins, so that nothing of an earlier watch is
+the next one's. The thread that polls makes no call to `procd` and takes neither
+the connection's lock nor a spawn's.
+
+**A descriptor for several** (a child's three pipes, which std asks for as one) holds
+no question of its own: its pairs are entries of the reactor's table as a task's
+wait on them is, with the descriptor in place of a token, and the table answers
+it when it answers one of them. A wait that is made again, as std does with a new
+descriptor each time, finds the questions of the wait before it asked, so a pipe
+that says nothing is asked once and not once for each wait; closing the descriptor
+takes its entries off and leaves the questions with their servers.
+
+**What it does not have.** A lock on an open file is `Unsupported`, and there are
+no symbolic links. Sockets are not served: a program that names one does not
+link. `tools/stdseams.py` holds the list of seams that nothing here answers
+(`rt/stdport/src/unsupported.saw`) to what the toolchain's std asks for, so a
+release that asks for one more is found by its name.
 
 **Its threads** (`Thread.spawn`, `join` and `detach`, a `Mutex` and a `Channel`
 between them) are kernel threads of the process, each on a stack of 512 KiB from

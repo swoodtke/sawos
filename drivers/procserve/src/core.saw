@@ -288,6 +288,13 @@ struct Spawn {
     fds_started: Bool,
     /// The sequence number of the last spawn message on it.
     seq: Int,
+    /// What was sent to the group the child is to join while it was half
+    /// built: the child is a member from the first request, so it is told at
+    /// its start.
+    signalled: UInt64,
+    /// The sender of the latest of them: a slim record, since a table of these
+    /// has a row for every connection.
+    signalled_by: Int,
 }
 
 extension Spawn: NoCopy {}
@@ -298,7 +305,7 @@ extension Spawn {
         Spawn(active: false, image: none, exec: false, flags: 0, pgroup: 0, blocked: 0,
               ignored: 0, umask: 0, timer_left: 0, timer_interval: 0, length: 0, arg_bytes: 0,
               fd_count: 0, taken: 0, record: -1, numbers: Vector<Int>(),
-              inlets: Vector<Handle>(), fds_started: false, seq: 0)
+              inlets: Vector<Handle>(), fds_started: false, seq: 0, signalled: 0, signalled_by: 0)
     }
 }
 
@@ -733,6 +740,13 @@ extension Procd<H: Host> {
             self.release_slice(&handles)
             return refuse(Errno.EINVAL)
         }
+        // A process that a signal of its set has ended is gone: its exec, that
+        // was in the ring already, makes nothing, and there is no new image for
+        // a later signal to be dropped at.
+        if exec && self.procs[owner].doomed {
+            self.release_slice(&handles)
+            return refuse(Errno.ESRCH)
+        }
         // The shape of the request, from its meta alone.
         if b.length < BLOCK_HEADER_BYTES + 1 || b.arg_bytes < 0 || b.fd_count < 0 {
             self.release_slice(&handles)
@@ -793,7 +807,7 @@ extension Procd<H: Host> {
                                arg_bytes: b.arg_bytes, fd_count: b.fd_count, taken: piece,
                                record: record,
                                numbers: Vector<Int>(), inlets: Vector<Handle>(),
-                               fds_started: false, seq: self.seq)
+                               fds_started: false, seq: self.seq, signalled: 0, signalled_by: 0)
         refuse_ok()
     }
 
@@ -1022,6 +1036,8 @@ extension Procd<H: Host> {
             return refuse(error)
         }
         // The handles are the child's now.
+        let told = self.spawns[c].signalled
+        let told_by = self.spawns[c].signalled_by
         self.finish_spawn(c)
         if not exec {
             let idx = self.proc_slot()
@@ -1036,6 +1052,14 @@ extension Procd<H: Host> {
                 return refuse(error)
             }
             self.next_pid = pid + 1
+            var number = 1
+            while number <= SIGNAL_MAX {
+                if (told & bit(number)) != 0 {
+                    let sender = told_by
+                    if number == SIGKILL { self.host.kill(kpid, SIGKILL) } else { self.deliver(idx, number, sender) }
+                }
+                number = number + 1
+            }
             return Served.Now(Reply.with_id(pid))
         }
         // An exec: the old image ends by `procd`'s hand, then the new one
@@ -1107,6 +1131,40 @@ extension Procd<H: Host> {
             return Group(pgid: pgroup, sid: self.procs[p].sid)
         }
         return Group(pgid: self.procs[p].pgid, sid: self.procs[p].sid)
+    }
+
+    /// The group the child of the half-built spawn on connection `c` is to join,
+    /// or 0 where it leads one of its own (a number nobody else can send to) or
+    /// where the spawn is an exec, which joins nothing.
+    func joining(&self, c: Int) -> Int {
+        if not self.spawns[c].active || self.spawns[c].exec { return 0 }
+        let flags = self.spawns[c].flags
+        let p = self.find_pid(self.parent_of_conn(c))
+        if p < 0 || (flags & FLAG_SETSID) != 0 { return 0 }
+        if (flags & FLAG_SETPGROUP) != 0 {
+            let target = self.spawns[c].pgroup
+            // A group nobody is in is one the spawn will be refused for.
+            if target < 1 || not self.group_exists(target) { return 0 }
+            return target
+        }
+        self.procs[p].pgid
+    }
+
+    func group_exists(&self, pgid: Int) -> Bool {
+        for i in 0..self.procs.len() {
+            if self.procs[i].live && self.procs[i].pgid == pgid { return true }
+        }
+        self.zombies.has(&Which.Group(pgid))
+    }
+
+    /// Whether a half-built spawn is to join group `pgid`.
+    func spawn_joins(&self, pgid: Int) -> Bool {
+        for c in 0..self.spawns.len() {
+            // A child that has been sent `SIGKILL` is dead at its start: it is no
+            // member that runs.
+            if self.joining(c) == pgid && (self.spawns[c].signalled & bit(SIGKILL)) == 0 { return true }
+        }
+        false
     }
 
     func group_in_session(&self, pgid: Int, sid: Int) -> Bool {
@@ -1236,7 +1294,33 @@ extension Procd<H: Host> {
             return refuse(Errno.ESRCH)
         }
         self.signal_rows(&targets, signal, sender)
+        if pid == 0 {
+            self.tell_half_built(self.procs[me].pgid, false, signal, sender)
+        } else if pid < -1 {
+            self.tell_half_built(-pid, false, signal, sender)
+        } else if pid == -1 {
+            self.tell_half_built(0, true, signal, sender)
+        }
         refuse_ok()
+    }
+
+    /// A child that is half built is a member of the group it is to join, and
+    /// of everybody, as far as a signal goes: it hears of it as soon as it
+    /// exists. `group` is the group the signal was sent to, or `everyone`.
+    func tell_half_built(&var self, group: Int, everyone: Bool, signal: Int, sender: Int) {
+        if signal == 0 { return }
+        for k in 0..self.spawns.len() {
+            var hit = false
+            if everyone {
+                hit = self.spawns[k].active && not self.spawns[k].exec
+            } else {
+                hit = group != 0 && self.joining(k) == group
+            }
+            if hit {
+                self.spawns[k].signalled = self.spawns[k].signalled | bit(signal)
+                self.spawns[k].signalled_by = sender
+            }
+        }
     }
 
     /// Signals every member of the group `pgid`, 1 to any, whoever asks.
@@ -1250,6 +1334,7 @@ extension Procd<H: Host> {
             return refuse(Errno.ESRCH)
         }
         self.signal_rows(&targets, signal, self.conns[c].pid)
+        self.tell_half_built(pgid, false, signal, self.conns[c].pid)
         refuse_ok()
     }
 
@@ -1321,6 +1406,7 @@ extension Procd<H: Host> {
             }
             i = i + 1
         }
+        if self.spawn_joins(pgid) { return Served.Now(Reply.with_id(1)) }
         Served.Now(Reply.with_id(0))
     }
 

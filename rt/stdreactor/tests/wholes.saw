@@ -1,0 +1,323 @@
+// A descriptor that stands for several: it posts no question of its own, its
+// pairs are the table's entries as a task's wait on them is, and the table
+// answers the whole in the window it answers one of them. A descriptor made for
+// each wait, as std makes it, asks nothing that the wait before it has not.
+
+import sosstdreactor.fake.{FakeKernel}
+import sosstdreactor.harness.{check}
+import sosstdreactor.{Answer, Between, NEVER_NS, PAUSE_MIN_NS, Polled, Reactor}
+
+static A: Int = 5
+static B: Int = 6
+static C: Int = 7
+static W1: Int = 1000
+static W2: Int = 1001
+static W3: Int = 1002
+static TOKEN: Int = 100
+
+func pairs_of(fds: &[Int]) -> Vector<Int> {
+    var out = Vector<Int>()
+    var i = 0
+    while i < fds.len() {
+        try! out.push(fds[i])
+        try! out.push(0)
+        i = i + 1
+    }
+    move out
+}
+
+/// Another thread's step: answer a pair and poll, close a whole, or poll.
+struct Script {
+    k: UInt,
+    r: UInt,
+    step: Int,
+    action: Int,
+    fd: Int,
+    fired: Bool,
+}
+
+static ANSWER_AND_POLL: Int = 1
+static CLOSE: Int = 2
+static POLL: Int = 3
+static OPEN_AND_WAIT_AGAIN: Int = 4
+
+extension Script {
+    static func at(k: &FakeKernel, r: &Reactor, step: Int, action: Int, fd: Int) unsafe -> Script {
+        Script(k: ((&k) as UnsafeConstPointer<FakeKernel>) as UInt, r: ((&r) as UnsafeConstPointer<Reactor>) as UInt,
+               step: step, action: action, fd: fd, fired: false)
+    }
+}
+
+extension Script: Between {
+    func before(&var self, step: Int) unsafe {
+        if step != self.step || self.fired {
+            return
+        }
+        self.fired = true
+        let k = self.k as UnsafeConstPointer<FakeKernel>
+        let r = self.r as UnsafeConstPointer<Reactor>
+        k[0].set_me(2)
+        if self.action == ANSWER_AND_POLL {
+            let _ = k[0].answer(self.fd, false, Answer.Ready)
+            let _ = r[0].poll(&k[0], NEVER_NS)
+        } else if self.action == CLOSE {
+            r[0].forget(self.fd)
+        } else if self.action == POLL {
+            let _ = r[0].poll(&k[0], NEVER_NS)
+        }
+        k[0].set_me(1)
+    }
+}
+
+func main() unsafe {
+    a_second_wait_finds_both_asked()
+    one_answered_between_two_waits()
+    the_whole_closed_while_an_answer_is_on_its_way()
+    an_answer_in_each_place_of_the_wait()
+    a_close_in_each_place_of_the_wait()
+    a_poll_in_each_place_of_the_wait()
+    a_pair_that_something_else_answers()
+    a_whole_in_a_whole()
+    a_refused_pair_is_asked_again()
+    a_cancel_and_a_close_leave_the_questions()
+    two_tasks_on_one_pair()
+    a_number_that_comes_again_is_a_new_whole()
+    a_refusal_wakes_the_owner_of_each_whole_above()
+    a_whole_that_holds_itself_is_refused()
+    a_refused_whole_leaves_its_pairs_asked()
+}
+
+func a_second_wait_finds_both_asked() {
+    let k = FakeKernel.new()
+    let r = Reactor.new()
+    try! r.open_whole(W1, &pairs_of(&[A, B])[..])
+    try! r.register(&k, W1, false, TOKEN)
+    check(k.posts() == 2 && k.attaches() == 2, "each pair is asked, the whole is not")
+    r.forget(W1)
+    try! r.open_whole(W2, &pairs_of(&[A, B])[..])
+    try! r.register(&k, W2, false, TOKEN + 1)
+    check(k.posts() == 2, "a descriptor made for the next wait asks nothing the first has not")
+    check(k.answer(B, false, Answer.Ready), "an answer")
+    check(r.poll(&k, NEVER_NS) == Polled.Delivered, "taken")
+    check(k.marks_of(TOKEN + 1) == 1 && k.marks_of(TOKEN) == 0, "the task of the whole that waits is marked")
+    check(k.faults() == 0, "no fault")
+}
+
+func one_answered_between_two_waits() {
+    let k = FakeKernel.new()
+    let r = Reactor.new()
+    try! r.open_whole(W1, &pairs_of(&[A, B])[..])
+    try! r.register(&k, W1, false, TOKEN)
+    check(k.answer(A, false, Answer.Ready), "A answers")
+    let _ = r.poll(&k, NEVER_NS)
+    check(k.marks_of(TOKEN) == 1, "the first wait is over")
+    r.forget(W1)
+    try! r.open_whole(W2, &pairs_of(&[A, B])[..])
+    try! r.register(&k, W2, false, TOKEN + 1)
+    check(k.posts() == 3, "the next wait asks A again, and B is asked still")
+    check(k.answer(A, false, Answer.Ready), "A answers again")
+    let _ = r.poll(&k, NEVER_NS)
+    check(k.marks_of(TOKEN + 1) == 1 && k.faults() == 0, "and it is told")
+}
+
+func the_whole_closed_while_an_answer_is_on_its_way() {
+    let k = FakeKernel.new()
+    let r = Reactor.new()
+    try! r.open_whole(W1, &pairs_of(&[A, B])[..])
+    try! r.register(&k, W1, false, TOKEN)
+    r.forget(W1)
+    check(k.answer(A, false, Answer.Ready), "the answer comes after the close")
+    let _ = r.poll(&k, NEVER_NS)
+    check(k.marks() == 0 && k.faults() == 0, "it marks nobody and faults nothing")
+    try! r.open_whole(W2, &pairs_of(&[A, B])[..])
+    try! r.register(&k, W2, false, TOKEN + 1)
+    check(k.posts() == 3, "and A, answered, is asked again by the next wait")
+}
+
+/// Another thread answers a pair at each place the first wait lets go of the
+/// table's lock: the whole is marked once, whichever the place.
+func an_answer_in_each_place_of_the_wait() unsafe {
+    var step = 0
+    while step < 3 {
+        let k = FakeKernel.new()
+        let r = Reactor.new()
+        try! r.open_whole(W1, &pairs_of(&[A, B])[..])
+        var script = Script.at(&k, &r, step, ANSWER_AND_POLL, A)
+        try! r.register_via(&k, W1, false, TOKEN, &var script)
+        let _ = r.poll(&k, NEVER_NS)
+        check(k.marks_of(TOKEN) <= 1 && k.faults() == 0, "step {step}: marked at most once, no fault")
+        if k.answer(A, false, Answer.Ready) {
+            let _ = r.poll(&k, NEVER_NS)
+        }
+        check(k.marks_of(TOKEN) == 1, "step {step}: marked once")
+        step = step + 1
+    }
+}
+
+/// A pair that no server answers: a child that ended, a signal that came.
+func a_pair_that_something_else_answers() {
+    let k = FakeKernel.new()
+    let r = Reactor.new()
+    try! r.open_whole(W1, &pairs_of(&[A, B])[..])
+    try! r.register(&k, W1, false, TOKEN)
+    let key = k.last_key()
+    r.deliver(&k, key)
+    check(k.marks_of(TOKEN) == 1, "the whole is told by the key of its pair")
+    r.deliver(&k, key)
+    check(k.marks_of(TOKEN) == 1, "once")
+}
+
+func a_whole_in_a_whole() {
+    let k = FakeKernel.new()
+    let r = Reactor.new()
+    try! r.open_whole(W1, &pairs_of(&[A, B])[..])
+    try! r.open_whole(W2, &pairs_of(&[W1, C])[..])
+    try! r.register(&k, W2, false, TOKEN)
+    check(k.posts() == 3, "A, B and C are asked, the wholes are not")
+    check(k.answer(B, false, Answer.Ready), "B answers")
+    let _ = r.poll(&k, NEVER_NS)
+    check(k.marks_of(TOKEN) == 1, "the outer whole's task is marked by a pair of the inner")
+    try! r.open_whole(W3, &pairs_of(&[W1])[..])
+    try! r.register(&k, W3, false, TOKEN + 1)
+    check(k.posts() == 4, "only B, which was answered, is asked again")
+}
+
+func a_refused_pair_is_asked_again() {
+    let k = FakeKernel.new()
+    let r = Reactor.new()
+    k.set_now(1000)
+    try! r.open_whole(W1, &pairs_of(&[A, B])[..])
+    try! r.register(&k, W1, false, TOKEN)
+    check(k.answer(A, false, Answer.Refused), "A is refused")
+    let _ = r.poll(&k, NEVER_NS)
+    check(k.marks() == 0, "a refusal is no answer: nobody is marked")
+    k.set_now(1000 + PAUSE_MIN_NS + 1)
+    let _ = r.poll(&k, NEVER_NS)
+    check(k.posts() == 3, "A is asked again after the pause")
+    check(k.answer(A, false, Answer.Ready), "and answers")
+    let _ = r.poll(&k, NEVER_NS)
+    check(k.marks_of(TOKEN) == 1, "the whole is marked")
+}
+
+func a_cancel_and_a_close_leave_the_questions() {
+    let k = FakeKernel.new()
+    let r = Reactor.new()
+    try! r.open_whole(W1, &pairs_of(&[A, B])[..])
+    try! r.register(&k, W1, false, TOKEN)
+    r.unregister(&k, W1, false)
+    check(k.answer(A, false, Answer.Ready), "an answer after the cancel")
+    let _ = r.poll(&k, NEVER_NS)
+    check(k.marks() == 0, "marks nobody")
+    check(k.drops() == 0, "and nothing was taken back from a server")
+    try! r.register(&k, W1, false, TOKEN + 1)
+    check(k.posts() == 3, "the next wait asks what was answered")
+}
+
+func two_tasks_on_one_pair() {
+    let k = FakeKernel.new()
+    let r = Reactor.new()
+    try! r.open_whole(W1, &pairs_of(&[A])[..])
+    try! r.open_whole(W2, &pairs_of(&[A, B])[..])
+    try! r.register(&k, W1, false, TOKEN)
+    try! r.register(&k, W2, false, TOKEN + 1)
+    check(k.posts() == 2, "A is asked once for both")
+    check(k.answer(A, false, Answer.Ready), "A answers")
+    let _ = r.poll(&k, NEVER_NS)
+    check(k.marks_of(TOKEN) == 1 && k.marks_of(TOKEN + 1) == 1, "each whole's task is marked")
+}
+
+/// The whole is closed at each place the wait lets go of the lock: the answer
+/// that comes after marks nobody, and nothing is taken back from a server.
+func a_close_in_each_place_of_the_wait() unsafe {
+    var step = 0
+    while step < 3 {
+        let k = FakeKernel.new()
+        let r = Reactor.new()
+        try! r.open_whole(W1, &pairs_of(&[A, B])[..])
+        var script = Script.at(&k, &r, step, CLOSE, W1)
+        try! r.register_via(&k, W1, false, TOKEN, &var script)
+        let _ = k.answer(A, false, Answer.Ready)
+        let _ = r.poll(&k, NEVER_NS)
+        check(k.marks() == 0 && k.drops() == 0 && k.faults() == 0, "step {step}: closed, marks nobody")
+        step = step + 1
+    }
+}
+
+/// A second thread that polls at each place, with nothing to take: it takes nothing
+/// and faults nothing.
+func a_poll_in_each_place_of_the_wait() unsafe {
+    var step = 0
+    while step < 3 {
+        let k = FakeKernel.new()
+        let r = Reactor.new()
+        try! r.open_whole(W1, &pairs_of(&[A, B])[..])
+        var script = Script.at(&k, &r, step, POLL, 0)
+        k.set_moved()
+        try! r.register_via(&k, W1, false, TOKEN, &var script)
+        check(k.answer(B, false, Answer.Ready), "step {step}: B answers")
+        let _ = r.poll(&k, NEVER_NS)
+        check(k.marks_of(TOKEN) == 1 && k.faults() == 0, "step {step}: marked once")
+        step = step + 1
+    }
+}
+
+/// The number of a whole that was closed is given to another, which waits on
+/// other pairs: what the first waited on does not answer the second.
+func a_number_that_comes_again_is_a_new_whole() {
+    let k = FakeKernel.new()
+    let r = Reactor.new()
+    try! r.open_whole(W1, &pairs_of(&[A, B])[..])
+    try! r.register(&k, W1, false, TOKEN)
+    r.forget(W1)
+    try! r.open_whole(W1, &pairs_of(&[C])[..])
+    try! r.register(&k, W1, false, TOKEN + 1)
+    check(k.answer(A, false, Answer.Ready), "an old pair answers")
+    let _ = r.poll(&k, NEVER_NS)
+    check(k.marks() == 0, "the new whole is not marked by it")
+    check(k.answer(C, false, Answer.Ready), "its own pair answers")
+    let _ = r.poll(&k, NEVER_NS)
+    check(k.marks_of(TOKEN + 1) == 1, "and it is")
+}
+
+/// A refused pair has an instant to wait for for each task that waits on it, by a
+/// whole or by a whole in a whole: the thread of each is woken, once.
+func a_refusal_wakes_the_owner_of_each_whole_above() {
+    let k = FakeKernel.new()
+    let r = Reactor.new()
+    try! r.open_whole(W1, &pairs_of(&[A, B])[..])
+    try! r.open_whole(W2, &pairs_of(&[W1, C])[..])
+    k.set_me(8)
+    try! r.register(&k, W1, false, TOKEN)
+    k.set_me(7)
+    try! r.register(&k, W2, false, TOKEN + 1)
+    k.set_me(2)
+    check(k.answer(A, false, Answer.Refused), "A is refused")
+    let _ = r.poll(&k, NEVER_NS)
+    check(k.wakes_of(8) == 1, "the thread of the inner whole's task is woken")
+    check(k.wakes_of(7) == 1, "and the thread of the outer whole's task, once")
+}
+
+/// A whole that holds itself is linked as deep as the bound and no deeper: the
+/// wait is refused.
+func a_whole_that_holds_itself_is_refused() {
+    let k = FakeKernel.new()
+    let r = Reactor.new()
+    try! r.open_whole(W1, &pairs_of(&[W1, A])[..])
+    check(r.register(&k, W1, false, TOKEN).is_err(), "refused")
+}
+
+/// A wait that is refused half-way has marked some of its pairs as asked: their
+/// questions are put all the same, or the next wait on one, which takes it as
+/// asked, would wait for an answer that nobody was asked for.
+func a_refused_whole_leaves_its_pairs_asked() {
+    let k = FakeKernel.new()
+    let r = Reactor.new()
+    try! r.open_whole(W1, &pairs_of(&[A, W1])[..])
+    check(r.register(&k, W1, false, TOKEN).is_err(), "the whole is refused after its first pair")
+    check(k.posts() == 1, "whose question is with its server")
+    try! r.register(&k, A, false, TOKEN + 1)
+    check(k.posts() == 1, "a task on that pair finds it asked")
+    check(k.answer(A, false, Answer.Ready), "it is answered")
+    check(r.poll(&k, NEVER_NS) == Polled.Delivered, "and the poll takes it")
+    check(k.marks() == 1, "the task alone is marked, and nothing of the refused wait")
+}

@@ -34,7 +34,7 @@
 //! None of them but the park takes a wake that was kept for the thread. The
 //! wait leaves the word 0, which is what the poll writes after it.
 
-import sos.{Waiter, WaitPayload, ReplyDelivery, SosStatus, sos_park, sos_thread_wake}
+import sos.{Waiter, WaitPayload, OutletLevel, ReplyDelivery, SosStatus, sos_park, sos_thread_wake}
 import sos.exec.{now_ns, own_thread_id, reactor_moved, rt_wait_clear, rt_wait_until, wait_armed}
 import nsproto.{FileKind}
 import sosstd.core.{Core}
@@ -42,8 +42,10 @@ import sosstd.kernel.{Claim as CoreClaim}
 import sosstdstart.tags.{TAG_EXHAUSTED, TAG_INVALID}
 import sosstdport.kept.{Kept, kept_at, reactor}
 import sosstdport.kernel.{PortKernel}
-import sosstdport.offload.{OFFLOAD_FD}
+import sosstdport.virtuals.{OFFLOAD_FD, SIGNAL_KEY, VIRTUAL_BASE, asked_ok, attach_outlet, attach_virtual, is_virtual,
+                             outlet_level, pump}
 import sosstdport.words.{answer}
+import sosstdproc.{Marker}
 import sosstdreactor.{Answer, answer_of_status, AttachError, Claim, Polled, PostError, Questions, Waited}
 
 extern "C" {
@@ -89,6 +91,7 @@ func waiter() unsafe -> Result<UnsafeConstPointer<Waiter>, AttachError> {
                 WAITER_STATE.store(0)
                 return AttachError.Full
             }
+            attach_outlet(&made)
             keep(&var kept[0], move made)
             WAITER_STATE.store(2)
         } else {
@@ -119,13 +122,36 @@ func unarmed() unsafe {
 
 /// The kernel side of the table: what the poll with the wake generation `seen`
 /// asks of it.
-struct PortQuestions {
+public struct PortQuestions {
     seen: Int,
+    /// Whether the thread that asks is one that polls: it asks no `procd` and takes
+    /// no lock of the line, so a question that would need one is marked instead,
+    /// and the task asks on its own thread at its next look.
+    polling: Bool,
+}
+
+/// What marks a task that a child's end or a signal answers: the delivery of its
+/// key to the reactor, made where the mark is, under the lock of the list the
+/// task was on, and so needing no memory. The reactor's table is the next lock,
+/// and takes none of the lists'.
+public struct Deliver {}
+
+extension Deliver: Marker {
+    func mark(&self, token: Int) unsafe {
+        reactor()[0].deliver(&PortQuestions(seen: 0, polling: true), token as UInt)
+    }
 }
 
 extension PortQuestions: Questions {
     func post(&self, fd: Int, write: Bool) unsafe -> Result<Claim, PostError> {
         unarmed()
+        if is_virtual(fd) {
+            // A descriptor no server holds: the claim is its slot, below zero.
+            if write || not asked_ok(fd) {
+                return PostError.Dead
+            }
+            return Claim(id: -1 - (fd - VIRTUAL_BASE))
+        }
         let c = core()
         let lease = try c[0].lease(fd) catch { return PostError.Dead }
         let posted = c[0].kernel.post_poll(lease.conn, write)
@@ -138,6 +164,12 @@ extension PortQuestions: Questions {
 
     func attach(&self, claim: Claim, key: UInt) unsafe -> Result<Void, AttachError> {
         unarmed()
+        if claim.id < 0 {
+            // The Waiter has the signal pipe, so a question that only a message
+            // on it answers needs one to wait on.
+            let _ = try waiter() catch { return error }
+            return attach_virtual(&Deliver(), -1 - claim.id, key, self.polling)
+        }
         let c = core()
         guard let reply = c[0].kernel.take_reply(&CoreClaim(id: claim.id)) else {
             return AttachError.Full
@@ -195,6 +227,13 @@ extension PortQuestions: Questions {
                 let (key, what) = (move result).open()
                 match what {
                     case Reply(outcome) -> return Waited.Delivery(key, answer_of(&outcome)),
+                    case Readable(level) -> {
+                        if key == SIGNAL_KEY {
+                            outlet_level(&w[0], level)
+                            pump(&Deliver())
+                        }
+                        return Waited.Woken
+                    },
                     case _ -> return Waited.Woken,
                 }
             },
@@ -238,7 +277,7 @@ func answer_of(outcome: &ReplyDelivery) -> Answer {
 /// is, and parks for nothing.
 public func reactor_wait(deadline: UInt64, seen: Int) unsafe sync -> UInt {
     rt_wait_clear()
-    let polled = reactor()[0].poll(&PortQuestions(seen: seen), deadline)
+    let polled = reactor()[0].poll(&PortQuestions(seen: seen, polling: true), deadline)
     rt_wait_until(deadline)
     match polled {
         case Delivered -> return SosStatus.Ok as UInt,
@@ -265,12 +304,14 @@ func rt_reactor_register(r: Int, fd: Int, write: Int, token: Int) unsafe -> Int 
         return 0
     }
     let c = core()
-    let kind = try c[0].kind(fd) catch { return answer(TAG_INVALID, 0) }
-    if kind == FileKind.Regular || kind == FileKind.Directory {
-        PortQuestions(seen: 0).mark(token)
-        return 0
+    if not is_virtual(fd) {
+        let kind = try c[0].kind(fd) catch { return answer(TAG_INVALID, 0) }
+        if kind == FileKind.Regular || kind == FileKind.Directory {
+            PortQuestions(seen: 0, polling: false).mark(token)
+            return 0
+        }
     }
-    try reactor()[0].register(&PortQuestions(seen: 0), fd, write != 0, token) catch {
+    try reactor()[0].register(&PortQuestions(seen: 0, polling: false), fd, write != 0, token) catch {
         return answer(TAG_EXHAUSTED, 0)
     }
     return 0
@@ -282,5 +323,5 @@ func rt_reactor_unregister(r: Int, fd: Int, write: Int) unsafe {
     if fd == OFFLOAD_FD {
         return
     }
-    reactor()[0].unregister(&PortQuestions(seen: 0), fd, write != 0)
+    reactor()[0].unregister(&PortQuestions(seen: 0, polling: false), fd, write != 0)
 }

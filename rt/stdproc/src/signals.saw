@@ -1,0 +1,188 @@
+//! The signals a program watches, and what has come of them.
+//!
+//! `procd` ends the process by every signal whose default ends one, unless it
+//! is in the set the process has asked it not to (`Default`); a signal that is
+//! watched is taken out of the set, so that `procd` posts it to the signal pipe
+//! and the watch reads it there, and put back when the watch ends. A signal that
+//! came off the pipe is counted for its number, and marks the tasks that wait for
+//! it, which are on a list as a child's end is.
+//!
+//! The table has a lock of its own, held across no call of `procd`.
+
+import sosstdproc.error.{ProcError}
+import sosstdproc.lock.{Cell}
+import sosstdproc.marks.{Marker}
+
+/// Why a watch is refused.
+public enum WatchError {
+    /// The number is no signal.
+    case Invalid,
+    /// The signal is watched already: one owner for each.
+    case Exists,
+    case NoMemory,
+    /// `procd` did not take the new set: no `procd`, a dead one or a refusal.
+    case Procd(why: ProcError),
+}
+
+extension WatchError: Equatable {
+    public func equals(&self, other: &WatchError) -> Bool {
+        match self {
+            case Invalid -> match other { case Invalid -> true, case _ -> false },
+            case Exists -> match other { case Exists -> true, case _ -> false },
+            case NoMemory -> match other { case NoMemory -> true, case _ -> false },
+            case Procd(a) -> match other { case Procd(b) -> a == b, case _ -> false },
+        }
+    }
+}
+
+struct Nobody {}
+
+extension Nobody: Marker {
+    func mark(&self, token: Int) unsafe {}
+}
+
+struct State: NoCopy {
+    watched: UInt64,
+    /// What has come of each signal, and (below) who waits for it: tables of 64,
+    /// in the heap, since a program keeps this one in the frame of its start, on
+    /// the short stack that it starts on.
+    pending: Vector<Int>,
+    /// The token of the task that waits for each signal, 0 for none. A watch has
+    /// one owner and the reactor's table holds one question for it, so a signal
+    /// has one entry, found again by the next wait whatever key it is asked
+    /// under: waits that run out of time leave this one and no more.
+    waiting: Vector<Int>,
+}
+
+public struct Signals: NoCopy {
+    private state: Cell<State>,
+}
+
+func bit_of(signal: Int) -> UInt64 {
+    (1 as UInt64) << ((signal - 1) as UInt64)
+}
+
+extension Signals {
+    public static func new() unsafe -> Signals {
+        var pending = Vector<Int>()
+        var waiting = Vector<Int>()
+        var i = 0
+        while i < 64 {
+            try! pending.push(0)
+            try! waiting.push(0)
+            i = i + 1
+        }
+        Signals(state: Cell.new(State(watched: 0, pending: move pending, waiting: move waiting)))
+    }
+
+    /// The signals that are watched now.
+    public func watched(&self) unsafe -> UInt64 {
+        borrow var s = self.state.lock() { s.watched }
+    }
+
+    /// Watch `signal`, which clears what came of it before: the deliveries of an
+    /// earlier watch are not this one's.
+    public func watch(&self, signal: Int) unsafe -> Result<Void, WatchError> {
+        if signal < 1 || signal > 64 {
+            return WatchError.Invalid
+        }
+        borrow var s = self.state.lock() {
+            if (s.watched & bit_of(signal)) != 0 {
+                return WatchError.Exists
+            }
+            s.watched = s.watched | bit_of(signal)
+            s.pending[signal - 1] = 0
+            return
+        }
+    }
+
+    /// End the watch of `signal`, and forget what came of it. A task that waits
+    /// for it is marked, for no signal will come: it finds the watch gone.
+    public func unwatch<M: Marker>(&self, signal: Int, m: &M) unsafe {
+        self.end(signal, true, &m)
+    }
+
+    /// A watch that `procd` did not take: ended with nobody told, no task having
+    /// been able to wait for it.
+    public func drop(&self, signal: Int) unsafe {
+        let none = Nobody()
+        self.end(signal, false, &none)
+    }
+
+    func end<M: Marker>(&self, signal: Int, tell: Bool, m: &M) unsafe {
+        if signal < 1 || signal > 64 {
+            return
+        }
+        borrow var s = self.state.lock() {
+            s.watched = s.watched & ~bit_of(signal)
+            s.pending[signal - 1] = 0
+            let token = s.waiting[signal - 1]
+            s.waiting[signal - 1] = 0
+            if tell && token != 0 {
+                m.mark(token)
+            }
+        }
+    }
+
+    /// A task waits for `signal`: it is marked when one has come, at once if one
+    /// has. The signal has one waiter: a later wait takes the first's place.
+    public func listen<M: Marker>(&self, signal: Int, token: Int, m: &M) unsafe {
+        if signal < 1 || signal > 64 {
+            return
+        }
+        borrow var s = self.state.lock() {
+            if s.pending[signal - 1] > 0 {
+                s.waiting[signal - 1] = 0
+                m.mark(token)
+                return
+            }
+            s.waiting[signal - 1] = token
+        }
+    }
+
+    /// The task of `token` waits no longer.
+    public func unlisten(&self, token: Int) unsafe {
+        borrow var s = self.state.lock() {
+            var i = 0
+            while i < 64 {
+                if s.waiting[i] == token {
+                    s.waiting[i] = 0
+                }
+                i = i + 1
+            }
+        }
+    }
+
+    /// `signal` has come off the pipe: counted if it is watched, and the task that
+    /// waits for it marked, in place and under the lock, and no longer waiting. A
+    /// signal nobody watches is dropped. The mark needs no memory, and takes no
+    /// lock of this table.
+    public func arrived<M: Marker>(&self, signal: Int, m: &M) unsafe {
+        if signal < 1 || signal > 64 {
+            return
+        }
+        borrow var s = self.state.lock() {
+            if (s.watched & bit_of(signal)) == 0 {
+                return
+            }
+            s.pending[signal - 1] = s.pending[signal - 1] + 1
+            let token = s.waiting[signal - 1]
+            if token != 0 {
+                s.waiting[signal - 1] = 0
+                m.mark(token)
+            }
+        }
+    }
+
+    /// Take what has come of `signal` since the last: how many, 0 for nothing.
+    public func drain(&self, signal: Int) unsafe -> Int {
+        if signal < 1 || signal > 64 {
+            return 0
+        }
+        borrow var s = self.state.lock() {
+            let n = s.pending[signal - 1]
+            s.pending[signal - 1] = 0
+            return n
+        }
+    }
+}

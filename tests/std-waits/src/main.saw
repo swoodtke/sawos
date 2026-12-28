@@ -1,0 +1,222 @@
+// A thread with no task waits for a child that computes for a while, through
+// the child's two pipes, while another thread does nothing. The waits are the
+// runtime's own, a descriptor that is ready when one of the pipes is, and not a
+// nap by the clock, which would be one pause after another for as long as the
+// child computes: the count of the pauses is what the program says.
+//
+
+import std.channel.{Channel}
+import std.env.{Env}
+import std.process.{Command}
+import std.thread.{Thread}
+
+extern "C" {
+    // How many pauses by the clock the runtime has made (`rt/stdport`).
+    func sosstd_sleep_calls() safe -> Int
+    func __saw_rt_proc_exit_fd(pid: Int) safe -> Int
+    func __saw_rt_descriptor_duplicate(fd: Int, lowest: Int) safe -> Int
+    func __saw_rt_descriptor_wait(fd: Int, write: Int, nanoseconds: Int) safe -> Int
+    func __saw_rt_descriptor_close(fd: Int) -> Int
+    func __saw_rt_set_nonblocking(fd: Int) -> Int
+    func __saw_rt_set_blocking(fd: Int) safe -> Int
+    func __saw_rt_fs_read(fd: Int, buf: UnsafePointer<Int8>, count: Int) -> Int
+    func __saw_rt_fs_write(fd: Int, buf: UnsafeConstPointer<Int8>, count: Int) -> Int
+    func __saw_rt_fs_write_now(fd: Int, buf: UnsafeConstPointer<Int8>, count: Int) -> Int
+    func __saw_rt_pipe_write(fd: Int, buf: UnsafeConstPointer<Int8>, count: Int) -> Int
+    func __saw_rt_fs_lseek(fd: Int, offset: Int, whence: Int) -> Int
+    func __saw_rt_fs_readable(fd: Int, wait: Int) safe -> Int
+    func __saw_rt_pipe_open(ends_out: UnsafePointer<Int>, ours: Int) -> Int
+    func __saw_rt_descriptors_ready_fd(pairs: UnsafePointer<Int>, count: Int) -> Int
+    func sos_thread_id() safe -> UInt
+    func sos_thread_wake(id: UInt) safe -> UInt
+    func sos_rt_wait_until(ns: UInt64)
+    func sos_rt_wait_clear()
+    func sos_park() safe -> UInt
+}
+
+static ROUNDS: Int = 30_000_000
+
+func main() unsafe -> Int {
+    let mode = try Env.argument(1) catch { "output" }
+    if mode == "hang" {
+        while true {
+            sleep(Duration.ms(5))
+        }
+    }
+    if mode == "lines" || mode == "errlines" {
+        // Sixty lines with a pause between them, on one stream; the other says nothing.
+        var n = 0
+        while n < 60 {
+            if mode == "lines" {
+                print("line {}", n)
+            } else {
+                print_error("line {}", n)
+            }
+            sleep(Duration.ms(2))
+            n = n + 1
+        }
+        return 0
+    }
+    if mode == "pipes" {
+        return both_ways()
+    }
+    if mode == "compute" {
+        var sum = 0
+        var n = 0
+        while n < ROUNDS {
+            sum = sum + n % 7
+            n = n + 1
+        }
+        print("computed {}", sum)
+        return 0
+    }
+    if mode == "virtual" {
+        return virtual_numbers()
+    }
+    if mode == "any" {
+        return several()
+    }
+    if mode == "nap" {
+        sleep(Duration.ms(30))
+        return 0
+    }
+    let idle = try! Channel<Int>()
+    var sleeper = try! Thread.spawn { [idle] in idle.receive().is_ok() }
+    var waiter = try! Thread.spawn { output_of() }
+    let text = waiter.join()
+    try! idle.send(1)
+    let _ = sleeper.join()
+    print("child said: {}", text)
+    let pauses = sosstd_sleep_calls()
+    // One pause may be the wait for the status after the pipes closed, when the
+    // child's death has not been read yet; the computing is many.
+    print("few pauses: {}", pauses <= 2)
+    return 0
+}
+
+func output_of() blocking -> String {
+    var c = Command(program: try! Env.argument(0))
+    try! c.arg("compute")
+    c.pipe_stderr()
+    let out = try! c.output()
+    out.stdout.trim_end()
+}
+
+/// What each seam that takes a descriptor does with a number no table holds: a
+/// child's end, which is one. Those that go by the core's table refuse it as a
+/// descriptor that is not open, by the table's bound; a thread's wait, and the
+/// close, are the ones that serve it.
+func virtual_numbers() unsafe -> Int {
+    var c = Command(program: try! Env.argument(0))
+    try! c.arg("hang")
+    let child = try! c.spawn()
+    let fd = __saw_rt_proc_exit_fd(child.pid())
+    print("is a descriptor: {}", fd > 0)
+    var byte: Int8 = 0
+    let at = (&var byte) as UnsafePointer<Int8>
+    print("duplicate {}", __saw_rt_descriptor_duplicate(fd, 3))
+    print("nonblocking {}", __saw_rt_set_nonblocking(fd))
+    print("blocking {}", __saw_rt_set_blocking(fd))
+    print("read {}", __saw_rt_fs_read(fd, at, 1))
+    print("write {}", __saw_rt_fs_write(fd, at as UnsafeConstPointer<Int8>, 1))
+    print("write_now {}", __saw_rt_fs_write_now(fd, at as UnsafeConstPointer<Int8>, 1))
+    print("pipe_write {}", __saw_rt_pipe_write(fd, at as UnsafeConstPointer<Int8>, 1))
+    print("seek {}", __saw_rt_fs_lseek(fd, 0, 0))
+    print("readable {}", __saw_rt_fs_readable(fd, 0))
+    print("wait {}", __saw_rt_descriptor_wait(fd, 0, 20_000_000))
+    // A wake that is kept stays kept through a wait that times out.
+    let _ = sos_thread_wake(sos_thread_id())
+    let timed = __saw_rt_descriptor_wait(fd, 0, 30_000_000)
+    sos_rt_wait_until(0xFFFF_FFFF_FFFF_FFFF)
+    let kept = sos_park()
+    sos_rt_wait_clear()
+    print("wait: a wait that timed out {} kept the wake: {}", timed, kept == 13)
+    print("close {}", __saw_rt_descriptor_close(fd))
+    print("close again {}", __saw_rt_descriptor_close(fd))
+    try! child.kill()
+    return 0
+}
+
+/// One descriptor for a child's end and a pipe's: it is ready when either is, the
+/// child's first, then the pipe's.
+func several() unsafe -> Int {
+    var ends: [Int; 2] = [0; 2]
+    var pairs: [Int; 4] = [0; 4]
+    // The child ends first: it naps and the pipe has nothing.
+    var c = Command(program: try! Env.argument(0))
+    try! c.arg("nap")
+    let napper = try! c.spawn()
+    let _ = __saw_rt_pipe_open((&var ends) as UnsafePointer<Int>, 0)
+    pairs[0] = __saw_rt_proc_exit_fd(napper.pid())
+    pairs[1] = 0
+    pairs[2] = ends[0]
+    pairs[3] = 0
+    let first = __saw_rt_descriptors_ready_fd((&var pairs) as UnsafePointer<Int>, 2)
+    print("child first: ready {}", __saw_rt_descriptor_wait(first, 0, -1))
+    print("child first: the pipe has nothing {}", __saw_rt_fs_readable(ends[0], 0))
+    let _ = __saw_rt_descriptor_close(first)
+    let _ = __saw_rt_descriptor_close(pairs[0])
+    print("child first: status {}", try! napper.wait())
+    // The pipe is ready first: a child that never ends, and a byte in the pipe.
+    var h = Command(program: try! Env.argument(0))
+    try! h.arg("hang")
+    let hanger = try! h.spawn()
+    var byte: Int8 = 120
+    let put = __saw_rt_pipe_write(ends[1], (&var byte) as UnsafeConstPointer<Int8>, 1)
+    print("pipe first: wrote {}", put)
+    pairs[0] = __saw_rt_proc_exit_fd(hanger.pid())
+    let second = __saw_rt_descriptors_ready_fd((&var pairs) as UnsafePointer<Int>, 2)
+    print("pipe first: ready {}", __saw_rt_descriptor_wait(second, 0, -1))
+    print("pipe first: the child runs {}", __saw_rt_descriptor_wait(pairs[0], 0, 5_000_000) == 0)
+    let _ = __saw_rt_descriptor_close(second)
+    let _ = __saw_rt_descriptor_close(pairs[0])
+    print("pipe first: killed {}", try! hanger.kill())
+    return 0
+}
+
+/// Output of a child through both its pipes, one of them silent, read by a task
+/// and by a thread, each of the two ways round: a descriptor made for each wait
+/// asks nothing that a wait before it did not, so the silent pipe is not asked
+/// again for each of the sixty waits.
+func both_ways() unsafe -> Int {
+    var a = lines_of("lines")
+    print("task, a child that says its output: {} lines, {} on its error", a.0, a.1)
+    a = lines_of("errlines")
+    print("task, a child that says its error: {} lines, {} on its output", a.1, a.0)
+    var t = try! Thread.spawn { lines_in_thread("lines") }
+    let inside = t.join()
+    print("thread, a child that says its output: {} lines, {} on its error", inside.0, inside.1)
+    var u = try! Thread.spawn { lines_in_thread("errlines") }
+    let outside = u.join()
+    print("thread, a child that says its error: {} lines, {} on its output", outside.1, outside.0)
+    return 0
+}
+
+func count_lines(text: String) -> Int {
+    var n = 0
+    var i = 0
+    while i < text.len() {
+        if text.byte_at(i) == 10 {
+            n = n + 1
+        }
+        i = i + 1
+    }
+    n
+}
+
+/// How many lines the child said on its output, and how many on its error.
+func lines_of(mode: String) unsafe -> (Int, Int) {
+    var c = Command(program: try! Env.argument(0))
+    try! c.arg(mode)
+    c.pipe_stderr()
+    let out = try! c.output()
+    (count_lines(out.stdout), count_lines(out.stderr))
+}
+
+func lines_in_thread(mode: String) blocking -> (Int, Int) {
+    var c = Command(program: try! Env.argument(0))
+    try! c.arg(mode)
+    c.pipe_stderr()
+    let out = try! c.output()
+    (count_lines(out.stdout), count_lines(out.stderr))
+}

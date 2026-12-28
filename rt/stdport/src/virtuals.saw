@@ -1,0 +1,333 @@
+//! The descriptors no server holds: a child's end, a signal's watch and one that
+//! stands for several others.
+//!
+//! A task waits on a child's end or a signal's watch as on any descriptor, by
+//! the reactor's table, and the question it asks is answered here and not by a
+//! server: the table's key of the question is kept with what it waits for, and
+//! whoever learns of the answer (a `SIGCHLD` or a signal off the signal pipe)
+//! says so to the table by its key. A descriptor for several holds no question:
+//! its pairs are entries of the table, as a task's wait on them makes, and the
+//! table answers it when it answers one of them (`sosstdreactor`).
+//!
+//! Their numbers are far above the table's, so that no real descriptor has one
+//! and every seam that takes a descriptor can tell them by `is_virtual`.
+//!
+//! # What each seam that takes a descriptor does with one
+//!
+//!   - `close`: gives the slot back, but for a signal's, which stays;
+//!   - `register` and `unregister`: ask the reactor's table, which asks `post`
+//!     and `attach` (`reactor.saw`), and these answer for the slot;
+//!   - `wait` (`descriptor_wait`, a thread's): registers a word of the call's
+//!     own and polls until it is marked or the instant has come (`wait_virtual`);
+//!   - `duplicate`, `set_nonblocking`, `set_blocking`, `read`, `write`,
+//!     `write_now`, `pipe_write`, `lseek`, `readable`, `status`, `is_terminal`
+//!     and a launch's `passed` and streams: refuse it as a descriptor that is not
+//!     open, since the core's table ends far below a virtual number and each of
+//!     them goes by that table (`tests/std-waits` holds each, but the last two,
+//!     which are the same bound, to its answer).
+//!
+//! # What the thread that polls does
+//!
+//! It takes the signal pipe's messages off (`pump`) and marks the tasks listed
+//! for them: it makes no call to `procd`, and takes the lock of the line never.
+//! A mark is a delivery to the reactor, made in place under the list's own lock,
+//! and needs no memory; the locks are taken in one order, the list's (the
+//! children's, or the signals') and then the reactor's table's, and the table
+//! takes none of the lists' (its windows call `mark` alone), so no two threads
+//! wait for each other. A marker takes no lock of its list. Of each call it
+//! makes:
+//!
+//!   - the signal pipe's `take`: one call of the kernel that never parks;
+//!   - the children's list, the signals' table and this table: the runtime's
+//!     one-word lock, a plain park when it waits, which reads no latch, held
+//!     across no call that waits;
+//!   - `Reactor.deliver`: its own lock, then `mark`, then `sos_thread_wake` of
+//!     the thread whose task it marks.
+//!
+//! None of them takes a wake that was kept for the thread, and the poll's own
+//! wait clears the word before them (`reactor.saw`).
+
+import sos.{PipeOutlet, Waiter, OutletLevel, SosStatus}
+import procproto.{SignalMessage}
+import sosstdproc.{Marker, NoBetween}
+import sosstdproc.lock.{Cell}
+import sosstdport.kept.{end_signaled, reactor}
+import sosstdstart.{ends_by}
+import sosstdport.kernel.{PortKernel}
+import sosstdport.procs.{PortLine, port}
+import sosstd.core.{Core}
+import sosstdreactor.{AttachError}
+import sosstdport.files.{core}
+
+/// The number of the first virtual descriptor.
+public static VIRTUAL_BASE: Int = 0x4000_0000
+
+/// Slots 1 to 64 are the signals', always there; the rest are made and given
+/// back.
+static FIRST_MADE: Int = 65
+
+/// How many slots there are: a virtual number stays below the one an offloaded
+/// call takes (0x7FFF_FFFF), which `is_virtual` says yes to and `asked_ok` no.
+static SLOTS_MAX: Int = 4096
+
+/// What `__saw_rt_offload_pipe_fd` answers for every offloaded call: the largest
+/// number a descriptor can be named by. It names no slot and no descriptor of the
+/// core's table, so every seam refuses it as not open but the reactor's
+/// registration, which arms nothing for it: a call's end is its job's own word
+/// (`sosstdreactor.offload`).
+public static OFFLOAD_FD: Int = 0x7FFF_FFFF
+
+static_assert(VIRTUAL_BASE + SLOTS_MAX < OFFLOAD_FD, "a virtual number is below the one an offloaded call takes")
+
+/// The kinds of slot.
+static FREE: Int = 0
+static CHILD: Int = 1
+static SIGNAL: Int = 2
+static ANY: Int = 3
+
+/// How many pairs one descriptor stands for. The ABI has no limit and the table
+/// none of its own; std asks for at most three, a child's streams
+/// (`process_await_any`), and a number from outside is not taken as a reason to
+/// build a list as long as it says.
+static ANY_MAX: Int = 64
+
+/// The key of the signal pipe on the Waiter.
+public static SIGNAL_KEY: UInt = 0x2000_0000_0000_0000
+
+struct Slot {
+    kind: Int,
+    /// A child's pid, or a signal's number.
+    arg: Int,
+}
+
+struct Table: NoCopy {
+    slots: Vector<Slot>,
+}
+
+static BLANK: Slot = Slot(kind: FREE, arg: 0)
+
+/// The table, behind the runtime's one-word lock, by address once the start has
+/// made it.
+unsafe static var TABLE_AT: UInt = 0
+
+public func bind_virtuals(at: UInt) unsafe {
+    TABLE_AT = at
+}
+
+/// The process's table of virtual descriptors.
+public struct Virtuals: NoCopy {
+    private cell: Cell<Table>,
+}
+
+extension Virtuals {
+    public static func new() unsafe -> Virtuals {
+        var slots = Vector<Slot>()
+        var i = 0
+        while i < FIRST_MADE {
+            try! slots.push(Slot(kind: if i >= 1 { SIGNAL } else { FREE }, arg: i))
+            i = i + 1
+        }
+        Virtuals(cell: Cell.new(Table(slots: move slots)))
+    }
+}
+
+func table() unsafe -> UnsafePointer<Virtuals> {
+    TABLE_AT as UnsafePointer<Virtuals>
+}
+
+/// Whether `fd` is one of these.
+public func is_virtual(fd: Int) -> Bool {
+    fd >= VIRTUAL_BASE
+}
+
+/// The number of the descriptor of signal `signo`, which is always there.
+public func signal_descriptor(signo: Int) -> Int {
+    VIRTUAL_BASE + signo
+}
+
+/// Make a slot of `kind` and answer its descriptor, or -1.
+func make(kind: Int, arg: Int) unsafe -> Int {
+    borrow var t = table()[0].cell.lock() {
+        var i = FIRST_MADE
+        while i < t.slots.len() && t.slots[i].kind != FREE {
+            i = i + 1
+        }
+        if i == t.slots.len() {
+            if i >= SLOTS_MAX {
+                return -1
+            }
+            try t.slots.push(BLANK) catch { return -1 }
+        }
+        t.slots[i] = Slot(kind: kind, arg: arg)
+        return VIRTUAL_BASE + i
+    }
+}
+
+/// A child's end: ready once child `pid` has ended. -1 for no room.
+public func open_child(pid: Int) unsafe -> Int {
+    make(CHILD, pid)
+}
+
+/// A descriptor ready once any of `count` (descriptor, write) pairs of `pairs`
+/// is: the reactor's table holds it and answers it with its pairs. -1 for no
+/// room, -2 for more than it stands for.
+public func open_any(pairs: UnsafePointer<Int>, count: Int) unsafe -> Int {
+    if count < 1 || count > ANY_MAX {
+        return -2
+    }
+    let fd = make(ANY, 0)
+    if fd < 0 {
+        return fd
+    }
+    borrow let words = pairs[0..(2 * count)] {
+        try reactor()[0].open_whole(fd, &words) catch {
+            let _ = close_virtual(fd)
+            return -1
+        }
+    }
+    return fd
+}
+
+/// Give back what `fd` is: 0, or -1 for a descriptor that is not one that is
+/// given back. The signals' stay. The table's entries of it go, and the
+/// questions they asked stay with their servers, to be the next wait's.
+public func close_virtual(fd: Int) unsafe -> Int {
+    let slot = fd - VIRTUAL_BASE
+    reactor()[0].forget(fd)
+    var kind = FREE
+    borrow var t = table()[0].cell.lock() {
+        if slot < FIRST_MADE || slot >= t.slots.len() || t.slots[slot].kind == FREE {
+            return -1
+        }
+        kind = t.slots[slot].kind
+        t.slots[slot] = BLANK
+    }
+    if kind == CHILD {
+        port()[0].procs.children.unlist_owner(fd)
+    }
+    return 0
+}
+
+/// Whether `fd` can be asked about: a slot in use.
+public func asked_ok(fd: Int) unsafe -> Bool {
+    let slot = fd - VIRTUAL_BASE
+    borrow var t = table()[0].cell.lock() {
+        slot >= 1 && slot < t.slots.len() && t.slots[slot].kind != FREE
+    }
+}
+
+/// The table asked the question of `fd` under `key`, whose claim is this
+/// slot's: a child's end is listed first and `procd` asked after, a signal's is
+/// listed. Whatever is ready already is marked, in place, by `m`, which delivers
+/// to the reactor. The thread that polls (`polling`) asks `procd` nothing: it
+/// lists the child and marks the task, which looks for itself on its own thread
+/// and finds the child running, and asks again there.
+public func attach_virtual<M: Marker>(m: &M, slot: Int, key: UInt, polling: Bool) unsafe -> Result<Void, AttachError> {
+    var kind = FREE
+    var arg = 0
+    borrow var t = table()[0].cell.lock() {
+        if slot < 1 || slot >= t.slots.len() || t.slots[slot].kind == FREE {
+            return AttachError.Full
+        }
+        kind = t.slots[slot].kind
+        arg = t.slots[slot].arg
+    }
+    let owner = VIRTUAL_BASE + slot
+    if kind == CHILD && polling {
+        try port()[0].procs.children.list(arg, key as Int, owner) catch { return AttachError.Full }
+        m.mark(key as Int)
+    } else if kind == CHILD {
+        let line = PortLine()
+        var between = NoBetween()
+        // A child that cannot be asked about is as ready as it will be: the
+        // next look at its status says why.
+        try port()[0].procs.listen(&line, &m, arg, key as Int, owner, &var between) catch { m.mark(key as Int) }
+    } else if kind == SIGNAL {
+        port()[0].procs.signals.listen(arg, key as Int, &m)
+    }
+    return
+}
+
+/// Take the signal pipe's messages off and mark, in place, the tasks that wait
+/// for what they say.
+public func pump<M: Marker>(m: &M) unsafe {
+    let at = port()
+    if at[0].outlet == None {
+        return
+    }
+    while {
+        let taken = at[0].outlet!.take()
+        match taken {
+            case Err(_) -> break,
+            case Ok(pair) -> {
+                let (msg, request) = move pair
+                // The sender asks for no answer: its claim is already let go.
+                let _ = move request
+                let said = try SignalMessage.decode(&msg.bytes, msg.len) catch { continue }
+                match said {
+                    case Signal(signal, _) -> {
+                        at[0].procs.signals.arrived(signal, &m)
+                        if signal == SIGCHLD {
+                            let _ = at[0].procs.children.arrived(&m)
+                        }
+                    },
+                    case Fence -> {},
+                }
+            },
+        }
+    }
+}
+
+static SIGCHLD: Int = 17
+
+/// The look the start makes at the signal pipe once `procd` has taken the set of
+/// signals that end the process: a signal sent before then was posted to the
+/// pipe, and one of the set ends the process as it would have, by `procd`'s hand,
+/// had it come after. It takes everything off, and nothing else is lost by that:
+/// no signal is watched yet, so what is not of the set is a signal nobody has
+/// asked for (a watch begins by taking the pipe off, and what came for an earlier
+/// one is not the next's), and the `SIGCHLD` of a child that is none yet has
+/// nobody to mark: a process that has no children has no list.
+public func first_look(outlet: &PipeOutlet, ignored: UInt64) unsafe {
+    while {
+        let taken = outlet.take()
+        match taken {
+            case Err(_) -> break,
+            case Ok(pair) -> {
+                let (msg, request) = move pair
+                let _ = move request
+                let said = try SignalMessage.decode(&msg.bytes, msg.len) catch { continue }
+                match said {
+                    case Signal(signal, _) -> {
+                        if ends_by(signal, ignored) {
+                            end_signaled(signal as UInt)
+                        }
+                    },
+                    case Fence -> {},
+                }
+            },
+        }
+    }
+}
+
+/// Attach the signal pipe to the Waiter just made, so that a message on it
+/// ends a wait.
+public func attach_outlet(waiter: &Waiter) unsafe {
+    let at = port()
+    if at[0].outlet != None {
+        let _ = waiter.add(&at[0].outlet!, SIGNAL_KEY)
+    }
+}
+
+/// Whether the signal pipe has been taken off the Waiter: two threads that poll
+/// may both see it with nobody left to send, and `remove` of a key that is not
+/// there ends the process, so one of them does it.
+static DETACHED: Atomic<Int>
+
+/// The signal pipe's level, as a wait saw it: a pipe with nobody left to send
+/// is detached, for it would be ready for ever.
+public func outlet_level(waiter: &Waiter, level: OutletLevel) unsafe {
+    if level != OutletLevel.Msg && DETACHED.compare_exchange(0, 1).is_ok() {
+        let _ = waiter.remove(SIGNAL_KEY)
+    }
+}

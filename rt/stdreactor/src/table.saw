@@ -58,6 +58,8 @@ public static PAUSE_MAX_NS: UInt64 = 32_000_000
 public enum ReactorError {
     /// The table has no room for another entry.
     case NoMemory,
+    /// A whole is in wholes deeper than `WHOLES_DEEP`, or in itself.
+    case TooDeep,
 }
 
 /// What a `poll` ended in.
@@ -111,8 +113,63 @@ struct Ask {
     key: UInt,
 }
 
+/// A descriptor and a direction, one of a whole's questions.
+struct Pair {
+    fd: Int,
+    write: Bool,
+}
+
+/// A descriptor that stands for several: ready once any of its pairs is. It has
+/// no question of its own, and posts none: its pairs are the entries of the table
+/// that any task's wait on them is, with the whole in place of a token.
+struct Whole: NoCopy {
+    fd: Int,
+    pairs: Vector<Pair>,
+}
+
+/// A pair's entry that a whole waits on.
+struct Link {
+    member_fd: Int,
+    member_write: Bool,
+    whole: Int,
+}
+
+/// The threads to wake once an answer's lock is given back: each once, in a
+/// fixed array. A process has as many threads as its stacks' table has slots,
+/// and one more, the main thread; the table never holds more owners than that,
+/// so no answer needs memory.
+public static WAKES_MAX: Int = 32
+
+struct Wakes {
+    ids: [Int; 32],
+    count: Int,
+}
+
+extension Wakes {
+    static func none() -> Wakes {
+        Wakes(ids: [0; 32], count: 0)
+    }
+
+    /// Add thread `id`, unless it is there.
+    func add(&var self, id: Int) {
+        var i = 0
+        while i < self.count {
+            if self.ids[i] == id {
+                return
+            }
+            i = i + 1
+        }
+        if self.count < WAKES_MAX {
+            self.ids[self.count] = id
+            self.count = self.count + 1
+        }
+    }
+}
+
 /// What `want` found.
 enum Plan {
+    /// The descriptor is a whole: its pairs are linked and asked, not it.
+    case Whole,
     /// The question is with the server, or a pause before it is asked again is
     /// running: the token is written and that is all.
     case Done,
@@ -120,16 +177,15 @@ enum Plan {
     case Post,
 }
 
-/// What an answer left to do outside the lock.
-struct Taken {
-    /// The thread to wake, or -1.
-    wake: Int,
-}
-
 struct Inner: NoCopy {
     entries: Vector<Entry>,
+    wholes: Vector<Whole>,
+    links: Vector<Link>,
     next_key: UInt,
 }
+
+/// The deepest a whole of wholes goes.
+static WHOLES_DEEP: Int = 8
 
 extension Inner {
     /// The row of descriptor `fd` and direction, or -1.
@@ -156,6 +212,47 @@ extension Inner {
         -1
     }
 
+    /// The whole that has descriptor `fd`, or -1.
+    func whole_at(&self, fd: Int) -> Int {
+        var i = 0
+        while i < self.wholes.len() {
+            if self.wholes[i].fd == fd {
+                return i
+            }
+            i = i + 1
+        }
+        -1
+    }
+
+    /// Whether a whole waits on the entry of `fd` and direction.
+    func linked(&self, fd: Int, write: Bool) -> Bool {
+        var i = 0
+        while i < self.links.len() {
+            if self.links[i].member_fd == fd && self.links[i].member_write == write {
+                return true
+            }
+            i = i + 1
+        }
+        false
+    }
+
+    /// Whether anything waits on the entry: a task, or a whole.
+    func wanted(&self, e: &Entry) -> Bool {
+        e.token != 0 || self.linked(e.fd, e.write)
+    }
+
+    func drop_links_of(&var self, whole: Int) {
+        var i = self.links.len()
+        while i > 0 {
+            i = i - 1
+            if self.links[i].whole == whole {
+                let last = self.links.len() - 1
+                self.links.swap(i, last)
+                let _ = self.links.pop()
+            }
+        }
+    }
+
     func fresh(&var self) -> UInt {
         self.next_key = self.next_key + 1
         self.next_key
@@ -164,6 +261,19 @@ extension Inner {
     /// Step 2 of `register`.
     func want(&var self, fd: Int, write: Bool, token: Int, me: Int,
               key: UInt) -> Result<Plan, ReactorError> {
+        if not write && self.whole_at(fd) >= 0 {
+            // A whole is waited on and never asked: its pairs are.
+            let found = self.find(fd, false)
+            if found >= 0 {
+                self.entries[found].token = token
+                self.entries[found].owner = me
+                return Plan.Whole
+            }
+            let entry = Entry(fd: fd, write: false, key: 0, token: token, owner: me, asked: true,
+                              retry_at: 0, pause: PAUSE_MIN_NS)
+            try self.entries.push(entry) catch { return ReactorError.NoMemory }
+            return Plan.Whole
+        }
         let at = self.find(fd, write)
         if at >= 0 {
             // A second task on the descriptor and direction replaces the first's
@@ -184,6 +294,77 @@ extension Inner {
         return Plan.Post
     }
 
+    /// The entry of a pair that a whole is to wait on: made if it is not there,
+    /// and asked unless its question is with the server or a pause runs. The
+    /// question to put, if there is one.
+    func ensure_member(&var self, fd: Int, write: Bool,
+                       out: &var Vector<Ask>) -> Result<Void, ReactorError> {
+        // The room is made first: an entry marked as asked whose question is not
+        // in `out` would be asked by nobody.
+        try out.reserve(1) catch { return ReactorError.NoMemory }
+        let at = self.find(fd, write)
+        if at >= 0 {
+            if self.entries[at].asked || self.entries[at].retry_at != 0 {
+                return
+            }
+            let key = self.fresh()
+            self.entries[at].key = key
+            self.entries[at].asked = true
+            try out.push(Ask(fd: fd, write: write, key: key)) catch { return ReactorError.NoMemory }
+            return
+        }
+        let key = self.fresh()
+        try self.entries.push(Entry(fd: fd, write: write, key: key, token: 0, owner: 0, asked: true,
+                                    retry_at: 0, pause: PAUSE_MIN_NS)) catch { return ReactorError.NoMemory }
+        try out.push(Ask(fd: fd, write: write, key: key)) catch { return ReactorError.NoMemory }
+        return
+    }
+
+    /// Step 3 of `register` for a whole: each of its pairs is linked to it and
+    /// asked unless it is asked already; a pair that is a whole is linked, and its
+    /// own pairs after it, as deep as `WHOLES_DEEP` and no deeper.
+    func link_members(&var self, whole: Int, depth: Int, out: &var Vector<Ask>) -> Result<Void, ReactorError> {
+        if depth > WHOLES_DEEP {
+            return ReactorError.TooDeep
+        }
+        let w = self.whole_at(whole)
+        if w < 0 {
+            return
+        }
+        var i = 0
+        while i < self.wholes[w].pairs.len() {
+            let pair = self.wholes[w].pairs[i]
+            i = i + 1
+            var known = false
+            var k = 0
+            while k < self.links.len() {
+                let same = self.links[k].member_fd == pair.fd && self.links[k].member_write == pair.write
+                if self.links[k].whole == whole && same {
+                    known = true
+                }
+                k = k + 1
+            }
+            if not known {
+                try self.links.push(Link(member_fd: pair.fd, member_write: pair.write,
+                                         whole: whole)) catch { return ReactorError.NoMemory }
+            }
+            if not pair.write && self.whole_at(pair.fd) >= 0 {
+                // A whole in a whole: its entry is never asked, and its pairs are
+                // linked to it in turn.
+                if self.find(pair.fd, false) < 0 {
+                    try self.entries.push(Entry(fd: pair.fd, write: false, key: 0, token: 0, owner: 0,
+                                                asked: true, retry_at: 0, pause: PAUSE_MIN_NS)) catch {
+                        return ReactorError.NoMemory
+                    }
+                }
+                try self.link_members(pair.fd, depth + 1, &var out)
+            } else {
+                try self.ensure_member(pair.fd, pair.write, &var out)
+            }
+        }
+        return
+    }
+
     /// A cancel: the task no longer waits. The answer to a question that is
     /// with the server is dropped when it comes. It answers the key of that
     /// question, 0 when none is.
@@ -193,6 +374,12 @@ extension Inner {
             return 0
         }
         self.entries[at].token = 0
+        if not write && self.whole_at(fd) >= 0 {
+            // What a whole waited on is not its task's any more; the questions
+            // stay with their servers.
+            self.drop_links_of(fd)
+            return 0
+        }
         if self.entries[at].asked {
             return self.entries[at].key
         }
@@ -200,34 +387,80 @@ extension Inner {
     }
 
     /// The server answered the question under `key`, at `now`. What a ready
-    /// answer says is done by the caller under the same lock: the token of the
-    /// task to mark, or 0.
-    func answered(&var self, key: UInt, answer: Answer, now: UInt64,
-                  me: Int) -> (Int, Taken) {
+    /// answer says is done in this window: the entry's task is marked (`q.mark`),
+    /// then each whole that waited on it, and each whole that waited on that; the
+    /// threads to wake are in `wakes`. Nothing here needs memory.
+    func answered<Q: Questions>(&var self, key: UInt, answer: Answer, now: UInt64, me: Int, q: &Q,
+                                wakes: &var Wakes) {
         let at = self.find_key(key)
         if at < 0 {
-            return (0, Taken(wake: -1))
+            return
         }
         if answer == Answer.Refused {
-            let owner = self.refused(at, now, me)
-            return (0, Taken(wake: owner))
+            self.refused(at, now, me, &var wakes)
+            return
         }
         self.entries[at].asked = false
         self.entries[at].pause = PAUSE_MIN_NS
-        let token = self.entries[at].token
-        self.entries[at].token = 0
-        var wake = -1
-        if token != 0 && self.entries[at].owner != me {
-            wake = self.entries[at].owner
-        }
-        (token, Taken(wake: wake))
+        let fd = self.entries[at].fd
+        let write = self.entries[at].write
+        self.notice(at, me, &q, &var wakes)
+        self.finish(fd, write, me, &q, &var wakes, 0)
     }
 
-    /// The question of row `at` was not taken: it waits a pause, which grows,
-    /// and is asked again.
-    /// It answers the thread to tell that it has an instant to wait for, which
-    /// is the entry's when its task waits on another thread than `me`, else -1.
-    func refused(&var self, at: Int, now: UInt64, me: Int) -> Int {
+    /// The task of entry `at` is marked, and its thread woken if it is another's;
+    /// the token is spent.
+    func notice<Q: Questions>(&var self, at: Int, me: Int, q: &Q, wakes: &var Wakes) {
+        let token = self.entries[at].token
+        self.entries[at].token = 0
+        if token != 0 {
+            q.mark(token)
+            if self.entries[at].owner != me {
+                wakes.add(self.entries[at].owner)
+            }
+        }
+    }
+
+    /// The index of a link that has the entry of `fd` and direction for its
+    /// member, or -1.
+    func link_of(&self, fd: Int, write: Bool) -> Int {
+        var i = 0
+        while i < self.links.len() {
+            if self.links[i].member_fd == fd && self.links[i].member_write == write {
+                return i
+            }
+            i = i + 1
+        }
+        -1
+    }
+
+    /// The entry of `fd` and direction is answered: each whole that waits on it is
+    /// answered too, in the same window, with its links taken off, and each whole
+    /// that waits on that: one link at a time, and into the whole it names.
+    func finish<Q: Questions>(&var self, fd: Int, write: Bool, me: Int, q: &Q, wakes: &var Wakes,
+                              depth: Int) {
+        if depth > WHOLES_DEEP {
+            return
+        }
+        while true {
+            let k = self.link_of(fd, write)
+            if k < 0 {
+                return
+            }
+            let whole = self.links[k].whole
+            self.drop_links_of(whole)
+            let entry = self.find(whole, false)
+            if entry >= 0 {
+                self.notice(entry, me, &q, &var wakes)
+            }
+            self.finish(whole, false, me, &q, &var wakes, depth + 1)
+        }
+    }
+
+    /// The question of row `at` was not taken: it waits a pause, which grows, and
+    /// is asked again. The threads that have an instant to wait for are woken:
+    /// the entry's, and those of the wholes that wait on it, and of those.
+    func refused(&var self, at: Int, now: UInt64, me: Int, wakes: &var Wakes) {
         let pause = self.entries[at].pause
         self.entries[at].asked = false
         self.entries[at].retry_at = now &+ pause
@@ -237,9 +470,29 @@ extension Inner {
         }
         self.entries[at].pause = next
         if self.entries[at].token != 0 && self.entries[at].owner != me {
-            return self.entries[at].owner
+            wakes.add(self.entries[at].owner)
         }
-        -1
+        self.wake_up(self.entries[at].fd, self.entries[at].write, me, &var wakes, 0)
+    }
+
+    /// The owners of the tasks of the wholes that wait on the entry of `fd` and
+    /// direction, and on those wholes, each once.
+    func wake_up(&self, fd: Int, write: Bool, me: Int, wakes: &var Wakes, depth: Int) {
+        if depth > WHOLES_DEEP {
+            return
+        }
+        var i = 0
+        while i < self.links.len() {
+            if self.links[i].member_fd == fd && self.links[i].member_write == write {
+                let whole = self.links[i].whole
+                let entry = self.find(whole, false)
+                if entry >= 0 && self.entries[entry].token != 0 && self.entries[entry].owner != me {
+                    wakes.add(self.entries[entry].owner)
+                }
+                self.wake_up(whole, false, me, &var wakes, depth + 1)
+            }
+            i = i + 1
+        }
     }
 
     /// A refused question whose pause is over and whose task still waits,
@@ -249,7 +502,7 @@ extension Inner {
         var i = 0
         while i < self.entries.len() {
             let e = self.entries[i]
-            if e.token != 0 && not e.asked && e.retry_at != 0 && e.retry_at <= now {
+            if self.wanted(&e) && not e.asked && e.retry_at != 0 && e.retry_at <= now {
                 let key = self.fresh()
                 self.entries[i].key = key
                 self.entries[i].asked = true
@@ -268,7 +521,7 @@ extension Inner {
         var i = 0
         while i < self.entries.len() {
             let e = self.entries[i]
-            if e.token != 0 && not e.asked && e.retry_at != 0 && e.retry_at < soonest {
+            if self.wanted(&e) && not e.asked && e.retry_at != 0 && e.retry_at < soonest {
                 soonest = e.retry_at
             }
             i = i + 1
@@ -292,7 +545,8 @@ extension Reactor: UnsafeSync {}
 extension Reactor {
     public static func new() unsafe -> Reactor {
         Reactor(word: UnsafeMutableInterior(0),
-                inner: UnsafeMutableInterior(Inner(entries: Vector<Entry>(), next_key: 0)))
+                inner: UnsafeMutableInterior(Inner(entries: Vector<Entry>(), wholes: Vector<Whole>(), links: Vector<Link>(),
+                                                 next_key: 0)))
     }
 
     /// Takes the lock and lends the table for the window, which gives it back
@@ -320,6 +574,27 @@ extension Reactor {
         let plan = try planned
         match plan {
             case Done -> return,
+            case Whole -> {
+                var asks = Vector<Ask>()
+                let linked = borrow var t = self.lock() {
+                    let done = t.link_members(fd, 0, &var asks)
+                    if done.is_err() {
+                        // Nothing waits: the links made go, and the task's token.
+                        let _ = t.cancel(fd, false)
+                    }
+                    done
+                }
+                between.before(0)
+                var i = 0
+                while i < asks.len() {
+                    self.ask(&q, asks[i].fd, asks[i].write, asks[i].key, &var between)
+                    i = i + 1
+                }
+                // A refusal comes after the questions that were marked as asked:
+                // each is put to its server, for the next wait takes it as asked.
+                try linked
+                return
+            },
             case Post -> {},
         }
         between.before(0)
@@ -349,26 +624,22 @@ extension Reactor {
         between.before(2)
     }
 
-    /// The question of `key` was not taken: it is asked again after a pause.
-    /// It answers the thread to tell, as `refused` does.
-    func ask_later<Q: Questions>(&self, q: &Q, key: UInt) -> Int {
+    /// The question of `key` was not taken: it is asked again after a pause, and
+    /// the threads that have an instant to wait for are woken, as `refused` says.
+    func put_off<Q: Questions>(&self, q: &Q, key: UInt) {
         let now = q.now()
         let me = q.me()
+        var wakes = Wakes.none()
         borrow var t = self.lock() {
             let at = t.find_key(key)
             if at >= 0 {
-                return t.refused(at, now, me)
+                t.refused(at, now, me, &var wakes)
             }
-            return -1
         }
-    }
-
-    /// `ask_later`, and the wake it owes: a thread that waits for a question
-    /// the pause now holds back has an instant to wait for.
-    func put_off<Q: Questions>(&self, q: &Q, key: UInt) {
-        let owner = self.ask_later(&q, key)
-        if owner >= 0 {
-            q.wake(owner)
+        var i = 0
+        while i < wakes.count {
+            q.wake(wakes.ids[i])
+            i = i + 1
         }
     }
 
@@ -392,6 +663,51 @@ extension Reactor {
                     let _ = t.entries.pop()
                 }
             }
+            // A whole that is closed takes what it waited on off, and leaves the
+            // questions with their servers: they are the next wait's, whoever's.
+            t.drop_links_of(fd)
+            var w = t.wholes.len()
+            while w > 0 {
+                w = w - 1
+                if t.wholes[w].fd == fd {
+                    let gone = t.wholes.remove(at: w)
+                    let _ = move gone
+                }
+            }
+            var k = t.links.len()
+            while k > 0 {
+                k = k - 1
+                if t.links[k].member_fd == fd {
+                    let last = t.links.len() - 1
+                    t.links.swap(k, last)
+                    let _ = t.links.pop()
+                }
+            }
+        }
+    }
+
+    /// Descriptor `fd` stands for the pairs in `pairs`, a descriptor and a
+    /// direction (0 reads, anything else writes) each, in order: it is ready once
+    /// any of them is. It is waited on as a descriptor is, by `register`, and
+    /// answers when the table answers one of its pairs, in the same window. It
+    /// holds no question of its own, so that a descriptor made for each wait asks
+    /// nothing a wait before it has not: the questions are the pairs', which every
+    /// wait on them shares. `forget` closes it.
+    public func open_whole(&self, fd: Int, pairs: &[Int]) -> Result<Void, ReactorError> {
+        var list = Vector<Pair>()
+        var i = 0
+        while i + 1 < pairs.len() {
+            try list.push(Pair(fd: pairs[i], write: pairs[i + 1] != 0)) catch { return ReactorError.NoMemory }
+            i = i + 2
+        }
+        borrow var t = self.lock() {
+            let at = t.whole_at(fd)
+            if at >= 0 {
+                let gone = t.wholes.remove(at: at)
+                let _ = move gone
+            }
+            try t.wholes.push(Whole(fd: fd, pairs: move list)) catch { return ReactorError.NoMemory }
+            return
         }
     }
 
@@ -438,21 +754,28 @@ extension Reactor {
         }
     }
 
+    /// The question of `key` is answered by something that is no server: a child
+    /// that ended, a signal that came. The task that waits for it is marked, and
+    /// the thread it runs on woken, as for an answer of a server's.
+    public func deliver<Q: Questions>(&self, q: &Q, key: UInt) {
+        var between = NoBetween()
+        self.answer(&q, key, Answer.Ready, &var between)
+    }
+
     /// The server answered the question of `key`.
     func answer<Q: Questions, B: Between>(&self, q: &Q, key: UInt, answer: Answer,
                                           between: &var B) {
         let now = q.now()
         let me = q.me()
-        let taken = borrow var t = self.lock() {
-            let (token, taken) = t.answered(key, answer, now, me)
-            if token != 0 {
-                q.mark(token)
-            }
-            taken
+        var wakes = Wakes.none()
+        borrow var t = self.lock() {
+            t.answered(key, answer, now, me, &q, &var wakes)
         }
         between.before(3)
-        if taken.wake >= 0 {
-            q.wake(taken.wake)
+        var k = 0
+        while k < wakes.count {
+            q.wake(wakes.ids[k])
+            k = k + 1
         }
     }
 }

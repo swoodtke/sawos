@@ -1,0 +1,125 @@
+// Every request of the connection is made under the one lock: a spawn is held
+// after `SpawnBegin`, and each other operation is asked from a second thread. None
+// of them sends a request while the spawn is half built, which `procd` would
+// answer `EINVAL` and abandon the spawn for, and each is sent after the spawn's
+// last request.
+
+import procproto.{ProcOp}
+import sosstdproc.fake.{RigLine}
+import sosstdproc.harness.{check}
+import sosstdproc.marker.{Marks}
+import sosstdproc.procs.{Between, Guard, NoBetween, Procs}
+import sosstdproc.{text, ChildFd, SpawnSpec}
+import std.thread.{Thread}
+
+extern "C" {
+    func __saw_rt_thread_yield() safe
+}
+
+static BEGIN: Int = ProcOp.SpawnBegin as Int
+static SPAWN_GO: Int = ProcOp.SpawnGo as Int
+
+static OPERATIONS: Int = 8
+
+func spec() -> SpawnSpec {
+    var args = Vector<Vector<UInt8>>()
+    try! args.push(text("prog"))
+    SpawnSpec(image: 1, args: move args, env: Vector<Vector<UInt8>>(), cwd: text("/"), fds: Vector<ChildFd>(),
+              flags: 0, pgroup: 0, umask: 18)
+}
+
+/// What the held spawn and the test say to each other.
+static HIT: Atomic<Int> = Atomic(0)
+static GO: Atomic<Int> = Atomic(0)
+
+struct Pause {}
+
+extension Pause: Between {
+    func before(&var self, step: Int) unsafe sync {
+        if step == 0 {
+            HIT.store(1)
+            while GO.load() == 0 {
+                __saw_rt_thread_yield()
+            }
+        }
+    }
+}
+
+func spawner(line: Arc<RigLine>, procs: Arc<Procs>) -> Int {
+    var pause = Pause()
+    borrow let l = line.value() {
+        borrow let p = procs.value() {
+            match p.spawn_via(&l, &spec(), &var pause) {
+                case Ok(pid) -> return pid,
+                case Err(_) -> return -1,
+            }
+        }
+    }
+}
+
+/// Operation `which` of the connection, made from a thread of its own.
+func other(line: Arc<RigLine>, procs: Arc<Procs>, which: Int) -> Int {
+    borrow let l = line.value() {
+        borrow let p = procs.value() {
+            let marks = Marks.new()
+            var none = NoBetween()
+            if which == 0 {
+                return if p.status(&l, 99).is_err() { 1 } else { 0 }
+            }
+            if which == 1 {
+                return if p.reap(&l, 99).is_err() { 1 } else { 0 }
+            }
+            if which == 2 {
+                return if p.signal(&l, 99, false, 15).is_err() { 1 } else { 0 }
+            }
+            if which == 3 {
+                return if p.signal_group(&l, 99, 15).is_err() { 1 } else { 0 }
+            }
+            if which == 4 {
+                return if p.group_runs(&l, 1).is_err() { 1 } else { 0 }
+            }
+            if which == 5 {
+                return if p.watch(&l, 2).is_err() { 1 } else { 0 }
+            }
+            if which == 6 {
+                p.unwatch(&l, &marks, 2)
+                return 0
+            }
+            return if p.listen(&l, &marks, 99, 100, 7, &var none).is_err() { 1 } else { 0 }
+        }
+    }
+}
+
+func main() unsafe {
+    var which = 0
+    while which < OPERATIONS {
+        one(which)
+        which = which + 1
+    }
+}
+
+func one(which: Int) unsafe {
+    HIT.store(0)
+    GO.store(0)
+    let line = try! Arc(value: RigLine.new())
+    let procs = try! Arc(value: Procs.new(0, Guard(at: 0, stack: 0, len: 0)))
+    var a = try! Thread.spawn { [line, procs] in spawner(line, procs) }
+    while HIT.load() == 0 {
+        __saw_rt_thread_yield()
+    }
+    var b = try! Thread.spawn { [line, procs, which] in other(line, procs, which) }
+    var rounds = 0
+    while rounds < 2000 && line.value().trail().len() == 1 {
+        __saw_rt_thread_yield()
+        rounds = rounds + 1
+    }
+    let seen = line.value().trail()
+    check(seen.len() == 1 && seen[0] == BEGIN, "operation {which}: nothing is sent while the spawn is half built")
+    GO.store(1)
+    let pid = a.join()
+    let _ = b.join()
+    check(pid == 2, "operation {which}: the spawn is made")
+    let after = line.value().trail()
+    check(after.len() >= 3 && after[0] == BEGIN && after[1] == SPAWN_GO, "operation {which}: its request follows the spawn's last")
+    check(line.value().half_built() == 0, "operation {which}: nothing was abandoned")
+}

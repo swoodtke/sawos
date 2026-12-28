@@ -259,13 +259,27 @@ rt/stdreactor/     # `sosstdreactor`: what a Saw program's tasks wait on,
                    # Waiter and the post, with a fake that faults as the
                    # kernel does; its steps are called through a `Between`
                    # so that the tests run another thread's operation at each
+rt/stdproc/        # `sosstdproc`: a Saw program's client of `procd`, hosted:
+                   # every request under the one lock, a spawn from
+                   # `SpawnBegin` to `SpawnGo` (the plan's block made first,
+                   # the request that clears a half-built one when this side
+                   # fails), the list of children a `SIGCHLD` marks (listed
+                   # first, asked after), the set `Default` sends and the
+                   # signals a watch takes out of it, over a `ProcLine` trait,
+                   # with a line onto `procserve`'s core for its tests; its
+                   # steps are called through a `Between` so that the tests
+                   # run another thread's request at each
 rt/stdport/        # `sosstdport`: the runtime an ordinary Saw program, which
                    # has no word of sawos in it, is built over (`std = true` in
                    # an image, `blade build --image`), arm64 only: `_start`,
                    # its stack with a guard below it, its heap in its pool,
                    # `print` and a panic's text over descriptors 1 and 2,
                    # `sosstd`'s `Kernel` over `sos` and the seams of std that
-                   # sawos has; process.toml is the one declaration of such a
+                   # sawos has, among them the processes' (`procs`: a launch,
+                   # its children, its signals, over `sosstdproc`; `virtuals`:
+                   # the descriptors of a child's end, a signal's watch and
+                   # one for several, which no server holds; `pipes`;
+                   # `signals`); process.toml is the one declaration of such a
                    # program that root starts
 rt/common_c/       # support.c — the arena accessors + word atomics, one copy
 rt/main/           # `sosmain`: the `_start` of a program written with `main`

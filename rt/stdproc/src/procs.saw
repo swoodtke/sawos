@@ -1,0 +1,357 @@
+//! The client of `procd`: every request of the process's connection under one
+//! lock, a spawn from `SpawnBegin` to `SpawnGo`'s answer, the children's list and
+//! the set of signals `procd` ends the process by.
+//!
+//! A process has one connection to `procd`, and a spawn is a sequence on it: any
+//! other request in the middle is answered `EINVAL` and the spawn is abandoned.
+//! With two threads that would happen, so one lock is held from `SpawnBegin` to
+//! the answer of `SpawnGo`, and every other request, `Wait`, `Kill`, `Default`
+//! and `GroupRuns`, is made under the same lock. No request made under it is one
+//! that `procd` holds: a `Wait` always says not to wait. A spawn that fails on
+//! this side in the middle sends one more request, inside the lock, whose
+//! `EINVAL` clears what is half built.
+//!
+//! The steps of `spawn` call `Between.before` where the lock is held and a test
+//! runs the other threads' operations: there they find the lock taken, which is
+//! what the tests hold the code to.
+
+import procproto.{Errno, FDS_PER_MESSAGE, ProcRequest, Reply, SIGNAL_MAX, WNOHANG, WNOWAIT, piece_len}
+import sosstdproc.children.{Children}
+import sosstdproc.error.{ProcError}
+import sosstdproc.line.{Carry, LineFailure, ProcLine}
+import sosstdproc.lock.{Cell}
+import sosstdproc.marks.{Marker}
+import sosstdproc.plan.{Plan, PlanError, SpawnSpec, make_plan}
+import sosstdproc.signals.{Signals, WatchError}
+import sosstdstart.{default_set}
+
+/// Why a spawn is not made.
+public enum SpawnError {
+    case Plan(why: PlanError),
+    case Failed(why: ProcError),
+}
+
+/// How a child stands.
+public enum ChildState {
+    case Running,
+    /// Ended, with the Linux status word.
+    case Ended(status: UInt32),
+}
+
+/// Called with the lock held, before each step that follows one of a spawn's
+/// requests.
+public trait Between {
+    func before(&var self, step: Int) unsafe sync
+}
+
+public struct NoBetween {}
+
+extension NoBetween: Between {
+    func before(&var self, step: Int) unsafe sync {}
+}
+
+/// The place of the main stack's guard, which `Default` states again.
+public struct Guard {
+    at: UInt64,
+    stack: UInt64,
+    len: UInt64,
+}
+
+public struct Procs: NoCopy {
+    /// The connection's lock: nothing is kept behind it.
+    private line: Cell<Int>,
+    public children: Children,
+    public signals: Signals,
+    /// The signals the parent left ignored, which `procd` is never asked to end
+    /// the process by, and the stack's guard.
+    private ignored: UInt64,
+    private guard_at: Guard,
+}
+
+func ask<L: ProcLine>(line: &L, req: &ProcRequest, lent: &[UInt8],
+                      carry: &Carry) unsafe -> Result<Reply, ProcError> {
+    let reply = try line.call(&req, &lent, &carry) catch {
+        if error == LineFailure.Absent {
+            return ProcError.Absent
+        }
+        if error == LineFailure.Gone {
+            return ProcError.Gone
+        }
+        return ProcError.Broken
+    }
+    if not reply.is_ok() {
+        return ProcError.Refused(reply.errno)
+    }
+    return reply
+}
+
+func plain<L: ProcLine>(line: &L, req: &ProcRequest) unsafe -> Result<Reply, ProcError> {
+    let nothing = Vector<UInt8>()
+    ask(&line, &req, &nothing[..], &Carry.Nothing)
+}
+
+/// The request that leaves nothing half built: any request that is not one of a
+/// spawn's is answered `EINVAL` while one is, and abandons it; with none it is
+/// a look that changes nothing.
+func clear<L: ProcLine>(line: &L) unsafe {
+    let _ = plain(&line, &ProcRequest.GroupRuns(1))
+}
+
+/// The set `procd` is to end the process by, sent with the lock held, computed
+/// in the same window, so that two threads that change it never leave `procd`
+/// the set of the one that sent first.
+func send_set<L: ProcLine>(line: &L, set: UInt64, guard_at: &Guard) unsafe -> Result<Void, ProcError> {
+    let req = ProcRequest.Default(set, guard_at.at, guard_at.stack, guard_at.len)
+    let answered = plain(&line, &req)
+    let _ = try answered
+    return
+}
+
+extension Procs {
+    public static func new(ignored: UInt64, guard_at: Guard) unsafe -> Procs {
+        Procs(line: Cell.new(0), children: Children.new(), signals: Signals.new(),
+              ignored: ignored, guard_at: guard_at)
+    }
+
+    /// What the process was started with, which the first request of the start
+    /// told `procd`: before any thread but the main one exists.
+    public func begin(&var self, ignored: UInt64, guard_at: Guard) {
+        self.ignored = ignored
+        self.guard_at = guard_at
+    }
+
+    // -- a spawn -------------------------------------------------------------
+
+    public func spawn<L: ProcLine>(&self, line: &L, spec: &SpawnSpec) unsafe -> Result<Int, SpawnError> {
+        var between = NoBetween()
+        self.spawn_via(&line, &spec, &var between)
+    }
+
+    public func spawn_via<L: ProcLine, B: Between>(&self, line: &L, spec: &SpawnSpec,
+                                                   between: &var B) unsafe -> Result<Int, SpawnError> {
+        let plan = try make_plan(&spec) catch { return SpawnError.Plan(error) }
+        borrow var held = self.line.lock() {
+            return send_spawn(&line, &spec, &plan, &var between)
+        }
+    }
+
+    // -- the children --------------------------------------------------------
+
+    /// How child `pid` stands, without reaping it.
+    public func status<L: ProcLine>(&self, line: &L, pid: Int) unsafe -> Result<ChildState, ProcError> {
+        if pid < 1 {
+            return ProcError.Refused(Errno.EINVAL)
+        }
+        borrow var held = self.line.lock() {
+            return looked(&line, pid, WNOHANG | WNOWAIT)
+        }
+    }
+
+    /// Reap child `pid` if it has ended.
+    public func reap<L: ProcLine>(&self, line: &L, pid: Int) unsafe -> Result<ChildState, ProcError> {
+        if pid < 1 {
+            return ProcError.Refused(Errno.EINVAL)
+        }
+        borrow var held = self.line.lock() {
+            return looked(&line, pid, WNOHANG)
+        }
+    }
+
+    /// A task waits for child `pid`'s end: it goes on the list first, and
+    /// `procd` is asked once after, without waiting. A child that ended
+    /// answers at once, and one that ends after the listing is the `SIGCHLD`'s.
+    public func listen<L: ProcLine, M: Marker, B: Between>(&self, line: &L, m: &M, pid: Int, token: Int,
+                                                           owner: Int, between: &var B) unsafe -> Result<Void, ProcError> {
+        if pid < 1 {
+            return ProcError.Refused(Errno.EINVAL)
+        }
+        try self.children.list(pid, token, owner) catch { return ProcError.Broken }
+        between.before(0)
+        // Any way out but a child that runs leaves nothing on the list, and the
+        // entry is taken off before the task is marked: once marked it may run
+        // on another thread and list the same token again.
+        let state = try self.status(&line, pid) catch {
+            self.children.unlist(token)
+            return error
+        }
+        match state {
+            case Ended(_) -> {
+                self.children.unlist(token)
+                m.mark(token)
+            },
+            case Running -> {},
+        }
+        return
+    }
+
+    /// Signal child `pid`, or the group it leads.
+    public func signal<L: ProcLine>(&self, line: &L, pid: Int, group: Bool,
+                                    number: Int) unsafe -> Result<Void, ProcError> {
+        if pid < 1 {
+            return ProcError.Refused(Errno.EINVAL)
+        }
+        borrow var held = self.line.lock() {
+            var req = ProcRequest.Kill(pid, number)
+            if group {
+                req = ProcRequest.KillGroup(pid, number)
+            }
+            let answered = plain(&line, &req)
+            let _ = try answered
+            return
+        }
+    }
+
+    /// Signal the group child `pid` leads, and the child itself where it has
+    /// left that group: never the group it has moved to. A child or a group that
+    /// has ended is no error. Both requests are made under one hold of the lock.
+    public func signal_group<L: ProcLine>(&self, line: &L, pid: Int, number: Int) unsafe -> Result<Void, ProcError> {
+        if pid < 1 {
+            return ProcError.Refused(Errno.EINVAL)
+        }
+        borrow var held = self.line.lock() {
+            let sent = plain(&line, &ProcRequest.KillGroup(pid, number))
+            try gone_is_done(sent)
+            let at = plain(&line, &ProcRequest.GetPgid(pid))
+            let group = match at {
+                case Ok(reply) -> reply.id,
+                case Err(e) -> {
+                    if e == ProcError.Refused(Errno.ESRCH) {
+                        return
+                    }
+                    return e
+                },
+            }
+            if group != pid {
+                let alone = plain(&line, &ProcRequest.Kill(pid, number))
+                try gone_is_done(alone)
+            }
+            return
+        }
+    }
+
+    /// Whether anybody of group `pgid` has not ended.
+    public func group_runs<L: ProcLine>(&self, line: &L, pgid: Int) unsafe -> Result<Bool, ProcError> {
+        if pgid < 1 {
+            return ProcError.Refused(Errno.EINVAL)
+        }
+        borrow var held = self.line.lock() {
+            let answered = plain(&line, &ProcRequest.GroupRuns(pgid))
+            let reply = try answered
+            return reply.id != 0
+        }
+    }
+
+    // -- the signals ---------------------------------------------------------
+
+    /// The set `procd` ends the process by now: the signals whose default ends a
+    /// process, less those the parent ignored and those a watch has taken out.
+    public func default_signals(&self) unsafe -> UInt64 {
+        default_set(self.ignored) & ~self.signals.watched()
+    }
+
+    /// Watch `signal`: it is taken out of the set `procd` ends the process by.
+    public func watch<L: ProcLine>(&self, line: &L, signal: Int) unsafe -> Result<Void, WatchError> {
+        borrow var held = self.line.lock() {
+            try self.signals.watch(signal)
+            let set = default_set(self.ignored) & ~self.signals.watched()
+            let sent = send_set(&line, set, &self.guard_at)
+            let _ = try sent catch {
+                self.signals.drop(signal)
+                return WatchError.Procd(error)
+            }
+            return
+        }
+    }
+
+    /// End the watch of `signal`: it is put back in the set.
+    public func unwatch<L: ProcLine, M: Marker>(&self, line: &L, m: &M, signal: Int) unsafe {
+        borrow var held = self.line.lock() {
+            self.signals.unwatch(signal, &m)
+            let set = default_set(self.ignored) & ~self.signals.watched()
+            let _ = send_set(&line, set, &self.guard_at)
+        }
+    }
+}
+
+/// A request that found nobody (`ESRCH`) did what it was for: the child or the
+/// group has ended.
+func gone_is_done(answered: Result<Reply, ProcError>) -> Result<Void, ProcError> {
+    match answered {
+        case Ok(_) -> return,
+        case Err(e) -> {
+            if e == ProcError.Refused(Errno.ESRCH) {
+                return
+            }
+            return e
+        },
+    }
+}
+
+func looked<L: ProcLine>(line: &L, pid: Int, options: UInt32) unsafe -> Result<ChildState, ProcError> {
+    let answered = plain(&line, &ProcRequest.Wait(pid, options))
+    let reply = try answered
+    if reply.id == 0 {
+        return ChildState.Running
+    }
+    return ChildState.Ended(reply.status)
+}
+
+/// The requests of a spawn, with the lock held. A failure after `SpawnBegin`
+/// was taken sends `clear`, which `procd` answers `EINVAL` if the spawn is
+/// still half built, and which leaves nothing half built.
+func send_spawn<L: ProcLine, B: Between>(line: &L, spec: &SpawnSpec, plan: &Plan,
+                                         between: &var B) unsafe -> Result<Int, SpawnError> {
+    let length = plan.block.len()
+    let first = piece_len(length, 0)
+    // A child starts with every signal at its default and none blocked, whatever
+    // this process ignores or catches: a child of `nohup` is ended by `SIGHUP`.
+    let begin = ProcRequest.SpawnBegin(spec.flags, spec.pgroup, 0, 0, spec.umask, 0, 0, length,
+                                       plan.arg_bytes, plan.fd_count)
+    let begun = ask(&line, &begin, &plan.block[0..first], &Carry.Image(spec.image))
+    let _ = try begun catch { return SpawnError.Failed(error) }
+    between.before(0)
+    var offset = first
+    while offset < length {
+        let n = piece_len(length, offset)
+        let sent = ask(&line, &ProcRequest.SpawnArgs(offset), &plan.block[offset..offset + n],
+                       &Carry.Nothing)
+        let _ = try sent catch {
+            clear(&line)
+            return SpawnError.Failed(error)
+        }
+        offset = offset + n
+    }
+    between.before(1)
+    var from = 0
+    while from < plan.sources.len() {
+        var n = plan.sources.len() - from
+        if n > FDS_PER_MESSAGE {
+            n = FDS_PER_MESSAGE
+        }
+        var numbers: [Int; 4] = [0; 4]
+        var ids: [Int; 4] = [0; 4]
+        var i = 0
+        while i < n {
+            numbers[i] = plan.numbers[from + i]
+            ids[i] = plan.sources[from + i]
+            i = i + 1
+        }
+        let nothing = Vector<UInt8>()
+        let sent = ask(&line, &ProcRequest.SpawnFds(n, numbers), &nothing[..], &Carry.Fds(ids, n))
+        let _ = try sent catch {
+            clear(&line)
+            return SpawnError.Failed(error)
+        }
+        from = from + n
+    }
+    between.before(2)
+    let went = plain(&line, &ProcRequest.SpawnGo(0))
+    let reply = try went catch {
+        clear(&line)
+        return SpawnError.Failed(error)
+    }
+    return reply.id
+}
+
+@synthesize
+extension ChildState: Equatable {}
