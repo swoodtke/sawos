@@ -509,6 +509,7 @@ public func set_raw_code_hook(address: Int) -> Bool {
 /// middle of reporting.
 @export("__saw_rt_panic")
 func rt_panic(ptr: UnsafePointer<Int8>, len: UInt) unsafe -> Never {
+    PANICKED.store(1)
     if OUTPUT_HOOK.load() != 0 {
         // With an output installed the lock is the end's to take: it waits for
         // it for the bound of a panic's text and goes on without it
@@ -612,6 +613,7 @@ func through_hook(kind: UInt, a: UInt, b: UInt) unsafe -> Int {
 // a multiple of two words and four words at least.
 
 import sosrt.heap.{UnsafeHeap, front_bytes, block_bytes}
+import sosrt.trylock.{Try, try_rule}
 import std.spinlock.{SpinLock}
 
 // Which thread is asking: the third per-side hook, beside the two above, and
@@ -913,6 +915,37 @@ func output_revoked() {
 /// takes (`rt_output_lock`).
 @export("__saw_rt_output_lock")
 func rt_output_claim() unsafe {
+    let _ = CLAIMS_OUTSTANDING.fetch_add(1)
+    take_as_claim()
+    let _ = CLAIMS_OUTSTANDING.fetch_sub(1)
+}
+
+/// The claims that have begun and not ended, which a try of the lock does not
+/// pass, and whether a panic has begun, which it does not either: a claim that
+/// waits holds its place by being counted here, since the lock does not serve a
+/// claim before a plain write.
+static CLAIMS_OUTSTANDING: Atomic<Int>
+static PANICKED: Atomic<Int>
+
+/// A try of the output lock: `1` when it is taken, to be given back by one
+/// `__saw_rt_output_unlock`, and `0` when another thread holds it, or a claim or
+/// a panic is outstanding. It never waits (`sosrt.trylock`).
+@export("__saw_rt_output_try_lock")
+func rt_output_try_lock() unsafe -> Int {
+    let me = sos_rt_thread_id()
+    let rule = try_rule(OUTPUT.load(), waiters_bit(), me, CLAIMS_OUTSTANDING.load(), PANICKED.load() != 0)
+    if rule == Try.Nest {
+        OUTPUT_DEPTH.store(OUTPUT_DEPTH.load() &+ 1)
+        return 1
+    }
+    if rule == Try.Take && OUTPUT.compare_exchange(0, me).is_ok() {
+        OUTPUT_DEPTH.store(1)
+        return 1
+    }
+    0
+}
+
+func take_as_claim() unsafe {
     let at = CLAIM_HOOK.load()
     if at == 0 {
         rt_output_lock()

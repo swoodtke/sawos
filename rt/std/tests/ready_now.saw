@@ -1,0 +1,40 @@
+// Whether a descriptor is ready for what is asked, answered now: a regular file
+// and a directory at once with no request, a pipe by a `Poll` that is not held,
+// for the direction asked, and a hang-up or an error as ready as room or bytes.
+
+import nscore.testfs.{TestFs}
+import nsproto.{FileKind}
+import sosstd.harness.{bytes, check, code_of, core_for}
+import sosstd.meta.{Access, OpenFlags}
+
+static POLLIN_BIT: UInt64 = 1
+static POLLOUT_BIT: UInt64 = 4
+
+func tree() -> TestFs {
+    var t = TestFs.new()
+    let _ = t.add_file("/file", "abc")
+    let _ = t.add_dir("/dir")
+    let _ = t.add_node("/pipe", FileKind.Pipe)
+    t
+}
+
+func main() {
+    let core = core_for(tree())
+    let file = try! core.open(&bytes("/file")[..], OpenFlags.of(Access.ReadOnly), 0)
+    let before = core.kernel.calls()
+    check(try! core.ready_now(file, false) && try! core.ready_now(file, true), "a regular file, both ways")
+    check(core.kernel.calls() == before && core.kernel.trail_is(""), "with no request at all, no Poll either")
+    let pipe = try! core.open(&bytes("/pipe")[..], OpenFlags.of(Access.ReadOnly), 0)
+    check(try! core.ready_now(pipe, false), "a pipe the server calls ready")
+    check(core.kernel.poll_word(0) == POLLIN_BIT && core.kernel.poll_word(1) == 0,
+          "is asked by a Poll for reading that is answered at once")
+    check(try! core.ready_now(pipe, true), "and for writing")
+    check(core.kernel.poll_word(0) == POLLOUT_BIT && core.kernel.poll_word(1) == 0,
+          "by a Poll for writing that is answered at once")
+    core.kernel.set_poll_events(0)
+    check(not (try! core.ready_now(pipe, false)), "one the server calls not ready is not")
+    check(not (try! core.ready_now(pipe, true)), "either way")
+    core.kernel.set_poll_events(24)
+    check(try! core.ready_now(pipe, true), "a hang-up and an error are ready")
+    check(code_of(&core.ready_now(88, false)) == 9, "a descriptor that is not open is EBADF")
+}

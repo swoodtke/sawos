@@ -440,6 +440,28 @@ is open, whoever's it is, and the text goes by the kernel's op
 makes for a blocked thread are the one-word lock of spec §7 and a list of the
 threads that wait, woken by their IDs (`rt/stdport/src/gates.saw`).
 
+**Its descriptors' seams** (`rt/stdport/src/descriptors.saw`): a duplicate numbered at
+or above the number asked for, one open file with the first (`dup_from`), and a
+thread's wait for a descriptor, which is no task's: it asks the descriptor's
+server one `Poll`, and waits for the claim's answer in the thread's own wait word
+(`claims.saw`, which the panic's text and an error line's send use too), so it
+takes no Timer and no Waiter, and leaves the word as it found it. A regular file
+and a directory are ready at once; a negative count has no deadline; a server
+with no room for the question is answered 0 after a short wait; the wake that
+comes during the wait is made again for the thread when it ends.
+
+**Its file seams** (`rt/stdport/src/status.saw` and `change.saw`, whose answers
+are `sosstd.seams`, hosted): the record of a status, which is 19 words with no
+users (owner and group 0) and no creation time (its nanoseconds are -1); what
+may be done with a file, its mode, its times (keep, now or an instant for each),
+a second name, which a path and a name in a held directory may make a pair of
+(the directory that holds the path's name is opened for the call), the creation
+mask, which is read without being set, and the kind of a descriptor, which is a
+terminal when its server says so. A system with no users takes owner 0 and -1,
+and has no symbolic links: `-Unsupported`. The output lock's try
+(`__saw_rt_output_try_lock`) is refused while another thread holds the lock or a
+claim or a panic is outstanding.
+
 ## Where it runs
 
 The POSIX userspace is for boards whose hardware translates addresses, since a

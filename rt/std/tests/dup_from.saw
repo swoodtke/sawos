@@ -1,0 +1,55 @@
+// `dup_from`: a second descriptor for an open file, numbered at or above a
+// number, sharing the file's offset; one that is not open is `EBADF`, a number
+// below 0 is `EINVAL`, and none free from there is `EMFILE`.
+
+import nscore.testfs.{TestFs}
+import sosstd.harness.{DESCRIPTORS, bytes, check, code_of, core_for, filled}
+import sosstd.meta.{Access, OpenFlags}
+
+func tree() -> TestFs {
+    var t = TestFs.new()
+    let _ = t.add_file("/a", "hello")
+    t
+}
+
+func main() {
+    numbered()
+    refused()
+}
+
+func numbered() {
+    let core = core_for(tree())
+    let a = bytes("/a")
+    let fd = try! core.open(&a[..], OpenFlags.of(Access.ReadOnly), 0)
+    let twin = try! core.dup_from(fd, 5)
+    check(twin == 5, "numbered 5: {twin}")
+    let again = try! core.dup_from(fd, 5)
+    check(again == 6, "the next from 5 is 6: {again}")
+    check(try! core.dup_from(fd, 0) == 1, "from 0 is the lowest free")
+    var buf = filled(2, 0)
+    check(try! core.read(fd, &var buf[..]) == 2, "two bytes")
+    check(try! core.read(twin, &var buf[..]) == 2, "two more through the copy")
+    check(buf[0] == 0x6C && buf[1] == 0x6C, "ll: the offset is shared")
+    check(core.descriptions() == 1, "one open file")
+    check(code_of(&core.close(fd)) == 0, "the first closes")
+    check(try! core.read(twin, &var buf[..]) == 1, "the copy still reads")
+    check(try! core.dup_from(twin, DESCRIPTORS - 1) == DESCRIPTORS - 1, "the last number of the table")
+}
+
+func refused() {
+    let core = core_for(tree())
+    let a = bytes("/a")
+    let fd = try! core.open(&a[..], OpenFlags.of(Access.ReadOnly), 0)
+    check(code_of(&core.dup_from(9, 0)) == 9, "one that is not open is EBADF")
+    check(code_of(&core.dup_from(-1, 0)) == 9, "below 0 is EBADF")
+    check(code_of(&core.dup_from(fd, -1)) == 22, "a lowest below 0 is EINVAL")
+    check(code_of(&core.dup_from(fd, DESCRIPTORS)) == 24, "a lowest past the table is EMFILE")
+    check(code_of(&core.dup_from(fd, 1000)) == 24, "far past")
+    var n = 1
+    while n < DESCRIPTORS {
+        let _ = try! core.dup_from(fd, n)
+        n = n + 1
+    }
+    check(code_of(&core.dup_from(fd, 0)) == 24, "a full table is EMFILE")
+    check(code_of(&core.dup_from(fd, 3)) == 24, "and from 3")
+}

@@ -1,0 +1,369 @@
+// The file seams and their kin, called by their C names over the standard
+// library's runtime: the record of a status (each word, each count), what may be
+// done with a file, what changes it, the second name, what a system with no users
+// and no links answers, the creation mask, the kind of a descriptor, the output
+// lock tried, and the wall clock. Each is asked for what is there, which says
+// yes, and for what is not, or is not allowed, which is refused with its tag.
+
+
+import std.data.{Data}
+import std.env.{Env}
+import std.thread.{Thread}
+
+extern "C" {
+    func __saw_rt_fs_status(directory: Int, path: UnsafePointer<Int8>, follow: Int, out: UnsafePointer<Int64>,
+                               count: Int) -> Int
+    func __saw_rt_descriptor_status(fd: Int, out: UnsafePointer<Int64>, count: Int) -> Int
+    func __saw_rt_fs_access(directory: Int, path: UnsafePointer<Int8>, wanted: Int, follow: Int) -> Int
+    func __saw_rt_fs_set_mode(directory: Int, path: UnsafePointer<Int8>, mode: Int, follow: Int) -> Int
+    func __saw_rt_fs_set_times(directory: Int, path: UnsafePointer<Int8>, follow: Int,
+                                  times: UnsafePointer<Int64>) -> Int
+    func __saw_rt_fs_set_owner(directory: Int, path: UnsafePointer<Int8>, owner: Int, group: Int, follow: Int) -> Int
+    func __saw_rt_fs_link(existing_directory: Int, existing: UnsafePointer<Int8>, new_directory: Int,
+                             new: UnsafePointer<Int8>, follow: Int) -> Int
+    func __saw_rt_fs_symlink(text: UnsafePointer<Int8>, directory: Int, path: UnsafePointer<Int8>) -> Int
+    func __saw_rt_fs_readlink(directory: Int, path: UnsafePointer<Int8>, status_out: UnsafePointer<Int>) -> UnsafePointer<Int8>?
+    func __saw_rt_fs_creation_mask(mask: Int) -> Int
+    func __saw_rt_descriptor_is_terminal(fd: Int) safe -> Int
+    func __saw_rt_output_try_lock() -> Int
+    func __saw_rt_clock_realtime_nanos() safe -> Int64
+    func __saw_rt_clock_monotonic_nanos() safe -> Int64
+    func __saw_rt_output_lock()
+    func __saw_rt_output_unlock()
+    func __saw_rt_fs_open(path: UnsafePointer<Int8>, mode: Int, perm: Int) -> Int
+    func __saw_rt_fs_mkdir(path: UnsafePointer<Int8>, mode: Int) -> Int
+    func __saw_rt_descriptor_close(fd: Int) -> Int
+    func __saw_rt_descriptor_wait(fd: Int, write: Int, nanoseconds: Int) safe -> Int
+    func __saw_rt_descriptor_duplicate(fd: Int, lowest: Int) safe -> Int
+    func __saw_rt_fs_read(fd: Int, buf: UnsafePointer<Int8>, count: Int) -> Int
+    func sos_thread_id() safe -> UInt
+    func sos_thread_wake(id: UInt) safe -> UInt
+    func sos_rt_wait_until(ns: UInt64)
+    func sos_rt_wait_clear()
+    func sos_park() safe -> UInt
+    func __saw_rt_thread_yield() safe
+}
+
+static WORDS: Int = 19
+static SENTINEL: Int64 = 0x5A5A5A
+
+/// A path as a C string.
+func c_path(text: String) -> Data {
+    var data = try! text.to_data()
+    try! data.push(0)
+    data
+}
+
+/// What a status answers for `path` and `count`, the buffer after it left in
+/// `buf`.
+func status_of(path: String, count: Int, buf: &var [Int64; 24]) unsafe -> Int {
+    let p = c_path(path)
+    let at = ((&var buf) as UnsafePointer<Int64>) as UInt
+    __saw_rt_fs_status(-1, p.byte_ptr(), 1, at as UnsafePointer<Int64>, count)
+}
+
+func fresh() -> [Int64; 24] {
+    [SENTINEL; 24]
+}
+
+/// Make a file with nothing in it, as a program does.
+func make(path: String) unsafe {
+    let p = c_path(path)
+    let opened = __saw_rt_fs_open(p.byte_ptr(), 1, 0o644)
+    let _ = __saw_rt_descriptor_close(opened)
+}
+
+func the_record() unsafe {
+    make("/tmp/a")
+    var buf = fresh()
+    let n = status_of("/tmp/a", 24, &var buf)
+    print("status: {} words; kind {} size {} nlink {} owner {} group {}", n, buf[0], buf[1], buf[3], buf[4], buf[5])
+    print("status: creation {} {}; atime nsec {}", buf[17], buf[18], buf[12] >= 0)
+    var d = fresh()
+    let _ = status_of("/tmp", 24, &var d)
+    print("status: a directory is kind {}", d[0])
+    var counts = ""
+    var count = 0
+    while count <= 21 {
+        var b = fresh()
+        let got = status_of("/tmp/a", count, &var b)
+        var written = 0
+        var i = 0
+        while i < 24 {
+            if b[i] != SENTINEL {
+                written = written + 1
+            }
+            i = i + 1
+        }
+        if got != (if count < WORDS { count } else { WORDS }) || written > got {
+            counts = "{counts} {count}:bad"
+        }
+        count = count + 1
+    }
+    print("status: counts 0 to 21 each answer the smaller of count and the record{counts}")
+    var miss = fresh()
+    let missing = status_of("/tmp/nope", 24, &var miss)
+    print("status: missing {}, buffer untouched {}", missing, miss[0] == SENTINEL)
+    print("status: negative count {}", status_of("/tmp/a", -1, &var miss))
+    let p = c_path("x")
+    print("status: directory -2 {}", __saw_rt_fs_status(-2, p.byte_ptr(), 1, (&var miss) as UnsafePointer<Int64>, 5))
+    let fd = __saw_rt_fs_open(c_path("/tmp/a").byte_ptr(), 0, 0)
+    var f = fresh()
+    let fat = ((&var f) as UnsafePointer<Int64>) as UInt
+    print("descriptor status: {} words, size {}", __saw_rt_descriptor_status(fd, fat as UnsafePointer<Int64>, 24), f[1])
+    let not_open = __saw_rt_descriptor_status(99, fat as UnsafePointer<Int64>, 24)
+    let below = __saw_rt_descriptor_status(-1, fat as UnsafePointer<Int64>, 24)
+    let counted = __saw_rt_descriptor_status(fd, fat as UnsafePointer<Int64>, -1)
+    print("descriptor status: not open {}, below 0 {}, count -1 {}", not_open, below, counted)
+    let _ = __saw_rt_descriptor_close(fd)
+    var dev = fresh()
+    let nd = status_of("/dev/null", 24, &var dev)
+    print("status: /dev/null {} words, kind {}, device {} {}", nd, dev[0], dev[9], dev[10])
+}
+
+func what_may_be_done() unsafe {
+    let a = c_path("/tmp/a")
+    let miss = c_path("/tmp/nope")
+    print("access: read {}, nothing {}, missing {}, 8 {}", __saw_rt_fs_access(-1, a.byte_ptr(), 4, 1),
+          __saw_rt_fs_access(-1, a.byte_ptr(), 0, 1), __saw_rt_fs_access(-1, miss.byte_ptr(), 4, 1),
+          __saw_rt_fs_access(-1, a.byte_ptr(), 8, 1))
+    let words = c_path("/data/words.txt")
+    print("access: the archive's file written {}", __saw_rt_fs_access(-1, words.byte_ptr(), 2, 1))
+}
+
+func what_changes() unsafe {
+    let a = c_path("/tmp/a")
+    let miss = c_path("/tmp/nope")
+    print("mode: set {}, past 07777 {}, below 0 {}, missing {}", __saw_rt_fs_set_mode(-1, a.byte_ptr(), 0o4600, 1),
+          __saw_rt_fs_set_mode(-1, a.byte_ptr(), 0o10000, 1), __saw_rt_fs_set_mode(-1, a.byte_ptr(), -1, 1),
+          __saw_rt_fs_set_mode(-1, miss.byte_ptr(), 0o600, 1))
+    var buf = fresh()
+    let _ = status_of("/tmp/a", 24, &var buf)
+    print("mode: now {}", buf[2])
+    let words = c_path("/data/words.txt")
+    print("mode: the archive's file {}", __saw_rt_fs_set_mode(-1, words.byte_ptr(), 0o600, 1))
+    var set: [Int64; 6] = [2, 1000, 5, 2, 2000, 7]
+    print("times: set {}", __saw_rt_fs_set_times(-1, a.byte_ptr(), 1, (&var set) as UnsafePointer<Int64>))
+    let _ = status_of("/tmp/a", 24, &var buf)
+    print("times: access {} {}, modification {} {}", buf[11], buf[12], buf[13], buf[14])
+    var keep: [Int64; 6] = [0, 0, 0, 2, 3000, 0]
+    print("times: keep and set {}", __saw_rt_fs_set_times(-1, a.byte_ptr(), 1, (&var keep) as UnsafePointer<Int64>))
+    let _ = status_of("/tmp/a", 24, &var buf)
+    print("times: access {} modification {}", buf[11], buf[13])
+    var bad: [Int64; 6] = [3, 0, 0, 0, 0, 0]
+    var over: [Int64; 6] = [2, 0, 1_000_000_000, 0, 0, 0]
+    let r_bad = __saw_rt_fs_set_times(-1, a.byte_ptr(), 1, (&var bad) as UnsafePointer<Int64>)
+    let r_over = __saw_rt_fs_set_times(-1, a.byte_ptr(), 1, (&var over) as UnsafePointer<Int64>)
+    let r_miss = __saw_rt_fs_set_times(-1, miss.byte_ptr(), 1, (&var set) as UnsafePointer<Int64>)
+    let r_ro = __saw_rt_fs_set_times(-1, words.byte_ptr(), 1, (&var set) as UnsafePointer<Int64>)
+    print("times: action 3 {}, nanoseconds past 999999999 {}, missing {}, the archive's file {}", r_bad, r_over, r_miss, r_ro)
+    print("owner: 0 0 {}, keep keep {}, another {}, -2 {}, 4294967295 {}, missing {}",
+          __saw_rt_fs_set_owner(-1, a.byte_ptr(), 0, 0, 1), __saw_rt_fs_set_owner(-1, a.byte_ptr(), -1, -1, 1),
+          __saw_rt_fs_set_owner(-1, a.byte_ptr(), 1000, -1, 1), __saw_rt_fs_set_owner(-1, a.byte_ptr(), -2, 0, 1),
+          __saw_rt_fs_set_owner(-1, a.byte_ptr(), 4294967295, 0, 1),
+          __saw_rt_fs_set_owner(-1, miss.byte_ptr(), 0, 0, 1))
+}
+
+/// The bits a file or a directory is made with: 0777 at most.
+func made_with() unsafe {
+    let past = __saw_rt_fs_open(c_path("/tmp/bits").byte_ptr(), 1, 0o4644)
+    let below = __saw_rt_fs_open(c_path("/tmp/bits").byte_ptr(), 1, -1)
+    var buf = fresh()
+    print("open: made with 04644 {}, with -1 {}, and no file {}", past, below, status_of("/tmp/bits", 1, &var buf))
+    let fd = __saw_rt_fs_open(c_path("/tmp/bits").byte_ptr(), 1, 0o777)
+    print("open: made with 0777 {}", fd >= 0)
+    print("mkdir: made with 01777 {}, with -1 {}, with 0777 {}", __saw_rt_fs_mkdir(c_path("/tmp/dir").byte_ptr(), 0o1777),
+          __saw_rt_fs_mkdir(c_path("/tmp/dir").byte_ptr(), -1), __saw_rt_fs_mkdir(c_path("/tmp/dir").byte_ptr(), 0o777))
+    let _ = __saw_rt_descriptor_close(fd)
+}
+
+func second_names() unsafe {
+    let a = c_path("/tmp/a")
+    let b = c_path("/tmp/b")
+    let miss = c_path("/tmp/nope")
+    print("link: made {}, over a name {}, of a name that is not there {}",
+          __saw_rt_fs_link(-1, a.byte_ptr(), -1, b.byte_ptr(), 1),
+          __saw_rt_fs_link(-1, a.byte_ptr(), -1, b.byte_ptr(), 1),
+          __saw_rt_fs_link(-1, miss.byte_ptr(), -1, c_path("/tmp/m").byte_ptr(), 1))
+    var x = fresh()
+    var y = fresh()
+    let _ = status_of("/tmp/a", 24, &var x)
+    let _ = status_of("/tmp/b", 24, &var y)
+    print("link: two names of one file: nlink {} {}, same number {}, same device {}", x[3], y[3], x[7] == y[7], x[6] == y[6])
+    // A name from a descriptor, and one from the working directory.
+    let held = __saw_rt_fs_open(c_path("/tmp").byte_ptr(), 0, 0)
+    print("link: in a held directory {}, a path and a name {}, the other way {}",
+          __saw_rt_fs_link(held, c_path("a").byte_ptr(), held, c_path("c").byte_ptr(), 1),
+          __saw_rt_fs_link(held, c_path("a").byte_ptr(), -1, c_path("/tmp/d").byte_ptr(), 1),
+          __saw_rt_fs_link(-1, c_path("/tmp/a").byte_ptr(), held, c_path("e").byte_ptr(), 1))
+    print("link: a name with a slash {}, a path that ends in a slash {}",
+          __saw_rt_fs_link(held, c_path("a/b").byte_ptr(), held, c_path("f").byte_ptr(), 1),
+          __saw_rt_fs_link(held, c_path("a").byte_ptr(), -1, c_path("/tmp/g/").byte_ptr(), 1))
+    var z = fresh()
+    let _ = status_of("/tmp/a", 24, &var z)
+    print("link: the file has {} names", z[3])
+    print("link: across two servers {}",
+          __saw_rt_fs_link(-1, c_path("/data/words.txt").byte_ptr(), -1, c_path("/tmp/w").byte_ptr(), 1))
+    let _ = __saw_rt_descriptor_close(held)
+    var status = 0
+    let text = __saw_rt_fs_readlink(-1, a.byte_ptr(), (&var status) as UnsafePointer<Int>)
+    print("symlink: made {}, readlink of a file {} (none: {})",
+          __saw_rt_fs_symlink(a.byte_ptr(), -1, c_path("/tmp/s").byte_ptr()), status, text == None)
+    let gone = __saw_rt_fs_readlink(-1, miss.byte_ptr(), (&var status) as UnsafePointer<Int>)
+    print("symlink: readlink of a name that is not there {} (none: {})", status, gone == None)
+}
+
+func the_mask() unsafe {
+    let first = __saw_rt_fs_creation_mask(-1)
+    print("mask: asked twice, the same {}", __saw_rt_fs_creation_mask(-1) == first)
+    print("mask: set 077 answers the one before {}", __saw_rt_fs_creation_mask(0o077) == first)
+    print("mask: now {}, past 0777 {}, below -1 {}", __saw_rt_fs_creation_mask(-1),
+          __saw_rt_fs_creation_mask(0o1000), __saw_rt_fs_creation_mask(-2))
+    print("mask: still {}", __saw_rt_fs_creation_mask(-1))
+    let _ = __saw_rt_fs_creation_mask(first)
+}
+
+func kinds() unsafe {
+    let fd = __saw_rt_fs_open(c_path("/tmp/a").byte_ptr(), 0, 0)
+    print("terminal: a file {}, a descriptor not open {}, below 0 {}, standard output {}",
+          __saw_rt_descriptor_is_terminal(fd), __saw_rt_descriptor_is_terminal(99),
+          __saw_rt_descriptor_is_terminal(-1), __saw_rt_descriptor_is_terminal(1))
+    let _ = __saw_rt_descriptor_close(fd)
+}
+
+static OTHER_SAW: Atomic<Int> = Atomic(-1)
+
+/// The lock tried by another thread while this one holds it: refused, and then,
+/// once given back, taken.
+func the_lock() unsafe {
+    let free = __saw_rt_output_try_lock()
+    let nest = __saw_rt_output_try_lock()
+    var other = try! Thread.spawn {
+        let held = __saw_rt_output_try_lock()
+        OTHER_SAW.store(held)
+        true
+    }
+    let _ = other.join()
+    let refused = OTHER_SAW.load()
+    __saw_rt_output_unlock()
+    __saw_rt_output_unlock()
+    var later = try! Thread.spawn {
+        let got = __saw_rt_output_try_lock()
+        OTHER_SAW.store(got)
+        if got == 1 {
+            __saw_rt_output_unlock()
+        }
+        true
+    }
+    let _ = later.join()
+    print("lock: free {}, nested by its holder {}, another thread while held {}, after it was given back {}",
+          free, nest, refused, OTHER_SAW.load())
+    __saw_rt_output_lock()
+    print("lock: the holder tries again {}", __saw_rt_output_try_lock())
+    __saw_rt_output_unlock()
+    __saw_rt_output_unlock()
+}
+
+func the_clock() unsafe {
+    let first = __saw_rt_clock_realtime_nanos()
+    let mono = __saw_rt_clock_monotonic_nanos()
+    let second = __saw_rt_clock_realtime_nanos()
+    let third = __saw_rt_clock_realtime_nanos()
+    let mono2 = __saw_rt_clock_monotonic_nanos()
+    let fourth = __saw_rt_clock_realtime_nanos()
+    // The offset between the two clocks is one number, which each reading of the
+    // wall clock between two of the other holds.
+    let low = if first - mono > third - mono2 { first - mono } else { third - mono2 }
+    let high = if second - mono < fourth - mono2 { second - mono } else { fourth - mono2 }
+    print("clock: the wall clock does not go back {}, and is the monotonic clock and one offset {}",
+          first <= second && second <= third && third <= fourth, low <= high)
+}
+
+/// The descriptors a C program of the image passes, in the states it made them:
+/// 3 a pipe that has bytes, 4 an empty one, 5 a write end with room, 6 one that is
+/// full, 7 a read end whose writer is gone, 8 a write end whose reader is gone,
+/// 9 an empty one that the C program feeds when this one says `woken`.
+static WOKEN: Atomic<Int> = Atomic(0)
+static WAITING: Atomic<Int> = Atomic(0)
+static WAKE_SAW: Atomic<Int> = Atomic(0)
+static ANSWER: Atomic<Int> = Atomic(-99)
+static THREAD_ID: Atomic<Int> = Atomic(0)
+
+func waits() unsafe {
+    let fast = 60_000_000_000
+    print("wait: bytes {}, end of file {}", __saw_rt_descriptor_wait(3, 0, fast), __saw_rt_descriptor_wait(7, 0, fast))
+    print("wait: room {}, reader gone {}", __saw_rt_descriptor_wait(5, 1, fast), __saw_rt_descriptor_wait(8, 1, fast))
+    print("wait: empty with a deadline {}, a count of 0 {}", __saw_rt_descriptor_wait(4, 0, 20_000_000),
+          __saw_rt_descriptor_wait(4, 0, 0))
+    print("wait: full with a deadline {}, a count of 0 {}", __saw_rt_descriptor_wait(6, 1, 20_000_000),
+          __saw_rt_descriptor_wait(6, 1, 0))
+    // A count of 0, or a short one, asks the question that is answered now, so a
+    // descriptor that is ready is ready whatever the count.
+    print("wait: ready with a count of 0: bytes {}, room {}, reader gone {}, end of file {}; one nanosecond: bytes {}",
+          __saw_rt_descriptor_wait(3, 0, 0), __saw_rt_descriptor_wait(5, 1, 0), __saw_rt_descriptor_wait(8, 1, 0),
+          __saw_rt_descriptor_wait(7, 0, 0), __saw_rt_descriptor_wait(3, 0, 1))
+    // A wake that is kept stays kept through a wait that times out.
+    let _ = sos_thread_wake(sos_thread_id())
+    let timed = __saw_rt_descriptor_wait(6, 1, 30_000_000)
+    sos_rt_wait_until(0xFFFF_FFFF_FFFF_FFFF)
+    let kept = sos_park()
+    sos_rt_wait_clear()
+    print("wait: a wait that timed out {} kept the wake: {}", timed, kept == 13)
+    print("wait: a closed descriptor {}, below 0 {}", __saw_rt_descriptor_wait(99, 0, 0), __saw_rt_descriptor_wait(-1, 0, 0))
+    let file = __saw_rt_fs_open(c_path("/data/words.txt").byte_ptr(), 0, 0)
+    let dir = __saw_rt_fs_open(c_path("/data").byte_ptr(), 0, 0)
+    print("wait: a file {}, a directory {}", __saw_rt_descriptor_wait(file, 0, 0), __saw_rt_descriptor_wait(dir, 1, 0))
+    let _ = __saw_rt_descriptor_close(dir)
+    // A duplicate: the lowest number asked for, and one open file with the first.
+    let dup = __saw_rt_descriptor_duplicate(file, 20)
+    var first: [Int8; 2] = [0; 2]
+    var second: [Int8; 2] = [0; 2]
+    let a = __saw_rt_fs_read(file, (&var first) as UnsafePointer<Int8>, 2)
+    let b = __saw_rt_fs_read(dup, (&var second) as UnsafePointer<Int8>, 2)
+    print("dup: numbered {}, read {} then {} bytes, the second two are not the first two {}", dup, a, b,
+          first[0] != second[0] || first[1] != second[1])
+    print("dup: not open {}, below the table {}, past it {}", __saw_rt_descriptor_duplicate(98, 0),
+          __saw_rt_descriptor_duplicate(file, 1_000_000), __saw_rt_descriptor_duplicate(file, -1))
+    let _ = __saw_rt_descriptor_close(file)
+    print("dup: the copy still reads after the first closes {}", __saw_rt_fs_read(dup, (&var second) as UnsafePointer<Int8>, 2))
+    // A thread waits for fd 9 with no deadline, is woken twice meanwhile, and is
+    // told when the C program has written: the wake it was sent is still its own.
+    var waiter = try! Thread.spawn {
+        THREAD_ID.store(Int.from(truncating: sos_thread_id()))
+        WAITING.store(1)
+        let got = __saw_rt_descriptor_wait(9, 0, -1)
+        ANSWER.store(got)
+        sos_rt_wait_until(0xFFFF_FFFF_FFFF_FFFF)
+        let parked = sos_park()
+        sos_rt_wait_clear()
+        WAKE_SAW.store(Int.from(truncating: parked))
+        true
+    }
+    while WAITING.load() == 0 {
+        __saw_rt_thread_yield()
+    }
+    // Whether the wake comes before the wait has begun or during it, the wait goes
+    // on, and the wake is the thread's own afterwards.
+    let _ = sos_thread_wake(UInt.from(truncating: THREAD_ID.load()))
+    print("woken")
+    let _ = waiter.join()
+    print("wait: a thread with no deadline got {}, and then its park was ended by the wake: {}", ANSWER.load(),
+          WAKE_SAW.load() == 13)
+}
+
+func main() unsafe {
+    let args = try! Env.args()
+    if args.len() > 1 && args[1] == "wait" {
+        waits()
+        return
+    }
+    the_record()
+    what_may_be_done()
+    what_changes()
+    made_with()
+    second_names()
+    the_mask()
+    kinds()
+    the_lock()
+    the_clock()
+}

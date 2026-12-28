@@ -25,9 +25,11 @@
 import std.data.{Data}
 import std.directory.{Directory}
 import std.env.{Env}
-import std.file.{File, FileKind}
+import std.file.{File, FileKind, TimeChange}
 import std.path.{Path}
+import std.process.{Process}
 import std.systemerror.{SystemError}
+import std.time.{Timestamp}
 
 static PIECE: Int = 65536
 /// Where it writes.
@@ -45,6 +47,7 @@ func main() -> Result<Void, SystemError> {
     try listing()
     try renaming()
     try metadata()
+    try changing()
     try removing()
     errors()
     return
@@ -210,13 +213,21 @@ func seeking() -> Result<Void, SystemError> {
     return
 }
 
+/// The last name of a path as text, or `?`.
+func last_name(path: &Path) unsafe -> String {
+    guard let name = path.file_name() else {
+        return "?"
+    }
+    return try name.text() catch { "?" }
+}
+
 /// The names of `dir`, sorted, as one line.
 func names_of(dir: String) -> Result<String, SystemError> {
     let listed = try Directory.list(Path(s: dir))
     var names = Vector<String>()
     var i = 0
     while i < listed.len() {
-        try! names.push(listed[i].file_name() ?? "?")
+        try! names.push(last_name(&listed[i]))
         i = i + 1
     }
     // An insertion sort, since the order the system lists in is its own.
@@ -261,7 +272,7 @@ func kind_name(kind: FileKind) -> String {
         case File -> "file",
         case Directory -> "directory",
         case SymbolicLink -> "link",
-        case Other -> "other",
+        case _ -> "other",
     }
 }
 
@@ -271,12 +282,59 @@ func metadata() -> Result<Void, SystemError> {
     let b = try File.metadata(Path(s: "{work()}/inner/three.txt"))
     // The time is the system's own, so only that it was set is the same: a
     // file made a moment ago was changed after the epoch.
-    print("meta three.txt: {} {} {}", kind_name(b.kind), b.size, b.modified > 0)
+    print("meta three.txt: {} {} {}", kind_name(b.kind), b.size, b.modified.seconds > 0)
     let c = try File.metadata(Path(s: "{work()}/inner"))
     print("meta inner: {}", kind_name(c.kind))
     let there = try Path(s: "data/words.txt").canonical()
-    print("meta canonical: {} {}", there.is_absolute(), there.file_name() ?? "?")
+    print("meta canonical: {} {}", there.is_absolute(), last_name(&there))
     print("meta directory: {} {}", Directory.exists(Path(s: "{work()}/inner")), Directory.exists(Path(s: "data/words.txt")))
+    return
+}
+
+/// A file made by `create_new`, closed again.
+func made_once(path: Path) -> Result<Void, SystemError> {
+    let file = try File.create_new(path, mode: 0o666)
+    return
+}
+
+/// What std offers over the file seams, in the same words on both systems: a
+/// file made only if it is not there, a second name for it, its mode and its
+/// times set and read back, and the creation mask a file is made under.
+func changing() -> Result<Void, SystemError> {
+    let one = Path(s: "{work()}/change.txt")
+    let two = Path(s: "{work()}/change.second")
+    try made_once(one)
+    let again = match File.create_new(one) {
+        case Ok(_) -> "made",
+        case Err(e) -> "refused: {e.kind()}",
+    }
+    print("create_new: made, then {}", again)
+    let updated = try File.open_update(one)
+    print("open_update: a file that is there is opened, its size {}", (try updated.metadata()).size)
+    let made_by_update = Path(s: "{work()}/update.txt")
+    let fresh = try File.open_update(made_by_update)
+    print("open_update: a file that is not there is made {}", File.exists(made_by_update))
+    let mask = try Process.creation_mask()
+    let before = try File.metadata(one)
+    print("mask: the file has the mode of the mask {}, the mask is a mask {}",
+          before.mode == (0o666 & ~mask), mask >= 0 && mask <= 0o777)
+    print("names: {}", before.links)
+    try File.create_hard_link(one, two)
+    let after = try File.metadata(one)
+    let other = try File.metadata(two)
+    print("names: {} and {}, one file {}", after.links, other.links, after.is_same_file(&other))
+    try File.set_mode(one, 0o600)
+    print("mode: {}", (try File.metadata(one)).mode & 0o7777)
+    try File.set_times(one, accessed: TimeChange.To(Timestamp(seconds: 1_000_000_000, nanoseconds: 0)),
+                       modified: TimeChange.To(Timestamp(seconds: 1_500_000_000, nanoseconds: 0)))
+    let timed = try File.metadata(one)
+    print("times: access {} modification {}", timed.accessed.seconds, timed.modified.seconds)
+    try File.set_times(one, accessed: TimeChange.Keep, modified: TimeChange.To(Timestamp(seconds: 1_600_000_000, nanoseconds: 0)))
+    let kept = try File.metadata(one)
+    print("times: kept {} and set {}", kept.accessed.seconds, kept.modified.seconds)
+    try File.remove(two)
+    try File.remove(one)
+    try File.remove(made_by_update)
     return
 }
 

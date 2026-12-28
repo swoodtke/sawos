@@ -76,8 +76,9 @@ func tag_for(error: &IoError) unsafe -> Int {
 // -----------------------------------------------------------------------------
 
 /// How a seam's `open` mode opens: 0 reads an existing file, 1 writes from the
-/// beginning, making the file or emptying it, 2 appends, making it. Anything
-/// else is none.
+/// beginning, making the file or emptying it, 2 appends, making it, 3 writes a
+/// file it makes and is refused for one that is there, 4 reads and writes, making
+/// the file and emptying nothing. Anything else is none.
 func flags_of(mode: Int) -> OpenFlags? {
     if mode == 0 {
         return OpenFlags.of(Access.ReadOnly)
@@ -94,6 +95,17 @@ func flags_of(mode: Int) -> OpenFlags? {
         flags.append = true
         return flags
     }
+    if mode == 3 {
+        var flags = OpenFlags.of(Access.WriteOnly)
+        flags.create = true
+        flags.excl = true
+        return flags
+    }
+    if mode == 4 {
+        var flags = OpenFlags.of(Access.ReadWrite)
+        flags.create = true
+        return flags
+    }
     None
 }
 
@@ -107,9 +119,14 @@ func rt_fs_open(path: UnsafeConstPointer<Int8>, mode: Int, perm: Int) unsafe -> 
     guard let flags = flags_of(mode) else {
         return answer(TAG_INVALID, 0)
     }
+    // The set-user-id, set-group-id and sticky bits are not made with a file:
+    // `fs_set_mode` sets them.
+    if perm < 0 || perm > 0o777 {
+        return answer(TAG_INVALID, 0)
+    }
     let at = path as UInt
     borrow let name = (at as UnsafePointer<UInt8>)[0..c_len(at)] {
-        match core()[0].open(&name, flags, (perm as UInt32) & 0o7777) {
+        match core()[0].open(&name, flags, perm as UInt32) {
             case Ok(fd) -> return fd,
             case Err(e) -> return failed(&e),
         }
@@ -276,35 +293,6 @@ public func read_raw_code() unsafe sync -> Int {
 }
 
 // -----------------------------------------------------------------------------
-// What a file is
-// -----------------------------------------------------------------------------
-
-/// What the system records of the file `path` names: the kind (0 a regular
-/// file, 1 a directory, 3 anything else, since no name is a symbolic link),
-/// the size and the modification time in seconds, in the three words at `out`.
-@export("__saw_rt_fs_metadata")
-func rt_fs_metadata(path: UnsafeConstPointer<Int8>, follow: Int, out: UnsafePointer<Int64>) unsafe -> Int {
-    let at = path as UInt
-    borrow let name = (at as UnsafePointer<UInt8>)[0..c_len(at)] {
-        match core()[0].stat(&name, follow != 0) {
-            case Err(e) -> return failed(&e),
-            case Ok(record) -> {
-                var kind: Int64 = 3
-                if record.kind == FileKind.Regular {
-                    kind = 0
-                } else if record.kind == FileKind.Directory {
-                    kind = 1
-                }
-                out[0] = kind
-                out[1] = Int64.from(truncating: record.size)
-                out[2] = Int64.from(truncating: record.mtime_sec)
-                return 0
-            },
-        }
-    }
-}
-
-// -----------------------------------------------------------------------------
 // Names
 // -----------------------------------------------------------------------------
 
@@ -335,9 +323,12 @@ func rt_fs_rename(old: UnsafeConstPointer<Int8>, new: UnsafeConstPointer<Int8>) 
 
 @export("__saw_rt_fs_mkdir")
 func rt_fs_mkdir(path: UnsafeConstPointer<Int8>, mode: Int) unsafe -> Int {
+    if mode < 0 || mode > 0o777 {
+        return answer(TAG_INVALID, 0)
+    }
     let at = path as UInt
     borrow let name = (at as UnsafePointer<UInt8>)[0..c_len(at)] {
-        match core()[0].mkdir(&name, (mode as UInt32) & 0o7777) {
+        match core()[0].mkdir(&name, mode as UInt32) {
             case Ok(_) -> return 0,
             case Err(e) -> return failed(&e),
         }

@@ -1,0 +1,74 @@
+//! Waiting for the answer to one request posted on a connection, by the
+//! thread's own wait word and nothing else: no Timer and no Waiter.
+//!
+//! A program has two Timers and four Waiters, and the reactor keeps one of the
+//! Waiters, so a wait that is made when a thread has nothing to park on (the
+//! panic's text, an error line sent without the output lock, a thread's wait for
+//! a descriptor) takes none. It writes the deadline in the thread's wait word
+//! (`rt_wait_until`), which the kernel reads at the park, and waits on the claim
+//! itself.
+
+import sos.{PipeMsg, PipeReply, SosStatus, sos_park, sos_thread_wake}
+import sos.exec.{now_ns, own_thread_id, rt_wait_until, wait_word}
+
+/// The answer of `claim`, waited for until `ends` (an instant on the Monotonic
+/// clock, or no deadline for the largest word): the message, or the status that
+/// ended the wait. `TimedOut` is the deadline; any other is the answer not coming
+/// (the server's end is gone, the connection revoked).
+///
+/// A wake that was kept, or that comes meanwhile, does not end the wait: it
+/// goes round until the deadline or the answer. It was meant for the thread and
+/// not for this wait, so it is made again, kept, when the wait ends: the park
+/// that the thread makes next is ended by it. The wait word is left as it was
+/// found, since the thread may be one whose word is armed: it is written for
+/// each wait and put back at the end.
+///
+/// The claim is the caller's: dropped, it abandons the request, and a server
+/// that holds it (a `Poll` waits for the descriptor to be ready) lets go of it
+/// when it finds the claim gone, as it does for a request whose client is gone.
+public func resolve_by(claim: &var PipeReply, ends: UInt64) unsafe sync -> Result<PipeMsg, SosStatus> {
+    let found = wait_word()
+    var woken = false
+    while {
+        rt_wait_until(ends)
+        match claim.resolve_in_word() {
+            case Ok(msg) -> {
+                rt_wait_until(found)
+                keep_wake(woken)
+                return move msg
+            },
+            case Err(status) -> {
+                if status != SosStatus.Woken {
+                    rt_wait_until(found)
+                    keep_wake(woken)
+                    return status
+                }
+                woken = true
+            },
+        }
+    }
+}
+
+/// Make the wake the wait took, for the thread's next park.
+func keep_wake(woken: Bool) unsafe sync {
+    if woken {
+        let _ = sos_thread_wake(own_thread_id())
+    }
+}
+
+/// Park the thread until the instant `until`: a wake that comes does not end the
+/// pause, which goes round until its end, and is made again for the thread when
+/// the pause is over, as `resolve_by` does. The wait word is left as it was found.
+public func pause_until(until: UInt64) unsafe sync {
+    let found = wait_word()
+    var woken = false
+    while (now_ns() ?? until) < until {
+        rt_wait_until(until)
+        if sos_park() == (SosStatus.Woken as UInt) {
+            woken = true
+        }
+    }
+    rt_wait_until(found)
+    keep_wake(woken)
+}
+

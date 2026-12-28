@@ -338,20 +338,7 @@ extension State {
     }
 
     func dup(&var self, fd: Int) -> Result<Int, IoError> {
-        if fd < 0 || fd >= self.slots.len() || self.slots[fd] < 0 {
-            return IoError.of(NsErr.EBADF)
-        }
-        var n = 0
-        while n < self.slots.len() {
-            if self.slots[n] == FREE {
-                let d = self.slots[fd]
-                self.slots[n] = d
-                self.descs[d].refs = self.descs[d].refs + 1
-                return n
-            }
-            n = n + 1
-        }
-        return IoError.of(NsErr.EMFILE)
+        return self.dup_from(fd, 0)
     }
 
     func peek(&self, fd: Int) -> Peek {
@@ -1271,8 +1258,13 @@ extension Core<K> {
 
     // Names.
 
-    /// Make the directory `path`, with `mode` less the umask.
+    /// Make the directory `path`, with `mode` less the umask. A name that ends in
+    /// `.` is a directory that is there already: where there is none the answer is
+    /// `ENOENT`, and nothing is made.
     public func mkdir(&self, path: &[UInt8], mode: UInt32) -> Result<Void, IoError> {
+        if ends_in_dot(&path) {
+            let _ = try self.stat_as_is(&path, true)
+        }
         let prepared = try self.prepare(&path, mode)
         let reply = try self.kernel.exchange(Target.Namespace, &Request.mkdir(prepared.mode),
                                              &prepared.path[..]) catch {
@@ -1322,7 +1314,17 @@ extension Core<K> {
     }
 
     /// Make `to` another name of the file `from` names.
+    ///
+    /// A name that ends in `/` or `.` is a directory's. So `from` has to be one,
+    /// which the server then refuses to link, and `to` has to be there, which it
+    /// refuses as taken: neither is ever the name of the file without its end.
     public func link(&self, from: &[UInt8], to: &[UInt8]) -> Result<Void, IoError> {
+        if names_directory(&from) {
+            let _ = try self.directory_or(&from)
+        }
+        if names_directory(&to) {
+            let _ = try self.stat_as_is(&to, true)
+        }
         let reply = try self.on_pair(&from, &to, &Request.link())
         return try said(&reply)
     }
@@ -1657,3 +1659,71 @@ extension Core<K> {
         return move out
     }
 }
+
+extension State {
+    /// The creation mask now, as it is.
+    func umask_now(&self) -> UInt32 { self.umask }
+}
+
+extension Core<K> {
+    /// The creation mask, read and not set.
+    public func umask(&self) -> UInt32 {
+        borrow var s = self.state.lock() { s.umask_now() }
+    }
+}
+
+extension State {
+    /// A new descriptor for the description `fd` holds, numbered `lowest` or
+    /// above, the lowest free from there: `EBADF` for one that is not open,
+    /// `EINVAL` for a `lowest` below 0, `EMFILE` when no number from there is
+    /// free.
+    func dup_from(&var self, fd: Int, lowest: Int) -> Result<Int, IoError> {
+        if fd < 0 || fd >= self.slots.len() || self.slots[fd] < 0 {
+            return IoError.of(NsErr.EBADF)
+        }
+        if lowest < 0 {
+            return IoError.of(NsErr.EINVAL)
+        }
+        var n = lowest
+        while n < self.slots.len() {
+            if self.slots[n] == FREE {
+                let d = self.slots[fd]
+                self.slots[n] = d
+                self.descs[d].refs = self.descs[d].refs + 1
+                return n
+            }
+            n = n + 1
+        }
+        return IoError.of(NsErr.EMFILE)
+    }
+}
+
+extension Core<K> {
+    /// A new descriptor, numbered `lowest` or above, for the description `fd`
+    /// holds: one open file with it, sharing its offset and its status flags.
+    public func dup_from(&self, fd: Int, lowest: Int) -> Result<Int, IoError> {
+        let got = borrow var s = self.state.lock() { s.dup_from(fd, lowest) }
+        return got
+    }
+}
+
+extension Core<K> {
+    /// Whether `fd` is ready for what is asked, answered now and never held: to
+    /// write when `write`, else to read. A regular file and a directory always,
+    /// a pipe, a terminal or a device when its server says it has room or
+    /// bytes, the end of the file, a hang-up or an error.
+    public func ready_now(&self, fd: Int, write: Bool) -> Result<Bool, IoError> {
+        let lease = try self.hold(fd)
+        if lease.kind == FileKind.Directory || lease.kind == FileKind.Regular {
+            self.unhold(&lease)
+            return true
+        }
+        let events: UInt32 = if write { POLLOUT } else { POLLIN }
+        let result = self.on_desc(&lease, &Request.poll(events, 0))
+        self.unhold(&lease)
+        let reply = try result
+        let said = try Reply.counted(&reply) catch { return IoError.Failed }
+        return said != 0
+    }
+}
+

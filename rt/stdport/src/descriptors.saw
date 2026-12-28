@@ -1,0 +1,100 @@
+//! The seams of one descriptor: a duplicate (`descriptor_duplicate`) and a
+//! thread's wait for it (`descriptor_wait`), runtime/ABI.md.
+//!
+//! The wait is for a thread that has no task to park on the reactor, so it does
+//! not go by the reactor's table: it asks the descriptor's server one `Poll`,
+//! held until the descriptor is ready, and waits for the claim's answer in the
+//! thread's own wait word (`sosstdport.claims`), which it leaves as it found it.
+
+import sos.{SosStatus}
+import sos.exec.{now_ns, rt_wait_until, wait_word}
+import sosstd.kernel.{Claim as CoreClaim}
+import sosstdport.claims.{pause_until, resolve_by}
+import sosstdport.files.{core}
+import sosstdport.words.{answer}
+import sosstdreactor.{Answer, answer_of_status, PostError}
+import sosstdstart.tags.{tag_of}
+import sosstdstart.{pause_ends, wait_ends}
+
+/// A close-on-exec duplicate of `fd` numbered `lowest` or above: one open file
+/// with it, sharing its position and its flags. A descriptor of this runtime is
+/// not inherited by a child but by what the child's spawn passes, so there is
+/// no flag to set.
+@export("__saw_rt_descriptor_duplicate")
+func rt_descriptor_duplicate(fd: Int, lowest: Int) unsafe -> Int {
+    match core()[0].dup_from(fd, lowest) {
+        case Ok(n) -> return n,
+        case Err(e) -> return answer(tag_of(e.code()), e.code()),
+    }
+}
+
+/// Block the calling thread until `fd` is ready, to read, or to write when
+/// `write` is nonzero: 1 once it is (an error or a server that has gone is
+/// ready: the operation reports it), 0 when `nanoseconds` have passed or a
+/// wake came, or `-tag`. A regular file and a directory are ready at once. A
+/// negative count has no deadline.
+@export("__saw_rt_descriptor_wait")
+func rt_descriptor_wait(fd: Int, write: Int, nanoseconds: Int) unsafe -> Int {
+    let found = wait_word()
+    let said = wait_for(fd, write != 0, nanoseconds)
+    rt_wait_until(found)
+    said
+}
+
+func wait_for(fd: Int, write: Bool, nanoseconds: Int) unsafe -> Int {
+    let c = core()
+    // The question that is answered now comes first: a descriptor that is ready is
+    // ready whatever the count, and a count of 0 only asks.
+    let ready = try c[0].ready_now(fd, write) catch { return answer(tag_of(error.code()), error.code()) }
+    if ready {
+        return 1
+    }
+    if nanoseconds == 0 {
+        return 0
+    }
+    let lease = try c[0].lease(fd) catch { return answer(tag_of(error.code()), error.code()) }
+    let posted = c[0].kernel.post_poll(lease.conn, write)
+    c[0].end_lease(&lease)
+    let ends = wait_ends(now_ns() ?? 0, nanoseconds)
+    match posted {
+        case Err(e) -> {
+            match e {
+                case Dead -> return 1,
+                case _ -> return pause(ends),
+            }
+        },
+        case Ok(claim) -> {
+            guard var reply = c[0].kernel.take_reply(&CoreClaim(id: claim.id)) else {
+                return pause(ends)
+            }
+            // The reply is let go of when this returns, by whatever way: a
+            // question that is not answered by then is abandoned, and the
+            // server drops what it holds for it.
+            match resolve_by(&var reply, ends) {
+                case Ok(msg) -> {
+                    if msg.len > 0 && answer_of_status(msg.bytes[0]) == Answer.Refused {
+                        return pause(ends)
+                    }
+                    return 1
+                },
+                case Err(status) -> {
+                    if status == SosStatus.TimedOut {
+                        return 0
+                    }
+                    return 1
+                },
+            }
+        },
+    }
+}
+
+/// A server with no room for the question is no failure: the caller looks at its
+/// clock and asks again, after a short wait, within the deadline, so that it does
+/// not spin. A wake does not end the wait early: it is kept for the thread.
+func pause(ends: UInt64) unsafe -> Int {
+    let now = now_ns() ?? 0
+    if ends > now {
+        pause_until(pause_ends(now, ends))
+    }
+    0
+}

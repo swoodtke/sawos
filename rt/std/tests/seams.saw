@@ -1,0 +1,306 @@
+// The file seams over the core and the fake servers: each answers yes for a file
+// that is there and a refusal for what is not, with the tag the ABI names, and
+// the record of a status is held word by word and by count.
+
+import nscore.testfs.{TestFs}
+import nsproto.{FileKind, NsOp, NsStat, device_id}
+import sosstd.core.{Core}
+import sosstd.fake.{FakeKernel}
+import sosstd.harness.{bytes, check, core_for}
+import sosstd.meta.{Access, Metadata, OpenFlags, TimeSpec, UTIME_NOW, UTIME_OMIT}
+import sosstd.seams.{Answer, STATUS_WORDS, split_path, descriptor_is_terminal, descriptor_status, fs_access, fs_creation_mask,
+                     fs_link, fs_readlink, fs_set_mode, fs_set_owner, fs_set_times, fs_status, fs_symlink,
+                     kind_word, one_component, status_words, time_pair}
+
+static NOT_FOUND: Int = 10
+static EXISTS: Int = 12
+static INVALID: Int = 14
+static BAD_DESCRIPTOR: Int = 22
+static UNSUPPORTED: Int = 25
+static SENTINEL: Int64 = 0x5A5A
+
+func tree() -> TestFs {
+    var t = TestFs.new()
+    let _ = t.add_dir("/d")
+    let _ = t.add_file("/d/x", "xx")
+    let _ = t.add_file("/f", "hello")
+    let _ = t.add_node("/tty", FileKind.Terminal)
+    t
+}
+
+func six(a: Int64, b: Int64, c: Int64, d: Int64, e: Int64, f: Int64) -> [Int64; 6] {
+    [a, b, c, d, e, f]
+}
+
+/// Where a buffer is, so that a test reads it while the seam holds its address.
+func addr(buf: &var [Int64; 24]) unsafe -> UInt {
+    ((&var buf) as UnsafePointer<Int64>) as UInt
+}
+
+func dir(core: &Core<FakeKernel>, path: String) -> Int {
+    var flags = OpenFlags.of(Access.ReadOnly)
+    flags.directory = true
+    try! core.open(&bytes(path)[..], flags, 0)
+}
+
+func main() unsafe {
+    the_record()
+    counts()
+    status_answers()
+    descriptor_answers()
+    access_answers()
+    mode_answers()
+    times_answers()
+    owner_answers()
+    link_answers()
+    links_that_are_none()
+    mask_answers()
+    terminal_answers()
+    places()
+}
+
+/// A stat of a device whose every word differs, held word by word.
+func the_record() {
+    let s = NsStat(dev: 7, rdev: device_id(4, 9), kind: FileKind.CharDevice, mode: 0o4755, nlink: 3,
+                   ino: 11, size: 13, blocks: 2, atime_sec: 100, atime_nsec: 101, mtime_sec: 200,
+                   mtime_nsec: 201, ctime_sec: 300, ctime_nsec: 301)
+    let m = Metadata.of(&s)
+    let w = status_words(&m)
+    check(w[0] == 6, "the kind of a device")
+    check(w[1] == 13, "the size")
+    check(w[2] == 0o4755, "the mode, without the type bits")
+    check(w[3] == 3, "the names")
+    check(w[4] == 0 && w[5] == 0, "no users: the owner and the group are 0")
+    check(w[6] == 7 && w[7] == 11, "the device and the file's number")
+    check(w[8] == 1024, "the bytes allocated are the blocks of 512")
+    check(w[9] == 4 && w[10] == 9, "the device's major and minor")
+    check(w[11] == 100 && w[12] == 101, "the access time")
+    check(w[13] == 200 && w[14] == 201, "the modification time")
+    check(w[15] == 300 && w[16] == 301, "the change time")
+    check(w[17] == 0 && w[18] == -1, "no creation time, said by nanoseconds of -1")
+    // A file's device words are 0 even if the server gives a number.
+    let f = Metadata.of(&NsStat(dev: 7, rdev: device_id(4, 9), kind: FileKind.Regular, mode: 0o644, nlink: 1,
+                                ino: 1, size: 0, blocks: 0, atime_sec: 0, atime_nsec: 0, mtime_sec: 0,
+                                mtime_nsec: 0, ctime_sec: 0, ctime_nsec: 0))
+    let fw = status_words(&f)
+    check(fw[0] == 0 && fw[9] == 0 && fw[10] == 0, "a file has no device's numbers")
+    check(kind_word(FileKind.Directory) == 1 && kind_word(FileKind.Pipe) == 4 &&
+          kind_word(FileKind.Terminal) == 6, "the kinds")
+}
+
+/// Each count from 0 to past the record: the words written are the count or the
+/// record's, none past it, and the call answers that number.
+func counts() unsafe {
+    let core = core_for(tree())
+    var count = 0
+    while count <= STATUS_WORDS + 3 {
+        var buf: [Int64; 24] = [SENTINEL; 24]
+        let at = addr(&var buf)
+        let a = fs_status(&core, -1, &bytes("/f")[..], true, at as UnsafePointer<Int64>, count)
+        let want = if count < STATUS_WORDS { count } else { STATUS_WORDS }
+        check(a.status == want, "the count answered for {count}: {a.status}")
+        var i = 0
+        while i < 24 {
+            if i < want {
+                check(buf[i] != SENTINEL || i == 3 && false, "word {i} is written")
+            } else {
+                check(buf[i] == SENTINEL, "word {i} is not, for a count of {count}")
+            }
+            i = i + 1
+        }
+        count = count + 1
+    }
+}
+
+func status_answers() unsafe {
+    let core = core_for(tree())
+    var buf: [Int64; 24] = [SENTINEL; 24]
+    let out = addr(&var buf)
+    let a = fs_status(&core, -1, &bytes("/f")[..], true, out as UnsafePointer<Int64>, 19)
+    check(a.status == 19 && buf[0] == 0 && buf[1] == 5, "a file: a regular file of five bytes")
+    let d = fs_status(&core, -1, &bytes("/d")[..], true, out as UnsafePointer<Int64>, 19)
+    check(d.status == 19 && buf[0] == 1, "a directory")
+    let held = dir(&core, "/d")
+    let i = fs_status(&core, held, &bytes("x")[..], true, out as UnsafePointer<Int64>, 19)
+    check(i.status == 19 && buf[1] == 2, "a name in a held directory goes by that directory")
+    var clean: [Int64; 24] = [SENTINEL; 24]
+    let cout = addr(&var clean)
+    let missing = fs_status(&core, -1, &bytes("/nope")[..], true, cout as UnsafePointer<Int64>, 19)
+    check(missing.status == 0 - NOT_FOUND && missing.code == 2, "a name that is not there is NotFound")
+    check(clean[0] == SENTINEL, "and the buffer is untouched")
+    check(fs_status(&core, -1, &bytes("/f")[..], true, cout as UnsafePointer<Int64>, -1).status == 0 - INVALID, "a count below 0")
+    check(fs_status(&core, -2, &bytes("x")[..], true, cout as UnsafePointer<Int64>, 19).status == 0 - INVALID, "a directory of -2")
+    check(fs_status(&core, 2147483648, &bytes("x")[..], true, cout as UnsafePointer<Int64>, 19).status == 0 - INVALID,
+          "a directory past Int32.max")
+    check(fs_status(&core, held, &bytes("a/b")[..], true, cout as UnsafePointer<Int64>, 19).status == 0 - INVALID,
+          "a name with a / in a held directory")
+    check(fs_status(&core, held, &bytes("..")[..], true, cout as UnsafePointer<Int64>, 19).status == 0 - INVALID, "..")
+    check(fs_status(&core, held, &bytes("")[..], true, cout as UnsafePointer<Int64>, 19).status == 0 - INVALID, "an empty name")
+    check(fs_status(&core, 99, &bytes("x")[..], true, cout as UnsafePointer<Int64>, 19).status == 0 - BAD_DESCRIPTOR,
+          "a descriptor that is not open")
+    check(clean[0] == SENTINEL, "none wrote the buffer")
+}
+
+func descriptor_answers() unsafe {
+    let core = core_for(tree())
+    let fd = try! core.open(&bytes("/f")[..], OpenFlags.of(Access.ReadOnly), 0)
+    var buf: [Int64; 24] = [SENTINEL; 24]
+    let out = addr(&var buf)
+    let a = descriptor_status(&core, fd, out as UnsafePointer<Int64>, 19)
+    check(a.status == 19 && buf[1] == 5, "an open file's record")
+    var clean: [Int64; 24] = [SENTINEL; 24]
+    let cout = addr(&var clean)
+    check(descriptor_status(&core, 99, cout as UnsafePointer<Int64>, 19).status == 0 - BAD_DESCRIPTOR, "a descriptor that is not open")
+    check(descriptor_status(&core, -1, cout as UnsafePointer<Int64>, 19).status == 0 - INVALID, "a descriptor below 0")
+    check(descriptor_status(&core, fd, cout as UnsafePointer<Int64>, -3).status == 0 - INVALID, "a count below 0")
+    check(clean[0] == SENTINEL, "none wrote the buffer")
+}
+
+func access_answers() {
+    let core = core_for(tree())
+    check(fs_access(&core, -1, &bytes("/f")[..], 4).status == 0, "a file that can be read")
+    check(core.kernel.last_op() == NsOp.Access && core.kernel.word(0) == 4, "is asked of the server")
+    check(fs_access(&core, -1, &bytes("/f")[..], 0).status == 0, "reached only")
+    check(fs_access(&core, -1, &bytes("/f")[..], 8).status == 0 - INVALID, "a wanted of 8")
+    check(fs_access(&core, -1, &bytes("/f")[..], -1).status == 0 - INVALID, "a wanted of -1")
+    let held = dir(&core, "/d")
+    check(fs_access(&core, held, &bytes("x")[..], 2).status == 0 && core.kernel.last_a_is("/d/x"),
+          "a name in a held directory")
+}
+
+func mode_answers() {
+    let core = core_for(tree())
+    check(fs_set_mode(&core, -1, &bytes("/f")[..], 0o7777).status == 0, "every bit")
+    check(core.kernel.last_op() == NsOp.Chmod && core.kernel.word(0) == 0o7777, "unmasked")
+    check(fs_set_mode(&core, -1, &bytes("/f")[..], 0).status == 0 && core.kernel.word(0) == 0, "no bit")
+    check(fs_set_mode(&core, -1, &bytes("/f")[..], 0o10000).status == 0 - INVALID, "past 07777")
+    check(fs_set_mode(&core, -1, &bytes("/f")[..], -1).status == 0 - INVALID, "below 0")
+}
+
+func times_answers() {
+    let core = core_for(tree())
+    let set: [Int64; 6] = [2, 10, 11, 2, 20, 21]
+    check(fs_set_times(&core, -1, &bytes("/f")[..], &set[..]).status == 0, "both set")
+    check(core.kernel.last_op() == NsOp.Utimens && core.kernel.word(0) == 10 && core.kernel.word(1) == 11 &&
+          core.kernel.word(2) == 20 && core.kernel.word(3) == 21, "each in its place: access first")
+    let mixed: [Int64; 6] = [0, 0, 0, 1, 0, 0]
+    check(fs_set_times(&core, -1, &bytes("/f")[..], &mixed[..]).status == 0, "keep and now")
+    check(core.kernel.word(1) == UTIME_OMIT as UInt64 && core.kernel.word(3) == UTIME_NOW as UInt64,
+          "the marks")
+    check(fs_set_times(&core, -1, &bytes("/f")[..], &six(3, 0, 0, 0, 0, 0)[..]).status == 0 - INVALID, "action 3")
+    check(fs_set_times(&core, -1, &bytes("/f")[..], &six(2, 0, 1_000_000_000, 0, 0, 0)[..]).status == 0 - INVALID,
+          "nanoseconds past 999999999")
+    check(fs_set_times(&core, -1, &bytes("/f")[..], &six(2, 0, -1, 0, 0, 0)[..]).status == 0 - INVALID,
+          "negative nanoseconds")
+    check(fs_set_times(&core, -1, &bytes("/f")[..], &six(2, -5, 0, 0, 0, 0)[..]).status == 0 - INVALID,
+          "a time before 1970")
+    let held = dir(&core, "/d")
+    check(fs_set_times(&core, held, &bytes("x")[..], &set[..]).status == 0 && core.kernel.last_a_is("/d/x"),
+          "a name in a held directory")
+}
+
+func owner_answers() {
+    let core = core_for(tree())
+    check(fs_set_owner(&core, -1, &bytes("/f")[..], 0, 0).status == 0, "0 and 0")
+    check(fs_set_owner(&core, -1, &bytes("/f")[..], -1, -1).status == 0, "keep and keep")
+    check(fs_set_owner(&core, -1, &bytes("/f")[..], 0, -1).status == 0, "0 and keep")
+    check(fs_set_owner(&core, -1, &bytes("/f")[..], 1000, -1).status == 0 - UNSUPPORTED, "another owner")
+    check(fs_set_owner(&core, -1, &bytes("/f")[..], -1, 5).status == 0 - UNSUPPORTED, "another group")
+    check(fs_set_owner(&core, -1, &bytes("/f")[..], -2, 0).status == 0 - INVALID, "-2")
+    check(fs_set_owner(&core, -1, &bytes("/f")[..], 4294967295, 0).status == 0 - INVALID, "the system's own keep")
+    check(fs_set_owner(&core, -1, &bytes("/nope")[..], 0, 0).status == 0 - NOT_FOUND,
+          "a file that is not there is no yes")
+}
+
+func link_answers() {
+    let core = core_for(tree())
+    check(fs_link(&core, -1, &bytes("/f")[..], -1, &bytes("/g")[..]).status == 0, "a second name")
+    check(core.kernel.last_op() == NsOp.Link, "is a Link")
+    let held = dir(&core, "/d")
+    check(fs_link(&core, held, &bytes("x")[..], held, &bytes("y")[..]).status == 0, "in a held directory")
+    let before = core.kernel.calls()
+    check(fs_link(&core, held, &bytes("x")[..], -1, &bytes("/z")[..]).status == 0 &&
+          core.kernel.last_op() == NsOp.Link && core.kernel.calls() > before,
+          "a name of a held directory and a path make a pair, by requests")
+    let between = core.kernel.calls()
+    check(fs_link(&core, -1, &bytes("/f")[..], held, &bytes("w")[..]).status == 0 &&
+          core.kernel.last_op() == NsOp.Link && core.kernel.calls() > between, "and the other way")
+    check(fs_link(&core, held, &bytes("x")[..], -1, &bytes("v")[..]).status == 0, "a plain name is the working directory's")
+    check(fs_link(&core, held, &bytes("x")[..], -1, &bytes("/d/")[..]).status == 0 - INVALID, "a path that ends in a /")
+    check(fs_link(&core, held, &bytes("x")[..], -1, &bytes("/..")[..]).status == 0 - INVALID, "a path that ends in ..")
+    check(fs_link(&core, held, &bytes("x")[..], -1, &bytes("/nodir/z")[..]).status == 0 - NOT_FOUND,
+          "a path whose directory is not there")
+    check(dir(&core, "/d") == held + 1, "the directory opened for a call is closed: the next is the next number")
+    check(fs_link(&core, held, &bytes("a/b")[..], held, &bytes("y")[..]).status == 0 - INVALID, "a name with a /")
+}
+
+func links_that_are_none() {
+    let core = core_for(tree())
+    check(fs_symlink().status == 0 - UNSUPPORTED, "no symbolic link can be made")
+    check(fs_readlink(&core, -1, &bytes("/f")[..]).status == INVALID, "a file that is there holds no link")
+    let r4 = fs_readlink(&core, -1, &bytes("/nope")[..])
+    check(r4.status == NOT_FOUND, "a name that is not there (r4): {r4.status}")
+    check(fs_readlink(&core, -2, &bytes("x")[..]).status == INVALID, "a directory that is no word")
+}
+
+func mask_answers() {
+    let core = core_for(tree())
+    let first = fs_creation_mask(&core, -1).status
+    check(first >= 0 && first <= 0o777, "the mask is asked")
+    check(fs_creation_mask(&core, -1).status == first, "and asking changes nothing")
+    check(fs_creation_mask(&core, 0o077).status == first, "setting answers the mask before")
+    check(fs_creation_mask(&core, -1).status == 0o077, "and sets it")
+    check(fs_creation_mask(&core, 0o1000).status == 0 - INVALID, "past 0777")
+    check(fs_creation_mask(&core, -2).status == 0 - INVALID, "below -1")
+    check(fs_creation_mask(&core, -1).status == 0o077, "a refusal leaves it")
+}
+
+func terminal_answers() {
+    let core = core_for(tree())
+    let tty = try! core.open(&bytes("/tty")[..], OpenFlags.of(Access.ReadOnly), 0)
+    let file = try! core.open(&bytes("/f")[..], OpenFlags.of(Access.ReadOnly), 0)
+    check(descriptor_is_terminal(&core, tty) == 1, "a terminal")
+    check(descriptor_is_terminal(&core, file) == 0, "a file")
+    check(descriptor_is_terminal(&core, 99) == 0, "a descriptor that is not open")
+    check(descriptor_is_terminal(&core, -1) == 0, "a number no descriptor has")
+    check(descriptor_is_terminal(&core, 2147483648) == 0, "past Int32.max")
+}
+
+/// The cut of a path: its directory and its name.
+func cut(text: String) -> String {
+    match split_path(&bytes(text)[..]) {
+        case Ok((parent, name)) -> {
+            var out = ""
+            var i = 0
+            while i < parent.len() {
+                out = "{out}{parent[i] as Int},"
+                i = i + 1
+            }
+            out = "{out}|"
+            i = 0
+            while i < name.len() {
+                out = "{out}{name[i] as Int},"
+                i = i + 1
+            }
+            return out
+        },
+        case Err(_) -> return "refused",
+    }
+}
+
+func places() {
+    check(cut("a") == "46,|97,", "a plain name is in the working directory")
+    check(cut("/x") == "47,|120,", "one under the root is in the root")
+    check(cut("/a/b") == "47,97,|98,", "a path is cut at its last slash")
+    check(cut("/d/") == "refused", "a path that ends in a slash")
+    check(cut("/d/..") == "refused", "in ..")
+    check(cut("") == "refused", "an empty path")
+    check(one_component(&bytes("x")[..]) && one_component(&bytes("...")[..]), "names")
+    check(not one_component(&bytes("")[..]) && not one_component(&bytes(".")[..]) &&
+          not one_component(&bytes("..")[..]) && not one_component(&bytes("a/b")[..]), "what is not one")
+    let pair = time_pair(&six(1, 0, 0, 1, 0, 0)[..])
+    match pair {
+        case Ok(_) -> {},
+        case Err(_) -> check(false, "two nows"),
+    }
+}

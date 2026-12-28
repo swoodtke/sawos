@@ -1,0 +1,488 @@
+//! What the file seams of the runtime answer, over the core, hosted.
+//!
+//! `runtime/ABI.md` ("The file seams") says what each seam takes and gives. The
+//! seams of `sosstdport` read their C strings and write their buffers, and
+//! everything else is here: what a `directory` word means, the record of a
+//! status, the actions of a set of times, what a system with no users and no
+//! links answers, and each seam's refusals, so that a test over the fake servers
+//! holds each of them.
+//!
+//! A seam answers an `Answer`: its status, which is `0` or a count or the negated
+//! tag, and the raw code of the failure to keep for the thread that asked (0
+//! where there is no number of the system's own).
+
+import nsproto.{FileKind}
+import sosstd.core.{Core}
+import sosstd.errors.{IoError}
+import sosstd.kernel.{Kernel}
+import sosstd.meta.{Access, Metadata, OpenFlags, TimeSpec, UTIME_NOW, UTIME_OMIT}
+import sosstdstart.tags.{TAG_INVALID, TAG_NOT_FOUND, TAG_UNSUPPORTED, tag_of}
+
+/// How a seam ended: the status it answers, and the code to keep.
+public struct Answer {
+    status: Int,
+    code: Int,
+}
+
+extension Answer {
+    /// A success that answers `n`.
+    public static func ok(n: Int) -> Answer { Answer(status: n, code: 0) }
+
+    /// A refusal that is the portable `tag`, with no code of the system's own.
+    public static func tag(tag: Int) -> Answer { Answer(status: 0 - tag, code: 0) }
+
+    /// The answer for an error of the core: the tag of its code, and the code.
+    public static func failed(error: &IoError) -> Answer {
+        Answer(status: 0 - tag_of(error.code()), code: error.code())
+    }
+}
+
+// -----------------------------------------------------------------------------
+// The directory word
+// -----------------------------------------------------------------------------
+
+/// Where a path seam looks.
+public enum Place {
+    /// The path as a program gives it, from the working directory.
+    case Path,
+    /// A plain name in the directory a descriptor holds.
+    case In(fd: Int),
+}
+
+/// The largest descriptor number: one outside `0` to this, that is not `-1`, is
+/// refused.
+public static DESCRIPTOR_MAX: Int = 2147483647
+
+/// Whether `name` is one component: not empty, not `.` or `..`, no `/`.
+public func one_component(name: &[UInt8]) -> Bool {
+    if name.len() == 0 {
+        return false
+    }
+    if name.len() == 1 && name[0] == 0x2E {
+        return false
+    }
+    if name.len() == 2 && name[0] == 0x2E && name[1] == 0x2E {
+        return false
+    }
+    var i = 0
+    while i < name.len() {
+        if name[i] == 0x2F {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+/// Where the path `name` is looked for by the `directory` word: `-1` is the
+/// path as it is; a descriptor holds a directory, and then the path is one
+/// component of it; anything else is `Invalid`.
+public func place_of(directory: Int, name: &[UInt8]) -> Result<Place, Answer> {
+    if directory == -1 {
+        return Place.Path
+    }
+    if directory < 0 || directory > DESCRIPTOR_MAX {
+        return Answer.tag(TAG_INVALID)
+    }
+    if not one_component(&name) {
+        return Answer.tag(TAG_INVALID)
+    }
+    Place.In(directory)
+}
+
+// -----------------------------------------------------------------------------
+// The record of a status
+// -----------------------------------------------------------------------------
+
+/// How many words the record has.
+public static STATUS_WORDS: Int = 19
+
+/// The kind word of the record: a regular file 0, a directory 1, a pipe 4, a
+/// character device 6. A terminal is a character device.
+public func kind_word(kind: FileKind) -> Int64 {
+    match kind {
+        case Regular -> 0,
+        case Directory -> 1,
+        case CharDevice -> 6,
+        case Pipe -> 4,
+        case Terminal -> 6,
+    }
+}
+
+/// The record of `m`, word by word (the table of the file status record). There
+/// are no users: the owner and the group are 0. The device number of a character
+/// device is its major above its minor (`nsproto.device_id`). The bytes
+/// allocated are the 512-byte blocks the server counts. No file has a creation
+/// time, which the record says by its nanoseconds of -1.
+public func status_words(m: &Metadata) -> [Int64; 19] {
+    var w: [Int64; 19] = [0; 19]
+    let kind = kind_word(m.kind)
+    w[0] = kind
+    w[1] = Int64.from(truncating: m.size)
+    w[2] = Int64.from(truncating: m.mode & 0o7777)
+    w[3] = Int64.from(truncating: m.nlink)
+    w[6] = Int64.from(truncating: m.dev)
+    w[7] = Int64.from(truncating: m.ino)
+    w[8] = Int64.from(truncating: m.blocks * 512)
+    if kind == 6 {
+        w[9] = Int64.from(truncating: m.rdev >> 32)
+        w[10] = Int64.from(truncating: m.rdev & 0xFFFF_FFFF)
+    }
+    w[11] = Int64.from(truncating: m.atime_sec)
+    w[12] = Int64.from(truncating: m.atime_nsec)
+    w[13] = Int64.from(truncating: m.mtime_sec)
+    w[14] = Int64.from(truncating: m.mtime_nsec)
+    w[15] = Int64.from(truncating: m.ctime_sec)
+    w[16] = Int64.from(truncating: m.ctime_nsec)
+    w[17] = 0
+    w[18] = -1
+    w
+}
+
+/// Write `m`'s record to the `count` words at `out`, as `count` allows: as many
+/// as the record has, or `count`, and none past `count`. Answers that number. A
+/// buffer is written only by a call that answers a count.
+public func put_status(m: &Metadata, out: UnsafePointer<Int64>, count: Int) unsafe -> Int {
+    let words = status_words(&m)
+    var n = count
+    if n > STATUS_WORDS {
+        n = STATUS_WORDS
+    }
+    var i = 0
+    while i < n {
+        out[i] = words[i]
+        i = i + 1
+    }
+    n
+}
+
+/// The record of the file `path` names in `directory`, in `out`: the count
+/// written, or the refusal.
+public func fs_status<K: Kernel>(core: &Core<K>, directory: Int, path: &[UInt8], follow: Bool,
+                                 out: UnsafePointer<Int64>, count: Int) unsafe -> Answer {
+    if count < 0 {
+        return Answer.tag(TAG_INVALID)
+    }
+    let place = try place_of(directory, &path) catch { return error }
+    match place {
+        case Path -> {
+            match core.stat(&path, follow) {
+                case Ok(m) -> return Answer.ok(put_status(&m, out, count)),
+                case Err(e) -> return Answer.failed(&e),
+            }
+        },
+        case In(fd) -> {
+            match core.stat_in(fd, &path) {
+                case Ok(m) -> return Answer.ok(put_status(&m, out, count)),
+                case Err(e) -> return Answer.failed(&e),
+            }
+        },
+    }
+}
+
+/// The record of the open file `fd`.
+public func descriptor_status<K: Kernel>(core: &Core<K>, fd: Int, out: UnsafePointer<Int64>,
+                                         count: Int) unsafe -> Answer {
+    if count < 0 || fd < 0 || fd > DESCRIPTOR_MAX {
+        return Answer.tag(TAG_INVALID)
+    }
+    match core.stat_fd(fd) {
+        case Ok(m) -> return Answer.ok(put_status(&m, out, count)),
+        case Err(e) -> return Answer.failed(&e),
+    }
+}
+
+// -----------------------------------------------------------------------------
+// What may be done, and what changes a file
+// -----------------------------------------------------------------------------
+
+/// Whether the process may use the file as `wanted` says: 1 to execute, 2 to
+/// write and 4 to read, added up, or 0 for only whether it can be reached.
+public func fs_access<K: Kernel>(core: &Core<K>, directory: Int, path: &[UInt8],
+                                 wanted: Int) -> Answer {
+    if wanted < 0 || wanted > 7 {
+        return Answer.tag(TAG_INVALID)
+    }
+    let place = try place_of(directory, &path) catch { return error }
+    let mode = UInt32.from(truncating: wanted)
+    match place {
+        case Path -> {
+            match core.access(&path, mode) {
+                case Ok(_) -> return Answer.ok(0),
+                case Err(e) -> return Answer.failed(&e),
+            }
+        },
+        case In(fd) -> {
+            match core.access_in(fd, &path, mode) {
+                case Ok(_) -> return Answer.ok(0),
+                case Err(e) -> return Answer.failed(&e),
+            }
+        },
+    }
+}
+
+/// Set the permission, set-user-id, set-group-id and sticky bits to `mode`,
+/// which is never masked.
+public func fs_set_mode<K: Kernel>(core: &Core<K>, directory: Int, path: &[UInt8],
+                                   mode: Int) -> Answer {
+    if mode < 0 || mode > 0o7777 {
+        return Answer.tag(TAG_INVALID)
+    }
+    let place = try place_of(directory, &path) catch { return error }
+    let bits = UInt32.from(truncating: mode)
+    match place {
+        case Path -> {
+            match core.chmod(&path, bits) {
+                case Ok(_) -> return Answer.ok(0),
+                case Err(e) -> return Answer.failed(&e),
+            }
+        },
+        case In(fd) -> {
+            match core.chmod_in(fd, &path, bits) {
+                case Ok(_) -> return Answer.ok(0),
+                case Err(e) -> return Answer.failed(&e),
+            }
+        },
+    }
+}
+
+/// What to do to one of the two times: keep it, set it to now, or set it to the
+/// instant given.
+static KEEP: Int64 = 0
+static NOW: Int64 = 1
+static SET: Int64 = 2
+
+/// One time of `times`, from its action, seconds and nanoseconds: the instant
+/// to set, the marks for keep and now, or none for what is not a time.
+func one_time(action: Int64, sec: Int64, nsec: Int64) -> Result<TimeSpec, Answer> {
+    if action == KEEP {
+        return TimeSpec(sec: 0, nsec: UTIME_OMIT)
+    }
+    if action == NOW {
+        return TimeSpec(sec: 0, nsec: UTIME_NOW)
+    }
+    if action == SET && nsec >= 0 && nsec <= 999_999_999 && sec >= 0 {
+        return TimeSpec(sec: sec, nsec: nsec)
+    }
+    return Answer.tag(TAG_INVALID)
+}
+
+/// The two times of the six words of `times`: the access time's, then the
+/// modification time's.
+public func time_pair(times: &[Int64]) -> Result<(TimeSpec, TimeSpec), Answer> {
+    if times.len() < 6 {
+        return Answer.tag(TAG_INVALID)
+    }
+    let access = try one_time(times[0], times[1], times[2]) catch { return error }
+    let modified = try one_time(times[3], times[4], times[5]) catch { return error }
+    (access, modified)
+}
+
+/// Set the access and modification times as `times` says.
+public func fs_set_times<K: Kernel>(core: &Core<K>, directory: Int, path: &[UInt8],
+                                    times: &[Int64]) -> Answer {
+    let place = try place_of(directory, &path) catch { return error }
+    let (access, modified) = try time_pair(&times) catch { return error }
+    match place {
+        case Path -> {
+            match core.set_times(&path, access, modified) {
+                case Ok(_) -> return Answer.ok(0),
+                case Err(e) -> return Answer.failed(&e),
+            }
+        },
+        case In(fd) -> {
+            match core.set_times_in(fd, &path, access, modified) {
+                case Ok(_) -> return Answer.ok(0),
+                case Err(e) -> return Answer.failed(&e),
+            }
+        },
+    }
+}
+
+/// Whether `value` is a number an owner or a group may be: `-1` to keep, or
+/// `0` to 4294967294.
+func owner_number(value: Int) -> Bool {
+    value == -1 || (value >= 0 && value <= 4294967294)
+}
+
+/// A system with no users: `0` and `-1` change nothing and are yes, once the file
+/// is there; another number is `Unsupported`; a number no owner may be is
+/// `Invalid`.
+public func fs_set_owner<K: Kernel>(core: &Core<K>, directory: Int, path: &[UInt8], owner: Int,
+                                    group: Int) -> Answer {
+    if not owner_number(owner) || not owner_number(group) {
+        return Answer.tag(TAG_INVALID)
+    }
+    let place = try place_of(directory, &path) catch { return error }
+    if (owner != 0 && owner != -1) || (group != 0 && group != -1) {
+        return Answer.tag(TAG_UNSUPPORTED)
+    }
+    // The file has to be there for the yes to be one.
+    match place {
+        case Path -> {
+            match core.stat(&path, true) {
+                case Ok(_) -> return Answer.ok(0),
+                case Err(e) -> return Answer.failed(&e),
+            }
+        },
+        case In(fd) -> {
+            match core.stat_in(fd, &path) {
+                case Ok(_) -> return Answer.ok(0),
+                case Err(e) -> return Answer.failed(&e),
+            }
+        },
+    }
+}
+
+/// A path cut at its last `/`: the directory that holds the name, and the name.
+/// A plain name is in the working directory (`.`), one under the root in `/`. A
+/// path that ends in a `/`, or in `.` or `..`, names no name to make.
+public func split_path(path: &[UInt8]) -> Result<(Vector<UInt8>, Vector<UInt8>), Answer> {
+    var cut = -1
+    var i = 0
+    while i < path.len() {
+        if path[i] == 0x2F {
+            cut = i
+        }
+        i = i + 1
+    }
+    var parent = Vector<UInt8>()
+    var name = Vector<UInt8>()
+    var k = cut + 1
+    while k < path.len() {
+        try! name.push(path[k])
+        k = k + 1
+    }
+    if not one_component(&name[..]) {
+        return Answer.tag(TAG_INVALID)
+    }
+    if cut < 0 {
+        try! parent.push(0x2E)
+    } else if cut == 0 {
+        try! parent.push(0x2F)
+    } else {
+        var j = 0
+        while j < cut {
+            try! parent.push(path[j])
+            j = j + 1
+        }
+    }
+    (move parent, move name)
+}
+
+/// A link between a path and a name in a directory a descriptor holds: the
+/// directory that holds the path's name is opened, `link_in` makes the name, and
+/// the directory is closed. `path_is_existing` says which of the two is the
+/// file that is there.
+func link_mixed<K: Kernel>(core: &Core<K>, path_is_existing: Bool, path: &[UInt8], fd: Int,
+                           other: &[UInt8]) -> Answer {
+    let (parent, name) = try split_path(&path) catch { return error }
+    var flags = OpenFlags.of(Access.ReadOnly)
+    flags.directory = true
+    let held = try core.open(&parent[..], flags, 0) catch { return Answer.failed(&error) }
+    let result = if path_is_existing {
+        core.link_in(held, &name[..], fd, &other)
+    } else {
+        core.link_in(fd, &other, held, &name[..])
+    }
+    let _ = core.close(held)
+    match result {
+        case Ok(_) -> return Answer.ok(0),
+        case Err(e) -> return Answer.failed(&e),
+    }
+}
+
+/// Make `new` in `new_directory` another name of `existing` in
+/// `existing_directory`. Two paths, or two plain names in two directories, or a
+/// path and a plain name in a directory (by the directory that holds the path's
+/// name, opened for the call).
+public func fs_link<K: Kernel>(core: &Core<K>, existing_directory: Int, existing: &[UInt8],
+                               new_directory: Int, new: &[UInt8]) -> Answer {
+    let from = try place_of(existing_directory, &existing) catch { return error }
+    let to = try place_of(new_directory, &new) catch { return error }
+    match from {
+        case Path -> {
+            match to {
+                case Path -> {
+                    match core.link(&existing, &new) {
+                        case Ok(_) -> return Answer.ok(0),
+                        case Err(e) -> return Answer.failed(&e),
+                    }
+                },
+                case In(b) -> return link_mixed(&core, true, &existing, b, &new),
+            }
+        },
+        case In(a) -> {
+            match to {
+                case Path -> return link_mixed(&core, false, &new, a, &existing),
+                case In(b) -> {
+                    match core.link_in(a, &existing, b, &new) {
+                        case Ok(_) -> return Answer.ok(0),
+                        case Err(e) -> return Answer.failed(&e),
+                    }
+                },
+            }
+        },
+    }
+}
+
+/// No file is a symbolic link: making one is `Unsupported`.
+public func fs_symlink() -> Answer {
+    Answer.tag(TAG_UNSUPPORTED)
+}
+
+/// The text of a link: no file is one, so a file that is there is `Invalid` and
+/// one that is not is its own refusal (`NotFound`), and the answer is the tag,
+/// positive, for the out-parameter.
+public func fs_readlink<K: Kernel>(core: &Core<K>, directory: Int, path: &[UInt8]) -> Answer {
+    let place = try place_of(directory, &path) catch { return Answer(status: 0 - error.status, code: 0) }
+    var there = true
+    var failed = Answer.ok(0)
+    match place {
+        case Path -> {
+            match core.stat(&path, false) {
+                case Ok(_) -> {},
+                case Err(e) -> {
+                    there = false
+                    failed = Answer.failed(&e)
+                },
+            }
+        },
+        case In(fd) -> {
+            match core.stat_in(fd, &path) {
+                case Ok(_) -> {},
+                case Err(e) -> {
+                    there = false
+                    failed = Answer.failed(&e)
+                },
+            }
+        },
+    }
+    if there {
+        return Answer(status: TAG_INVALID, code: 0)
+    }
+    Answer(status: 0 - failed.status, code: failed.code)
+}
+
+/// The creation mask before the call: `-1` asks and changes nothing, `0` to
+/// `0777` sets it, anything else is `Invalid`.
+public func fs_creation_mask<K: Kernel>(core: &Core<K>, mask: Int) -> Answer {
+    if mask == -1 {
+        return Answer.ok(Int.from(truncating: core.umask()))
+    }
+    if mask < 0 || mask > 0o777 {
+        return Answer.tag(TAG_INVALID)
+    }
+    Answer.ok(Int.from(truncating: core.set_umask(UInt32.from(truncating: mask))))
+}
+
+/// `1` when a terminal is behind `fd`, else `0`; never a failure.
+public func descriptor_is_terminal<K: Kernel>(core: &Core<K>, fd: Int) -> Int {
+    if fd < 0 || fd > DESCRIPTOR_MAX {
+        return 0
+    }
+    match core.kind(fd) {
+        case Ok(kind) -> return if kind == FileKind.Terminal { 1 } else { 0 },
+        case Err(_) -> return 0,
+    }
+}
