@@ -1,6 +1,7 @@
 //! Which stacks a program's threads are on.
 //!
-//! A spawned thread runs on a stack of its own, and a stack, once made, is kept:
+//! A spawned thread runs on a stack of its own, and a stack, once made, is
+//! kept:
 //! its guard is never unmapped, and a thread cannot unmap the stack it runs on.
 //! A finished thread's stack is used again by the next that starts. This is the
 //! table of them: a slot for each stack, and where its thread is.
@@ -13,12 +14,24 @@
 //!   - `Free`: the thread has exited, joined or, once detached, reaped.
 //!
 //! A joined thread is `Free` when its join returns. A detached one is `Done`
-//! when it ends, and the next spawn joins it, which waits only for the exit of a
-//! thread that has run its last Saw code, and then takes its stack.
+//! when it ends, and the next spawn joins it, which waits only for the exit of
+//! a thread that has run its last Saw code, and then takes its stack.
 
 /// How many stacks the table has room for: one more than the most threads a
 /// process may have.
 public static SLOTS: Int = 16
+
+/// How many threads a program's own `Thread.spawn` may have beside `main`, and
+/// how many in all, the workers of offloaded calls among them: the process's
+/// row of threads is one more than the second. A slot knows whose it is: a
+/// program's spawn is refused when it has `USER_THREADS` of its own or when
+/// every place is taken, and a worker when every place is. So a program that
+/// holds all of its own leaves the workers a place, and a worker that is at
+/// work takes a place that is not one of the program's own until it ends: with
+/// `n` workers running the program may have fewer than seven threads, for as
+/// long as they run.
+public static USER_THREADS: Int = 7
+public static OFFLOAD_THREADS: Int = 8
 
 /// Where a slot's thread is.
 public enum SlotState {
@@ -43,12 +56,14 @@ public struct Taken {
 public struct Stacks {
     states: [SlotState; SLOTS],
     detached: [Bool; SLOTS],
+    /// Whether the slot's thread is a worker of an offloaded call.
+    workers: [Bool; SLOTS],
 }
 
 extension Stacks {
     /// A table with no stack.
     public static func empty() -> Stacks {
-        Stacks(states: [SlotState.Empty; SLOTS], detached: [false; SLOTS])
+        Stacks(states: [SlotState.Empty; SLOTS], detached: [false; SLOTS], workers: [false; SLOTS])
     }
 
     /// The state of slot `slot`.
@@ -60,6 +75,25 @@ extension Stacks {
     /// on if there is one, else one with none, which is then `Running` (and the
     /// caller makes its stack). None when every slot is taken.
     public func take(&var self) -> Taken? {
+        self.take_for(false, SLOTS, SLOTS)
+    }
+
+    /// `take` for a thread of the program's own: refused when `USER_THREADS` of
+    /// its own are there or when `OFFLOAD_THREADS` threads of any kind are.
+    public func take_own(&var self) -> Taken? {
+        self.take_for(false, USER_THREADS, OFFLOAD_THREADS)
+    }
+
+    /// `take` for a worker of an offloaded call: refused when `OFFLOAD_THREADS`
+    /// threads of any kind are there.
+    public func take_worker(&var self) -> Taken? {
+        self.take_for(true, SLOTS, OFFLOAD_THREADS)
+    }
+
+    func take_for(&var self, worker: Bool, own_limit: Int, all_limit: Int) -> Taken? {
+        if self.busy() >= all_limit || (not worker && self.own() >= own_limit) {
+            return None
+        }
         var free = SLOTS
         var empty = SLOTS
         var i = 0
@@ -74,10 +108,12 @@ extension Stacks {
         }
         if free < SLOTS {
             self.states[free] = SlotState.Running
+            self.workers[free] = worker
             return Taken(slot: free, stacked: true)
         }
         if empty < SLOTS {
             self.states[empty] = SlotState.Running
+            self.workers[empty] = worker
             return Taken(slot: empty, stacked: false)
         }
         None
@@ -120,6 +156,21 @@ extension Stacks {
             i = i + 1
         }
         None
+    }
+
+    /// How many of those are the program's own, not workers'.
+    public func own(&self) -> Int {
+        var n = 0
+        var i = 0
+        while i < SLOTS {
+            let there = self.states[i]
+            if (there == SlotState.Running || there == SlotState.Done || there == SlotState.Leaving) &&
+               not self.workers[i] {
+                n = n + 1
+            }
+            i = i + 1
+        }
+        n
     }
 
     /// How many slots have a thread on their stack, or one that has not yet

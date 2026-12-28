@@ -1,0 +1,241 @@
+// Pools of threads, channels between threads and tasks, and blocking calls.
+//
+// Everything printed is a sum or a flag, so a Mac and sawos print the same
+// lines. Where an order is needed, a task or a thread waits for what another
+// has done, and no line says how long anything took.
+//
+//   - a pool of four threads adds up a sum in eight tasks;
+//   - a thread and a task wait for each other's channel;
+//   - a thread's channel is closed while three threads wait on it, and all
+//     three are told;
+//   - a blocking call beside a task that ticks: the ticker goes on while the
+//     call is in flight;
+//   - more blocking calls at once than a process has threads;
+//   - a pool of as many threads as the program may have, each task of which
+//     makes blocking calls: the calls have a thread, whatever the pool holds.
+
+import std.channel.{Channel}
+import std.task.{yield_now}
+import std.thread.{Thread}
+
+extern "C" {
+    blocking func __saw_rt_blocking_sleep(ms: Int) safe -> Int
+}
+
+/// The most threads a program may start beside `main` on sawos, which a pool
+/// can have all of.
+static ALL_THREADS: Int = 7
+
+func add_range(lo: Int, hi: Int) -> Int {
+    var sum = 0
+    var n = lo
+    while n < hi {
+        sum = sum + n
+        n = n + 1
+    }
+    sum
+}
+
+func pool_sum() {
+    let pool = try! TaskGroup(threads: 4)
+    var parts = Vector<Task<Int>>()
+    var k = 0
+    while k < 8 {
+        try! parts.push(pool.spawn(add_range(k * 1000, (k + 1) * 1000)))
+        k = k + 1
+    }
+    var total = 0
+    while parts.len() > 0 {
+        let one = parts.pop()!
+        total = total + (move one).join()
+    }
+    print("pool sum: {}", total)
+}
+
+/// The thread's half: it answers each number it is sent with its double, and
+/// ends when it is sent a negative one.
+func thread_side(ping: Channel<Int>, pong: Channel<Int>) -> Int {
+    var answered = 0
+    while true {
+        let n = try! ping.receive()
+        if n < 0 {
+            break
+        }
+        try! pong.send(n * 2)
+        answered = answered + 1
+    }
+    answered
+}
+
+/// The task's half: it sends, and waits for the answer, which parks the task
+/// and not its thread.
+func task_side(ping: Channel<Int>, pong: Channel<Int>, rounds: Int) -> Int {
+    var sum = 0
+    var n = 1
+    while n <= rounds {
+        try! ping.send(n)
+        sum = sum + (try! pong.receive())
+        n = n + 1
+    }
+    try! ping.send(-1)
+    sum
+}
+
+func thread_and_task() {
+    let ping = try! Channel<Int>()
+    let pong = try! Channel<Int>()
+    var thread = try! Thread.spawn { [ping, pong] in thread_side(ping, pong) }
+    let group = TaskGroup()
+    let task = group.spawn(task_side(ping, pong, 50))
+    print("task: {}", task.join())
+    print("thread answered: {}", thread.join())
+}
+
+/// A receiver that says it is there, and waits on an empty channel until it is
+/// closed.
+func closed_receiver(ch: Channel<Int>, ready: Channel<Int>) -> Int {
+    try! ready.send(1)
+    let got = try ch.receive() catch { return 1 }
+    100 + got
+}
+
+func closing_wakes_every_receiver() {
+    let ch = try! Channel<Int>()
+    let ready = try! Channel<Int>()
+    var threads = Vector<Thread<Int>>()
+    var k = 0
+    while k < 3 {
+        try! threads.push(try! Thread.spawn { [ch, ready] in closed_receiver(ch, ready) })
+        k = k + 1
+    }
+    // Each says it is there. A pause then gives them time to be parked, which
+    // the close has to wake: a receiver that is late is told at once, so the
+    // pause can only make the case pass without testing it.
+    k = 0
+    while k < 3 {
+        let _ = try! ready.receive()
+        k = k + 1
+    }
+    sleep(Duration.ms(50))
+    try! ch.close()
+    var told = 0
+    while threads.len() > 0 {
+        let one = threads.pop()!
+        told = told + (move one).join()
+    }
+    print("receivers told: {}", told)
+}
+
+struct Ticks: NoCopy {
+    count: Atomic<Int>,
+    stop: Atomic<Int>,
+}
+
+func ticker(ticks: Arc<Ticks>) {
+    while ticks.value().stop.load() == 0 {
+        sleep(Duration.ms(1))
+        let _ = ticks.value().count.fetch_add(1)
+    }
+}
+
+func nap(ms: Int, ticks: Arc<Ticks>) -> Int {
+    let slept = __saw_rt_blocking_sleep(ms)
+    ticks.value().stop.store(1)
+    slept
+}
+
+func nap_beside_a_ticker() {
+    let ticks = try! Arc(value: Ticks(count: Atomic(0), stop: Atomic(0)))
+    let group = TaskGroup()
+    let tick = group.spawn(ticker(ticks))
+    let slept = group.spawn(nap(60, ticks))
+    print("slept: {}", slept.join())
+    tick.join()
+    print("ticked while the call ran: {}", ticks.value().count.load() >= 1)
+}
+
+func nap_for(ms: Int) -> Int {
+    __saw_rt_blocking_sleep(ms)
+}
+
+/// More calls at once than a process has threads.
+func more_calls_than_threads() {
+    let group = TaskGroup()
+    var tasks = Vector<Task<Int>>()
+    var k = 1
+    while k <= 20 {
+        try! tasks.push(group.spawn(nap_for(k)))
+        k = k + 1
+    }
+    var total = 0
+    while tasks.len() > 0 {
+        let one = tasks.pop()!
+        total = total + (move one).join()
+    }
+    print("calls summed: {}", total)
+}
+
+func naps(n: Int) -> Int {
+    var total = 0
+    var k = 0
+    while k < 3 {
+        total = total + __saw_rt_blocking_sleep(n)
+        k = k + 1
+    }
+    total
+}
+
+/// A pool of every thread a program may have, each of its tasks blocking: the
+/// calls run on threads that the pool does not hold.
+func a_full_pool_of_blocking_tasks() {
+    let pool = try! TaskGroup(threads: ALL_THREADS)
+    var tasks = Vector<Task<Int>>()
+    var k = 1
+    while k <= ALL_THREADS {
+        try! tasks.push(pool.spawn(naps(k)))
+        k = k + 1
+    }
+    var total = 0
+    while tasks.len() > 0 {
+        let one = tasks.pop()!
+        total = total + (move one).join()
+    }
+    print("full pool summed: {}", total)
+}
+
+/// A call that is running while a pool is made: the thread that runs it is
+/// a worker's, and the pool has all of the seven the program may have beside
+/// it. The call is held for as long as a nap lasts, which a slow host only
+/// shortens in relation to the pool's work: the case can pass without testing
+/// this, never fail.
+func a_pool_beside_a_running_call() {
+    let group = TaskGroup()
+    let call = group.spawn(nap_for(300))
+    // Each task that was runnable has run until it blocked: the call is made
+    // and holds a thread of the process.
+    yield_now()
+    let pool = try! TaskGroup(threads: ALL_THREADS)
+    var tasks = Vector<Task<Int>>()
+    var k = 0
+    while k < ALL_THREADS {
+        try! tasks.push(pool.spawn(add_range(k * 100, (k + 1) * 100)))
+        k = k + 1
+    }
+    var total = 0
+    while tasks.len() > 0 {
+        let one = tasks.pop()!
+        total = total + (move one).join()
+    }
+    print("pool beside a running call: {}", total)
+    print("the call ended: {}", call.join())
+}
+
+func main() {
+    pool_sum()
+    thread_and_task()
+    closing_wakes_every_receiver()
+    nap_beside_a_ticker()
+    more_calls_than_threads()
+    a_full_pool_of_blocking_tasks()
+    a_pool_beside_a_running_call()
+}

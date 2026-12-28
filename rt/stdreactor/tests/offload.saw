@@ -1,0 +1,311 @@
+// Offloaded calls over a host with a fixed number of places for threads: the
+// order of a worker's mark and its wake, the calls held for want of a thread
+// and the order a worker runs them in, a call made as the last worker leaves,
+// and what a start that is refused leaves behind.
+//
+// Another thread's operation is run at the places a call lets go of the lock
+// (`Between`): 0 and 1 in `start`, 2 and 3 in a worker after its call, 6 before
+// a worker looks at the queue and 7 after it has left.
+//
+// Workers are numbered from 1 in the order their threads were started.
+
+import sosstdreactor.harness.{check}
+import sosstdreactor.offload_fake.{FakeHost}
+import sosstdreactor.{Between, NoBetween, Offloads, StartError, Turn}
+
+static START_ANOTHER: Int = 1
+static LOOK: Int = 2
+static END_AND_START: Int = 3
+static END_AND_START_REFUSED: Int = 4
+
+/// Runs `action` as another thread the first time `before` is called with
+/// `step`.
+struct Script {
+    h: UInt,
+    o: UInt,
+    step: Int,
+    action: Int,
+    /// The job a look is at, and the worker an end is of.
+    about: Int,
+    fired: Bool,
+    /// The call the action started, or 0.
+    made: Int,
+    /// The tag a start was refused with, or 0.
+    refused: Int,
+}
+
+extension Script {
+    static func at(h: &FakeHost, o: &Offloads, step: Int, action: Int, about: Int) unsafe -> Script {
+        Script(h: ((&h) as UnsafeConstPointer<FakeHost>) as UInt,
+               o: ((&o) as UnsafeConstPointer<Offloads>) as UInt, step: step, action: action, about: about,
+               fired: false, made: 0, refused: 0)
+    }
+}
+
+extension Script: Between {
+    func before(&var self, step: Int) unsafe {
+        if step != self.step || self.fired {
+            return
+        }
+        self.fired = true
+        let h = self.h as UnsafeConstPointer<FakeHost>
+        let o = self.o as UnsafeConstPointer<Offloads>
+        if self.action == START_ANOTHER {
+            self.made = begin(&o[0], &h[0], 5, 0, 0)
+        } else if self.action == LOOK {
+            h[0].look(o[0].finished(self.about))
+        } else if self.action == END_AND_START || self.action == END_AND_START_REFUSED {
+            // The thread of the worker that has left exits, and a call is made.
+            h[0].ended(self.about)
+            if self.action == END_AND_START_REFUSED {
+                h[0].refuse_next(7)
+            }
+            var nb = NoBetween()
+            let r = o[0].start(&h[0], 5, 0, 0, &var nb)
+            match r {
+                case Ok(handle) -> self.made = handle,
+                case Err(e) -> {
+                    match e {
+                        case Refused(tag) -> self.refused = tag,
+                        case NoMemory -> self.refused = -1,
+                    }
+                },
+            }
+        }
+    }
+}
+
+func main() unsafe {
+    a_call_runs_and_is_taken()
+    a_call_without_arguments()
+    the_arguments_are_copied()
+    held_calls_run_in_order()
+    a_call_with_no_thread_and_no_worker_is_refused()
+    a_refused_start_leaves_nothing()
+    take_joins_nobody()
+    a_spawn_of_the_programs_own_reaps_the_workers_that_left()
+    a_call_made_as_the_last_worker_leaves()
+    a_call_refused_as_the_last_worker_leaves()
+    a_call_made_before_a_workers_look()
+    the_wake_follows_the_mark()
+}
+
+/// Start a call of thunk `fnp` with two arguments.
+func begin(o: &Offloads, h: &FakeHost, fnp: Int, a: Int, b: Int) unsafe -> Int {
+    var slots: [Int; 2] = [a, b]
+    var nb = NoBetween()
+    try! o.start(&h, fnp, ((&var slots) as UnsafePointer<Int>) as Int, 2, &var nb)
+}
+
+/// A turn of worker `worker`; its thread exits when it leaves.
+func turn(o: &Offloads, h: &FakeHost, worker: Int) unsafe -> Turn {
+    var nb = NoBetween()
+    let t = o.work_one(&h, worker, &var nb)
+    if t == Turn.Left {
+        h.ended(worker)
+    }
+    t
+}
+
+func a_call_runs_and_is_taken() unsafe {
+    let h = FakeHost.new(2)
+    let o = Offloads.new()
+    let j = begin(&o, &h, 7, 3, 4)
+    check(h.starts() == 1 && o.workers() == 1, "a call with a place free has a worker")
+    check(not o.finished(j) && not o.done(j), "it has not ended")
+    check(turn(&o, &h, 1) == Turn.Ran, "the worker runs it")
+    check(o.finished(j) && o.done(j), "it has ended")
+    check(h.wakes() == 1, "and the reactor was woken once")
+    let r = o.take(j)
+    check(r == 7 + 1000 * 7 + 1_000_000 * 2, "the result is the call's")
+    check(o.jobs() == 0 && o.held() == 0, "nothing is left of the call")
+    check(turn(&o, &h, 1) == Turn.Left, "the worker leaves when the queue is empty")
+    check(o.workers() == 0 && h.faults() == 0, "and is not counted")
+}
+
+func a_call_without_arguments() unsafe {
+    let h = FakeHost.new(1)
+    let o = Offloads.new()
+    var nb = NoBetween()
+    let j = try! o.start(&h, 9, 0, 0, &var nb)
+    let _ = turn(&o, &h, 1)
+    check(o.take(j) == 9, "no arguments are copied, and the thunk gets none")
+}
+
+/// The caller's storage may be gone by the time the worker reads.
+func the_arguments_are_copied() unsafe {
+    let h = FakeHost.new(1)
+    let o = Offloads.new()
+    var slots: [Int; 2] = [5, 6]
+    var nb = NoBetween()
+    let j = try! o.start(&h, 1, ((&var slots) as UnsafePointer<Int>) as Int, 2, &var nb)
+    slots[0] = 0
+    slots[1] = 0
+    let _ = turn(&o, &h, 1)
+    check(o.take(j) == 1 + 1000 * 11 + 1_000_000 * 2, "the worker reads what the call was given")
+}
+
+/// More calls than places: the rest are held, and the worker that has the place
+/// goes on to them in the order they came.
+func held_calls_run_in_order() unsafe {
+    let h = FakeHost.new(1)
+    let o = Offloads.new()
+    let a = begin(&o, &h, 1, 0, 0)
+    let b = begin(&o, &h, 2, 0, 0)
+    let c = begin(&o, &h, 3, 0, 0)
+    let d = begin(&o, &h, 4, 0, 0)
+    check(h.starts() == 1 && o.workers() == 1, "one thread, and it is the only worker")
+    check(o.held() == 4 && o.jobs() == 4, "and every call waits for it")
+    check(turn(&o, &h, 1) == Turn.Ran && o.finished(a) && not o.finished(b), "the first call first")
+    check(turn(&o, &h, 1) == Turn.Ran && turn(&o, &h, 1) == Turn.Ran && turn(&o, &h, 1) == Turn.Ran,
+          "then the rest")
+    check(h.calls().len() == 4 && h.calls()[0] == 1 && h.calls()[1] == 2 && h.calls()[2] == 3 && h.calls()[3] == 4,
+          "in the order they came")
+    check(o.take(c) == 2_000_003 && o.take(a) == 2_000_001 && o.take(d) == 2_000_004 && o.take(b) == 2_000_002,
+          "each result is its own call's, in whatever order they are taken")
+    check(o.held() == 0 && o.jobs() == 0, "nothing is left")
+    check(turn(&o, &h, 1) == Turn.Left && h.faults() == 0, "the worker leaves")
+}
+
+/// No thread and no worker: nobody would come to the call.
+func a_call_with_no_thread_and_no_worker_is_refused() unsafe {
+    let h = FakeHost.new(0)
+    let o = Offloads.new()
+    var nb = NoBetween()
+    let r = o.start(&h, 1, 0, 0, &var nb)
+    match r {
+        case Ok(_) -> check(false, "a call that nobody will run is refused"),
+        case Err(e) -> {
+            match e {
+                case Refused(tag) -> check(tag == 11, "with the host's tag"),
+                case NoMemory -> check(false, "not a want of memory"),
+            }
+        },
+    }
+    check(o.jobs() == 0 && o.held() == 0 && o.workers() == 0, "and nothing is left")
+}
+
+func a_refused_start_leaves_nothing() unsafe {
+    let h = FakeHost.new(2)
+    let o = Offloads.new()
+    h.refuse_next(7)
+    var nb = NoBetween()
+    let r = o.start(&h, 1, 0, 0, &var nb)
+    match r {
+        case Ok(_) -> check(false, "a refused thread is no start"),
+        case Err(e) -> {
+            match e {
+                case Refused(tag) -> check(tag == 7, "the refusal is the host's"),
+                case NoMemory -> check(false, "not a want of memory"),
+            }
+        },
+    }
+    check(o.jobs() == 0 && o.held() == 0 && o.workers() == 0 && h.starts() == 0, "no job, no queue entry, no worker")
+    let j = begin(&o, &h, 3, 0, 0)
+    check(o.workers() == 1, "the next call starts a worker")
+    let _ = turn(&o, &h, 1)
+    let _ = o.take(j)
+    check(o.jobs() == 0, "and is taken")
+}
+
+/// A call's end waits for nobody's take: its thread is not joined by it.
+func take_joins_nobody() unsafe {
+    let h = FakeHost.new(2)
+    let o = Offloads.new()
+    let j = begin(&o, &h, 1, 0, 0)
+    let _ = turn(&o, &h, 1)
+    let _ = o.take(j)
+    check(h.joins() == 0, "taking a call joins nothing")
+    let _ = turn(&o, &h, 1)
+    check(h.joins() == 0 && o.threads() == 1, "a worker that has left keeps its thread until a start")
+    let k = begin(&o, &h, 2, 0, 0)
+    check(h.joins() == 1 && o.threads() == 1, "which the next start joins")
+    let _ = turn(&o, &h, 2)
+    let _ = o.take(k)
+}
+
+/// A worker that has left keeps its place until its thread is joined. The
+/// program's own spawn joins it first, or the places it counts against its row
+/// would be those of workers that have gone.
+func a_spawn_of_the_programs_own_reaps_the_workers_that_left() unsafe {
+    let h = FakeHost.new(1)
+    let o = Offloads.new()
+    let a = begin(&o, &h, 1, 0, 0)
+    let _ = turn(&o, &h, 1)
+    let _ = o.take(a)
+    check(turn(&o, &h, 1) == Turn.Left, "the worker left")
+    check(h.taken() == 1 && o.threads() == 1, "its place is kept until its thread is joined")
+    o.reap(&h)
+    check(h.taken() == 0 && o.threads() == 0 && h.joins() == 1, "a reap joins it and the place is free")
+    o.reap(&h)
+    check(h.joins() == 1 && h.faults() == 0, "and joins nothing twice")
+}
+
+/// The last worker has left the count and its thread has not yet exited, and a
+/// call is made. The place is the offloaded calls' one, and the left worker has
+/// it: the start joins that thread before it asks for another.
+func a_call_made_as_the_last_worker_leaves() unsafe {
+    let h = FakeHost.new(1)
+    let o = Offloads.new()
+    let a = begin(&o, &h, 1, 0, 0)
+    let _ = turn(&o, &h, 1)
+    let _ = o.take(a)
+    var s = Script.at(&h, &o, 7, END_AND_START, 1)
+    let left = o.work_one(&h, 1, &var s)
+    check(left == Turn.Left && s.fired, "the worker left")
+    check(s.made != 0 && s.refused == 0, "a call made as it left was started")
+    check(o.workers() == 1 && h.starts() == 2, "by a worker of its own")
+    check(turn(&o, &h, 2) == Turn.Ran && o.finished(s.made), "which runs it")
+    let _ = o.take(s.made)
+    check(turn(&o, &h, 2) == Turn.Left, "and leaves")
+    check(h.faults() == 0 && o.jobs() == 0 && o.held() == 0, "nothing is left")
+}
+
+/// The same, with no thread to be had: the call is refused, since no worker is
+/// left to come to it. A call held for a worker that has left would wait for
+/// good.
+func a_call_refused_as_the_last_worker_leaves() unsafe {
+    let h = FakeHost.new(1)
+    let o = Offloads.new()
+    let a = begin(&o, &h, 1, 0, 0)
+    let _ = turn(&o, &h, 1)
+    let _ = o.take(a)
+    var s = Script.at(&h, &o, 7, END_AND_START_REFUSED, 1)
+    let _ = o.work_one(&h, 1, &var s)
+    check(s.refused == 7 && s.made == 0, "a call with no worker and no thread is refused")
+    check(o.held() == 0 && o.jobs() == 0 && o.workers() == 0, "and is not left in the queue")
+}
+
+/// A call made just before a worker's look finds the worker running, and is
+/// held for it: the worker's look then finds it.
+func a_call_made_before_a_workers_look() unsafe {
+    let h = FakeHost.new(1)
+    let o = Offloads.new()
+    let a = begin(&o, &h, 1, 0, 0)
+    let _ = turn(&o, &h, 1)
+    var s = Script.at(&h, &o, 6, START_ANOTHER, 0)
+    let next = o.work_one(&h, 1, &var s)
+    check(s.made != 0 && h.starts() == 1, "the call is held: no second thread")
+    check(next == Turn.Ran && o.finished(s.made), "and the worker that was looking ran it")
+    let _ = o.take(a)
+    let _ = o.take(s.made)
+    check(turn(&o, &h, 1) == Turn.Left && o.held() == 0 && o.jobs() == 0, "nothing is left")
+}
+
+/// A thread that is woken looks at the call. Whatever it sees, it is woken
+/// again or finds the call ended.
+func the_wake_follows_the_mark() unsafe {
+    var step = 2
+    while step < 4 {
+        let h = FakeHost.new(1)
+        let o = Offloads.new()
+        let j = begin(&o, &h, 1, 0, 0)
+        var s = Script.at(&h, &o, step, LOOK, j)
+        let _ = o.work_one(&h, 1, &var s)
+        check(not h.lost(o.finished(j)), "a look between the worker's steps is not left parked for good")
+        check(s.fired, "the look was made")
+        let _ = o.take(j)
+        let _ = turn(&o, &h, 1)
+        step = step + 1
+    }
+}

@@ -1,0 +1,385 @@
+//! Offloaded calls: a call that blocks runs on a thread, not the one of its
+//! task, while its task waits for its end.
+//!
+//! The compiler lowers a blocking call to `start`, a park the executor ends by
+//! asking `done` of the job after each look at the reactor, and `take`
+//! (runtime/ABI.md, "Blocking-extern offload"). There is no pipe: the call's
+//! end is the job's `done` word, and the worker that made the call wakes the
+//! reactor after it, so a thread parked in the reactor looks again.
+//!
+//! # Workers
+//!
+//! A call is put at the tail of a queue, and a worker takes calls from its
+//! head. `start` asks the host for a thread to be a worker; a worker runs the
+//! call at the head, then the next, and leaves when it finds the queue empty. A call
+//! that finds no thread free while a worker runs is held: that worker comes to
+//! it. A call that finds none while no worker runs has no one to come to it:
+//! the host has no place for a thread (memory, a mapping, the thread row), and
+//! a call has no error to give, so `start` undoes itself and answers the host's
+//! tag. The host keeps a place for offloaded calls that nothing else takes, so
+//! this is a real shortage and not a pool that holds the threads.
+//!
+//! "A worker runs" and "this worker found the queue empty and leaves" are
+//! decided under the one lock, by one count (`workers`): a call is queued under
+//! it, and a worker looks at the queue and gives up its count under it, so no
+//! call is queued between a worker's last look and its leaving the count.
+//!
+//! A worker that has left still has its place until its thread has ended. Its
+//! handle is kept in the table, and `start` joins those before it asks for a
+//! thread: they touch nothing more, so the join is short. Without it the kept
+//! place would look taken, and a call made as the last worker left would find
+//! no thread and no worker.
+//!
+//! A call that waits for another offloaded call that is held can wait for good,
+//! as at any limit: the held call runs when a worker is free, and a worker is
+//! free when a call ends.
+//!
+//! # The orders that matter
+//!
+//! The worker, for each call:
+//!
+//! ```text
+//! 1. take the head of the queue, under the lock
+//! 2. call the function, keep its result in the job
+//! 3. publish `done`: from here the owning task is ready, whoever looks
+//! 4. wake the reactor
+//! ```
+//!
+//! The mark comes before the wake. A thread that is woken looks at `done`; if
+//! the wake came first, the look can find the job unfinished, park, and be
+//! woken by nobody.
+//!
+//! The job is not touched after step 3: its owner may take it, and free it, as
+//! soon as it sees `done`. `take` joins nobody. It reads the result and frees
+//! the job.
+//!
+//! The queue, the table of jobs, the count of workers and the handles of the
+//! threads are behind one lock, and the host's `spawn` and `join` are called
+//! under it.
+
+import sosstdreactor.table.{Between}
+import std.mutex.{Mutex}
+
+extern "C" {
+    func __saw_rt_lock_acquire(state: UnsafePointer<Int>)
+    func __saw_rt_lock_release(state: UnsafePointer<Int>)
+}
+
+/// What the host's `spawn` answered.
+public enum Spawned {
+    /// A thread runs `Offloads.work` for the worker; this is its handle.
+    case Started(handle: Int),
+    /// No thread: the negated tag of the error.
+    case Refused(tag: Int),
+}
+
+/// What an offload asks of the process.
+public trait Host {
+    /// Start a thread that calls `Offloads.work` with `worker`.
+    func spawn(&self, worker: Int) unsafe sync -> Spawned
+    /// Wait for the thread of `handle` to exit, which gives its place back.
+    func join(&self, handle: Int) unsafe sync
+    /// Make the call: `fnp` is the thunk, and `slots` the arguments.
+    func call(&self, fnp: Int, slots: &Vector<Int>) unsafe sync -> Int
+    /// Wake the reactor.
+    func wake(&self) unsafe sync
+}
+
+/// Why a call could not be started.
+public enum StartError {
+    /// The job, its arguments or its place in the queue could not be made.
+    case NoMemory,
+    /// No thread could be had and none runs: the negated tag of the host's
+    /// refusal.
+    case Refused(tag: Int),
+}
+
+/// What one turn of a worker did.
+public enum Turn {
+    /// A call was run, and the worker looks at the queue again.
+    case Ran,
+    /// The queue was empty: the worker has left the count, and its thread ends.
+    case Left,
+}
+
+@synthesize
+extension Turn: Equatable {}
+
+/// One call.
+struct Job: NoCopy {
+    fnp: Int,
+    slots: Vector<Int>,
+    result: Int,
+    /// Set by the worker, after the result.
+    done: Atomic<Int>,
+}
+
+/// A thread the host started for a worker.
+struct Thread {
+    worker: Int,
+    handle: Int,
+    /// Whether the worker has left the count. Its thread, and so its place and
+    /// its stack, are kept until the next start of a call or the next spawn of
+    /// the program's own joins it: a program that made eight calls at once and
+    /// none after keeps eight stacks.
+    left: Bool,
+}
+
+struct Inner: NoCopy {
+    jobs: Vector<Box<Job>>,
+    /// The handles of the jobs that no worker has taken, in the order they
+    /// came.
+    queue: Vector<Int>,
+    /// How many workers have not left.
+    workers: Int,
+    threads: Vector<Thread>,
+    next_worker: Int,
+}
+
+/// The job at `handle`: a handle is the address of the job's box content, which
+/// holds while the job is in the table.
+func job_at(handle: Int) unsafe -> UnsafePointer<Job> {
+    (handle as UInt) as UnsafePointer<Job>
+}
+
+extension Inner {
+    /// The row of `handle`, or -1.
+    func find(&var self, handle: Int) unsafe -> Int {
+        var i = 0
+        while i < self.jobs.len() {
+            let at = borrow var one = self.jobs[i].value() {
+                Int.from(truncating: ((&var one) as UnsafePointer<Job>) as UInt)
+            }
+            if at == handle {
+                return i
+            }
+            i = i + 1
+        }
+        -1
+    }
+
+    /// Drop the job at `handle`.
+    func remove(&var self, handle: Int) unsafe {
+        let at = self.find(handle)
+        if at >= 0 {
+            let last = self.jobs.len() - 1
+            self.jobs.swap(at, last)
+            let _ = self.jobs.pop()
+        }
+    }
+
+    /// Join the threads of the workers that have left, which gives their places
+    /// back.
+    func reap<H: Host>(&var self, h: &H) unsafe {
+        var i = 0
+        while i < self.threads.len() {
+            if self.threads[i].left {
+                h.join(self.threads[i].handle)
+                let last = self.threads.len() - 1
+                self.threads.swap(i, last)
+                let _ = self.threads.pop()
+            } else {
+                i = i + 1
+            }
+        }
+    }
+}
+
+/// The table behind the runtime's one-word lock.
+struct Table: NoCopy {
+    word: UnsafeMutableInterior<Int>,
+    inner: UnsafeMutableInterior<Inner>,
+}
+
+extension Table: UnsafeSync {}
+
+extension Table {
+    /// Takes the lock and lends the table for the window, which gives it back
+    /// on every way out.
+    func lock(&self) unsafe sync borrows(sync) -> &var Inner {
+        __saw_rt_lock_acquire(self.word.ptr())
+        lend self.inner.ptr()[0]
+        __saw_rt_lock_release(self.word.ptr())
+    }
+}
+
+/// What a look that takes no lock reads, kept inside the table's window.
+struct Counts: NoCopy {
+    /// How many calls no worker has taken.
+    held: Atomic<Int>,
+    /// How many jobs are in the table: started, held or not yet taken.
+    live: Atomic<Int>,
+    /// How many workers have not left.
+    workers: Atomic<Int>,
+}
+
+/// The calls of one process.
+public struct Offloads: NoCopy {
+    private table: Table,
+    private counts: Counts,
+}
+
+extension Offloads {
+    public static func new() unsafe -> Offloads {
+        Offloads(table: Table(word: UnsafeMutableInterior(0),
+                              inner: UnsafeMutableInterior(Inner(jobs: Vector<Box<Job>>(),
+                                                                 queue: Vector<Int>(), workers: 0,
+                                                                 threads: Vector<Thread>(),
+                                                                 next_worker: 0))),
+                 counts: Counts(held: Atomic(0), live: Atomic(0), workers: Atomic(0)))
+    }
+
+    /// How many calls no worker has taken.
+    public func held(&self) -> Int {
+        self.counts.held.load()
+    }
+
+    /// How many jobs there are: not yet taken.
+    public func jobs(&self) -> Int {
+        self.counts.live.load()
+    }
+
+    /// How many workers have not left.
+    public func workers(&self) -> Int {
+        self.counts.workers.load()
+    }
+
+    /// How many threads are kept: a worker's, until a start has joined it once
+    /// it has left.
+    public func threads(&self) -> Int {
+        borrow var t = self.table.lock() { t.threads.len() }
+    }
+
+    /// Whether the job's call has ended (a look that does nothing else).
+    public func finished(&self, handle: Int) unsafe -> Bool {
+        job_at(handle)[0].done.load() != 0
+    }
+
+    /// Join the threads of the workers that have left, which gives their places
+    /// back. A spawn of the program's own does this before it asks for a place:
+    /// the workers' places count against the row until their threads are
+    /// joined.
+    public func reap<H: Host>(&self, h: &H) unsafe {
+        borrow var t = self.table.lock() { t.reap(&h) }
+    }
+
+    /// Make a call: its arguments are copied, since the worker reads them when
+    /// this call cannot say. Answers the job's handle.
+    ///
+    /// The call is queued, and the host is asked for a thread to take the
+    /// queue's head. A call that gets none is held if a worker runs; if none
+    /// does, it is undone, leaving nothing in the table, the queue or the
+    /// count.
+    public func start<H: Host, B: Between>(&self, h: &H, fnp: Int, argp: Int, argc: Int,
+                                           between: &var B) unsafe -> Result<Int, StartError> {
+        var slots = Vector<Int>()
+        try slots.reserve(argc) catch { return StartError.NoMemory }
+        let src = argp as UnsafePointer<Int>
+        var i = 0
+        while i < argc {
+            try slots.push(src[i]) catch { return StartError.NoMemory }
+            i = i + 1
+        }
+        var boxed = try Box.make(Job(fnp: fnp, slots: move slots, result: 0, done: Atomic(0))) catch {
+            return StartError.NoMemory
+        }
+        let handle = borrow var one = boxed.value() {
+            Int.from(truncating: ((&var one) as UnsafePointer<Job>) as UInt)
+        }
+        between.before(0)
+        borrow var t = self.table.lock() {
+            try t.jobs.reserve(1) catch { return StartError.NoMemory }
+            try t.queue.reserve(1) catch { return StartError.NoMemory }
+            try t.threads.reserve(1) catch { return StartError.NoMemory }
+            try t.jobs.push(move boxed) catch { return StartError.NoMemory }
+            try t.queue.push(handle) catch { return StartError.NoMemory }
+            t.reap(&h)
+            let id = t.next_worker + 1
+            let spawned = h.spawn(id)
+            match spawned {
+                case Started(thread) -> {
+                    t.next_worker = id
+                    try! t.threads.push(Thread(worker: id, handle: thread, left: false))
+                    t.workers = t.workers + 1
+                    self.counts.workers.store(t.workers)
+                },
+                case Refused(tag) -> {
+                    if t.workers == 0 {
+                        // No worker will come to it.
+                        let _ = t.queue.pop()
+                        t.remove(handle)
+                        return StartError.Refused(tag: tag)
+                    }
+                },
+            }
+            let _ = self.counts.live.fetch_add(1)
+            self.counts.held.store(t.queue.len())
+        }
+        between.before(1)
+        handle
+    }
+
+    /// One turn of the worker `worker`: the call at the head of the queue, run
+    /// to its end, or the worker's leaving when there is none. The look at the
+    /// queue and the leaving are one window.
+    public func work_one<H: Host, B: Between>(&self, h: &H, worker: Int,
+                                              between: &var B) unsafe -> Turn {
+        between.before(6)
+        let head = borrow var t = self.table.lock() {
+            if t.queue.len() == 0 {
+                t.workers = t.workers - 1
+                self.counts.workers.store(t.workers)
+                var i = 0
+                while i < t.threads.len() {
+                    if t.threads[i].worker == worker {
+                        t.threads[i].left = true
+                    }
+                    i = i + 1
+                }
+                -1
+            } else {
+                let first = t.queue.remove(0)
+                self.counts.held.store(t.queue.len())
+                first
+            }
+        }
+        if head < 0 {
+            between.before(7)
+            return Turn.Left
+        }
+        let p = job_at(head)
+        let result = h.call(p[0].fnp, &p[0].slots)
+        p[0].result = result
+        between.before(2)
+        // The mark, and then the wake: the job is not touched after the mark.
+        p[0].done.store(1)
+        between.before(3)
+        h.wake()
+        Turn.Ran
+    }
+
+    /// The thread of a worker: calls until the queue is empty, then leaves.
+    public func work<H: Host, B: Between>(&self, h: &H, worker: Int, between: &var B) unsafe {
+        while self.work_one(&h, worker, &var between) == Turn.Ran {
+        }
+    }
+
+    /// Whether the call has ended, which the executor asks before it parks and
+    /// after each wake. It does nothing else: a worker comes to every call.
+    public func done(&self, handle: Int) unsafe -> Bool {
+        self.finished(handle)
+    }
+
+    /// Free the job and answer the result. A call whose task was cancelled is
+    /// taken all the same, once it has ended. No thread is joined: the worker
+    /// that ran the call goes on with the queue.
+    public func take(&self, handle: Int) unsafe -> Int {
+        if not self.finished(handle) {
+            panic("sosstd: an offloaded call was taken before it ended")
+        }
+        let result = job_at(handle)[0].result
+        borrow var t = self.table.lock() { t.remove(handle) }
+        let _ = self.counts.live.fetch_add(-1)
+        result
+    }
+}

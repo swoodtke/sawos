@@ -1,0 +1,216 @@
+//! A `Host` for the tests of `offload`: a process with a fixed number of places
+//! for threads, a reactor with a wake generation, and a model of the thread
+//! that polls it.
+//!
+//! Nothing runs by itself: `spawn` writes down that a thread was started for a
+//! worker, and a test makes a worker take its turns (`Offloads.work_one`).
+//! A `join` of a thread that has not ended, of a handle that is
+//! not a thread's, or a second join of one, is a fault the test reads.
+//!
+//! The thread that polls is a look: `look` reads the wake generation, asks
+//! whether the call has ended, and if not parks having seen that generation. A
+//! park at the generation a wake has not moved since, of a job that has ended,
+//! is a wake that was lost (`lost`).
+
+import sosstdreactor.offload.{Host, Spawned}
+import std.mutex.{Mutex}
+
+struct Thread {
+    handle: Int,
+    worker: Int,
+    ended: Bool,
+    joined: Bool,
+}
+
+struct HostState: NoCopy {
+    /// How many places for threads the process has, and how many are taken.
+    places: Int,
+    taken: Int,
+    threads: Vector<Thread>,
+    /// The workers a thread was started for, in order.
+    starts: Vector<Int>,
+    /// The thunks that were called, in order.
+    calls: Vector<Int>,
+    joins: Int,
+    faults: Int,
+    wakes: Int,
+    generation: Int,
+    /// The generation a look parked at, or -1.
+    parked_at: Int,
+    next_handle: Int,
+    /// The next spawn is refused with this tag, or 0.
+    fail_with: Int,
+}
+
+public struct FakeHost: NoCopy {
+    private state: Mutex<HostState>,
+}
+
+extension FakeHost {
+    public static func new(places: Int) -> FakeHost {
+        FakeHost(state: Mutex(value: HostState(places: places, taken: 0, threads: Vector<Thread>(),
+                                               starts: Vector<Int>(), calls: Vector<Int>(), joins: 0, faults: 0, wakes: 0,
+                                               generation: 0, parked_at: -1, next_handle: 100,
+                                               fail_with: 0)))
+    }
+
+    /// The next spawn is refused for a reason that is not a want of room.
+    public func refuse_next(&self, tag: Int) {
+        borrow var s = self.state.lock() { s.fail_with = tag }
+    }
+
+    /// A place is taken by a thread that is not an offload's, as a thread the
+    /// program made is.
+    public func take_place(&self) {
+        borrow var s = self.state.lock() { s.taken = s.taken + 1 }
+    }
+
+    /// A place a thread that is not an offload's had is free.
+    public func free_place(&self) {
+        borrow var s = self.state.lock() { s.taken = s.taken - 1 }
+    }
+
+    /// The workers a thread was started for, in the order of the starts.
+    public func started(&self) -> Vector<Int> {
+        borrow var s = self.state.lock() { s.starts.copy() }
+    }
+
+    /// The thunks that were called, in order.
+    public func calls(&self) -> Vector<Int> {
+        borrow var s = self.state.lock() { s.calls.copy() }
+    }
+
+    public func starts(&self) -> Int {
+        borrow var s = self.state.lock() { s.starts.len() }
+    }
+
+    /// The place of the start of `worker` in `starts`, or -1.
+    public func start_of(&self, worker: Int) -> Int {
+        borrow var s = self.state.lock() {
+            var i = 0
+            while i < s.starts.len() {
+                if s.starts[i] == worker {
+                    return i
+                }
+                i = i + 1
+            }
+            return -1
+        }
+    }
+
+    /// How many places are taken.
+    public func taken(&self) -> Int {
+        borrow var s = self.state.lock() { s.taken }
+    }
+
+    public func joins(&self) -> Int {
+        borrow var s = self.state.lock() { s.joins }
+    }
+
+    public func wakes(&self) -> Int {
+        borrow var s = self.state.lock() { s.wakes }
+    }
+
+    /// The faults the host saw: a join of a thread that had not ended, of one
+    /// that is not there, or twice.
+    public func faults(&self) -> Int {
+        borrow var s = self.state.lock() { s.faults }
+    }
+
+    /// The wake generation.
+    public func generation(&self) -> Int {
+        borrow var s = self.state.lock() { s.generation }
+    }
+
+    /// The poll's thread looks: it reads the generation, and parks at it when
+    /// `finished` is false.
+    public func look(&self, finished: Bool) {
+        borrow var s = self.state.lock() {
+            if not finished {
+                s.parked_at = s.generation
+            }
+        }
+    }
+
+    /// A look that parked, and no wake has come since, though the call ended:
+    /// the task waits for good.
+    public func lost(&self, finished: Bool) -> Bool {
+        borrow var s = self.state.lock() { finished && s.parked_at >= 0 && s.parked_at == s.generation }
+    }
+}
+
+extension FakeHost: Host {
+    func spawn(&self, worker: Int) unsafe sync -> Spawned {
+        borrow var s = self.state.lock() {
+            if s.fail_with != 0 {
+                let tag = s.fail_with
+                s.fail_with = 0
+                return Spawned.Refused(tag: tag)
+            }
+            if s.taken >= s.places {
+                return Spawned.Refused(tag: 11)
+            }
+            s.taken = s.taken + 1
+            s.next_handle = s.next_handle + 1
+            try! s.threads.push(Thread(handle: s.next_handle, worker: worker, ended: false, joined: false))
+            try! s.starts.push(worker)
+            return Spawned.Started(handle: s.next_handle)
+        }
+    }
+
+    func join(&self, handle: Int) unsafe sync {
+        borrow var s = self.state.lock() {
+            var i = 0
+            while i < s.threads.len() {
+                if s.threads[i].handle == handle {
+                    if not s.threads[i].ended || s.threads[i].joined {
+                        s.faults = s.faults + 1
+                    } else {
+                        s.threads[i].joined = true
+                        s.taken = s.taken - 1
+                        s.joins = s.joins + 1
+                    }
+                    return
+                }
+                i = i + 1
+            }
+            s.faults = s.faults + 1
+        }
+    }
+
+    /// The call returns its thunk's number, and the sum of the slots a thousand
+    /// times over, and the count of them.
+    func call(&self, fnp: Int, slots: &Vector<Int>) unsafe sync -> Int {
+        borrow var s = self.state.lock() { try! s.calls.push(fnp) }
+        var sum = 0
+        var i = 0
+        while i < slots.len() {
+            sum = sum + slots[i]
+            i = i + 1
+        }
+        fnp + 1000 * sum + 1_000_000 * slots.len()
+    }
+
+    func wake(&self) unsafe sync {
+        borrow var s = self.state.lock() {
+            s.wakes = s.wakes + 1
+            s.generation = s.generation + 1
+        }
+    }
+}
+
+extension FakeHost {
+    /// The worker's body has returned and its thread exits: its thread may be
+    /// joined.
+    public func ended(&self, worker: Int) {
+        borrow var s = self.state.lock() {
+            var i = 0
+            while i < s.threads.len() {
+                if s.threads[i].worker == worker {
+                    s.threads[i].ended = true
+                }
+                i = i + 1
+            }
+        }
+    }
+}

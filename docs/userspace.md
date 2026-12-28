@@ -230,10 +230,12 @@ image. `SIGKILL` still ends it. That is pid 1's own POSIX backend's rule: `procd
 gives pid 1 a signal as it gives it to any process, and a pid 1 that is no
 POSIX program does with it what it is written to do.
 
-A child has 8 threads and 48 mappings to its name (`QUOTA_THREADS` and
-`QUOTA_MAPPINGS` in `procd`), and `procd` itself has 8 threads: the kernel ends
-a launcher that sets a row above its own, mappings apart. The 48 are 8 threads'
-stacks with their guards and what a program has of its own.
+A child has 9 threads and 48 mappings to its name (`QUOTA_THREADS` and
+`QUOTA_MAPPINGS` in `procd`), and `procd` itself has 9 threads: the kernel ends
+a launcher that sets a row above its own, mappings apart. The 48 are 9 threads'
+stacks with their guards and what a program has of its own. The program's own
+threads are `main` and 7 of its own, and the rest are for the workers of
+offloaded calls.
 
 A program that is no POSIX one asks for more than a POSIX program is served,
 and one that does not ask is served as before:
@@ -411,9 +413,10 @@ read-only for the process's life, with a room of unmapped addresses above it tha
 no later mapping may take, placed where the stack begins at the room's end
 (`rt/stdstart/src/placing.saw`). A stack that was made is kept, and the next
 thread takes the stack of one that has finished: at its join, or, for a detached
-thread, at the next spawn. A process has 8 threads and 48 mappings (a stack takes
-two), so the ninth thread is refused as `ResourcesExhausted`, as at a limit on a
-Mac. Each thread has the raw code of its last failure and its budget of
+thread, at the next spawn. A program has `main` and 7 threads of its own (`USER_THREADS`), so the
+eighth is refused as `ResourcesExhausted`, as at a limit on a Mac; the row is 9
+threads and 48 mappings (a stack takes two), and the last place is for the
+workers of offloaded calls (below). Each thread has the raw code of its last failure and its budget of
 operations that never wait to itself. A thread that runs over its stack ends the
 process by `SIGSEGV`, and `procd` says it by the address, `box (12): fault at
 0x7f0000`, as it says any data or instruction abort that the kernel's own line
@@ -439,6 +442,33 @@ is open, whoever's it is, and the text goes by the kernel's op
 (`sosstd.gate.Inlets.conn_address`). The mutex and the condition std
 makes for a blocked thread are the one-word lock of spec §7 and a list of the
 threads that wait, woken by their IDs (`rt/stdport/src/gates.saw`).
+
+**Its offloaded calls** (`rt/stdport/src/offload.saw`, over the hosted
+`rt/stdreactor/src/offload.saw`): a call that blocks (an `extern blocking`
+function, as `File.lock` and a name lookup are on a Mac) runs on a thread of
+the process while its task waits, and there is no pipe: the call's end is a
+word of its job that the executor asks at every look, and the thread that made
+the call wakes the reactor after it sets it. A call is put at the tail of a
+queue and the process asks for a thread to take its head, from the same stacks
+as the program's own but within `OFFLOAD_THREADS`, one place more than
+`USER_THREADS`: a pool that holds every thread the program may have leaves the
+calls one. That thread, a worker, runs the call at the head of the queue and
+then the next, and leaves when it finds the queue empty, so a call that finds no
+thread while a worker runs is held and the worker comes to it. A call that finds
+none while no worker runs is a real shortage (memory, a mapping), which the
+compiler's lowering ends the program for, naming the cause. A call that waits
+for another offloaded call that is held can wait for good, as at any limit.
+A worker takes a place that is not one of the program's own while it runs: a
+program has all seven of its own beside one running call, and with more calls
+running it has fewer than seven for as long as they run. A worker that has left
+keeps its stack until the next start of a call or the next spawn of the
+program's own joins it, so a program that made eight calls at once and none
+after keeps eight stacks. Today a blocking extern is what makes an offloaded
+call: `File.lock` is `Unsupported` here and a name lookup has no sockets behind
+it.
+`__saw_rt_offload_pipe_fd` answers 0x7FFF_FFFF, the largest number a descriptor
+can have, which no descriptor is: the reactor's registration of it arms nothing,
+and `close` and the rest refuse it as not open.
 
 **Its descriptors' seams** (`rt/stdport/src/descriptors.saw`): a duplicate numbered at
 or above the number asked for, one open file with the first (`dup_from`), and a

@@ -1,0 +1,134 @@
+//! The seams of an offloaded call (runtime/ABI.md, "Blocking-extern offload"):
+//! a call that blocks runs on a thread of the process while its task waits.
+//!
+//! `sosstdreactor.offload` is the logic: the queue of calls, the workers and
+//! the order of a call's mark and the reactor's wake. This is its host: a
+//! worker is a thread made like the program's own (`spawn_within`), counted
+//! apart: the program's own may be seven beside `main`, and a worker has a
+//! place while all eight are not taken, so a pool that holds all of the
+//! program's own leaves the calls one. The wake is the reactor's.
+//!
+//! There is no pipe. `__saw_rt_offload_pipe_fd` answers `OFFLOAD_FD`, which the
+//! reactor's registration takes and arms nothing for, since the executor asks
+//! `__saw_rt_offload_done` of the job at every look and the worker wakes the
+//! reactor after it marks the job done.
+
+import sosstdport.kept.{offloads}
+import sosstdport.threads.{spawn_within}
+import sosstdport.words.{answer}
+import sosstdstart.tags.{TAG_EXHAUSTED}
+import sosstdreactor.{Host, NoBetween, Spawned, StartError}
+
+extern "C" {
+    func __saw_rt_thread_join(handle: Int) -> Int
+    func __saw_rt_reactor_wake(r: Int)
+    func __saw_rt_sleep_ns(ns: UInt64) safe
+}
+
+/// What `__saw_rt_offload_pipe_fd` answers for every job: the largest number a
+/// descriptor can be named by, which no descriptor of the table and no number
+/// made for something that is no file is. `close` and the rest refuse it as not
+/// open.
+public static OFFLOAD_FD: Int = 0x7FFF_FFFF
+
+static NANOS_PER_MILLI: UInt64 = 1000000
+
+/// The process as the offloaded calls' host.
+struct PortHost {}
+
+extension PortHost: Host {
+    func spawn(&self, worker: Int) unsafe sync -> Spawned {
+        let entry: FuncPointer<(UInt) sync -> UInt> = worker_entry
+        var handle: Int = 0
+        let status = spawn_within(UInt.from(truncating: entry.address()), UInt.from(truncating: worker),
+                                  (&var handle) as UnsafePointer<Int>, true)
+        if status != 0 {
+            return Spawned.Refused(tag: status)
+        }
+        Spawned.Started(handle: handle)
+    }
+
+    func join(&self, handle: Int) unsafe sync {
+        let _ = __saw_rt_thread_join(handle)
+    }
+
+    /// The thunk takes a pointer to the argument slots, null when there are
+    /// none.
+    func call(&self, fnp: Int, slots: &Vector<Int>) unsafe sync -> Int {
+        let thunk = FuncPointer<(UInt) sync -> UInt>.from_raw((UInt.from(truncating: fnp)) as UnsafePointer<UInt8>)
+        var arg: UInt = 0
+        if slots.len() > 0 {
+            arg = ((&slots[0]) as UnsafeConstPointer<Int>) as UInt
+        }
+        Int.from(truncating: thunk(arg))
+    }
+
+    func wake(&self) unsafe sync {
+        __saw_rt_reactor_wake(0)
+    }
+}
+
+/// A worker's thread: the calls of the queue, until it is empty.
+func worker_entry(worker: UInt) unsafe sync -> UInt {
+    var nb = NoBetween()
+    offloads()[0].work(&PortHost(), Int.from(truncating: worker), &var nb)
+    0
+}
+
+/// Start a thread that runs `entry(env)`, a C function of one pointer. Stores
+/// the thread's handle and answers 0, or answers `-tag` and stores nothing. A
+/// program's own threads are `USER_THREADS` beside `main` at most (see
+/// `sosstdstart.stacks`).
+///
+/// The places of workers that have left count against the row until their
+/// threads are joined, so this joins them first.
+@export("__saw_rt_thread_spawn")
+func rt_thread_spawn(entry: UInt, env: UInt, handle_out: UnsafePointer<Int>) unsafe -> Int {
+    offloads()[0].reap(&PortHost())
+    spawn_within(entry, env, handle_out, false)
+}
+
+@export("__saw_rt_offload_start")
+func rt_offload_start(fnp: Int, argp: Int, argc: Int, job_out: UnsafePointer<Int>) unsafe -> Int {
+    var nb = NoBetween()
+    let started = offloads()[0].start(&PortHost(), fnp, argp, argc, &var nb)
+    match started {
+        case Ok(handle) -> {
+            job_out[0] = handle
+            return 0
+        },
+        case Err(e) -> {
+            match e {
+                case NoMemory -> return answer(TAG_EXHAUSTED, 0),
+                case Refused(tag) -> return tag,
+            }
+        },
+    }
+}
+
+@export("__saw_rt_offload_done")
+func rt_offload_done(job: Int) unsafe -> Int {
+    if offloads()[0].done(job) {
+        return 1
+    }
+    0
+}
+
+@export("__saw_rt_offload_pipe_fd")
+func rt_offload_pipe_fd(job: Int) -> Int {
+    OFFLOAD_FD
+}
+
+@export("__saw_rt_offload_take")
+func rt_offload_take(job: Int) unsafe -> Int {
+    offloads()[0].take(job)
+}
+
+/// The reference blocking call: a thread's sleep that answers its argument.
+@export("__saw_rt_blocking_sleep")
+func rt_blocking_sleep(ms: Int) -> Int {
+    if ms > 0 {
+        __saw_rt_sleep_ns((ms as UInt64) * NANOS_PER_MILLI)
+    }
+    ms
+}

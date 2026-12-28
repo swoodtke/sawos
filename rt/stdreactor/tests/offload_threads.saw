@@ -1,0 +1,136 @@
+// Real threads over a host of three places: several threads make a hundred
+// calls between them, each waits for its call's end and takes it, and the
+// workers run on threads of their own. Each result is taken once and is the
+// call's own, and at the end nothing is left in the table, the queue or the
+// count. Nothing here is asked how many ran at once or how long anything took.
+
+import sosstdreactor.harness.{check}
+import sosstdreactor.{Host, NoBetween, Offloads, Spawned}
+import std.mutex.{Mutex}
+import std.thread.{Thread}
+
+extern "C" {
+    func __saw_rt_thread_yield() safe
+}
+
+static CLIENTS: Int = 4
+static EACH: Int = 25
+
+struct HostState: NoCopy {
+    places: Int,
+    taken: Int,
+    /// Whether each worker's body has returned, by worker number minus one.
+    ended: Vector<Bool>,
+    /// The offloads the workers run, by address, once it is made.
+    offloads: UInt,
+}
+
+struct ThreadHost: NoCopy {
+    state: Mutex<HostState>,
+    wakes: Atomic<Int>,
+}
+
+extension ThreadHost {
+    func bind(&self, o: UInt) {
+        borrow var s = self.state.lock() { s.offloads = o }
+    }
+}
+
+extension ThreadHost: Host {
+    func spawn(&self, worker: Int) unsafe sync -> Spawned {
+        let me = ((&self) as UnsafeConstPointer<ThreadHost>) as UInt
+        borrow var s = self.state.lock() {
+            if s.taken >= s.places {
+                return Spawned.Refused(tag: 11)
+            }
+            let o = s.offloads
+            // Detached: the place is free when the body has said it returned.
+            (try! Thread.spawn { [me, o, worker] in
+                run_worker(me, o, worker)
+            }).detach()
+            s.taken = s.taken + 1
+            try! s.ended.push(false)
+            return Spawned.Started(handle: s.ended.len())
+        }
+    }
+
+    func join(&self, handle: Int) unsafe sync {
+        // The thread exits as its body returns: the place is free when it says
+        // so.
+        while not borrow var s = self.state.lock() { s.ended[handle - 1] } {
+            __saw_rt_thread_yield()
+        }
+        borrow var s = self.state.lock() { s.taken = s.taken - 1 }
+    }
+
+    func call(&self, fnp: Int, slots: &Vector<Int>) unsafe sync -> Int {
+        var sum = fnp
+        var i = 0
+        while i < slots.len() {
+            sum = sum + slots[i]
+            i = i + 1
+        }
+        sum
+    }
+
+    func wake(&self) unsafe sync {
+        let _ = self.wakes.fetch_add(1)
+    }
+}
+
+func run_worker(h: UInt, o: UInt, worker: Int) unsafe {
+    let host = h as UnsafeConstPointer<ThreadHost>
+    let offloads = o as UnsafeConstPointer<Offloads>
+    var nb = NoBetween()
+    offloads[0].work(&host[0], worker, &var nb)
+    borrow var s = host[0].state.lock() { s.ended[worker - 1] = true }
+}
+
+/// A client: makes `EACH` calls, one after another, waits for each and takes
+/// it.
+func client(h: UInt, o: UInt, id: Int) unsafe -> Int {
+    let host = h as UnsafeConstPointer<ThreadHost>
+    let offloads = o as UnsafeConstPointer<Offloads>
+    var wrong = 0
+    var n = 0
+    while n < EACH {
+        var slots: [Int; 2] = [n, id]
+        var nb = NoBetween()
+        let job = try! offloads[0].start(&host[0], 1000 * id + n, ((&var slots) as UnsafePointer<Int>) as Int, 2, &var nb)
+        while not offloads[0].done(job) {
+            __saw_rt_thread_yield()
+        }
+        if offloads[0].take(job) != 1000 * id + n + n + id {
+            wrong = wrong + 1
+        }
+        n = n + 1
+    }
+    wrong
+}
+
+func main() unsafe blocking {
+    let host = ThreadHost(state: Mutex(value: HostState(places: 3, taken: 0, ended: Vector<Bool>(), offloads: 0)),
+                          wakes: Atomic(0))
+    let offloads = Offloads.new()
+    host.bind(((&offloads) as UnsafeConstPointer<Offloads>) as UInt)
+    let h = ((&host) as UnsafeConstPointer<ThreadHost>) as UInt
+    let o = ((&offloads) as UnsafeConstPointer<Offloads>) as UInt
+    var clients = Vector<Thread<Int>>()
+    var id = 1
+    while id <= CLIENTS {
+        try! clients.push(try! Thread.spawn { [h, o, id] in client(h, o, id) })
+        id = id + 1
+    }
+    var wrong = 0
+    while clients.len() > 0 {
+        let one = clients.pop()!
+        wrong = wrong + (move one).join()
+    }
+    check(wrong == 0, "every call's result is its own")
+    // The workers leave once the queue is empty; wait for the count to say so.
+    while offloads.workers() > 0 {
+        __saw_rt_thread_yield()
+    }
+    check(offloads.jobs() == 0 && offloads.held() == 0, "nothing is left in the table or the queue")
+    check(host.wakes.load() == CLIENTS * EACH, "each call's end woke the reactor once")
+}
