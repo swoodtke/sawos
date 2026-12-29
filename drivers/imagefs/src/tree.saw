@@ -14,7 +14,7 @@
 import imagefs.newc.{Bytes, Index, IndexError}
 import nscore.path.{Path}
 import nscore.tree.{Buf, DirChunk, FileId, Found, ImageId, NsTree, Opening}
-import nsproto.{FileKind, Frame, NsErr, NsStat, NsStatfs, Reply, Request}
+import nsproto.{DIRENT_HEAD, FileKind, Frame, NsErr, NsStat, NsStatfs, Reply, Request}
 
 static O_ACCMODE: UInt32 = 3
 static O_CREAT: UInt32 = 0x40
@@ -283,32 +283,30 @@ extension ImageTree<B: Bytes>: NsTree {
                  into: &var Buf) -> Result<DirChunk, NsErr> {
         let dir = self.entry_of(file)
         var at = 0
-        var seen: UInt64 = 0
+        // The archive does not change, so an entry's cookie is the index
+        // after its own.
         var i = 0
+        if cookie < (self.index.count as UInt64) { i = cookie as Int } else { i = self.index.count }
         while i < self.index.count {
             let e = self.index.entries[i]
             if e.parent == dir {
                 let nlen = e.name_len - e.base_at
-                if seen >= cookie {
-                    if at + 2 + nlen > len {
-                        // A short room is never the directory's end.
-                        if at == 0 { return NsErr.EINVAL }
-                        return DirChunk(len: at, next: seen)
-                    }
-                    into.bytes[at] = e.kind as UInt8
-                    into.bytes[at + 1] = nlen as UInt8
-                    var j = 0
-                    while j < nlen {
-                        into.bytes[at + 2 + j] = self.bytes.byte(e.name_at + e.base_at + j)
-                        j = j + 1
-                    }
-                    at = at + 2 + nlen
+                if at + DIRENT_HEAD + nlen > len {
+                    // A short room is never the directory's end.
+                    if at == 0 { return NsErr.EINVAL }
+                    return DirChunk(len: at, next: i as UInt64)
                 }
-                seen = seen + 1
+                into.put_entry(at, e.kind, nlen, self.file_of(i).id, (i + 1) as UInt64)
+                var j = 0
+                while j < nlen {
+                    into.bytes[Buf.name_at(at) + j] = self.bytes.byte(e.name_at + e.base_at + j)
+                    j = j + 1
+                }
+                at = at + DIRENT_HEAD + nlen
             }
             i = i + 1
         }
-        return DirChunk(len: at, next: seen)
+        return DirChunk(len: at, next: self.index.count as UInt64)
     }
 
     func other(&var self, req: &Request, file: FileId,

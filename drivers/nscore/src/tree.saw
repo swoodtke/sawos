@@ -13,7 +13,8 @@
 //! sees.
 
 import nscore.path.{Path}
-import nsproto.{FileKind, Frame, NsErr, NsStat, PIECE_BYTES, Request}
+import nsproto.{DIRENT_HEAD, DIRENT_INO_AT, DIRENT_NEXT_AT, FileKind, Frame, NsErr, NsStat,
+                PIECE_BYTES, Request}
 
 /// A file's id, the tree's own number for it.
 public struct FileId {
@@ -30,6 +31,24 @@ public struct Buf {
 
 extension Buf {
     public static func empty() -> Buf { Buf(bytes: [0; PIECE_BYTES]) }
+
+    /// The head of the entry at `at` (`DIRENT_HEAD` bytes, laid out as
+    /// nsproto says), whose name of `len` bytes the tree writes after it.
+    public func put_entry(&var self, at: Int, kind: FileKind, len: Int, ino: UInt64,
+                          next: UInt64) {
+        self.bytes[at] = kind as UInt8
+        self.bytes[at + 1] = len as UInt8
+        var i = 0
+        while i < 8 {
+            let shift = (i * 8) as UInt64
+            self.bytes[at + DIRENT_INO_AT + i] = ((ino >> shift) & 0xFF) as UInt8
+            self.bytes[at + DIRENT_NEXT_AT + i] = ((next >> shift) & 0xFF) as UInt8
+            i = i + 1
+        }
+    }
+
+    /// The first byte of the name of the entry at `at`.
+    public static func name_at(at: Int) -> Int { at + DIRENT_HEAD }
 }
 
 /// What an `Open` or `Lookup` found.
@@ -61,8 +80,8 @@ extension Opening {
     }
 }
 
-/// A `Readdir` answer: the entries' bytes in the buffer, and the next
-/// cookie.
+/// A `Readdir` answer: the entries' bytes in the buffer (`DIRENT_HEAD` and a
+/// name each), and the cookie the listing goes on from after them.
 public struct DirChunk {
     len: Int,
     next: UInt64,
@@ -164,7 +183,13 @@ public trait NsTree {
     func fstat(&self, file: FileId) -> Result<NsStat, NsErr>
 
     /// The directory's entries from `cookie`, at most `len` bytes of them,
-    /// in the buffer.
+    /// in the buffer, each with the serial number `fstat` of its file answers
+    /// and the cookie after it. A cookie is a place that outlives changes: a
+    /// tree numbers its entries by what no removal moves (a slot, an index),
+    /// so that the listing from the cookie after an entry lists every entry
+    /// that stays, once, whatever was removed or made meanwhile. Any word is
+    /// a cookie, and one past the last entry lists nothing. An entry that does
+    /// not fit `len` waits for the next call (`EINVAL` when none fits).
     func readdir(&self, file: FileId, cookie: UInt64, len: Int,
                  into: &var Buf) -> Result<DirChunk, NsErr>
 

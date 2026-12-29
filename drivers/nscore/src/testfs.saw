@@ -10,7 +10,7 @@
 import nscore.mounts.{Point}
 import nscore.path.{Path}
 import nscore.tree.{Buf, DirChunk, FileId, Found, ImageId, NsTree, Opening}
-import nsproto.{FileKind, Frame, NsErr, NsOp, NsStat, NsStatfs, Reply, Request}
+import nsproto.{DIRENT_HEAD, FileKind, Frame, NsErr, NsOp, NsStat, NsStatfs, Reply, Request}
 
 public static MAX_NODES: Int = 6
 public static NODE_BYTES: Int = 36_864
@@ -308,31 +308,28 @@ extension TestFs: NsTree {
         var dir = Path.root()
         if file.id != 0 { dir = Path.of_point(self.nodes[file.id as Int - 1].path) }
         var at = 0
-        var seen: UInt64 = 0
+        // An entry's cookie is the slot after its own, which no removal moves.
         var i = 0
+        if cookie < (MAX_NODES as UInt64) { i = cookie as Int } else { i = MAX_NODES }
         while i < MAX_NODES {
             if self.nodes[i].used && self.is_child(i, &dir) {
                 let nlen = self.nodes[i].path.len - dir.len - 1
-                if seen >= cookie {
-                    if at + 2 + nlen > len {
-                        // A short room is never the directory's end.
-                        if at == 0 { return NsErr.EINVAL }
-                        return DirChunk(len: at, next: seen)
-                    }
-                    into.bytes[at] = self.nodes[i].kind as UInt8
-                    into.bytes[at + 1] = nlen as UInt8
-                    var j = 0
-                    while j < nlen {
-                        into.bytes[at + 2 + j] = self.nodes[i].path.bytes[dir.len + 1 + j]
-                        j = j + 1
-                    }
-                    at = at + 2 + nlen
+                if at + DIRENT_HEAD + nlen > len {
+                    // A short room is never the directory's end.
+                    if at == 0 { return NsErr.EINVAL }
+                    return DirChunk(len: at, next: i as UInt64)
                 }
-                seen = seen + 1
+                into.put_entry(at, self.nodes[i].kind, nlen, (i + 1) as UInt64, (i + 1) as UInt64)
+                var j = 0
+                while j < nlen {
+                    into.bytes[Buf.name_at(at) + j] = self.nodes[i].path.bytes[dir.len + 1 + j]
+                    j = j + 1
+                }
+                at = at + DIRENT_HEAD + nlen
             }
             i = i + 1
         }
-        return DirChunk(len: at, next: seen)
+        return DirChunk(len: at, next: MAX_NODES as UInt64)
     }
 
     func other(&var self, req: &Request, file: FileId,

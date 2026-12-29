@@ -14,7 +14,7 @@ import nscore.copy.{copy_bytes, zero_bytes}
 import nscore.path.{Path, Span}
 import nscore.space.{Space, SpaceError, Table}
 import nscore.tree.{Buf, DirChunk, FileId, Found, ImageId, NsTree, Opening}
-import nsproto.{FileKind, Frame, NAME_MAX, NsErr, NsOp, NsStat, NsStatfs, Reply,
+import nsproto.{DIRENT_HEAD, FileKind, Frame, NAME_MAX, NsErr, NsOp, NsStat, NsStatfs, Reply,
                 Request}
 import tmpfs.places.{Places}
 
@@ -514,10 +514,14 @@ extension TmpTree {
 
     // The stat record.
 
+    /// The serial number a `Stat` and a listing give the file `id`: the root
+    /// is 1.
+    func serial_of(&self, id: Int) -> UInt64 { (id + 1) as UInt64 }
+
     func stat_of(&self, id: Int) -> NsStat {
         if id == 0 {
             return NsStat(dev: 0, rdev: 0, kind: FileKind.Directory, mode: S_IFDIR | self.root_mode,
-                          nlink: 2 + self.subdirs(0), ino: 1, size: 0, blocks: 0, atime_sec: 0,
+                          nlink: 2 + self.subdirs(0), ino: self.serial_of(0), size: 0, blocks: 0, atime_sec: 0,
                           atime_nsec: 0, mtime_sec: self.root_mtime_sec,
                           mtime_nsec: self.root_mtime_nsec, ctime_sec: self.root_ctime_sec,
                           ctime_nsec: self.root_ctime_nsec)
@@ -538,7 +542,7 @@ extension TmpTree {
         }
         NsStat(dev: 0, rdev: 0,
                kind: self.inodes[i].kind, mode: kind_bits | self.inodes[i].mode, nlink: links,
-               ino: (id + 1) as UInt64, size: self.inodes[i].size as UInt64, blocks: blocks,
+               ino: self.serial_of(id), size: self.inodes[i].size as UInt64, blocks: blocks,
                atime_sec: self.inodes[i].atime_sec, atime_nsec: self.inodes[i].atime_nsec,
                mtime_sec: self.inodes[i].mtime_sec, mtime_nsec: self.inodes[i].mtime_nsec,
                ctime_sec: self.inodes[i].ctime_sec, ctime_nsec: self.inodes[i].ctime_nsec)
@@ -1004,18 +1008,20 @@ extension TmpTree: NsTree {
         while e < last {
             if self.names.has(e) && self.dirents[e].dir == dir {
                 let nlen = self.dirents[e].name_len
-                if at + 2 + nlen > len {
+                if at + DIRENT_HEAD + nlen > len {
                     // The entry waits for the next call, which must have room
                     // for it.
                     if at == 0 { return NsErr.EINVAL }
                     return DirChunk(len: at, next: e as UInt64)
                 }
-                into.bytes[at] = self.inodes[self.dirents[e].ino - 1].kind as UInt8
-                into.bytes[at + 1] = nlen as UInt8
+                let ino = self.dirents[e].ino
+                into.put_entry(at, self.inodes[ino - 1].kind, nlen, self.serial_of(ino),
+                               (e + 1) as UInt64)
                 borrow let d = self.dirents[e] {
-                    copy_bytes(&var into.bytes[at + 2..at + 2 + nlen], &d.name[0..nlen])
+                    copy_bytes(&var into.bytes[Buf.name_at(at)..Buf.name_at(at) + nlen],
+                               &d.name[0..nlen])
                 }
-                at = at + 2 + nlen
+                at = at + DIRENT_HEAD + nlen
             }
             e = e + 1
         }

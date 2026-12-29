@@ -19,7 +19,7 @@
 
 import nscore.path.{Path}
 import nscore.tree.{Buf, DirChunk, FileId, Found, NsTree, Opening}
-import nsproto.{FileKind, Frame, NsErr, NsStat, NsStatfs, Reply, Request, device_id}
+import nsproto.{DIRENT_HEAD, FileKind, Frame, NsErr, NsStat, NsStatfs, Reply, Request, device_id}
 import seeddraw.{draw_seeded}
 import sos.{Timer, Waiter}
 import sosmain
@@ -272,31 +272,28 @@ extension DevTree: NsTree {
         let dir = file.id as Int
         if dir != 0 && dir != N_TERM { return NsErr.ENOTDIR }
         var at = 0
-        var seen: UInt64 = 0
+        // The nodes are fixed, so an entry's cookie is its node's number.
         if dir == 0 {
             var id = 1
+            if cookie > (NODES as UInt64) { id = NODES + 1 } else if cookie > 1 { id = cookie as Int }
             while id <= NODES {
                 let name = node_name(id)
-                if seen >= cookie {
-                    if at + 2 + name.len() > len {
-                        // A short room is never the directory's end.
-                        if at == 0 { return NsErr.EINVAL }
-                        return DirChunk(len: at, next: seen)
-                    }
-                    into.bytes[at] = node_kind(id) as UInt8
-                    into.bytes[at + 1] = name.len() as UInt8
-                    var j = 0
-                    while j < name.len() {
-                        into.bytes[at + 2 + j] = name.byte_at(j)
-                        j = j + 1
-                    }
-                    at = at + 2 + name.len()
+                if at + DIRENT_HEAD + name.len() > len {
+                    // A short room is never the directory's end.
+                    if at == 0 { return NsErr.EINVAL }
+                    return DirChunk(len: at, next: id as UInt64)
                 }
-                seen = seen + 1
+                into.put_entry(at, node_kind(id), name.len(), stat_of(id).ino, (id + 1) as UInt64)
+                var j = 0
+                while j < name.len() {
+                    into.bytes[Buf.name_at(at) + j] = name.byte_at(j)
+                    j = j + 1
+                }
+                at = at + DIRENT_HEAD + name.len()
                 id = id + 1
             }
         }
-        return DirChunk(len: at, next: seen)
+        return DirChunk(len: at, next: (NODES + 1) as UInt64)
     }
 
     func other(&var self, req: &Request, file: FileId,

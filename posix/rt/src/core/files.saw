@@ -21,14 +21,15 @@
 //! A server answers `Readdir` in its own packed form (the kind, the name's
 //! length and the name) and the core hands the entries on as `DirEntry`s. A
 //! name is bytes, any but `/` and NUL, and nothing here takes it for text. The
-//! core keeps each directory's cookie, so `seek` to 0 rewinds one. A request
-//! asks for an eighth of what the caller has room for, the most a packed entry
-//! grows by in a `linux_dirent64`-sized record, and never more than 8 KiB of
-//! the caller's room, so a batch always fits and a long directory is several
-//! answers, which POSIX allows.
+//! core keeps each directory's cookie, which a `seek` sets to a place the
+//! listing gave (each entry carries the cookie after it, as `off`) or to 0,
+//! the start. Each entry also carries the serial number a `stat` answers. A
+//! request asks for what the caller has room for, at most one wire buffer
+//! (`DIR_WIRE_BYTES`), and a long directory is several answers, which POSIX
+//! allows.
 
-import nsproto.{AREA_BYTES, AREAS, DirRead, FileKind, Frame, NAME_MAX, NsErr, NsStat, PIECE_BYTES, Reply,
-                Request}
+import nsproto.{AREA_BYTES, AREAS, DIRENT_HEAD, DIRENT_INO_AT, DIRENT_NEXT_AT, DirRead,
+                FileKind, Frame, NAME_MAX, NsErr, NsStat, PIECE_BYTES, Reply, Request}
 import procproto.{FdKind}
 import sosposix.cabi.views.{CBytes, CBytesMut, Fd, IoVecs, Path}
 import sosposix.core.errno.{Errno}
@@ -38,7 +39,7 @@ import sosposix.core.ns.{Dir, NO_PATH, at_asked, built_at, exchange, is_parent, 
                          path_op, plain_in, resolve, same_directory}
 import sosposix.core.ops.{finish}
 import sosposix.core.state.{FdEntry, STATE}
-import sosposix.core.work.{DIR_WIRE_AT, work_at}
+import sosposix.core.work.{DIR_WIRE_AT, DIR_WIRE_BYTES, work_at}
 import sosposix.core.table.{Access, Mode, OpenFlags, W_ACCMODE, W_APPEND, W_NONBLOCK, drop_conn,
                            fresh_conn, free_conn, keep_dir_path, lowest_free, open_entry,
                            wire_flags}
@@ -84,10 +85,10 @@ public static PERM_BITS: UInt32 = 0o7777
 /// One name of a directory, with the position it was answered at.
 public struct DirEntry {
     kind: FileKind,
-    /// Numbers an entry among the directory's, from 1: the servers name no
-    /// inode here.
+    /// The serial number the server gave the entry.
     ino: UInt64,
-    /// The position of the entry after this one.
+    /// The cookie of the listing after this entry, which a seek to it goes
+    /// on from.
     off: UInt64,
     /// The name's bytes, which need not be UTF-8: no `String` holds every name.
     name: Vector<UInt8>,
@@ -459,8 +460,10 @@ func write_at_loop(conn: Int, buf: CBytes, offset: Int, transfer: Bool) -> Resul
     return done
 }
 
-/// Move `fd`'s offset, and answer the new one. A directory can only be
-/// rewound, with `Set` to 0.
+/// Move `fd`'s offset, and answer the new one. A directory's offset is a
+/// cookie its server gave (`DirEntry.off`, 0 the start): `Set` goes to one,
+/// which the server takes as any word, and `Cur` of 0 answers where the
+/// listing is. Any other move of a directory is `EINVAL`.
 public func seek(fd: Fd, offset: Int, whence: Whence) -> Result<Int, Errno> {
     finish(seek_checked(fd, offset, whence))
 }
@@ -468,12 +471,14 @@ public func seek(fd: Fd, offset: Int, whence: Whence) -> Result<Int, Errno> {
 func seek_checked(fd: Fd, offset: Int, whence: Whence) unsafe -> Result<Int, Errno> {
     let entry = try open_entry(fd)
     if entry.kind == (FdKind.Directory as UInt8) {
-        if whence != Whence.Set || offset != 0 {
+        if whence == Whence.Cur && offset == 0 {
+            return Int.from(truncating: STATE.dir_cookie[entry.conn])
+        }
+        if whence != Whence.Set || offset < 0 {
             return Errno.EINVAL
         }
-        STATE.dir_cookie[entry.conn] = 0
-        STATE.dir_pos[entry.conn] = 0
-        return 0
+        STATE.dir_cookie[entry.conn] = UInt64.from(truncating: offset)
+        return offset
     }
     var origin: UInt32 = 0
     match whence {
@@ -620,13 +625,6 @@ public func record_bytes(header: Int, name_len: Int) -> Int {
     (header + name_len + 1 + 7) & ~7
 }
 
-/// The most bytes one packed entry takes: its kind, its length and a name of
-/// `NAME_MAX` bytes.
-static ENTRY_MAX: Int = 2 + NAME_MAX
-
-/// How many times a directory read asks again for the entries that fit.
-static REASKS_MAX: Int = 4
-
 /// One `Readdir` of `want` bytes from `cookie`, its answer left in the wire
 /// buffer.
 func dir_request(conn: Int, cookie: UInt64, want: Int) -> Result<DirRead, Errno> {
@@ -643,49 +641,45 @@ func dir_request(conn: Int, cookie: UInt64, want: Int) -> Result<DirRead, Errno>
     return answer
 }
 
-/// The entries the `len` bytes of the wire buffer hold, numbered from
-/// `pos` + 1. Each has a copy of its name, since a signal handler that runs
-/// before the caller has read them may read a directory into the same buffer.
-func dir_entries(len: Int, pos: UInt64) unsafe -> Result<Vector<DirEntry>, Errno> {
+/// The eight bytes at `at`, little-endian.
+func word_at(wire: UnsafePointer<UInt8>, at: Int) unsafe -> UInt64 {
+    var v: UInt64 = 0
+    var i = 7
+    while i >= 0 {
+        v = (v << 8) | (wire[at + i] as UInt64)
+        i = i - 1
+    }
+    v
+}
+
+/// The entries the `len` bytes of the wire buffer hold. Each has a copy of its
+/// name, since a signal handler that runs before the caller has read them may
+/// read a directory into the same buffer.
+func dir_entries(len: Int) unsafe -> Result<Vector<DirEntry>, Errno> {
     let wire = work_at(DIR_WIRE_AT) as UnsafePointer<UInt8>
     var out = Vector<DirEntry>()
     var at = 0
-    var n = pos
     while at < len {
-        if len - at < 3 {
+        if len - at < DIRENT_HEAD + 1 {
             return Errno.EIO
         }
         let kind = FileKind.from(raw: wire[at])
         let size = wire[at + 1] as Int
-        if kind == None || size == 0 || at + 2 + size > len {
+        if kind == None || size == 0 || at + DIRENT_HEAD + size > len {
             return Errno.EIO
         }
         var name = Vector<UInt8>()
-        try name.append(&wire[(at + 2)..(at + 2 + size)]) catch {
+        try name.append(&wire[(at + DIRENT_HEAD)..(at + DIRENT_HEAD + size)]) catch {
             return Errno.ENOMEM
         }
-        n = n + 1
-        try out.push(DirEntry(kind: kind!, ino: n, off: n, name: move name)) catch {
+        let ino = word_at(wire, at + DIRENT_INO_AT)
+        let off = word_at(wire, at + DIRENT_NEXT_AT)
+        try out.push(DirEntry(kind: kind!, ino: ino, off: off, name: move name)) catch {
             return Errno.ENOMEM
         }
-        at = at + 2 + size
+        at = at + DIRENT_HEAD + size
     }
     return move out
-}
-
-/// A `Readdir` of `want` bytes from `cookie`. A server refuses it when the next
-/// entry is longer than that, and it is then asked for the longest entry there
-/// is. Past that length the refusal is for another reason, and is the answer.
-func ask_dir(conn: Int, cookie: UInt64, want: Int) -> Result<DirRead, Errno> {
-    match dir_request(conn, cookie, want) {
-        case Ok(a) -> { return a },
-        case Err(e) -> {
-            if e != Errno.EINVAL || want >= ENTRY_MAX {
-                return e
-            }
-        },
-    }
-    return dir_request(conn, cookie, ENTRY_MAX)
 }
 
 func read_dir_checked(fd: Fd, room: Int, header: Int) unsafe -> Result<Vector<DirEntry>, Errno> {
@@ -697,52 +691,39 @@ func read_dir_checked(fd: Fd, room: Int, header: Int) unsafe -> Result<Vector<Di
     if limit > DIR_ANSWER_MAX {
         limit = DIR_ANSWER_MAX
     }
-    // An eighth of the room holds entries whose records all fit it, since a
-    // record is at most eight times its packed entry.
-    let want = limit / 8
-    if want < 3 {
+    // A record of a header of `DIRENT_HEAD` bytes or more is no shorter than
+    // the packed entry it is made from, so the room is asked for as it is,
+    // as far as the wire buffer goes; what a shorter header leaves over is
+    // dropped below.
+    var want = limit
+    if want > DIR_WIRE_BYTES {
+        want = DIR_WIRE_BYTES
+    }
+    if want < DIRENT_HEAD + 1 {
         return Errno.EINVAL
     }
     let cookie = STATE.dir_cookie[entry.conn]
-    let pos = STATE.dir_pos[entry.conn]
-    var answer = try ask_dir(entry.conn, cookie, want)
-    var out = try dir_entries(answer.count as Int, pos)
-    // What does not fit the room waits for the next call: the entries that do
-    // are asked for again, alone, so the answer's cookie follows them. The
-    // directory may have changed since, and what the second request answers
-    // is taken when its records all fit, and fitted again when they do not;
-    // a directory that changes under every request is `EIO` at the fifth.
-    var asked = 0
-    while {
-        let fit = fitting(&out, header, limit)
-        if fit.kept == out.len() {
-            break
-        }
-        if fit.kept == 0 {
-            return Errno.EINVAL
-        }
-        if asked == REASKS_MAX {
-            return Errno.EIO
-        }
-        asked = asked + 1
-        answer = try ask_dir(entry.conn, cookie, fit.packed)
-        out = try dir_entries(answer.count as Int, pos)
+    let answer = try dir_request(entry.conn, cookie, want)
+    var out = try dir_entries(answer.count as Int)
+    // What does not fit the room waits for the next call, which goes on from
+    // the cookie after the last entry kept.
+    var next = answer.next
+    let kept = fitting(&out, header, limit)
+    if kept == 0 && out.len() > 0 {
+        return Errno.EINVAL
     }
-    STATE.dir_cookie[entry.conn] = answer.next
-    STATE.dir_pos[entry.conn] = pos + (out.len() as UInt64)
+    if kept < out.len() {
+        next = out[kept - 1].off
+        out.truncate(kept)
+    }
+    STATE.dir_cookie[entry.conn] = next
     return move out
 }
 
 /// How many entries of `out` the room holds, as records of `header` bytes
-/// and a name, and the packed bytes of those.
-struct Fit {
-    kept: Int,
-    packed: Int,
-}
-
-func fitting(out: &Vector<DirEntry>, header: Int, limit: Int) -> Fit {
+/// and a name.
+func fitting(out: &Vector<DirEntry>, header: Int, limit: Int) -> Int {
     var used = 0
-    var packed = 0
     var kept = 0
     while kept < out.len() {
         let record = record_bytes(header, out[kept].name.len())
@@ -750,8 +731,7 @@ func fitting(out: &Vector<DirEntry>, header: Int, limit: Int) -> Fit {
             break
         }
         used = used + record
-        packed = packed + 2 + out[kept].name.len()
         kept = kept + 1
     }
-    Fit(kept: kept, packed: packed)
+    kept
 }
