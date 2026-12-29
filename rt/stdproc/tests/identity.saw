@@ -1,0 +1,168 @@
+// Who the process is and who it signals, over `procd`'s core: its parent,
+// group and session as `procd` has them now, a group of its own, a signal or
+// the question whether somebody is there, and the signals it ignores.
+
+import procproto.{Errno, FLAG_SETPGROUP, ProcOp, ProcRequest}
+import sosstdproc.fake.{RigLine}
+import sosstdproc.harness.{check}
+import sosstdproc.error.{ProcError}
+import sosstdproc.line.{Carry, ProcLine}
+import sosstdproc.marker.{Marks}
+import sosstdproc.procs.{Guard, Procs}
+import sosstdproc.{text, ChildFd, SpawnSpec}
+
+static GET_PGID: Int = ProcOp.GetPgid as Int
+static SET_PGID: Int = ProcOp.SetPgid as Int
+
+func procs() -> Procs {
+    Procs.new(0, Guard(at: 0, stack: 0, len: 0))
+}
+
+func bit(signal: Int) -> UInt64 {
+    (1 as UInt64) << ((signal - 1) as UInt64)
+}
+
+func spec(flags: UInt32, pgroup: Int, ignored: UInt64) -> SpawnSpec {
+    var args = Vector<Vector<UInt8>>()
+    try! args.push(text("prog"))
+    SpawnSpec(image: 1, args: move args, env: Vector<Vector<UInt8>>(), cwd: text("/"),
+              fds: Vector<ChildFd>(), flags: flags, pgroup: pgroup, umask: 18, ignored: ignored)
+}
+
+func refused(r: &Result<Void, ProcError>, errno: Errno) -> Bool {
+    match r {
+        case Ok(_) -> false,
+        case Err(e) -> e == ProcError.Refused(errno),
+    }
+}
+
+func main() unsafe {
+    the_place_is_asked_each_time()
+    a_group_of_its_own()
+    a_session_leader_leads_its_group()
+    somebody_and_nobody()
+    a_signal_to_a_group_of_three()
+    a_number_that_is_no_signal_asks_nothing()
+    what_is_ignored()
+    what_a_child_is_made_ignoring()
+}
+
+/// The parent is the one `procd` has now: a parent that ends gives its child to
+/// pid 1; the group and session are the process's own.
+func the_place_is_asked_each_time() unsafe {
+    let line = RigLine.below(2)
+    let p = procs()
+    let me = line.owner()
+    let there = try! p.place(&line)
+    check(there.parent == me - 1 && there.group == 1 && there.session == 1, "a grandchild of pid 1")
+    line.exit(me - 1, 0)
+    let after = try! p.place(&line)
+    check(after.parent == 1, "its parent is pid 1's once the parent has ended")
+    let first = RigLine.new()
+    let one = try! p.place(&first)
+    check(one.parent == 0 && one.group == 1 && one.session == 1, "pid 1 has no parent")
+}
+
+/// Leading a group is a `SetPgid` of the caller, and nothing when it leads one.
+func a_group_of_its_own() unsafe {
+    let line = RigLine.below(1)
+    let p = procs()
+    let me = line.owner()
+    try! p.lead_group(&line, me)
+    let led = try! p.place(&line)
+    check(led.group == me, "it leads a group of its own")
+    let before = line.trail().len()
+    try! p.lead_group(&line, me)
+    let t = line.trail()
+    check(t.len() == before + 1 && t[t.len() - 1] == GET_PGID, "and once it does, no request but the look")
+    check(t.contains(&SET_PGID), "the first asked for the group")
+}
+
+/// A session's leader leads its group, which `SetPgid` would refuse it.
+func a_session_leader_leads_its_group() unsafe {
+    let line = RigLine.below(1)
+    let p = procs()
+    let me = line.owner()
+    let made = try! line.call(&ProcRequest.SetSid, &Vector<UInt8>()[..], &Carry.Nothing)
+    check(made.id == me, "a session of its own")
+    let before = line.trail().len()
+    try! p.lead_group(&line, me)
+    let t = line.trail()
+    check(t.len() == before + 1 && t[t.len() - 1] == GET_PGID, "a leader of one asks nothing more")
+}
+
+/// A zombie is somebody, a stranger and nobody are not the same, and a signal
+/// of 0 sends nothing.
+func somebody_and_nobody() unsafe {
+    let line = RigLine.new()
+    let p = procs()
+    let child = try! p.spawn(&line, &spec(0, 0, 0))
+    try! p.signal(&line, child, false, 0)
+    check(line.posted(child, 10) == 0, "0 sends nothing")
+    line.exit(child, 0)
+    try! p.signal(&line, child, false, 0)
+    try! p.signal(&line, child, false, 10)
+    check(refused(&p.signal(&line, 99, false, 0), Errno.ESRCH), "a process that is not there")
+    check(refused(&p.signal(&line, 99, true, 0), Errno.ESRCH), "a group that is not there")
+    let reaped = try! p.reap(&line, child)
+    check(refused(&p.signal(&line, child, false, 0), Errno.ESRCH), "and the child once it is reaped")
+    let me = RigLine.below(1)
+    let own = me.owner()
+    try! p.signal(&me, own, false, 10)
+    check(me.posted(own, 10) == 1, "a signal to oneself is posted")
+}
+
+/// A signal to a group reaches each member, and the leader's number is the
+/// group's.
+func a_signal_to_a_group_of_three() unsafe {
+    let line = RigLine.new()
+    let p = procs()
+    let a = try! p.spawn(&line, &spec(FLAG_SETPGROUP, 0, 0))
+    let b = try! p.spawn(&line, &spec(FLAG_SETPGROUP, a, 0))
+    let c = try! p.spawn(&line, &spec(FLAG_SETPGROUP, a, 0))
+    let other = try! p.spawn(&line, &spec(0, 0, 0))
+    try! p.signal(&line, a, true, 10)
+    check(line.posted(a, 10) == 1 && line.posted(b, 10) == 1 && line.posted(c, 10) == 1, "all three heard it")
+    check(line.posted(other, 10) == 0, "and a stranger did not")
+    try! p.signal(&line, a, true, 0)
+    check(line.posted(a, 10) == 1, "the question sends nothing")
+}
+
+/// A target below 1 is `kill`'s own groups and everybody, which nobody asks
+/// for by number; a signal past the last is refused before a request is made.
+func a_number_that_is_no_signal_asks_nothing() unsafe {
+    let line = RigLine.below(1)
+    let p = procs()
+    let before = line.calls()
+    check(refused(&p.signal(&line, 0, false, 10), Errno.EINVAL), "a target of 0")
+    check(refused(&p.signal(&line, -1, false, 10), Errno.EINVAL), "a target of -1")
+    check(refused(&p.signal(&line, 1, false, -1), Errno.EINVAL), "a signal below 0")
+    check(refused(&p.signal(&line, 1, true, 65), Errno.EINVAL), "a signal past 64")
+    check(line.calls() == before, "none of them was asked of procd")
+}
+
+/// What the parent left ignored is ignored, unless a watch has taken it, and is
+/// ignored again when the watch ends.
+func what_is_ignored() unsafe {
+    let marks = Marks.new()
+    let line = RigLine.new()
+    let p = Procs.new(bit(1) | bit(3), Guard(at: 0, stack: 0, len: 0))
+    check(p.is_ignored(1) && p.is_ignored(3), "the two the parent left")
+    check(not p.is_ignored(2) && not p.is_ignored(15), "and no other")
+    try! p.watch(&line, 3)
+    check(not p.is_ignored(3), "a watched signal is not ignored")
+    check(p.is_ignored(1), "nor is another one's")
+    p.unwatch(&line, &marks, 3)
+    check(p.is_ignored(3), "ended, the parent's choice stands")
+    check(not p.is_ignored(0) && not p.is_ignored(65) && not p.is_ignored(-5), "no number that is no signal")
+}
+
+/// A child is made ignoring the signals the spec names and no other.
+func what_a_child_is_made_ignoring() unsafe {
+    let line = RigLine.new()
+    let p = Procs.new(bit(2), Guard(at: 0, stack: 0, len: 0))
+    let named = try! p.spawn(&line, &spec(0, 0, bit(1) | bit(15)))
+    check(line.ignored_of(named) == (bit(1) | bit(15)), "the signals named")
+    let none = try! p.spawn(&line, &spec(0, 0, 0))
+    check(line.ignored_of(none) == 0, "and none the process ignores itself")
+}

@@ -9,6 +9,7 @@
 // (the environment's whole list) is called through std.
 
 import std.account.{Account}
+import std.data.{Data}
 import std.env.{Env}
 import std.process.{Command}
 import std.signal.{Signal, SignalWatch, SystemSignal}
@@ -19,6 +20,9 @@ extern "C" {
     func __saw_rt_proc_lead_group() -> Int
     func __saw_rt_proc_send(target: Int, group: Int, number: Int) -> Int
     func __saw_rt_proc_group_memory(group: Int) -> Int
+    func __saw_rt_proc_start(request: UnsafePointer<Int>) -> Int
+    blocking func __saw_rt_account_name(kind: Int, id: Int, status_out: UnsafePointer<Int>) -> UnsafePointer<Int8>
+    blocking func __saw_rt_account_id(kind: Int, name: UnsafePointer<Int8>) -> Int
     func __saw_rt_signal_ignored(signo: Int) -> Int
     func __saw_rt_terminal_size(fd: Int, out: UnsafePointer<Int>) -> Int
     func __saw_rt_terminal_name(fd: Int, status_out: UnsafePointer<Int>) -> UnsafePointer<Int8>?
@@ -28,14 +32,20 @@ extern "C" {
     func __saw_rt_system_name(which: Int, status_out: UnsafePointer<Int>) -> UnsafePointer<Int8>?
 }
 
+/// A path as a C string.
+func c_path(text: String) -> Data {
+    var data = try! text.to_data()
+    try! data.push(0)
+    data
+}
+
 /// What each seam answers, in its own form.
 func unsupported() unsafe {
     var out = [0; 8]
     let words = (&var out[0]) as UnsafePointer<Int>
     print("directory: change_fd {}", __saw_rt_fs_change_fd(3))
-    print("process: identity {}, below 0 {}, lead_group {}, send {}, group_memory {}, ignored {}",
-          __saw_rt_proc_identity(words, 8), __saw_rt_proc_identity(words, -1), __saw_rt_proc_lead_group(),
-          __saw_rt_proc_send(1, 0, 0), __saw_rt_proc_group_memory(1), __saw_rt_signal_ignored(1))
+    print("process: group_memory {}, ignored {}", __saw_rt_proc_group_memory(1), __saw_rt_signal_ignored(1))
+    processes(words)
     var named = 0
     let tty = __saw_rt_terminal_name(0, (&var named) as UnsafePointer<Int>)
     print("terminal: size {}, name none {} status {}, group {}, set_group {}",
@@ -43,19 +53,102 @@ func unsupported() unsafe {
           __saw_rt_terminal_set_group(0, 1))
     print("terminal: raw 1 {}, raw 2 {}, back 0 {}, mode 3 {}", __saw_rt_terminal_set_raw(0, 1),
           __saw_rt_terminal_set_raw(0, 2), __saw_rt_terminal_set_raw(0, 0), __saw_rt_terminal_set_raw(0, 3))
-    var said = 0
-    let sys = __saw_rt_system_name(0, (&var said) as UnsafePointer<Int>)
-    var past = 0
-    let beyond = __saw_rt_system_name(5, (&var past) as UnsafePointer<Int>)
-    print("system: name none {} status {}, which 5 none {} status {}", sys == None, said, beyond == None, past)
+    system()
     match Account.user_name(0) {
-        case Ok(_) -> print("account: name ok"),
-        case Err(e) -> print("account: name {}", e),
+        case Ok(found) -> print("account: user 0 has a name {}", found != None),
+        case Err(e) -> print("account: user 0 {}", e),
+    }
+    match Account.group_name(0) {
+        case Ok(found) -> print("account: group 0 has a name {}", found != None),
+        case Err(e) -> print("account: group 0 {}", e),
     }
     match Account.user_id("root") {
-        case Ok(_) -> print("account: id ok"),
-        case Err(e) -> print("account: id {}", e),
+        case Ok(found) -> print("account: root has a number {}", found != None),
+        case Err(e) -> print("account: root {}", e),
     }
+    match Account.group_id("wheel") {
+        case Ok(found) -> print("account: wheel has a number {}", found != None),
+        case Err(e) -> print("account: wheel {}", e),
+    }
+    print("account: kind 2 {}, id past 32 bits {}, below 0 {}, kind 2 by name {}, no name {}",
+          account_name(2, 0), account_name(0, 4294967296), account_name(0, -1),
+          __saw_rt_account_id(2, c_path("x").byte_ptr()), __saw_rt_account_id(0, 0 as UnsafePointer<Int8>))
+}
+
+/// The status of a seam that answers a name, or the text.
+func account_name(kind: Int, id: Int) unsafe -> Int {
+    var status = 0
+    let text = __saw_rt_account_name(kind, id, (&var status) as UnsafePointer<Int>)
+    if (text as Int) != 0 {
+        return 0
+    }
+    status
+}
+
+/// The system's words, as the seam says them, and a word that is none.
+func system() unsafe {
+    var line = StringBuilder()
+    var which = 0
+    while which < 5 {
+        var status = 0
+        let found = __saw_rt_system_name(which, (&var status) as UnsafePointer<Int>)
+        if found == None {
+            try! line.append(" none, status {status}")
+        } else {
+            try! line.append(" {which} told")
+        }
+        which = which + 1
+    }
+    var past = 0
+    let beyond = __saw_rt_system_name(5, (&var past) as UnsafePointer<Int>)
+    print("system:{}; word 5 none {} status {}", line.build(), beyond == None, past)
+    match Env.system() {
+        case Ok(d) -> print("system: {} {} {} {} {}", d.name, d.release, d.version, d.machine, d.host),
+        case Err(e) -> print("system: {}", e),
+    }
+}
+
+/// A launch asked to start `program` with the signals `set` ignored, which does
+/// not exist: its answer says whether the set was taken.
+func start_ignoring(set: Int) unsafe -> Int {
+    let program = c_path("/no/such/program")
+    let name = program.byte_ptr() as Int
+    var argv: [Int; 2] = [name, 0]
+    let vector = (&var argv[0]) as UnsafePointer<Int>
+    var request: [Int; 12] = [name, vector as Int, 0, 0, -1, -1, -1, 0, 0, 16, 0, set]
+    let words = (&var request[0]) as UnsafePointer<Int>
+    __saw_rt_proc_start(words)
+}
+
+/// Who the process is, whom it signals and what it ignores, by the seams' C names.
+func processes(words: UnsafePointer<Int>) unsafe {
+    var i = 0
+    while i < 8 {
+        words[i] = 77
+        i = i + 1
+    }
+    let all = __saw_rt_proc_identity(words, 8)
+    let own = words[0]
+    print("process: identity {} words, pid {} parent {} group {} session {}, users {} {} {} {}", all,
+          words[0] > 0, words[1] > 0, words[2] > 0, words[3] > 0, words[4], words[5], words[6], words[7])
+    let few = __saw_rt_proc_identity(words, 2)
+    print("process: identity of 2 {}, 12 {}, 1 {}, 0 {}, below 0 {}", few, __saw_rt_proc_identity(words, 12),
+          __saw_rt_proc_identity(words, 1), __saw_rt_proc_identity(words, 0), __saw_rt_proc_identity(words, -1))
+    words[0] = 77
+    let _ = __saw_rt_proc_identity(words, -1)
+    print("process: a count below 0 writes nothing {}", words[0] == 77)
+    print("process: lead_group {}, again {}", __saw_rt_proc_lead_group(), __saw_rt_proc_lead_group())
+    print("process: send to itself {}, asked {}, to its group {}, to nobody {}, to a group of nobody {}",
+          __saw_rt_proc_send(own, 0, 0), __saw_rt_proc_send(own, 0, 0), __saw_rt_proc_send(own, 1, 0),
+          __saw_rt_proc_send(99999, 0, 0), __saw_rt_proc_send(99999, 1, 0))
+    print("process: send to 0 {}, group 2 {}, number -1 {}, number 65 {}, target past 31 bits {}",
+          __saw_rt_proc_send(0, 0, 0), __saw_rt_proc_send(1, 2, 0), __saw_rt_proc_send(1, 0, -1),
+          __saw_rt_proc_send(1, 0, 65), __saw_rt_proc_send(2147483648, 0, 0))
+    print("process: ignored: 0 {}, 1 {}, 9 {}, 64 {}, 65 {}, past 32 bits {}", __saw_rt_signal_ignored(0),
+          __saw_rt_signal_ignored(1), __saw_rt_signal_ignored(9), __saw_rt_signal_ignored(64),
+          __saw_rt_signal_ignored(65), __saw_rt_signal_ignored(4294967297))
+    print("process: start ignoring HUP {}, bit 0 {}, KILL {}, STOP {}, below 0 {}", start_ignoring(2),
+          start_ignoring(1), start_ignoring(1 << 9), start_ignoring(1 << 19), start_ignoring(-2))
 }
 
 /// The environment's whole list: a name set twice here is found once, and the

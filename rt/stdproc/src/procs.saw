@@ -57,6 +57,13 @@ public struct Guard {
     len: UInt64,
 }
 
+/// Where a process stands in the tree: its parent, its group and its session.
+public struct Place {
+    parent: Int,
+    group: Int,
+    session: Int,
+}
+
 public struct Procs: NoCopy {
     /// The connection's lock: nothing is kept behind it.
     private line: Cell<Int>,
@@ -184,10 +191,14 @@ extension Procs {
         return
     }
 
-    /// Signal child `pid`, or the group it leads.
+    /// Signal the process `pid`, or the group `pid`, which a child leads or
+    /// not; `number` 0 only asks whether anybody is there. A process that has
+    /// ended and is not waited for is somebody, and a signal sent to it does
+    /// nothing; `ESRCH` is nobody. A signal to the caller itself or to a group
+    /// it is in is `procd`'s to post before it answers, as for every other.
     public func signal<L: ProcLine>(&self, line: &L, pid: Int, group: Bool,
                                     number: Int) unsafe -> Result<Void, ProcError> {
-        if pid < 1 {
+        if pid < 1 || number < 0 || number > SIGNAL_MAX {
             return ProcError.Refused(Errno.EINVAL)
         }
         borrow var held = self.line.lock() {
@@ -241,7 +252,46 @@ extension Procs {
         }
     }
 
+    // -- who this process is, and who it signals ------------------------------
+
+    /// The parent, group and session of the caller, as `procd` has them now:
+    /// the parent's end gives a process to pid 1, and a parent may place it in
+    /// a group. One look at each, under one hold of the lock.
+    public func place<L: ProcLine>(&self, line: &L) unsafe -> Result<Place, ProcError> {
+        borrow var held = self.line.lock() {
+            let parent = try plain(&line, &ProcRequest.GetPpid(0))
+            let group = try plain(&line, &ProcRequest.GetPgid(0))
+            let session = try plain(&line, &ProcRequest.GetSid(0))
+            return Place(parent: parent.id, group: group.id, session: session.id)
+        }
+    }
+
+    /// Make the caller the leader of a group of its own: nothing to do when
+    /// it leads one already, as a session's leader does, whom `SetPgid` would
+    /// refuse. `own` is the caller's pid.
+    public func lead_group<L: ProcLine>(&self, line: &L, own: Int) unsafe -> Result<Void, ProcError> {
+        borrow var held = self.line.lock() {
+            let at = try plain(&line, &ProcRequest.GetPgid(0))
+            if at.id == own {
+                return
+            }
+            let _ = try plain(&line, &ProcRequest.SetPgid(0, 0))
+            return
+        }
+    }
+
     // -- the signals ---------------------------------------------------------
+
+    /// Whether the process ignores `signal`: its parent left it so and no
+    /// watch has taken it. A watch that ends puts the disposition back, which
+    /// is the parent's.
+    public func is_ignored(&self, signal: Int) unsafe -> Bool {
+        if signal < 1 || signal > SIGNAL_MAX {
+            return false
+        }
+        let bit = (1 as UInt64) << ((signal - 1) as UInt64)
+        (self.ignored & bit) != 0 && (self.signals.watched() & bit) == 0
+    }
 
     /// The set `procd` ends the process by now: the signals whose default ends a
     /// process, less those the parent ignored and those a watch has taken out.
@@ -304,8 +354,9 @@ func send_spawn<L: ProcLine, B: Between>(line: &L, spec: &SpawnSpec, plan: &Plan
     let length = plan.block.len()
     let first = piece_len(length, 0)
     // A child starts with every signal at its default and none blocked, whatever
-    // this process ignores or catches: a child of `nohup` is ended by `SIGHUP`.
-    let begin = ProcRequest.SpawnBegin(spec.flags, spec.pgroup, 0, 0, spec.umask, 0, 0, length,
+    // this process ignores or catches, but those the spec names: a child of
+    // `nohup` is ended by `SIGHUP`.
+    let begin = ProcRequest.SpawnBegin(spec.flags, spec.pgroup, 0, spec.ignored, spec.umask, 0, 0, length,
                                        plan.arg_bytes, plan.fd_count)
     let begun = ask(&line, &begin, &plan.block[0..first], &Carry.Image(spec.image))
     let _ = try begun catch { return SpawnError.Failed(error) }

@@ -429,8 +429,8 @@ child is given the descriptors it is told of and no other, each a lease of its
 description taken before the lock and kept until the answer, so that no number is
 read after its descriptor has been closed and another opened under it. A child
 starts with every signal at its default and none blocked, whatever its parent
-ignores, catches or watches: a child of `nohup` is ended by `SIGHUP`, as any
-program is.
+ignores, catches or watches, but those `Command.ignore_signal` names, which it
+starts ignoring. One that names none is ended by `SIGHUP` as any program is.
 
 A task waits for a child by a descriptor of its own (`rt/stdport/src/virtuals.saw`),
 which no server holds: the reactor's question is answered when the `SIGCHLD`
@@ -464,14 +464,48 @@ and a `rename` between two servers are `DifferentFileSystem`; at the root of a
 server `..` goes by the path the same way. The path costs its bytes, at most
 `PATH_MAX`, for each directory a program holds, until the description is closed.
 
+**The signals of a Saw program, and who it is.** `Process.identity` answers the
+pid the spawn record gave, and its parent, group and session as `procd` has them
+when it is asked (`GetPpid`, `GetPgid`, `GetSid`): a parent that has ended has
+given the process to pid 1, and a parent may have placed it in a group. Its four
+users are 0, as there are none. `Process.lead_group` is a `SetPgid` of the caller,
+and nothing for one that leads a group already, as a session's leader does.
+`Process.signal`, `signal_group` and `exists` are `Kill` and `KillGroup`, the
+requests a POSIX program's `kill` makes, and `procd` rules what they reach: a
+process that has ended and is not waited for is still somebody (`exists` is
+true, a signal to it does nothing), nobody is `NotFound`, a signal to the sender
+or to a group it is in is posted before the answer, and a signal to pid 1 is
+what it is for any program. A number below 1, or a signal past 64, is `Invalid`
+and nothing is asked.
+
+A signal is ignored here when the program's parent left it so (the spawn
+record's set, which is also what `procd` leaves out of the signals that end the
+process), unless a watch holds it: `Signal.is_ignored` is false while the watch
+lasts and the parent's choice again once it ends. A child is started with the
+signals `Command.ignore_signal` names ignored and no other, whatever its parent
+ignores, which is what `nohup` needs: the flag's set goes to `procd` in the
+spawn's first request, and the child's record and its `Default` leave them out.
+A set with bit 0, `SIGKILL`, `SIGSTOP` or a word below 0 is `Invalid`.
+
+`Child.memory` is `Unsupported`: `procd` knows the members of a group, but the
+kernel's statistics of a process (`ProcessStats`) count calls, interrupts, faults
+and pinned bytes and say nothing of the memory it holds, and no request of `procd`
+adds a group's up.
+
+**The system and its accounts.** `Env.system()` says `SOS` for the system, the
+package's version (`0.1.0`) for the release and for the version, `aarch64` for the
+machine and `sos` for the host: the words of the POSIX backend's `uname`. Nothing
+reads the clock. There are no accounts: `Account.user_name`, `group_name`,
+`user_id` and `group_id` are `Unsupported`, for `root` and number 0 too, since
+there is nobody to ask, and "nobody has this number" would be another answer. The
+0 of the four users of a process is only a number. `Env.variables()` lists the
+process's own table, every entry as it is, one that is no text too.
+
 **What it does not have.** A lock on an open file is `Unsupported`, and there are
 no symbolic links. Sockets are not served: a program that names one does not
-link. A file's change descriptor, the process seams of a process's identity, its
-group and its signals, the terminal's, the system's name and the accounts' are
-`Unsupported`, each in the form the ABI gives it (a negative tag, or no text with
-a positive tag), as is a `proc_start` record with the flag that starts a child
-with signals ignored (`Invalid`, as for a runtime without the flag). The
-environment's whole list is served from the process's own table.
+link. A file's change descriptor, the terminal's seams and the memory of a group
+are `Unsupported`, each in the form the ABI gives it (a negative tag, or no text
+with a positive tag).
 `tools/stdseams.py` holds the list of seams that nothing here answers
 (`rt/stdport/src/unsupported.saw`) to what every module of the toolchain's std but
 the sockets' asks for, so a release that asks for one more is found by its name.

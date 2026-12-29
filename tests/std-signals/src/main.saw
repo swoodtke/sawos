@@ -1,0 +1,257 @@
+// Who a process is, what it ignores and whom it signals, through Saw's standard
+// library and nothing of this system: the program starts itself as its
+// children (the first argument names what a child does) and says what it
+// finds, line by line. The same lines are the output on a Mac and on sawos, and
+// no line holds a process number, which differ.
+//
+// With no argument it is the parent, and what it does is, in this order:
+//   ignoring   a child started with `SIGHUP` ignored says that it is, lives
+//              through one it sends itself, watches the signal, which takes
+//              it back, and ends the watch, which puts it back as it was; it
+//              passes the ignoring on to one child, and not to another, which
+//              the signal ends;
+//   identity   a child that finds its parent and its session, leads a group
+//              of its own and again, and one whose parent has ended, who is
+//              told by asking;
+//   zombie     a signal to a child, which ends it, a process that has ended
+//              and is not waited for, which is still somebody, a stranger
+//              (pid 1) and one that is nobody, and a signal that is no signal;
+//   group      a signal to a group of three that ends each, and one to the
+//              group the sender leads, which the sender watches.
+
+import std.env.{Env}
+import std.process.{Child, Command, ExitStatus, Process}
+import std.signal.{Signal, SignalWatch, SystemSignal}
+import std.systemerror.{SystemError, SystemErrorKind}
+import std.thread.{Thread}
+
+/// This program's path, which names the children.
+func me() -> String {
+    try! Env.argument(0)
+}
+
+func command(mode: String, extra: String) -> Command {
+    var c = Command(program: me())
+    try! c.arg(mode)
+    if extra != "" {
+        try! c.arg(extra)
+    }
+    move c
+}
+
+func hup() -> SystemSignal {
+    SystemSignal.named("HUP")!
+}
+
+func term() -> SystemSignal {
+    SystemSignal.named("TERM")!
+}
+
+func main() -> Int {
+    let mode = try Env.argument(1) catch { "parent" }
+    if mode == "hang" {
+        while true {
+            sleep(Duration.ms(5))
+        }
+    }
+    if mode == "ignoring" {
+        return ignoring()
+    }
+    if mode == "leaf" {
+        // Says what it was started ignoring and ends.
+        print("leaf: HUP ignored {}, INT ignored {}", Signal.Hangup.is_ignored(), Signal.Interrupt.is_ignored())
+        return 0
+    }
+    if mode == "identity" {
+        return identity()
+    }
+    if mode == "orphaner" {
+        return orphaner()
+    }
+    if mode == "orphan" {
+        return orphan()
+    }
+    if mode == "grouped" {
+        return grouped()
+    }
+    parent()
+    return 0
+}
+
+func parent() {
+    ignoring_scene()
+    identity_scene()
+    zombie_scene()
+    group_scene()
+}
+
+// -- what is ignored -----------------------------------------------------------
+
+func ignoring_scene() {
+    var c = command("ignoring", "")
+    try! c.ignore_signal(hup())
+    match c.wait() {
+        case Ok(status) -> print("ignoring: the child {}", status),
+        case Err(e) -> print("ignoring: {}", e),
+    }
+}
+
+/// A child started with `SIGHUP` ignored.
+func ignoring() -> Int {
+    print("child: HUP ignored {}, INT ignored {}", Signal.Hangup.is_ignored(), Signal.Interrupt.is_ignored())
+    let _ = Signal.Hangup.send_to_self()
+    print("child: lives through a HUP it sent itself")
+    let watch = try! SignalWatch.watch(Signal.Hangup)
+    print("child: watching HUP, HUP ignored {}", Signal.Hangup.is_ignored())
+    let _ = move watch
+    print("child: the watch ended, HUP ignored {}", Signal.Hangup.is_ignored())
+    // `nohup`: a child of its own is made ignoring what this one ignores, and
+    // nothing it does not.
+    var kept = command("leaf", "")
+    if Signal.Hangup.is_ignored() {
+        try! kept.ignore_signal(hup())
+    }
+    print("child: its child {}", try! kept.wait())
+    var plain = command("hang", "")
+    let other = try! plain.spawn()
+    print("child: a child with nothing ignored, HUP sent: {}", other_ends(&other))
+    return 0
+}
+
+/// A child that is sent `SIGHUP` and ends by it.
+func other_ends(child: &Child) -> String {
+    let _ = child.signal(hup())
+    let status = try! child.wait()
+    "{status}"
+}
+
+// -- who this process is -------------------------------------------------------
+
+func identity_scene() {
+    let who = try! Process.identity()
+    print("identity: the process is {}, the user is the effective user {}", who.process == Process.id(),
+          who.user == who.effective_user)
+    var c = command("identity", "{who.process}")
+    try! c.arg("{who.session}")
+    match c.wait() {
+        case Ok(status) -> print("identity: the child {}", status),
+        case Err(e) -> print("identity: {}", e),
+    }
+    var o = command("orphaner", "")
+    o.pipe_stdout()
+    match o.output() {
+        case Ok(out) -> print("orphan: {}", out.stdout.trim_end()),
+        case Err(e) -> print("orphan: {}", e),
+    }
+}
+
+/// The number the argument `at` is.
+func number_at(at: Int) -> Int {
+    let text = try! Env.argument(at)
+    text.to_int()!
+}
+
+/// A child of a known parent and session.
+func identity() -> Int {
+    let parent = number_at(2)
+    let session = number_at(3)
+    let who = try! Process.identity()
+    print("child: the parent is the parent {}, the session is the session {}", who.parent == parent,
+          who.session == session)
+    print("child: it leads its own group {}", who.group == who.process)
+    try! Process.lead_group()
+    let led = try! Process.identity()
+    print("child: after lead_group it does {}, in the same session {}", led.group == led.process,
+          led.session == session)
+    try! Process.lead_group()
+    let again = try! Process.identity()
+    print("child: and again {}", again.group == led.process)
+    return 0
+}
+
+/// Starts a child that outlives it, and ends.
+func orphaner() -> Int {
+    let who = try! Process.identity()
+    let c = command("orphan", "{who.process}")
+    var child = try! c.spawn()
+    (move child).detach()
+    return 0
+}
+
+/// A child that is asked who its parent is until it is not the one that began it.
+func orphan() -> Int {
+    let first = number_at(2)
+    var tries = 0
+    var now = try! Process.identity()
+    while tries < 1000 && now.parent == first {
+        sleep(Duration.ms(10))
+        tries = tries + 1
+        now = try! Process.identity()
+    }
+    print("parent changed {}", now.parent != first)
+    return 0
+}
+
+// -- whom it signals -----------------------------------------------------------
+
+func kind_of(result: Result<Void, SystemError>) -> String {
+    match result {
+        case Ok(_) -> "sent",
+        case Err(e) -> {
+            if e.kind() == SystemErrorKind.NotFound {
+                return "not found"
+            }
+            if e.kind() == SystemErrorKind.InvalidArgument {
+                return "invalid"
+            }
+            return "failed"
+        },
+    }
+}
+
+func zombie_scene() {
+    let child = try! command("hang", "").spawn()
+    let id = child.pid()
+    print("zombie: somebody runs {}", try! Process.exists(id))
+    print("zombie: the signal {}", kind_of(Process.signal(id, term())))
+    print("zombie: it {}", try! child.wait())
+    print("zombie: the one that ended and is not waited for is still there {}", try! Process.exists(id))
+    print("zombie: a signal to it {}", kind_of(Process.signal(id, term())))
+    print("zombie: pid 1, a stranger, is there {}", try! Process.exists(1))
+    let _ = move child
+    print("zombie: nobody once it is dropped {}", not (try! Process.exists(id)))
+    print("zombie: a signal to nobody {}", kind_of(Process.signal(id, term())))
+    print("zombie: a group of nobody {}", kind_of(Process.signal_group(id, term())))
+    print("zombie: below 1 {}", kind_of(Process.signal(0, term())))
+    print("zombie: below 1, asked {}", kind_of(Process.signal_group(-1, term())))
+    match Process.exists(0) {
+        case Ok(_) -> print("zombie: exists(0) ok"),
+        case Err(e) -> print("zombie: exists(0) is {}", e.kind() == SystemErrorKind.InvalidArgument),
+    }
+}
+
+func group_scene() {
+    var first = command("hang", "")
+    first.new_process_group()
+    let leader = try! first.spawn()
+    let second = try! command("hang", "").spawn(in_group_of: &leader)
+    let third = try! command("hang", "").spawn(in_group_of: &leader)
+    print("group: the leader leads {}", leader.process_group() != None)
+    print("group: the signal {}", kind_of(Process.signal_group(leader.pid(), term())))
+    print("group: leader {}", try! leader.wait())
+    print("group: second {}", try! second.wait())
+    print("group: third {}", try! third.wait())
+    var own = command("grouped", "")
+    print("group: its own group {}", try! own.wait())
+}
+
+/// A child that leads its group and signals it, watching the signal first.
+func grouped() -> Int {
+    try! Process.lead_group()
+    let watch = try! SignalWatch.watch(Signal.User1)
+    let id = try! Process.identity()
+    print("grouped: the signal {}", kind_of(Process.signal_group(id.group, SystemSignal.named("USR1")!)))
+    try! watch.next()
+    print("grouped: heard it")
+    return 0
+}

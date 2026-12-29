@@ -29,6 +29,7 @@ import sosstdport.kept.{kept_at}
 import sosstdport.kernel.{NO_CALL, NO_IMAGE, PortKernel}
 import sosstdport.text.{c_len}
 import sosstdport.words.{answer}
+import sosstdport.system as _
 import sosstdstart.{EnvError, EnvTable, ends_by, default_set}
 import sosstdstart.tags.{TAG_BAD_DESCRIPTOR, TAG_DENIED, TAG_EXHAUSTED, TAG_INVALID, TAG_IO_FAILED, TAG_NOT_DIRECTORY,
                          TAG_NOT_FOUND, TAG_NOT_EXECUTABLE, TAG_OTHER, TAG_TOO_LARGE, TAG_UNSUPPORTED, TAG_WOULD_BLOCK, tag_of}
@@ -47,6 +48,7 @@ static FLAG_NO_INHERIT: Int = 1
 static FLAG_NEW_GROUP: Int = 2
 static FLAG_NEW_SESSION: Int = 4
 static FLAG_JOIN_GROUP: Int = 8
+static FLAG_IGNORE: Int = 16
 
 static STREAM_INHERIT: Int = -1
 static STREAM_NULL: Int = -2
@@ -510,12 +512,23 @@ func script_answer(failure: &ScriptFailure) -> Int {
     }
 }
 
-/// A launch, from the eleven words of `request`.
+/// The signals the host's numbers in `word` name (bit n for signal n), as the
+/// set `procd` takes (bit n - 1): `Invalid` for a word below 0, bit 0, and the
+/// two signals nothing may ignore.
+func ignored_set(word: Int) -> Result<UInt64, Int> {
+    if word < 0 || (word & 1) != 0 || (word & (1 << 9)) != 0 || (word & (1 << 19)) != 0 {
+        return TAG_INVALID
+    }
+    return (word as UInt64) >> 1
+}
+
+/// A launch, from the twelve words of `request`, of which the eleventh and
+/// twelfth are read when the flags say so.
 @export("__saw_rt_proc_start")
 func rt_proc_start(request: UnsafePointer<Int>) unsafe -> Int {
     let words = request
     let flags = words[9]
-    let known = FLAG_NO_INHERIT | FLAG_NEW_GROUP | FLAG_NEW_SESSION | FLAG_JOIN_GROUP
+    let known = FLAG_NO_INHERIT | FLAG_NEW_GROUP | FLAG_NEW_SESSION | FLAG_JOIN_GROUP | FLAG_IGNORE
     if (flags & ~known) != 0 {
         return answer(TAG_INVALID, 0)
     }
@@ -524,15 +537,20 @@ func rt_proc_start(request: UnsafePointer<Int>) unsafe -> Int {
     if joins && (leads || words[10] < 1) {
         return answer(TAG_INVALID, 0)
     }
+    var ignored: UInt64 = 0
+    if (flags & FLAG_IGNORE) != 0 {
+        let set = try ignored_set(words[11]) catch { return answer(error, 0) }
+        ignored = set
+    }
     var held = Vector<Held>()
-    let launched = launch(words, flags, &var held)
+    let launched = launch(words, flags, ignored, &var held)
     release_all(&held)
     launched
 }
 
 /// The body of `rt_proc_start`, with every lease in `held` for it to give back:
 /// the child's pid, or the negated tag.
-func launch(words: UnsafePointer<Int>, flags: Int, held: &var Vector<Held>) unsafe -> Int {
+func launch(words: UnsafePointer<Int>, flags: Int, ignored: UInt64, held: &var Vector<Held>) unsafe -> Int {
     // The streams and the passed descriptors, held before anything is opened.
     let count = words[8]
     let pairs = (words[7] as UInt) as UnsafePointer<Int>
@@ -637,7 +655,7 @@ func launch(words: UnsafePointer<Int>, flags: Int, held: &var Vector<Held>) unsa
     }
     var spec = SpawnSpec(image: image, args: strings_of(words[1] as UInt), env: move envs,
                          cwd: dir.copy(), fds: move fds,
-                         flags: spawn_flags, pgroup: pgroup, umask: core()[0].umask())
+                         flags: spawn_flags, pgroup: pgroup, umask: core()[0].umask(), ignored: ignored)
     let line = PortLine()
     var host = PortScripts()
     match spawn_scripts(&var host, &port()[0].procs, &line, &var spec, &dir, &given[..]) {
@@ -807,6 +825,77 @@ func rt_proc_group_running(group: Int) unsafe -> Int {
     }
     match port()[0].procs.group_runs(&line, group) {
         case Ok(runs) -> return if runs { 1 } else { 0 },
+        case Err(e) -> return answer(proc_tag(&e), 0),
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Who the process is, and whom it signals
+// -----------------------------------------------------------------------------
+
+/// The words `__saw_rt_proc_identity` fills: the process, its parent, group and
+/// session, and the four of its users, which are 0 here.
+static IDENTITY_WORDS: Int = 8
+
+/// How many of the identity's words, up to `count`, are written to `out`: the
+/// process's own pid from the record, its parent, group and session as `procd`
+/// has them now (a parent that ends gives its child to pid 1, and a parent may
+/// place a child in a group), and 0 for each user.
+@export("__saw_rt_proc_identity")
+func rt_proc_identity(out: UnsafePointer<Int>, count: Int) unsafe -> Int {
+    if count < 0 {
+        return answer(TAG_INVALID, 0)
+    }
+    var words: [Int; 8] = [0; 8]
+    words[0] = kept_at()[0].pid
+    if count > 1 {
+        let line = PortLine()
+        match port()[0].procs.place(&line) {
+            case Ok(there) -> {
+                words[1] = there.parent
+                words[2] = there.group
+                words[3] = there.session
+            },
+            case Err(e) -> return answer(proc_tag(&e), 0),
+        }
+    }
+    var n = count
+    if n > IDENTITY_WORDS {
+        n = IDENTITY_WORDS
+    }
+    var i = 0
+    while i < n {
+        out[i] = words[i]
+        i = i + 1
+    }
+    n
+}
+
+/// The caller leads a group of its own, or leads one already.
+@export("__saw_rt_proc_lead_group")
+func rt_proc_lead_group() unsafe -> Int {
+    let line = PortLine()
+    match port()[0].procs.lead_group(&line, kept_at()[0].pid) {
+        case Ok(_) -> return 0,
+        case Err(e) -> return answer(proc_tag(&e), 0),
+    }
+}
+
+/// The greatest process number: a `pid_t`.
+static PID_MAX: Int = 0x7FFF_FFFF
+
+/// Signal `number` (a host's, never a tag) to the process `target`, or the
+/// group `target` when `group` is 1; `number` 0 sends nothing and asks whether
+/// they are there. `procd` rules what a signal to oneself, to one's own group,
+/// to a process half built and to pid 1 does, as it does for a program in C.
+@export("__saw_rt_proc_send")
+func rt_proc_send(target: Int, group: Int, number: Int) unsafe -> Int {
+    if target < 1 || target > PID_MAX || (group != 0 && group != 1) || number < 0 || number > PID_MAX {
+        return answer(TAG_INVALID, 0)
+    }
+    let line = PortLine()
+    match port()[0].procs.signal(&line, target, group == 1, number) {
+        case Ok(_) -> return 0,
         case Err(e) -> return answer(proc_tag(&e), 0),
     }
 }

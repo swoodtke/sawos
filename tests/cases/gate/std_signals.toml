@@ -1,0 +1,140 @@
+format = 1
+
+[[case]]
+name = "std_signals"
+# An ordinary Saw program that starts itself as its own children and says who each
+# is, what it ignores and whom it signals (`tests/std-signals`), built over the
+# standard library's runtime and started by `procd`
+# (`tests/images/std_signals_arm64.toml`): a child started with `SIGHUP` ignored
+# that says so, lives through one, watches the signal (which takes it back) and
+# ends the watch, and passes the ignoring on to one child and not to another,
+# which the signal ends; a child's parent, session and group, a group of its own
+# asked for twice, and a grandchild that is asked who its parent is once its
+# parent has ended; a signal to a child, a process that has ended and is not
+# waited for (still somebody), pid 1, a process and a group that are nobody's
+# and a number that is none; and a signal to a group of three that ends each,
+# and to the group the sender leads, which it watches. No line holds a process
+# number. The same program is built for the host and run, and what it prints is
+# what the guest printed, line for line.
+arches = ["arm64"]
+image-file = { arm64 = "std_signals_arm64.toml" }
+timeout-s = 180
+expect-out = [
+  "{banner}",
+  { lines = '''
+SOS posixrun: fd1: child: HUP ignored true, INT ignored false
+SOS posixrun: fd1: child: lives through a HUP it sent itself
+SOS posixrun: fd1: child: watching HUP, HUP ignored false
+SOS posixrun: fd1: child: the watch ended, HUP ignored true
+SOS posixrun: fd1: leaf: HUP ignored true, INT ignored false
+SOS posixrun: fd1: child: its child exited with code 0
+SOS posixrun: fd1: child: a child with nothing ignored, HUP sent: ended by signal 1 (SIGHUP)
+SOS posixrun: fd1: ignoring: the child exited with code 0
+SOS posixrun: fd1: identity: the process is true, the user is the effective user true
+SOS posixrun: fd1: child: the parent is the parent true, the session is the session true
+SOS posixrun: fd1: child: it leads its own group false
+SOS posixrun: fd1: child: after lead_group it does true, in the same session true
+SOS posixrun: fd1: child: and again true
+SOS posixrun: fd1: identity: the child exited with code 0
+SOS posixrun: fd1: orphan: parent changed true
+SOS posixrun: fd1: zombie: somebody runs true
+SOS posixrun: fd1: zombie: the signal sent
+SOS posixrun: fd1: zombie: it ended by signal 15 (SIGTERM)
+SOS posixrun: fd1: zombie: the one that ended and is not waited for is still there true
+SOS posixrun: fd1: zombie: a signal to it sent
+SOS posixrun: fd1: zombie: pid 1, a stranger, is there true
+SOS posixrun: fd1: zombie: nobody once it is dropped true
+SOS posixrun: fd1: zombie: a signal to nobody not found
+SOS posixrun: fd1: zombie: a group of nobody not found
+SOS posixrun: fd1: zombie: below 1 invalid
+SOS posixrun: fd1: zombie: below 1, asked invalid
+SOS posixrun: fd1: zombie: exists(0) is true
+SOS posixrun: fd1: group: the leader leads true
+SOS posixrun: fd1: group: the signal sent
+SOS posixrun: fd1: group: leader ended by signal 15 (SIGTERM)
+SOS posixrun: fd1: group: second ended by signal 15 (SIGTERM)
+SOS posixrun: fd1: group: third ended by signal 15 (SIGTERM)
+SOS posixrun: fd1: grouped: the signal sent
+SOS posixrun: fd1: grouped: heard it
+SOS posixrun: fd1: group: its own group exited with code 0
+SOS posixrun: fd1: posixrun: /bin/std-signals status 0
+''' },
+]
+expect-absent = ["FAILED"]
+
+[case.same-as-host]
+package = "tests/std-signals"
+prefix = "SOS posixrun: fd1: "
+then = "posixrun: /bin/std-signals status 0"
+
+[[case]]
+name = "std_signals_mutant_ignored_dropped"
+# A launch that asks for signals ignored starts the child with none.
+like = "std_signals"
+red-by = ["missing expected output 'SOS posixrun: fd1: child: HUP ignored true, INT ignored false"]
+
+[[case.mutate]]
+package = "rt/stdport"
+file = "src/procs.saw"
+old = "        let set = try ignored_set(words[11]) catch { return answer(error, 0) }\n        ignored = set\n"
+new = "        let set = try ignored_set(words[11]) catch { return answer(error, 0) }\n        ignored = set & 0\n"
+
+[[case]]
+name = "std_signals_mutant_watched_ignored"
+# A signal that is watched is still said to be ignored.
+like = "std_signals"
+red-by = ["missing expected output 'SOS posixrun: fd1: child: watching HUP, HUP ignored false"]
+
+[[case.mutate]]
+package = "rt/stdproc"
+file = "src/procs.saw"
+old = "(self.ignored & bit) != 0 && (self.signals.watched() & bit) == 0"
+new = "(self.ignored & bit) != 0"
+
+[[case]]
+name = "std_signals_mutant_parent_fixed"
+# The parent is pid 1 whoever it is.
+like = "std_signals"
+red-by = ["missing expected output 'SOS posixrun: fd1: child: the parent is the parent true"]
+
+[[case.mutate]]
+package = "rt/stdport"
+file = "src/procs.saw"
+old = "                words[1] = there.parent\n"
+new = "                words[1] = 1\n"
+
+[[case]]
+name = "std_signals_mutant_lead_group_noop"
+# A process does not lead a group of its own when it asks to.
+like = "std_signals"
+red-by = ["child: after lead_group it does false"]
+
+[[case.mutate]]
+package = "rt/stdproc"
+file = "src/procs.saw"
+old = "            let _ = try plain(&line, &ProcRequest.SetPgid(0, 0))\n"
+new = ""
+
+[[case]]
+name = "std_signals_mutant_zombie_nobody"
+# A process that has ended and is not waited for is nobody.
+like = "std_signals"
+red-by = ["the one that ended and is not waited for is still there false"]
+
+[[case.mutate]]
+package = "drivers/procserve"
+file = "src/core.saw"
+old = "        if targets.len() == 0 && not self.zombies.has(&self.which(sender, pid)) {"
+new = "        if targets.len() == 0 {"
+
+[[case]]
+name = "std_signals_mutant_nobody_other"
+# A signal to nobody is some other failure than not found.
+like = "std_signals"
+red-by = ["missing expected output 'SOS posixrun: fd1: zombie: nobody once it is dropped true"]
+
+[[case.mutate]]
+package = "rt/stdport"
+file = "src/procs.saw"
+old = "            if code == 10 || code == 3 {\n"
+new = "            if code == 10 {\n"
