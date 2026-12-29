@@ -12,7 +12,10 @@
 //     call is in flight;
 //   - more blocking calls at once than a process has threads;
 //   - a pool of as many threads as the program may have, each task of which
-//     makes blocking calls: the calls have a thread, whatever the pool holds.
+//     makes blocking calls: the calls have a thread, whatever the pool holds;
+//   - twenty tasks that make blocking calls all the while, and beside them a
+//     pool of four and threads of the program's own, up to the seven it may
+//     have, every one of which is given a place and ends.
 
 import std.channel.{Channel}
 import std.task.{yield_now}
@@ -230,6 +233,74 @@ func a_pool_beside_a_running_call() {
     print("the call ended: {}", call.join())
 }
 
+/// A task that calls until it is told to stop: its calls are queued all the
+/// while, so no worker finds the queue empty.
+func caller(stop: Arc<Atomic<Int>>) -> Int {
+    var calls = 0
+    while stop.value().load() == 0 {
+        let _ = __saw_rt_blocking_sleep(1)
+        calls = calls + 1
+    }
+    calls
+}
+
+func one_thread() -> Int {
+    1
+}
+
+/// A pool of four whose tasks all end, and which is gone when this returns.
+func a_pool_of_four() -> Int {
+    let pool = try! TaskGroup(threads: 4)
+    var tasks = Vector<Task<Int>>()
+    var k = 0
+    while k < 8 {
+        try! tasks.push(pool.spawn(add_range(k * 100, (k + 1) * 100)))
+        k = k + 1
+    }
+    var total = 0
+    while tasks.len() > 0 {
+        let one = tasks.pop()!
+        total = total + (move one).join()
+    }
+    total
+}
+
+/// Twenty tasks that call all the while, and what the program makes beside
+/// them: a pool of four, whose tasks all end, and seven threads of its own, of
+/// which every one is given a place. What ends the calls is the program's own
+/// word, not the clock.
+func calls_that_never_stop() {
+    let stop = try! Arc(value: Atomic(0))
+    let group = TaskGroup()
+    var callers = Vector<Task<Int>>()
+    var k = 0
+    while k < 20 {
+        try! callers.push(group.spawn(caller(stop)))
+        k = k + 1
+    }
+    yield_now()
+    print("pool beside endless calls: {}", a_pool_of_four())
+    var threads = Vector<Thread<Int>>()
+    k = 0
+    while k < ALL_THREADS {
+        try! threads.push(try! Thread.spawn { one_thread() })
+        k = k + 1
+    }
+    var placed = 0
+    while threads.len() > 0 {
+        let one = threads.pop()!
+        placed = placed + (move one).join()
+    }
+    print("threads beside endless calls: {}", placed)
+    stop.value().store(1)
+    var calls = 0
+    while callers.len() > 0 {
+        let one = callers.pop()!
+        calls = calls + (move one).join()
+    }
+    print("the calls went on: {}", calls > 0)
+}
+
 func main() {
     pool_sum()
     thread_and_task()
@@ -238,4 +309,5 @@ func main() {
     more_calls_than_threads()
     a_full_pool_of_blocking_tasks()
     a_pool_beside_a_running_call()
+    calls_that_never_stop()
 }

@@ -21,17 +21,18 @@
 /// process may have.
 public static SLOTS: Int = 16
 
-/// How many threads a program's own `Thread.spawn` may have beside `main`, and
-/// how many in all, the workers of offloaded calls among them: the process's
-/// row of threads is one more than the second. A slot knows whose it is: a
-/// program's spawn is refused when it has `USER_THREADS` of its own or when
-/// every place is taken, and a worker when every place is. So a program that
-/// holds all of its own leaves the workers a place, and a worker that is at
-/// work takes a place that is not one of the program's own until it ends: with
-/// `n` workers running the program may have fewer than seven threads, for as
-/// long as they run.
+/// How many threads a program's own `Thread.spawn` may have beside `main`.
 public static USER_THREADS: Int = 7
-public static OFFLOAD_THREADS: Int = 8
+/// How many workers of offloaded calls a program may have at once.
+public static WORKER_THREADS: Int = 4
+/// How many threads in all, beside `main`: the process's row of threads is one
+/// more. A slot knows whose it is: a program's spawn is refused when it has
+/// `USER_THREADS` of its own, and a worker's when `WORKER_THREADS` workers are
+/// there. The two add up to the places, so a program has its seven whatever its
+/// calls do, and the workers their four whatever the program does.
+public static OFFLOAD_THREADS: Int = USER_THREADS + WORKER_THREADS
+
+static_assert(OFFLOAD_THREADS < SLOTS, "the table has a slot for every place and one more")
 
 /// Where a slot's thread is.
 public enum SlotState {
@@ -75,23 +76,24 @@ extension Stacks {
     /// on if there is one, else one with none, which is then `Running` (and the
     /// caller makes its stack). None when every slot is taken.
     public func take(&var self) -> Taken? {
-        self.take_for(false, SLOTS, SLOTS)
+        self.take_for(false, SLOTS)
     }
 
     /// `take` for a thread of the program's own: refused when `USER_THREADS` of
-    /// its own are there or when `OFFLOAD_THREADS` threads of any kind are.
+    /// its own are there.
     public func take_own(&var self) -> Taken? {
-        self.take_for(false, USER_THREADS, OFFLOAD_THREADS)
+        self.take_for(false, USER_THREADS)
     }
 
-    /// `take` for a worker of an offloaded call: refused when `OFFLOAD_THREADS`
-    /// threads of any kind are there.
+    /// `take` for a worker of an offloaded call: refused when `WORKER_THREADS`
+    /// workers are there.
     public func take_worker(&var self) -> Taken? {
-        self.take_for(true, SLOTS, OFFLOAD_THREADS)
+        self.take_for(true, WORKER_THREADS)
     }
 
-    func take_for(&var self, worker: Bool, own_limit: Int, all_limit: Int) -> Taken? {
-        if self.busy() >= all_limit || (not worker && self.own() >= own_limit) {
+    /// The threads of one kind: the program's own, or the workers, by `worker`.
+    func take_for(&var self, worker: Bool, kind_limit: Int) -> Taken? {
+        if self.kind(worker) >= kind_limit {
             return None
         }
         var free = SLOTS
@@ -160,12 +162,21 @@ extension Stacks {
 
     /// How many of those are the program's own, not workers'.
     public func own(&self) -> Int {
+        self.kind(false)
+    }
+
+    /// How many of those are workers'.
+    public func worker_count(&self) -> Int {
+        self.kind(true)
+    }
+
+    func kind(&self, worker: Bool) -> Int {
         var n = 0
         var i = 0
         while i < SLOTS {
             let there = self.states[i]
             if (there == SlotState.Running || there == SlotState.Done || there == SlotState.Leaving) &&
-               not self.workers[i] {
+               self.workers[i] == worker {
                 n = n + 1
             }
             i = i + 1

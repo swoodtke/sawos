@@ -88,6 +88,7 @@ func main() unsafe {
     a_call_refused_as_the_last_worker_leaves()
     a_call_made_before_a_workers_look()
     the_wake_follows_the_mark()
+    calls_that_never_stop_leave_the_programs_places()
 }
 
 /// Start a call of thunk `fnp` with two arguments.
@@ -308,4 +309,57 @@ func the_wake_follows_the_mark() unsafe {
         let _ = turn(&o, &h, 1)
         step = step + 1
     }
+}
+
+/// Twenty calls at once on a process that keeps four workers: the other
+/// calls are held, the program's own threads take every place that is left
+/// while the calls go on, and the held calls all end.
+func calls_that_never_stop_leave_the_programs_places() unsafe {
+    let workers = 4
+    let own = 7
+    let h = FakeHost.new(workers + own)
+    h.limit_workers(workers)
+    let o = Offloads.new()
+    var jobs = Vector<Int>()
+    var n = 0
+    while n < 20 {
+        try! jobs.push(begin(&o, &h, n + 1, n, 0))
+        n = n + 1
+    }
+    check(h.starts() == workers && o.workers() == workers, "no more workers than the bound")
+    check(o.held() == 20 && o.jobs() == 20, "every call is held or running")
+    // The program's own threads each find a place, while no call has ended.
+    n = 0
+    while n < own {
+        h.take_place()
+        n = n + 1
+    }
+    check(h.taken() == workers + own && h.faults() == 0, "the program has its seven beside the workers")
+    // Round after round of turns: the queue is never empty until the last
+    // call, and no worker leaves before then.
+    var round = 0
+    var ended = 0
+    while ended < 20 {
+        var w = 1
+        while w <= workers && ended < 20 {
+            check(turn(&o, &h, w) == Turn.Ran, "a worker finds a call while any are held")
+            ended = ended + 1
+            w = w + 1
+        }
+        round = round + 1
+        check(o.workers() == workers || ended == 20, "the workers stay while calls are queued")
+    }
+    check(round == 5, "twenty calls on four workers")
+    n = 0
+    while n < jobs.len() {
+        check(o.take(jobs[n]) == n + 1 + 1000 * n + 1_000_000 * 2, "each call ends with its own result")
+        n = n + 1
+    }
+    check(o.jobs() == 0 && o.held() == 0, "nothing is left")
+    var w = 1
+    while w <= workers {
+        check(turn(&o, &h, w) == Turn.Left, "the worker leaves at the empty queue")
+        w = w + 1
+    }
+    check(o.workers() == 0 && h.faults() == 0, "and none is counted")
 }

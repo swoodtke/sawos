@@ -40,6 +40,9 @@ struct HostState: NoCopy {
     next_handle: Int,
     /// The next spawn is refused with this tag, or 0.
     fail_with: Int,
+    /// How many workers may have their places at once, or 0 for no bound: the
+    /// process's own, whatever places are free.
+    worker_limit: Int,
 }
 
 public struct FakeHost: NoCopy {
@@ -51,12 +54,18 @@ extension FakeHost {
         FakeHost(state: Mutex(value: HostState(places: places, taken: 0, threads: Vector<Thread>(),
                                                starts: Vector<Int>(), calls: Vector<Int>(), joins: 0, faults: 0, wakes: 0,
                                                generation: 0, parked_at: -1, next_handle: 100,
-                                               fail_with: 0)))
+                                               fail_with: 0, worker_limit: 0)))
     }
 
     /// The next spawn is refused for a reason that is not a want of room.
     public func refuse_next(&self, tag: Int) {
         borrow var s = self.state.lock() { s.fail_with = tag }
+    }
+
+    /// A spawn is refused while `limit` workers have their places: threads
+    /// started and not yet joined.
+    public func limit_workers(&self, limit: Int) {
+        borrow var s = self.state.lock() { s.worker_limit = limit }
     }
 
     /// A place is taken by a thread that is not an offload's, as a thread the
@@ -147,7 +156,8 @@ extension FakeHost: Host {
                 s.fail_with = 0
                 return Spawned.Refused(tag: tag)
             }
-            if s.taken >= s.places {
+            if s.taken >= s.places ||
+               (s.worker_limit > 0 && s.starts.len() - s.joins >= s.worker_limit) {
                 return Spawned.Refused(tag: 11)
             }
             s.taken = s.taken + 1
