@@ -186,6 +186,10 @@ start): each writes `ThreadState.Runnable` and then calls `ready_push`. So:
   finds the flag set, the lists empty and no core on the process, and
   answers `Ok`. When `Suspend` has answered, no instruction of the process
   runs until `Resume`. `Resume` does not wait.
+- **A syscall of a suspended process is not begun** (`enter`, beside the check
+  for a doomed one): the thread leaves the core with its frame as it is and
+  makes the call after `Resume`. Without it two processes that suspend each
+  other on two cores wait for ever (Section 9).
 - The answers, in `Kill`'s order: the right (`AccessDenied` fault); the
   caller's own process (`NotSelf` fault; a process cannot suspend itself, and
   needs no way to: Section 4.3); a `Gone` process or one owed an end is
@@ -828,18 +832,16 @@ three signals, a warning when it exits with stopped jobs.
 
 ## 9. What could be wrong
 
-- **The two-core wait is `Kill`'s shape.** `Suspend` answers `op_retry` and
-  waits, without the lock, until no core runs the process (`retry_wait` polls
-  the machine's stop word only). Two cores each waiting for the other's
-  process would wait for ever: `procd` suspending `P` while `P`'s thread on
-  the other core is itself waiting for `procd` to leave (by a `Kill` or a
-  suspend of `procd`, for which `P` must hold a right on `procd`). No
-  process holds one today, and the same cycle exists for two kills; I read it
-  and did not test it, and I did not look for whether the spec rules it out.
-  U1 settles it before it merges, for `Kill` too: a case where two processes
-  hold each other's handles and each, on its own core, suspends or kills the
-  other. A call that waits for a core gives up its wait when its own process
-  has been suspended or doomed meanwhile, or the unit says why it need not.
+- **Two processes that suspend each other, on two cores.** Two kills cannot
+  wait on each other for ever: a kill dooms its target before it waits, and a
+  doomed process is ended at its next entry to the kernel (`enter`,
+  `settle_owed`), so the second kill is never made. A suspend dooms nobody.
+  Without a rule, A's `Suspend` of B waits until B has left its core, while
+  B's of A waits until A has left its own, and the machine stands still. The
+  rule is `enter`'s: a syscall of a process that is suspended is not begun;
+  its thread is switched away from first, and the call is made from its frame
+  after `Resume`. U1 has the case, in which each of two processes holds the
+  other's handle, and a suspend against a kill both ways round.
 - **I measured arm64 only.** The riscv32 and Xtensa figures are supposed
   (Section 2.5), and the S3's hot path has less room than arm64's.
 - **The held mode that follows the front** (5.5) is the largest thing in the
