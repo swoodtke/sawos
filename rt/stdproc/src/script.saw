@@ -1,0 +1,124 @@
+//! A program that is no image but a script: its first line names an
+//! interpreter, which a spawn is made again for.
+//!
+//! `procd` answers `ENOEXEC` for a file it cannot make a process of. A client
+//! then reads the file's first bytes through its `ScriptHost`, and when they
+//! are a `#!` line (`procproto.script_line`, the one reading of it) spawns the
+//! interpreter with the arguments Linux gives it: the interpreter, the line's
+//! argument, the script's path as the call named it, and the rest of the
+//! arguments from the second. An interpreter that is a script is followed the
+//! same way, up to `SCRIPT_DEPTH_MAX` times. A program that is an image costs
+//! no read and no request more than a plain spawn.
+
+import procproto.{Errno, SCRIPT_DEPTH_MAX, script_line}
+import sosstdproc.error.{ProcError}
+import sosstdproc.line.{ProcLine}
+import sosstdproc.plan.{SpawnSpec}
+import sosstdproc.procs.{Procs, SpawnError}
+import sosstdstart.tags.{TAG_EXHAUSTED}
+
+/// The files a script is read from and its interpreters are found among, which
+/// the client's system supplies.
+public trait ScriptHost {
+    /// The image of the executable `path` names, from `dir` when it is
+    /// relative, made ready for a spawn: its id, or the negated tag of what
+    /// stopped it.
+    func image_of(&var self, dir: &Vector<UInt8>, path: &[UInt8]) unsafe -> Int
+
+    /// The first bytes of the file `path` names, from `dir` when it is
+    /// relative, at most `SCRIPT_READ_MAX` of them: or the tag of what stopped
+    /// the read.
+    func start_of(&var self, dir: &Vector<UInt8>, path: &[UInt8]) unsafe -> Result<Vector<UInt8>, Int>
+
+    /// Give back the image `id`, which a spawn has used or refused.
+    func drop_image(&var self, id: Int) unsafe
+}
+
+/// Why a spawn through scripts is not made.
+public enum ScriptFailure {
+    /// The spawn itself: a plan refused, or `procd`'s refusal, `ENOEXEC` of a
+    /// file that is no script included.
+    case Spawn(why: SpawnError),
+    /// An interpreter could not be made ready; the tag says why.
+    case Interpreter(tag: Int),
+    /// More scripts than `SCRIPT_DEPTH_MAX`.
+    case TooDeep,
+}
+
+/// What `procd` says of a file it cannot make a process of.
+func not_executable() -> ScriptFailure {
+    ScriptFailure.Spawn(why: SpawnError.Failed(why: ProcError.Refused(errno: Errno.ENOEXEC)))
+}
+
+func no_image(why: &SpawnError) -> Bool {
+    match why {
+        case Failed(failure) -> {
+            match failure {
+                case Refused(errno) -> errno == Errno.ENOEXEC,
+                case _ -> false,
+            }
+        },
+        case _ -> false,
+    }
+}
+
+/// Spawn the program `spec` has the image of, and the interpreters of the
+/// scripts it turns out to be. `given` is the path the program was named by, as
+/// the call gave it or `PATH` found it, which the script's interpreter is
+/// handed; `dir` is where the child's relative paths are taken from. Every
+/// image `spec` holds is given back to the host once its spawn is over.
+public func spawn_scripts<H: ScriptHost, L: ProcLine>(host: &var H, procs: &Procs, line: &L,
+                                                      spec: &var SpawnSpec, dir: &Vector<UInt8>,
+                                                      given: &[UInt8]) unsafe -> Result<Int, ScriptFailure> {
+    var path = Vector<UInt8>()
+    append(&var path, &given)
+    var depth = 0
+    while {
+        let made = procs.spawn(&line, &spec)
+        host.drop_image(spec.image)
+        match made {
+            case Ok(pid) -> { return pid },
+            case Err(why) -> {
+                if not no_image(&why) {
+                    return ScriptFailure.Spawn(why: why)
+                }
+            },
+        }
+        let start = try host.start_of(&dir, &path[..]) catch { return not_executable() }
+        let found = try script_line(&start[..]) catch { return not_executable() }
+        if depth == SCRIPT_DEPTH_MAX {
+            return ScriptFailure.TooDeep
+        }
+        depth = depth + 1
+        var interp = Vector<UInt8>()
+        append(&var interp, &start[found.interp_at..found.interp_at + found.interp_len])
+        var args = Vector<Vector<UInt8>>()
+        try args.push(interp.copy()) catch { return ScriptFailure.Interpreter(tag: TAG_EXHAUSTED) }
+        if found.has_arg {
+            var word = Vector<UInt8>()
+            append(&var word, &start[found.arg_at..found.arg_at + found.arg_len])
+            try args.push(move word) catch { return ScriptFailure.Interpreter(tag: TAG_EXHAUSTED) }
+        }
+        try args.push(path.copy()) catch { return ScriptFailure.Interpreter(tag: TAG_EXHAUSTED) }
+        var i = 1
+        while i < spec.args.len() {
+            try args.push(spec.args[i].copy()) catch { return ScriptFailure.Interpreter(tag: TAG_EXHAUSTED) }
+            i = i + 1
+        }
+        let id = host.image_of(&dir, &interp[..])
+        if id < 0 {
+            return ScriptFailure.Interpreter(tag: 0 - id)
+        }
+        spec.image = id
+        spec.args = move args
+        path = move interp
+    }
+}
+
+func append(to: &var Vector<UInt8>, from: &[UInt8]) {
+    var i = 0
+    while i < from.len() {
+        try! to.push(from[i])
+        i = i + 1
+    }
+}

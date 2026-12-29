@@ -20,8 +20,9 @@ import sos.{Memory, PipeAreas, PipeMsg, PipeHandles, PipeReply, PipeOutlet, SosS
 import sosstd.core.{Core, Lease}
 import sosstd.kernel.{Conn, Failure, Opened, Target}
 import sosstd.meta.{Access, OpenFlags}
+import procproto.{SCRIPT_READ_MAX}
 import sosstdproc.{Images, ChildFd, ChildState, Carry, Guard, LineFailure, NoBetween, ProcError, ProcLine, Procs,
-                   SpawnError, SpawnSpec, PlanError}
+                   ScriptFailure, ScriptHost, SpawnError, SpawnSpec, PlanError, spawn_scripts}
 import sosstdport.claims.{resolve_by}
 import sosstdport.files.{core, failed}
 import sosstdport.kept.{kept_at}
@@ -325,8 +326,9 @@ func drop_image(id: Int) unsafe {
 /// as it is; otherwise each entry of `path` in turn. A file that is not there
 /// moves the search on; one that cannot be executed does, and is reported only
 /// if no later entry runs; any other failure stops it. The id of the image, or
-/// the negated tag.
-func find_image(dir: &Vector<UInt8>, program: &[UInt8], path: &[UInt8]) unsafe -> Int {
+/// the negated tag. `given` is made the path it was found by: the program's own
+/// when it has a `/`, else the entry of `path` and the name.
+func find_image(dir: &Vector<UInt8>, program: &[UInt8], path: &[UInt8], given: &var Vector<UInt8>) unsafe -> Int {
     var slash = program.len() == 0
     var i = 0
     while i < program.len() {
@@ -336,6 +338,7 @@ func find_image(dir: &Vector<UInt8>, program: &[UInt8], path: &[UInt8]) unsafe -
         i = i + 1
     }
     if slash {
+        append_bytes(&var given, &program)
         let whole = try absolute(&dir, &program) catch { return answer(error, 0) }
         return image_at(&whole[..])
     }
@@ -363,6 +366,7 @@ func find_image(dir: &Vector<UInt8>, program: &[UInt8], path: &[UInt8]) unsafe -
             case Ok(found) -> {
                 let id = image_at(&found[..])
                 if id >= 0 {
+                    append_bytes(&var given, &name[..])
                     return id
                 }
                 let tag = 0 - id
@@ -461,6 +465,51 @@ func release_all(held: &Vector<Held>) unsafe {
     }
 }
 
+/// What a spawn of a script is made of beyond a program: the files it reads
+/// for its line and the interpreters it finds, over this process's namespace.
+struct PortScripts {}
+
+extension PortScripts: ScriptHost {
+    func image_of(&var self, dir: &Vector<UInt8>, path: &[UInt8]) unsafe -> Int {
+        let whole = try absolute(&dir, &path) catch { return answer(error, 0) }
+        return image_at(&whole[..])
+    }
+
+    func start_of(&var self, dir: &Vector<UInt8>, path: &[UInt8]) unsafe -> Result<Vector<UInt8>, Int> {
+        let whole = try absolute(&dir, &path)
+        let c = core()
+        let fd = try c[0].open(&whole[..], OpenFlags.of(Access.ReadOnly), 0) catch { return tag_of(error.code()) }
+        var bytes = Vector<UInt8>()
+        var i = 0
+        while i < SCRIPT_READ_MAX {
+            try bytes.push(0) catch {
+                let _ = c[0].close(fd)
+                return TAG_EXHAUSTED
+            }
+            i = i + 1
+        }
+        let said = c[0].read(fd, &var bytes[..])
+        let _ = c[0].close(fd)
+        let n = try said catch { return tag_of(error.code()) }
+        bytes.truncate(to: n)
+        return move bytes
+    }
+
+    func drop_image(&var self, id: Int) unsafe {
+        drop_image(id)
+    }
+}
+
+/// The failure of a spawn made through scripts, as the launch's answer.
+func script_answer(failure: &ScriptFailure) -> Int {
+    match failure {
+        case Spawn(why) -> return spawn_answer(&why),
+        case Interpreter(tag) -> return answer(EXEC_FAILED_BIAS + tag, 0),
+        // `ELOOP`, which the ABI's table has no tag of.
+        case TooDeep -> return answer(EXEC_FAILED_BIAS + TAG_OTHER, 0),
+    }
+}
+
 /// A launch, from the eleven words of `request`.
 @export("__saw_rt_proc_start")
 func rt_proc_start(request: UnsafePointer<Int>) unsafe -> Int {
@@ -544,7 +593,8 @@ func launch(words: UnsafePointer<Int>, flags: Int, held: &var Vector<Held>) unsa
     var env = try child_env(words[2] as UInt, (flags & FLAG_NO_INHERIT) != 0) catch { return answer(error, 0) }
     let path = search_path(&env)
     let program = bytes_of(words[0] as UInt)
-    let image = find_image(&dir, &program[..], &path[..])
+    var given = Vector<UInt8>()
+    let image = find_image(&dir, &program[..], &path[..], &var given)
     if image < 0 {
         return answer(EXEC_FAILED_BIAS + (0 - image), 0)
     }
@@ -585,32 +635,35 @@ func launch(words: UnsafePointer<Int>, flags: Int, held: &var Vector<Held>) unsa
         spawn_flags = FLAG_SETPGROUP
         pgroup = words[10]
     }
-    let spec = SpawnSpec(image: image, args: strings_of(words[1] as UInt), env: move envs,
-                         cwd: move dir, fds: move fds,
+    var spec = SpawnSpec(image: image, args: strings_of(words[1] as UInt), env: move envs,
+                         cwd: dir.copy(), fds: move fds,
                          flags: spawn_flags, pgroup: pgroup, umask: core()[0].umask())
     let line = PortLine()
-    let made = port()[0].procs.spawn(&line, &spec)
-    drop_image(image)
-    match made {
+    var host = PortScripts()
+    match spawn_scripts(&var host, &port()[0].procs, &line, &var spec, &dir, &given[..]) {
         case Ok(pid) -> return pid,
-        case Err(why) -> {
-            match why {
-                case Plan(p) -> {
-                    if p == PlanError.TooBig {
-                        return answer(EXEC_FAILED_BIAS + TAG_TOO_LARGE, 0)
-                    }
-                    if p == PlanError.Fds {
-                        return answer(TAG_BAD_DESCRIPTOR, 0)
-                    }
-                    return answer(TAG_EXHAUSTED, 0)
-                },
-                case Failed(e) -> {
-                    if is_exec_failure(&e) {
-                        return answer(EXEC_FAILED_BIAS + proc_tag(&e), 0)
-                    }
-                    return answer(proc_tag(&e), 0)
-                },
+        case Err(failure) -> return script_answer(&failure),
+    }
+}
+
+/// The answer of a launch whose spawn failed: the program's own failure to run
+/// biased, and a want of room for a child as it is.
+func spawn_answer(why: &SpawnError) -> Int {
+    match why {
+        case Plan(p) -> {
+            if p == PlanError.TooBig {
+                return answer(EXEC_FAILED_BIAS + TAG_TOO_LARGE, 0)
             }
+            if p == PlanError.Fds {
+                return answer(TAG_BAD_DESCRIPTOR, 0)
+            }
+            return answer(TAG_EXHAUSTED, 0)
+        },
+        case Failed(e) -> {
+            if is_exec_failure(&e) {
+                return answer(EXEC_FAILED_BIAS + proc_tag(&e), 0)
+            }
+            return answer(proc_tag(&e), 0)
         },
     }
 }

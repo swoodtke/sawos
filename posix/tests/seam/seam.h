@@ -133,6 +133,8 @@ void library_catgets(void);
 void errno_failures(void);
 void errno_kept(void);
 void errno_handler(void);
+void script_spawn(void);
+void script_exec(void);
 
 /* The modes of the children, each run by the test of its file. */
 void child_pipe_writer(void);
@@ -156,5 +158,7 @@ void child_exec(void);
 void child_leaver(void);
 void child_session_exec(void);
 void child_session_seen(void);
+void child_script(int argc, char **argv);
+void child_script_exec(int argc, char **argv);
 
 #endif

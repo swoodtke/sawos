@@ -343,6 +343,15 @@ directory, and sends `procd` the image, the arguments and the fds. `procd`
 creates the process and answers its pid. `exec` is the same exchange with the
 caller replaced.
 
+**A script is run by the interpreter its first line names.** `procd` knows an
+image and no file, so when it answers that a file is none (`ENOEXEC`), the
+parent reads the file's first 256 bytes and, for a `#!` line, sends the exchange
+again for the interpreter: its arguments are the interpreter, the line's one
+argument with the spaces in it, the script's path and the caller's from the
+second on. A Saw program's `Command` does the same (`procproto.script_line` reads
+the line for both). A chain may have five scripts (`ELOOP` past them); a file
+with no such line is refused, for a shell to run it itself.
+
 **A signal is a message.** `kill` goes to `procd`, which posts the signal on the
 target's signal pipe. A thread the backend runs beside the program's reads it
 and marks it pending, and the handler runs on the program's thread as its next

@@ -1,0 +1,257 @@
+// A program that is no image but a script, through the client: the interpreter
+// is spawned with the line's argument, the script's path and the rest, a
+// program costs no read and no second spawn, and each refusal is the answer
+// Linux's rules give. The files are a table of a fake host, and `procd`'s own
+// core refuses the scripts as it refuses what is no image.
+
+import procproto.{Errno, ProcOp, SCRIPT_READ_MAX}
+import sosstdproc.fake.{RigLine}
+import sosstdproc.harness.{check}
+import sosstdproc.error.{ProcError}
+import sosstdproc.procs.{Guard, Procs, SpawnError}
+import sosstdproc.script.{ScriptFailure, ScriptHost, spawn_scripts}
+import sosstdproc.{text, ChildFd, SpawnSpec}
+import std.arc.{Arc}
+
+static TAG_NOT_FOUND: Int = 10
+static TAG_DENIED: Int = 11
+
+/// The bytes a file holds, or none when there is no such file: a file with no
+/// bytes is a program.
+func content(path: String) -> String? {
+    match path {
+        case "/bin/prog" -> "",
+        case "/bin/interp" -> "",
+        case "/bin/s1" -> "#!/bin/interp\n",
+        case "/bin/s2" -> "#!/bin/interp -x -y\n",
+        case "/bin/plain" -> "echo hi\n",
+        case "/bin/blank" -> "#!\n",
+        case "/bin/c0" -> "#!/bin/c1\n",
+        case "/bin/c1" -> "#!/bin/c2\n",
+        case "/bin/c2" -> "#!/bin/c3\n",
+        case "/bin/c3" -> "#!/bin/interp\n",
+        case "/bin/e0" -> "#!/bin/c0\n",
+        case "/bin/f0" -> "#!/bin/e0\n",
+        case "/bin/t0" -> "#!/bin/t1\n",
+        case "/bin/t1" -> "#!/bin/t2\n",
+        case "/bin/t2" -> "#!/bin/t3\n",
+        case "/bin/t3" -> "#!/bin/t4\n",
+        case "/bin/t4" -> "#!/bin/plain\n",
+        case "/bin/missing" -> "#!/bin/nonesuch\n",
+        case "/bin/noexecint" -> "#!/a/noexec\n",
+        case "/bin/relative" -> "#!prog\n",
+        case "/d/prog" -> "",
+        case "/a/noexec" -> "",
+        case _ -> None,
+    }
+}
+
+func string_of(bytes: &[UInt8]) -> String {
+    var out = StringBuilder()
+    var i = 0
+    while i < bytes.len() {
+        try! out.append(Byte(bytes[i]))
+        i = i + 1
+    }
+    out.build()
+}
+
+/// The path as an absolute one, taken from `dir` when it is relative.
+func absolute(dir: &Vector<UInt8>, path: &[UInt8]) -> String {
+    if path.len() > 0 && path[0] == 0x2F {
+        return string_of(&path)
+    }
+    "{string_of(&dir[..])}/{string_of(&path)}"
+}
+
+struct Files: NoCopy {
+    line: Arc<RigLine>,
+    /// How many files were read for a line, how many images were made and given
+    /// back, and how many bytes the last read was for.
+    reads: Int,
+    made: Int,
+    dropped: Int,
+    /// The image given back last.
+    last_dropped: Int,
+}
+
+extension Files: ScriptHost {
+    func image_of(&var self, dir: &Vector<UInt8>, path: &[UInt8]) unsafe -> Int {
+        let name = absolute(&dir, &path)
+        if name == "/a/noexec" {
+            return 0 - TAG_DENIED
+        }
+        guard let bytes = content(name) else { return 0 - TAG_NOT_FOUND }
+        self.made = self.made + 1
+        // A file that holds bytes is no image: `procd` refuses it at the spawn.
+        if bytes.len() > 0 {
+            self.line.value().fail_next_create(Errno.ENOEXEC)
+        }
+        return self.made
+    }
+
+    func start_of(&var self, dir: &Vector<UInt8>, path: &[UInt8]) unsafe -> Result<Vector<UInt8>, Int> {
+        self.reads = self.reads + 1
+        guard let bytes = content(absolute(&dir, &path)) else { return TAG_NOT_FOUND }
+        var out = Vector<UInt8>()
+        var i = 0
+        while i < bytes.len() && i < SCRIPT_READ_MAX {
+            try! out.push(bytes.byte_at(i))
+            i = i + 1
+        }
+        return move out
+    }
+
+    func drop_image(&var self, id: Int) unsafe {
+        self.dropped = self.dropped + 1
+        self.last_dropped = id
+    }
+}
+
+func procs() -> Procs {
+    Procs.new(0, Guard(at: 0, stack: 0, len: 0))
+}
+
+func spec_for(image: Int) -> SpawnSpec {
+    var args = Vector<Vector<UInt8>>()
+    try! args.push(text("p"))
+    try! args.push(text("a"))
+    SpawnSpec(image: image, args: move args, env: Vector<Vector<UInt8>>(), cwd: text("/d"), fds: Vector<ChildFd>(),
+              flags: 0, pgroup: 0, umask: 18)
+}
+
+/// Spawn `path` through scripts: the answer, with the files and the line to ask.
+struct Run {
+    pid: Int,
+    failure: ScriptFailure?,
+}
+
+func spawn_path(files: &var Files, line: &RigLine, path: String) unsafe -> Run {
+    let dir = text("/d")
+    let image = files.image_of(&dir, &text(path)[..])
+    if image < 0 {
+        return Run(pid: 0 - 1, failure: None)
+    }
+    var spec = spec_for(image)
+    let given = text(path)
+    let p = procs()
+    match spawn_scripts(&var files, &p, &line, &var spec, &dir, &given[..]) {
+        case Ok(pid) -> Run(pid: pid, failure: None),
+        case Err(why) -> Run(pid: 0 - 1, failure: why),
+    }
+}
+
+func new_files() -> Files {
+    Files(line: try! Arc(value: RigLine.new()), reads: 0, made: 0, dropped: 0, last_dropped: 0)
+}
+
+func args_of(line: &RigLine, pid: Int, count: Int) -> String {
+    var out = StringBuilder()
+    var i = 0
+    while i < count {
+        if i > 0 {
+            try! out.append(";")
+        }
+        let one = line.arg_of(pid, i)
+        try! out.append(string_of(&one[..]))
+        i = i + 1
+    }
+    out.build()
+}
+
+func go_count(line: &RigLine) -> Int {
+    let trail = line.trail()
+    var n = 0
+    var i = 0
+    while i < trail.len() {
+        if trail[i] == ProcOp.SpawnGo as Int {
+            n = n + 1
+        }
+        i = i + 1
+    }
+    n
+}
+
+func is_spawn_errno(run: &Run, errno: Errno) -> Bool {
+    if let why = run.failure {
+        match why {
+            case Spawn(Failed(Refused(e))) -> return e == errno,
+            case _ -> return false,
+        }
+    }
+    false
+}
+
+func main() unsafe {
+    var files = new_files()
+    let line = files.line.copy()
+
+    // A program is no read, no second spawn and no request more.
+    let plain = spawn_path(&var files, &line.value(), "/bin/prog")
+    check(plain.pid > 0, "a program is spawned")
+    check(files.reads == 0 && go_count(&line.value()) == 1 && files.made == 1 && files.dropped == 1,
+          "with no read and one spawn")
+    check(args_of(&line.value(), plain.pid, 2) == "p;a", "and the call's arguments")
+
+    // An interpreter alone: its image is the spawn's, and argv is the
+    // interpreter, the script's path and the rest.
+    let one = spawn_path(&var files, &line.value(), "/bin/s1")
+    check(one.pid > 0, "a script is spawned")
+    check(files.reads == 1 && go_count(&line.value()) == 3, "after one read, with a spawn the more")
+    check(args_of(&line.value(), one.pid, 3) == "/bin/interp;/bin/s1;a", "argv is the interpreter, the path and the rest")
+    check(files.made == files.dropped, "each image is given back")
+    check(files.last_dropped == files.made, "the last is the interpreter's, which the second spawn used")
+
+    // The line's argument is one string with its spaces.
+    let two = spawn_path(&var files, &line.value(), "/bin/s2")
+    check(two.pid > 0 && args_of(&line.value(), two.pid, 4) == "/bin/interp;-x -y;/bin/s2;a", "an argument with spaces")
+
+    // A file that is no script is left to a shell.
+    let before = files.reads
+    let text_file = spawn_path(&var files, &line.value(), "/bin/plain")
+    check(is_spawn_errno(&text_file, Errno.ENOEXEC) && files.reads == before + 1, "a text file is ENOEXEC")
+    let blank = spawn_path(&var files, &line.value(), "/bin/blank")
+    check(is_spawn_errno(&blank, Errno.ENOEXEC), "a #! with no interpreter is ENOEXEC")
+
+    // A chain of five scripts is followed, a sixth is a loop, and a text at the
+    // end of five is no script.
+    let deep = spawn_path(&var files, &line.value(), "/bin/e0")
+    check(deep.pid > 0 &&
+          args_of(&line.value(), deep.pid, 7) == "/bin/interp;/bin/c3;/bin/c2;/bin/c1;/bin/c0;/bin/e0;a",
+          "five scripts deep")
+    let text_last = spawn_path(&var files, &line.value(), "/bin/t0")
+    check(is_spawn_errno(&text_last, Errno.ENOEXEC), "five scripts and a text")
+    let loops = spawn_path(&var files, &line.value(), "/bin/f0")
+    var too_deep = false
+    if let why = loops.failure {
+        match why {
+            case TooDeep -> { too_deep = true },
+            case _ -> {},
+        }
+    }
+    check(too_deep, "six are a loop")
+
+    // A missing interpreter, one that may not be executed, a relative one.
+    let missing = spawn_path(&var files, &line.value(), "/bin/missing")
+    var tag = 0
+    if let why = missing.failure {
+        match why {
+            case Interpreter(t) -> { tag = t },
+            case _ -> {},
+        }
+    }
+    check(tag == TAG_NOT_FOUND, "a missing interpreter is not found")
+    let denied = spawn_path(&var files, &line.value(), "/bin/noexecint")
+    tag = 0
+    if let why = denied.failure {
+        match why {
+            case Interpreter(t) -> { tag = t },
+            case _ -> {},
+        }
+    }
+    check(tag == TAG_DENIED, "an interpreter with no execute right is denied")
+    let relative = spawn_path(&var files, &line.value(), "/bin/relative")
+    check(relative.pid > 0 && args_of(&line.value(), relative.pid, 3) == "prog;/bin/relative;a",
+          "a relative interpreter is taken from the child's directory")
+    check(files.made == files.dropped, "every image is given back at the end")
+}

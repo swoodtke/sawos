@@ -26,6 +26,12 @@
 //!  5. The request goes in a short sequence of calls: `SpawnBegin` with the
 //!     first piece of the block, `SpawnArgs` for each further piece, `SpawnFds`
 //!     for a sibling of each planned inlet, `SpawnGo` for the pid.
+//!  6. A file the process server finds is no image (`ENOEXEC`) is read again,
+//!     its first bytes only, and when they are a `#!` line the sequence is made
+//!     again for the interpreter it names: argv becomes the interpreter, the
+//!     line's argument, the path the file was found by and argv from its second
+//!     string, as Linux's kernel makes it, up to `SCRIPT_DEPTH_MAX` scripts deep
+//!     (`ELOOP`). An ordinary program costs no request more.
 //!
 //! The block is never whole in this process. argv and envp lie scattered in
 //! the caller's memory, and a lent area is one range, so the block is made one
@@ -34,13 +40,14 @@
 
 import nsproto.{NAME_MAX, Request}
 import procproto.{ARG_MAX, BLOCK_HEADER_BYTES, FD_RECORD_BYTES, FD_ROOM, FDS_PER_MESSAGE,
-                  FLAG_EXEC, FLAG_NOSPAWN, FLAG_SETPGROUP, FLAG_SETSID, ProcRequest,
-                  SPAWN_META_MAX, SPAWN_PIECE, AREA_LEN_MAX}
+                  FLAG_EXEC, FLAG_NOSPAWN, FLAG_SETPGROUP, FLAG_SETSID, POINTER_BYTES, ProcRequest,
+                  SCRIPT_DEPTH_MAX, SCRIPT_READ_MAX, SPAWN_META_MAX, SPAWN_PIECE, AREA_LEN_MAX,
+                  script_line}
 import sosposix.cabi.views.{CStrings, Fd, PATH_MAX, Path}
 import sosposix.core.errno.{Errno}
 import sosposix.core.files.{open_new, stat_at_checked}
 import sosposix.core.io.{CALL, CARRY_BEGIN, CARRY_FDS, CARRY_KEEP_IMAGE, NAMESPACE, NO_ADOPT,
-                         clear_lends, lend_read}
+                         clear_lends, lend_read, lend_write, moved, transact_in}
 import sosposix.core.ns.{Dir, built_at, exchange, lend_path, resolve}
 import sosposix.core.ops.{finish}
 import sosposix.core.procs.{proc_call}
@@ -256,7 +263,7 @@ func end_plan() unsafe {
 
 func plan_and_send(path: Path, search: Bool, pathenv: Path, actions: &Vector<SpawnAction>,
                    attrs: &SpawnAttrs, argv: &CStrings, envp: &CStrings,
-                   arg_bytes: Int, replaces: Bool) -> Result<Int, Errno> {
+                   arg_bytes: Int, replaces: Bool) unsafe -> Result<Int, Errno> {
     var i = 0
     while i < actions.len() {
         try apply(&actions[i])
@@ -267,8 +274,39 @@ func plan_and_send(path: Path, search: Bool, pathenv: Path, actions: &Vector<Spa
     if meta > SPAWN_META_MAX {
         return Errno.ENOMEM
     }
+    HEAD.on = false
+    var target = path
+    var searching = search
+    var depth = 0
+    while {
+        let sent = send_image(target, searching, pathenv, &attrs, &argv, &envp, arg_bytes, meta,
+                              replaces)
+        match sent {
+            case Ok(pid) -> { return pid },
+            case Err(e) -> {
+                if e != Errno.ENOEXEC {
+                    return e
+                }
+            },
+        }
+        // The file is no image: a script names its interpreter. A file that is
+        // neither is `ENOEXEC` however deep it is.
+        target = try follow_script(&argv)
+        if depth == SCRIPT_DEPTH_MAX {
+            return Errno.ELOOP
+        }
+        depth = depth + 1
+        searching = false
+    }
+}
+
+/// Find the executable, send the request and answer the pid.
+func send_image(path: Path, search: Bool, pathenv: Path, attrs: &SpawnAttrs, argv: &CStrings,
+                envp: &CStrings, arg_bytes: Int, meta: Int,
+                replaces: Bool) unsafe -> Result<Int, Errno> {
     try find_image(path, search, pathenv)
-    start_block(&attrs, &argv, &envp, arg_bytes, meta, replaces)
+    let counted = try head_cost(&argv, arg_bytes)
+    start_block(&attrs, &argv, &envp, counted, meta, replaces)
     // An exec's `SpawnBegin` makes the process server post a fence behind the
     // signals in the signal pipe's ring, and hold the ones that come after it.
     let mark = fence_mark()
@@ -482,6 +520,7 @@ func has_slash(path: Path) unsafe -> Bool {
 /// Open `path` to execute, from the plan's directory, ask its server for the
 /// image and let the description go: the kernel side keeps the `Memory`.
 func try_image(path: Path) unsafe -> Result<Void, Errno> {
+    GIVEN = path
     let abs_len = try resolve(Dir.Cwd, path, 0)
     let conn = try free_conn()
     clear_lends()
@@ -495,6 +534,184 @@ func try_image(path: Path) unsafe -> Result<Void, Errno> {
     drop_conn(conn)
     let _ = try asked
     return
+}
+
+// =============================================================================
+// Scripts
+// =============================================================================
+
+/// The bytes the head of a script's argv can take: the path of the script, and
+/// for each interpreter the line's two strings with their NULs.
+static HEAD_BYTES: Int = PATH_MAX + (SCRIPT_DEPTH_MAX + 2) * (SCRIPT_READ_MAX + 2)
+
+/// The strings argv starts with once a script is followed, each with its NUL:
+/// they take the place of argv's first. `HEAD_NEXT` is where the next head is
+/// made while the present one is read.
+unsafe static var HEAD_TEXT: [UInt8; HEAD_BYTES] = [0; HEAD_BYTES]
+unsafe static var HEAD_NEXT: [UInt8; HEAD_BYTES] = [0; HEAD_BYTES]
+
+struct Head {
+    on: Bool,
+    /// How many strings it holds, and how many bytes they take with their NULs.
+    count: Int,
+    used: Int,
+}
+
+unsafe static var HEAD: Head = Head(on: false, count: 0, used: 0)
+
+/// The first bytes of the file being tried, as the line is read from.
+unsafe static var SCRIPT_BYTES: [UInt8; SCRIPT_READ_MAX] = [0; SCRIPT_READ_MAX]
+
+/// The path the file being tried was named by: the call's own, or the entry of
+/// `PATH` it was found by, or an interpreter's as the line wrote it.
+unsafe static var GIVEN: Path = Path(addr: 0, len: 0)
+
+/// How many strings argv has now.
+func argc(argv: &CStrings) unsafe -> Int {
+    if HEAD.on && argv.len() > 0 {
+        return HEAD.count + argv.len() - 1
+    }
+    if HEAD.on {
+        return HEAD.count
+    }
+    argv.len()
+}
+
+/// The bytes of argv's strings with their NULs now.
+func argv_text(argv: &CStrings) unsafe -> Int {
+    if not HEAD.on {
+        return argv.text_bytes()
+    }
+    if argv.len() == 0 {
+        return HEAD.used
+    }
+    let first = match argv.get(0, ARG_MAX) {
+        case Ok(p) -> p.len + 1,
+        case Err(_) -> 0,
+    }
+    HEAD.used + argv.text_bytes() - first
+}
+
+/// What argv and envp cost with the head in place of argv's first string:
+/// `E2BIG` past `ARG_MAX`. `counted` is what the call's own argv and envp cost.
+func head_cost(argv: &CStrings, counted: Int) unsafe -> Result<Int, Errno> {
+    if not HEAD.on {
+        return counted
+    }
+    var dropped = 0
+    if argv.len() > 0 {
+        // argv's first string and its pointer give way to the head.
+        dropped = argv.text_bytes() + HEAD.used - argv_text(&argv) + POINTER_BYTES
+    }
+    let total = counted - dropped + HEAD.used + HEAD.count * POINTER_BYTES
+    if total > ARG_MAX {
+        return Errno.E2BIG
+    }
+    return total
+}
+
+/// Write the head's strings into the block.
+func put_head() unsafe -> Result<Void, Errno> {
+    var at = 0
+    while at < HEAD.used {
+        var end = at
+        while HEAD_TEXT[end] != 0 {
+            end = end + 1
+        }
+        let base = ((&var HEAD_TEXT[0]) as UnsafePointer<UInt8>) as UInt
+        if BLOCK.text_put + (end - at) + 1 > BLOCK.text {
+            return Errno.EFAULT
+        }
+        try put_from(base + (at as UInt), end - at)
+        try put(0)
+        BLOCK.text_put = BLOCK.text_put + (end - at) + 1
+        at = end + 1
+    }
+    return
+}
+
+/// The file the last attempt named, read for a `#!` line: the interpreter's
+/// path, which argv now starts with. The file is read from its first bytes,
+/// through a description of its own. A file that holds no line is `ENOEXEC`,
+/// for a shell to run.
+func follow_script(argv: &CStrings) unsafe -> Result<Path, Errno> {
+    let n = try read_start(GIVEN)
+    let line = try script_line(&SCRIPT_BYTES[0..n]) catch { return Errno.ENOEXEC }
+    let base = ((&var SCRIPT_BYTES[0]) as UnsafePointer<UInt8>) as UInt
+    let current = ((&var HEAD_TEXT[0]) as UnsafePointer<UInt8>) as UInt
+    let next = ((&var HEAD_NEXT[0]) as UnsafePointer<UInt8>) as UnsafePointer<UInt8>
+    var used = 0
+    var count = 1
+    var need = line.interp_len + 1 + GIVEN.len + 1
+    if line.has_arg {
+        need = need + line.arg_len + 1
+    }
+    var skip = 0
+    if HEAD.on {
+        // The strings after the first of the present head stay.
+        while HEAD_TEXT[skip] != 0 {
+            skip = skip + 1
+        }
+        skip = skip + 1
+        need = need + (HEAD.used - skip)
+    }
+    if need > HEAD_BYTES {
+        return Errno.E2BIG
+    }
+    used = copy_string(next, used, base + (line.interp_at as UInt), line.interp_len)
+    if line.has_arg {
+        used = copy_string(next, used, base + (line.arg_at as UInt), line.arg_len)
+        count = count + 1
+    }
+    used = copy_string(next, used, GIVEN.addr, GIVEN.len)
+    count = count + 1
+    if HEAD.on {
+        var i = skip
+        while i < HEAD.used {
+            next[used] = HEAD_TEXT[i]
+            used = used + 1
+            i = i + 1
+        }
+        count = count + HEAD.count - 1
+    }
+    var k = 0
+    while k < used {
+        HEAD_TEXT[k] = next[k]
+        k = k + 1
+    }
+    HEAD = Head(on: true, count: count, used: used)
+    return Path(addr: current, len: line.interp_len)
+}
+
+/// Put the `len` bytes at `from` and a NUL into `to` at `at`; the next place.
+func copy_string(to: UnsafePointer<UInt8>, at: Int, from: UInt, len: Int) unsafe -> Int {
+    let source = from as UnsafePointer<UInt8>
+    var i = 0
+    while i < len {
+        to[at + i] = source[i]
+        i = i + 1
+    }
+    to[at + len] = 0
+    return at + len + 1
+}
+
+/// Read the first bytes of the file at `path`, taken from the plan's directory,
+/// into `SCRIPT_BYTES`: how many were read.
+func read_start(path: Path) unsafe -> Result<Int, Errno> {
+    let abs_len = try resolve(Dir.Cwd, path, 0)
+    let conn = try free_conn()
+    clear_lends()
+    lend_path(0, 0, abs_len)
+    let open = Request.open(0, 0)
+    let _ = try exchange(NAMESPACE, &open, conn)
+    clear_lends()
+    lend_write(0, ((&var SCRIPT_BYTES[0]) as UnsafePointer<UInt8>) as UInt, SCRIPT_READ_MAX)
+    let read = Request.read(UInt32.from(truncating: SCRIPT_READ_MAX))
+    let said = transact_in(conn, &read, false)
+    clear_lends()
+    drop_conn(conn)
+    let count = try said
+    return try moved(count, SCRIPT_READ_MAX)
 }
 
 // =============================================================================
@@ -534,7 +751,7 @@ func start_block(attrs: &SpawnAttrs, argv: &CStrings, envp: &CStrings, arg_bytes
             flags = flags | FLAG_NOSPAWN
         }
     }
-    let strings = argv.text_bytes() + envp.text_bytes()
+    let strings = argv_text(&argv) + envp.text_bytes()
     BLOCK = Block(flags: flags, pgroup: attrs.pgroup, blocked: holdable(blocked_set),
                   ignored: holdable(ignored_set), umask: STATE.umask, timer_left: left,
                   timer_interval: interval, length: meta + strings, arg_bytes: arg_bytes,
@@ -550,11 +767,15 @@ func start_block(attrs: &SpawnAttrs, argv: &CStrings, envp: &CStrings, arg_bytes
 /// that is not what the caller promised does, before a byte past the announced
 /// length is sent.
 func write_block(argv: &CStrings, envp: &CStrings) unsafe -> Result<Void, Errno> {
-    try put_u32(UInt32.from(truncating: argv.len()))
+    try put_u32(UInt32.from(truncating: argc(&argv)))
     try put_u32(UInt32.from(truncating: envp.len()))
     try put_u32(UInt32.from(truncating: BLOCK.fd_count))
     try put_u32(UInt32.from(truncating: cwd_len()))
     var i = 0
+    if HEAD.on {
+        try put_head()
+        i = 1
+    }
     while i < argv.len() {
         try put_entry(&argv, i)
         i = i + 1

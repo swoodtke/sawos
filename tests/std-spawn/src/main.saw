@@ -23,7 +23,11 @@
 //   threads    two threads that each start a child and wait for it, many
 //              times, while a third sends this process a signal it watches;
 //   inside     a child started in `data`, which finds `plain.txt` by that name
-//              alone, and so does the child it starts and gives no directory.
+//              alone, and so does the child it starts and gives no directory;
+//   scripts    a file with a `#!` line that names this program and one argument
+//              (macOS splits a longer line, so it has one word): the child is this program, and says the
+//              arguments it was given, the script's path among them; and one
+//              whose line names an interpreter that is not there.
 
 import std.console
 import std.data.{Data}
@@ -38,6 +42,16 @@ static CHILDREN: Int = 12
 static ROUNDS: Int = 20
 static LINES: Int = 150000
 
+/// The one argument a script's line gives this program, and where scripts are
+/// written: a place both a Mac and sawos have.
+func script_mode() -> String {
+    "scripted"
+}
+
+func script_path() -> String {
+    "/tmp/std-spawn-script"
+}
+
 func main() -> Int {
     let mode = try Env.argument(1) catch { "parent" }
     if mode == "echo" {
@@ -47,6 +61,22 @@ func main() -> Int {
     }
     if mode == "quick" {
         return 7
+    }
+    if mode == script_mode() {
+        // Run as a script's interpreter: the arguments after this one are the
+        // script's path and what it was given.
+        let all = try! Env.system_args()
+        var said = StringBuilder()
+        var at = 2
+        while at < all.len() {
+            if at > 2 {
+                try! said.append("|")
+            }
+            try! said.append(try! Env.argument(at))
+            at = at + 1
+        }
+        print("{}", said.build())
+        return 0
     }
     if mode == "hang" {
         while true {
@@ -145,6 +175,7 @@ func parent() {
     threads()
     storm()
     inside()
+    scripts()
 }
 
 /// A child started in a directory of its own, whose output is this program's.
@@ -155,6 +186,33 @@ func inside() {
         case Ok(status) -> print("inside: {}", status),
         case Err(e) -> print("inside: {}", e),
     }
+}
+
+/// A file with a `#!` line is started by the interpreter it names, with the line's
+/// one argument, the script's path and the arguments the program was given.
+func scripts() {
+    write_script("#!{me()} {script_mode()}\n")
+    var c = Command(program: script_path())
+    try! c.arg("x")
+    try! c.arg("y y")
+    c.pipe_stdout()
+    match c.output() {
+        case Ok(out) -> print("scripts: {} status {}", out.stdout.trim_end(), out.exit_code),
+        case Err(e) -> print("scripts: {}", e),
+    }
+    write_script("#!/no/such/interpreter\n")
+    match Command(program: script_path()).wait() {
+        case Ok(status) -> print("interpreter: ran, {}", status),
+        case Err(e) -> print("interpreter: {}", e),
+    }
+    let _ = File.remove(Path(s: script_path()))
+}
+
+/// The script file with `text` in it and the right to be executed, closed again
+/// before anybody starts it.
+func write_script(text: String) {
+    let file = try! File.create(Path(s: script_path()), mode: 0o755)
+    let _ = try! file.write(try! text.to_data())
 }
 
 func missing() {

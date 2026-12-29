@@ -1,0 +1,98 @@
+// The first line of a script as Linux's kernel reads it: the interpreter, the
+// one argument with its spaces, the blanks and the line's end, the cut at 256
+// bytes, and what is no script's line.
+
+import procproto.{script_line}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func bytes_of(text: String) -> Vector<UInt8> {
+    var out = Vector<UInt8>()
+    var i = 0
+    while i < text.len() {
+        try! out.push(text.byte_at(i))
+        i = i + 1
+    }
+    move out
+}
+
+func word(bytes: &Vector<UInt8>, at: Int, len: Int) -> String {
+    var out = StringBuilder()
+    var i = 0
+    while i < len {
+        try! out.append(Byte(bytes[at + i]))
+        i = i + 1
+    }
+    out.build()
+}
+
+/// The interpreter and the argument of `text`'s line, joined by `|`, with no `|`
+/// when there is no argument, or "none".
+func read(text: String) -> String {
+    let bytes = bytes_of(text)
+    match script_line(&bytes[..]) {
+        case Ok(line) -> if line.has_arg {
+            "{word(&bytes, line.interp_at, line.interp_len)}|{word(&bytes, line.arg_at, line.arg_len)}"
+        } else {
+            word(&bytes, line.interp_at, line.interp_len)
+        },
+        case Err(_) -> "none",
+    }
+}
+
+func filler(n: Int) -> String {
+    var out = StringBuilder()
+    var i = 0
+    while i < n {
+        try! out.append("a")
+        i = i + 1
+    }
+    out.build()
+}
+
+func main() {
+    check(read("#!/bin/sh\nexit 0\n") == "/bin/sh", "an interpreter alone")
+    check(read("#!/bin/sh -e\n") == "/bin/sh|-e", "an interpreter and its argument")
+    check(read("#!/usr/bin/env python3 -u -O\n") == "/usr/bin/env|python3 -u -O",
+          "the argument is the whole rest, spaces in it")
+    check(read("#!  \t/bin/sh \t -x  \t\n") == "/bin/sh|-x", "blanks around are dropped")
+    check(read("#!/bin/sh   \n") == "/bin/sh", "blanks after the interpreter are no argument")
+    check(read("#!/bin/sh -x") == "/bin/sh|-x", "a line the file ends in")
+    check(read("#!/bin/sh\r\n") == "/bin/sh\r", "a carriage return is part of the word")
+    check(read("#!/bin/sh -x\n#!/other\n") == "/bin/sh|-x", "the first line only")
+    check(read("") == "none", "an empty file")
+    check(read("#") == "none", "one byte")
+    check(read("echo hi\n") == "none", "no #!")
+    check(read(" #!/bin/sh\n") == "none", "the #! is the first two bytes")
+    check(read("#!\n") == "none", "no interpreter")
+    check(read("#! \t \n") == "none", "only blanks")
+    check(read("#!") == "", "the mark alone names an interpreter with no name")
+
+    // A zero byte ends a word, and what is behind it is not the line's.
+    check(read("#!/bin/sh -x\0junk more\nexit\n") == "/bin/sh|-x", "a zero byte ends the argument")
+    check(read("#!/bin/sh\0junk more\nexit\n") == "/bin/sh", "and the interpreter, with no argument behind it")
+    check(read("#!\0/bin/sh\n") == "", "one before the interpreter leaves it no name")
+    check(read("#!/bin/sh -x  \0\n") == "/bin/sh|-x  ", "the blanks before one are the argument's")
+
+    // A file that ends in its line is read as one with a zero byte there.
+    check(read("#!/bin/sh -x  ") == "/bin/sh|-x  ", "the blanks before the file's end are the argument's")
+    check(read("#!/bin/sh  ") == "/bin/sh|", "and with none, the argument is empty")
+
+    // 256 bytes without a newline: the argument ends at the last of them. The
+    // interpreter may end at the last one, and one that nothing ends is refused.
+    check(read("#!/bin/sh {filler(300)}\n") == "/bin/sh|{filler(245)}", "a cut argument")
+    check(read("#!{filler(252)} {filler(300)}") == filler(252), "an interpreter that ends one byte before the last")
+    check(read("#!{filler(253)} {filler(300)}") == filler(253), "and at the last")
+    check(read("#!{filler(254)} {filler(300)}") == "none", "one that ends behind it may be cut")
+    check(read("#!{filler(300)}\n") == "none", "one with no end at all")
+    check(read("#!{filler(254)}") == "none", "one the file ends in, 256 bytes with the mark")
+    check(read("#!{filler(253)}") == filler(253), "and one byte shorter")
+    // A newline within the 256 bytes makes the line whole.
+    check(read("#!/bin/sh {filler(200)}\n") == "/bin/sh|{filler(200)}", "a long argument with its newline")
+    check(read("#!/bin/sh {filler(245)}\n") == "/bin/sh|{filler(245)}", "one whose newline is the last byte")
+}

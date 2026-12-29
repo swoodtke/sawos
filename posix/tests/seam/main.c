@@ -218,6 +218,8 @@ static const struct {
 	{ "errno_failures", errno_failures },
 	{ "errno_kept", errno_kept },
 	{ "errno_handler", errno_handler },
+	{ "script_spawn", script_spawn },
+	{ "script_exec", script_exec },
 	{ "child-pipe-writer", child_pipe_writer },
 	{ "child-exit-flush", child_exit_flush },
 	{ "child-hold", child_hold },
@@ -243,6 +245,16 @@ int main(int argc, char **argv)
 	const char *mode = argc > 1 ? argv[1] : "";
 	size_t i;
 
+	/* A script's interpreter is given its line's argument as the mode, or the
+	 * script's path when the line has none. */
+	if (strcmp(mode, "child-script-exec") == 0) {
+		child_script_exec(argc, argv);
+		return 0;
+	}
+	if (strncmp(mode, "child-script", 12) == 0 || mode[0] == '/') {
+		child_script(argc, argv);
+		return 0;
+	}
 	if (strcmp(mode, "child-args") == 0) {
 		child_args(argc, argv);
 		return failure_count ? 1 : 0;

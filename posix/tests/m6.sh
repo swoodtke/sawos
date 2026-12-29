@@ -115,5 +115,11 @@ echo "m6: process substitution is cut"
 cat <(echo x)
 echo "m6: process substitution status $?"
 
+echo "m6: a script with a #! line runs under env"
+printf '#!/bin/sh\necho "m6: env runs $1"\n' > /tmp/shebang.sh
+chmod +x /tmp/shebang.sh
+env /tmp/shebang.sh args
+echo "m6: env status $?"
+
 echo "m6: end"
 exit 3

@@ -6,7 +6,7 @@
 // `procproto`'s own reader.
 
 import nsproto.{FileKind, Frame, NsErr, NsOp, NsStat, OpenedFile, Reply as NsReply, Request}
-import procproto.{BlockView, Errno as ProcErrno, FLAG_EXEC, FLAG_NOSPAWN,
+import procproto.{ARG_MAX, BlockView, Errno as ProcErrno, FLAG_EXEC, FLAG_NOSPAWN,
                   FLAG_SETPGROUP, FLAG_SETSID, FdKind, ProcBody, ProcOp, ProcRequest,
                   RECORD_EXEC, RECORD_HEADER_BYTES, RECORD_NOSPAWN, RecordHeader,
                   Reply as ProcReply, SPAWN_PIECE, POINTER_BYTES, BlockBuilder, write_header}
@@ -57,7 +57,7 @@ func check(ok: Bool, what: String) {
 // =============================================================================
 
 /// The namespace's files: a path, its kind, and what an `Image` of it answers.
-static FILES: Int = 12
+static FILES: Int = 31
 
 /// The paths the fake namespace knows, in the order of `FILE_KIND` and
 /// `FILE_IMAGE`: the answer of `Image` is `NsErr` as a number, 0 for `Ok`.
@@ -74,7 +74,52 @@ func file_path(n: Int) -> String {
         case 8 -> "/d/sub",
         case 9 -> "/d/sub/f2",
         case 10 -> "/bin/bad",
-        case _ -> "/d/prog",
+        case 11 -> "/d/prog",
+        case 12 -> "/bin/s1",
+        case 13 -> "/bin/interp",
+        case 14 -> "/bin/s2",
+        case 15 -> "/bin/plain",
+        case 16 -> "/bin/c0",
+        case 17 -> "/bin/c1",
+        case 18 -> "/bin/c2",
+        case 19 -> "/bin/c3",
+        case 20 -> "/bin/e0",
+        case 21 -> "/bin/missing",
+        case 22 -> "/bin/noexecint",
+        case 23 -> "/bin/relative",
+        case 24 -> "/bin/blank",
+        case 25 -> "/bin/f0",
+        case 26 -> "/bin/t0",
+        case 27 -> "/bin/t1",
+        case 28 -> "/bin/t2",
+        case 29 -> "/bin/t3",
+        case _ -> "/bin/t4",
+    }
+}
+
+/// What a file holds: nothing for a program, which the fake takes as an image,
+/// and the bytes a script's reader is given for the rest.
+func file_content(n: Int) -> String {
+    match n {
+        case 12 -> "#!/bin/interp\n",
+        case 14 -> "#!/bin/interp -x -y\n",
+        case 15 -> "echo hi\n",
+        case 16 -> "#!/bin/c1\n",
+        case 17 -> "#!/bin/c2\n",
+        case 18 -> "#!/bin/c3\n",
+        case 19 -> "#!/bin/interp\n",
+        case 20 -> "#!/bin/c0\n",
+        case 21 -> "#!/bin/nonesuch\n",
+        case 22 -> "#!/a/noexec\n",
+        case 23 -> "#!prog\n",
+        case 24 -> "#!\n",
+        case 25 -> "#!/bin/e0\n",
+        case 26 -> "#!/bin/t1\n",
+        case 27 -> "#!/bin/t2\n",
+        case 28 -> "#!/bin/t3\n",
+        case 29 -> "#!/bin/t4\n",
+        case 30 -> "#!/bin/plain\n",
+        case _ -> "",
     }
 }
 
@@ -112,6 +157,14 @@ unsafe static var FILE_OF: [Int; 128] = [0 - 1; 128]
 unsafe static var RELEASED: [Int; 128] = [0; 128]
 unsafe static var RELEASE_AT: [Int; 128] = [0 - 1; 128]
 unsafe static var NS_CALLS: Int = 0
+
+/// How many reads of a file's start the fake served, how many bytes the last
+/// asked for, and which file the image `SpawnBegin` carried was of (a file with
+/// content is no image: `SpawnGo` answers `ENOEXEC`).
+unsafe static var SCRIPT_READS: Int = 0
+unsafe static var SCRIPT_ASKED: Int = 0
+unsafe static var IMAGE_FILE: Int = -1
+unsafe static var CARRIED_FILE: Int = -1
 
 /// The images kept and the images a `SpawnBegin` carried.
 unsafe static var KEPT: Int = 0
@@ -321,6 +374,27 @@ func ns_call(c: UnsafePointer<IoCall>, req: &Request) unsafe {
     set_ns_reply(c, &NsReply.stat(&st))
 }
 
+/// A read of the file `file` from its start: what the area takes of its content.
+func serve_start(c: UnsafePointer<IoCall>, file: Int, asked: Int) unsafe {
+    NS_CALLS = NS_CALLS + 1
+    SCRIPT_READS = SCRIPT_READS + 1
+    SCRIPT_ASKED = asked
+    let l = c[0].areas[0]
+    check(l.write, "a read is lent to be written")
+    let text = file_content(file)
+    var n = text.len()
+    if n > (l.len as Int) {
+        n = l.len as Int
+    }
+    let to = l.addr as UnsafePointer<UInt8>
+    var i = 0
+    while i < n {
+        to[i] = text.byte_at(i)
+        i = i + 1
+    }
+    set_ns_reply(c, &NsReply.count(n as UInt64))
+}
+
 /// An `Image` on the connection of an opened file.
 func image_call(c: UnsafePointer<IoCall>, conn: Int) unsafe {
     check(c[0].carry == CARRY_KEEP_IMAGE, "an Image asks the kernel side to keep the memory")
@@ -332,6 +406,7 @@ func image_call(c: UnsafePointer<IoCall>, conn: Int) unsafe {
         return
     }
     KEPT = KEPT + 1
+    IMAGE_FILE = file
     set_ns_reply(c, &NsReply.count(100))
 }
 
@@ -377,6 +452,7 @@ func proc_call(c: UnsafePointer<IoCall>) unsafe {
             check(c[0].carry == CARRY_BEGIN, "SpawnBegin carries the image")
             check(KEPT == USED + 1, "and one image is kept for it")
             USED = USED + 1
+            CARRIED_FILE = IMAGE_FILE
             B_FLAGS = flags
             B_PGROUP = pgroup
             B_BLOCKED = blocked
@@ -416,7 +492,9 @@ func proc_call(c: UnsafePointer<IoCall>) unsafe {
             check_nothing_carried(c)
             GO_PENDING = pending
             check(GOT == B_LENGTH, "SpawnGo comes once the block is whole")
-            if GO_ERRNO != 0 {
+            if CARRIED_FILE >= 0 && file_content(CARRIED_FILE).len() > 0 {
+                proc_reply(c, ProcOp.SpawnGo, &ProcReply.refused(ProcErrno.ENOEXEC))
+            } else if GO_ERRNO != 0 {
                 proc_reply(c, ProcOp.SpawnGo, &ProcReply.refused(proc_errno(GO_ERRNO)))
             } else {
                 proc_reply(c, ProcOp.SpawnGo, &ProcReply.with_id(42))
@@ -556,6 +634,10 @@ func fake_call(conn: Int, call: UInt) unsafe sync -> Int {
         ns_call(c, &req)
         return CALL_OK
     }
+    if req.op == NsOp.Read && FILE_OF[conn] >= 0 {
+        serve_start(c, FILE_OF[conn], req.a as Int)
+        return CALL_OK
+    }
     if req.op == NsOp.Read || req.op == NsOp.Write {
         FILE_OPS[FILE_COUNT] = req.op as Int
         FILE_WAKEABLE[FILE_COUNT] = c[0].wakeable
@@ -680,6 +762,9 @@ func fake_timer_disarm() sync -> Int {
 /// Forget what the fakes have seen.
 func forget() unsafe {
     FILE_COUNT = 0
+    SCRIPT_READS = 0
+    IMAGE_FILE = -1
+    CARRIED_FILE = -1
     NS_WAKEABLE = false
     P_WAKEABLE = [false; 128]
     OPENS = 0
@@ -1057,7 +1142,8 @@ func the_search() unsafe {
     forget()
     check(fails(spawn(str("/bin/bad"), false, str("/"), &actions, &SpawnAttrs.none(), &cs(&argv, 0), &envp), Errno.ENOEXEC),
           "an Image that answers ENOEXEC is ENOEXEC")
-    check(P_COUNT == 0 && RELEASED[0] == 1, "the server is not asked, and the description is released")
+    check(P_COUNT == 0 && RELEASED[0] == 2, "the server is not asked, and both descriptions are released")
+    check(SCRIPT_READS == 1 && OPENS == 2, "the empty file is read for a line, and has none")
     // A name past NAME_MAX and the empty name.
     forget()
     check(fails(spawn(str(""), true, str("/a"), &actions, &SpawnAttrs.none(), &cs(&argv, 0), &envp), Errno.ENOENT),
@@ -1073,6 +1159,128 @@ func the_search() unsafe {
     forget()
     check(fails(spawn(str("/nonesuch"), false, str("/"), &actions, &SpawnAttrs.none(), &cs(&argv, 0), &envp), Errno.ENOENT),
           "a missing path is ENOENT")
+}
+
+/// Whether the block's argv is `want`, string by string, as a list of the words
+/// joined by `;`.
+func argv_is(want: String) unsafe -> Bool {
+    let view = block_view()
+    var got = StringBuilder()
+    var i = 0
+    while i < view.argc {
+        let one = view.arg(&BLOCK[0..GOT], i)
+        if i > 0 {
+            try! got.append(";")
+        }
+        var k = 0
+        while k < one.len {
+            try! got.append(Byte(BLOCK[one.offset + k]))
+            k = k + 1
+        }
+        i = i + 1
+    }
+    got.build() == want
+}
+
+/// How many `SpawnGo`s the server was sent.
+func go_count() unsafe -> Int {
+    var n = 0
+    var i = 0
+    while i < P_COUNT {
+        if P_OPS[i] == (ProcOp.SpawnGo as Int) {
+            n = n + 1
+        }
+        i = i + 1
+    }
+    n
+}
+
+/// A spawn of `path` (searched along `pathenv` when `search`) with argv `p a`.
+func script_spawn(path: String, search: Bool, pathenv: String) unsafe -> Result<Int, Errno> {
+    var argv = Vector<Path>()
+    try! argv.push(str("p"))
+    try! argv.push(str("a"))
+    var envp = Vector<Path>()
+    try! envp.push(str("X=1"))
+    spawn(str(path), search, str(pathenv), &no_actions(), &SpawnAttrs.none(), &cs(&argv, 0), &cs(&envp, 1))
+}
+
+/// A file that is no image and begins with `#!` starts its interpreter.
+func the_scripts() unsafe {
+    start_process(0)
+    STRINGS_AT = 0
+
+    // A program is no request more: it is not read, and it is sent once.
+    forget()
+    check(ok_pid(script_spawn("/bin/prog", false, "/")) == 42, "a program")
+    check(SCRIPT_READS == 0 && go_count() == 1 && OPENS == 1, "costs no read, no second spawn, no second open")
+    check(argv_is("p;a"), "and its argv is the call's")
+
+    // An interpreter alone: argv is the interpreter, the script's path, the rest.
+    forget()
+    check(ok_pid(script_spawn("/bin/s1", false, "/")) == 42, "a script")
+    check(SCRIPT_READS == 1 && SCRIPT_ASKED == 256, "its first 256 bytes are read, once")
+    check(go_count() == 2 && OPENS == 3, "the spawn is made again for the interpreter")
+    check(open_is(1, "/bin/s1") && OPEN_FLAGS[1] == 0 && open_is(2, "/bin/interp"),
+          "the script is read, not executed, and the interpreter is opened to execute")
+    check(argv_is("/bin/interp;/bin/s1;a"), "argv is the interpreter, the script's path and the rest")
+    check(RELEASED[0] == 3, "every description is released")
+
+    // The line's argument is one string, spaces in it.
+    forget()
+    check(ok_pid(script_spawn("/bin/s2", false, "/")) == 42, "a script with an argument")
+    check(argv_is("/bin/interp;-x -y;/bin/s2;a"), "the argument is one string")
+
+    // The path the script is found by, along PATH.
+    forget()
+    check(ok_pid(script_spawn("s1", true, "/a:/bin")) == 42, "a script found along PATH")
+    check(argv_is("/bin/interp;/bin/s1;a"), "is named by the path it was found at")
+
+    // A file that is not a script is left for a shell.
+    forget()
+    check(fails(script_spawn("/bin/plain", false, "/"), Errno.ENOEXEC), "a text file with no #! is ENOEXEC")
+    check(go_count() == 1 && SCRIPT_READS == 1, "after one read")
+    forget()
+    check(fails(script_spawn("/bin/blank", false, "/"), Errno.ENOEXEC), "a #! with no interpreter is ENOEXEC")
+
+    // An interpreter that is a script: argv has each level's, the first last.
+    forget()
+    check(ok_pid(script_spawn("/bin/e0", false, "/")) == 42, "five scripts deep")
+    check(go_count() == 6 && SCRIPT_READS == 5, "is five interpreters")
+    check(argv_is("/bin/interp;/bin/c3;/bin/c2;/bin/c1;/bin/c0;/bin/e0;a"),
+          "each is named by the path it was started by")
+    forget()
+    check(fails(script_spawn("/bin/f0", false, "/"), Errno.ELOOP), "six scripts deep is ELOOP")
+    check(go_count() == 6, "after five interpreters")
+    forget()
+    check(fails(script_spawn("/bin/t0", false, "/"), Errno.ENOEXEC), "five scripts and a text is ENOEXEC")
+
+    // A missing interpreter, one that may not be executed, a relative one.
+    forget()
+    check(fails(script_spawn("/bin/missing", false, "/"), Errno.ENOENT), "a missing interpreter is ENOENT")
+    forget()
+    check(fails(script_spawn("/bin/noexecint", false, "/"), Errno.EACCES), "an interpreter with no execute right is EACCES")
+    forget()
+    check(ok_pid(script_spawn("/bin/relative", false, "/")) == 42, "a relative interpreter")
+    check(open_is(2, "/d/prog") && argv_is("prog;/bin/relative;a"), "is taken from the working directory")
+
+    // What the head costs counts against the limit.
+    forget()
+    var argv = Vector<Path>()
+    try! argv.push(str("p"))
+    try! argv.push(big(ARG_MAX - 35, 0x61))
+    check(ok_pid(spawn(str("/bin/prog"), false, str("/"), &no_actions(), &SpawnAttrs.none(), &cs(&argv, 0), &strings())) == 42,
+          "an argv of exactly the limit")
+    forget()
+    check(fails(spawn(str("/bin/s1"), false, str("/"), &no_actions(), &SpawnAttrs.none(), &cs(&argv, 0), &strings()),
+                Errno.E2BIG), "a script's interpreter and path put it over")
+
+    // An exec reads the line too, and keeps its flag.
+    forget()
+    var one = Vector<Path>()
+    try! one.push(str("p"))
+    check(fails(exec(str("/bin/s1"), &cs(&one, 0), &strings()), Errno.EIO), "an exec of a script goes through")
+    check(B_FLAGS == FLAG_EXEC && argv_is("/bin/interp;/bin/s1"), "with its flag and the interpreter's argv")
 }
 
 /// The attributes become the child's state.
@@ -2089,6 +2297,7 @@ func main() {
     the_plan()
     the_search()
     the_state()
+    the_scripts()
     the_exec()
     the_answers()
     wait_and_kill()
