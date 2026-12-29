@@ -628,7 +628,14 @@ failed (a mutant that passes, that does not compile, or whose edit matches no or
 several places is a failure); a mutant red as it must be prints nothing. They
 run with
 the packages' tests in an unnarrowed `make sos-test`, `-j N` at a time in one
-pool (`_test_hosted`), the first failure in the rows' order ending the run;
+pool (`_test_hosted`), the first failure in the rows' order ending the run,
+with the runner's own checks (`_wipe_and_seed_checks`, one after another) in a
+process of their own beside them (`_BesideChecks`: this script with
+`--beside-checks BLADE`, since the checks patch the runner's module and
+`os.environ` for a moment, which no thread beside the builds may see). It is
+ended with all it started when the run ends early; its time is a phase of its
+own, and what its commands counted is not in the summary; a failure of
+theirs, its text, is the run's once the hosted tests have ended;
 `--mutant NAME` (repeatable,
 comma-separated, or `all`) runs some alone. A package's scenarios are tests
 that pass on its real code, and each rule one holds gets a row.
@@ -811,7 +818,11 @@ depend on (musl).
   they name, and none that a depfile of its C compiles or its link names, or
   the `.inputs` list of an object from Blade's own store, which has no depfile
   (`what_was_read`). Any other is built in the mutant's tree. C with neither
-  a depfile nor a list, or with a list of another form, is refused.
+  a depfile nor a list, or with a list of another form, is refused. The
+  packages the runner makes of the sawlang programs, under
+  `.build/sawlang/SHARD/pkgs`, are the tree's own in a mutant's copy too (the
+  one place under a `.build` the store knows, `package_place`), so a mutant of
+  the shard's image builds only what its edit reaches.
 - One build of a kind compiles and the others wait until Blade's store has its
   objects (`one_compiles`): of the builds of one process that differ in its
   script, and of the processes that share a package's C. The locks are
@@ -959,20 +970,32 @@ fetched into `~/.cache/sawos/<sha>/`, and runs the tree's `tools/product.py`
 through the link, which builds Blade and the builder as the runner does and
 boots with the runner's own code; its `flash` has `sosimage flash` build a
 board image (the profile's `board_link_args`) and print its SHA-256, board
-and `esptool` line, and runs nothing. After every profile, `make sos-test`
-runs the product phase (`_product_phase`): `tools/product.py new` makes a
-scratch product outside the tree, `tests/product/` is copied in, and its
-`tools/sawos.py` builds, tests and runs its images on riscv32 with
-`SAWOS_ROOT` naming the tree, beside a row for each refusal of the two
-tools. Nothing reaches the network: every run has a sawos cache of its own
+and `esptool` line, and runs nothing. `make sos-test` runs the product phase
+(`_product_phase`) beside the profiles' cases, from the first profile on, on a thread of its own
+(`_BesidePhase`): `tools/product.py new` makes a scratch product outside the
+tree, `tests/product/` is copied in, and its `tools/sawos.py` builds, tests
+and runs its images on riscv32 with `SAWOS_ROOT` naming a copy of the tree
+(`_phase_tree`, a clone of the pristine copy with a `.git` that names this
+checkout's repository), beside a row for each refusal of the two tools. The
+copy has Blade, `.sawlang` and the image builder of its own, since the
+builder is built in place and a case reads the tree's;
+`product_builder_unchanged` holds the tree's builder to the digest it had and
+the files that git tracks to the stamp taken before (`_tree_stamp`). Each
+command of the phase holds one of the run's `-j N` job slots (`_SLOTS`), as each
+item of a case pool does. Its rows are printed after the cases', a failing one
+is also named when it fails, and the run is red; a run that ends early, by an
+interrupt of a mere wait too (`_wait_or_end`), ends its commands (`_CANCEL`).
+Its time is a lap of its own, `product (beside the cases)`. `--mutant
+product_beside,product_beside_red` holds these rules. Nothing reaches the
+network: every run has a sawos cache of its own
 and a git limited to local transports (`_product_run`). The S3 and ESP32
 smokes each end with the same phase for the template's image of their board
 (`hello-esp32s3`, `hello-esp32`): `test`, `flash`'s lines held to the board
 image it wrote, a build at `rom` and one at another clock key (a product
 image that states no clock key builds at `pll80` on both boards), and the
-refusals of a key and a value it does not list. Each phase rebuilds
-the builder in place, as a product does, and fails unless it is the same
-binary. `--case product` runs a phase alone.
+refusals of a key and a value it does not list. A smoke's phase runs after
+its cases and rebuilds the builder in place, as a product does, and fails
+unless it is the same binary. `--case product` runs a phase alone.
 
 Implementers run targeted tests while implementing: the cases the change
 affects, selected with `--case a,b` (comma-separated or repeated) and, for one

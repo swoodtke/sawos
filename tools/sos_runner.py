@@ -87,6 +87,7 @@ import argparse
 import ast
 import atexit
 import bisect
+import collections
 import concurrent.futures
 import contextlib
 import functools
@@ -2488,6 +2489,72 @@ class _CommandTree:
 # The longest the runner goes between two looks at a command's tree.
 WATCH_PAUSE_S = 0.25
 
+# Set when the run is ending early (an exception or an interrupt on the main
+# thread): every command being watched is ended with its whole tree at its
+# next look, so a thread that runs commands beside the main one leaves no
+# process behind.
+_CANCEL = threading.Event()
+
+
+class _Slots:
+    """The run's job slots, `-j N` of them: a unit of work that is not on the
+    thread that holds the run (a case's worker in a pool, a command of the
+    product phase) holds one while it runs, so the machine is never given more
+    work than the cores `-j` names. Unconfigured (`limit` None) a slot is
+    free, and only the count is kept, which `high` records for the checks."""
+
+    def __init__(self):
+        self._cond = threading.Condition()
+        self._queue = collections.deque()
+        self.limit = None
+        self.active = 0
+        self.high = 0
+
+    def configure(self, limit):
+        with self._cond:
+            self.limit = limit
+            self.active = self.high = 0
+
+    @contextlib.contextmanager
+    def hold(self):
+        # In the order they asked, so that a thread that asks for one slot
+        # after another is not kept from them by pools that ask at once.
+        turn = object()
+        with self._cond:
+            self._queue.append(turn)
+            while (self._queue[0] is not turn or (
+                    self.limit is not None and self.active >= self.limit)):
+                self._cond.wait()
+            self._queue.popleft()
+            self.active += 1
+            self.high = max(self.high, self.active)
+            self._cond.notify_all()
+        try:
+            yield
+        finally:
+            with self._cond:
+                self.active -= 1
+                self._cond.notify_all()
+
+
+_SLOTS = _Slots()
+_SLOT_LOCAL = threading.local()
+
+
+@contextlib.contextmanager
+def _in_slot():
+    """A job slot for the calling thread's work, unless it holds one already
+    (the work of a worker that holds one is the worker's)."""
+    if getattr(_SLOT_LOCAL, "held", False):
+        yield
+        return
+    with _SLOTS.hold():
+        _SLOT_LOCAL.held = True
+        try:
+            yield
+        finally:
+            _SLOT_LOCAL.held = False
+
 
 def _watch_command(proc, timeout, memory):
     """Waits for `proc`, looking at its tree every `WATCH_PAUSE_S`: a test
@@ -2518,6 +2585,9 @@ def _watch_command(proc, timeout, memory):
                    f"{memory // 2**20} MB")
             break
         pause = min(pause * 2, WATCH_PAUSE_S)
+        if _CANCEL.is_set():
+            why = "was cancelled, the run being at its end"
+            break
     tree.end()
     # Nothing is left to hold the pipes, unless a process was never seen.
     try:
@@ -2528,6 +2598,15 @@ def _watch_command(proc, timeout, memory):
 
 
 def _run_ended(cmd, stdin, timeout=None, memory=None, **kw):
+    """`_run_started`, in a job slot when the thread runs its commands one at
+    a time beside the pools' (`_SLOT_LOCAL.per_command`, the product phase's):
+    the command's time does not begin before it has one."""
+    with (_in_slot() if getattr(_SLOT_LOCAL, "per_command", False)
+          else contextlib.nullcontext()):
+        return _run_started(cmd, stdin, timeout, memory, **kw)
+
+
+def _run_started(cmd, stdin, timeout=None, memory=None, **kw):
     """Runs `cmd` to completion with `stdin` as its standard input. The
     command stays in the runner's process group, so a signal sent to the
     group reaches it. Past `timeout` seconds, or when its processes together
@@ -3170,9 +3249,20 @@ def _map_ordered(jobs, items, work, phase=None):
     between its submission and its start, the wait for a job slot, is
     recorded under it.
     """
+    inherited = getattr(_SLOT_LOCAL, "held", False)
+
+    def slotted(item):
+        # Each item holds one of the run's job slots (`_Slots`) while it
+        # works, beside whatever else the run has at work; a pool started by
+        # a worker that holds one shares it.
+        if inherited:
+            return work(item)
+        with _in_slot():
+            return work(item)
+
     if jobs <= 1 or len(items) <= 1:
         for item in items:
-            yield work(item)
+            yield slotted(item)
         return
     submitted = time.monotonic()
 
@@ -3183,10 +3273,10 @@ def _map_ordered(jobs, items, work, phase=None):
             w[0] += 1
             w[1] += queued
             w[2] = max(w[2], queued)
-        return work(item)
+        return slotted(item)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
-        futures = [pool.submit(timed if phase else work, item)
+        futures = [pool.submit(timed if phase else slotted, item)
                    for item in items]
         try:
             for fut in futures:
@@ -3470,12 +3560,13 @@ BLADE_STORE_DIR = os.path.join("~", ".cache", "sawos-blade")
 BLADE_STORE_ENTRIES = "16384"
 
 
-def _environ():
+def _environ(base=None):
     """The environment a build tool of this run is started with: this
-    process's, less the Wi-Fi variables when this run is the gate, and with
-    the run's build store, and Blade's store of objects where the runner keeps
-    it, with room for what a gate builds."""
-    env = _scrub(dict(os.environ))
+    process's (or `base`, when a probe holds variables this process does not),
+    less the Wi-Fi variables when this run is the gate, and with the run's
+    build store, and Blade's store of objects where the runner keeps it, with
+    room for what a gate builds."""
+    env = _scrub(dict(os.environ if base is None else base))
     env.setdefault("BLADE_CACHE_DIR", os.path.expanduser(BLADE_STORE_DIR))
     env.setdefault("BLADE_CACHE_ENTRIES", BLADE_STORE_ENTRIES)
     if _STORE is not None:
@@ -7028,6 +7119,25 @@ def _check_build_store(part=None, broken=None, meet=0.5):
                  f"ran {runs() - before} times, not once and once to hold it: "
                  f"{answers}")
 
+        if part in (None, "made"):
+            # A package the runner makes under `.build/sawlang` is known to
+            # the store: asked for three times, it runs once and once to be
+            # held, as any other.
+            store = reset()
+            made = os.path.join(scratch, ".build", "sawlang", "s", "pkgs", "p")
+            write(os.path.join(made, "Saw.toml"), '[package]\nname = "p"\n')
+            write(os.path.join(made, "src", "lib.saw"), "p p")
+            write(os.path.join(scratch, ".build", "sawlang", "s", "shared",
+                               "p"), "header p")
+            before = runs()
+            for i in range(3):
+                argv, _cwd, env, _path = process(f"sl{i}")
+                last = ask(store, (argv, made, env, _path))
+            need(runs() - before == 2,
+                 "a package made under .build/sawlang, asked for three "
+                 f"times, ran {runs() - before} times, not once and once to "
+                 f"be held: {last[:2]}")
+
         def mutant(name, edits):
             """A changed copy of the tree: `edits` is `{file: text}`."""
             at = os.path.join(".build", "pkg-mutants", name)
@@ -7334,6 +7444,10 @@ BUILD_STORE_BROKEN = {
     "a std build's file's bytes not in its key":
         ("std", 'modules.append(["image file", self.said])',
          'pass', "its triple changed"),
+    "the packages under .build/sawlang not known":
+        ("made", '    made = rel[:2] == [".build", "sawlang"] and ".build" '
+                 'not in rel[2:]\n', "    made = False\n",
+         "a package made under .build/sawlang"),
     "a list of another form read":
         ("stored", 'if head != "inputs":', "if False:",
          "inputs are strange"),
@@ -8452,6 +8566,265 @@ def _check_command_ends_whole_red():
          "left its processes running"),
         ("root_only", "        todo = self.alive()\n",
          "        todo = [self.root]\n", "left its processes running")])
+
+
+def _check_product_beside(runner=None):
+    """Hold the rules of the product phase that runs beside the cases, each in
+    a process of its own that imports `runner` (the runner, or a copy for a
+    red case):
+
+    - Slots: with two job slots, a pool of cases' items and a thread that runs
+      the phase's commands one at a time have no more than two at work at
+      once, the longest overlap of their times counted from the times each
+      writes down, and have two (a check that never saw the slots full would
+      hold nothing).
+    - A failing row of the phase is reported while the cases still run, as a
+      line printed before the pool's last item ends, and the phase answers it
+      as failed, with the row's reason among its lines. The time it is said
+      to have taken ends with its work, and not with the wait for it.
+    - A phase ended early (`finish` with `cancel`) leaves no command running:
+      its row's command, a `sleep` that has a time of its own, is gone, and
+      the phase has ended in far less than the command's own time.
+    - An interrupt while the run has nothing to do but wait for the phase, or
+      for the runner's own checks, ends their commands, and the phase's
+      scratch directory is gone.
+    - A command that writes in the tree the cases read is named by the
+      stamps taken before and after (`_tree_stamp`, `_tree_written`), and one
+      that writes in a copy of it, or a file that git does not track, is not.
+    - The runner's own checks run in a process of their own (`_BesideChecks`):
+      what a command that patches this module and `os.environ` does is not
+      seen by the process that started it.
+    Needs `pgrep`."""
+    runner = runner or os.path.abspath(__file__)
+    import tempfile
+    where = tempfile.mkdtemp(prefix="sawos-beside-")
+    mark = 7000000 + int.from_bytes(os.urandom(3), "big") % 2000000
+    slots = '''
+spans = []
+def item(i):
+    began = time.time(); time.sleep(0.4)
+    spans.append((began, time.time()))
+def commands():
+    r._SLOT_LOCAL.per_command = True
+    for _ in range(3):
+        out = r._run_ended([sys.executable, '-c', 'import time; a = time.time(); time.sleep(0.4); print(a, time.time())'], r.subprocess.DEVNULL).stdout.split()
+        spans.append((float(out[0]), float(out[1])))
+r._SLOTS.configure(2)
+thread = threading.Thread(target=commands)
+thread.start()
+list(r._map_ordered(3, range(6), item, 'cases'))
+thread.join()
+edges = sorted([(a, 1) for a, _ in spans] + [(b, -1) for _, b in spans])
+at = most = 0
+for _, step in edges:
+    at += step; most = max(most, at)
+print('overlap', most)
+'''
+    report = f'''
+where = {where!r}
+def rows_of(scratch, builder):
+    return [('fine', lambda: None), ('broken', lambda: 'its reason')]
+builder = where + '/builder'
+open(builder, 'w').write('x')
+phase = r._BesidePhase(rows_of, 2, lambda scratch: scratch, builder)
+def item(i):
+    if i == 0:
+        return time.sleep(0.2)
+    while phase.thread.is_alive():
+        time.sleep(0.05)
+    time.sleep(1)
+list(r._map_ordered(2, range(2), item, 'cases'))
+print('cases ended')
+passed, failed = phase.finish()
+print('answer', passed, failed)
+print('own time', r._PHASES[-1]['seconds'] <= time.monotonic() - phase.began - 1)
+'''
+    sleeper = ("import subprocess, sys, time\n"
+               f"subprocess.Popen(['sleep', '{mark}'])\n"
+               f"open('{where}/up', 'w').close()\n"
+               "time.sleep(100)")
+    cancelled = f'''
+where = {where!r}
+builder = where + '/builder'
+open(builder, 'w').write('x')
+r.PRODUCT_TIMEOUT_S = 40
+phase = r._BesidePhase(lambda s, b: [('long', lambda: r._product_run([sys.executable, '-c', {sleeper!r}]) and None)], 2, lambda scratch: scratch, builder)
+while not os.path.exists(where + '/up'):
+    time.sleep(0.05)
+began = time.monotonic()
+phase.finish(cancel=True)
+print('finished', time.monotonic() - began < 10)
+'''
+    written = f'''
+where = {where!r}
+tree, copy = where + '/tree', where + '/copy'
+os.makedirs(tree + '/tools'); os.makedirs(copy)
+open(tree + '/tools/a.saw', 'w').write('a')
+for words in (['init', '-q'], ['add', 'tools/a.saw']):
+    r.subprocess.run(['git', '-C', tree, *words], check=True)
+before = r._tree_stamp(tree)
+def writes(path, text):
+    r._run_ended([sys.executable, '-c', 'open(' + repr(path) + ', "w").write(' + repr(text) + ')'], r.subprocess.DEVNULL)
+writes(copy + '/b', 'x')
+writes(tree + '/run.log', 'x')
+print('copy', r._tree_written(before, r._tree_stamp(tree)))
+writes(tree + '/tools/a.saw', 'yy')
+print('tree', r._tree_written(before, r._tree_stamp(tree)))
+'''
+    patch = ("import os, sys, time\n"
+             "m = sys.modules.get(%r)\n"
+             "if m is not None:\n"
+             "    m.tc = lambda: 'stand-in'\n"
+             "os.environ['BESIDE_PROBE'] = 'another'\n"
+             f"open('{where}/patched', 'w').close()\n"
+             "time.sleep(1)")
+    isolated = f'''
+where = {where!r}
+patch = {patch!r} % r.__name__
+before = r.tc
+phase = r._BesideChecks('blade', 2, command=[sys.executable, '-c', patch])
+while not os.path.exists(where + '/patched'):
+    time.sleep(0.05)
+time.sleep(0.3)
+print('isolated', r.tc is before, 'BESIDE_PROBE' not in os.environ)
+phase.finish()
+'''
+    interrupted = f'''
+import signal
+where = {where!r}
+builder = where + '/builder'
+open(builder, 'w').write('x')
+r.PRODUCT_TIMEOUT_S = 40
+long = [sys.executable, '-c', {sleeper!r}]
+def ended(name, beside):
+    while not os.path.exists(where + '/up'):
+        time.sleep(0.05)
+    os.remove(where + '/up')
+    began = time.monotonic()
+    threading.Timer(0.5, os.kill, (os.getpid(), signal.SIGINT)).start()
+    try:
+        beside.finish()
+        said = 'was not interrupted'
+    except KeyboardInterrupt:
+        said = time.monotonic() - began < 10
+    r._CANCEL.clear()
+    print(name, said, beside.thread.is_alive(), flush=True)
+ended('checks', r._BesideChecks('blade', 2, command=long))
+def rows_of(scratch, builder):
+    open(where + '/scratch', 'w').write(scratch)
+    return [('long', lambda: r._product_run(long) and None)]
+ended('phase', r._BesidePhase(rows_of, 2, lambda scratch: scratch, builder))
+print('copy left', os.path.exists(open(where + '/scratch').read()))
+'''
+    def left_running():
+        """The sleeps of this check that are still there after two seconds,
+        which are ended."""
+        deadline = time.monotonic() + 2
+        while _pgrep_pids(f"sleep {mark}") and time.monotonic() < deadline:
+            time.sleep(0.05)
+        left = _pgrep_pids(f"sleep {mark}")
+        for pid in left:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(pid, signal.SIGKILL)
+        return left
+
+    try:
+        said = _in_runner(runner, slots, timeout=60)
+        if "overlap 2" not in said:
+            raise ToolError("the phase's commands and the cases' items were "
+                            "not held to the two job slots: "
+                            f"{said.strip()[-200:]}")
+        said = _in_runner(runner, report, timeout=60)
+        lines = said.splitlines()
+        row = next((i for i, l in enumerate(lines)
+                    if "product row broken failed" in l), None)
+        ended = next((i for i, l in enumerate(lines)
+                      if l == "cases ended"), None)
+        if row is None or ended is None or row > ended:
+            raise ToolError("a failing row of the phase was not reported "
+                            "while the cases still ran: "
+                            f"{said.strip()[-300:]}")
+        if "answer 1 1" not in said or "its reason" not in said:
+            raise ToolError("the phase did not answer its failing row as "
+                            f"failed, with its reason: {said.strip()[-300:]}")
+        if "own time True" not in said:
+            raise ToolError("the phase's time is not its own but that of the "
+                            f"wait for it: {said.strip()[-300:]}")
+        try:
+            said = _in_runner(runner, cancelled, timeout=60)
+        finally:
+            left = left_running()
+        if "finished True" not in said or left:
+            raise ToolError("a phase that was ended early left its command "
+                            f"running: {said.strip()[-200:]} {left}")
+        said = _in_runner(runner, isolated, timeout=60)
+        if "isolated True True" not in said:
+            raise ToolError("the runner's own checks patched the process "
+                            f"that started them: {said.strip()[-300:]}")
+        try:
+            said = _in_runner(runner, interrupted, timeout=120)
+        finally:
+            left = left_running()
+        if ("checks True False" not in said or "phase True False" not in said
+                or "copy left False" not in said or left):
+            raise ToolError("a wait that was interrupted left what it waited "
+                            f"for: {said.strip()[-300:]} {left}")
+        said = _in_runner(runner, written, timeout=60)
+        if "copy []" not in said or "tree ['tools/a.saw']" not in said:
+            raise ToolError("a command's writes were not told apart by where "
+                            f"they were made: {said.strip()[-300:]}")
+    finally:
+        shutil.rmtree(where, ignore_errors=True)
+
+
+def _check_product_beside_red():
+    """The check's red cases: a phase whose commands take no job slot, one
+    whose failing row is not counted, one whose failing row is not reported
+    until the end, a phase ended early whose command is left, and stamps
+    that tell no writes."""
+    _red_cases(_check_product_beside, [
+        ("beside_no_slot",
+         '    with (_in_slot() if getattr(_SLOT_LOCAL, "per_command", False)\n'
+         '          else contextlib.nullcontext()):',
+         '    with contextlib.nullcontext():',
+         "were not held to the two job slots"),
+        ("beside_not_failed",
+         "        return self.result\n\n\n",
+         "        return (self.result[0] + self.result[1], 0)\n\n\n",
+         "did not answer its failing row as failed"),
+        ("beside_unreported",
+         "                if tree_for is not None:\n"
+         "                    print(f\"{CROSS} product row",
+         "                if False:\n"
+         "                    print(f\"{CROSS} product row",
+         "while the cases still ran"),
+        ("beside_left",
+         '        if _CANCEL.is_set():\n'
+         '            why = "was cancelled, the run being at its end"\n'
+         '            break\n',
+         '', "left its command running"),
+        ("beside_time_of_the_wait",
+         "        seconds = self.seconds\n        for line in self.lines:",
+         "        seconds = time.monotonic() - self.began\n"
+         "        for line in self.lines:",
+         "is not its own but that of the wait"),
+        ("beside_wait_left",
+         "    except BaseException:\n        _CANCEL.set()\n"
+         "        thread.join()\n        raise\n",
+         "    except BaseException:\n        raise\n",
+         "a wait that was interrupted left"),
+        ("beside_in_thread",
+         "        env = _environ()\n        env.pop(buildstore.STORE_ENV, "
+         "None)\n        try:\n            done = _run_started(self.command, "
+         "subprocess.DEVNULL,\n                                "
+         "timeout=BESIDE_CHECKS_TIMEOUT_S, env=env)\n",
+         "        try:\n            exec(self.command[2], {})\n"
+         "            done = subprocess.CompletedProcess([], 0, '', '')\n",
+         "patched the process that started them"),
+        ("beside_no_stamp",
+         "    return sorted(path for path in before.keys() | after.keys()\n"
+         "                  if before.get(path) != after.get(path))",
+         "    return []", "were not told apart")])
 
 
 def _stand_in_blade(where):
@@ -16431,11 +16804,14 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
 # (`_product_run`). The directory is removed whether the phase passes or
 # fails.
 #
-# It runs after every profile, alone: `tools/sawos.py` builds the image
-# builder in place, in `tools/sosimage/`, as any product's does, and a case
-# of a profile could be linking with it. The builder it leaves must be the
-# one the run built, byte for byte (`product_builder_unchanged`), so whatever
-# runs after it, in this run or the next, runs the same builder.
+# The gate's phase works in a copy of the tree (`_phase_tree`), on a thread of
+# its own beside the profiles' cases (`_BesidePhase`): `tools/sawos.py`
+# builds the image builder in place, in `tools/sosimage/`, as any product's
+# does, and a case could be linking with it, so the copy has Blade, the
+# builder and `.sawlang` of its own. The builder the cases read must be the one
+# the run built, byte for byte, and no file of the tree beside it written
+# (`product_builder_unchanged`). The smokes' phases run after their cases, in
+# the tree.
 #
 # `--case product` runs the phase alone; a run narrowed to other cases, or to
 # a profile that is not riscv32, leaves it out.
@@ -16465,9 +16841,10 @@ _PRODUCT_SCRATCH = None
 _PRODUCT_ROWS = []
 
 
-def _product_run(argv, env=None):
+def _product_run(argv, env=None, base=None):
     """Run `argv` with the environment this run has, less `SAWOS_ROOT`, plus
-    the phase's fence, plus `env`; answer the finished process.
+    the phase's fence, plus `env`; answer the finished process. `base` is the
+    environment to start from in place of this process's.
 
     The fence: a `SAWOS_CACHE` of the run's own, an empty directory in the
     phase's scratch directory, so no run finds or fills the user's cache;
@@ -16477,10 +16854,15 @@ def _product_run(argv, env=None):
     (`_run_qemu`)."""
     import tempfile
 
-    full = {k: v for k, v in _environ().items() if k != "SAWOS_ROOT"}
+    full = {k: v for k, v in _environ(base).items() if k != "SAWOS_ROOT"}
     full["SAWOS_CACHE"] = tempfile.mkdtemp(prefix="cache-",
                                            dir=_PRODUCT_SCRATCH)
     full["GIT_ALLOW_PROTOCOL"] = "file"
+    if _PRODUCT_TREE[0]:
+        # A phase in a copy of the tree builds where it is asked to, beside
+        # the run's store, whose log of what builds read (`_check_reads`)
+        # is of the tree itself.
+        full[buildstore.STORE_ENV] = "off"
     full.update(env or {})
     read_fd, write_fd = os.pipe()
     try:
@@ -16524,7 +16906,9 @@ def _product_rows(scratch, builder_before):
     import product as tool
 
     product = os.path.join(scratch, "product")
-    tree = {"SAWOS_ROOT": REPO_ROOT}
+    root = _ptree()
+    tool_py = os.path.join(root, "tools", "product.py")
+    tree = {"SAWOS_ROOT": root}
     head = _head_commit()
 
     # A tree reached through a pin is looked for in a cache of the row's own,
@@ -16553,7 +16937,7 @@ def _product_rows(scratch, builder_before):
             f.write(text)
 
     def made():
-        r = _product_run([sys.executable, PRODUCT_TOOL, "new", product])
+        r = _product_run([sys.executable, tool_py, "new", product])
         if r.returncode != 0:
             return f"new failed ({r.returncode}): {r.stdout}{r.stderr}"
         with open(os.path.join(product, "sawos.pin")) as f:
@@ -16571,17 +16955,17 @@ def _product_rows(scratch, builder_before):
         return None
 
     def made_twice():
-        r = _product_run([sys.executable, PRODUCT_TOOL, "new", product])
+        r = _product_run([sys.executable, tool_py, "new", product])
         return _refused(r, 1, "exists; a product is made in a new directory")
 
     def not_a_checkout(env=None):
         # A tree inside this checkout, so a search for a repository that
         # went past the tree's top would find this one.
-        fixture = os.path.join(REPO_ROOT, ".build", "product-fixture")
+        fixture = os.path.join(root, ".build", "product-fixture")
         shutil.rmtree(fixture, ignore_errors=True)
         try:
             os.makedirs(os.path.join(fixture, "tools"))
-            shutil.copy(PRODUCT_TOOL, os.path.join(fixture, "tools"))
+            shutil.copy(tool_py, os.path.join(fixture, "tools"))
             shutil.copytree(tool.TEMPLATE,
                             os.path.join(fixture, "templates", "product"))
             out = os.path.join(fixture, "made")
@@ -16598,9 +16982,9 @@ def _product_rows(scratch, builder_before):
         # Git named this checkout's repository outright, which the search
         # for the tree's own must not take.
         git_dir = subprocess.run(
-            ["git", "-C", REPO_ROOT, "rev-parse", "--absolute-git-dir"],
+            ["git", "-C", root, "rev-parse", "--absolute-git-dir"],
             capture_output=True, text=True, check=True).stdout.strip()
-        return not_a_checkout({"GIT_DIR": git_dir, "GIT_WORK_TREE": REPO_ROOT})
+        return not_a_checkout({"GIT_DIR": git_dir, "GIT_WORK_TREE": root})
 
     def leaves_build_state():
         source = os.path.join(scratch, "copy-source")
@@ -16611,7 +16995,7 @@ def _product_rows(scratch, builder_before):
                         exist_ok=True)
             with open(os.path.join(source, rel), "w") as f:
                 f.write("x\n")
-        os.symlink(REPO_ROOT, os.path.join(source, ".sawos"))
+        os.symlink(root, os.path.join(source, ".sawos"))
         tool.copy_template(source, dest)
         for rel in ("keep.txt", "pkg/src/main.saw"):
             if not os.path.isfile(os.path.join(dest, rel)):
@@ -16624,7 +17008,7 @@ def _product_rows(scratch, builder_before):
 
     def usages():
         for args in ([], ["new"], ["build"]):
-            r = _product_run([sys.executable, PRODUCT_TOOL, *args])
+            r = _product_run([sys.executable, tool_py, *args])
             why = _refused(r, 2, "usage: python3 tools/product.py")
             if why is not None:
                 return f"product.py {' '.join(args)}: {why}"
@@ -16673,16 +17057,11 @@ def _product_rows(scratch, builder_before):
         # builds stubs.
         probe = ("import os\nfor k in %r:\n"
                  "    print(k, os.environ.get(k, ''))\n" % (WIFI_VARIABLES,))
-        saved = {k: os.environ.get(k) for k in WIFI_VARIABLES}
-        os.environ.update({k: "sawos-test-" + k.lower() for k in saved})
-        try:
-            said = _product_run([sys.executable, "-c", probe]).stdout
-        finally:
-            for k, v in saved.items():
-                if v is None:
-                    os.environ.pop(k, None)
-                else:
-                    os.environ[k] = v
+        # The variables are in the environment the run is given, never in
+        # this process's own, which the cases' threads read.
+        held = {**os.environ, **{k: "sawos-test-" + k.lower()
+                                 for k in WIFI_VARIABLES}}
+        said = _product_run([sys.executable, "-c", probe], base=held).stdout
         if "sawos-test" in said:
             return f"a run of the phase holds the Wi-Fi variables: {said!r}"
         if len(said.splitlines()) != len(WIFI_VARIABLES):
@@ -16697,7 +17076,7 @@ def _product_rows(scratch, builder_before):
                        "unknown command `frobnicate`")
         if why is not None:
             return why
-        if os.readlink(os.path.join(path, ".sawos")) != REPO_ROOT:
+        if os.readlink(os.path.join(path, ".sawos")) != root:
             return "its .sawos does not name the tree SAWOS_ROOT names"
         return None
 
@@ -16767,7 +17146,7 @@ def _product_rows(scratch, builder_before):
                        "unknown command `frobnicate`")
         if why is not None:
             return why
-        if os.readlink(os.path.join(path, ".sawos")) != REPO_ROOT:
+        if os.readlink(os.path.join(path, ".sawos")) != root:
             return "its .sawos does not name the tree SAWOS_ROOT names"
         return None
 
@@ -16775,7 +17154,7 @@ def _product_rows(scratch, builder_before):
         path = bare("pinned", f'sha = "{head}"\n')
         cache = os.path.join(scratch, "cache")
         os.makedirs(cache)
-        os.symlink(REPO_ROOT, os.path.join(cache, head))
+        os.symlink(root, os.path.join(cache, head))
         why = _refused(_sawos_py(path, ["frobnicate"],
                                  {"SAWOS_CACHE": cache, "PATH": empty}),
                        2, "unknown command `frobnicate`")
@@ -17021,7 +17400,7 @@ def _product_rows(scratch, builder_before):
                  f"{r.stderr!r}")
 
     def lang_pin_same():
-        with open(os.path.join(REPO_ROOT, "sawlang.pin")) as f:
+        with open(os.path.join(root, "sawlang.pin")) as f:
             ours = f.read()
         path = lang_pin("lang-same", ours)
         return _refused(_sawos_py(path, ["build"], tree), 1,
@@ -17070,10 +17449,20 @@ def _product_rows(scratch, builder_before):
         return None
 
     def builder_unchanged():
+        # The phase builds in its copy: the builder the cases link with is
+        # the run's own, byte for byte, and nothing else of the tree they read
+        # was written, while the copy has the builder the phase built.
         after = _file_sha256(SOSIMAGE_BINARY)
         if after != builder_before:
             return (f"{SOSIMAGE_BINARY} is not the builder this run built "
                     f"(sha256 {after}, was {builder_before})")
+        written = _tree_written(_PRODUCT_STAMP[0], _tree_stamp(REPO_ROOT))
+        if written:
+            return ("written in the tree the cases read while the phase ran: "
+                    + ", ".join(written[:8]))
+        if not os.path.isfile(os.path.join(
+                root, "tools", "sosimage", ".build", "host", "sosimage")):
+            return "the phase's copy of the tree built no image builder"
         return None
 
     return [
@@ -17558,43 +17947,296 @@ def _product_rows_xtensa(board, scratch, builder_before):
     return rows
 
 
-def _product_phase(rows_of):
+# What `_tree_stamp` leaves out: the locks, which a build in the tree may write
+# again.
+_STAMP_SKIP_FILES = ("Saw.lock",)
+
+# The stamp of the tree before the product phase in a copy of it, and the copy
+# the phase's rows work in (the tree itself for a smoke's phase).
+_PRODUCT_STAMP = [None]
+_PRODUCT_TREE = [None]
+
+
+def _ptree():
+    """The tree the product phase that is running builds in."""
+    return _PRODUCT_TREE[0] or REPO_ROOT
+
+
+def _tree_stamp(root):
+    """Every file of the tree `root` that git tracks, by its place, with its
+    size and the time it was last written, and a link by what it names: what a
+    command that reached the tree beside its copy would have changed. A file
+    git does not track is anybody's: a build's, or the run's own log."""
+    stamp = {}
+    listed = subprocess.run(["git", "-C", root, "ls-files", "-z"],
+                            capture_output=True, text=True, check=True).stdout
+    for place in listed.split("\0"):
+        if not place or os.path.basename(place) in _STAMP_SKIP_FILES:
+            continue
+        path = os.path.join(root, place)
+        try:
+            seen = os.lstat(path)
+        except OSError:
+            continue
+        stamp[place] = (seen.st_size, seen.st_mtime_ns,
+                        os.readlink(path) if os.path.islink(path) else "")
+    return stamp
+
+
+def _tree_written(before, after):
+    """The places `after` has that `before` has not, has otherwise, or lacks."""
+    return sorted(path for path in before.keys() | after.keys()
+                  if before.get(path) != after.get(path))
+
+
+def _phase_tree(scratch):
+    """The copy of the tree the product phase builds in: a clone of the run's
+    pristine copy (`_pristine_tree`), which has no build output, with a
+    `.git` that names this checkout's repository, so that the copy's
+    `tools/product.py` reads the commit this tree is at. Its Blade, image
+    builder and `.sawlang` are its own. The tree's stamp (`_tree_stamp`) is
+    taken first, for the phase's last row."""
+    tree = os.path.join(scratch, "tree")
+    _PRODUCT_STAMP[0] = _tree_stamp(REPO_ROOT)
+    buildstore.clone(_pristine_tree(), tree)
+    git_dir = subprocess.run(
+        ["git", "-C", REPO_ROOT, "rev-parse", "--absolute-git-dir"],
+        capture_output=True, text=True, check=True).stdout.strip()
+    with open(os.path.join(tree, ".git"), "w") as f:
+        f.write(f"gitdir: {git_dir}\n")
+    return tree
+
+
+def _product_phase(rows_of, emit=print, tree_for=None,
+                   builder=SOSIMAGE_BINARY):
     """Run a product phase whose rows `rows_of(scratch, builder)` makes, in
-    a scratch directory of its own, given the image builder's sha256 before
-    the phase; returns (passed, failed)."""
+    a scratch directory of its own, given the sha256 of the image builder
+    `builder` before the phase, and each line it reports given to `emit`;
+    returns (passed, failed). With `tree_for` (`_phase_tree`) the phase works
+    in the copy of the tree it makes in the scratch directory, which a run
+    that has cases going at the same time needs: the builder is built in
+    place, and a case reads it."""
     import tempfile
 
-    print(f"{BOLD}product{RESET}  (templates/product, made by "
-          f"tools/product.py new outside the tree)")
+    emit(f"{BOLD}product{RESET}  (templates/product, made by "
+         f"tools/product.py new outside the tree)")
     global _PRODUCT_SCRATCH
-    builder_before = _file_sha256(SOSIMAGE_BINARY)
+    builder_before = _file_sha256(builder)
     scratch = tempfile.mkdtemp(prefix="sawos-product-")
     _PRODUCT_SCRATCH = scratch
     passed = failed = 0
     try:
+        if tree_for is not None:
+            _PRODUCT_TREE[0] = tree_for(scratch)
         rows = rows_of(scratch, builder_before)
         _PRODUCT_ROWS.clear()
         for i, (name, check) in enumerate(rows, 1):
             began = time.monotonic()
             try:
                 why = check()
-            except (OSError, subprocess.SubprocessError) as e:
+            except (OSError, subprocess.SubprocessError, ToolError) as e:
                 why = f"{type(e).__name__}: {e}"
             _PRODUCT_ROWS.append({"name": name,
                                   "seconds": time.monotonic() - began})
             if why is None:
                 passed += 1
-                print(f"[{i}/{len(rows)}] {CHECK} {name}")
+                emit(f"[{i}/{len(rows)}] {CHECK} {name}")
             else:
                 failed += 1
-                print(f"[{i}/{len(rows)}] {CROSS} {name}")
+                emit(f"[{i}/{len(rows)}] {CROSS} {name}")
                 for line in why.splitlines():
-                    print(f"    {line}")
+                    emit(f"    {line}")
+                if tree_for is not None:
+                    print(f"{CROSS} product row {name} failed (reported "
+                          f"with the phase's rows at the end)", flush=True)
     finally:
         _PRODUCT_SCRATCH = None
+        _PRODUCT_TREE[0] = None
         shutil.rmtree(scratch, ignore_errors=True)
-    print()
+    emit("")
     return passed, failed
+
+
+def _wait_or_end(thread):
+    """Wait for `thread`, whose commands `_CANCEL` ends. What interrupts the
+    wait has them ended, and is raised once the thread has cleared up: the
+    run may have nothing left to do but this wait."""
+    try:
+        thread.join()
+    except BaseException:
+        _CANCEL.set()
+        thread.join()
+        raise
+
+
+class _BesidePhase:
+    """The product phase run on a thread of its own while the cases go: its
+    commands hold a job slot each (`_SLOTS`, `_SLOT_LOCAL.per_command`), its
+    lines are kept and printed when the cases' have been, as they came last
+    before, and its time is a lap of its own, not one of the main thread's.
+    An exception that ends the run or an interrupt of it has the thread end
+    its commands (`finish` with `cancel`) and wait for it."""
+
+    def __init__(self, rows_of, jobs, tree_for=_phase_tree,
+                 builder=SOSIMAGE_BINARY):
+        self.lines = []
+        self.tree_for, self.builder = tree_for, builder
+        self.result = None
+        self.began = time.monotonic()
+        self.seconds = 0.0
+        _SLOTS.configure(jobs)
+        self.thread = threading.Thread(target=self._work, args=(rows_of,),
+                                       name="product", daemon=True)
+        self.thread.start()
+
+    def _work(self, rows_of):
+        _SLOT_LOCAL.per_command = True
+        try:
+            self.result = _product_phase(rows_of, self.lines.append,
+                                         self.tree_for, self.builder)
+        except BaseException as e:
+            self.lines.append(f"{CROSS} the product phase stopped: "
+                              f"{type(e).__name__}: {e}")
+            self.result = (0, 1)
+        finally:
+            # The work's own time, whatever it is waited for beside.
+            self.seconds = time.monotonic() - self.began
+
+    def finish(self, cancel=False):
+        """Wait for the phase, ending its commands first with `cancel`;
+        print its lines, record its lap and answer (passed, failed)."""
+        if cancel:
+            _CANCEL.set()
+        _wait_or_end(self.thread)
+        _CANCEL.clear()
+        _SLOTS.configure(None)
+        seconds = self.seconds
+        for line in self.lines:
+            print(line)
+        with _TIMING_LOCK:
+            _PHASES.append({"group": "", "name": "product (beside the cases)",
+                            "seconds": seconds, "work_seconds": None,
+                            "detail": list(_PRODUCT_ROWS), "cpu_seconds": 0.0})
+        print(f"time: product (beside the cases) {_fmt_secs(seconds)}",
+              flush=True)
+        return self.result
+
+
+def _wipe_and_seed_checks(blade_bin, jobs):
+    """The checks of the runner's own rules and of what it holds the tree to,
+    which the gate runs once, one after another, beside the hosted tests
+    (`_BesideChecks`): none of them reads what a case builds or boots."""
+    _check_layouts(blade_bin)
+    _check_layouts(blade_bin, mutant=LAYOUTS_MUTANT)
+    _check_regcomp_alloc()
+    _check_regcomp_alloc(mutant=True)
+    _check_wipe_volatile()
+    _check_vendored_musl(blade_bin)
+    _check_vendored_compilerrt(blade_bin)
+    _check_vendored_toybox(blade_bin)
+    _check_zone_file(blade_bin)
+    _check_std_seams()
+    _check_vendored_libctest(blade_bin)
+    _check_libctest(jobs)
+    _check_binary128_vectors()
+    _check_case_files()
+    _check_verdicts()
+    _check_build_keys()
+    _check_suite_parser()
+    _check_suite_parser_red()
+    _check_signal_reaches_children()
+    _check_signal_reaches_children_red()
+    _check_command_ends_whole()
+    _check_command_ends_whole_red()
+    _check_product_beside()
+    _check_product_beside_red()
+    _check_memory_bound()
+    _check_memory_bound_red()
+    _check_bounds_given()
+    _check_bounds_given_red()
+    _check_suite_lock()
+    _check_suite_lock_red()
+    _check_gate_choice()
+    _check_seed_refusal()
+    _check_timeout_guard()
+    _check_timeout_guard_red()
+    _check_stage_compiler()
+    _check_stage_compiler_red()
+    _check_dialogue_gone()
+    _check_dialogue_gone_red()
+    _check_case_timeout()
+    _check_timing_unwritable()
+    _check_blade_dir()
+    _check_build_sharing()
+    _check_split_build_dir()
+    _check_freshness_judge()
+    _check_kernel_entries()
+    _check_kernel_entries_red()
+    _check_call_tree()
+    _check_call_tree_red()
+    _check_arch_regions()
+    _check_command_profile()
+
+
+class _BesideChecks:
+    """`_wipe_and_seed_checks` in a process of its own, this script with
+    `--beside-checks` (started by `_run_started`, so the command tree's rules
+    hold it: ended with all it started on a timeout, and when the run ends
+    early, `_CANCEL`). The checks patch this module and `os.environ` for a
+    moment, which a thread beside the builds could not bear; here they patch
+    their own. `finish` waits for it, records its time as a phase of its own,
+    prints what it said, and raises its failure. What its commands counted
+    (`_COMMANDS`) stays in it and is not in this run's summary."""
+
+    def __init__(self, blade_bin, jobs, command=None):
+        self.error = None
+        self.said = ""
+        self.began = time.monotonic()
+        self.seconds = 0.0
+        self.command = command or [
+            sys.executable, "-B", os.path.abspath(__file__),
+            "--beside-checks", blade_bin, "-j", str(jobs)]
+        self.thread = threading.Thread(target=self._work, name="checks",
+                                       daemon=True)
+        self.thread.start()
+
+    def _work(self):
+        env = _environ()
+        env.pop(buildstore.STORE_ENV, None)
+        try:
+            done = _run_started(self.command, subprocess.DEVNULL,
+                                timeout=BESIDE_CHECKS_TIMEOUT_S, env=env)
+        except ToolError as e:
+            self.error = e
+            return
+        finally:
+            # The checks' own time, whatever they are waited for beside.
+            self.seconds = time.monotonic() - self.began
+        self.said = done.stdout
+        if done.returncode != 0:
+            self.error = ToolError((done.stdout + done.stderr).strip()
+                                   or f"the checks ended {done.returncode}")
+
+    def finish(self, raising=True):
+        if not raising:
+            _CANCEL.set()
+        _wait_or_end(self.thread)
+        seconds = self.seconds
+        with _TIMING_LOCK:
+            _PHASES.append({"group": "", "name": "wipe and seed checks "
+                            "(beside the hosted tests)", "seconds": seconds,
+                            "work_seconds": None, "detail": None,
+                            "cpu_seconds": 0.0})
+        if self.said.strip():
+            print(self.said.rstrip())
+        print(f"time: wipe and seed checks (beside the hosted tests) "
+              f"{_fmt_secs(seconds)}", flush=True)
+        if raising and self.error is not None:
+            raise self.error
+
+
+# The most the process of the runner's own checks may take.
+BESIDE_CHECKS_TIMEOUT_S = 1800
 
 
 def own_table_problems(source, path):
@@ -17723,12 +18365,19 @@ def main():
                              "the key of a build's inputs, `command_tree`, "
                              "`memory_bound` and `bounds_given` those of "
                              "how a command is ended for its time and its "
-                             "memory, and `signal_reaches_children`, each of "
-                             "these four with a `_red` of its own, and "
+                             "memory, `signal_reaches_children`, and "
+                             "`product_beside`, that of the product phase "
+                             "that runs beside the cases, each of "
+                             "these five with a `_red` of its own, and "
                              "`documents`, which `all` "
                              "leaves out, all that `make sos-docs` runs. A "
                              "DEVELOPMENT convenience: the GATE runs them "
                              "all, with the hosted tests")
+    parser.add_argument("--beside-checks", metavar="BLADE",
+                        help="run the runner's own checks (`_wipe_and_seed_"
+                             "checks`) with the Blade at BLADE and nothing "
+                             "else: the entry of the process the gate starts "
+                             "for them beside the hosted tests")
     parser.add_argument("--full", action="store_true",
                         help="boot every case on every platform. The "
                              "default boots every case on riscv32 and arm64 "
@@ -17799,6 +18448,17 @@ def main():
     # runs nothing: it is not the gate, and an image that says `env` for a
     # `wificred` input has its network from the variables, as a product's
     # does. Every other run is the gate and builds stubs.
+    if args.beside_checks is not None:
+        # The process the gate starts for the runner's own checks: it builds
+        # nothing, resolves the toolchain for itself, and has no store.
+        try:
+            _wipe_and_seed_checks(args.beside_checks, args.jobs
+                                  if args.jobs is not None
+                                  else _default_jobs())
+        except ToolError as e:
+            print(f"{CROSS} {e}", file=sys.stderr)
+            sys.exit(1)
+        sys.exit(0)
     if args.emit_flash is not None:
         _GATE = False
     elif args.emit_set is None:
@@ -18450,7 +19110,8 @@ def main():
                                "memory_bound", "memory_bound_red",
                                "bounds_given", "bounds_given_red",
                                "signal_reaches_children",
-                               "signal_reaches_children_red", "build_keys")]
+                               "signal_reaches_children_red", "build_keys",
+                               "product_beside", "product_beside_red")]
             if "all" in wanted:
                 checks = ["layouts", "layouts_mutant", "regcomp_alloc",
                           "regcomp_alloc_mutant", "vendored_musl",
@@ -18461,7 +19122,8 @@ def main():
                           "verdicts", "command_tree", "command_tree_red",
                           "memory_bound", "memory_bound_red", "bounds_given",
                           "bounds_given_red", "signal_reaches_children",
-                          "signal_reaches_children_red", "build_keys"]
+                          "signal_reaches_children_red", "build_keys",
+                          "product_beside", "product_beside_red"]
             if "suite_lock" in checks:
                 _check_suite_lock()
                 _check_suite_lock_red()
@@ -18475,7 +19137,9 @@ def main():
                     ("signal_reaches_children",
                      _check_signal_reaches_children),
                     ("signal_reaches_children_red",
-                     _check_signal_reaches_children_red)):
+                     _check_signal_reaches_children_red),
+                    ("product_beside", _check_product_beside),
+                    ("product_beside_red", _check_product_beside_red)):
                 if name in checks:
                     check()
             if "gate_choice" in checks:
@@ -18564,56 +19228,19 @@ def main():
             if not python_path:
                 builder = packager
                 if not args.cases and not args.arch:
-                    _test_hosted(blade_bin, packager, args.jobs)
-                    _check_layouts(blade_bin)
-                    _check_layouts(blade_bin, mutant=LAYOUTS_MUTANT)
-                    _check_regcomp_alloc()
-                    _check_regcomp_alloc(mutant=True)
-                    _check_wipe_volatile()
-                    _check_vendored_musl(blade_bin)
-                    _check_vendored_compilerrt(blade_bin)
-                    _check_vendored_toybox(blade_bin)
-                    _check_zone_file(blade_bin)
-                    _check_std_seams()
-                    _check_vendored_libctest(blade_bin)
-                    _check_libctest(args.jobs)
-                    _check_binary128_vectors()
-                    _check_case_files()
-                    _check_verdicts()
-                    _check_build_keys()
-                    _check_suite_parser()
-                    _check_suite_parser_red()
-                    _check_signal_reaches_children()
-                    _check_signal_reaches_children_red()
-                    _check_command_ends_whole()
-                    _check_command_ends_whole_red()
-                    _check_memory_bound()
-                    _check_memory_bound_red()
-                    _check_bounds_given()
-                    _check_bounds_given_red()
-                    _check_suite_lock()
-                    _check_suite_lock_red()
-                    _check_gate_choice()
-                    _check_seed_refusal()
-                    _check_timeout_guard()
-                    _check_timeout_guard_red()
-                    _check_stage_compiler()
-                    _check_stage_compiler_red()
-                    _check_dialogue_gone()
-                    _check_dialogue_gone_red()
-                    _check_case_timeout()
-                    _check_timing_unwritable()
-                    _check_blade_dir()
-                    _check_build_sharing()
-                    _check_split_build_dir()
-                    _check_freshness_judge()
-                    _check_kernel_entries()
-                    _check_kernel_entries_red()
-                    _check_call_tree()
-                    _check_call_tree_red()
-                    _check_arch_regions()
-                    _check_command_profile()
-                    _lap("wipe and seed checks")
+                    # The checks of the runner's own rules, one after
+                    # another on a thread of their own, beside the hosted
+                    # tests, which are the long part; the tree's pristine
+                    # copy is made first, so that no file a check writes for
+                    # a moment is in it.
+                    _pristine_tree()
+                    checks = _BesideChecks(blade_bin, args.jobs)
+                    try:
+                        _test_hosted(blade_bin, packager, args.jobs)
+                    except BaseException:
+                        checks.finish(raising=False)
+                        raise
+                    checks.finish()
         except ToolError as e:
             print(f"{CROSS} failed to build or test the image builder, or "
                   f"to test a hosted package\n{e}", file=sys.stderr)
@@ -18623,20 +19250,32 @@ def main():
 
     total_passed = 0
     total_failed = 0
-    for arch in arches if selected_cases else ():
-        smoke = _tree_cases().boots.get(arch["name"])
-        passed, failed = _run_arch(
-            arch, qemus[arch["name"]], lld, clang, blade_bin, builder,
-            packager, selected_cases, args.jobs,
-            None if args.cases or args.full or smoke is None
-            else set(smoke))
-        total_passed += passed
-        total_failed += failed
-    if run_product:
+    # The product phase works in a copy of the tree on a thread of its own,
+    # from the first profile on, beside the cases (`_BesidePhase`); a run that
+    # ends early ends its commands.
+    beside = None
+    ran = list(arches) if selected_cases else []
+    try:
+        for n, arch in enumerate(ran):
+            if run_product and n == 0:
+                beside = _BesidePhase(_product_rows, args.jobs)
+            smoke = _tree_cases().boots.get(arch["name"])
+            passed, failed = _run_arch(
+                arch, qemus[arch["name"]], lld, clang, blade_bin, builder,
+                packager, selected_cases, args.jobs,
+                None if args.cases or args.full or smoke is None
+                else set(smoke))
+            total_passed += passed
+            total_failed += failed
+        if run_product and beside is None:
+            beside = _BesidePhase(_product_rows, args.jobs)
+    except BaseException:
+        if beside is not None:
+            beside.finish(cancel=True)
+        raise
+    if beside is not None:
         _set_group("")
-        _lap_restart()
-        passed, failed = _product_phase(_product_rows)
-        _lap("product", list(_PRODUCT_ROWS))
+        passed, failed = beside.finish()
         total_passed += passed
         total_failed += failed
     if not _end_verdicts([_profile_name(a) for a in arches], narrowed):

@@ -312,7 +312,12 @@ def package_place(directory):
     tree = TREE
     if rel[:2] == [".build", "pkg-mutants"] and rel[3:4] == ["tree"]:
         tree, rel = os.path.join(TREE, *rel[:4]), rel[4:]
-    if not rel or rel[0] == os.pardir or ".build" in rel:
+    # The packages the runner makes of the sawlang programs
+    # (`.build/sawlang/SHARD/pkgs/NAME`) are the tree's own, whichever tree
+    # they are made in: their files are written whole and only when they
+    # change, and the key holds their bytes.
+    made = rel[:2] == [".build", "sawlang"] and ".build" not in rel[2:]
+    if not rel or rel[0] == os.pardir or (".build" in rel and not made):
         return None
     return tree, os.sep.join(rel)
 
