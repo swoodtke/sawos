@@ -88,11 +88,10 @@ four small calls are asked of sawlang (Section 6).
    is how a program is given the terminal. This changes what a `setsid`
    program may do; no case in the tree reads the console from one.
 6. **Four calls from sawlang now.** *Yes.* A wait that reports a child that
-   stopped or went on; the three terminal signals and `SIGCONT` among the
-   ones a program can watch, so the shell can ignore them; a terminal group
-   set at the child's start; and a child started in the front. Each makes
-   sense on macOS and Linux, where it is `waitpid(WUNTRACED|WCONTINUED)`,
-   `sigaction`, and `tcsetpgrp` before the exec. Section 6.
+   stopped or went on; a way for a program to ignore a signal itself; the
+   terminal's settings as a value to put back; and a child started in the
+   front, which can come later. Each makes sense on macOS and Linux, and
+   sawlang's and sawbox's leads tried them on a Mac. Section 6.
 
 **Left out on purpose:** `SIGTTOU` for a change of the terminal's settings
 from the background (Linux stops the program, we let it); a signal that is
@@ -636,36 +635,41 @@ make.
    descriptor per child cannot be the answer; a pipe fed by `SIGCHLD` is
    what a host has. A runtime without it can poll `proc_change`, as the
    exit status's contract allows.
-2. **Ignoring or watching the four signals the shell must own.** The shell
-   must ignore `SIGTSTP`, `SIGTTIN` and `SIGTTOU` before its first prompt,
-   as every shell does (without it, `^Z` at a job-controlled prompt stops
-   the shell, and a background group reading stops it). `Signal` has seven
-   cases and none of them is one. Ask for **`Signal.TerminalStop`,
-   `TerminalInput`, `TerminalOutput` and `Continue`**: a watch whose task
-   throws the signals away is an ignore, and one that does something is a
-   catch. On sawos a watched signal leaves `procd`'s `stops` set (4.2), the
-   default is restored when the watch ends, and `procd` answers `Refused`
-   to a read from the ignoring shell, which is what Linux does. `Continue`
-   is for a program that redraws.
-3. **A group and a terminal set for a start, without a window.** The window:
-   the child leads a new group (`new_process_group`) and is not the front
-   until the shell calls `set_foreground_group`; a child that reads in
-   between is stopped by `SIGTTIN`. This design makes the window harmless
-   (the child stops before it reads, the shell then sets the front and sends
-   `SIGCONT` to the group, which is what `SL:posix-std` §5 already says), and
-   that is enough for correctness. For a start with no stop, ask for
-   **`Command.in_foreground(&Terminal)`**: the child leads a new group and,
-   in the child before its first instruction, its group is made the
-   terminal's front (`setpgid` then `tcsetpgrp` with `SIGTTOU` held, which
-   a host's launch does between `fork` and `exec`; macOS has no
-   spawn attribute for it (supposed; I did not check each host), so a host
-   that launches by `posix_spawn` falls back to the stop-and-`SIGCONT`
-   sequence). On sawos it is a flag of `SpawnBegin` (`FLAG_SETPGROUP` is
-   there) that makes the new process's runtime state `TIOCSPGRP` before
-   `main`, so no signal gets between.
+2. **Ignoring a signal oneself.** The shell must ignore `SIGTSTP`, `SIGTTIN`
+   and `SIGTTOU` before its first prompt, as every shell does. A watch that
+   throws the signals away does not do: on a host a background read whose
+   `SIGTTIN` is *caught* never returns `EIO`; it gets the signal again and
+   again (93,190 times in 0.3 s on macOS, run by sawbox's lead; `EINTR` for
+   each, by sawlang's), and `tcsetattr` with `SIGTTOU` caught fails with
+   `EINTR`. Ignored, the read is `EIO` at once and `tcsetattr` works. So std
+   gets an ignore for the program's own process, beside
+   `Command.ignore_signal`, which is about a child; a child is at the default
+   again whatever its parent ignores. `Signal.TerminalStop` and `Continue`
+   are watched by a program that redraws; watching the other two is left out
+   until somebody has a use for it. On sawos an ignored or watched signal
+   leaves `procd`'s `stops` set (4.2).
+3. **The terminal's settings by value.** A program that dies in raw mode, or
+   is stopped hard in it, leaves a host's terminal raw. A shell takes the
+   settings once at its start and puts them back when a job leaves the front.
+   `Terminal.raw` gives back only what it found. Ask for `Terminal.settings()`,
+   a value nobody looks into, and `Terminal.apply(&settings)`. On sawos the
+   held mode follows the front (5.5), so there the call changes nothing in
+   that case.
+   **And a start in the front,** which can come later: the window between a
+   start and `set_foreground_group` is harmless here (the child stops before it
+   reads; the shell then sets the front and sends `SIGCONT`). For a start with
+   no stop, `Command.in_foreground(&Terminal)`. macOS needs no other way for
+   it: a `posix_spawn` that starts suspended, then `tcsetpgrp`, then `SIGCONT`,
+   never stopped for `SIGTTIN` (run by sawlang's lead); on Linux the child does
+   both calls before its `exec`. On sawos it is a flag of `SpawnBegin` that has
+   the new process's runtime set `TIOCSPGRP` before `main`.
 4. **`SIGCONT` to a group** needs nothing: `Process.signal_group` with
    `SystemSignal.named("CONT")` is it. A `fg` of a stopped job is
    `set_foreground_group`, `signal_group(CONT)`, then the wait of 1.
+
+A pipeline whose first program has ended before the last one starts keeps its
+group: `procd` counts a child that has ended and was not waited for
+(`group_in_session`, read), as macOS does.
 
 What the shell may rely on from sawos, in short: a child in a group of its
 own that reads the terminal in the background is stopped before it holds a
