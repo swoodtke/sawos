@@ -492,7 +492,11 @@ tools/sosimage/    # the image builder, a hosted Saw package Blade builds: it
                    # image, a board whose ROM boots an esptool image getting
                    # the loader image too (src/flash.saw); it
                    # reads the board, process and image descriptions and
-                   # builds an image from a hand-written one; src/main.saw
+                   # builds an image from a hand-written one, with the
+                   # parts it includes (src/parts.saw: archive entries stated
+                   # in other files, of the product or of another one a
+                   # `products.toml` names, which tools/product.py makes at
+                   # `.products/NAME`); src/main.saw
                    # lists its commands, tests/ its own tests
 espressif.pin      # the Espressif files the radio package links, each by
                    # repository, commit, path and SHA-256 (tools/espressif.py)
@@ -991,10 +995,13 @@ interrupt of a mere wait too (`_wait_or_end`), ends its commands (`_CANCEL`).
 Its time is a lap of its own, `product (beside the cases)`. `--mutant
 product_beside,product_beside_red` holds these rules, and that a smoke's phase is
 never at work beside a case that runs alone: its commands are shared holders of
-the gate which such a case takes alone. Nothing reaches the network: every run
-has a sawos cache of its own and a git limited to local transports
-(`_product_run`). The S3 and ESP32 smokes each run the same phase, from their
-first lap, beside their builds and cases, for the template's image of their board
+the gate which such a case takes alone. Its `product_parts_*` rows make scratch
+products, one that uses another (`products.toml`, `[archive] include`), fetched
+from a repository of the phase's own. Nothing reaches the network: every run
+has a sawos cache of its own, a products cache beside it, and a git limited to
+local transports (`_product_run`). The S3 and ESP32 smokes each run the same
+phase, from their first lap, beside their builds and cases, for the template's
+image of their board
 (`hello-esp32s3`, `hello-esp32`): `test`, `flash`'s lines held to the board
 image it wrote, a build at `rom` and one at another clock key (a product
 image that states no clock key builds at `pll80` on both boards), and the

@@ -58,6 +58,16 @@ instead, refusing a key or a value the board's `board.toml` does not list;
 its `hot` key has no module, and the profile carries its value to the link,
 where the board's `[hot]` default stands for an image that states none.
 
+An image may include parts (`[archive] include`, `docs/formats.md`), files of
+archive entries that belong to the product or to another one; the other
+products a path names (`NAME:PATH`) are the `products.toml` at the product's
+root. Before an image is built the products its paths reach are made at
+`PRODUCT/.products/NAME` (`make_products`): a copy of the commit `products.toml`
+names, fetched once into a cache by its sha (`SAWOS_PRODUCTS_CACHE`, else
+beside sawos's), or the checkout `NAME_ROOT` (upper case, `-` as `_`) names. The
+image builder says which products are reached (`sosimage products`), so one
+reader of the includes, the builder's, decides.
+
 A refusal prints `error: ` and its reason on standard error and exits 1; what
 the image builder said before it, the lines that say where each input came
 from, stands ahead of that line without the word (`refusal_text`). A command
@@ -68,11 +78,13 @@ with nothing of this system in it (`templates/product/box`): the lines of it
 that say anything of sawos.
 """
 
+import fcntl
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
 
 TOOLS = os.path.dirname(os.path.abspath(__file__))
@@ -93,7 +105,8 @@ PIN_FILE = "sawos.pin"
 # What a copy of the template leaves behind: Blade's locks, which hold the
 # hash of a manifest as it was where it was built; build outputs; and the
 # link a product's `tools/sawos.py` keeps.
-LEFT_BEHIND = ("Saw.lock", ".build", "build", ".sawos", "__pycache__")
+LEFT_BEHIND = ("Saw.lock", ".build", "build", ".sawos", ".products",
+               "__pycache__")
 
 
 class Refusal(Exception):
@@ -225,24 +238,391 @@ def read_lang_pin(path):
     return found.get("version", "?"), found.get("sha", "?")
 
 
-def check_lang_pin(product):
+def check_lang_pin(product, name=None):
     """Refuses a product whose own `sawlang.pin` names another release than
     this tree's. A product that depends on a library of the toolchain by a
     path (`regex = { path = ".toolchain/libs/regex" }`) has its program built
     by this tree's compiler and over this tree's std, against the library of
     the release its own pin names; two releases are two sets of sources that
-    were never compiled together."""
+    were never compiled together. `name` is the product's, when it is one an
+    image uses and not the image's own."""
     own = os.path.join(product, LANG_PIN)
     if not os.path.isfile(own):
         return
     mine, theirs = read_lang_pin(own), read_lang_pin(
         os.path.join(REPO_ROOT, LANG_PIN))
     if mine[1] != theirs[1]:
+        whose = f"the product {name}'s " if name else ""
+        mend = (f"name a commit of {name} that pins {theirs[0]}" if name else
+                f"`cp .sawos/{LANG_PIN} {LANG_PIN}` and make `.toolchain` "
+                "again")
         raise Refusal(
-            f"{own} pins sawlang {mine[0]} ({mine[1]}), and the sawos tree "
-            f"builds with sawlang {theirs[0]} ({theirs[1]}): "
-            f"`cp .sawos/{LANG_PIN} {LANG_PIN}` and make `.toolchain` again, "
+            f"{whose}{own} pins sawlang {mine[0]} ({mine[1]}), and the sawos "
+            f"tree builds with sawlang {theirs[0]} ({theirs[1]}): {mend}, "
             f"or pin a sawos commit built with {mine[0]}")
+
+
+PRODUCTS_FILE = "products.toml"
+PRODUCTS_DIR = ".products"
+
+# What a copy of a product holds besides the commit: the sha and url it was
+# made from, so that a changed pin makes the copy again.
+STAMP = ".sawos-product"
+
+# The links a product's manifests may name a path through: the sawos tree in
+# use (`.sawos`) and the sawlang toolchain in use (`.toolchain`).
+SAWOS_LINK = ".sawos"
+TOOLCHAIN_LINK = ".toolchain"
+
+
+def root_variable(name):
+    """The environment variable that names a checkout of the product `name`
+    in place of its commit."""
+    return name.upper().replace("-", "_") + "_ROOT"
+
+
+def products_cache(env):
+    """The directory the commits of other products are fetched into, by their
+    sha: `SAWOS_PRODUCTS_CACHE`, else beside the sawos cache."""
+    named = env.get("SAWOS_PRODUCTS_CACHE")
+    if named:
+        return os.path.abspath(os.path.expanduser(named))
+    sawos = env.get("SAWOS_CACHE") or os.path.join("~", ".cache", "sawos")
+    return os.path.abspath(os.path.expanduser(sawos)) + "-products"
+
+
+def git_env():
+    """The caller's environment without the variables that name a repository
+    of the caller's (a git hook sets several, the index among them), which a
+    `git` here would read and write in place of its own."""
+    r = subprocess.run(["git", "rev-parse", "--local-env-vars"],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        raise Refusal(f"`git rev-parse --local-env-vars` failed:\n{r.stderr}")
+    local = r.stdout.split()
+    return {k: v for k, v in os.environ.items() if k not in local}
+
+
+# What a fetch takes of a person's own git settings is how it reaches a
+# server, and neither how a checkout's bytes are changed nor their hooks.
+GIT_PLAIN = ("-c", "core.autocrlf=false", "-c", "core.hooksPath=/dev/null")
+
+
+def fetch_product(name, url, sha, env):
+    """The commit `sha` of the repository `url` as the product `name`, in the
+    cache, fetched into it when it is not there. A fetch is published by
+    renaming a finished checkout, so one that dies half way leaves nothing a
+    later run takes for a checkout."""
+    cache = products_cache(env)
+    dest = os.path.join(cache, sha)
+    if os.path.isdir(dest):
+        return dest
+    if not shutil.which("git", path=env.get("PATH")):
+        raise Refusal(f"fetching the product {name} ({sha}) needs `git`, and "
+                      f"there is none on your PATH; install it, or name a "
+                      f"checkout with {root_variable(name)}")
+    os.makedirs(cache, exist_ok=True)
+    tmp = tempfile.mkdtemp(prefix=f"{sha}.", suffix=".partial", dir=cache)
+    outside = git_env()
+
+    def git(*args):
+        r = subprocess.run(["git", *GIT_PLAIN, *args], cwd=tmp,
+                           capture_output=True, text=True, env=outside)
+        if r.returncode != 0:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise Refusal(f"fetching the product {name} ({sha}) from {url} "
+                          f"failed:\n  $ git {' '.join(args)}\n"
+                          f"{r.stdout}{r.stderr}")
+
+    print(f"fetching the product {name} {sha} into {dest}", file=sys.stderr)
+    git("init", "--quiet")
+    git("remote", "add", "origin", url)
+    git("fetch", "--quiet", "--depth", "1", "origin", sha)
+    git("checkout", "--quiet", "FETCH_HEAD")
+    try:
+        os.rename(tmp, dest)
+    except OSError:
+        if not os.path.isdir(dest):
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise
+        shutil.rmtree(tmp, ignore_errors=True)
+    return dest
+
+
+PATH_VALUE = re.compile(r'\bpath\s*=\s*"([^"]*)"')
+
+
+def names_through(directory, link):
+    """Whether a manifest (`Saw.toml`) under `directory` names a path through
+    `link`: a `path = "..."` with a component that is `link`."""
+    skip = (".build", "build", ".git", ".blade", PRODUCTS_DIR, SAWOS_LINK,
+            TOOLCHAIN_LINK)
+    for folder, dirs, files in os.walk(directory):
+        dirs[:] = [d for d in dirs if d not in skip]
+        if "Saw.toml" not in files:
+            continue
+        with open(os.path.join(folder, "Saw.toml"), encoding="utf-8") as f:
+            text = f.read()
+        for value in PATH_VALUE.findall(text):
+            if link in value.replace("\\", "/").split("/"):
+                return True
+    return False
+
+
+def point(path, target):
+    """Point the link `path` at `target`, replacing a link that names another
+    place."""
+    if os.path.islink(path):
+        if os.readlink(path) == target:
+            return
+        os.remove(path)
+    elif os.path.lexists(path):
+        raise Refusal(f"{path} exists and is not a link; it is this tool's, "
+                      f"to point at {target}")
+    os.symlink(target, path)
+
+
+def link_copy(directory, toolchain):
+    """The links in a copy of a product: `.sawos` to the tree in use, and
+    `.toolchain`, when a manifest of the copy names a path through it, to the
+    toolchain in use."""
+    point(os.path.join(directory, SAWOS_LINK), os.path.realpath(REPO_ROOT))
+    if names_through(directory, TOOLCHAIN_LINK):
+        if not toolchain:
+            raise Refusal(f"{directory} has a manifest with a path through "
+                          f"`{TOOLCHAIN_LINK}`, and the sawlang toolchain in "
+                          "use is a compiler on your PATH, which has no "
+                          "checkout to link: name one with SAWLANG_ROOT")
+        point(os.path.join(directory, TOOLCHAIN_LINK), toolchain)
+
+
+def check_checkout(name, checkout, toolchain):
+    """Refuses a checkout of the product `name` that lacks a link it needs,
+    with the command that makes it. What is there is kept."""
+    if not os.path.lexists(os.path.join(checkout, SAWOS_LINK)):
+        raise Refusal(f"the checkout {checkout} of the product {name} has no "
+                      f"`{SAWOS_LINK}`: `ln -s {os.path.realpath(REPO_ROOT)} "
+                      f"{checkout}/{SAWOS_LINK}`")
+    if (not os.path.lexists(os.path.join(checkout, TOOLCHAIN_LINK))
+            and names_through(checkout, TOOLCHAIN_LINK)):
+        raise Refusal(f"the checkout {checkout} of the product {name} has a "
+                      f"manifest with a path through `{TOOLCHAIN_LINK}`, and "
+                      f"no `{TOOLCHAIN_LINK}`: `ln -s "
+                      f"{toolchain or '/path/to/sawlang'} "
+                      f"{checkout}/{TOOLCHAIN_LINK}`")
+
+
+def check_place(dest, name):
+    """Refuses what is at `dest`, the place of the product `name`, unless
+    this tool put it there: a link, or a copy that holds its stamp. Anything
+    else is someone's, with work in it perhaps."""
+    if os.path.islink(dest) or not os.path.lexists(dest):
+        return
+    if not (os.path.isdir(dest) and os.path.isfile(os.path.join(dest, STAMP))):
+        raise Refusal(f"{dest} is not a copy this tool made (it has no "
+                      f"`{STAMP}`) and is not a link, so it is left as it "
+                      "is: move it to a place of its own")
+
+
+def partial(parent, name, what):
+    """A name in `.products/` for what is not in its place yet, or no more.
+    Whatever a run that was killed left under one is removed by the next."""
+    return os.path.join(parent, f"{name}.{what}.partial")
+
+
+def put(new, dest, name):
+    """Put `new` at `dest`, the place of the product `name`, in place of the
+    link or the copy there. The old one is renamed aside first and removed
+    last, so a run that is killed at any moment leaves a whole copy or
+    none."""
+    check_place(dest, name)
+    old = partial(os.path.dirname(dest), name, "old")
+    if os.path.lexists(dest):
+        os.rename(dest, old)
+    os.rename(new, dest)
+    discard(old)
+
+
+def discard(path):
+    """Remove the link or the directory `path`, if there is one."""
+    if os.path.islink(path):
+        os.remove(path)
+    elif os.path.lexists(path):
+        shutil.rmtree(path)
+
+
+def lies_in(path, place):
+    """Whether the way to the directory `path`, each of its links followed,
+    goes through `place`. The two are compared as what is on the disk and not
+    as they are written, since a disk may take two spellings for one name."""
+    try:
+        there = os.lstat(place)
+    except FileNotFoundError:
+        return False
+    here, left = os.sep, path.split(os.sep)
+    while left:
+        part = left.pop(0)
+        if part in ("", os.curdir):
+            continue
+        if part == os.pardir:
+            here = os.path.dirname(here)
+            continue
+        step = os.path.join(here, part)
+        if os.path.samestat(os.lstat(step), there):
+            return True
+        if os.path.islink(step):
+            to = os.readlink(step)
+            left = to.split(os.sep) + left
+            here = os.sep if os.path.isabs(to) else here
+        else:
+            here = step
+    return False
+
+
+def make_product(product, name, url, sha, toolchain, env):
+    """Make the product `name` at `PRODUCT/.products/NAME`: the checkout the
+    environment names, linked, or a copy of the commit `sha`, made again when
+    the commit or the url is not the one it was made from. The caller holds
+    the lock of `.products/` (`hold_products`)."""
+    parent = os.path.join(product, PRODUCTS_DIR)
+    dest = os.path.join(parent, name)
+    new = partial(parent, name, "new")
+    for what in ("new", "old"):
+        discard(partial(parent, name, what))
+    named = env.get(root_variable(name))
+    if named:
+        checkout = os.path.abspath(os.path.expanduser(named))
+        if not os.path.isdir(checkout):
+            raise Refusal(f"{root_variable(name)}={checkout} is no directory")
+        place = os.path.join(os.path.realpath(parent), name)
+        if lies_in(checkout, place):
+            raise Refusal(f"{root_variable(name)}={checkout} is the place "
+                          "where this tool puts its copy of the product "
+                          f"{name}, which it would replace: nothing is "
+                          "changed; name a checkout that lies elsewhere")
+        if not (os.path.islink(dest) and os.readlink(dest) == checkout):
+            os.symlink(checkout, new)
+            put(new, dest, name)
+        check_checkout(name, checkout, toolchain)
+        return
+    stamp = f"{url} {sha}\n"
+    held = os.path.join(dest, STAMP)
+    if (os.path.isdir(dest) and not os.path.islink(dest)
+            and os.path.isfile(held)):
+        with open(held) as f:
+            if f.read() == stamp:
+                link_copy(dest, toolchain)
+                return
+    check_place(dest, name)
+    tree = fetch_product(name, url, sha, env)
+    try:
+        shutil.copytree(tree, new, symlinks=True,
+                        ignore=shutil.ignore_patterns(".git"))
+        link_copy(new, toolchain)
+        with open(os.path.join(new, STAMP), "w") as f:
+            f.write(stamp)
+        put(new, dest, name)
+    except BaseException:
+        discard(new)
+        raise
+
+
+LOCK = ".lock"
+
+
+def hold_products(product):
+    """The lock of the product's `.products/`, held until what this answers is
+    closed, or its process ends. One command at a time makes the copies and
+    builds from them: another could have another commit or another checkout in
+    mind, and would change a copy while this one's builder reads it."""
+    parent = os.path.join(product, PRODUCTS_DIR)
+    os.makedirs(parent, exist_ok=True)
+    f = open(os.path.join(parent, LOCK), "w")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print(f"waiting for another command that uses {parent}",
+              file=sys.stderr, flush=True)
+        fcntl.flock(f, fcntl.LOCK_EX)
+    return f
+
+
+def decide(product, name, candidates):
+    """The `(url, sha)` of the product `name`, from the places `products.toml`
+    files state it, as `(owner, url, sha)` with `-` for the image's own
+    product: the image's own file decides; where it says nothing, the files of
+    the products that name it must agree."""
+    if not candidates:
+        raise Refusal(f"no products.toml states the product {name}, which "
+                      "the image builder says is needed")
+    for owner, url, sha in candidates:
+        if owner == "-":
+            return url, sha
+    distinct = []
+    for owner, url, sha in candidates:
+        if (url, sha) not in [(u, s) for _o, u, s in distinct]:
+            distinct.append((owner, url, sha))
+    if len(distinct) > 1:
+        (o1, u1, s1), (o2, u2, s2) = distinct[0], distinct[1]
+        raise Refusal(f"the products {o1} and {o2} name another version of "
+                      f"the product {name} each ({u1} at {s1}, and {u2} at "
+                      f"{s2}), and {os.path.join(product, PRODUCTS_FILE)} "
+                      f"says nothing of it: state one there, `[{name}]` "
+                      "with its `url` and `sha`")
+    return distinct[0][1], distinct[0][2]
+
+
+def reached(said):
+    """What `sosimage products` printed: the names it needs and, for each
+    name, where a `products.toml` states it. A line that is neither is
+    refused: it would be a product dropped without a word."""
+    needs, found = [], {}
+    for line in said.splitlines():
+        words = line.split()
+        if not words:
+            continue
+        if len(words) == 2 and words[0] == "need":
+            needs.append(words[1])
+        elif len(words) == 5 and words[0] == "product":
+            found.setdefault(words[1], []).append(tuple(words[2:]))
+        else:
+            raise Refusal(f"`sosimage products` said {line!r}, which this "
+                          "tool does not understand")
+    return needs, found
+
+
+def make_products(ask, product, toolchain, env):
+    """Make every product the images reach, and answer the lock that keeps
+    them as they are (`hold_products`), or None when they reach none.
+    `ask(made)` runs the image builder's `products` command, which reads the
+    products named in `made` and no other, and answers what it printed. A
+    product that is made can hold parts that reach more, so it is asked again
+    until each product named has been made in this run. Every name is decided
+    again in each round against all that is known by then, so a word that
+    comes late, from a product made after the product it is about, is a
+    refusal too."""
+    done, lock = {}, None
+    while True:
+        needs, found = reached(ask(list(done)))
+        names = list(dict.fromkeys([*needs, *found]))
+        chosen = {n: decide(product, n, found.get(n, [])) for n in names}
+        todo = [n for n in names if n not in done]
+        for name in names:
+            if name in done and done[name] != chosen[name]:
+                raise Refusal(f"the product {name} was made from "
+                              f"{done[name][0]} at {done[name][1]}, and a "
+                              f"product made after it names {chosen[name][0]}"
+                              f" at {chosen[name][1]}: state one in "
+                              f"{os.path.join(product, PRODUCTS_FILE)}")
+        if not todo:
+            return lock
+        if lock is None:
+            lock = hold_products(product)
+        for name in todo:
+            url, sha = chosen[name]
+            make_product(product, name, url, sha, toolchain, env)
+            check_lang_pin(os.path.join(product, PRODUCTS_DIR, name), name)
+            done[name] = chosen[name]
 
 
 def read_toml(path):
@@ -251,6 +631,13 @@ def read_toml(path):
             return tomllib.load(f)
     except (OSError, tomllib.TOMLDecodeError) as e:
         raise Refusal(f"cannot read {path}: {e}")
+
+
+def is_included_only(description):
+    """Whether a description is one that images take and nothing builds: a
+    base, or a part."""
+    return ("part" in description
+            or description.get("image", {}).get("base") is True)
 
 
 def image_files(product, names):
@@ -266,12 +653,14 @@ def image_files(product, names):
             raise Refusal(f"there is no image description in {folder}")
         # A base is no image: it is built by naming it, which the builder
         # refuses.
+        # A part is included by images and is no image either.
         names = [n for n in found
-                 if not read_toml(os.path.join(folder, f"{n}.toml"))
-                 .get("image", {}).get("base") is True]
+                 if not is_included_only(read_toml(
+                     os.path.join(folder, f"{n}.toml")))]
         if not names:
-            raise Refusal(f"every description in {folder} is a base, and "
-                          "none is an image: name an image to build")
+            raise Refusal(f"every description in {folder} is a base or a "
+                          "part, and none is an image: name an image to "
+                          "build")
     for name in names:
         if name not in found:
             raise Refusal(f"there is no image `{name}` in {folder}; its "
@@ -316,7 +705,12 @@ def base_board(path, extends, product):
 def image_profile(path, profiles, product):
     """The image at `path`'s name, and the profile its board is built with;
     an image that extends a base is for the base's board."""
-    image = read_toml(path).get("image", {})
+    description = read_toml(path)
+    if "part" in description:
+        raise Refusal(f"{path} is a part, which images include "
+                      "(`[archive] include`) and which is not built by "
+                      "itself")
+    image = description.get("image", {})
     name, board = image.get("name"), image.get("board")
     if board is None and isinstance(image.get("extends"), str):
         board = base_board(path, image["extends"], product)
@@ -400,6 +794,18 @@ class Session:
 
     def xtensa(self, arch):
         return arch in xtensa_arches(self.runner)
+
+    def products(self, files):
+        """Make the products the images at `files` reach, and answer the
+        lock that is held while they are built (`make_products`)."""
+        tc = self.runner.tc()
+        root = os.path.realpath(tc.root) if tc.root else None
+        env = self.runner._environ()
+        return make_products(
+            lambda made: self.runner._run_sosimage(
+                self.builder, ["products", REPO_ROOT, self.product,
+                               ",".join(made) or "-", *files]),
+            self.product, root, env)
 
     def machine(self, arch):
         """The Espressif emulator's machine for an Xtensa board."""
@@ -496,7 +902,10 @@ def product_command(command, product, names):
 
     try:
         session = Session(runner, product, arches)
+        held = session.products([path for _f, path, _n, _a in images])
         booted = [session.image(command, *image) for image in images]
+        if held:
+            held.close()
     except runner.ToolError as e:
         raise Refusal(str(e))
     sys.stdout.flush()

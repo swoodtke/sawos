@@ -75,6 +75,10 @@ public struct ArchiveEntry {
     std: Bool
     stack: UInt64
     at: TomlPosition
+    /// The file `at` is a place in, as a refusal names it, when that is not
+    /// the file the entry is checked with: the part that states the entry
+    /// (`sosimage.parts`). Empty for an entry of the image or of its base.
+    file: String
 }
 
 /// One name in the archive, ready to write.
@@ -122,7 +126,7 @@ static TYPE_FILE: UInt64 = 0x8000
 
 /// The keys of `[archive]`.
 public func archive_table_keys() -> Vector<String> {
-    ["files"]
+    ["files", "include"]
 }
 
 /// The keys of one `[archive] files` entry.
@@ -143,8 +147,14 @@ public func read_archive_entries(t: &TomlTable,
                                  file: String) -> Result<Vector<ArchiveEntry>, BuildError> {
     let known = archive_table_keys()
     try only_keys(&t, &known, file, "[archive]")
-    try t.require("files", TomlKind.Array) catch {
-        return toml_refused(file, error)
+    if t.contains("include") {
+        let _ = try t.expect("files", TomlKind.Array) catch {
+            return toml_refused(file, error)
+        }
+    } else {
+        try t.require("files", TomlKind.Array) catch {
+            return toml_refused(file, error)
+        }
     }
     var out = Vector<ArchiveEntry>()
     if let a = t.array("files") {
@@ -224,7 +234,8 @@ func read_entry(e: &TomlTable, file: String) -> Result<ArchiveEntry, BuildError>
         mode = word as UInt32
     }
     let (std, stack) = try read_std(&e, file, "`{path}`", kind == ArchiveKind.Package)
-    return ArchiveEntry(path: path, kind: kind, source: source, mode: mode, std: std, stack: stack, at: at)
+    return ArchiveEntry(path: path, kind: kind, source: source, mode: mode, std: std, stack: stack, at: at,
+                        file: "")
 }
 
 /// The `std` and `stack` of the table `e`, which describes `what`: whether it
@@ -258,10 +269,42 @@ public func read_std(e: &TomlTable, file: String, what: String,
     return (std, stack)
 }
 
+/// A path an include's `skip` left out, and where the include says so.
+public struct Skipped {
+    path: String
+    place: String
+}
+
+/// A refusal at `entry`'s place: its own file's when a part states it, else
+/// `file`'s (`ArchiveEntry.file`).
+public func refused_entry(file: String, entry: &ArchiveEntry, message: String) -> BuildError {
+    if entry.file.is_empty() {
+        return refused(file, entry.at, message)
+    }
+    BuildError(message: "{entry_place(file, &entry)}: {message}")
+}
+
+/// Where `entry` is, as a refusal about another place tells it: the line and
+/// the column, with the file in front when it is not `file`'s own.
+public func entry_place(file: String, entry: &ArchiveEntry) -> String {
+    if entry.file.is_empty() {
+        return at_text(file, entry.at)
+    }
+    "{entry.file}: line {entry.at.line}, column {entry.at.column}"
+}
+
 /// Holds `entries` to the rules between entries: a path once, a link's
 /// target a package or a file, nothing under a file.
 public func check_entries(entries: &Vector<ArchiveEntry>,
                           file: String) -> Result<Void, BuildError> {
+    return check_entries_skipping(&entries, file, &Vector<Skipped>())
+}
+
+/// `check_entries`, for entries some of whose parts an include left out
+/// (`skipped`): a path given twice says that `skip` takes one out, when a part
+/// states either, and a link to a path that was skipped says where.
+public func check_entries_skipping(entries: &Vector<ArchiveEntry>, file: String,
+                                   skipped: &Vector<Skipped>) -> Result<Void, BuildError> {
     var i = 0
     while i < entries.len() {
         let entry = entries.get(i)!
@@ -270,8 +313,12 @@ public func check_entries(entries: &Vector<ArchiveEntry>,
             let other = entries.get(j)!
             j = j + 1
             if other.path.equals(entry.path) {
-                return refused(file, entry.at,
-                               "the archive path `{entry.path}` is given twice, here and at {at_text(file, other.at)}")
+                var hint = ""
+                if not entry.file.is_empty() || not other.file.is_empty() {
+                    hint = "; `skip` in an include leaves one out"
+                }
+                return refused_entry(file, &entry,
+                                     "the archive path `{entry.path}` is given twice, here and at {entry_place(file, &other)}{hint}")
             }
         }
         if entry.kind == ArchiveKind.Package {
@@ -281,23 +328,31 @@ public func check_entries(entries: &Vector<ArchiveEntry>,
                 j = j + 1
                 if other.kind == ArchiveKind.Package && other.source.equals(entry.source) &&
                    (other.std != entry.std || other.stack != entry.stack) {
-                    return refused(file, entry.at,
-                                   "the package `{entry.source}` is given at `{entry.path}` and at `{other.path}` ({at_text(file, other.at)}) with another `std` or `stack`: a package is built once, so its entries agree")
+                    return refused_entry(file, &entry,
+                                         "the package `{entry.source}` is given at `{entry.path}` and at `{other.path}` ({entry_place(file, &other)}) with another `std` or `stack`: a package is built once, so its entries agree")
                 }
             }
         }
         if entry.kind == ArchiveKind.Link {
             guard let target = find_entry(&entries, entry.source) else {
-                return refused(file, entry.at,
-                               "the link `{entry.path}` names `{entry.source}`, which is no entry of the archive")
+                var left = ""
+                var s = 0
+                while s < skipped.len() {
+                    if (skipped.get(s)!).path.equals(entry.source) {
+                        left = "; `{entry.source}` was left out by the `skip` at {(skipped.get(s)!).place}"
+                    }
+                    s = s + 1
+                }
+                return refused_entry(file, &entry,
+                                     "the link `{entry.path}` names `{entry.source}`, which is no entry of the archive{left}")
             }
             if target.kind == ArchiveKind.Link {
-                return refused(file, entry.at,
-                               "the link `{entry.path}` names `{entry.source}`, which is a link itself: name the file")
+                return refused_entry(file, &entry,
+                                     "the link `{entry.path}` names `{entry.source}`, which is a link itself: name the file")
             }
             if target.kind == ArchiveKind.Dir {
-                return refused(file, entry.at,
-                               "the link `{entry.path}` names `{entry.source}`, a directory: a hard link is to a file")
+                return refused_entry(file, &entry,
+                                     "the link `{entry.path}` names `{entry.source}`, a directory: a hard link is to a file")
             }
         }
         i = i + 1
@@ -314,8 +369,8 @@ public func check_entries(entries: &Vector<ArchiveEntry>,
             let other = entries.get(j)!
             j = j + 1
             if other.path.starts_with("{entry.path}/") {
-                return refused(file, other.at,
-                               "the archive path `{other.path}` is under `{entry.path}`, at {at_text(file, entry.at)}, which is a file")
+                return refused_entry(file, &other,
+                                     "the archive path `{other.path}` is under `{entry.path}`, at {entry_place(file, &entry)}, which is a file")
             }
         }
     }

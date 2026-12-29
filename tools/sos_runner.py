@@ -17558,6 +17558,683 @@ def _product_rows(scratch, builder_before):
             return None
         return check
 
+    # Parts and other products: a product that includes a part of another,
+    # which is fetched from a local repository (the fence allows no other
+    # transport) and copied under `.products/`.
+    util_files = {
+        "images/util.toml": (
+            'format = 1\n[part]\nname = "util"\n[archive]\nfiles = [\n'
+            '  { path = "/bin/box", package = "box", std = true },\n'
+            '  { path = "/bin/b-cat", link = "/bin/box" },\n'
+            '  { path = "/bin/b-other", link = "/bin/box" },\n]\n')}
+    uses = {}
+
+    def commit(repo, files, message):
+        """Commit `files` (path -> text) to the repository `repo`, made when
+        it is not there; answer the commit."""
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("GIT_DIR", "GIT_WORK_TREE")}
+        for rel, text in files.items():
+            os.makedirs(os.path.dirname(os.path.join(repo, rel)),
+                        exist_ok=True)
+            with open(os.path.join(repo, rel), "w") as f:
+                f.write(text)
+        for args in (["init", "-q"], ["add", "-A"],
+                     ["-c", "user.name=sawos", "-c", "user.email=s@localhost",
+                      "-c", "commit.gpgsign=false", "commit", "-q",
+                      "-m", message]):
+            subprocess.run(["git", *args], cwd=repo, check=True, env=env,
+                           capture_output=True)
+        return subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo,
+                              check=True, env=env, capture_output=True,
+                              text=True).stdout.strip()
+
+    def util_repo():
+        if "util" not in uses:
+            repo = os.path.join(scratch, "util-repo")
+            shutil.copytree(os.path.join(root, "templates", "product", "box"),
+                            os.path.join(repo, "box"))
+            uses["util"] = (repo, commit(repo, util_files, "one"))
+        return uses["util"]
+
+    def uses_product(name, image_text, sha=None, extra=None):
+        """A product that names the util repository's commit as `util` and
+        has the image `image_text` as `app-arm64`, and a package `own`."""
+        repo, first = util_repo()
+        path = os.path.join(scratch, name)
+        os.makedirs(os.path.join(path, "tools"))
+        os.makedirs(os.path.join(path, "images"))
+        shutil.copy(os.path.join(product, "tools", "sawos.py"),
+                    os.path.join(path, "tools", "sawos.py"))
+        files = {"products.toml": f'[util]\nurl = "{repo}"\nsha = "{sha or first}"\n',
+                 "own/Saw.toml": '[package]\nname = "own"\nversion = "0.1.0"\n',
+                 "own/src/main.saw": 'func main() {\n    print("the image\'s '
+                                     'own program ran")\n}\n',
+                 "images/app-arm64.toml": image_text, **(extra or {})}
+        for rel, text in files.items():
+            os.makedirs(os.path.dirname(os.path.join(path, rel)),
+                        exist_ok=True)
+            with open(os.path.join(path, rel), "w") as f:
+                f.write(text)
+        return path
+
+    def app_image(first, skip='skip = ["/bin/b-other"]', own=True,
+                  include='util:images/util.toml'):
+        files = ('files = [ { path = "/bin/b-other", package = "own", '
+                 'std = true } ]\n') if own else ""
+        skipped = f", {skip}" if skip else ""
+        return ('format = 1\n[image]\nname = "app-arm64"\n'
+                'extends = "sawos:images/std-arm64.toml"\n[first]\n'
+                f'args = [{first}]\nenv = ["PATH=/bin"]\n[archive]\n'
+                f'include = [ {{ file = "{include}"{skipped} }} ]\n{files}')
+
+    run_first = '"/bin/b-cat", "run", "/bin/b-other"'
+
+    def uses_app():
+        if "app" not in uses:
+            # The pool the programs are loaded into is stated far too short:
+            # the one that boots runs them out of the pool the builder raised,
+            # `box` and the program it starts, both at once.
+            uses["app"] = uses_product(
+                "app", app_image(run_first)
+                + '[[pool]]\nname = "images"\nlen = 0x1000\n')
+        return uses["app"]
+
+    def uses_tested():
+        # One boot: a program of the other product runs through a link of its
+        # part, and runs the image's own program, which took the place of the
+        # one the include skipped.
+        if "run" not in uses:
+            uses["run"] = _sawos_py(uses_app(), ["test", "app-arm64"], tree)
+        return uses["run"]
+
+    def parts_boot():
+        r = uses_tested()
+        ok, reason = _check({"expect_out": [
+            "{banner}",
+            "SOS procd: first program /bin/b-cat: pid 1",
+            "the image's own program ran",
+            "root: procd ended status=65536",
+            "test app-arm64: passed"], "expect_clean_exit": True},
+            arm64, r.returncode, r.stdout, False)
+        return None if ok else f"{reason}; stderr {r.stderr!r}"
+
+    def parts_said():
+        app = uses_app()
+        r = uses_tested()
+        want = (f"part util {os.path.join(app, '.products', 'util', 'images', 'util.toml')}"
+                f", included by {os.path.join(app, 'images', 'app-arm64.toml')}")
+        if want not in r.stdout:
+            return f"the builder does not say {want!r}: {r.stdout[:3000]}"
+        copy = os.path.join(app, ".products", "util")
+        if os.readlink(os.path.join(copy, ".sawos")) != os.path.realpath(root):
+            return "the copy's .sawos is not the tree in use"
+        if os.path.lexists(os.path.join(copy, ".toolchain")):
+            return "a .toolchain was made for a product no manifest of which names it"
+        with open(os.path.join(copy, tool.STAMP)) as f:
+            if f.read() != f"{util_repo()[0]} {util_repo()[1]}\n":
+                return "the copy does not say which commit it is"
+        return None
+
+    def parts_variant(name, text, refusal):
+        def check():
+            app = uses_app()
+            file = os.path.join(app, "images", f"{name}.toml")
+            with open(file, "w") as f:
+                f.write(text)
+            try:
+                return _refused(_sawos_py(app, ["build", name], tree), 1,
+                                refusal)
+            finally:
+                os.remove(file)
+        return check
+
+    def parts_pool():
+        # An image that extends a base has the pool its programs are loaded
+        # into as long as they need, whatever it states: a pool of 4 KiB is
+        # raised; and one that cannot be raised is refused with the need.
+        app = uses_app()
+        text = app_image(run_first) + '[[pool]]\nname = "images"\nlen = 0x1000\n'
+        with open(os.path.join(app, "images", "pool.toml"), "w") as f:
+            f.write(text)
+        try:
+            r = _sawos_py(app, ["build", "pool"], tree)
+            if r.returncode != 0:
+                return f"build failed ({r.returncode}): {r.stdout}{r.stderr}"
+            found = re.search(r"pool images region=0x[0-9a-f]+\+0x([0-9a-f]+)",
+                              r.stdout)
+            if not found or int(found.group(1), 16) <= 0x1000:
+                return f"the pool was not raised: {r.stdout[-1500:]}"
+            with open(os.path.join(app, "images", "pool.toml"), "w") as f:
+                f.write(text + '[[pool]]\nname = "users"\nlen = 0x1DC00000\n')
+            return _refused(_sawos_py(app, ["build", "pool"], tree), 1,
+                            "the archive's programs need ")
+        finally:
+            os.remove(os.path.join(app, "images", "pool.toml"))
+
+    def parts_foreign_dir():
+        # What is at `.products/NAME` and is not a link or a copy this tool
+        # made is someone's: left as it is, and refused, for a copy and for
+        # a checkout alike.
+        repo = util_repo()[0]
+        app = uses_product("app-foreign", app_image(run_first))
+        there = os.path.join(app, ".products", "util")
+        os.makedirs(os.path.join(there, "images"))
+        shutil.copy(os.path.join(repo, "images", "util.toml"),
+                    os.path.join(there, "images", "util.toml"))
+        work = os.path.join(there, "work.txt")
+        with open(work, "w") as f:
+            f.write("work in progress\n")
+        checkout = os.path.join(scratch, "util-foreign-checkout")
+        shutil.copytree(repo, checkout, ignore=shutil.ignore_patterns(".git"))
+        os.symlink(root, os.path.join(checkout, ".sawos"))
+        for env in (tree, {**tree, "UTIL_ROOT": checkout}):
+            why = _refused(_sawos_py(app, ["build"], env), 1,
+                           "is not a copy this tool made")
+            if why is not None:
+                return why
+            if not os.path.isfile(work):
+                return "the directory was removed"
+        return None
+
+    def parts_named_refused():
+        app = uses_app()
+        with open(os.path.join(app, "images", "some-part.toml"), "w") as f:
+            f.write(util_files["images/util.toml"])
+        try:
+            if "some-part" in [n for n, _p in tool.image_files(app, [])]:
+                return "`build` with no names takes a part"
+            return _refused(_sawos_py(app, ["build", "some-part"], tree), 1,
+                            "is a part, which images include")
+        finally:
+            os.remove(os.path.join(app, "images", "some-part.toml"))
+
+    def parts_checkout():
+        # NAME_ROOT: a checkout is linked, needs the links its owner makes,
+        # and has nothing written into it but what a build writes.
+        repo = util_repo()[0]
+        checkout = os.path.join(scratch, "util-checkout")
+        shutil.copytree(repo, checkout, ignore=shutil.ignore_patterns(".git"))
+        app = uses_product("app-checkout", app_image(run_first))
+        env = {**tree, "UTIL_ROOT": checkout}
+        why = _refused(_sawos_py(app, ["build"], env), 1,
+                       f"the checkout {checkout} of the product util has no "
+                       f"`.sawos`: `ln -s {os.path.realpath(root)} "
+                       f"{checkout}/.sawos`")
+        if why is not None:
+            return why
+        os.symlink(root, os.path.join(checkout, ".sawos"))
+        before = sorted(os.listdir(checkout))
+        r = _sawos_py(app, ["build"], env)
+        if r.returncode != 0:
+            return f"build failed ({r.returncode}): {r.stdout}{r.stderr}"
+        link = os.path.join(app, ".products", "util")
+        if not os.path.islink(link) or os.readlink(link) != checkout:
+            return f"{link} is not a link to the checkout"
+        if sorted(os.listdir(checkout)) != before:
+            return f"something was written into the checkout: {os.listdir(checkout)}"
+        if "included by" not in r.stdout:
+            return f"no line for the part: {r.stdout[:2000]}"
+        return None
+
+    def parts_new_sha():
+        # A changed sha makes the copy anew; the old one is gone.
+        repo, _first = util_repo()
+        more = dict(util_files)
+        more["images/util.toml"] = util_files["images/util.toml"].replace(
+            ' link = "/bin/box" },\n]\n', ' link = "/bin/box" },\n'
+            '  { path = "/bin/b-more", link = "/bin/box" },\n]\n')
+        second = commit(repo, more, "two")
+        uses["second"] = second
+        app = uses_app()
+        with open(os.path.join(app, "products.toml"), "w") as f:
+            f.write(f'[util]\nurl = "{repo}"\nsha = "{second}"\n')
+        r = _sawos_py(app, ["build", "app-arm64"], tree)
+        if r.returncode != 0:
+            return f"build failed ({r.returncode}): {r.stdout}{r.stderr}"
+        with open(os.path.join(app, ".products", "util", "images",
+                               "util.toml")) as f:
+            if "/bin/b-more" not in f.read():
+                return "the copy is not the new commit's"
+        with open(os.path.join(app, ".products", "util", tool.STAMP)) as f:
+            if second not in f.read():
+                return "the copy does not say the new commit"
+        return None
+
+    def parts_lang_pin():
+        repo, _first = util_repo()
+        bad = commit(repo, {"sawlang.pin": 'version = "0.1.0"\nsha = "' + "a" * 40
+                            + '"\n'}, "three")
+        app = uses_product("app-pin", app_image(run_first), sha=bad)
+        r = _sawos_py(app, ["build"], tree)
+        return _refused(r, 1, "the product util's ") or (
+            None if "sawlang.pin pins sawlang 0.1.0 (" + "a" * 40 + ")"
+            in r.stderr and "name a commit of util that pins" in r.stderr
+            else f"the line does not say the pin and the mend: {r.stderr!r}")
+
+    def parts_two_versions():
+        # Two products name `z` at two commits, and the image's own file says
+        # nothing of it: refused with both, and what to do.
+        z_repo = os.path.join(scratch, "z-repo")
+        z1 = commit(z_repo, {"images/z.toml": 'format = 1\n[part]\nname = "z"\n'
+                             '[archive]\nfiles = [ { path = "/z", dir = true } ]\n'},
+                    "one")
+        z2 = commit(z_repo, {"README": "two\n"}, "two")
+        names = {}
+        for x, z in (("x", z1), ("y", z2)):
+            repo = os.path.join(scratch, f"{x}-repo")
+            names[x] = (repo, commit(repo, {
+                "products.toml": f'[z]\nurl = "{z_repo}"\nsha = "{z}"\n',
+                f"images/{x}.toml": f'format = 1\n[part]\nname = "{x}"\n'
+                                    '[archive]\ninclude = [ { file = '
+                                    '"z:images/z.toml" } ]\n'}, "one"))
+        path = os.path.join(scratch, "two-versions")
+        os.makedirs(os.path.join(path, "images"))
+        os.makedirs(os.path.join(path, "tools"))
+        shutil.copy(os.path.join(product, "tools", "sawos.py"),
+                    os.path.join(path, "tools", "sawos.py"))
+        with open(os.path.join(path, "products.toml"), "w") as f:
+            for x, (repo, sha) in names.items():
+                f.write(f'[{x}]\nurl = "{repo}"\nsha = "{sha}"\n')
+        with open(os.path.join(path, "images", "i.toml"), "w") as f:
+            f.write('format = 1\n[image]\nname = "i"\n'
+                    'extends = "sawos:images/std-arm64.toml"\n[first]\n'
+                    'args = ["/bin/x"]\n[archive]\n'
+                    'include = [ { file = "x:images/x.toml" }, '
+                    '{ file = "y:images/y.toml" } ]\n')
+        r = _sawos_py(path, ["build"], tree)
+        why = _refused(r, 1, "name another version of the product z each")
+        if why is None and ("state one there" not in r.stderr
+                            or "the products x and y" not in r.stderr):
+            return f"the refusal does not name both and the mend: {r.stderr!r}"
+        return why
+
+    def parts_equal_inline():
+        # An include is the entries stated where it is: an image that includes
+        # a part of its product and one that states the same entries build the
+        # same image, byte for byte.
+        entries = ('  { path = "/bin/b-other", package = "own", std = true },\n'
+                   '  { path = "/bin/b-two", link = "/bin/b-other" },\n')
+        elfs = []
+        for name, archive, extra in (
+                ("with-part", 'include = [ { file = "images/mine.toml" } ]\n',
+                 {"images/mine.toml": 'format = 1\n[part]\nname = "mine"\n'
+                                      f'[archive]\nfiles = [\n{entries}]\n'}),
+                ("inline", f"files = [\n{entries}]\n", {})):
+            path = os.path.join(scratch, f"equal-{name}")
+            os.makedirs(os.path.join(path, "tools"))
+            os.makedirs(os.path.join(path, "images"))
+            shutil.copy(os.path.join(product, "tools", "sawos.py"),
+                        os.path.join(path, "tools", "sawos.py"))
+            for rel, text in {
+                    "own/Saw.toml": '[package]\nname = "own"\nversion = "0.1.0"\n',
+                    "own/src/main.saw": 'func main() {\n    print("own")\n}\n',
+                    "images/same-arm64.toml":
+                        'format = 1\n[image]\nname = "same-arm64"\n'
+                        'extends = "sawos:images/std-arm64.toml"\n[first]\n'
+                        'args = ["/bin/b-other"]\n[archive]\n' + archive,
+                    **extra}.items():
+                os.makedirs(os.path.dirname(os.path.join(path, rel)),
+                            exist_ok=True)
+                with open(os.path.join(path, rel), "w") as f:
+                    f.write(text)
+            r = _sawos_py(path, ["build", "same-arm64"], tree)
+            if r.returncode != 0:
+                return f"build of {name} failed ({r.returncode}): {r.stdout}{r.stderr}"
+            if (name == "with-part") != ("part mine " in r.stdout):
+                return f"the builder's lines for {name}: {r.stdout[:1500]}"
+            elfs.append(_file_sha256(os.path.join(
+                path, "build", "same-arm64", "same-arm64.elf")))
+        if elfs[0] != elfs[1]:
+            return f"the two images differ: {elfs}"
+        return None
+
+    def parts_helpers():
+        # The words the builder prints are read as they are written, and
+        # a product's variable is its name in upper case.
+        needs, found = tool.reached("need a\nproduct a - /r aaaa\n"
+                                    "product b p /r2 cccc\n\n")
+        if needs != ["a"] or found != {"a": [("-", "/r", "aaaa")],
+                                       "b": [("p", "/r2", "cccc")]}:
+            return f"reached read {needs!r} and {found!r}"
+        if tool.decide("/p", "a", [("-", "u", "1"), ("q", "v", "2")]) != ("u", "1"):
+            return "the image's own file does not decide"
+        if tool.decide("/p", "a", [("q", "u", "1"), ("r", "u", "1")]) != ("u", "1"):
+            return "two products that agree are refused"
+        try:
+            tool.decide("/p", "a", [("q", "u", "1"), ("r", "u", "2")])
+        except tool.Refusal as e:
+            if "the products q and r" not in str(e):
+                return str(e)
+        else:
+            return "two versions of one product are taken"
+        if tool.root_variable("saw-box") != "SAW_BOX_ROOT":
+            return f"root_variable gives {tool.root_variable('saw-box')}"
+        # A line that is none of the builder's is refused, and so is a name
+        # nobody states.
+        for said in ("product a - /r with space aaaa\n", "need\n", "huh\n"):
+            try:
+                tool.reached(said)
+            except tool.Refusal as e:
+                if "does not understand" not in str(e):
+                    return str(e)
+            else:
+                return f"{said!r} is taken"
+        try:
+            tool.decide("/p", "a", [])
+        except tool.Refusal as e:
+            if "no products.toml states the product a" not in str(e):
+                return str(e)
+        else:
+            return "a product nobody states is decided"
+        return parts_rounds()
+
+    def parts_rounds():
+        # The image includes A and B. A names C at 1, B names D, and D names C
+        # at 2: C is made in the second round from A's word alone, and D's
+        # comes in the third, with C made. The refusal is the third round's.
+        rounds = iter([
+            "need a\nneed b\nproduct a - /a 1\nproduct b - /b 1\n",
+            "need c\nneed d\nproduct c a /c 1\nproduct d b /d 1\n",
+            "product c a /c 1\nproduct c d /c 2\nproduct d b /d 1\n"])
+        made = []
+        path = os.path.join(scratch, "rounds")
+        saved = tool.make_product, tool.check_lang_pin
+        tool.make_product = lambda product, name, *rest: made.append(name)
+        tool.check_lang_pin = lambda *args: None
+        try:
+            try:
+                tool.make_products(lambda made: next(rounds), path, None, {})
+            except tool.Refusal as e:
+                if "name another version of the product c" not in str(e):
+                    return str(e)
+            else:
+                return "a word that comes late, about a product already made, is taken"
+        finally:
+            tool.make_product, tool.check_lang_pin = saved
+        if made != ["a", "b", "c", "d"]:
+            return f"the rounds made {made!r}"
+        return None
+
+    # A process of its own that makes the product `util` at a commit, for what
+    # a command does that is killed, that waits or that has another's
+    # environment. It dies, as a killed one does, at the DIE-th step that
+    # changes a name or a tree, with the tree half copied or half removed.
+    maker = '''
+import os
+import shutil
+import sys
+tools, product, url, sha, die = sys.argv[1:]
+sys.path.insert(0, tools)
+import product as tool
+left = int(die)
+
+def step(real, half):
+    def call(*args, **more):
+        global left
+        if left == 0:
+            half(*args)
+            os._exit(9)
+        left -= 1
+        return real(*args, **more)
+    return call
+
+def half_removed(path, *_rest):
+    for name in (tool.STAMP, "products.toml"):
+        if os.path.exists(os.path.join(path, name)):
+            os.remove(os.path.join(path, name))
+
+os.rename = step(os.rename, lambda *a: None)
+shutil.copytree = step(shutil.copytree, lambda _a, to, *r: os.makedirs(to))
+shutil.rmtree = step(shutil.rmtree, half_removed)
+held = tool.make_products(
+    lambda made: "product util - %s %s\\n" % (url, sha), product, None,
+    os.environ)
+'''
+
+    def maker_command(app, sha, die=-1):
+        file = os.path.join(scratch, "maker.py")
+        with open(file, "w") as f:
+            f.write(maker)
+        return [sys.executable, "-B", file, os.path.join(root, "tools"), app,
+                util_repo()[0], sha, str(die)]
+
+    def maker_env(**more):
+        return {**os.environ, "SAWOS_PRODUCTS_CACHE":
+                os.path.join(scratch, "maker-cache"), **more}
+
+    def second_commit():
+        if "other" not in uses:
+            uses["other"] = commit(util_repo()[0], {"which.txt": "other\n"},
+                                   "another")
+        return uses["other"]
+
+    def parts_pin_moves():
+        # A copy of the commit before is not read: a pin that moves to a commit
+        # with a new part, or to the one that mends a fault, is taken, as is
+        # one whose new commit names another commit of a third product, and a
+        # checkout's fault goes with the checkout.
+        uses_tested()
+        builder = os.path.join(root, "tools", "sosimage", ".build", "host",
+                               "sosimage")
+        part = ('format = 1\n[part]\nname = "{0}"\n[archive]\n{1}files = [ '
+                '{{ path = "/{0}", dir = true }} ]\n')
+        third = os.path.join(scratch, "moves-third")
+        t1 = commit(third, {"images/t.toml": part.format("t", "")}, "one")
+        t2 = commit(third, {"README": "two\n"}, "two")
+        used = os.path.join(scratch, "moves-used")
+        brings = 'include = [ { file = "third:images/t.toml" } ]\n'
+        names = '[third]\nurl = "{}"\nsha = "{}"\n'
+        shas = [commit(used, files, "a commit") for files in (
+            {"images/u.toml": part.format("u", ""), "README": "0\n"},
+            {"images/new.toml": part.format("new", "")},
+            {"images/new.toml": part.format("new", "") + "[wrong]\nx = 1\n"},
+            {"images/new.toml": part.format("new", "")},
+            {"products.toml": names.format(third, t1),
+             "images/u.toml": part.format("u", brings)},
+            {"products.toml": names.format(third, t2)})]
+        path = os.path.join(scratch, "moves")
+        os.makedirs(os.path.join(path, "images"))
+        file = os.path.join(path, "images", "i.toml")
+        checkout = os.path.join(scratch, "moves-checkout")
+        shutil.copytree(used, checkout, ignore=shutil.ignore_patterns(".git"))
+        os.symlink(root, os.path.join(checkout, ".sawos"))
+        with open(os.path.join(checkout, "images", "u.toml"), "a") as f:
+            f.write("[half_typed]\n")
+
+        def make(sha, include, **env):
+            with open(os.path.join(path, "products.toml"), "w") as f:
+                f.write(f'[util]\nurl = "{used}"\nsha = "{sha}"\n')
+            with open(file, "w") as f:
+                f.write(app_image(run_first, skip="", own=False,
+                                  include=include))
+
+            def ask(made):
+                r = _product_run([builder, "products", root, path,
+                                  ",".join(made) or "-", file])
+                if r.returncode != 0:
+                    raise tool.Refusal(r.stdout + r.stderr)
+                return r.stdout
+            try:
+                tool.make_products(ask, path, None, maker_env(**env)).close()
+            except tool.Refusal as e:
+                return str(e)
+            return "ok"
+
+        old, new = "util:images/u.toml", "util:images/new.toml"
+        for what, sha, include, env, want in (
+                ("the first commit", 0, old, {}, "ok"),
+                ("a commit with a new part", 1, new, {}, "ok"),
+                ("a commit with a fault", 2, new, {}, "wrong"),
+                ("the commit that mends it", 3, new, {}, "ok"),
+                ("a commit that names a third product", 4, old, {}, "ok"),
+                ("one that names another commit of it", 5, old, {}, "ok"),
+                ("a checkout with a fault", 5, old, {"UTIL_ROOT": checkout},
+                 "half_typed"),
+                ("the commit again", 5, old, {}, "ok")):
+            said = make(shas[sha], include, **env)
+            if want not in said or (want != "ok" and said == "ok"):
+                return f"{what}: {said}"
+        if not os.path.isfile(os.path.join(checkout, "images", "u.toml")):
+            return "the checkout was emptied"
+        return None
+
+    def parts_killed():
+        # A command that is killed at any step of replacing a copy leaves
+        # nothing that the next one refuses, and the next one's copy is whole.
+        app = uses_product("app-killed", app_image(run_first))
+        shas = [util_repo()[1], second_commit()]
+        there = os.path.join(app, ".products", "util")
+
+        def run(sha, die=-1):
+            return subprocess.run(maker_command(app, sha, die),
+                                  capture_output=True, text=True,
+                                  env=maker_env())
+        for sha in shas:
+            r = run(sha)
+            if r.returncode != 0:
+                return f"a copy is not made: {r.stderr}"
+        die = 0
+        while True:
+            sha = shas[die % 2]
+            r = run(sha, die)
+            if r.returncode == 0:
+                break
+            if r.returncode != 9:
+                return f"step {die}: {r.stderr}"
+            r = run(sha)
+            if r.returncode != 0:
+                return f"after a death at step {die}: {r.stderr}"
+            if (os.path.isfile(os.path.join(there, "which.txt"))
+                    != (sha == shas[1])
+                    or not os.path.isfile(os.path.join(there, tool.STAMP))):
+                return f"after a death at step {die} the copy is not whole"
+            die += 1
+        if die < 4:
+            return f"replacing a copy took {die} steps, which is too few to be right"
+        left = [n for n in os.listdir(os.path.dirname(there))
+                if n.endswith(".partial")]
+        return f"left behind: {left}" if left else None
+
+    def parts_lock():
+        # One command at a time makes the copies and builds from them. The
+        # other says that it waits, changes nothing meanwhile and goes on
+        # once the first is done; a build keeps the lock until its images are
+        # built.
+        app = uses_product("app-lock", app_image(run_first))
+        held = tool.hold_products(app)
+        other = subprocess.Popen(maker_command(app, util_repo()[1]),
+                                 stderr=subprocess.PIPE, text=True,
+                                 env=maker_env())
+        said = other.stderr.readline()
+        made = os.path.lexists(os.path.join(app, ".products", "util"))
+        held.close()
+        rest = other.communicate()[1]
+        if "waiting for another command that uses" not in said or made:
+            return (f"with the lock held the other said {said!r}, and its copy "
+                    f"is {'there' if made else 'not there'}")
+        if other.returncode != 0:
+            return f"once the lock is free: {rest}"
+        seen = []
+
+        class Watched:
+            def __init__(self, *_args):
+                self.lock = open(os.path.join(app, "lock"), "w")
+
+            def products(self, _files):
+                return self.lock
+
+            def image(self, *_args):
+                seen.append(self.lock.closed)
+
+        saved, tool.Session = tool.Session, Watched
+        try:
+            tool.product_command("build", app, ["app-arm64"])
+        finally:
+            tool.Session = saved
+        if seen != [False]:
+            return "an image is built without the lock of its products"
+        return None
+
+    def parts_root_in_place():
+        # NAME_ROOT that names the place of the copy is refused, by whatever
+        # spelling the disk takes for it, and what lies there, a copy with
+        # somebody's work in it, is as it was. A link this tool put there is
+        # no way to name it either, and the checkout it leads to is.
+        app = uses_product("app-in-place", app_image(run_first))
+        there = os.path.join(app, ".products", "util")
+        link = os.path.join(scratch, "way-to-the-copy")
+        os.symlink(there, link)
+        r = subprocess.run(maker_command(app, util_repo()[1]),
+                           capture_output=True, text=True, env=maker_env())
+        if r.returncode != 0:
+            return r.stderr
+        work = os.path.join(there, "work.txt")
+        with open(work, "w") as f:
+            f.write("a day's work\n")
+        named_so = [there, link, os.path.join(there, "box")]
+        # Where the disk folds the letters of a name.
+        folded = os.path.join(app, ".Products", "Util")
+        if os.path.exists(folded):
+            named_so.append(folded)
+        for named in named_so:
+            r = subprocess.run(maker_command(app, util_repo()[1]),
+                               capture_output=True, text=True,
+                               env=maker_env(UTIL_ROOT=named))
+            if r.returncode == 0 or "nothing is changed" not in r.stderr:
+                return f"UTIL_ROOT={named}: exit {r.returncode}, {r.stderr}"
+            if os.path.islink(there) or not os.path.isfile(work):
+                return f"UTIL_ROOT={named} removed the work in the copy"
+        elsewhere = os.path.join(scratch, "util-elsewhere")
+        os.rename(there, elsewhere)
+        for named, taken in ((elsewhere, True), (elsewhere, True),
+                             (there, False), (link, False)):
+            r = subprocess.run(maker_command(app, util_repo()[1]),
+                               capture_output=True, text=True,
+                               env=maker_env(UTIL_ROOT=named))
+            if (r.returncode == 0) != taken:
+                return (f"a link in place, UTIL_ROOT={named}: "
+                        f"exit {r.returncode}, {r.stderr}")
+            if os.readlink(there) != elsewhere:
+                return f"UTIL_ROOT={named} changed the link in place"
+        return None
+
+    def parts_git_settings():
+        # The fetch touches no repository of the caller's, whose git hook can
+        # have named its index and its objects, and the cached commit has the
+        # commit's bytes, whatever the person's own settings are.
+        first = util_repo()[1]
+        theirs = os.path.join(scratch, "their-repo")
+        commit(theirs, {"mine.txt": "mine\n"}, "theirs")
+        index = os.path.join(theirs, ".git", "index")
+        with open(index, "rb") as f:
+            whole = f.read()
+        hooks = os.path.join(scratch, "their-hooks")
+        os.makedirs(hooks)
+        with open(os.path.join(hooks, "post-checkout"), "w") as f:
+            f.write("#!/bin/sh\nexit 1\n")
+        os.chmod(os.path.join(hooks, "post-checkout"), 0o755)
+        config = os.path.join(scratch, "their-config")
+        with open(config, "w") as f:
+            f.write(f"[core]\n\tautocrlf = true\n\thooksPath = {hooks}\n")
+        app = uses_product("app-git", app_image(run_first))
+        r = subprocess.run(
+            maker_command(app, first), capture_output=True, text=True,
+            env=maker_env(
+                SAWOS_PRODUCTS_CACHE=os.path.join(scratch, "git-cache"),
+                GIT_INDEX_FILE=index, GIT_CONFIG_GLOBAL=config,
+                GIT_OBJECT_DIRECTORY=os.path.join(theirs, ".git", "objects")))
+        if r.returncode != 0:
+            return f"the fetch failed: {r.stderr}"
+        with open(index, "rb") as f:
+            if f.read() != whole:
+                return "the caller's index was written"
+        with open(os.path.join(app, ".products", "util", "images",
+                               "util.toml"), "rb") as f:
+            if f.read() != util_files["images/util.toml"].encode():
+                return "the copy's bytes are not the commit's"
+        return None
+
     def refusal_notes():
         for message, want in (
                 ("note\nnote two\nerror: reason", "note\nnote two\nerror: reason"),
@@ -17768,6 +18445,37 @@ def _product_rows(scratch, builder_before):
         ("product_box_test_status", box_ends_with(
             "box-fails-arm64", 1, "a program that ends with code 1")),
         ("product_run_forwards_status", run_forwards_status),
+        ("product_parts_boot", parts_boot),
+        ("product_parts_say", parts_said),
+        ("product_parts_skipped_is_gone", parts_variant(
+            "gone", app_image('"/bin/b-other"', own=False),
+            "the first program `/bin/b-other` is no entry of the archive")),
+        ("product_parts_duplicate", parts_variant(
+            "dup", app_image(run_first, skip=""),
+            "is given twice, here and at")),
+        ("product_parts_prefix_unnamed", parts_variant(
+            "unnamed", app_image(run_first, include="other:images/util.toml"),
+            "begins with `other:`, which the product's own products.toml does "
+            "not name")),
+        ("product_parts_named_refused", parts_named_refused),
+        ("product_parts_pool", parts_pool),
+        ("product_parts_foreign_dir", parts_foreign_dir),
+        ("product_parts_pin_moves", parts_pin_moves),
+        ("product_parts_killed", parts_killed),
+        ("product_parts_lock", parts_lock),
+        ("product_parts_root_in_place", parts_root_in_place),
+        ("product_parts_git_settings", parts_git_settings),
+        ("product_parts_one_spelling", parts_variant(
+            "spelling", app_image(run_first, own=False)
+            + 'files = [ { path = "/bin/mine", package = "util:box", '
+              'std = true, stack = 0x20000 } ]\n',
+            "is given at")),
+        ("product_parts_checkout", parts_checkout),
+        ("product_parts_new_sha", parts_new_sha),
+        ("product_parts_lang_pin", parts_lang_pin),
+        ("product_parts_two_versions", parts_two_versions),
+        ("product_parts_equal_inline", parts_equal_inline),
+        ("product_parts_helpers", parts_helpers),
         ("product_refusal_notes", refusal_notes),
         ("product_own_base_passed_over", bases_passed_over),
         ("product_base_chain_refused", chain_refused),

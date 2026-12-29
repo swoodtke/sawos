@@ -1,0 +1,641 @@
+// Parts (`sosimage.parts`): archive entries an image takes from other files,
+// which may belong to other products. The order of the entries, a part
+// included once, a ring, each clause of `skip`, a path stated twice, the
+// places a refusal names, `products.toml`, the products a path reaches, and
+// the pool the archive's programs need. Each case writes its files under
+// `.build/parts/`, in the package's directory.
+
+import std.data.{Data}
+import sosimage.archive.{ArchiveEntry, check_entries_skipping, read_archive_entries}
+import sosimage.board.{Board}
+import sosimage.build.{ensure_directory}
+import sosimage.extend.{image_extends, load_image, parse_extending_parts}
+import sosimage.failure.{BuildError}
+import sosimage.imagefile.{ImageFile}
+import sosimage.parts.{Merged, PartSet, is_part, load_includes, load_part_file, locate, normal,
+                       own_entries, parse_products, product_name_fault, reach_products, read_products,
+                       refuse_base_include, split_product}
+import sosimage.product.{archive_pool_need}
+import sosimage.rules.{parse_description}
+import sosimage.tool.{write_lines}
+import toml.{TomlDoc}
+
+/// Forty copies of `c`: a commit's digits.
+func rep(c: String) -> String {
+    try! c.repeat(count: 40)
+}
+
+func join(lines: &Vector<String>) -> String {
+    "{lines.join("\n")}\n"
+}
+
+/// Writes `text` to `path` under `.build/parts/`, making the directories.
+func put(path: String, text: String) {
+    let at = ".build/parts/{path}"
+    var dir = ".build/parts"
+    let pieces = try! path.split("/")
+    var i = 0
+    while i + 1 < pieces.len() {
+        dir = "{dir}/{pieces.get(i) ?? ""}"
+        try! ensure_directory(dir)
+        i = i + 1
+    }
+    let lines: Vector<String> = [text]
+    try! write_lines(at, &lines)
+}
+
+/// The text of a part named `name`: `include` is its `include = [...]` line
+/// ("" for none) and `files` the entries.
+func part(name: String, include: String, files: String) -> String {
+    "format = 1\n[part]\nname = \"{name}\"\n[archive]\n{include}files = [\n{files}]"
+}
+
+/// The text of the `[archive]` of an image with the includes `include`.
+func image_with(include: String) -> String {
+    "format = 1\n[archive]\ninclude = [{include}]"
+}
+
+func entry(path: String, source: String) -> String {
+    "  \{ path = \"{path}\", package = \"{source}\" \},\n"
+}
+
+func link(path: String, target: String) -> String {
+    "  \{ path = \"{path}\", link = \"{target}\" \},\n"
+}
+
+func inc(file: String) -> String {
+    "\{ file = \"{file}\" \}"
+}
+
+func inc_skip(file: String, skip: String) -> String {
+    "\{ file = \"{file}\", skip = [{skip}] \}"
+}
+
+/// The merge of the image text `text` of the product directory `dir`.
+func merged(dir: String, text: String) -> Result<Merged, BuildError> {
+    let file = ".build/parts/{dir}/images/i.toml"
+    put("{dir}/images/i.toml", text)
+    return try load_includes(text, file, "/sawos", ".build/parts/{dir}")
+}
+
+func said(r: Result<Merged, BuildError>) -> String {
+    match r {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+}
+
+func expect(got: String, needle: String) {
+    if not got.contains(needle) {
+        print("expected: {needle}")
+        print("got:      {got}")
+    }
+    assert(got.contains(needle), "the refusal holds [{needle}]; got [{got}]")
+}
+
+/// The paths of the entries of `m`, in order, joined by spaces.
+func paths(m: &Merged) -> String {
+    var out = Vector<String>()
+    var i = 0
+    while i < m.entries.len() {
+        try! out.push((m.entries.get(i)!).path)
+        i = i + 1
+    }
+    out.join(" ")
+}
+
+func the_order() {
+    // The image includes a then b; a includes c. What a part includes comes
+    // before its own entries, and the parts in the order they are reached.
+    put("order/images/a.toml", part("a", "include = [{inc("images/c.toml")}]\n",
+                                    entry("/bin/a", "pa")))
+    put("order/images/b.toml", part("b", "", entry("/bin/b", "pb")))
+    put("order/images/c.toml", part("c", "", entry("/bin/c", "pc")))
+    let m = try! merged("order", image_with("{inc("images/a.toml")}, {inc("images/b.toml")}"))
+    assert(paths(&m).equals("/bin/c /bin/a /bin/b"), "the order of the entries: {paths(&m)}")
+    assert(m.notes.len() == 3, "a line for each part")
+    assert((m.notes.get(0)!).starts_with("part c .build/parts/order/images/c.toml, included by "),
+           "the first part c: {m.notes.get(0) ?? ""}")
+    assert((m.notes.get(0)!).ends_with("order/images/a.toml"), "c was brought by a")
+    assert((m.notes.get(1)!).ends_with("order/images/i.toml"), "a was brought by the image")
+    assert((m.entries.get(0)!).source.equals("pc"), "a plain source of the image's own product")
+
+    // A part reached by two ways is included once.
+    put("order/images/b2.toml", part("b", "include = [{inc("images/c.toml")}]\n",
+                                     entry("/bin/b", "pb")))
+    let twice = try! merged("order", image_with("{inc("images/a.toml")}, {inc("images/b2.toml")}"))
+    assert(paths(&twice).equals("/bin/c /bin/a /bin/b"), "c once: {paths(&twice)}")
+    assert(twice.notes.len() == 3, "three parts, c once")
+    // The same part named by two spellings of its path is the same part.
+    let spelled = try! merged("order", image_with("{inc("images/c.toml")}, {inc("./images//c.toml")}"))
+    assert(spelled.notes.len() == 1 && paths(&spelled).equals("/bin/c"), "one path, two spellings")
+}
+
+func the_ring() {
+    put("ring/images/a.toml", part("a", "include = [{inc("images/b.toml")}]\n", entry("/bin/a", "pa")))
+    put("ring/images/b.toml", part("b", "include = [{inc("images/a.toml")}]\n", entry("/bin/b", "pb")))
+    let got = said(merged("ring", image_with(inc("images/a.toml"))))
+    expect(got, "ring/images/b.toml: line 5, column 12: the include of .build/parts/ring/images/a.toml makes a ring: .build/parts/ring/images/a.toml includes .build/parts/ring/images/b.toml includes .build/parts/ring/images/a.toml")
+    put("ring/images/s.toml", part("s", "include = [{inc("images/s.toml")}]\n", entry("/bin/s", "ps")))
+    expect(said(merged("ring", image_with(inc("images/s.toml")))), "images/s.toml includes .build/parts/ring/images/s.toml")
+}
+
+func entries_of(m: &Merged, text: String) -> Vector<ArchiveEntry> {
+    let doc = try! TomlDoc.parse(text)
+    var out = Vector<ArchiveEntry>()
+    borrow let root = doc.root() {
+        if let a = root.table("archive") {
+            out = try! read_archive_entries(&a, "own.toml")
+        }
+    }
+    var all = m.entries.copy()
+    var i = 0
+    while i < out.len() {
+        try! all.push(out.get(i)!)
+        i = i + 1
+    }
+    return move all
+}
+
+func the_skip() {
+    put("skip/images/a.toml", part("a", "include = [{inc("images/c.toml")}]\n",
+                                   "{entry("/bin/a", "pa")}{link("/bin/al", "/bin/a")}{entry("/bin/kill", "pk")}"))
+    put("skip/images/c.toml", part("c", "", "{entry("/bin/c", "pc")}{entry("/bin/kill", "pk2")}"))
+    // `/bin/kill` is stated by a and by c, and the image skips it in its
+    // include of a: both are left out, as c comes with a.
+    let both = try! merged("skip", image_with(inc_skip("images/a.toml", "\"/bin/kill\"")))
+    assert(paths(&both).equals("/bin/c /bin/a /bin/al"), "skip takes the path out of the part and of what comes with it: {paths(&both)}")
+    assert(both.skipped.len() == 1 && (both.skipped.get(0)!).path.equals("/bin/kill"), "the skip is told")
+    assert((both.skipped.get(0)!).place.contains("skip/images/i.toml: line 3, column "), "and where: {(both.skipped.get(0)!).place}")
+    // Without it the two collide, with both places and the word that takes one
+    // out.
+    let plain = try! merged("skip", image_with(inc("images/a.toml")))
+    let all = entries_of(&plain, "")
+    let clash = match check_entries_skipping(&all, "own.toml", &plain.skipped) {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+    expect(clash, "skip/images/a.toml: line ")
+    expect(clash, "the archive path `/bin/kill` is given twice, here and at .build/parts/skip/images/c.toml: line ")
+    expect(clash, "`skip` in an include leaves one out")
+
+    // A skipped path the include does not bring is refused, in the image's
+    // file.
+    let none = said(merged("skip", image_with(inc_skip("images/a.toml", "\"/bin/nosuch\""))))
+    expect(none, "skip/images/i.toml: line 3, column ")
+    expect(none, "`skip` names `/bin/nosuch`, which the include of .build/parts/skip/images/a.toml does not bring")
+    // So is one stated twice, or no canonical path.
+    expect(said(merged("skip", image_with(inc_skip("images/a.toml", "\"/bin/a\", \"/bin/a\"")))),
+           "`/bin/a` is skipped twice in one include")
+    expect(said(merged("skip", image_with(inc_skip("images/a.toml", "\"bin/a\"")))),
+           "the skipped path `bin/a` is not absolute")
+
+    // A link whose target was skipped is refused, and the message names the
+    // skip.
+    let cut = try! merged("skip", image_with(inc_skip("images/a.toml", "\"/bin/a\"")))
+    let cut_all = entries_of(&cut, "")
+    let dangling = match check_entries_skipping(&cut_all, "own.toml", &cut.skipped) {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+    expect(dangling, "the link `/bin/al` names `/bin/a`, which is no entry of the archive; `/bin/a` was left out by the `skip` at .build/parts/skip/images/i.toml: line 3, column ")
+    expect(dangling, "skip/images/a.toml: line ")
+
+    // A skip concerns that part's entry and not one of the same path the image
+    // states.
+    let own = "[archive]\nfiles = [ \{ path = \"/bin/kill\", package = \"mine\" \} ]"
+    let mine = entries_of(&both, own)
+    let fine = match check_entries_skipping(&mine, "own.toml", &both.skipped) {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+    assert(fine.is_empty(), "the image's own /bin/kill beside a skipped one: {fine}")
+}
+
+func the_ways() {
+    // c is included by a and by b. Skipped on both ways, it is left out;
+    // skipped on one, it stays.
+    put("ways/images/a.toml", part("a", "include = [{inc_skip("images/c.toml", "\"/bin/c\"")}]\n", entry("/bin/a", "pa")))
+    put("ways/images/b.toml", part("b", "include = [{inc("images/c.toml")}]\n", entry("/bin/b", "pb")))
+    put("ways/images/b_skips.toml", part("b", "include = [{inc_skip("images/c.toml", "\"/bin/c\"")}]\n", entry("/bin/b", "pb")))
+    put("ways/images/c.toml", part("c", "", entry("/bin/c", "pc")))
+    let one = try! merged("ways", image_with("{inc("images/a.toml")}, {inc("images/b.toml")}"))
+    assert(paths(&one).equals("/bin/c /bin/a /bin/b"), "one way skips, the other does not: {paths(&one)}")
+    let every = try! merged("ways", image_with("{inc("images/a.toml")}, {inc("images/b_skips.toml")}"))
+    assert(paths(&every).equals("/bin/a /bin/b"), "every way skips: {paths(&every)}")
+    // The image has the last word: it skips c in its include of b, and a's way
+    // is unskipped by the image.
+    put("ways/images/a2.toml", part("a", "include = [{inc("images/c.toml")}]\n", entry("/bin/a", "pa")))
+    let image_wins = try! merged("ways", image_with("{inc("images/a2.toml")}, {inc_skip("images/b.toml", "\"/bin/c\"")}"))
+    assert(paths(&image_wins).equals("/bin/a /bin/b"), "the image's skip holds whoever else includes it: {paths(&image_wins)}")
+}
+
+func the_places() {
+    // A part states `[part]` and `[archive]` and nothing else.
+    put("places/images/other.toml", "format = 1\n[part]\nname = \"p\"\n[limits]\nprocesses = 3\n[archive]\nfiles = []")
+    expect(said(merged("places", image_with(inc("images/other.toml")))),
+           "places/images/other.toml: line 4, column 2: `limits` is not a key of a part")
+    put("places/images/key.toml", "format = 1\n[part]\nname = \"p\"\nboard = \"x\"\n[archive]\nfiles = []")
+    expect(said(merged("places", image_with(inc("images/key.toml")))),
+           "places/images/key.toml: line 4, column 1: `board` is not a key of [part]")
+    put("places/images/bad.toml", part("p", "", "  \{ path = \"bin/x\", package = \"y\" \},\n"))
+    expect(said(merged("places", image_with(inc("images/bad.toml")))),
+           "places/images/bad.toml: line 6, column 5: the archive path `bin/x` is not absolute")
+    put("places/images/image.toml", "format = 1\n[image]\nname = \"x\"\nboard = \"y\"\n")
+    expect(said(merged("places", image_with(inc("images/image.toml")))),
+           "the file is an image, and the include names it as a part")
+    expect(said(merged("places", image_with(inc("images/nosuch.toml")))),
+           "places/images/i.toml: line 3, column 14: the include names images/nosuch.toml, which cannot be read")
+    expect(said(merged("places", image_with("\{ file = \"images/a.toml\", extra = 1 \}"))),
+           "`extra` is not a key of an [archive] include")
+    expect(said(merged("places", image_with("\{ skip = [] \}"))), "file")
+    expect(said(merged("places", image_with(inc("../up.toml")))), "climbs out with `..`")
+    put("places/images/nopart.toml", "format = 1\n[archive]\nfiles = []")
+    expect(said(merged("places", image_with(inc("images/nopart.toml")))), "`part` is missing")
+    put("places/images/noarchive.toml", "format = 1\n[part]\nname = \"x\"")
+    expect(said(merged("places", image_with(inc("images/noarchive.toml")))), "`archive` is missing")
+    put("places/images/badname.toml", part("bad name", "", ""))
+    expect(said(merged("places", image_with(inc("images/badname.toml")))), "a part's name")
+    // A part that only includes others needs no `files`.
+    put("places/images/leaf.toml", part("leaf", "", entry("/bin/leaf", "pl")))
+    put("places/images/bundle.toml", "format = 1\n[part]\nname = \"bundle\"\n[archive]\ninclude = [{inc("images/leaf.toml")}]")
+    let bundle = try! merged("places", image_with(inc("images/bundle.toml")))
+    assert(paths(&bundle).equals("/bin/leaf"), "a part of includes alone: {paths(&bundle)}")
+    // A part is told by its table, a base may state no include.
+    assert(try! is_part(part("x", "", ""), "x.toml"), "a part")
+    assert(not (try! is_part("format = 1\n[image]\nname = \"x\"\n", "x.toml")), "an image is none")
+    let base = "format = 1\n[image]\nname = \"b\"\nbase = true\n[archive]\ninclude = [{inc("images/leaf.toml")}]\nfiles = []\n"
+    let refused = match refuse_base_include(base, "base.toml") {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+    expect(refused, "base.toml: line 6, column 1: a base states no `include`")
+}
+
+func the_products_file() {
+    let good = "[sawbox]\nurl = \"https://github.com/swoodtke/saw-box.git\"\nsha = \"{rep("a")}\"\n[other-2]\nurl = \"/some/local/repo\"\nsha = \"{rep("0")}\"\n"
+    let found = try! parse_products(good, "products.toml")
+    assert(found.len() == 2 && (found.get(0)!).name.equals("sawbox") && (found.get(1)!).name.equals("other-2"),
+           "the products, in the file's order")
+    assert((found.get(0)!).url.equals("https://github.com/swoodtke/saw-box.git"), "a url")
+    let sha = rep("a")
+    func_refused("[Sawbox]\nurl = \"x\"\nsha = \"{sha}\"\n", "products.toml: line 1, column 2: `Sawbox` is not lower-case letters")
+    func_refused("[sawos]\nurl = \"x\"\nsha = \"{sha}\"\n", "`sawos` is a tree a product builds against")
+    func_refused("[sawlang]\nurl = \"x\"\nsha = \"{sha}\"\n", "`sawlang` is a tree a product builds against")
+    func_refused("[2fast]\nurl = \"x\"\nsha = \"{sha}\"\n", "`2fast` is not lower-case letters")
+    func_refused("[a_b]\nurl = \"x\"\nsha = \"{sha}\"\n", "`a_b` is not lower-case letters")
+    func_refused("[p]\nurl = \"https://me:secret@host/x.git\"\nsha = \"{sha}\"\n", "products.toml: line 2, column 1: `url` of the product p holds a user or a password")
+    func_refused("[p]\nurl = \"git@github.com:x/y.git\"\nsha = \"{sha}\"\n", "holds a user or a password")
+    func_refused("[p]\nurl = \"/a b\"\nsha = \"{sha}\"\n", "`url` of the product p has a space or a control character")
+    func_refused("[p]\nurl = \"/a\\tb\"\nsha = \"{sha}\"\n", "has a space or a control character")
+    func_refused("[p]\nurl = \"--upload-pack=x\"\nsha = \"{sha}\"\n", "begins with `-`")
+    func_refused("[p]\nurl = \"\"\nsha = \"{sha}\"\n", "`url` of the product p is empty")
+    func_refused("[p]\nurl = \"x\"\nsha = \"abc\"\n", "products.toml: line 3, column 1: `sha` of the product p is \"abc\"")
+    func_refused("[p]\nurl = \"x\"\nsha = \"{rep("A")}\"\n", "not a commit's 40 lower-case hexadecimal digits")
+    func_refused("[p]\nurl = \"x\"\nsha = \"{sha}\"\nbranch = \"main\"\n", "`branch` is not a key of a product in products.toml")
+    func_refused("[p]\nurl = \"x\"\n", "sha")
+    func_refused("p = 3\n", "`p` is not a table")
+    assert(product_name_fault("sawbox").is_empty() && product_name_fault("a-1").is_empty(), "good names")
+    // No products.toml names none.
+    assert((try! read_products(".build/parts/none")).len() == 0, "a product with no products.toml")
+}
+
+func func_refused(text: String, needle: String) {
+    let got = match parse_products(text, "products.toml") {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+    expect(got, needle)
+}
+
+func the_prefixes() {
+    assert(split_product("sawbox:images/a.toml").0.equals("sawbox"), "a prefix")
+    assert(split_product("sawbox:images/a.toml").1.equals("images/a.toml"), "and the rest")
+    assert(split_product("images/a:b.toml").0.is_empty(), "a colon after a slash is no prefix")
+    assert(split_product("sawos:x").0.equals("sawos"), "sawos is a prefix")
+    assert(normal("./a//b/./c").equals("a/b/c") && normal(".").equals(".") && normal("").equals("."), "normal paths")
+    assert(locate("sawbox:.", "/s", "/p").equals("/p/.products/sawbox/."), "another product's place")
+    assert(locate("sawos:x/y", "/s", "/p").equals("/s/x/y"), "the sawos tree's")
+    assert(locate("x/y", "/s", "/p").equals("/p/x/y"), "the product's own")
+    assert(try! image_extends("format = 1\n[image]\nextends = \"sawos:images/b.toml\"\n", "i.toml") == "sawos:images/b.toml",
+           "a base of the sawos tree")
+    let other = match image_extends("format = 1\n[image]\nextends = \"sawbox:images/b.toml\"\n", "i.toml") {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+    expect(other, "i.toml: line 3, column 1: `extends` in [image] is \"sawbox:images/b.toml\", which begins with `sawbox:`")
+    // A path read anywhere but an archive entry or an include is the image's
+    // own product's or the sawos tree's.
+    let b = board()
+    let proc = the_base().replace("package = \"sawos:drivers/svc-proc\"", "package = \"sawbox:drivers/svc-proc\"").replace("base = true\n", "")
+    let got_proc = match ImageFile.parse("{proc}[first]\nargs = [\"/bin/tool\"]\n", "i.toml", &b, 4) {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+    expect(got_proc, "`package` of the process procd is \"sawbox:drivers/svc-proc\", which begins with `sawbox:`")
+    let root = the_base().replace("package = \"stock\"", "package = \"sawbox:stock\"")
+    let got_root = match ImageFile.parse(root, "i.toml", &b, 4) {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+    expect(got_root, "`package` in [root] is \"sawbox:stock\", which begins with `sawbox:`")
+}
+
+/// A product root with `products.toml` naming `other` and `third`, and a part
+/// of `other` that includes one of `third`.
+func two_products() {
+    let sha = rep("b")
+    put("two/products.toml", "[other]\nurl = \"/repos/other\"\nsha = \"{sha}\"\n")
+    put("two/.products/other/products.toml", "[third]\nurl = \"/repos/third\"\nsha = \"{rep("c")}\"\n[other]\nurl = \"/repos/self\"\nsha = \"{sha}\"\n")
+    put("two/.products/other/images/o.toml",
+        part("o", "include = [{inc("third:images/t.toml")}, {inc("images/more.toml")}]\n",
+             "{entry("/bin/o", ".")}{link("/bin/ol", "/bin/o")}  \{ path = \"/etc/f\", file = \"data/f\" \},\n{entry("/bin/s", "sawos:rt/x")}"))
+    put("two/.products/other/images/more.toml", part("more", "", entry("/bin/more", "more")))
+    put("two/.products/third/images/t.toml", part("t", "", entry("/bin/t", "tool")))
+    let m = try! merged("two", image_with(inc("other:images/o.toml")))
+    assert(paths(&m).equals("/bin/t /bin/more /bin/o /bin/ol /etc/f /bin/s"), "the order across products: {paths(&m)}")
+    assert((m.entries.get(0)!).source.equals(".products/third/tool"), "the third product's package: {(m.entries.get(0)!).source}")
+    assert((m.entries.get(1)!).source.equals(".products/other/more"), "a plain path in a part is from its product: {(m.entries.get(1)!).source}")
+    assert((m.entries.get(2)!).source.equals(".products/other"), "the product's own root: {(m.entries.get(2)!).source}")
+    assert((m.entries.get(4)!).source.equals(".products/other/data/f"), "a file of the product")
+    assert((m.entries.get(5)!).source.equals("sawos:rt/x"), "the sawos tree's stays")
+    assert((m.entries.get(0)!).file.equals(".build/parts/two/.products/third/images/t.toml"), "an entry's place is its part's file")
+    // A refusal in the third product's file names that file.
+    put("two/.products/third/images/t.toml", part("t", "", "  \{ path = \"/bin/t\", package = \"tool\", mode = 99999 \},\n"))
+    expect(said(merged("two", image_with(inc("other:images/o.toml")))), "two/.products/third/images/t.toml: line 6, column 40: `mode` of `/bin/t`")
+    put("two/.products/third/images/t.toml", part("t", "", entry("/bin/t", "tool")))
+
+    // The names a part uses are its product's own: a prefix `other` names is
+    // not the image's.
+    put("two/.products/other/images/p.toml", part("p", "include = [{inc("fourth:images/t.toml")}]\n", entry("/bin/p", "p")))
+    expect(said(merged("two", image_with(inc("other:images/p.toml")))),
+           "two/.products/other/images/p.toml: line 5, column 14: `file` of an include begins with `fourth:`, which the product other's products.toml does not name (it names third, other)")
+    expect(said(merged("two", image_with(inc("third:images/t.toml")))),
+           "two/images/i.toml: line 3, column 14: `file` of an include begins with `third:`, which the product's own products.toml does not name (it names other)")
+    // A product that is not there is refused, naming where it should be.
+    put("one/products.toml", "[missing]\nurl = \"/repos/m\"\nsha = \"{sha}\"\n")
+    expect(said(merged("one", image_with(inc("missing:images/t.toml")))),
+           "which is not at .build/parts/one/.products/missing")
+    // Reached products: the lines the tool that makes them reads.
+    var files = Vector<String>()
+    try! files.push(".build/parts/one/images/i.toml")
+    let none = Vector<String>()
+    let lines = try! reach_products(&files, "/sawos", ".build/parts/one", &none)
+    assert(lines.len() == 2 && (lines.get(0)!).equals("need missing"), "a missing product is needed: {lines.join("|")}")
+    assert((lines.get(1)!).equals("product missing - /repos/m {sha}"), "and its declaration: {lines.get(1) ?? ""}")
+    put("two/images/i.toml", image_with(inc("other:images/o.toml")))
+    var two = Vector<String>()
+    try! two.push(".build/parts/two/images/i.toml")
+    var made = Vector<String>()
+    try! made.push("other")
+    try! made.push("third")
+    let reached = try! reach_products(&two, "/sawos", ".build/parts/two", &made)
+    var told = Vector<String>()
+    var i = 0
+    while i < reached.len() {
+        try! told.push(reached.get(i) ?? "")
+        i = i + 1
+    }
+    assert(told.len() == 2, "the image's product and the one its part reaches: {told.join("|")}")
+    assert((told.get(0)!).equals("product other - /repos/other {sha}"), "the image's own file first: {told.get(0) ?? ""}")
+    assert((told.get(1)!).starts_with("product third other /repos/third "), "third, by other's file: {told.get(1) ?? ""}")
+    // What lies at the place of a product that was not made is not read: it is
+    // an older commit's, whose faults are not the image's.
+    put("two/.products/other/images/o.toml", "no TOML at all")
+    let old = try! reach_products(&two, "/sawos", ".build/parts/two", &none)
+    assert(old.len() == 2 && (old.get(0)!).equals("need other"), "an old copy is not read: {old.join("|")}")
+    // A product an image's own entry names is reached too.
+    put("three/products.toml", "[p]\nurl = \"/repos/p\"\nsha = \"{sha}\"\n")
+    put("three/images/i.toml", "format = 1\n[archive]\nfiles = [ \{ path = \"/bin/p\", package = \"p:.\" \} ]\n")
+    var three = Vector<String>()
+    try! three.push(".build/parts/three/images/i.toml")
+    let own = try! reach_products(&three, "/sawos", ".build/parts/three", &none)
+    assert(own.len() == 2 && (own.get(0)!).equals("need p"), "an entry's own prefix needs its product: {own.join("|")}")
+}
+
+/// An image's own entry of another product's package is spelled as that
+/// product's part spells it, and the spellings of a plain path are one.
+func one_spelling() {
+    let source = "files = [\n{entry("/a", "p:box")}{entry("/b", "p:.")}{entry("/c", "./own/")}{entry("/d", "sawos:./x")}{entry("/e", "p:./box")}]\n"
+    let doc = try! parse_description(source, "f")
+    borrow let root = doc.root() {
+        let own = own_entries(try! read_archive_entries(&root, "f"))
+        var said = Vector<String>()
+        var i = 0
+        while i < own.len() {
+            try! said.push((own.get(i)!).source)
+            i = i + 1
+        }
+        assert(said.join(" ").equals(".products/p/box .products/p own sawos:x .products/p/box"), "the sources: {said.join(" ")}")
+    }
+}
+
+func the_own_part() {
+    // A product includes its own part by a plain path, with no products.toml.
+    put("own/images/mine.toml", part("mine", "", entry("/bin/mine", "mine")))
+    let m = try! merged("own", image_with(inc("images/mine.toml")))
+    assert(paths(&m).equals("/bin/mine") && (m.entries.get(0)!).source.equals("mine"), "an own part: {paths(&m)}")
+    // A part read as the tree reads one: its own includes are held to their
+    // rules.
+    put("own/images/top.toml", part("top", "include = [{inc("images/nosuch.toml")}]\n", entry("/bin/top", "top")))
+    let top = match load_part_file(".build/parts/own/images/top.toml", "/sawos", ".build/parts/own") {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+    expect(top, "own/images/top.toml: line 5, column 14: the include names images/nosuch.toml, which cannot be read")
+    let ok = try! load_part_file(".build/parts/own/images/mine.toml", "/sawos", ".build/parts/own")
+    assert(paths(&ok).equals("/bin/mine"), "a part read on its own")
+    // A part in the sawos tree.
+    put("sawostree/images/s.toml", part("s", "", entry("/bin/s", "ps")))
+    let s = try! load_includes(image_with(inc("sawos:images/s.toml")), ".build/parts/own/images/j.toml",
+                               ".build/parts/sawostree", ".build/parts/own")
+    assert(paths(&s).equals("/bin/s"), "a part of the sawos tree: {paths(&s)}")
+}
+
+
+/// The board the images below are for: a flat one, enough for the reader.
+func board() -> Board {
+    let lines: Vector<String> = [
+        "format = 1",
+        "[board]",
+        "name = \"esp32s3\"",
+        "triple = \"xtensa-esp-unknown-elf\"",
+        "tier = \"flat\"",
+        "hal = \"hal/xtensa-esp32s3\"",
+        "placement = \"copied\"",
+        "modules = []",
+        "cflags = []",
+        "[emulator]",
+        "program = \"qemu-system-xtensa\"",
+        "args = []",
+        "[ram.kernel]",
+        "use = \"kernel\"",
+        "speed = \"fast\"",
+        "base = 0x3FC8_C000",
+        "len = 0x2_4000",
+        "[ram.sram]",
+        "use = \"process\"",
+        "speed = \"fast\"",
+        "base = 0x3FCB_0000",
+        "len = 0x4_0000",
+        "atomics = true",
+        "[ram.default]",
+        "process = \"sram\"",
+        "pool = \"sram\""]
+    try! Board.parse(join(&lines), "hal/xtensa-esp32s3/board.toml")
+}
+
+func the_base() -> String {
+    "format = 1\n[image]\nname = \"base\"\nboard = \"esp32s3\"\nbase = true\ntick = false\nspawner = \"procd\"\n[root]\npackage = \"stock\"\n[[pool]]\nname = \"users\"\nlen = 0x10000\n[[process]]\nname = \"procd\"\npackage = \"sawos:drivers/svc-proc\"\npools = \{ pool = \"users\" \}\n[archive]\nfiles = [\n  \{ path = \"/bin/tool\", package = \"sawos:tests/tool\" \},\n  \{ path = \"/tmp\", dir = true \},\n]\n"
+}
+
+/// An image that extends the base and includes `include`, with the archive
+/// entries `files`.
+func extending(include: String, files: String) -> String {
+    "format = 1\n[image]\nname = \"mine\"\nextends = \"sawos:images/base.toml\"\n[first]\nargs = [\"/bin/tool\"]\n[archive]\ninclude = [{include}]\nfiles = [\n{files}]\n"
+}
+
+/// The image `text` read over the base with the parts it includes, from the
+/// product directory `dir`.
+func read_extending(dir: String, text: String) -> Result<ImageFile, BuildError> {
+    let m = try merged(dir, text)
+    let b = board()
+    return try parse_extending_parts(text, ".build/parts/{dir}/images/i.toml", the_base(), "base.toml",
+                                     &b, 4, &m)
+}
+
+func read_said(dir: String, text: String) -> String {
+    match read_extending(dir, text) {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+}
+
+func the_image() {
+    put("img/images/a.toml", part("a", "", "{entry("/bin/a", "pa")}{link("/bin/al", "/bin/a")}{link("/bin/tl", "/bin/tool")}"))
+    put("img/images/b.toml", part("b", "", entry("/bin/b", "pb")))
+    let image = try! read_extending("img", extending("{inc("images/a.toml")}, {inc("images/b.toml")}",
+                                                     entry("/bin/own", "po")))
+    var order = Vector<String>()
+    var i = 0
+    while i < image.archive.len() {
+        try! order.push((image.archive.get(i)!).path)
+        i = i + 1
+    }
+    assert(order.join(" ").equals("/bin/tool /tmp /bin/a /bin/al /bin/tl /bin/b /bin/own"),
+           "the base's entries, the parts', the image's own: {order.join(" ")}")
+    // A path the base has is refused, as it is for the image's own entries.
+    put("img/images/clash.toml", part("clash", "", entry("/bin/tool", "x")))
+    expect(read_said("img", extending(inc("images/clash.toml"), "")),
+           "img/images/clash.toml: line 6, column 3: the archive path `/bin/tool` is given twice, here and at base.toml: line ")
+    expect(read_said("img", extending(inc("images/clash.toml"), "")), "`skip` in an include leaves one out")
+    // The image's own entry at a part's path is refused with both places.
+    expect(read_said("img", extending(inc("images/b.toml"), entry("/bin/b", "mine"))),
+           "the archive path `/bin/b` is given twice, here and at .build/parts/img/images/b.toml: line 6, column 3; `skip` in an include leaves one out")
+    // Skipping it makes room for the image's own.
+    let own = try! read_extending("img", extending(inc_skip("images/b.toml", "\"/bin/b\""), entry("/bin/b", "mine")))
+    assert((own.archive.get(own.archive.len() - 1)!).source.equals("mine"), "the image's own takes its place")
+    // A link to a skipped program is refused, naming the skip.
+    expect(read_said("img", extending(inc_skip("images/a.toml", "\"/bin/a\""), "")),
+           "which is no entry of the archive; `/bin/a` was left out by the `skip` at .build/parts/img/images/i.toml: line 8, column 46")
+    // An image with no include is what it was.
+    let plain = try! read_extending("img", "format = 1\n[image]\nname = \"mine\"\nextends = \"sawos:images/base.toml\"\n[first]\nargs = [\"/bin/tool\"]\n[archive]\nfiles = [\n{entry("/bin/own", "po")}]\n")
+    assert(plain.archive.len() == 3, "no include: the base's and its own")
+    // A base may not include.
+    let b = board()
+    let base_with = "format = 1\n[image]\nname = \"base\"\nboard = \"esp32s3\"\nbase = true\n[archive]\ninclude = [{inc("images/a.toml")}]\nfiles = []\n"
+    put("img/images/base.toml", base_with)
+    put("img/images/x.toml", "format = 1\n[image]\nname = \"x\"\nextends = \"images/base.toml\"\n")
+    let refused = match load_image(".build/parts/img/images/x.toml", "/sawos", ".build/parts/img") {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+    expect(refused, "img/images/base.toml: line 7, column 1: a base states no `include`")
+    // A part is read by `load_image` and builds no image.
+    let loaded = try! load_image(".build/parts/img/images/a.toml", "/sawos", ".build/parts/img")
+    assert(loaded.is_part, "a part is told by load_image")
+    let no_board = match loaded.board() {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+    expect(no_board, "the file is a part")
+    let no_image = match loaded.parse(&b, 4) {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+    expect(no_image, "which is not read as an image")
+    // An image's own includes are read with it, and a part is told of one it
+    // cannot see.
+    put("img-sawos/images/base.toml", the_base())
+    put("img/images/i.toml", extending("{inc("images/a.toml")}, {inc("images/b.toml")}", ""))
+    let through = try! load_image(".build/parts/img/images/i.toml", ".build/parts/img-sawos", ".build/parts/img")
+    assert(through.parts.entries.len() == 4, "load_image reads the parts: {through.parts.entries.len()}")
+}
+
+/// `bytes` zero bytes.
+func data_of(bytes: Int) -> Data {
+    var out = try! Data(capacity: bytes)
+    var i = 0
+    while i < bytes {
+        try! out.push(0)
+        i = i + 1
+    }
+    move out
+}
+
+func the_pool() {
+    put("pool/images/a.toml", part("a", "", "{entry("/bin/a", "pa")}{link("/bin/al", "/bin/a")}"))
+    put("pool/data/f", "a file of data, which no one runs")
+    let image = try! read_extending("pool", extending(inc("images/a.toml"),
+                                                      "  \{ path = \"/etc/f\", file = \"data/f\" \},\n"))
+    // The packages are `sawos:tests/tool` and `pa`, each its own image of the
+    // program's length.
+    var images = Vector<Data>()
+    try! images.push(data_of(5000))
+    try! images.push(data_of(4096))
+    let need = try! archive_pool_need(&image, &images, "/sawos", ".build/parts/pool", 4096)
+    assert(need == 8192 + 4096, "each program rounded to the grain, a link, a directory and a file with no execute bit none: {need}")
+    var grain = Vector<Data>()
+    try! grain.push(data_of(1))
+    try! grain.push(data_of(1))
+    let small = try! archive_pool_need(&image, &grain, "/sawos", ".build/parts/pool", 4096)
+    assert(small == 8192, "a program of one byte takes a grain: {small}")
+}
+
+/// An image of its own, with no base, that includes a part.
+func the_plain_image() {
+    put("plain/images/a.toml", part("a", "", entry("/bin/a", "pa")))
+    let base = the_base().replace("base = true\n", "").replace("[archive]\nfiles = [", "[archive]\ninclude = [{inc("images/a.toml")}]\nfiles = [")
+    let m = try! merged("plain", base)
+    let b = board()
+    let image = try! ImageFile.parse_parts("{base}[first]\nargs = [\"/bin/tool\"]\n", ".build/parts/plain/images/i.toml", &b, 4, &m)
+    var order = Vector<String>()
+    var i = 0
+    while i < image.archive.len() {
+        try! order.push((image.archive.get(i)!).path)
+        i = i + 1
+    }
+    assert(order.join(" ").equals("/bin/a /bin/tool /tmp"), "an image with no base: the parts' entries, then its own: {order.join(" ")}")
+    // Read without its parts, it says so.
+    let none = match ImageFile.parse("{base}[first]\nargs = [\"/bin/tool\"]\n", "i.toml", &b, 4) {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+    expect(none, "`include` in [archive] names parts, which are read with the image")
+}
+
+func main() {
+    the_order()
+    the_ring()
+    the_skip()
+    the_ways()
+    the_places()
+    the_products_file()
+    the_prefixes()
+    two_products()
+    one_spelling()
+    the_own_part()
+    the_image()
+    the_plain_image()
+    the_pool()
+}

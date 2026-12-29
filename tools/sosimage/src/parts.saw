@@ -1,0 +1,1139 @@
+//! Parts: archive entries an image takes from another file, which may belong
+//! to another product.
+//!
+//! A part is a description of its own kind, which says so:
+//!
+//!     format = 1
+//!     [part]
+//!     name = "sawbox"
+//!     [archive]
+//!     include = [ { file = "images/more.toml" } ]    # optional
+//!     files = [ ... ]
+//!
+//! It has `[part]` and `[archive]` with `files` and `include` and nothing
+//! else. An image names parts in `[archive] include`, each
+//! `{ file = PATH, skip = [ARCHIVE PATH, ...] }`; a part names the parts it
+//! needs the same way, so including one brings what it includes. A path is
+//! from the root of the product the file belongs to, `sawos:PATH` in the sawos
+//! tree, or `NAME:PATH` in the product NAME, which the `products.toml` at the
+//! root of the file's product names:
+//!
+//!     [sawbox]
+//!     url = "https://github.com/swoodtke/saw-box.git"
+//!     sha = "<a commit's 40 digits>"
+//!
+//! A product that is not the image's own is at `PRODUCT/.products/NAME`, where
+//! `tools/product.py` puts it before the builder runs; the builder fetches
+//! nothing. One product has one place, so a name of a part's product is read
+//! from the part's own `products.toml` and found in the image's product.
+//!
+//! The entries come in this order: the base's, the parts' in the order they
+//! are first reached (what a part includes comes before its own entries), the
+//! image's own. A part reached by several ways is included once; it is known
+//! by its product and its path in it, and a ring is refused with its whole
+//! way (`merge`). A `skip` names paths among the entries its include brings,
+//! those of the parts that come with it too, and a path it does not bring is
+//! refused. An entry of a part is left out when the image skips it in any of
+//! its includes, and otherwise when every way to its part skips it; a skip
+//! concerns that part's entry, and not one of the same path another part or
+//! the image states. A path stated twice after that is refused with both
+//! places (`sosimage.archive.check_entries_skipping`).
+//!
+//! Every source (`package`, `file`) of a part's entry is made a path from the
+//! image's product (`.products/NAME/PATH`, `sawos:PATH`), so the builder
+//! builds it as it does an entry of the image's own, and every entry names
+//! the part's file as its place (`ArchiveEntry.file`).
+
+import std.file.{File}
+import std.path.{Path}
+import toml.{TomlKind, TomlPosition, TomlTable}
+import sosimage.archive.{ArchiveEntry, ArchiveKind, Skipped, read_archive_entries}
+import sosimage.board.{require_table}
+import sosimage.failure.{BuildError}
+import sosimage.rules.{KeyTable, check_format, check_name, check_path, holds,
+                       namespace_path_fault, only_keys, parse_description, refused, text,
+                       toml_refused, where_is}
+import sosimage.tool.{read_text}
+
+/// The file of a product's other products, at its root.
+public func products_file() -> String {
+    "products.toml"
+}
+
+/// Where, under the image's product, the products it uses are.
+public func products_dir() -> String {
+    ".products"
+}
+
+/// The keys of one product's table in `products.toml`.
+public func product_keys() -> Vector<String> {
+    ["url", "sha"]
+}
+
+/// The top-level keys of a part.
+public func part_top_keys() -> Vector<String> {
+    ["format", "part", "archive"]
+}
+
+/// The keys of `[part]`.
+public func part_keys() -> Vector<String> {
+    ["name"]
+}
+
+/// The keys of one `[archive] include`.
+public func include_keys() -> Vector<String> {
+    ["file", "skip"]
+}
+
+/// The tables of a part description and the keys each accepts, as
+/// `docs/formats.md` names them.
+public func part_tables() -> Vector<KeyTable> {
+    var out = Vector<KeyTable>()
+    try! out.push(KeyTable.of("(top level)", part_top_keys()))
+    try! out.push(KeyTable.of("[part]", part_keys()))
+    try! out.push(KeyTable.of("[archive]", sosimage_archive_keys()))
+    return move out
+}
+
+/// The tables of `products.toml`.
+public func product_tables() -> Vector<KeyTable> {
+    var out = Vector<KeyTable>()
+    try! out.push(KeyTable.of("[NAME]", product_keys()))
+    return move out
+}
+
+func sosimage_archive_keys() -> Vector<String> {
+    ["files", "include"]
+}
+
+/// What `products.toml` says of one product.
+public struct ProductDecl {
+    name: String
+    url: String
+    sha: String
+    at: TomlPosition
+}
+
+/// What is wrong with `name` as a product's name, or "": lower-case letters,
+/// digits and `-`, beginning with a letter, and neither `sawos` nor `sawlang`,
+/// which name the trees a product builds against.
+public func product_name_fault(name: String) -> String {
+    if name.is_empty() {
+        return "is empty"
+    }
+    if name.equals("sawos") || name.equals("sawlang") {
+        return "is a tree a product builds against, and names no product"
+    }
+    var i = 0
+    while i < name.len() {
+        let b = name.byte_at(i)
+        let letter = b >= 97 && b <= 122
+        let other = (b >= 48 && b <= 57) || b == 45
+        if not (letter || (other && i > 0)) {
+            return "is not lower-case letters, digits and `-`, beginning with a letter"
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+/// What is wrong with `url`, or "": empty, or a user or a password in it,
+/// which a file that is committed never holds.
+func url_fault(url: String) -> String {
+    if url.is_empty() {
+        return "is empty"
+    }
+    if url.byte_at(0) == 45 {
+        return "begins with `-`, which git would read as an option"
+    }
+    var c = 0
+    while c < url.len() {
+        let b = url.byte_at(c)
+        if b <= 32 || b == 127 {
+            return "has a space or a control character"
+        }
+        c = c + 1
+    }
+    var start = 0
+    if let scheme = url.index_of("://") {
+        start = scheme + 3
+    }
+    var end = url.len()
+    var i = start
+    while i < url.len() {
+        if url.byte_at(i) == 47 {
+            end = i
+            i = url.len()
+        }
+        i = i + 1
+    }
+    i = start
+    while i < end {
+        if url.byte_at(i) == 64 {
+            return "holds a user or a password: git takes those from its own configuration, and a committed file never holds them"
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+/// Whether `sha` is a commit's 40 lower-case hexadecimal digits.
+func is_commit(sha: String) -> Bool {
+    if sha.len() != 40 {
+        return false
+    }
+    var i = 0
+    while i < sha.len() {
+        let b = sha.byte_at(i)
+        if not ((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+/// The products the `products.toml` text `source` of the file `file` names,
+/// in the file's order.
+public func parse_products(source: String,
+                           file: String) -> Result<Vector<ProductDecl>, BuildError> {
+    let doc = try parse_description(source, file)
+    var out = Vector<ProductDecl>()
+    borrow let root = doc.root() {
+        let names = try! root.keys()
+        var i = 0
+        while i < names.len() {
+            let name = names.get(i) ?? ""
+            i = i + 1
+            let at = where_is(&root, name)
+            let fault = product_name_fault(name)
+            if not fault.is_empty() {
+                return refused(file, at, "`{name}` {fault}: a product is a table named by a short lower-case name")
+            }
+            if let t = root.table(name) {
+                let keys = product_keys()
+                try only_keys(&t, &keys, file, "a product in products.toml")
+                let url = try text(&t, "url", file)
+                let sha = try text(&t, "sha", file)
+                let why = url_fault(url)
+                if not why.is_empty() {
+                    return refused(file, where_is(&t, "url"), "`url` of the product {name} {why}")
+                }
+                if not is_commit(sha) {
+                    return refused(file, where_is(&t, "sha"), "`sha` of the product {name} is \"{sha}\", not a commit's 40 lower-case hexadecimal digits")
+                }
+                try! out.push(ProductDecl(name: name, url: url, sha: sha, at: at))
+            } else {
+                return refused(file, at, "`{name}` is not a table: a product is `[{name}]` with its `url` and `sha`")
+            }
+        }
+    }
+    return move out
+}
+
+/// The products the directory `dir` holds the `products.toml` of; none when it
+/// has no such file.
+public func read_products(dir: String) -> Result<Vector<ProductDecl>, BuildError> {
+    let file = "{dir}/{products_file()}"
+    if not File.exists(Path(s: file)) {
+        return Vector<ProductDecl>()
+    }
+    return try parse_products(try read_text(file), file)
+}
+
+/// The product a path names and the rest of it: `("", path)` for a path from a
+/// product's root, `("sawos", PATH)` for `sawos:PATH`, `(NAME, PATH)` for
+/// `NAME:PATH`. The name ends at the first `:`, when no `/` comes before it.
+public func split_product(path: String) -> (String, String) {
+    var i = 0
+    while i < path.len() {
+        let b = path.byte_at(i)
+        if b == 47 {
+            return ("", path)
+        }
+        if b == 58 {
+            return (path.substring(0, i), path.substring(i + 1, path.len()))
+        }
+        i = i + 1
+    }
+    return ("", path)
+}
+
+/// `path` without the empty and `.` components its spellings add, `.` for the
+/// product's own root.
+public func normal(path: String) -> String {
+    let parts = try! path.split("/")
+    var kept = Vector<String>()
+    var i = 0
+    while i < parts.len() {
+        let one = parts.get(i) ?? ""
+        i = i + 1
+        if not one.is_empty() && not one.equals(".") {
+            try! kept.push(one)
+        }
+    }
+    if kept.len() == 0 {
+        return "."
+    }
+    return kept.join("/")
+}
+
+/// The directory of a path: `sawos:PATH` in the sawos tree `sawos`, `NAME:PATH`
+/// in the product NAME under the image's product `product`, any other from
+/// `product`.
+public func locate(path: String, sawos: String, product: String) -> String {
+    let (name, rest) = split_product(path)
+    if name.is_empty() {
+        return "{product}/{path}"
+    }
+    if name.equals("sawos") {
+        return "{sawos}/{rest}"
+    }
+    return "{product}/{products_dir()}/{name}/{rest}"
+}
+
+/// One skipped path of an include, and where it is written.
+public struct Skip {
+    path: String
+    at: TomlPosition
+}
+
+/// One include: the part it brings (an index into `PartSet.parts`), the paths
+/// it skips, and its place in `file`.
+public struct Include {
+    target: Int
+    skip: Vector<Skip>
+    at: TomlPosition
+    file: String
+}
+
+@synthesize
+extension Include: ExplicitCopy {}
+
+/// One part, read: its entries, with their places and their sources made paths
+/// from the image's product, and the includes it makes.
+public struct Part {
+    /// The product it belongs to, `""` for the image's own, and its path in it.
+    key: String
+    name: String
+    file: String
+    entries: Vector<ArchiveEntry>
+    includes: Vector<Include>
+}
+
+@synthesize
+extension Part: ExplicitCopy {}
+
+/// Every part an image reaches, each once, and the includes of the image.
+public struct PartSet {
+    parts: Vector<Part>
+    roots: Vector<Include>
+}
+
+@synthesize
+extension PartSet: ExplicitCopy {}
+
+/// What the parts of an image come to: their entries in order with what
+/// `skip` left out, and a line for each part.
+public struct Merged {
+    /// Whether the includes were loaded: an image read without them refuses
+    /// an `include` it cannot resolve.
+    loaded: Bool
+    entries: Vector<ArchiveEntry>
+    skipped: Vector<Skipped>
+    notes: Vector<String>
+}
+
+@synthesize
+extension Merged: ExplicitCopy {}
+
+extension Merged {
+    /// No parts, and none loaded.
+    public static func none() -> Merged {
+        Merged(loaded: false, entries: Vector<ArchiveEntry>(), skipped: Vector<Skipped>(),
+               notes: Vector<String>())
+    }
+}
+
+/// A product a path named that its directory lacks, or one that the paths of a
+/// file reached: what `reach_products` tells.
+public struct Reach {
+    name: String
+    /// The product whose `products.toml` states it: `""` for the image's own.
+    owner: String
+    url: String
+    sha: String
+}
+
+/// A path as it was resolved.
+struct Resolved {
+    product: String
+    dir: String
+    path: String
+    missing: Bool
+}
+
+/// The `products.toml` of one product.
+struct OwnerNames {
+    owner: String
+    decls: Vector<ProductDecl>
+}
+
+@synthesize
+extension OwnerNames: ExplicitCopy {}
+
+/// What reading parts needs: the trees, the parts read so far, the
+/// `products.toml` files read, and, when `lenient`, the products a path
+/// names that are not among `made` (`needs`) in place of a refusal: what lies
+/// at the place of one is an older commit's, or nobody knows whose, and is not
+/// read.
+struct Loader {
+    sawos: String
+    product: String
+    lenient: Bool
+    made: Vector<String>
+    parts: Vector<Part>
+    owners: Vector<OwnerNames>
+    needs: Vector<String>
+    reached: Vector<Reach>
+}
+
+extension Loader: NoCopy {}
+
+extension Loader {
+    static func new(sawos: String, product: String) -> Loader {
+        Loader(sawos: sawos, product: product, lenient: false, made: Vector<String>(),
+               parts: Vector<Part>(),
+               owners: Vector<OwnerNames>(), needs: Vector<String>(),
+               reached: Vector<Reach>())
+    }
+
+    /// The directory of the product `product`.
+    func dir_of(&self, product: String) -> String {
+        if product.is_empty() {
+            return self.product
+        }
+        if product.equals("sawos") {
+            return self.sawos
+        }
+        return "{self.product}/{products_dir()}/{product}"
+    }
+
+    /// The products the `products.toml` of `owner` names.
+    func names_of(&var self, owner: String) -> Result<Vector<ProductDecl>, BuildError> {
+        var i = 0
+        while i < self.owners.len() {
+            borrow let one = self.owners[i] {
+                if one.owner.equals(owner) {
+                    return one.decls.copy()
+                }
+            }
+            i = i + 1
+        }
+        var decls = Vector<ProductDecl>()
+        if not owner.equals("sawos") {
+            decls = try read_products(self.dir_of(owner))
+        }
+        try! self.owners.push(OwnerNames(owner: owner, decls: decls.copy()))
+        return move decls
+    }
+
+    /// The path `spec`, written in a file of the product `owner` at `at` in
+    /// `file`, resolved; `what` names it in a refusal.
+    func resolve(&var self, spec: String, owner: String, file: String, at: TomlPosition,
+                 what: String) -> Result<Resolved, BuildError> {
+        let (prefix, rest) = split_product(spec)
+        var product = owner
+        if not prefix.is_empty() {
+            product = prefix
+            if not prefix.equals("sawos") {
+                try self.check_declared(prefix, owner, file, at, what)
+            }
+        }
+        try check_path(rest, file, at, what)
+        let dir = self.dir_of(product)
+        var missing = false
+        let own_tree = product.equals("sawos") || product.is_empty()
+        let there = if self.lenient {
+            holds(&self.made, product)
+        } else {
+            File.exists(Path(s: dir))
+        }
+        if not own_tree && not there {
+            if not self.lenient {
+                return refused(file, at, "{what} is in the product {product}, which is not at {dir}: `tools/sawos.py` puts each product an image reaches there, from the image's products.toml")
+            }
+            missing = true
+            if not holds(&self.needs, product) {
+                try! self.needs.push(product)
+            }
+        }
+        return Resolved(product: product, dir: dir, path: normal(rest), missing: missing)
+    }
+
+    /// Holds the prefix `name` of a path in a file of `owner` to the names the
+    /// `products.toml` of `owner` states, and notes the product as reached.
+    func check_declared(&var self, name: String, owner: String, file: String, at: TomlPosition,
+                        what: String) -> Result<Void, BuildError> {
+        let fault = product_name_fault(name)
+        if not fault.is_empty() {
+            return refused(file, at, "{what} begins with `{name}:`, which {fault}")
+        }
+        let own = try self.names_of(owner)
+        var found: ProductDecl? = None
+        var i = 0
+        while i < own.len() {
+            let decl = own.get(i)!
+            i = i + 1
+            if decl.name.equals(name) {
+                found = decl
+            }
+        }
+        guard let decl = found else {
+            var known = Vector<String>()
+            i = 0
+            while i < own.len() {
+                try! known.push((own.get(i)!).name)
+                i = i + 1
+            }
+            let listed = if known.len() == 0 { "it names none" } else { "it names {known.join(", ")}" }
+            let whose = if owner.is_empty() { "the product's own" } else { "the product {owner}'s" }
+            return refused(file, at, "{what} begins with `{name}:`, which {whose} products.toml does not name ({listed})")
+        }
+        try self.note(name, owner, &decl)
+        if not owner.is_empty() {
+            let mine = try self.names_of("")
+            i = 0
+            while i < mine.len() {
+                let root_decl = mine.get(i)!
+                i = i + 1
+                if root_decl.name.equals(name) {
+                    try self.note(name, "", &root_decl)
+                }
+            }
+        }
+        return
+    }
+
+    /// Notes that `owner`'s `products.toml` states `decl` for a product a path
+    /// reached.
+    func note(&var self, name: String, owner: String,
+              decl: &ProductDecl) -> Result<Void, BuildError> {
+        var i = 0
+        while i < self.reached.len() {
+            let one = self.reached.get(i)!
+            i = i + 1
+            if one.name.equals(name) && one.owner.equals(owner) {
+                return
+            }
+        }
+        try! self.reached.push(Reach(name: name, owner: owner, url: decl.url, sha: decl.sha))
+        return
+    }
+
+    /// The path `spec`, a source of an entry of a file of the product `owner`,
+    /// as a path from the image's product.
+    func source_of(&var self, spec: String, owner: String, file: String, at: TomlPosition,
+                   what: String) -> Result<String, BuildError> {
+        let r = try self.resolve(spec, owner, file, at, what)
+        if r.product.is_empty() {
+            return r.path
+        }
+        if r.product.equals("sawos") {
+            return "sawos:{r.path}"
+        }
+        if r.path.equals(".") {
+            return "{products_dir()}/{r.product}"
+        }
+        return "{products_dir()}/{r.product}/{r.path}"
+    }
+
+    /// The part at `r`, read, and its index; one read before is not read again.
+    /// `file` and `at` name the include that asks, `spec` the path it wrote.
+    func load_part(&var self, r: &Resolved, spec: String, file: String,
+                   at: TomlPosition) -> Result<Int, BuildError> {
+        let key = "{r.product}:{r.path}"
+        var i = 0
+        while i < self.parts.len() {
+            borrow let one = self.parts[i] {
+                if one.key.equals(key) {
+                    return i
+                }
+            }
+            i = i + 1
+        }
+        let path = "{r.dir}/{r.path}"
+        let source = try read_text(path) catch {
+            return refused(file, at, "the include names {spec}, which cannot be read: {error}")
+        }
+        let index = self.parts.len()
+        try! self.parts.push(Part(key: key, name: "", file: path, entries: Vector<ArchiveEntry>(),
+                                  includes: Vector<Include>()))
+        let doc = try parse_description(source, path)
+        borrow let root = doc.root() {
+            if root.contains("image") {
+                return refused(path, where_is(&root, "image"), "the file is an image, and the include names it as a part: a part has `[part]` and `[archive]` and no `[image]`")
+            }
+            let keys = part_top_keys()
+            try only_keys(&root, &keys, path, "a part")
+            try check_format(&root, path)
+            try require_table(&root, "part", path)
+            var name = ""
+            if let p = root.table("part") {
+                let own = part_keys()
+                try only_keys(&p, &own, path, "[part]")
+                name = try text(&p, "name", path)
+                try check_name(name, path, where_is(&p, "name"), "a part's name")
+            }
+            try require_table(&root, "archive", path)
+            var entries = Vector<ArchiveEntry>()
+            var includes = Vector<Include>()
+            if let a = root.table("archive") {
+                let own = try read_archive_entries(&a, path)
+                var e = 0
+                while e < own.len() {
+                    var entry = own.get(e)!
+                    e = e + 1
+                    entry.file = path
+                    if entry.kind == ArchiveKind.Package || entry.kind == ArchiveKind.File {
+                        let word = if entry.kind == ArchiveKind.Package { "package" } else { "file" }
+                        let what = "`{word}` of `{entry.path}`"
+                        entry.source = try self.source_of(entry.source, r.product, path, entry.at, what)
+                    }
+                    try! entries.push(entry)
+                }
+                includes = try self.read_includes(&a, path, r.product)
+            }
+            borrow var one = self.parts[index] {
+                one.name = name
+                one.entries = move entries
+                one.includes = move includes
+            }
+        }
+        return index
+    }
+
+    /// The includes of the `[archive]` table `a` of the file `file`, which
+    /// belongs to the product `owner`; each part it names is read.
+    func read_includes(&var self, a: &TomlTable, file: String,
+                       owner: String) -> Result<Vector<Include>, BuildError> {
+        var out = Vector<Include>()
+        let _ = try a.expect("include", TomlKind.Array) catch {
+            return toml_refused(file, error)
+        }
+        if let list = a.array("include") {
+            var i = 0
+            while i < list.len() {
+                if let t = list.table(i) {
+                    i = i + 1
+                    let keys = include_keys()
+                    try only_keys(&t, &keys, file, "an [archive] include")
+                    let spec = try text(&t, "file", file)
+                    let at = t.defined_at()
+                    let skip = try read_skip(&t, file)
+                    let r = try self.resolve(spec, owner, file, where_is(&t, "file"),
+                                             "`file` of an include")
+                    if r.missing {
+                        continue
+                    }
+                    let target = try self.load_part(&r, spec, file, where_is(&t, "file"))
+                    try! out.push(Include(target: target, skip: move skip, at: at, file: file))
+                } else {
+                    return refused(file, list.position(i) ?? list.defined_at(),
+                                   "`include` in [archive] is an array of tables: write each as \{ file = \"images/part.toml\" \}")
+                }
+            }
+        }
+        return move out
+    }
+
+    /// The paths of `[archive]` entries a prefix names, in the entries of the
+    /// image's own `[archive] files` in the file `file`: each product is
+    /// named by the image's `products.toml` and noted as reached.
+    func scan_files(&var self, a: &TomlTable, file: String) -> Result<Void, BuildError> {
+        if let list = a.array("files") {
+            var i = 0
+            while i < list.len() {
+                if let t = list.table(i) {
+                    i = i + 1
+                    var k = 0
+                    while k < 2 {
+                        let key = if k == 0 { "package" } else { "file" }
+                        k = k + 1
+                        let value = string_of(&t, key)
+                        if not value.is_empty() {
+                            let (prefix, _rest) = split_product(value)
+                            if not prefix.is_empty() {
+                                let _ = try self.resolve(value, "", file, where_is(&t, key),
+                                                         "`{key}` of an entry")
+                            }
+                        }
+                    }
+                } else {
+                    i = i + 1
+                }
+            }
+        }
+        return
+    }
+}
+
+/// The string at `key` of `t`, or "" when it has none.
+func string_of(t: &TomlTable, key: String) -> String {
+    if not t.contains(key) {
+        return ""
+    }
+    return try t.string(key) catch { "" }
+}
+
+/// The `skip` of an include: each a canonical absolute archive path, none
+/// twice.
+func read_skip(t: &TomlTable, file: String) -> Result<Vector<Skip>, BuildError> {
+    var out = Vector<Skip>()
+    let _ = try t.expect("skip", TomlKind.Array) catch {
+        return toml_refused(file, error)
+    }
+    if let list = t.array("skip") {
+        var i = 0
+        while i < list.len() {
+            let path = try list.string(i) catch {
+                return toml_refused(file, error)
+            }
+            let at = list.position(i) ?? list.defined_at()
+            let fault = namespace_path_fault(path, false)
+            if not fault.is_empty() {
+                return refused(file, at, "the skipped path `{path}` {fault}: `skip` names the canonical absolute path of an archive entry")
+            }
+            var j = 0
+            while j < out.len() {
+                if (out.get(j)!).path.equals(path) {
+                    return refused(file, at, "`{path}` is skipped twice in one include, here and at line {(out.get(j)!).at.line}, column {(out.get(j)!).at.column}")
+                }
+                j = j + 1
+            }
+            try! out.push(Skip(path: path, at: at))
+            i = i + 1
+        }
+    }
+    return move out
+}
+
+/// The image's own entries `entries`, each source spelled as a part's is
+/// (`Loader.source_of`): one package has one spelling, so it is built once and
+/// its entries are held to agree, whoever states them.
+public func own_entries(entries: Vector<ArchiveEntry>) -> Vector<ArchiveEntry> {
+    var out = Vector<ArchiveEntry>()
+    var i = 0
+    while i < entries.len() {
+        var entry = entries.get(i)!
+        i = i + 1
+        if entry.kind == ArchiveKind.Package || entry.kind == ArchiveKind.File {
+            let (name, rest) = split_product(entry.source)
+            let path = normal(rest)
+            if name.is_empty() {
+                entry.source = path
+            } else if name.equals("sawos") {
+                entry.source = "sawos:{path}"
+            } else if path.equals(".") {
+                entry.source = "{products_dir()}/{name}"
+            } else {
+                entry.source = "{products_dir()}/{name}/{path}"
+            }
+        }
+        try! out.push(entry)
+    }
+    return move out
+}
+
+/// Whether the description `source` is a part: it has a `[part]` table.
+public func is_part(source: String, file: String) -> Result<Bool, BuildError> {
+    let doc = try parse_description(source, file)
+    borrow let root = doc.root() {
+        return root.contains("part")
+    }
+}
+
+/// Refuses a base whose text `source` has `[archive] include`: a base is read
+/// beside the image that extends it, and states what every such image has.
+public func refuse_base_include(source: String, file: String) -> Result<Void, BuildError> {
+    let doc = try parse_description(source, file)
+    borrow let root = doc.root() {
+        if let a = root.table("archive") {
+            if a.contains("include") {
+                return refused(file, where_is(&a, "include"), "a base states no `include`: an image that extends it includes the parts, and the base is what every such image has")
+            }
+        }
+    }
+    return
+}
+
+/// The parts the image `source` of the file `file`, of the product `product`
+/// in the sawos tree `sawos`, includes, merged (`merge`).
+public func load_includes(source: String, file: String, sawos: String,
+                          product: String) -> Result<Merged, BuildError> {
+    var loader = Loader.new(sawos, product)
+    let roots = try read_roots(&var loader, source, file)
+    let set = PartSet(parts: loader.parts.copy(), roots: move roots)
+    return try merge(&set)
+}
+
+/// The includes of the image at `file`, read through `loader`.
+func read_roots(loader: &var Loader, source: String,
+                file: String) -> Result<Vector<Include>, BuildError> {
+    let doc = try parse_description(source, file)
+    var roots = Vector<Include>()
+    borrow let root = doc.root() {
+        if let a = root.table("archive") {
+            try loader.scan_files(&a, file)
+            roots = try loader.read_includes(&a, file, "")
+        }
+    }
+    return move roots
+}
+
+/// The part in the file `file` (of the product `product`, whose part it is),
+/// read as an image would include it, merged. An include of its own is held to
+/// its rules as an image's is.
+public func load_part_file(file: String, sawos: String,
+                           product: String) -> Result<Merged, BuildError> {
+    var loader = Loader.new(sawos, product)
+    var roots = Vector<Include>()
+    let local = normal(try part_path(file, product))
+    let at = TomlPosition(line: 1, column: 1)
+    let found = Resolved(product: "", dir: product, path: local, missing: false)
+    let index = try loader.load_part(&found, local, file, at)
+    try! roots.push(Include(target: index, skip: Vector<Skip>(), at: at, file: file))
+    let set = PartSet(parts: loader.parts.copy(), roots: move roots)
+    return try merge(&set)
+}
+
+/// `file` as a path from the product directory `product`.
+func part_path(file: String, product: String) -> Result<String, BuildError> {
+    let prefix = "{product}/"
+    if not file.starts_with(prefix) {
+        return BuildError(message: "{file}: a part is read from its product's directory, {product}")
+    }
+    return file.substring(prefix.len(), file.len())
+}
+
+/// For the images or parts at `files` (of the product `product`, in the sawos
+/// tree `sawos`), the products their paths reach, one line each:
+///
+///     need NAME                       it is not among `made`
+///     product NAME OWNER URL SHA      OWNER's products.toml states it, `-`
+///                                     for the image's own
+///
+/// `made` are the products whose directories are what their `products.toml`
+/// states. Only a part of one of those is read; the walk stops at any other,
+/// whatever lies at its place, so a run that makes the products it `need`s
+/// and asks again comes to every one.
+public func reach_products(files: &Vector<String>, sawos: String, product: String,
+                           made: &Vector<String>) -> Result<Vector<String>, BuildError> {
+    var loader = Loader.new(sawos, product)
+    loader.lenient = true
+    loader.made = made.copy()
+    var f = 0
+    while f < files.len() {
+        let file = files.get(f) ?? ""
+        f = f + 1
+        let source = try read_text(file)
+        if try is_part(source, file) {
+            let local = normal(try part_path(file, product))
+            let found = Resolved(product: "", dir: product, path: local, missing: false)
+            let _ = try loader.load_part(&found, local, file, TomlPosition(line: 1, column: 1))
+        } else {
+            let _ = try read_roots(&var loader, source, file)
+        }
+    }
+    var out = Vector<String>()
+    var n = 0
+    while n < loader.needs.len() {
+        try! out.push("need {loader.needs.get(n) ?? ""}")
+        n = n + 1
+    }
+    n = 0
+    while n < loader.reached.len() {
+        let one = loader.reached.get(n)!
+        n = n + 1
+        let owner = if one.owner.is_empty() { "-" } else { one.owner }
+        try! out.push("product {one.name} {owner} {one.url} {one.sha}")
+    }
+    return move out
+}
+
+// What follows orders the parts and decides which entries stay.
+
+/// Where `at` of `file` is, as a line of a refusal tells it.
+func where_text(file: String, at: TomlPosition) -> String {
+    "{file}: line {at.line}, column {at.column}"
+}
+
+/// The parts of `set` reached from `i` through its includes, marked in `seen`.
+func mark_closure(set: &PartSet, i: Int, seen: &var Vector<Bool>) {
+    if seen[i] {
+        return
+    }
+    seen[i] = true
+    borrow let part = set.parts[i] {
+        var k = 0
+        while k < part.includes.len() {
+            mark_closure(&set, part.includes[k].target, &var seen)
+            k = k + 1
+        }
+    }
+}
+
+/// The parts reached from `i` through includes that do not skip `path`.
+func mark_unskipped(set: &PartSet, i: Int, path: String, seen: &var Vector<Bool>) {
+    if seen[i] {
+        return
+    }
+    seen[i] = true
+    borrow let part = set.parts[i] {
+        var k = 0
+        while k < part.includes.len() {
+            borrow let include = part.includes[k] {
+                if not skips(&include, path) {
+                    mark_unskipped(&set, include.target, path, &var seen)
+                }
+            }
+            k = k + 1
+        }
+    }
+}
+
+/// Whether `include` skips `path`.
+func skips(include: &Include, path: String) -> Bool {
+    var s = 0
+    while s < include.skip.len() {
+        if include.skip[s].path.equals(path) {
+            return true
+        }
+        s = s + 1
+    }
+    false
+}
+
+/// Visits the part `i` for `order`: what it includes first, then it. A part on
+/// the way (`state` 1) that an include reaches again is a ring.
+func visit(set: &PartSet, i: Int, state: &var Vector<Int>, way: &var Vector<Int>,
+           order: &var Vector<Int>, by: &var Vector<String>) -> Result<Void, BuildError> {
+    state[i] = 1
+    try! way.push(i)
+    borrow let part = set.parts[i] {
+        var k = 0
+        while k < part.includes.len() {
+            borrow let include = part.includes[k] {
+                let t = include.target
+                if state[t] == 1 {
+                    var files = Vector<String>()
+                    var w = 0
+                    while w < way.len() && way[w] != t {
+                        w = w + 1
+                    }
+                    while w < way.len() {
+                        try! files.push(set.parts[way[w]].file)
+                        w = w + 1
+                    }
+                    try! files.push(set.parts[t].file)
+                    return refused(include.file, include.at, "the include of {set.parts[t].file} makes a ring: {files.join(" includes ")}")
+                }
+                if state[t] == 0 {
+                    by[t] = include.file
+                    try visit(&set, t, &var state, &var way, &var order, &var by)
+                }
+            }
+            k = k + 1
+        }
+    }
+    state[i] = 2
+    let _ = way.pop()
+    try! order.push(i)
+    return
+}
+
+/// Holds every `skip` of `include` to the entries its part and the parts that
+/// come with it state.
+func check_skip(set: &PartSet, include: &Include) -> Result<Void, BuildError> {
+    var seen = Vector<Bool>()
+    var p = 0
+    while p < set.parts.len() {
+        try! seen.push(false)
+        p = p + 1
+    }
+    mark_closure(&set, include.target, &var seen)
+    var s = 0
+    while s < include.skip.len() {
+        let skip = include.skip[s]
+        s = s + 1
+        var brought = false
+        p = 0
+        while p < set.parts.len() {
+            if seen[p] {
+                var e = 0
+                while e < set.parts[p].entries.len() {
+                    if set.parts[p].entries[e].path.equals(skip.path) {
+                        brought = true
+                    }
+                    e = e + 1
+                }
+            }
+            p = p + 1
+        }
+        if not brought {
+            return refused(include.file, skip.at, "`skip` names `{skip.path}`, which the include of {set.parts[include.target].file} does not bring: it skips the paths of the entries of that part and of the parts it includes")
+        }
+    }
+    return
+}
+
+/// Adds the paths `include` skips to `paths`, each with where it is said.
+func collect_skips(include: &Include, paths: &var Vector<String>, places: &var Vector<String>) {
+    var s = 0
+    while s < include.skip.len() {
+        let path = include.skip[s].path
+        if not holds(&paths, path) {
+            try! paths.push(path)
+            try! places.push(where_text(include.file, include.skip[s].at))
+        }
+        s = s + 1
+    }
+}
+
+/// Orders the parts of `set`, decides which entries stay, and answers them
+/// with a line for each part.
+public func merge(set: &PartSet) -> Result<Merged, BuildError> {
+    var state = Vector<Int>()
+    var by = Vector<String>()
+    var p = 0
+    while p < set.parts.len() {
+        try! state.push(0)
+        try! by.push("")
+        p = p + 1
+    }
+    var way = Vector<Int>()
+    var order = Vector<Int>()
+    var r = 0
+    while r < set.roots.len() {
+        let t = set.roots[r].target
+        if state[t] == 0 {
+            by[t] = set.roots[r].file
+            try visit(&set, t, &var state, &var way, &var order, &var by)
+        }
+        r = r + 1
+    }
+
+    // Each skip is held to what its include brings.
+    r = 0
+    while r < set.roots.len() {
+        borrow let include = set.roots[r] {
+            try check_skip(&set, &include)
+        }
+        r = r + 1
+    }
+    p = 0
+    while p < set.parts.len() {
+        var k = 0
+        while k < set.parts[p].includes.len() {
+            borrow let include = set.parts[p].includes[k] {
+                try check_skip(&set, &include)
+            }
+            k = k + 1
+        }
+        p = p + 1
+    }
+
+    // The paths some include skips, and where each is first said.
+    var paths = Vector<String>()
+    var places = Vector<String>()
+    r = 0
+    while r < set.roots.len() {
+        borrow let include = set.roots[r] {
+            collect_skips(&include, &var paths, &var places)
+        }
+        r = r + 1
+    }
+    p = 0
+    while p < set.parts.len() {
+        var k = 0
+        while k < set.parts[p].includes.len() {
+            borrow let include = set.parts[p].includes[k] {
+                collect_skips(&include, &var paths, &var places)
+            }
+            k = k + 1
+        }
+        p = p + 1
+    }
+
+    // For each, the parts whose entry at that path stays.
+    var alive = Vector<Vector<Bool>>()
+    var x = 0
+    while x < paths.len() {
+        let path = paths.get(x) ?? ""
+        x = x + 1
+        var dead = Vector<Bool>()
+        var reached = Vector<Bool>()
+        p = 0
+        while p < set.parts.len() {
+            try! dead.push(false)
+            try! reached.push(false)
+            p = p + 1
+        }
+        r = 0
+        while r < set.roots.len() {
+            borrow let include = set.roots[r] {
+                if skips(&include, path) {
+                    mark_closure(&set, include.target, &var dead)
+                } else {
+                    mark_unskipped(&set, include.target, path, &var reached)
+                }
+            }
+            r = r + 1
+        }
+        var stays = Vector<Bool>()
+        p = 0
+        while p < set.parts.len() {
+            try! stays.push(reached[p] && not dead[p])
+            p = p + 1
+        }
+        try! alive.push(move stays)
+    }
+
+    var entries = Vector<ArchiveEntry>()
+    var skipped = Vector<Skipped>()
+    var notes = Vector<String>()
+    var o = 0
+    while o < order.len() {
+        let index = order[o]
+        o = o + 1
+        try! notes.push("part {set.parts[index].name} {set.parts[index].file}, included by {by[index]}")
+        var e = 0
+        while e < set.parts[index].entries.len() {
+            let entry = set.parts[index].entries[e]
+            e = e + 1
+            var stays = true
+            var k = 0
+            while k < paths.len() {
+                if (paths.get(k) ?? "").equals(entry.path) && not alive[k][index] {
+                    stays = false
+                    var seen = false
+                    var s = 0
+                    while s < skipped.len() {
+                        if (skipped.get(s)!).path.equals(entry.path) {
+                            seen = true
+                        }
+                        s = s + 1
+                    }
+                    if not seen {
+                        try! skipped.push(Skipped(path: entry.path, place: places.get(k) ?? ""))
+                    }
+                }
+                k = k + 1
+            }
+            if stays {
+                try! entries.push(entry)
+            }
+        }
+    }
+    return Merged(loaded: true, entries: move entries, skipped: move skipped, notes: move notes)
+}

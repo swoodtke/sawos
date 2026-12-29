@@ -58,7 +58,8 @@
 
 import toml.{TomlKind, TomlPosition, TomlTable}
 import sosimage.archive.{ArchiveEntry, ArchiveKind, read_std, archive_dirs, archive_entry_keys, archive_table_keys,
-                         read_archive}
+                         check_entries_skipping, read_archive_entries}
+import sosimage.parts.{Merged, include_keys, own_entries}
 import sosimage.mounts.{check_ring, MountEntry, MountPoint, mount_table_keys, read_mount}
 import sosimage.board.{Board, MAX_CORES, LimitsSpec, RefUse, Window, expect_table,
                        limits_keys, quota_keys, read_counts, require_table}
@@ -315,15 +316,28 @@ extension ImageFile {
     /// which a part window is held to.
     public static func parse(text: String, file: String, board: &Board,
                              grain: UInt64) -> Result<ImageFile, BuildError> {
+        return try ImageFile.parse_parts(text, file, &board, grain, &Merged.none())
+    }
+
+    /// `parse`, for an image whose `[archive] include` names parts, which
+    /// `included` has read and merged (`sosimage.extend.load_image`).
+    public static func parse_parts(text: String, file: String, board: &Board, grain: UInt64,
+                                   included: &Merged) -> Result<ImageFile, BuildError> {
         let doc = try parse_description(text, file)
         borrow let root = doc.root() {
-            return ImageFile.read(&root, file, &board, grain)
+            return ImageFile.read_parts(&root, file, &board, grain, &included)
         }
     }
 
     /// Reads an image description's top-level table.
     public static func read(root: &TomlTable, file: String, board: &Board,
                             grain: UInt64) -> Result<ImageFile, BuildError> {
+        return try ImageFile.read_parts(&root, file, &board, grain, &Merged.none())
+    }
+
+    /// `read`, with the parts the image includes (`included`).
+    public static func read_parts(root: &TomlTable, file: String, board: &Board, grain: UInt64,
+                                  included: &Merged) -> Result<ImageFile, BuildError> {
         let top_keys = image_description_keys()
         try only_keys(&root, &top_keys, file, "an image description")
         try check_format(&root, file)
@@ -610,7 +624,18 @@ extension ImageFile {
             }
             has_archive = true
             archive_at = a.defined_at()
-            archive = try read_archive(&a, file)
+            if a.contains("include") && not included.loaded {
+                return refused(file, where_is(&a, "include"),
+                               "`include` in [archive] names parts, which are read with the image (`sosimage.extend.load_image`)")
+            }
+            archive = included.entries.copy()
+            let own = own_entries(try read_archive_entries(&a, file))
+            var stated = 0
+            while stated < own.len() {
+                try! archive.push(own.get(stated)!)
+                stated = stated + 1
+            }
+            try check_entries_skipping(&archive, file, &included.skipped)
         }
 
         var mounts = Vector<MountEntry>()
@@ -765,6 +790,7 @@ public func image_tables() -> Vector<KeyTable> {
     try! out.push(KeyTable.of("[rows]", rows_table_keys()))
     try! out.push(KeyTable.of("[archive]", archive_table_keys()))
     try! out.push(KeyTable.of("[archive] files", archive_entry_keys()))
+    try! out.push(KeyTable.of("[archive] include", include_keys()))
     try! out.push(KeyTable.of("[[mount]]", mount_table_keys()))
     try! out.push(KeyTable.of("[first]", first_table_keys()))
     return move out

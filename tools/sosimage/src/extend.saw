@@ -16,13 +16,17 @@
 //!     [first]                             # the program `procd` starts
 //!     args = ["/bin/box", "cat", "/etc/motd"]
 //!     [archive]
+//!     include = [ ... ]                   # parts (`sosimage.parts`)
 //!     files = [ ... ]                     # added to the base's
 //!     [limits]                            # a count replaces the base's
 //!     [[pool]]                            # a pool's `len` replaces the base's
 //!
 //! The result is the base's description with the image's name, its first
-//! program, its archive entries after the base's and its limits and pool
-//! lengths in place of the base's (`ImageFile.parse_extending`). A path the base's
+//! program, its archive entries after the base's, the included parts' and
+//! its limits and pool lengths in place of the base's
+//! (`parse_extending_parts`). A base states no `include`; the parts an image
+//! includes are read with it (`load_image`), and the entries they bring come
+//! between the base's and the image's own. A path the base's
 //! archive has is refused by name, as is any other table or key: an image that
 //! needs a process, a mount or a quota states its rows itself, as the base
 //! does. The keys the image states in place of the base's are kept in the
@@ -30,11 +34,13 @@
 //! pool too short, names them in the image's file (`blame`).
 
 import toml.{TomlKind, TomlPosition, TomlTable}
-import sosimage.archive.{ArchiveEntry, check_entries, read_archive_entries}
+import sosimage.archive.{ArchiveEntry, check_entries_skipping, read_archive_entries}
 import sosimage.board.{Board, LimitsSpec, NamedCount, expect_table, require_table}
 import sosimage.failure.{BuildError}
 import sosimage.first.{read_first}
 import sosimage.imagefile.{Entry, ImageFile, PoolEntry, image_board, read_pool}
+import sosimage.parts.{Merged, is_part, load_includes, load_part_file, locate, own_entries,
+                       refuse_base_include}
 import sosimage.rules.{BASE_LINES, at_text, check_format, check_name, check_path, holds, joined,
                        own_file, parse_description, raised, refused, text, toml_refused,
                        where_is}
@@ -68,6 +74,12 @@ public struct ImageText {
     /// The base's file and text; empty when the description extends none.
     base_file: String
     base_text: String
+    /// The parts the description includes, merged (`sosimage.parts`); for a
+    /// part, the part itself and what it includes, which is read so that the
+    /// tree holds it to its rules.
+    parts: Merged
+    /// Whether the file is a part, which is included and never built.
+    is_part: Bool
 }
 
 @synthesize
@@ -92,19 +104,24 @@ public func image_extends(source: String, file: String) -> Result<String, BuildE
 /// The file the base `path` names: `sawos:PATH` in the sawos tree, or a path
 /// from the product's root.
 func base_file_of(path: String, sawos: String, product: String) -> String {
-    if path.starts_with("sawos:") {
-        return "{sawos}/{path.substring(6, path.len())}"
-    }
-    return "{product}/{path}"
+    locate(path, sawos, product)
 }
 
-/// Reads the description at `file`, and its base's when it extends one.
+/// Reads the description at `file`, its base's when it extends one, and the
+/// parts it includes. A part is read as an image includes it.
 public func load_image(file: String, sawos: String,
                        product: String) -> Result<ImageText, BuildError> {
     let own = try read_text(file)
+    if try is_part(own, file) {
+        let part = try load_part_file(file, sawos, product)
+        return ImageText(file: file, text: own, base_file: "", base_text: "", parts: move part,
+                         is_part: true)
+    }
     let path = try image_extends(own, file)
+    let parts = try load_includes(own, file, sawos, product)
     if path.is_empty() {
-        return ImageText(file: file, text: own, base_file: "", base_text: "")
+        return ImageText(file: file, text: own, base_file: "", base_text: "", parts: move parts,
+                         is_part: false)
     }
     let base = base_file_of(path, sawos, product)
     let base_text = try read_text(base) catch {
@@ -114,12 +131,17 @@ public func load_image(file: String, sawos: String,
     if not further.is_empty() {
         return BuildError(message: "{file}: `extends` names {path}, which extends {further} itself: a base extends none")
     }
-    return ImageText(file: file, text: own, base_file: base, base_text: base_text)
+    try refuse_base_include(base_text, base)
+    return ImageText(file: file, text: own, base_file: base, base_text: base_text, parts: move parts,
+                     is_part: false)
 }
 
 extension ImageText {
     /// The name of the board the image is for: its own, or its base's.
     public func board(&self) -> Result<String, BuildError> {
+        if self.is_part {
+            return BuildError(message: "{self.file}: the file is a part, which images include and which is for no board")
+        }
         if self.base_file.is_empty() {
             return try image_board(self.text, self.file)
         }
@@ -128,11 +150,14 @@ extension ImageText {
 
     /// The image, merged over its base when it extends one.
     public func parse(&self, board: &Board, grain: UInt64) -> Result<ImageFile, BuildError> {
-        if self.base_file.is_empty() {
-            return try ImageFile.parse(self.text, self.file, &board, grain)
+        if self.is_part {
+            return BuildError(message: "{self.file}: the file is a part, which images include and which is not read as an image")
         }
-        return try parse_extending(self.text, self.file, self.base_text, self.base_file, &board,
-                                   grain)
+        if self.base_file.is_empty() {
+            return try ImageFile.parse_parts(self.text, self.file, &board, grain, &self.parts)
+        }
+        return try parse_extending_parts(self.text, self.file, self.base_text, self.base_file,
+                                         &board, grain, &self.parts)
     }
 }
 
@@ -140,6 +165,14 @@ extension ImageText {
 /// file `base_file`, against `board` at its protection grain `grain`.
 public func parse_extending(text: String, file: String, base_text: String, base_file: String,
                             board: &Board, grain: UInt64) -> Result<ImageFile, BuildError> {
+    return try parse_extending_parts(text, file, base_text, base_file, &board, grain,
+                                     &Merged.none())
+}
+
+/// `parse_extending` for an image that includes the parts `parts` has merged.
+public func parse_extending_parts(text: String, file: String, base_text: String,
+                                  base_file: String, board: &Board, grain: UInt64,
+                                  parts: &Merged) -> Result<ImageFile, BuildError> {
     var lines = 1
     var at = 0
     while at < text.len() {
@@ -153,7 +186,7 @@ public func parse_extending(text: String, file: String, base_text: String, base_
     }
     let doc = try parse_description(text, file)
     borrow let root = doc.root() {
-        return try extend_root(&root, file, base_text, base_file, &board, grain)
+        return try extend_root(&root, file, base_text, base_file, &board, grain, &parts)
     }
 }
 
@@ -212,7 +245,7 @@ func overlay(base: &Vector<NamedCount>, over: &Vector<NamedCount>) -> Vector<Nam
 }
 
 func extend_root(root: &TomlTable, file: String, base_text: String, base_file: String,
-                 board: &Board, grain: UInt64) -> Result<ImageFile, BuildError> {
+                 board: &Board, grain: UInt64, parts: &Merged) -> Result<ImageFile, BuildError> {
     let tables = extending_tables()
     try only_own(&root, &tables, file, "an image description")
     try check_format(&root, file)
@@ -322,11 +355,21 @@ func extend_root(root: &TomlTable, file: String, base_text: String, base_file: S
         }
     }
 
-    // [archive]: entries after the base's, none at a path the base has.
+    // [archive]: the parts' entries after the base's, then the image's own,
+    // none at a path the base has.
     try expect_table(&root, "archive", file)
     if let t = root.table("archive") {
-        let own = try read_archive_entries(&t, file)
+        if t.contains("include") && not parts.loaded {
+            return refused(file, where_is(&t, "include"),
+                           "`include` in [archive] names parts, which are read with the image (`sosimage.extend.load_image`)")
+        }
+        let own = own_entries(try read_archive_entries(&t, file))
         var all = image.archive.copy()
+        var included = 0
+        while included < parts.entries.len() {
+            try! all.push(parts.entries.get(included)!)
+            included = included + 1
+        }
         var i = 0
         while i < own.len() {
             let entry = own.get(i)!
@@ -341,7 +384,7 @@ func extend_root(root: &TomlTable, file: String, base_text: String, base_file: S
             }
             try! all.push(entry)
         }
-        try check_entries(&all, both)
+        try check_entries_skipping(&all, both, &parts.skipped)
         image.archive = move all
         image.has_archive = true
     }

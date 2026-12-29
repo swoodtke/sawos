@@ -97,6 +97,7 @@ import sosimage.failure.{BuildError}
 import sosimage.hex.{hex}
 import sosimage.image.{BLOB_ALIGN, FlashOutput, ImageSpec, RowSpec}
 import sosimage.extend.{blame, load_image}
+import sosimage.parts.{locate}
 import sosimage.imagefile.{Bindings, ImageFile, InputSource, ProcessEntry, bind}
 import sosimage.kernel.{
     ATTACHMENTS, EVENTS, HANDLE_BLOCKS, INTERRUPTS, IOMEMORIES, KernelFacts, MAPPINGS,
@@ -146,10 +147,7 @@ public func find_board(sawos: String, name: String) -> Result<Board, BuildError>
 /// The directory a package path names: `sawos:PATH` in the sawos tree, or a
 /// path from the product's root.
 public func package_dir(package: String, sawos: String, product: String) -> String {
-    if package.starts_with("sawos:") {
-        return "{sawos}/{package.substring(6, package.len())}"
-    }
-    "{product}/{package}"
+    locate(package, sawos, product)
 }
 
 /// The file that declares the process `process`: its package's `process.toml`,
@@ -352,13 +350,16 @@ func kernel_entry(sawos: String) -> Result<String, BuildError> {
 public func build_image(profile: &Profile, sawos: String, product: String, path: String,
                         out: String, for_board: Bool) -> Result<Linked, BuildError> {
     let loaded = try load_image(path, sawos, product)
+    if loaded.is_part {
+        return BuildError(message: "{path}: the file is a part, which images include (`[archive] include`) and which is not built by itself")
+    }
     let board = try find_board(sawos, try loaded.board())
     try ensure_directory(out)
     let facts = try hal_facts(&profile, &board, "{out}/hal")
     try check_board(&board, &profile, &facts, sawos)
     try check_procd_stack(&board, &facts, sawos)
     try check_board_cache(&board, &profile, "{out}/hal")
-    let image = try loaded.parse(&board, facts.grain)
+    var image = try loaded.parse(&board, facts.grain)
     if image.base {
         return refused(path, image.root_at, "the image is a base (`base = true` in [image]), which other images extend and which is not built by itself")
     }
@@ -366,6 +367,11 @@ public func build_image(profile: &Profile, sawos: String, product: String, path:
     let profile = try keyed_profile(&profile, &board, &image)
     if image.keys.len() > 0 {
         print(key_line(&image))
+    }
+    var note = 0
+    while note < loaded.parts.notes.len() {
+        print(loaded.parts.notes.get(note) ?? "")
+        note = note + 1
     }
 
     // Every refusal that needs no build, before anything is built.
@@ -389,6 +395,31 @@ public func build_image(profile: &Profile, sawos: String, product: String, path:
     let align = region_align(facts.grain, board.placement)
     var root_region = Span(base: facts.root_base, len: facts.root_top - facts.root_base)
     let stack = facts.stack_len
+
+    // An image that extends a base has its pool of the archive's programs as
+    // long as they need: they are built first, to measure them.
+    var archive_data = Vector<Data>()
+    var archive_built = false
+    var archive_need: UInt64 = 0
+    var archive_stated: UInt64 = 0
+    var archive_raised = false
+    if image.has_archive && not image.extends.is_empty() {
+        archive_data = try archive_images(&profile, &board, &image, sawos, product, out,
+                                          root_region, align, stack, path)
+        archive_built = true
+        archive_need = try archive_pool_need(&image, &archive_data, sawos, product, facts.grain)
+        var q = 0
+        while q < image.pools.len() {
+            var pool = image.pools.get(q)!
+            if pool.name.equals(archive_pool()) && pool.len < archive_need {
+                archive_raised = true
+                archive_stated = pool.len
+                pool.len = archive_need
+                image.pools[q] = pool
+            }
+            q = q + 1
+        }
+    }
     var stated = Vector<LimitsSpec>()
     if board.has_limits {
         try! stated.push(board.limits.copy())
@@ -550,7 +581,11 @@ public func build_image(profile: &Profile, sawos: String, product: String, path:
     }
     try! asks.append(&heap_asks)
     let regions = try place(&board, root_region, align, stack, &asks, path) catch {
-        return BuildError(message: blame(error.message, &image))
+        var message = blame(error.message, &image)
+        if archive_raised {
+            message = "{message}; {archive_note(&board, root_region, align, stack, &asks, &image, archive_need, archive_stated, path)}"
+        }
+        return BuildError(message: message)
     }
     try check_windows(&board, &facts, &image, &regions, &heap_bytes, path)
     var slots = Vector<Span>()
@@ -591,8 +626,11 @@ public func build_image(profile: &Profile, sawos: String, product: String, path:
         i = i + 1
     }
     if image.has_archive {
-        try! children.push(try build_archive(&profile, &board, &image, sawos, product, out,
-                                             root_region, align, stack, path))
+        if not archive_built {
+            archive_data = try archive_images(&profile, &board, &image, sawos, product, out,
+                                              root_region, align, stack, path)
+        }
+        try! children.push(try write_archive(&image, &archive_data, sawos, product, out))
     }
     p = 0
     while p < image.pools.len() {
@@ -643,15 +681,22 @@ public func build_image(profile: &Profile, sawos: String, product: String, path:
     return move linked
 }
 
-/// Builds the image's archive into `OUT/archive.cpio` and answers its path:
-/// each package its entries name is built once, for the board's one link
-/// address (`first_placement` of the default process range, since a board that
-/// translates links every process at one base whatever its region), its image
-/// the entry's bytes, and each `file` entry's bytes are read from the path its
-/// value names from `sawos` or `product`.
-func build_archive(profile: &Profile, board: &Board, image: &ImageFile, sawos: String,
-                   product: String, out: String, root: Span, align: UInt64, stack: UInt64,
-                   file: String) -> Result<String, BuildError> {
+/// The permission bits of execution: a file with one is a program.
+static EXEC_BITS: UInt32 = 0x49
+
+/// The pool an image that extends a base has its archive's programs loaded
+/// into, by its name.
+public func archive_pool() -> String {
+    "images"
+}
+
+/// Builds each package the image's archive names, once, for the board's one
+/// link address (`first_placement` of the default process range, since a board
+/// that translates links every process at one base whatever its region), and
+/// answers each one's image in the order of `archive_packages`.
+func archive_images(profile: &Profile, board: &Board, image: &ImageFile, sawos: String,
+                    product: String, out: String, root: Span, align: UInt64, stack: UInt64,
+                    file: String) -> Result<Vector<Data>, BuildError> {
     let packages = archive_packages(&image.archive)
     var images = Vector<Data>()
     var k = 0
@@ -671,23 +716,103 @@ func build_archive(profile: &Profile, board: &Board, image: &ImageFile, sawos: S
         try! images.push(try read_file(built.image))
         k = k + 1
     }
-    var contents = Vector<Data>()
+    return move images
+}
+
+/// The bytes of a file entry or the image of a package entry, as the archive
+/// holds them: `images` are the packages' (`archive_images`), and each `file`
+/// entry is read from the path its value names from `sawos` or `product`.
+func entry_bytes(image: &ImageFile, images: &Vector<Data>, e: Int, sawos: String,
+                 product: String) -> Result<Data, BuildError> {
+    let entry = image.archive.get(e)!
+    var bytes = try! Data(capacity: 0)
+    if entry.kind == ArchiveKind.Package {
+        let packages = archive_packages(&image.archive)
+        var at = 0
+        while not (packages.get(at) ?? "").equals(entry.source) {
+            at = at + 1
+        }
+        bytes = images.get(at)!
+    }
+    if entry.kind == ArchiveKind.File {
+        bytes = try read_file(package_dir(entry.source, sawos, product))
+    }
+    return move bytes
+}
+
+/// What the archive's programs take of the pool they are loaded into: each
+/// file with an execute bit is its own image, a `Memory` of its length (a
+/// package's, or a `file` entry's bytes) rounded up to the grain `grain`.
+public func archive_pool_need(image: &ImageFile, images: &Vector<Data>, sawos: String,
+                              product: String, grain: UInt64) -> Result<UInt64, BuildError> {
+    var need: UInt64 = 0
     var e = 0
     while e < image.archive.len() {
         let entry = image.archive.get(e)!
+        let index = e
         e = e + 1
-        var bytes = try! Data(capacity: 0)
-        if entry.kind == ArchiveKind.Package {
-            var at = 0
-            while not (packages.get(at) ?? "").equals(entry.source) {
-                at = at + 1
+        if entry.kind != ArchiveKind.Package && entry.kind != ArchiveKind.File {
+            continue
+        }
+        if (entry.mode & EXEC_BITS) == 0 {
+            continue
+        }
+        let bytes = try entry_bytes(&image, &images, index, sawos, product)
+        need = need + (bytes.len() as UInt64 + grain - 1) / grain * grain
+    }
+    return need
+}
+
+/// Where a refusal of the pools' places says the archive is the cause: how
+/// much its programs need, what the image states of the pool `images`, and the
+/// most the board has room for there, found by asking `place` again with a
+/// shorter pool.
+func archive_note(board: &Board, root: Span, align: UInt64, stack: UInt64, asks: &Vector<Ask>,
+                  image: &ImageFile, need: UInt64, stated: UInt64, file: String) -> String {
+    var index = -1
+    var a = 0
+    while a < asks.len() {
+        if (asks.get(a)!).pool && (asks.get(a)!).name.equals(archive_pool()) {
+            index = a
+        }
+        a = a + 1
+    }
+    var room: UInt64 = 0
+    if index >= 0 {
+        var low: UInt64 = 0
+        var high = need
+        var trial = asks.copy()
+        while low < high {
+            let mid = (low + high + 1) / 2
+            var ask = trial.get(index)!
+            ask.bytes = mid
+            trial[index] = ask
+            let fits = match place(&board, root, align, stack, &trial, file) {
+                case Ok(_) -> true,
+                case Err(_) -> false
             }
-            bytes = images.get(at)!
+            if fits {
+                low = mid
+            } else {
+                high = mid - 1
+            }
         }
-        if entry.kind == ArchiveKind.File {
-            bytes = try read_file(package_dir(entry.source, sawos, product))
-        }
-        try! contents.push(bytes)
+        room = low
+    }
+    return "the archive's programs need {need} bytes of the pool `{archive_pool()}`, which the image states as {stated} bytes, and the rest of the image leaves room for {room} bytes of it"
+}
+
+/// Writes the image's archive into `OUT/archive.cpio` and answers its path:
+/// each package's image (`images`, from `archive_images`) is its entries'
+/// bytes, and each `file` entry's bytes are read from the path its value names
+/// from `sawos` or `product`.
+func write_archive(image: &ImageFile, images: &Vector<Data>, sawos: String, product: String,
+                   out: String) -> Result<String, BuildError> {
+    var contents = Vector<Data>()
+    var e = 0
+    while e < image.archive.len() {
+        try! contents.push(try entry_bytes(&image, &images, e, sawos, product))
+        e = e + 1
     }
     let nodes = archive_nodes(&image.archive, &contents)
     let bytes = try newc(&nodes)
@@ -923,11 +1048,7 @@ public func process_extras(d: &Declaration, bound: &Bindings, board: &Board, pro
 public func input_path(source: InputSource, path: String, dir: String, hal: String,
                        sawos: String, product: String) -> String {
     match source {
-        case Image -> if path.starts_with("sawos:") {
-            "{sawos}/{path.substring(6, path.len())}"
-        } else {
-            "{product}/{path}"
-        },
+        case Image -> locate(path, sawos, product),
         case Board -> "{sawos}/{hal}/{path}",
         case Driver -> "{dir}/{path}",
         case Environment -> "{dir}/{path}",

@@ -717,8 +717,14 @@ listed or not. Every id, time and device number in it is 0, a directory has
 two links and a file as many as it has names; a file's names follow each
 other and only the last carries the data, as `cpio` writes hard links.
 
-- `files` -- list of entries, required. Each is an inline table (see
-  `[archive] files`), in the order the archive lists them.
+- `files` -- list of entries, required without `include`. Each is an inline
+  table (see `[archive] files`), in the order the archive lists them.
+- `include` -- list of inline tables, optional. The parts whose entries the
+  archive takes, each a file of the same kind as a product's `images/` holds
+  (see `[archive] include`, and "Part description"). The entries come in this
+  order: the base's, those of the parts in the order they are first reached
+  (what a part includes comes before its own), the image's own. A base states
+  no `include`.
 
 ### `[archive] files`
 
@@ -760,6 +766,30 @@ One entry of `files`. Exactly one of `package`, `link`, `dir` and `file`.
   console that the program overflowed it. A package is built once, so two
   entries of it agree on `std` and `stack`. The program's arena is 64 KiB
   whatever the image's `arena` says: its heap grows in its pool.
+
+### `[archive] include`
+
+One include of `[archive]`: a part, a file whose `[part]` table says what it
+is, and which an image takes archive entries from.
+
+- `file` -- path, required. The part's file: a path from the root of the
+  product the including file belongs to, `sawos:PATH` in the sawos tree, or
+  `NAME:PATH` in the product NAME, which that product's `products.toml` names
+  (see "products.toml"). No `..`.
+- `skip` -- list of archive paths, optional. Entries to leave out, each the
+  canonical absolute `path` of an entry that the include brings: one of the
+  part's and of the parts it includes. A path the include does not bring is
+  refused, as is one named twice.
+
+A part reached by several ways is included once: it is known by its product
+and its path in it. A ring of includes is refused with its whole way. An entry
+of a part is left out when the image skips its path in any of its includes, and
+otherwise when every way to its part skips it; a skip concerns that part's
+entry, and not an entry of the same path that another part or the image states.
+A path stated twice after that is refused with both places, and the refusal
+says that `skip` leaves one out; a link whose target was skipped is refused
+naming the skip. The builder prints a line for each part it included, `part
+NAME FILE, included by FILE`.
 
 ### `[first]`
 
@@ -813,8 +843,9 @@ The image that extends it states:
 
 - `[image] name` and `extends`, and no other key of `[image]`: the board, the
   tick, the console and the spawner are the base's.
-- `[archive] files`, added after the base's entries. A path the base's
-  archive has is refused by name; a link may name one of the base's files.
+- `[archive] files`, added after the base's entries and the included parts'
+  (`[archive] include`). A path the base's archive has is refused by name; a
+  link may name one of the base's files.
 - `[first]`, which it must state: a base runs nothing, so an image that
   extends one and has no `[first]` is refused, at its `extends`.
 - `[limits]`: each count it states, and each of its `quota`, replaces the
@@ -822,6 +853,12 @@ The image that extends it states:
 - `[[pool]]` with `name` and `len`: the length of a pool the base has, which
   replaces the base's; a pool the base lacks, and one stated twice, is
   refused.
+
+The pool the archive's programs are loaded into, `images` in the base, is as
+long as the programs need, or as long as the base or the image states when
+that is more: each file of the archive with an execute bit takes its length,
+rounded up to the board's protection grain, and a refusal for a board that has
+no room says how much the archive needs and what the board has.
 
 A refusal after the merge names the file of the line it tells: the base's for
 what the base states and the image's for what the image states, a pool's
@@ -833,6 +870,99 @@ Any other table or key is refused by its name: an image that needs another
 process, a mount or a quota states its rows itself, as the base does. When a
 limit or a pool length the image states makes a total too small or a region
 too long, the builder's refusal names those keys, in the image's file.
+
+## Part description
+
+A part is a file of its own kind, kept beside the images of a product (or the
+sawos tree) and included by images and by other parts (`[archive] include`).
+It states archive entries and what it needs for them, and nothing else: no
+process, mount, limit, pool or first program. It has the `[part]` table that
+says what it is. `build` and `test` of a product's tools, named no image, pass
+over a part, and one that is named is refused, as a base is. The tree's check
+reads every part.
+
+```toml
+# sawbox: images/sawbox.toml
+format = 1
+
+[part]
+name = "sawbox"
+
+[archive]
+include = [ { file = "images/more.toml" } ]
+files = [
+  { path = "/bin/sawbox", package = ".", std = true },
+  { path = "/bin/cat", link = "/bin/sawbox" },
+]
+```
+
+Every path in a part (`package`, `file`, an include's `file`) is from the root
+of the product the part belongs to, `sawos:PATH` in the sawos tree, or
+`NAME:PATH` in the product NAME that the `products.toml` of the part's own
+product names. A refusal of a part's line names the part's file.
+
+### `(top level)`
+
+- `format` -- integer, required. Always `1`.
+- `part` -- table, required. See `[part]`.
+- `archive` -- table, required. The entries and includes of the part.
+
+### `[part]`
+
+- `name` -- name, required. The name the builder prints in the line it says
+  for the part.
+
+### `[archive]`
+
+- `files` -- list of entries, required without `include`. As in an image's
+  `[archive] files`.
+- `include` -- list of inline tables, optional. The parts this one needs, so
+  that including it includes them.
+
+The entries of a part (`files`) and its includes (`include`) are an image's:
+see `[archive] files` and `[archive] include` above. A link names an entry of
+the part, or of a part it includes, or of the image. An entry of a part may not
+have a path that another part, the base or the image states, unless `skip`
+leaves one out.
+
+## products.toml
+
+The other products a product's descriptions name, at the product's root beside
+`sawos.pin`: one table for each, whose name is what a path begins with, `NAME:`.
+The name is lower-case letters, digits and `-`, begins with a letter, and is
+neither `sawos` nor `sawlang`.
+
+```toml
+[sawbox]
+url = "https://github.com/swoodtke/saw-box.git"
+sha = "<a commit's 40 digits>"
+```
+
+`tools/product.py` makes each product the images of a command reach at
+`.products/NAME` of the product: the commit is fetched once into a cache by
+its `sha` (beside sawos's, `SAWOS_PRODUCTS_CACHE` moves it) and copied there,
+and the copy is replaced when the `sha` or the `url` changes, with whatever was
+edited in it. To work on a product, name a checkout of it that lies elsewhere
+with `NAME_ROOT` in the environment (upper case, `-` as `_`): it is linked in
+the copy's place, and nothing is written into it but what a build writes. A
+directory at `.products/NAME` that is no copy of the tool's is refused and left
+as it is. One command at a time makes the copies and builds from them: another
+one of the same product that uses other products says that it waits. In a copy `.sawos` leads to the sawos tree in use and `.toolchain`,
+when a manifest of the product names a path through it, to the sawlang
+toolchain in use; a checkout has those links made by its owner, and one
+that is missing is refused with the command that makes it. A product's
+`sawlang.pin` is held to the tree's, as the image's own product's is.
+
+A part names the products its own product's `products.toml` names; there is
+one version of a product in a build, so where the image's `products.toml`
+says nothing of one that two products name, and they name another commit or
+url, the build is refused with both and the image's product has to state one.
+
+### `[NAME]`
+
+- `url` -- string, required. Where the repository is fetched from. A url that
+  holds a user or a password is refused.
+- `sha` -- string, required. The commit, 40 lower-case hexadecimal digits.
 
 ## mountconfig
 

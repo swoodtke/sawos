@@ -48,8 +48,8 @@ args = ["/bin/box", "run", "-i", "typed on standard input", "/bin/box", "cat", "
 env = ["PATH=/bin", "BOX_BANNER=a banner from the environment"]
 
 [archive]
+include = [ { file = "images/box.toml" } ]
 files = [
-  { path = "/bin/box", package = "box", std = true },
   { path = "/etc/motd", file = "data/motd.txt" },
 ]
 ```
@@ -67,7 +67,9 @@ files = [
   as its descriptors 0, 1 and 2: `args` is its argv, whose first word is its
   path in the archive, and `env` its environment, each `NAME=value`. It must be
   a file of the archive.
-- An archive entry with `package = "box"` is a path from the product's root,
+- `include` takes the entries of a part, here `images/box.toml`, which holds
+  the program (see "Parts, and other products"). An archive entry with
+  `package = "box"` is a path from the product's root,
   and `std = true` builds the package as it is, over the standard library,
   with no table of its own in its manifest. `stack` sets its main stack's
   length. `file` is a file of the product put in the image; `/tmp` is the
@@ -105,6 +107,78 @@ An image that needs more than the base gives (another server, a mount, a
 quota) copies `images/std-arm64.toml` from the sawos tree (`.sawos/images/`),
 drops `base = true` and states its own rows; a copy has no `extends`, and
 states `[first]` as well.
+
+## Parts, and other products
+
+An image states what it has in its archive, and a product that wants a program
+another one makes does not state that program's files. The other product keeps
+them in a **part**, a file of its own kind in its `images/`:
+
+```toml
+# sawbox's images/sawbox.toml
+format = 1
+
+[part]
+name = "sawbox"
+
+[archive]
+files = [
+  { path = "/bin/sawbox", package = ".", std = true },
+  { path = "/bin/cat", link = "/bin/sawbox" },
+]
+```
+
+and an image **includes** it, in `[archive]` beside its own `files`:
+
+```toml
+[archive]
+include = [ { file = "sawbox:images/sawbox.toml", skip = ["/bin/kill"] } ]
+files = [ { path = "/bin/app", package = "app", std = true } ]
+```
+
+`NAME:` in a path is the product NAME, as `sawos:` is the sawos tree: the
+`products.toml` at the root of the product, beside `sawos.pin`, names each one
+by where its repository is and the commit to build:
+
+```toml
+[sawbox]
+url = "https://github.com/swoodtke/saw-box.git"
+sha = "<a commit's 40 digits>"
+```
+
+`tools/sawos.py` makes the products an image reaches before it builds it, each
+at `.products/NAME` of the product (a git-ignored directory): the commit is
+fetched once into a cache and copied, and the copy is replaced when `sha`
+changes, with whatever was edited in it. To work on the other product, name a
+checkout that lies elsewhere: `SAWBOX_ROOT=/path/to/checkout` (the name in
+upper case, `-` as `_`) takes its place; nothing is written into it but what a build
+writes, so its `.sawos` link, and its `.toolchain` when a manifest of it names a
+path through it, are made by its owner (the refusal says the command). A used
+product's `sawlang.pin` has to name the release this tree builds with, as the
+product's own does.
+
+- The entries come in this order: the base's, those of the parts in the order
+  they are first reached (what a part includes comes before its own), the
+  image's own. A part that two includes reach is included once.
+- A path that two entries state is refused with both places, a file and a
+  line each. `skip` leaves an entry of an included part out, which makes room
+  for the image's own entry at that path; it names a path the include brings,
+  those of the parts it includes too, and one that it does not bring is
+  refused. A link to an entry that was skipped is refused.
+- A part may include parts (`include` in its own `[archive]`), so that a part
+  brings what it needs. The names a part's paths use are those of its own
+  product's `products.toml`; where two products name one product, the image's
+  own file decides, and where it says nothing and they name different
+  commits the build is refused.
+- A product includes a part of its own by a path from its root
+  (`file = "images/mine.toml"`), with no `products.toml`.
+- The programs of an image that extends a base are loaded from a pool of the
+  base's (`images`), which is as long as they need, or as long as the base or
+  the image states when that is more.
+- The builder says a line for each part it includes: its name, its file and the
+  file that brought it.
+- `build` and `test` with no image named pass over the parts, as over a base,
+  and a part that is named is refused.
 
 ## Building and booting
 
