@@ -1,0 +1,55 @@
+//! The head of a TCP segment as ICMP quotes it, or as one of our own frames
+//! holds it: an IPv4 header and the first eight bytes of the segment, which
+//! are its two ports and its sequence number.
+//!
+//! A quote comes from the network and is cut short by design, so the IPv4
+//! header's total length and checksum are not looked at: the header's length
+//! is checked against the bytes there are before any field under it is read.
+
+import netstack.addr.{Ipv4Addr}
+import netstack.bytes.{be16, be32}
+import netstack.counters.{Drop}
+import netstack.icmp
+import netstack.ipv4
+
+/// What a quoted TCP segment says of itself.
+public struct Quote {
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    src_port: UInt16,
+    dst_port: UInt16,
+    /// The segment's sequence number.
+    seq: UInt32,
+}
+
+extension Quote {
+    /// The quote in `bytes`, an IPv4 packet's first bytes, or why it is
+    /// refused: `IcmpTruncated` when it is too short to hold a header and the
+    /// eight bytes after it, `IcmpUnhandled` for a quoted protocol other than
+    /// TCP, and `IcmpNoMatch` for any other fault in the header, among them a
+    /// fragment that is not the first, whose data is not a TCP header.
+    public init(bytes: &[UInt8]) -> Result<Quote, Drop> {
+        if bytes.len() < ipv4.HEADER_BYTES + icmp.QUOTED_DATA_BYTES {
+            return Drop.IcmpTruncated
+        }
+        if (bytes[0] >> 4) != 4 {
+            return Drop.IcmpNoMatch
+        }
+        let header = ((bytes[0] & 0x0F) as Int) * 4
+        if header < ipv4.HEADER_BYTES ||
+           header + icmp.QUOTED_DATA_BYTES > bytes.len() {
+            return Drop.IcmpNoMatch
+        }
+        if bytes[9] != (ipv4.Protocol.Tcp as UInt8) {
+            return Drop.IcmpUnhandled
+        }
+        if (be16(&bytes, 6) & ipv4.OFFSET_MASK) != 0 {
+            return Drop.IcmpNoMatch
+        }
+        return Quote(src: Ipv4Addr(bytes: &bytes, at: 12),
+                     dst: Ipv4Addr(bytes: &bytes, at: 16),
+                     src_port: be16(&bytes, header),
+                     dst_port: be16(&bytes, header + 2),
+                     seq: be32(&bytes, header + 4))
+    }
+}

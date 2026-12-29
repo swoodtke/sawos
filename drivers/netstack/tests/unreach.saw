@@ -1,0 +1,434 @@
+// How a connection that is still being made ends without the peer's word:
+// the address of its next hop never answers ARP, or an ICMP destination
+// unreachable names it. One that is made already is not ended by either, and
+// a message that does not name a connection by its addresses, ports and the
+// sequence number of its own SYN ends nothing.
+//
+// A is 02:00:00:00:00:0a at 10.0.0.1, B is 02:00:00:00:00:0b at 10.0.0.2, on
+// 10.0.0.0/24. Time is whatever the test says it is.
+
+import netstack.{CallError, Config, ConnId, Delivery, Drop, Ipv4Addr, MacAddr,
+                 OpenError, Queued, Sink, SinkError, SocketAddr, Stack, TcpDrop}
+import netstack.bytes.{put_bytes}
+import netstack.ether
+import netstack.icmp
+import netstack.ipv4
+import netstack.tcp
+import netstack.tcp.{Header, SYN}
+import netstack.tcpconn.{State}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func mac_a() -> MacAddr { MacAddr(octets: [0x02, 0, 0, 0, 0, 0x0A]) }
+func mac_b() -> MacAddr { MacAddr(octets: [0x02, 0, 0, 0, 0, 0x0B]) }
+func ip_a() -> Ipv4Addr { Ipv4Addr(a: 10, b: 0, c: 0, d: 1) }
+func ip_b() -> Ipv4Addr { Ipv4Addr(a: 10, b: 0, c: 0, d: 2) }
+
+func config(addr: Ipv4Addr) -> Config {
+    try! Config(addr: addr, netmask: Ipv4Addr(a: 255, b: 255, c: 255, d: 0),
+                gateway: Ipv4Addr.unspecified())
+}
+
+static FRAME_BYTES: Int = 1514
+
+struct Frame {
+    len: Int,
+    bytes: [UInt8; FRAME_BYTES],
+}
+
+extension Frame {
+    init(copying: &[UInt8]) -> Frame {
+        var f = Frame(len: copying.len(), bytes: [0; FRAME_BYTES])
+        put_bytes(&var f.bytes, 0, &copying)
+        f
+    }
+}
+
+/// One station's side of the wire: the frames it sent, not yet carried.
+struct Port {
+    frames: Vector<Frame>,
+}
+
+extension Port: NoCopy {}
+
+extension Port {
+    static func fresh() -> Port {
+        Port(frames: Vector<Frame>())
+    }
+}
+
+extension Port: Sink {
+    func transmit(&var self, frame: &[UInt8]) -> Result<Void, SinkError> {
+        try! self.frames.push(Frame(copying: &frame))
+        return
+    }
+
+    func deliver(&var self, delivery: Delivery,
+                 data: &[UInt8]) -> Result<Void, SinkError> {
+        return
+    }
+}
+
+/// The most turns a conversation may take before the wire calls it a loop.
+static MAX_TURNS: Int = 32
+
+/// Carries frames both ways at `now` until neither side sends.
+func pump(a: &var Stack, pa: &var Port, b: &var Stack, pb: &var Port,
+          now: UInt64) {
+    var turns = 0
+    while pa.frames.len() + pb.frames.len() != 0 {
+        turns = turns + 1
+        check(turns <= MAX_TURNS, "the conversation ends")
+        let to_b = pa.frames.len()
+        var i = 0
+        while i < to_b {
+            let f = pa.frames[i]
+            b.receive(&f.bytes[..f.len], now, &var pb)
+            i = i + 1
+        }
+        pa.frames.clear()
+        let to_a = pb.frames.len()
+        i = 0
+        while i < to_a {
+            let f = pb.frames[i]
+            a.receive(&f.bytes[..f.len], now, &var pa)
+            i = i + 1
+        }
+        pb.frames.clear()
+    }
+}
+
+/// A port key: F's key, then G's.
+func port_key() -> [UInt8; 32] {
+    var k: [UInt8; 32] = [0; 32]
+    var i = 0
+    while i < 32 {
+        k[i] = (i * 7 + 5) as UInt8
+        i = i + 1
+    }
+    k
+}
+
+func key() -> [UInt8; 16] {
+    var k: [UInt8; 16] = [0; 16]
+    var i = 0
+    while i < 16 {
+        k[i] = (i * 3 + 1) as UInt8
+        i = i + 1
+    }
+    k
+}
+
+func refused_open(r: Result<ConnId, OpenError>, reason: OpenError) -> Bool {
+    match r {
+        case Err(e) -> e == reason,
+        case Ok(_) -> false,
+    }
+}
+
+func opened(r: Result<ConnId, OpenError>) -> Bool {
+    match r {
+        case Err(_) -> false,
+        case Ok(_) -> true,
+    }
+}
+
+func refused_call<T>(r: Result<T, CallError>, reason: CallError) -> Bool {
+    match r {
+        case Err(e) -> e == reason,
+        case Ok(_) -> false,
+    }
+}
+
+/// Two stacks, keyed, that know each other's hardware addresses.
+struct World {
+    a: Stack,
+    b: Stack,
+    pa: Port,
+    pb: Port,
+}
+
+extension World: NoCopy {}
+
+extension World {
+    static func up() -> World {
+        var a = Stack(mac: mac_a())
+        var b = Stack(mac: mac_b())
+        var pa = Port.fresh()
+        var pb = Port.fresh()
+        let k = key()
+        a.tcp_secret(&k)
+        b.tcp_secret(&k)
+        let pk = port_key()
+        a.port_secret(&pk)
+        b.port_secret(&pk)
+        a.configure(config(ip_a()), &var pa)
+        b.configure(config(ip_b()), &var pb)
+        let echo: [UInt8; 1] = [0]
+        try! a.ping(ip_b(), 1, 1, &echo, 0, &var pa)
+        pump(&var a, &var pa, &var b, &var pb, 0)
+        World(a: move a, b: move b, pa: move pa, pb: move pb)
+    }
+
+    func pump(&var self, now: UInt64) {
+        pump(&var self.a, &var self.pa, &var self.b, &var self.pb, now)
+    }
+
+    /// A connection from A to B's `port`, made at `now` && carried as far
+    /// as the wire takes it.
+    func connect(&var self, port: UInt16, now: UInt64) -> ConnId {
+        let id = try! self.a.tcp_connect(SocketAddr(addr: ip_b(), port: port),
+                                         now, &var self.pa)
+        self.pump(now)
+        id
+    }
+
+    /// The port of A's connection `id`.
+    func port_of(&self, id: ConnId) -> UInt16 {
+        (try! self.a.tcp_status(id)).local.port
+    }
+
+    /// The port of the peer of B's connection `id`.
+    func peer_of(&self, id: ConnId) -> UInt16 {
+        (try! self.b.tcp_status(id)).remote.port
+    }
+}
+
+func any() -> Ipv4Addr { Ipv4Addr.unspecified() }
+
+/// A frame to `to` carrying `payload` from `src` to `dst`.
+func ip_frame(src: Ipv4Addr, dst: Ipv4Addr, to: MacAddr,
+              protocol: ipv4.Protocol, payload: &[UInt8]) -> Frame {
+    var f = Frame(len: 0, bytes: [0; FRAME_BYTES])
+    put_bytes(&var f.bytes, 14 + ipv4.HEADER_BYTES, &payload)
+    ipv4.write_header(&var f.bytes[14..], src, dst, protocol, 1, 64,
+                      payload.len())
+    let h = ether.Header(dst: to, src: MacAddr(octets: [0x02, 0, 0, 0, 0, 0x77]),
+                         ether_type: ether.EtherType.Ipv4 as UInt16)
+    h.write(&var f.bytes)
+    f.len = ether.padded(14 + ipv4.HEADER_BYTES + payload.len())
+    f
+}
+
+/// A destination unreachable of `code` quoting `quote`, from `src` to `dst`
+/// at the hardware address `to`.
+func unreachable(to: MacAddr, src: Ipv4Addr, dst: Ipv4Addr, code: UInt8,
+                 quote: &[UInt8]) -> Frame {
+    var m: [UInt8; 64] = [0; 64]
+    let n = icmp.write_unreachable(&var m, code, &quote)
+    ip_frame(src, dst, to, ipv4.Protocol.Icmp, &m[..n])
+}
+
+/// The IPv4 header and first eight bytes of the segment in the frame `f`:
+/// what a router quotes.
+func quote_of(f: &Frame) -> [UInt8; 28] {
+    var q: [UInt8; 28] = [0; 28]
+    var i = 0
+    while i < 28 {
+        q[i] = f.bytes[14 + i]
+        i = i + 1
+    }
+    q
+}
+
+func arp_gives_up() {
+    // A connection to an address on the network that never answers ARP ends
+    // after the time a frame waits for it, and not before.
+    var a = Stack(mac: mac_a())
+    var pa = Port.fresh()
+    let k = key()
+    a.tcp_secret(&k)
+    let pk = port_key()
+    a.port_secret(&pk)
+    a.configure(config(ip_a()), &var pa)
+    pa.frames.clear()
+    let nobody = SocketAddr(addr: Ipv4Addr(a: 10, b: 0, c: 0, d: 9), port: 80)
+    let id = try! a.tcp_connect(nobody, 0, &var pa)
+    check(a.tcp_state(id) == State.SynSent && a.pending_frames() == 1,
+          "the SYN waits for the address")
+    a.poll(1000, &var pa)
+    pa.frames.clear()
+    check(a.tcp_state(id) == State.SynSent, "the SYN sent again waits too")
+    a.poll(2999, &var pa)
+    check(a.tcp_state(id) == State.SynSent, "the wait is not over")
+    a.poll(3000, &var pa)
+    var buf: [UInt8; 1] = [0; 1]
+    check(a.tcp_state(id) == State.Closed &&
+          refused_call(a.tcp_read(id, &var buf, 3000, &var pa),
+                       CallError.HostUnreachable) &&
+          a.drops(Drop.ArpUnresolved) == 1,
+          "the station that did not answer is unreachable")
+
+    // A SYN,ACK to a source that does not answer ARP frees the half-made
+    // connection too.
+    var b = Stack(mac: mac_b())
+    var pb = Port.fresh()
+    b.tcp_secret(&k)
+    b.port_secret(&pk)
+    b.configure(config(ip_b()), &var pb)
+    let l = try! b.tcp_listen_on(any(), 7, 4)
+    let stranger = Ipv4Addr(a: 10, b: 0, c: 0, d: 9)
+    var syn: [UInt8; 24] = [0; 24]
+    let sh = Header(src_port: 4100, dst_port: 7, seq: 5, ack: 0, flags: SYN,
+                    window: 100, mss: 1460)
+    let sn = tcp.write_segment(&var syn, stranger, ip_b(), &sh, 0)
+    let sf = ip_frame(stranger, ip_b(), mac_b(), ipv4.Protocol.Tcp, &syn[..sn])
+    b.receive(&sf.bytes[..sf.len], 0, &var pb)
+    check(try! b.tcp_queued(l) == Queued(ready: 0, half_made: 1, backlog: 4),
+          "a SYN from an address that cannot be asked")
+    b.poll(2999, &var pb)
+    check((try! b.tcp_queued(l)).half_made == 1, "waits for it")
+    b.poll(3000, &var pb)
+    check((try! b.tcp_queued(l)).half_made == 0,
+          "and is given up with it, long before its retransmissions are")
+}
+
+func arp_spares_made() {
+    // A connection that is made is not ended when a frame of its own waits
+    // in vain: its timers decide.
+    var w = World.up()
+    let l = try! w.b.tcp_listen_on(any(), 7, 4)
+    let c = w.connect(7, 0)
+    let _ = try! w.b.tcp_accept(l)
+    let data: [UInt8; 4] = [1, 2, 3, 4]
+    let later: UInt64 = 61_000
+    let _ = try! w.a.tcp_write(c, &data, later, &var w.pa)
+    check(w.a.pending_frames() >= 1, "the data waits for B's address again")
+    w.pa.frames.clear()
+    w.a.poll(later + 3000, &var w.pa)
+    check(w.a.drops(Drop.ArpUnresolved) >= 1 &&
+          w.a.tcp_state(c) == State.Established,
+          "it is given up, and the connection stands")
+}
+
+/// A's connection to B's port 7, whose SYN has not gone further than A's
+/// port: its id, and the frame it sent.
+struct Opening {
+    id: ConnId,
+    syn: Frame,
+}
+
+func opening(w: &var World) -> Opening {
+    w.pa.frames.clear()
+    let id = try! w.a.tcp_connect(SocketAddr(addr: ip_b(), port: 7), 0, &var w.pa)
+    check(w.pa.frames.len() == 1, "the SYN goes at once")
+    Opening(id: id, syn: w.pa.frames[0])
+}
+
+func ended_with(w: &var World, id: ConnId, why: CallError) -> Bool {
+    var buf: [UInt8; 1] = [0; 1]
+    w.a.tcp_state(id) == State.Closed &&
+        refused_call(w.a.tcp_read(id, &var buf, 0, &var w.pa), why)
+}
+
+func icmp_ends_open() {
+    var w = World.up()
+    // A closed port refuses the connection.
+    var o = opening(&var w)
+    let q = quote_of(&o.syn)
+    let f = unreachable(mac_a(), ip_b(), ip_a(), 3, &q)
+    w.a.receive(&f.bytes[..f.len], 0, &var w.pa)
+    check(ended_with(&var w, o.id, CallError.Refused), "a port unreachable refuses")
+
+    // A host or a network that cannot be reached.
+    var codes: [UInt8; 4] = [0, 1, 7, 13]
+    var i = 0
+    while i < 4 {
+        o = opening(&var w)
+        let g = unreachable(mac_a(), ip_b(), ip_a(), codes[i], &quote_of(&o.syn))
+        w.a.receive(&g.bytes[..g.len], 0, &var w.pa)
+        check(ended_with(&var w, o.id, CallError.HostUnreachable),
+              "a host or network unreachable")
+        i = i + 1
+    }
+
+    // Codes that say nothing of the host: fragmentation needed, and others.
+    o = opening(&var w)
+    let frag = unreachable(mac_a(), ip_b(), ip_a(), 4, &quote_of(&o.syn))
+    w.a.receive(&frag.bytes[..frag.len], 0, &var w.pa)
+    check(w.a.tcp_state(o.id) == State.SynSent &&
+          w.a.drops(Drop.IcmpUnhandled) == 1, "fragmentation needed ends nothing")
+}
+
+/// Whether the quote `q`, edited by `edit` of `at`, ends nothing: A's
+/// connection is still being made and the message is one more drop of
+/// `reason`.
+func forged(at: Int, value: UInt8, reason: Drop, len: Int) -> Bool {
+    var w = World.up()
+    let o = opening(&var w)
+    var q = quote_of(&o.syn)
+    if at < 28 {
+        q[at] = value
+    }
+    let before = w.a.drops(reason)
+    let f = unreachable(mac_a(), ip_b(), ip_a(), 3, &q[..len])
+    w.a.receive(&f.bytes[..f.len], 0, &var w.pa)
+    w.a.tcp_state(o.id) == State.SynSent && w.a.drops(reason) == before + 1
+}
+
+func icmp_forgeries() {
+    check(forged(99, 0, Drop.IcmpNoMatch, 28) == false, "an unchanged quote ends it")
+    check(forged(24, 0xFF, Drop.IcmpNoMatch, 28),
+          "another sequence number: a message sent blind")
+    check(forged(22, 0x01, Drop.IcmpNoMatch, 28), "another destination port")
+    check(forged(21, 0x01, Drop.IcmpNoMatch, 28), "another source port")
+    check(forged(15, 0x09, Drop.IcmpNoMatch, 28), "another source address")
+    check(forged(19, 0x09, Drop.IcmpNoMatch, 28), "another destination address")
+    check(forged(0, 0x44, Drop.IcmpNoMatch, 28), "a header of four words")
+    check(forged(0, 0x4F, Drop.IcmpNoMatch, 28), "a header past the quote")
+    check(forged(0, 0x65, Drop.IcmpNoMatch, 28), "another version")
+    check(forged(7, 0x01, Drop.IcmpNoMatch, 28), "a fragment that is not the first")
+    check(forged(9, 17, Drop.IcmpUnhandled, 28), "a UDP datagram's quote")
+    check(forged(99, 0, Drop.IcmpTruncated, 27), "a quote cut short")
+    check(forged(99, 0, Drop.IcmpTruncated, 0), "and one of nothing")
+}
+
+func icmp_spares_made() {
+    // The SYN of a connection that is made, quoted by a message from anyone.
+    var w = World.up()
+    let l = try! w.b.tcp_listen_on(any(), 7, 4)
+    let o = opening(&var w)
+    w.pump(0)
+    check(w.a.tcp_state(o.id) == State.Established, "made")
+    let f = unreachable(mac_a(), ip_b(), ip_a(), 3, &quote_of(&o.syn))
+    w.a.receive(&f.bytes[..f.len], 0, &var w.pa)
+    let g = unreachable(mac_a(), ip_b(), ip_a(), 1, &quote_of(&o.syn))
+    w.a.receive(&g.bytes[..g.len], 0, &var w.pa)
+    check(w.a.tcp_state(o.id) == State.Established &&
+          w.a.drops(Drop.IcmpNoMatch) == 2, "it is not ended")
+    let data: [UInt8; 3] = [7, 8, 9]
+    check(try! w.a.tcp_write(o.id, &data, 0, &var w.pa) == 3, "and it carries data")
+    let _ = l
+}
+
+func icmp_ends_half_made() {
+    // B's SYN,ACK, quoted: the half-made connection is freed.
+    var w = World.up()
+    let l = try! w.b.tcp_listen_on(any(), 7, 4)
+    let o = opening(&var w)
+    w.b.receive(&o.syn.bytes[..o.syn.len], 0, &var w.pb)
+    check(w.pb.frames.len() == 1 && (try! w.b.tcp_queued(l)).half_made == 1,
+          "a SYN,ACK goes")
+    let synack = w.pb.frames[0]
+    w.pb.frames.clear()
+    let wrong = unreachable(mac_b(), ip_a(), ip_b(), 1, &quote_of(&o.syn))
+    w.b.receive(&wrong.bytes[..wrong.len], 0, &var w.pb)
+    check((try! w.b.tcp_queued(l)).half_made == 1, "the SYN is not the SYN,ACK")
+    let f = unreachable(mac_b(), ip_a(), ip_b(), 1, &quote_of(&synack))
+    w.b.receive(&f.bytes[..f.len], 0, &var w.pb)
+    check((try! w.b.tcp_queued(l)).half_made == 0, "the SYN,ACK's is")
+}
+
+func main() {
+    arp_gives_up()
+    arp_spares_made()
+    icmp_ends_open()
+    icmp_forgeries()
+    icmp_spares_made()
+    icmp_ends_half_made()
+}

@@ -10,9 +10,10 @@
 //!   - upward, `udp_send` sends a datagram from socket id N to an address and
 //!     port, and the stack calls `Sink.deliver` with each datagram for socket
 //!     id N and each echo reply;
-//!   - TCP's connections are ids from `tcp_listen`, `tcp_accept` and
-//!     `tcp_connect`, whose data is written and read with `tcp_write` and
-//!     `tcp_read` and which end with `tcp_close` or `tcp_abort` (`tcpconn`);
+//!   - TCP's connections are ids from `tcp_listen` or `tcp_listen_on`,
+//!     `tcp_accept` and `tcp_connect`, whose data is written and read with
+//!     `tcp_write` and `tcp_read` and which end with `tcp_close` or
+//!     `tcp_abort` (`tcpconn`);
 //!   - `poll` ages what waits on time: it retries ARP requests and drops the
 //!     frames whose next hop never answered, and runs TCP's timers.
 //!
@@ -72,6 +73,13 @@
 //! UDP datagrams to it, from 0.0.0.0: what a DHCP client needs to get an
 //! address (`dhcp`). Everything else is refused until it has one.
 //!
+//! A destination unreachable ends only a TCP connection of ours that is still
+//! being made, and only when what it quotes names that connection by its
+//! addresses, ports and the sequence number of its SYN (`receive_unreachable`);
+//! a station that never answers ARP ends the one whose SYN, or SYN,ACK, waited
+//! for it the same way (`hop_unreachable`). Both are `CallError.Refused` or
+//! `CallError.HostUnreachable`. Any other unreachable is a counted drop.
+//!
 //! An echo request to our address is answered with an echo reply, unless it
 //! came from 0.0.0.0. A UDP datagram to a closed port is answered with a port
 //! unreachable, at most one each `icmp.UNREACHABLE_INTERVAL_MS` that goes out,
@@ -116,11 +124,12 @@ public import netstack.counters.{COUNT_KINDS, Count, Counters, DROP_KINDS, Drop}
 public import netstack.ipv4.{Config, ConfigError}
 public import netstack.udp.{BindError}
 public import netstack.tcp.{TcpDrop}
-public import netstack.tcpconn.{CallError, ConnId, OpenError}
+public import netstack.tcpconn.{CallError, ConnId, OpenError, Queued}
 
 import netstack.arp
 import netstack.ether
 import netstack.icmp
+import netstack.quote.{Quote}
 import netstack.ipv4
 import netstack.udp
 import netstack.isn
@@ -128,7 +137,7 @@ import netstack.siphash
 import netstack.tcp
 import netstack.tcpconn
 import netstack.tcpout
-import netstack.bytes.{elapsed, put_bytes}
+import netstack.bytes.{be16, elapsed, put_bytes}
 
 /// The most data one UDP datagram carries: the MTU less the IPv4 and UDP
 /// headers. Larger is refused, since nothing is fragmented.
@@ -385,9 +394,12 @@ extension Stack {
     /// next hop not asked about for `arp.REQUEST_INTERVAL_MS`, and runs TCP's
     /// timers (`tcpconn.Table.poll`).
     public func poll<S: Sink>(&var self, now: UInt64, sink: &var S) {
+        var held: [UInt8; ether.MAX_FRAME_BYTES] = [0; ether.MAX_FRAME_BYTES]
         while let i = self.pending.first_expired(now) {
+            let n = self.pending.copy_out(i, &var held)
             self.pending.remove(i)
             self.tally.add_drop(Drop.ArpUnresolved)
+            self.hop_unreachable(&held[..n])
         }
         while let hop = self.pending.request_due(now) {
             self.pending.requested(hop, now)
@@ -638,8 +650,52 @@ extension Stack {
                 }
                 self.tally.add(Count.EchoRepliesReceived)
             },
-            case Unreachable -> self.tally.add_drop(Drop.IcmpUnhandled),
+            case Unreachable -> self.receive_unreachable(
+                header.code, &datagram[data_at..]),
         }
+    }
+
+    /// A destination unreachable of `code` quoting `quote`, the head of the
+    /// datagram it answers. Only a connection of ours that is still being made
+    /// and that the quote names, its addresses, its ports and the sequence
+    /// number of its own SYN, is ended by it, as `Refused` for a closed port
+    /// or protocol and as `HostUnreachable` for a host or network that cannot
+    /// be reached. No ICMP error is answered, and any other is a counted drop.
+    func receive_unreachable(&var self, code: UInt8, quote: &[UInt8]) {
+        let q = try Quote(bytes: &quote) catch {
+            self.tally.add_drop(error)
+            return
+        }
+        guard let why = unreachable_cause(code) else {
+            self.tally.add_drop(Drop.IcmpUnhandled)
+            return
+        }
+        let ours = self.address()
+        if ours.is_unspecified() || q.src != ours {
+            self.tally.add_drop(Drop.IcmpNoMatch)
+            return
+        }
+        let local = SocketAddr(addr: q.src, port: q.src_port)
+        let remote = SocketAddr(addr: q.dst, port: q.dst_port)
+        if not self.tcp.fail_open(local, remote, q.seq, why) {
+            self.tally.add_drop(Drop.IcmpNoMatch)
+        }
+    }
+
+    /// A frame the stack built that waited on its next hop and was given up:
+    /// if it was the SYN, or the SYN,ACK, of a connection still being made,
+    /// that connection cannot be made, since the station it asked for never
+    /// answered (`HostUnreachable`). Any other frame ends nothing.
+    func hop_unreachable(&var self, frame: &[UInt8]) {
+        if frame.len() <= ether.HEADER_BYTES ||
+           be16(&frame, 12) != (ether.EtherType.Ipv4 as UInt16) {
+            return
+        }
+        let q = try Quote(bytes: &frame[ether.HEADER_BYTES..]) catch { return }
+        let local = SocketAddr(addr: q.src, port: q.src_port)
+        let remote = SocketAddr(addr: q.dst, port: q.dst_port)
+        let _ = self.tcp.fail_open(local, remote, q.seq,
+                                   CallError.HostUnreachable)
     }
 
     func receive_udp<S: Sink>(&var self, datagram: &[UInt8], ip: ipv4.Header,
@@ -877,10 +933,48 @@ extension Stack {
         self.tcp.listen(port)
     }
 
-    /// A connection listener `id` took in, whose handshake is done
-    /// (`tcpconn.Table.accept`): `WouldBlock` while there is none.
+    /// A TCP listener on `addr` and `port`, which is this interface's
+    /// address, 127.0.0.1 or 0.0.0.0 for every address, and holds at most
+    /// `backlog` connections made and not handed out
+    /// (`tcpconn.Table.listen_on`). A port of 0 takes one of the dynamic
+    /// range, which `tcp_status` says. An address that is not one of those
+    /// is `BadAddress`, or `NotConfigured` while the interface has none to
+    /// compare it with. A listener on 127.0.0.1 is never reached from the
+    /// network, whose frames are for the interface's own address.
+    public func tcp_listen_on(&var self, addr: Ipv4Addr, port: UInt16,
+                              backlog: Int) -> Result<ConnId, OpenError> {
+        if not self.tcp_isn.is_keyed() {
+            return OpenError.NoSecret
+        }
+        if not (addr.is_unspecified() || addr.is_loopback()) {
+            guard let cfg = self.settings else {
+                return OpenError.NotConfigured
+            }
+            if addr != cfg.addr() {
+                return OpenError.BadAddress
+            }
+        }
+        self.tcp.listen_on(addr, port, backlog)
+    }
+
+    /// The connection listener `id` took in whose handshake ended first and
+    /// that was not handed out (`tcpconn.Table.accept`): `WouldBlock` while
+    /// there is none.
     public func tcp_accept(&var self, id: ConnId) -> Result<ConnId, CallError> {
         self.tcp.accept(id)
+    }
+
+    /// Hands `child`, which `tcp_accept` of `listener` gave out, back to the
+    /// head of its queue (`tcpconn.Table.unaccept`).
+    public func tcp_unaccept(&var self, listener: ConnId,
+                             child: ConnId) -> Result<Void, CallError> {
+        self.tcp.unaccept(listener, child)
+    }
+
+    /// What listener `id` holds that `tcp_accept` has not handed out
+    /// (`tcpconn.Table.queued`).
+    public func tcp_queued(&self, id: ConnId) -> Result<Queued, CallError> {
+        self.tcp.queued(id)
     }
 
     /// A TCP connection at `now` from an ephemeral port of this interface's
@@ -1016,4 +1110,19 @@ extension Stack {
         }
         self.tcp_out.empty_out()
     }
+}
+
+/// What a destination unreachable's `code` ends an open connection with: a
+/// protocol or port that is closed is a refusal, and an address no route
+/// reaches, its network or host unknown or its traffic barred, is a host that
+/// cannot be reached. Fragmentation needed and the rest end nothing.
+func unreachable_cause(code: UInt8) -> CallError? {
+    if code == 2 || code == icmp.CODE_PORT_UNREACHABLE {
+        return CallError.Refused
+    }
+    if code == 0 || code == 1 || code == 6 || code == 7 ||
+       (code >= 9 && code <= 13) {
+        return CallError.HostUnreachable
+    }
+    None
 }

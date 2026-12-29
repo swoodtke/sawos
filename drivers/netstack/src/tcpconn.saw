@@ -27,14 +27,32 @@
 //! exact sequence number for a reset and a challenge acknowledgment in reply
 //! to an in-window reset or SYN, are not made.
 //!
+//! A listener has an address, which is 0.0.0.0 for any of the host's, and a
+//! port; a SYN is for it when its destination has them both. Two listeners
+//! may not share a port when their addresses overlap. A listener asked for
+//! port 0 takes one of the dynamic range (`ephemeral_port`).
+//!
 //! A listener's connections are handed out by `accept` once their handshake
-//! is done, each once. A listener that closes, aborts or is turned into a
+//! is done, each once, in the order their handshakes ended, whichever slots
+//! they are in. The listener's backlog is the most connections it has made
+//! and not handed out, those whose handshake is not done among them: a SYN
+//! that finds that many is dropped without an answer (`TcpDrop.BacklogFull`)
+//! and the sender sends it again. A half-made connection is not kept for
+//! ever: its SYN,ACK is sent `SYN_ACK_RETRIES` times and the connection is
+//! freed after that, and so it is when its SYN,ACK waits on an address that
+//! never resolves or an ICMP error names it (`Table.fail_open`). A connection
+//! handed out and not used can be handed back, to the head of the queue
+//! (`Table.unaccept`). A listener that closes, aborts or is turned into a
 //! connection aborts those it has not handed out.
 //!
 //! A connection that ends keeps its slot's id answering why until the slot
 //! is taken again: `CallError.Reset` after a reset, `CallError.TimedOut`
 //! after its retransmissions, and `CallError.NoConnection` after an orderly
-//! close or `abort`.
+//! close or `abort`. An active open that an ICMP port unreachable refuses ends
+//! with `CallError.Refused`, and one that ARP finds no station for, or an ICMP
+//! host or network unreachable names, with `CallError.HostUnreachable`
+//! (`Table.fail_open`): only a connection still being made is ended so, since
+//! anyone can send an ICMP message.
 //!
 //! A new connection takes a CLOSED slot. With none, it takes the slot of the
 //! connection longest in TIME-WAIT, which ends there, as common stacks do:
@@ -200,6 +218,10 @@ import netstack.udp.{EPHEMERAL_FIRST, EPHEMERAL_SPAN}
 
 /// How many connections, listeners included, the table holds.
 public static CONNECTIONS: Int = 8
+
+/// Where a listener's queue starts: its places count up from here for the tail
+/// and down for the head, and 0 is no place.
+static QUEUE_START: UInt64 = 1 << 62
 
 /// How many counters the ephemeral ports' second hash picks among.
 public static PORT_BUCKETS: Int = 16
@@ -431,6 +453,13 @@ public enum CallError {
     /// A read into no bytes, which could not tell data waiting from the end
     /// of the stream.
     case NoRoom,
+    /// The connection was refused before it was made: an ICMP port
+    /// unreachable named it.
+    case Refused,
+    /// The connection could not be made, since no route to the host works:
+    /// its address did not answer ARP, or an ICMP host or network unreachable
+    /// named it.
+    case HostUnreachable,
 }
 
 @synthesize
@@ -448,6 +477,8 @@ extension CallError {
             case Reset -> "reset",
             case TimedOut -> "timed out",
             case NoRoom -> "no room to read into",
+            case Refused -> "refused",
+            case HostUnreachable -> "host unreachable",
         }
     }
 }
@@ -510,6 +541,19 @@ public struct Status {
     ahead: Int,
     ahead_runs: Int,
 }
+
+/// What a listener holds that `accept` has not handed out.
+public struct Queued {
+    /// Connections whose handshake is done: `accept` hands them out.
+    ready: Int,
+    /// Connections whose handshake is not.
+    half_made: Int,
+    /// The most of the two together a SYN may find.
+    backlog: Int,
+}
+
+@synthesize
+extension Queued: Equatable {}
 
 /// Whether `a` comes before `b` in sequence space, which wraps: within half
 /// of it, `a` is before `b` when `b - a` is positive.
@@ -750,6 +794,15 @@ struct Connection {
     /// gone.
     listener: Int,
     accepted: Bool,
+    /// The generation of the listener's slot when it spawned this one, so
+    /// that a slot taken by another listener since is not taken for it.
+    listener_gen: UInt32,
+    /// For a connection a listener spawned, where it stands in the listener's
+    /// queue once its handshake is done: the lesser goes first. 0 until it
+    /// is done.
+    ready: UInt64,
+    /// For a listener, the most connections it has made and not handed out.
+    backlog: Int,
 }
 
 extension Connection {
@@ -780,7 +833,8 @@ extension Connection {
                    ahead_len: [0; OOO_RANGES], ahead_runs: 0,
                    ahead_fin: false, ahead_fin_seq: 0, keepalive: false,
                    heard_at: 0, keepalives: 0, keepalive_at: 0,
-                   fin_wait_2_at: 0, listener: -1, accepted: false)
+                   fin_wait_2_at: 0, listener: -1, accepted: false,
+                   listener_gen: 0, ready: 0, backlog: 0)
     }
 
     /// A connection in `state` from `local` to `remote` whose SYN is at
@@ -2073,6 +2127,11 @@ public struct Table {
     private ports_keyed: Bool,
     /// Each bucket's count of ports tried.
     private buckets: [UInt64; PORT_BUCKETS],
+    /// The next place at the tail of a listener's queue, and the next at its
+    /// head, which only a connection handed back takes. They start in the
+    /// middle of the range so that neither runs out.
+    private queue_tail: UInt64,
+    private queue_head: UInt64,
 }
 
 extension Table {
@@ -2082,7 +2141,8 @@ extension Table {
         Table(slots: [Connection.free(); CONNECTIONS],
               generations: [0; CONNECTIONS], min_rto: min_rto_ms,
               port_f0: 0, port_f1: 0, port_g0: 0, port_g1: 0,
-              ports_keyed: false, buckets: [0; PORT_BUCKETS])
+              ports_keyed: false, buckets: [0; PORT_BUCKETS],
+              queue_tail: QUEUE_START + 1, queue_head: QUEUE_START)
     }
 
     /// Gives the table the keys its ephemeral ports are drawn under (RFC
@@ -2114,41 +2174,142 @@ extension Table {
         Table(min_rto_ms: MIN_RTO_MS)
     }
 
-    /// RFC 9293 §3.10.1's passive OPEN: a listener on `port`, which spawns a
-    /// connection in SYN-RECEIVED for each SYN to the port and goes on
-    /// listening. Answers its id.
+    /// RFC 9293 §3.10.1's passive OPEN: a listener on `port` of every address
+    /// the host has, which spawns a connection in SYN-RECEIVED for each SYN to
+    /// the port and goes on listening, with room for as many as the table
+    /// holds. Answers its id.
     public func listen(&var self,
                        port: UInt16) -> Result<ConnId, OpenError> {
         if port == 0 {
             return OpenError.BadAddress
         }
-        if self.listener(port) != None {
+        self.listen_on(Ipv4Addr.unspecified(), port, CONNECTIONS)
+    }
+
+    /// A listener on `addr` and `port`: it takes the SYNs sent to that
+    /// address, or to any if it is 0.0.0.0, and has at most `backlog`
+    /// connections made and not handed out, at least one. Port 0 takes one
+    /// of the dynamic range, which needs the ports' keys (`NoSecret`
+    /// without them); the id's `status` says which. A listener whose address
+    /// and port overlap another's is `InUse`: they overlap when the ports are
+    /// the same and either address is 0.0.0.0 or both are the same.
+    public func listen_on(&var self, addr: Ipv4Addr, port: UInt16,
+                          backlog: Int) -> Result<ConnId, OpenError> {
+        if addr.is_broadcast() || addr.is_multicast() {
+            return OpenError.BadAddress
+        }
+        if port != 0 && self.listener_overlapping(addr, port) != None {
             return OpenError.InUse
         }
+        if port == 0 && not self.ports_keyed {
+            return OpenError.NoSecret
+        }
         guard let i = self.free_slot() else { return OpenError.Full }
+        let chosen = if port == 0 {
+            self.ephemeral_port(addr, SocketAddr(addr: Ipv4Addr.unspecified(),
+                                                 port: 0))
+        } else {
+            port
+        }
         var c = Connection.free()
         c.state = State.Listen
-        c.local.port = port
+        c.local = SocketAddr(addr: addr, port: chosen)
+        c.backlog = if backlog < 1 { 1 } else { backlog }
         return self.occupy(i, c)
     }
 
     /// A connection listener `id` spawned whose handshake is done and that
-    /// was not handed out before; `WouldBlock` while there is none.
+    /// was not handed out before: the one whose handshake ended first, or,
+    /// if one was handed back, that one. `WouldBlock` while there is none.
     public func accept(&var self, id: ConnId) -> Result<ConnId, CallError> {
         let l = try self.used(id)
         if self.slots[l].state != State.Listen {
             return CallError.NotListening
         }
+        var first: Int? = None
         var i = 0
         while i < CONNECTIONS {
             if self.spawned_by(i, l) && not self.slots[i].accepted &&
                self.slots[i].state != State.SynReceived {
-                self.slots[i].accepted = true
-                return ConnId(slot: i as UInt8, generation: self.generations[i])
+                let earlier = if let f = first {
+                    self.slots[i].ready < self.slots[f].ready
+                } else {
+                    true
+                }
+                if earlier { first = i }
             }
             i = i + 1
         }
-        return CallError.WouldBlock
+        guard let c = first else { return CallError.WouldBlock }
+        self.slots[c].accepted = true
+        return ConnId(slot: c as UInt8, generation: self.generations[c])
+    }
+
+    /// Hands back `child`, which `accept` of `listener` gave out, to the head
+    /// of the listener's queue, as if it had not been: for a server whose
+    /// answer to the accepting client was not delivered. `NoConnection` when
+    /// `child` is not one `listener` handed out, or has ended; the error it
+    /// ended with is `child`'s own answer. The queue may then hold one more
+    /// than the backlog, while a SYN that came after the `accept` took the
+    /// place it had.
+    public func unaccept(&var self, listener: ConnId,
+                         child: ConnId) -> Result<Void, CallError> {
+        let l = try self.used(listener)
+        if self.slots[l].state != State.Listen {
+            return CallError.NotListening
+        }
+        let c = try self.used(child)
+        if not (self.slots[c].passive && self.slots[c].accepted &&
+                self.slots[c].listener == l &&
+                self.slots[c].listener_gen == self.generations[l]) {
+            return CallError.NoConnection
+        }
+        self.slots[c].accepted = false
+        self.slots[c].ready = self.queue_head
+        self.queue_head = self.queue_head - 1
+        return
+    }
+
+    /// How many connections listener `id` has made and not handed out: those
+    /// whose handshake is done, which `accept` hands out, and those still
+    /// being made.
+    public func queued(&self, id: ConnId) -> Result<Queued, CallError> {
+        let l = try self.used(id)
+        if self.slots[l].state != State.Listen {
+            return CallError.NotListening
+        }
+        var q = Queued(ready: 0, half_made: 0, backlog: self.slots[l].backlog)
+        var i = 0
+        while i < CONNECTIONS {
+            if self.spawned_by(i, l) && not self.slots[i].accepted {
+                if self.slots[i].state == State.SynReceived {
+                    q.half_made = q.half_made + 1
+                } else {
+                    q.ready = q.ready + 1
+                }
+            }
+            i = i + 1
+        }
+        return q
+    }
+
+    /// Ends the connection between `local` and `remote` that is still being
+    /// made, for `why`: only when its slot is in SYN-SENT or SYN-RECEIVED and
+    /// `seq` is the sequence number of its own SYN or SYN,ACK, which a
+    /// message that quotes the segment has and one forged blind does not.
+    /// Answers whether it ended one. Anything else is left alone.
+    public func fail_open(&var self, local: SocketAddr, remote: SocketAddr,
+                          seq: UInt32, why: CallError) -> Bool {
+        guard let i = self.find_slot(local, remote) else { return false }
+        if self.slots[i].state != State.SynSent &&
+           self.slots[i].state != State.SynReceived {
+            return false
+        }
+        if self.slots[i].iss != seq {
+            return false
+        }
+        self.slots[i].end(why)
+        return true
     }
 
     /// RFC 9293 §3.10.1's active OPEN from `local` to `remote` at `now`:
@@ -2260,10 +2421,13 @@ extension Table {
         let local = SocketAddr(addr: dst, port: header.dst_port)
         let remote = SocketAddr(addr: src, port: header.src_port)
         if let i = self.find_slot(local, remote) {
-            return self.slots[i].arrive(&header, &segment[parsed.data_at()..],
-                                        now, &var sink)
+            let taken = self.slots[i].arrive(&header,
+                                             &segment[parsed.data_at()..],
+                                             now, &var sink)
+            self.queue_if_ready(i)
+            return taken
         }
-        if let l = self.listener(header.dst_port) {
+        if let l = self.listener_for(dst, header.dst_port) {
             return self.arrive_listen(l, local, remote, &header, data, now,
                                       &var isn, &var sink)
         }
@@ -2392,12 +2556,16 @@ extension Table {
         if not header.has(SYN) {
             return TcpDrop.NoSyn
         }
+        if self.unaccepted(l) >= self.slots[l].backlog {
+            return TcpDrop.BacklogFull
+        }
         guard let i = self.free_slot() else { return TcpDrop.TableFull }
         let iss = isn.isn(local, remote)
         var c = Connection.begin(State.SynReceived, local, remote, iss,
                                  self.min_rto)
         c.passive = true
         c.listener = l
+        c.listener_gen = self.generations[l]
         c.take_syn(&header)
         let _ = self.occupy(i, c)
         let _ = self.slots[i].output(now, &var sink, Push.Normal)
@@ -2456,7 +2624,7 @@ extension Table {
     }
 
     /// The slot of the connection between `local` and `remote`. A listener
-    /// is none: its addresses are 0.0.0.0, which no connection's are.
+    /// is none: its remote end is 0.0.0.0, which no connection's is.
     func find_slot(&self, local: SocketAddr, remote: SocketAddr) -> Int? {
         var i = 0
         while i < CONNECTIONS {
@@ -2469,17 +2637,62 @@ extension Table {
         None
     }
 
-    /// The slot of the listener on `port`.
-    func listener(&self, port: UInt16) -> Int? {
+    /// The slot of the listener a SYN to `dst` and `port` is for: one on
+    /// the port that has `dst` for its address, or any address.
+    func listener_for(&self, dst: Ipv4Addr, port: UInt16) -> Int? {
         var i = 0
         while i < CONNECTIONS {
             if self.slots[i].state == State.Listen &&
-               self.slots[i].local.port == port {
+               self.slots[i].local.port == port &&
+               (self.slots[i].local.addr.is_unspecified() ||
+                self.slots[i].local.addr == dst) {
                 return i
             }
             i = i + 1
         }
         None
+    }
+
+    /// The slot of a listener on `port` whose address overlaps `addr`: the
+    /// same, or either is 0.0.0.0.
+    func listener_overlapping(&self, addr: Ipv4Addr, port: UInt16) -> Int? {
+        var i = 0
+        while i < CONNECTIONS {
+            if self.slots[i].state == State.Listen &&
+               self.slots[i].local.port == port &&
+               (self.slots[i].local.addr.is_unspecified() ||
+                addr.is_unspecified() || self.slots[i].local.addr == addr) {
+                return i
+            }
+            i = i + 1
+        }
+        None
+    }
+
+    /// How many connections the listener in slot `l` has made and not handed
+    /// out, the half-made among them.
+    func unaccepted(&self, l: Int) -> Int {
+        var n = 0
+        var i = 0
+        while i < CONNECTIONS {
+            if self.spawned_by(i, l) && not self.slots[i].accepted {
+                n = n + 1
+            }
+            i = i + 1
+        }
+        n
+    }
+
+    /// Puts the connection in slot `i`, if a listener spawned it and its
+    /// handshake has just ended, at the tail of the listener's queue.
+    func queue_if_ready(&var self, i: Int) {
+        if self.slots[i].passive && not self.slots[i].accepted &&
+           self.slots[i].ready == 0 &&
+           self.slots[i].state != State.Closed &&
+           self.slots[i].state != State.SynReceived {
+            self.slots[i].ready = self.queue_tail
+            self.queue_tail = self.queue_tail + 1
+        }
     }
 
     /// A CLOSED slot with no reset owed, or else the slot of the connection

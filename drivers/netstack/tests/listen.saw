@@ -1,0 +1,435 @@
+// How a connection begins, through two stacks wired back to back: a
+// listener's address, its backlog (the half-made counted), the port it
+// chooses, && the order `accept` hands connections out in, with a
+// connection handed back to the head of the queue.
+//
+// A is 02:00:00:00:00:0a at 10.0.0.1, B is 02:00:00:00:00:0b at 10.0.0.2, on
+// 10.0.0.0/24. Time is whatever the test says it is.
+
+import netstack.{CallError, Config, ConnId, Delivery, Ipv4Addr, MacAddr,
+                 OpenError, Queued, Sink, SinkError, SocketAddr, Stack, TcpDrop}
+import netstack.bytes.{put_bytes}
+import netstack.tcpconn.{State}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func mac_a() -> MacAddr { MacAddr(octets: [0x02, 0, 0, 0, 0, 0x0A]) }
+func mac_b() -> MacAddr { MacAddr(octets: [0x02, 0, 0, 0, 0, 0x0B]) }
+func ip_a() -> Ipv4Addr { Ipv4Addr(a: 10, b: 0, c: 0, d: 1) }
+func ip_b() -> Ipv4Addr { Ipv4Addr(a: 10, b: 0, c: 0, d: 2) }
+
+func config(addr: Ipv4Addr) -> Config {
+    try! Config(addr: addr, netmask: Ipv4Addr(a: 255, b: 255, c: 255, d: 0),
+                gateway: Ipv4Addr.unspecified())
+}
+
+static FRAME_BYTES: Int = 1514
+
+struct Frame {
+    len: Int,
+    bytes: [UInt8; FRAME_BYTES],
+}
+
+extension Frame {
+    init(copying: &[UInt8]) -> Frame {
+        var f = Frame(len: copying.len(), bytes: [0; FRAME_BYTES])
+        put_bytes(&var f.bytes, 0, &copying)
+        f
+    }
+}
+
+/// One station's side of the wire: the frames it sent, not yet carried.
+struct Port {
+    frames: Vector<Frame>,
+}
+
+extension Port: NoCopy {}
+
+extension Port {
+    static func fresh() -> Port {
+        Port(frames: Vector<Frame>())
+    }
+}
+
+extension Port: Sink {
+    func transmit(&var self, frame: &[UInt8]) -> Result<Void, SinkError> {
+        try! self.frames.push(Frame(copying: &frame))
+        return
+    }
+
+    func deliver(&var self, delivery: Delivery,
+                 data: &[UInt8]) -> Result<Void, SinkError> {
+        return
+    }
+}
+
+/// The most turns a conversation may take before the wire calls it a loop.
+static MAX_TURNS: Int = 32
+
+/// Carries frames both ways at `now` until neither side sends.
+func pump(a: &var Stack, pa: &var Port, b: &var Stack, pb: &var Port,
+          now: UInt64) {
+    var turns = 0
+    while pa.frames.len() + pb.frames.len() != 0 {
+        turns = turns + 1
+        check(turns <= MAX_TURNS, "the conversation ends")
+        let to_b = pa.frames.len()
+        var i = 0
+        while i < to_b {
+            let f = pa.frames[i]
+            b.receive(&f.bytes[..f.len], now, &var pb)
+            i = i + 1
+        }
+        pa.frames.clear()
+        let to_a = pb.frames.len()
+        i = 0
+        while i < to_a {
+            let f = pb.frames[i]
+            a.receive(&f.bytes[..f.len], now, &var pa)
+            i = i + 1
+        }
+        pb.frames.clear()
+    }
+}
+
+/// A port key: F's key, then G's.
+func port_key() -> [UInt8; 32] {
+    var k: [UInt8; 32] = [0; 32]
+    var i = 0
+    while i < 32 {
+        k[i] = (i * 7 + 5) as UInt8
+        i = i + 1
+    }
+    k
+}
+
+func key() -> [UInt8; 16] {
+    var k: [UInt8; 16] = [0; 16]
+    var i = 0
+    while i < 16 {
+        k[i] = (i * 3 + 1) as UInt8
+        i = i + 1
+    }
+    k
+}
+
+func refused_open(r: Result<ConnId, OpenError>, reason: OpenError) -> Bool {
+    match r {
+        case Err(e) -> e == reason,
+        case Ok(_) -> false,
+    }
+}
+
+func opened(r: Result<ConnId, OpenError>) -> Bool {
+    match r {
+        case Err(_) -> false,
+        case Ok(_) -> true,
+    }
+}
+
+func refused_call<T>(r: Result<T, CallError>, reason: CallError) -> Bool {
+    match r {
+        case Err(e) -> e == reason,
+        case Ok(_) -> false,
+    }
+}
+
+/// Two stacks, keyed, that know each other's hardware addresses.
+struct World {
+    a: Stack,
+    b: Stack,
+    pa: Port,
+    pb: Port,
+}
+
+extension World: NoCopy {}
+
+extension World {
+    static func up() -> World {
+        var a = Stack(mac: mac_a())
+        var b = Stack(mac: mac_b())
+        var pa = Port.fresh()
+        var pb = Port.fresh()
+        let k = key()
+        a.tcp_secret(&k)
+        b.tcp_secret(&k)
+        let pk = port_key()
+        a.port_secret(&pk)
+        b.port_secret(&pk)
+        a.configure(config(ip_a()), &var pa)
+        b.configure(config(ip_b()), &var pb)
+        let echo: [UInt8; 1] = [0]
+        try! a.ping(ip_b(), 1, 1, &echo, 0, &var pa)
+        pump(&var a, &var pa, &var b, &var pb, 0)
+        World(a: move a, b: move b, pa: move pa, pb: move pb)
+    }
+
+    func pump(&var self, now: UInt64) {
+        pump(&var self.a, &var self.pa, &var self.b, &var self.pb, now)
+    }
+
+    /// A connection from A to B's `port`, made at `now` && carried as far
+    /// as the wire takes it.
+    func connect(&var self, port: UInt16, now: UInt64) -> ConnId {
+        let id = try! self.a.tcp_connect(SocketAddr(addr: ip_b(), port: port),
+                                         now, &var self.pa)
+        self.pump(now)
+        id
+    }
+
+    /// The port of A's connection `id`.
+    func port_of(&self, id: ConnId) -> UInt16 {
+        (try! self.a.tcp_status(id)).local.port
+    }
+
+    /// The port of the peer of B's connection `id`.
+    func peer_of(&self, id: ConnId) -> UInt16 {
+        (try! self.b.tcp_status(id)).remote.port
+    }
+}
+
+func any() -> Ipv4Addr { Ipv4Addr.unspecified() }
+
+func addresses() {
+    var w = World.up()
+    let b7 = try! w.b.tcp_listen_on(Ipv4Addr.loopback(), 7, 4)
+    let c = w.connect(7, 0)
+    var buf: [UInt8; 1] = [0; 1]
+    check(w.a.tcp_state(c) == State.Closed &&
+          refused_call(w.a.tcp_read(c, &var buf, 0, &var w.pa),
+                       CallError.Reset),
+          "a SYN from the network is refused by a listener on 127.0.0.1")
+    check(w.b.tcp_drops(TcpDrop.NoConnection) == 1 &&
+          try! w.b.tcp_queued(b7) == Queued(ready: 0, half_made: 0, backlog: 4) &&
+          w.b.tcp_state(b7) == State.Listen,
+          "which makes nothing && goes on listening")
+
+    // A listener on the interface's address, && one on every address.
+    let own = try! w.b.tcp_listen_on(ip_b(), 8, 4)
+    let c8 = w.connect(8, 0)
+    check(w.a.tcp_state(c8) == State.Established &&
+          (try! w.b.tcp_queued(own)).ready == 1, "the interface's address is reached")
+    let all = try! w.b.tcp_listen_on(any(), 9, 4)
+    let c9 = w.connect(9, 0)
+    check(w.a.tcp_state(c9) == State.Established &&
+          (try! w.b.tcp_queued(all)).ready == 1, "so is every address")
+    check((try! w.b.tcp_status(all)).local ==
+          SocketAddr(addr: any(), port: 9), "a listener says its address")
+    check((try! w.b.tcp_status(b7)).local ==
+          SocketAddr(addr: Ipv4Addr.loopback(), port: 7), "and its port")
+
+    // An address that is not the host's, || no address a listener has.
+    check(refused_open(w.b.tcp_listen_on(ip_a(), 10, 4), OpenError.BadAddress),
+          "another host's address")
+    check(refused_open(w.b.tcp_listen_on(Ipv4Addr.broadcast(), 10, 4),
+                       OpenError.BadAddress), "a broadcast")
+    check(refused_open(w.b.tcp_listen_on(Ipv4Addr(a: 224, b: 0, c: 0, d: 1), 10, 4),
+                       OpenError.BadAddress), "a multicast group")
+    var bare = Stack(mac: mac_b())
+    let k = key()
+    bare.tcp_secret(&k)
+    check(refused_open(bare.tcp_listen_on(ip_b(), 10, 4), OpenError.NotConfigured),
+          "the interface's address before it has one")
+    check(opened(bare.tcp_listen_on(Ipv4Addr.loopback(), 10, 4)) &&
+          opened(bare.tcp_listen_on(any(), 11, 4)),
+          "127.0.0.1 && every address without one")
+
+    // Two listeners may not share a port when their addresses overlap.
+    let first = try! w.b.tcp_listen_on(any(), 20, 4)
+    check(refused_open(w.b.tcp_listen_on(ip_b(), 20, 4), OpenError.InUse) &&
+          refused_open(w.b.tcp_listen_on(Ipv4Addr.loopback(), 20, 4),
+                       OpenError.InUse) &&
+          refused_open(w.b.tcp_listen_on(any(), 20, 4), OpenError.InUse),
+          "every address overlaps all")
+    try! w.b.tcp_close(first, 0, &var w.pb)
+    let near = try! w.b.tcp_listen_on(Ipv4Addr.loopback(), 20, 4)
+    let far = try! w.b.tcp_listen_on(ip_b(), 20, 4)
+    check(refused_open(w.b.tcp_listen_on(Ipv4Addr.loopback(), 20, 4),
+                       OpenError.InUse) &&
+          refused_open(w.b.tcp_listen_on(any(), 20, 4), OpenError.InUse),
+          "one address overlaps itself && every address")
+    let c20 = w.connect(20, 0)
+    check(w.a.tcp_state(c20) == State.Established &&
+          (try! w.b.tcp_queued(far)).ready == 1 &&
+          (try! w.b.tcp_queued(near)).ready == 0,
+          "and the SYN goes to the listener that has its address")
+}
+
+func backlog() {
+    // The backlog of 2 is full of connections made && not accepted: a third
+    // client's SYN is dropped without a word, && goes through when it is
+    // sent again once a place is free.
+    var w = World.up()
+    let l = try! w.b.tcp_listen_on(any(), 7, 2)
+    let c1 = w.connect(7, 0)
+    let c2 = w.connect(7, 0)
+    let c3 = w.connect(7, 0)
+    check(w.a.tcp_state(c1) == State.Established &&
+          w.a.tcp_state(c2) == State.Established, "two are made")
+    check(w.a.tcp_state(c3) == State.SynSent &&
+          w.b.tcp_drops(TcpDrop.BacklogFull) == 1,
+          "the third's SYN is dropped, && counted")
+    check(try! w.b.tcp_queued(l) == Queued(ready: 2, half_made: 0, backlog: 2),
+          "and takes no place")
+    let first = try! w.b.tcp_accept(l)
+    check(w.peer_of(first) == w.port_of(c1), "the first client is accepted first")
+    check(try! w.b.tcp_queued(l) == Queued(ready: 1, half_made: 0, backlog: 2),
+          "which frees its place")
+    w.a.poll(1000, &var w.pa)
+    w.pump(1000)
+    check(w.a.tcp_state(c3) == State.Established &&
+          try! w.b.tcp_queued(l) == Queued(ready: 2, half_made: 0, backlog: 2),
+          "the third client's SYN, sent again, is taken")
+
+    // A backlog under one is one.
+    let none = try! w.b.tcp_listen_on(any(), 8, 0)
+    let below = try! w.b.tcp_listen_on(any(), 9, -3)
+    check((try! w.b.tcp_queued(none)).backlog == 1 &&
+          (try! w.b.tcp_queued(below)).backlog == 1, "a backlog is at least one")
+    let one = w.connect(8, 1000)
+    let two = w.connect(8, 1000)
+    check(w.a.tcp_state(one) == State.Established &&
+          w.a.tcp_state(two) == State.SynSent, "so one is made, && no more")
+}
+
+/// A SYN carried to B, B's SYN,ACK to A, && A's answer to it lost: a
+/// connection half made on B's side. Answers A's id.
+func half_made(w: &var World, port: UInt16, now: UInt64) -> ConnId {
+    let id = try! w.a.tcp_connect(SocketAddr(addr: ip_b(), port: port), now,
+                                  &var w.pa)
+    var i = 0
+    while i < w.pa.frames.len() {
+        let f = w.pa.frames[i]
+        w.b.receive(&f.bytes[..f.len], now, &var w.pb)
+        i = i + 1
+    }
+    w.pa.frames.clear()
+    i = 0
+    while i < w.pb.frames.len() {
+        let f = w.pb.frames[i]
+        w.a.receive(&f.bytes[..f.len], now, &var w.pa)
+        i = i + 1
+    }
+    w.pb.frames.clear()
+    w.pa.frames.clear()
+    id
+}
+
+func half_made_counts() {
+    var w = World.up()
+    let l = try! w.b.tcp_listen_on(any(), 7, 1)
+    let c1 = half_made(&var w, 7, 0)
+    check(w.a.tcp_state(c1) == State.Established &&
+          try! w.b.tcp_queued(l) == Queued(ready: 0, half_made: 1, backlog: 1),
+          "a connection whose handshake is not done is half made")
+    let c2 = w.connect(7, 0)
+    check(w.a.tcp_state(c2) == State.SynSent &&
+          w.b.tcp_drops(TcpDrop.BacklogFull) == 1 &&
+          try! w.b.tcp_queued(l) == Queued(ready: 0, half_made: 1, backlog: 1),
+          "and it fills a backlog of one: the next SYN is dropped")
+    check(refused_call(w.b.tcp_accept(l), CallError.WouldBlock),
+          "nothing can be accepted from it")
+
+    // It is not kept for ever: B sends the SYN,ACK again, as its timer says,
+    // && gives the connection up after its last. The peer hears none of it.
+    var t: UInt64 = 0
+    var freed: UInt64 = 0
+    while t < 40_000 && freed == 0 {
+        t = t + 1000
+        w.b.poll(t, &var w.pb)
+        w.pb.frames.clear()
+        if (try! w.b.tcp_queued(l)).half_made == 0 {
+            freed = t
+        }
+    }
+    check(freed != 0 && freed <= 32_000, "a half-made connection is freed")
+    check(freed > 20_000, "after its retransmissions, not before")
+    // The SYN that was refused, sent again, finds the place.
+    w.a.poll(freed, &var w.pa)
+    w.pump(freed)
+    check(w.a.tcp_state(c2) == State.Established &&
+          (try! w.b.tcp_queued(l)).ready == 1, "and a place is free for the next")
+}
+
+func order() {
+    // X is accepted && its slot freed; Z's SYN takes the lowest slot, which
+    // is X's, though Y's handshake ended before Z's.
+    var w = World.up()
+    let l = try! w.b.tcp_listen_on(any(), 7, 4)
+    let x = w.connect(7, 0)
+    let y = w.connect(7, 0)
+    let bx = try! w.b.tcp_accept(l)
+    check(w.peer_of(bx) == w.port_of(x), "the first client is accepted first")
+    try! w.b.tcp_abort(bx, 0, &var w.pb)
+    w.pump(0)
+    let z = w.connect(7, 0)
+    check(w.a.tcp_state(z) == State.Established, "a third client")
+    let by = try! w.b.tcp_accept(l)
+    check(w.peer_of(by) == w.port_of(y), "the earlier of the two left is first")
+    let bz = try! w.b.tcp_accept(l)
+    check(w.peer_of(bz) == w.port_of(z), "the later is next")
+    check(refused_call(w.b.tcp_accept(l), CallError.WouldBlock), "and that is all")
+}
+
+func handed_back() {
+    var w = World.up()
+    let l = try! w.b.tcp_listen_on(any(), 7, 4)
+    let x = w.connect(7, 0)
+    let y = w.connect(7, 0)
+    let first = try! w.b.tcp_accept(l)
+    check(w.peer_of(first) == w.port_of(x), "x is accepted")
+    try! w.b.tcp_unaccept(l, first)
+    check(try! w.b.tcp_queued(l) == Queued(ready: 2, half_made: 0, backlog: 4),
+          "handed back, it is in the queue again")
+    let again = try! w.b.tcp_accept(l)
+    check(again == first, "and it is the head")
+    let next = try! w.b.tcp_accept(l)
+    check(w.peer_of(next) == w.port_of(y), "before the one behind it")
+
+    // What cannot be handed back.
+    try! w.b.tcp_unaccept(l, next)
+    check(refused_call(w.b.tcp_unaccept(l, next), CallError.NoConnection),
+          "not twice")
+    let other = try! w.b.tcp_listen_on(any(), 8, 4)
+    let _ = w.connect(8, 0)
+    let elsewhere = try! w.b.tcp_accept(other)
+    check(refused_call(w.b.tcp_unaccept(l, elsewhere), CallError.NoConnection),
+          "nor to another listener")
+    check(refused_call(w.b.tcp_unaccept(first, first), CallError.NotListening),
+          "a connection is no listener")
+    try! w.b.tcp_abort(l, 0, &var w.pb)
+    check(refused_call(w.b.tcp_unaccept(l, again), CallError.NoConnection),
+          "nor to a listener that has ended")
+}
+
+func chosen_port() {
+    var w = World.up()
+    let l1 = try! w.b.tcp_listen_on(any(), 0, 2)
+    let l2 = try! w.b.tcp_listen_on(Ipv4Addr.loopback(), 0, 2)
+    let p1 = (try! w.b.tcp_status(l1)).local.port
+    let p2 = (try! w.b.tcp_status(l2)).local.port
+    check(p1 >= 49_152 && p2 >= 49_152 && p1 != p2,
+          "port 0 takes a port of the dynamic range, each its own")
+    let c = w.connect(p1, 0)
+    check(w.a.tcp_state(c) == State.Established, "and it is the listener's")
+    var bare = Stack(mac: mac_b())
+    let k = key()
+    bare.tcp_secret(&k)
+    check(refused_open(bare.tcp_listen_on(any(), 0, 2), OpenError.NoSecret),
+          "without the ports' keys there is none to take")
+    check(opened(bare.tcp_listen_on(any(), 5, 2)), "a named port needs none")
+}
+
+func main() {
+    addresses()
+    backlog()
+    half_made_counts()
+    order()
+    handed_back()
+    chosen_port()
+}
