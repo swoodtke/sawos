@@ -452,9 +452,16 @@ takes its entries off and leaves the questions with their servers.
 
 **What it does not have.** A lock on an open file is `Unsupported`, and there are
 no symbolic links. Sockets are not served: a program that names one does not
-link. `tools/stdseams.py` holds the list of seams that nothing here answers
-(`rt/stdport/src/unsupported.saw`) to what the toolchain's std asks for, so a
-release that asks for one more is found by its name.
+link. The directory seams (a directory held open and what is done inside it), a
+file's change descriptor, the process seams of a process's identity, its group and
+its signals, the terminal's, the system's name and the accounts' are `Unsupported`,
+each in the form the ABI gives it (a negative tag, no text with a positive tag, or a
+kind of `-1`), as is a `proc_start` record with the flag that starts a child with
+signals ignored (`Invalid`, as for a runtime without the flag). The environment's
+whole list is served from the process's own table.
+`tools/stdseams.py` holds the list of seams that nothing here answers
+(`rt/stdport/src/unsupported.saw`) to what every module of the toolchain's std but
+the sockets' asks for, so a release that asks for one more is found by its name.
 
 **Its threads** (`Thread.spawn`, `join` and `detach`, a `Mutex` and a `Channel`
 between them) are kernel threads of the process, each on a stack of 512 KiB from

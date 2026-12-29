@@ -369,6 +369,14 @@ def image_text(base_text, shard, paths, list_path):
         + head + "\n".join(lines)
 
 
+# Blade's lock for a package with no dependency (`manifest_hash` is the empty
+# hash).
+LOCK = b'[lock]\nmanifest_hash = "5381"\n'
+
+# The files a built package has, which a made one has before it is built.
+PACKAGE_FILES = ("Saw.toml", "Saw.lock", os.path.join("src", "main.saw"))
+
+
 def materialize(toolchain, tree, shard, paths):
     """Makes the packages of the programs `paths` of the toolchain's tree
     under the tree's `.build/sawlang/SHARD/pkgs`: `Saw.toml` and the program's
@@ -391,6 +399,10 @@ def materialize(toolchain, tree, shard, paths):
         # built, and a file written again is a file the key reads again.
         _put(os.path.join(pkg, "Saw.toml"),
              f'[package]\nname = "{n}"\nversion = "0.1.0"\n'.encode())
+        # What Blade writes beside a package with no dependency at its first
+        # build. The build's key digests the whole package, so one written
+        # only by the build would give the next run another key.
+        _put(os.path.join(pkg, "Saw.lock"), LOCK)
         with open(source, "rb") as f:
             _put(os.path.join(pkg, "src", "main.saw"), f.read())
         if modules:
@@ -624,6 +636,28 @@ def _fixtures():
     ]
 
 
+def _materialize_without_lock(toolchain, tree, shard, paths):
+    """A `materialize` that leaves the lock for the build to write."""
+    materialize(toolchain, tree, shard, paths)
+    for p in paths:
+        os.remove(os.path.join(tree, WORK, shard, "pkgs", test_name(p),
+                               "Saw.lock"))
+
+
+def check_package(tree, maker=None):
+    """A package as `maker` (`materialize`) makes it has every file that a
+    built one has, so that building it changes nothing the build's key reads."""
+    path = "tests/corpus/fails.saw"
+    maker = maker or materialize
+    maker(tree, tree, "package-check", [path])
+    pkg = os.path.join(tree, WORK, "package-check", "pkgs", test_name(path))
+    missing = [f for f in PACKAGE_FILES
+               if not os.path.isfile(os.path.join(pkg, f))]
+    if missing:
+        raise SawtestsError(f"a program's package is made without "
+                            f"{', '.join(missing)}, which its build writes")
+
+
 def check_judge(scratch, judger=None):
     """Holds `judger` (`judge`, but for a fixture's own tree) to the fixture
     transcripts: the problems it answers hold the text the fixture names, and
@@ -633,6 +667,7 @@ def check_judge(scratch, judger=None):
     groups = read_list(os.path.join(scratch, "programs.toml"))
     expected = read_expected(os.path.join(scratch, "expected.toml"))
     paths = gate_paths(groups)
+    check_package(tree)
     judger = judger or judge
     for label, make, want in _fixtures():
         problems = judger(paths, tree, expected, make(), False)
@@ -744,6 +779,12 @@ def check_judge_red(scratch):
             continue
         raise SawtestsError(f"the judge's fixtures passed {broken.__name__}, "
                             f"{broken.__doc__}")
+    tree = _write_tree(scratch)
+    try:
+        check_package(tree, _materialize_without_lock)
+    except SawtestsError:
+        return
+    raise SawtestsError("a package made without its lock was not refused")
 
 
 # -- the files the list makes ---------------------------------------------------------
