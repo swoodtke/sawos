@@ -88,19 +88,90 @@
 //! other processes may share: a request is not held when either says so. A
 //! server answers `EAGAIN` to a flagged read or write only when it took
 //! nothing, and a regular file's reader or writer that another's transfer holds
-//! off is answered it too. A flag on any other op, or on a piece of a
-//! transfer, is malformed.
+//! off is answered it too. The socket ops `Accept`, `Connect`, `Send` and
+//! `Recv` take the flag as a read does: `EAGAIN` for an `Accept`, `Send` or
+//! `Recv` that would wait, and `EINPROGRESS` for a `Connect` that has begun and
+//! has not ended. A flag on any other op, or on a piece of a transfer, is
+//! malformed.
+//!
+//! # Socket ops
+//!
+//! Sent on the connection an `Open` of a socket made (a description of kind
+//! `Socket`), and `Resolve` on the one an `Open` of the resolver made. A server
+//! that has no sockets answers each as it answers an op it does not know:
+//! `ENOSYS`. A socket's flags (`O_NONBLOCK`) are `SetFlags`'s, and its bytes
+//! also move by `Read` and `Write`, which a stream socket answers as a pipe
+//! does.
+//!
+//! ```text
+//! op        words                              answers
+//! Bind      the address, inline                the address bound (port 0 gets
+//!                                              the one chosen)
+//! Listen    a backlog                          status
+//! Accept    -                                  the peer's address; the new
+//!                                              socket's connection, carried;
+//!                                              held until a client has come
+//! Connect   the address, inline                status; held until the
+//!                                              connection is made or fails
+//! Shutdown  a how: SHUT_RD, SHUT_WR, SHUT_RDWR status
+//! SockName  a which: SOCK_LOCAL, SOCK_PEER     the address; `ENOTCONN` for a
+//!                                              peer there is none of
+//! SockOpt   a level, b option, c value,        the option's value now: the
+//!           d 0 to get or 1 to set             one a get reads, the one a set
+//!                                              made
+//! Send      a len, b message flags; Read       the count taken; the bytes in
+//!           areas; the address to send to,     the areas, area 0 first
+//!           inline, when it names one
+//! Recv      a len, b message flags; Write      the `Received` record; the
+//!           areas                              bytes in the areas
+//! Resolve   a max addresses; name: area 0       the addresses (`Resolved`)
+//! ```
+//!
+//! Every error of the table below may answer a socket op, and a `Connect`
+//! answers `ECONNREFUSED`, `EHOSTUNREACH`, `ENETUNREACH`, `ETIMEDOUT`,
+//! `ENOBUFS`, `EINPROGRESS`, `EALREADY` or `EISCONN`. A request that fails
+//! before it was begun has changed nothing.
+//!
+//! `Resolve` reads the name from area 0, as `Lookup` does: its length is the
+//! area's own. The server answers `ENAMETOOLONG` for one longer than a DNS name
+//! as text (253 bytes) and `EINVAL` for an empty one; the decoder checks
+//! neither, since it sees no area.
+//!
+//! An address is a record of `ADDR_BYTES` bytes, `SockAddr`, riding inline in a
+//! request and in a reply from byte 8. The inline bytes of `Bind` and `Connect`
+//! are the record and nothing else: a message with fewer bytes, more or none is
+//! refused for its length, and a family the record does not name, or reserved
+//! bytes that are not zero, when the record is read. A `Send` carries one
+//! only when it is to a named peer.
+//!
+//! A stream socket's `Send` and `Recv` take at most `PIECE_BYTES`, and a short
+//! count is a whole answer. A datagram socket's `Recv` that has room for less
+//! than the datagram answers the bytes that fit and says it was cut
+//! (`Received`), whatever else follows.
+//!
+//! The message flags are Linux's: `MSG_PEEK`, `MSG_TRUNC` (the count answered
+//! is the datagram's own length) and `MSG_WAITALL`. `MSG_DONTWAIT` is
+//! FLAG_NOWAIT. A server answers `EOPNOTSUPP` to another bit. An option is
+//! named by Linux's level and number (`SOL_SOCKET`, `IPPROTO_TCP`, `SO_*`,
+//! `TCP_*`) and valued as a word: the two timeouts in microseconds, the
+//! keep-alive times in seconds, the flags 0 or 1; a server answers
+//! `ENOPROTOOPT` to one it does not hold.
 //!
 //! # Service ops
 //!
-//! Sent to a service's own connection: `MakePipe` to the pipe service's, which
-//! no path reaches, and `Serve` to that one and to the root namespace's.
+//! Sent to a service's own connection: `MakePipe` and `MakePair` to the pipe
+//! service's, which no path reaches, and `Serve` to that one and to the root
+//! namespace's.
 //!
 //! ```text
 //! op        words                              answers
 //! MakePipe  a flags (O_NONBLOCK)               status; the read end's and the
 //!                                              write end's connections,
 //!                                              carried in that order
+//! MakePair  a flags (O_NONBLOCK)               status; the two ends'
+//!                                              connections, carried in that
+//!                                              order, each an end to read and
+//!                                              to write
 //! Serve     -; the outlet of a connection,     status
 //!           carried
 //! ```
@@ -129,7 +200,9 @@
 //! # Replies
 //!
 //! Byte 0 is the status. A reply that is not `Ok` is the status alone. The
-//! builders (`Reply`) lay out each answer, and a reader decodes it.
+//! builders (`Reply`) lay out each answer, and a reader decodes it. A reader
+//! takes a reply for a record only at the length the record has, and one cut
+//! short or longer is `Length`.
 
 /// The bytes of a message body: the kernel's `PIPE_BODY_BYTES`.
 public static BODY_BYTES: Int = 128
@@ -203,6 +276,122 @@ public static PIECE_BYTES: Int = 8192
 /// `O_EXEC` as `O_PATH`. `Image` answers only on a description that has it.
 public static O_EXEC: UInt32 = 0x20_0000
 
+// # Sockets
+//
+// Every number is Linux's, so that a client takes its C library's own.
+
+/// The family of an address record: `AF_INET`, the only one the protocol
+/// carries.
+public static AF_INET: UInt16 = 2
+
+/// `Shutdown`'s `how`.
+public static SHUT_RD: UInt64 = 0
+public static SHUT_WR: UInt64 = 1
+public static SHUT_RDWR: UInt64 = 2
+
+/// `SockName`'s `which`: the socket's own address, or its peer's.
+public static SOCK_LOCAL: UInt64 = 0
+public static SOCK_PEER: UInt64 = 1
+
+/// The message flags of `Send` and `Recv`. `MSG_DONTWAIT` is FLAG_NOWAIT.
+public static MSG_PEEK: UInt64 = 0x2
+public static MSG_TRUNC: UInt64 = 0x20
+public static MSG_WAITALL: UInt64 = 0x100
+
+/// `SockOpt`'s levels and options.
+public static SOL_SOCKET: UInt64 = 1
+public static IPPROTO_TCP: UInt64 = 6
+public static SO_REUSEADDR: UInt64 = 2
+public static SO_TYPE: UInt64 = 3
+public static SO_ERROR: UInt64 = 4
+public static SO_SNDBUF: UInt64 = 7
+public static SO_RCVBUF: UInt64 = 8
+public static SO_KEEPALIVE: UInt64 = 9
+public static SO_RCVTIMEO: UInt64 = 20
+public static SO_SNDTIMEO: UInt64 = 21
+public static SO_ACCEPTCONN: UInt64 = 30
+public static TCP_NODELAY: UInt64 = 1
+public static TCP_KEEPIDLE: UInt64 = 4
+public static TCP_KEEPINTVL: UInt64 = 5
+public static TCP_KEEPCNT: UInt64 = 6
+
+/// The bytes of an address record.
+public static ADDR_BYTES: Int = 24
+
+/// The most addresses `Resolve` answers, and the bytes of an IPv4 address.
+public static RESOLVE_MAX: Int = 16
+public static IP4_BYTES: Int = 4
+
+/// The reply flag of `Recv`: the datagram was longer than the room, and what
+/// does not fit was dropped.
+public static RECV_CUT: UInt8 = 1
+
+/// A network address: IPv4, and the port as a number.
+///
+/// ```text
+/// family    0   u16: AF_INET
+/// port      2   u16: the number, little-endian like every word of this
+///               protocol (a C `sockaddr_in` holds it big-endian, which its
+///               client turns)
+/// reserved  4   u32: 0
+/// address   8   16 bytes: an IPv4 address in its first four, in the order it
+///               is written (127.0.0.1 is 127, 0, 0, 1), the rest 0
+/// ```
+///
+/// The 16 bytes are the room of an IPv6 address, and the reserved word the
+/// place of its scope; a record of another family is refused until a family
+/// is given.
+public struct SockAddr {
+    ip: [UInt8; 4],
+    port: UInt16,
+}
+
+@synthesize
+extension SockAddr: Equatable {}
+
+extension SockAddr {
+    /// The record of `ip` and `port`.
+    public static func inet(ip: [UInt8; 4], port: UInt16) -> SockAddr {
+        SockAddr(ip: ip, port: port)
+    }
+
+    /// The record's bytes.
+    public func encode(&self) -> [UInt8; ADDR_BYTES] {
+        var b: [UInt8; ADDR_BYTES] = [0; ADDR_BYTES]
+        b[0] = (AF_INET & 0xFF) as UInt8
+        b[1] = (AF_INET >> 8) as UInt8
+        b[2] = (self.port & 0xFF) as UInt8
+        b[3] = (self.port >> 8) as UInt8
+        var i = 0
+        while i < 4 {
+            b[8 + i] = self.ip[i]
+            i = i + 1
+        }
+        b
+    }
+
+    /// Reads a record of exactly `ADDR_BYTES` bytes: a family that is not
+    /// `AF_INET` and any reserved byte that is not zero are refused. A caller
+    /// has checked the length, since the bytes it holds are an array.
+    public static func parse(b: &[UInt8; ADDR_BYTES]) -> Result<SockAddr, WireError> {
+        let family = (b[0] as UInt16) | ((b[1] as UInt16) << 8)
+        if family != AF_INET { return WireError.UnknownFamily(family) }
+        var i = 4
+        while i < 8 {
+            if b[i] != 0 { return WireError.Reserved }
+            i = i + 1
+        }
+        i = 12
+        while i < ADDR_BYTES {
+            if b[i] != 0 { return WireError.Reserved }
+            i = i + 1
+        }
+        SockAddr(ip: [b[8], b[9], b[10], b[11]],
+                 port: (b[2] as UInt16) | ((b[3] as UInt16) << 8))
+    }
+}
+
+
 /// The flags byte.
 public static FLAG_OFFSET: UInt8 = 1
 public static FLAG_TOKEN: UInt8 = 2
@@ -242,6 +431,17 @@ public enum NsOp: UInt8 {
     case Unmount = 34,
     case MakePipe = 40,
     case Serve = 41,
+    case MakePair = 42,
+    case Bind = 48,
+    case Listen = 49,
+    case Accept = 50,
+    case Connect = 51,
+    case Shutdown = 52,
+    case SockName = 53,
+    case SockOpt = 54,
+    case Send = 55,
+    case Recv = 56,
+    case Resolve = 57,
 }
 
 @synthesize
@@ -261,6 +461,21 @@ public enum OpClass {
 
 @synthesize
 extension OpClass: Equatable {}
+
+/// What an op's inline bytes may be.
+public enum InlineShape {
+    /// Whatever the op's own rules say: a path, a write's bytes.
+    case Any,
+    /// None: a message with `FLAG_INLINE` is malformed.
+    case Refused,
+    /// One address record and nothing else.
+    case Address,
+    /// One address record, or no inline bytes.
+    case MaybeAddress,
+}
+
+@synthesize
+extension InlineShape: Equatable {}
 
 extension NsOp {
     /// The kind of connection this op is sent on.
@@ -294,6 +509,17 @@ extension NsOp {
             case Unmount -> OpClass.Mount,
             case MakePipe -> OpClass.Service,
             case Serve -> OpClass.Service,
+            case MakePair -> OpClass.Service,
+            case Bind -> OpClass.Desc,
+            case Listen -> OpClass.Desc,
+            case Accept -> OpClass.Desc,
+            case Connect -> OpClass.Desc,
+            case Shutdown -> OpClass.Desc,
+            case SockName -> OpClass.Desc,
+            case SockOpt -> OpClass.Desc,
+            case Send -> OpClass.Desc,
+            case Recv -> OpClass.Desc,
+            case Resolve -> OpClass.Desc,
         }
     }
 
@@ -328,6 +554,17 @@ extension NsOp {
             case Unmount -> 0,
             case MakePipe -> 1,
             case Serve -> 0,
+            case MakePair -> 1,
+            case Bind -> 0,
+            case Listen -> 1,
+            case Accept -> 0,
+            case Connect -> 0,
+            case Shutdown -> 1,
+            case SockName -> 1,
+            case SockOpt -> 4,
+            case Send -> 2,
+            case Recv -> 2,
+            case Resolve -> 1,
         }
     }
 
@@ -344,6 +581,53 @@ extension NsOp {
             case Rename -> true,
             case Link -> true,
             case _ -> false,
+        }
+    }
+
+    /// Whether the op is one of a socket's (or of the resolver's).
+    public func is_socket(&self) -> Bool {
+        match self {
+            case Bind -> true,
+            case Listen -> true,
+            case Accept -> true,
+            case Connect -> true,
+            case Shutdown -> true,
+            case SockName -> true,
+            case SockOpt -> true,
+            case Send -> true,
+            case Recv -> true,
+            case Resolve -> true,
+            case _ -> false,
+        }
+    }
+
+    /// Whether a socket op may carry FLAG_NOWAIT: the ones a peer's doing can
+    /// hold.
+    public func may_nowait(&self) -> Bool {
+        match self {
+            case Accept -> true,
+            case Connect -> true,
+            case Send -> true,
+            case Recv -> true,
+            case _ -> false,
+        }
+    }
+
+    /// What the op's inline bytes may be.
+    public func inline_shape(&self) -> InlineShape {
+        match self {
+            case Bind -> InlineShape.Address,
+            case Connect -> InlineShape.Address,
+            case Send -> InlineShape.MaybeAddress,
+            case Resolve -> InlineShape.Refused,
+            case Listen -> InlineShape.Refused,
+            case Accept -> InlineShape.Refused,
+            case Shutdown -> InlineShape.Refused,
+            case SockName -> InlineShape.Refused,
+            case SockOpt -> InlineShape.Refused,
+            case Recv -> InlineShape.Refused,
+            case MakePair -> InlineShape.Refused,
+            case _ -> InlineShape.Any,
         }
     }
 
@@ -390,6 +674,28 @@ public enum NsErr: UInt8 {
     case ENAMETOOLONG = 36,
     case ENOSYS = 38,
     case ENOTEMPTY = 39,
+    case ENOTSOCK = 88,
+    case EDESTADDRREQ = 89,
+    case EMSGSIZE = 90,
+    case EPROTOTYPE = 91,
+    case ENOPROTOOPT = 92,
+    case EPROTONOSUPPORT = 93,
+    case EOPNOTSUPP = 95,
+    case EAFNOSUPPORT = 97,
+    case EADDRINUSE = 98,
+    case EADDRNOTAVAIL = 99,
+    case ENETDOWN = 100,
+    case ENETUNREACH = 101,
+    case ECONNABORTED = 103,
+    case ECONNRESET = 104,
+    case ENOBUFS = 105,
+    case EISCONN = 106,
+    case ENOTCONN = 107,
+    case ETIMEDOUT = 110,
+    case ECONNREFUSED = 111,
+    case EHOSTUNREACH = 113,
+    case EALREADY = 114,
+    case EINPROGRESS = 115,
 }
 
 @synthesize
@@ -402,6 +708,9 @@ public enum FileKind: UInt8 {
     case CharDevice = 3,
     case Pipe = 4,
     case Terminal = 5,
+    /// A socket: what an `Open` of a network server's `tcp` or `udp` makes, and
+    /// an `Accept` brings.
+    case Socket = 6,
 }
 
 @synthesize
@@ -422,6 +731,10 @@ public enum WireError {
     case UnknownStatus(status: UInt8),
     /// A kind byte that names no kind.
     case UnknownKind(kind: UInt8),
+    /// An address record of a family the protocol does not carry.
+    case UnknownFamily(family: UInt16),
+    /// An address record whose reserved bytes are not zero.
+    case Reserved,
 }
 
 @synthesize
@@ -432,6 +745,7 @@ extension WireError {
     public func status(&self) -> NsErr {
         match self {
             case UnknownOp(_) -> NsErr.ENOSYS,
+            case UnknownFamily(_) -> NsErr.EAFNOSUPPORT,
             case _ -> NsErr.EINVAL,
         }
     }
@@ -778,8 +1092,128 @@ extension Request {
     /// Whether the request must be answered now, held for nothing.
     public func is_nowait(&self) -> Bool { (self.flags & FLAG_NOWAIT) != 0 }
 
+    /// A `Bind` to `addr`: port 0 asks for one.
+    public static func bind(addr: &SockAddr) -> Request {
+        Request.with_address(NsOp.Bind, &addr)
+    }
+
+    /// A `Connect` to `addr`.
+    public static func connect(addr: &SockAddr) -> Request {
+        Request.with_address(NsOp.Connect, &addr)
+    }
+
+    /// A `Listen` that allows `backlog` connections to wait.
+    public static func listen(backlog: UInt32) -> Request {
+        var r = Request(op: NsOp.Listen)
+        r.a = backlog as UInt64
+        r
+    }
+
+    public static func accept() -> Request { Request(op: NsOp.Accept) }
+
+    /// A `Shutdown` of `how`: `SHUT_RD`, `SHUT_WR` or `SHUT_RDWR`.
+    public static func shutdown(how: UInt64) -> Request {
+        var r = Request(op: NsOp.Shutdown)
+        r.a = how
+        r
+    }
+
+    /// A `SockName` of `which`: `SOCK_LOCAL` or `SOCK_PEER`.
+    public static func sock_name(which: UInt64) -> Request {
+        var r = Request(op: NsOp.SockName)
+        r.a = which
+        r
+    }
+
+    /// A `SockOpt` that reads option `name` of `level`.
+    public static func get_opt(level: UInt64, name: UInt64) -> Request {
+        var r = Request(op: NsOp.SockOpt)
+        r.a = level
+        r.b = name
+        r
+    }
+
+    /// A `SockOpt` that sets option `name` of `level` to `value`.
+    public static func set_opt(level: UInt64, name: UInt64, value: UInt64) -> Request {
+        var r = Request.get_opt(level, name)
+        r.c = value
+        r.d = 1
+        r
+    }
+
+    /// A `Send` of `len` bytes, which the request's areas hold, to the peer the
+    /// socket has.
+    public static func send(len: UInt32, msg_flags: UInt64) -> Request {
+        var r = Request(op: NsOp.Send)
+        r.a = len as UInt64
+        r.b = msg_flags
+        r
+    }
+
+    /// A `Send` to `addr`.
+    public static func send_to(len: UInt32, msg_flags: UInt64, addr: &SockAddr) -> Request {
+        var r = Request.with_address(NsOp.Send, &addr)
+        r.a = len as UInt64
+        r.b = msg_flags
+        r
+    }
+
+    /// A `Recv` of at most `len` bytes into the request's areas.
+    public static func recv(len: UInt32, msg_flags: UInt64) -> Request {
+        var r = Request(op: NsOp.Recv)
+        r.a = len as UInt64
+        r.b = msg_flags
+        r
+    }
+
+    /// A `Resolve` for at most `max` addresses of the name in the request's
+    /// area 0.
+    public static func resolve(max: UInt32) -> Request {
+        var r = Request(op: NsOp.Resolve)
+        r.a = max as UInt64
+        r
+    }
+
+    /// A `socketpair`: both ends are non-blocking when `flags` holds
+    /// `O_NONBLOCK`.
+    public static func make_pair(flags: UInt32) -> Request {
+        var r = Request(op: NsOp.MakePair)
+        r.a = flags as UInt64
+        r
+    }
+
+    /// A request of `op` whose inline bytes are the record of `addr`.
+    static func with_address(op: NsOp, addr: &SockAddr) -> Request {
+        var r = Request(op: op)
+        let b = addr.encode()
+        r.flags = FLAG_INLINE
+        r.inline_len = ADDR_BYTES
+        var i = 0
+        while i < ADDR_BYTES {
+            r.inline[i] = b[i]
+            i = i + 1
+        }
+        r
+    }
+
+    /// The address the request carries inline: exactly `ADDR_BYTES` bytes, of a
+    /// family the protocol has.
+    public func address(&self) -> Result<SockAddr, WireError> {
+        if not self.is_inline() || self.inline_len != ADDR_BYTES {
+            return WireError.Length(self.inline_len as UInt)
+        }
+        var b: [UInt8; ADDR_BYTES] = [0; ADDR_BYTES]
+        var i = 0
+        while i < ADDR_BYTES {
+            b[i] = self.inline[i]
+            i = i + 1
+        }
+        return SockAddr.parse(&b)
+    }
+
     /// The request with `FLAG_NOWAIT` set: a `Read` or a `Write`, which no
-    /// token names a transfer's piece of.
+    /// token names a transfer's piece of, or an `Accept`, `Connect`, `Send` or
+    /// `Recv`.
     public func nowait(&self) -> Request {
         var r = self.skipping(self.skip)
         r.flags = r.flags | FLAG_NOWAIT
@@ -840,10 +1274,12 @@ extension Request {
         if w > 2 { r.c = f.word(24) }
         if w > 3 { r.d = f.word(32) }
         if (flags & FLAG_NOWAIT) != 0 {
-            // Only a plain read or write may be answered at once, and a
-            // piece is held by its transfer.
+            // Only a plain read or write, or a socket op that a peer's doing
+            // holds, may be answered at once, and a piece is held by its
+            // transfer.
             let plain = (op == NsOp.Read || op == NsOp.Write) && (flags & FLAG_TOKEN) == 0
-            if not plain { return WireError.Flags(flags) }
+            let socket = op.may_nowait() && (flags & FLAG_TOKEN) == 0
+            if not (plain || socket) { return WireError.Flags(flags) }
         }
         if (flags & FLAG_CLIENT) != 0 {
             // Only a path op is forwarded.
@@ -865,6 +1301,26 @@ extension Request {
             }
         } else if n != 0 {
             return WireError.Length(f.len)
+        }
+        // The socket ops' inline bytes are a record or a name and nothing
+        // else, and nothing follows them.
+        let inline = (flags & FLAG_INLINE) != 0
+        let at = op.inline_at()
+        match op.inline_shape() {
+            case Any -> {},
+            case Refused -> {
+                if inline { return WireError.Flags(flags) }
+            },
+            case Address -> {
+                if not inline || n != ADDR_BYTES || f.len != ((at + n) as UInt) {
+                    return WireError.Length(f.len)
+                }
+            },
+            case MaybeAddress -> {
+                if inline && (n != ADDR_BYTES || f.len != ((at + n) as UInt)) {
+                    return WireError.Length(f.len)
+                }
+            },
         }
         return r
     }
@@ -1003,6 +1459,12 @@ extension DirRead: Equatable {}
 ///            files_free 40                                  48
 /// readdir    status, count u64 at 8, next cookie u64 at 16  24
 /// dirref     status, word u64 at 8, device u64 at 16        24
+/// address    status, the `SockAddr` record at 8             32
+/// received   status, flags at 1 (`RECV_CUT`), count u64 at 8, total u64 at
+///            16, and the sender's `SockAddr` at 24 when the socket gives
+///            one                                            24 or 48
+/// resolved   status, count u32 at 4, the addresses from 8, four bytes
+///            each                                           8 + 4 count
 /// ```
 public struct Reply {}
 
@@ -1151,5 +1613,126 @@ extension Reply {
     public static func readdir_of(f: &Frame) -> Result<DirRead, WireError> {
         if f.len != 24 { return WireError.Length(f.len) }
         return DirRead(count: f.word(8), next: f.word(16))
+    }
+
+    /// An `address` answer: what `Bind`, `Accept` and `SockName` say.
+    public static func address(a: &SockAddr) -> Frame {
+        var f = Frame.zeroed(32)
+        let b = a.encode()
+        var i = 0
+        while i < ADDR_BYTES {
+            f.bytes[8 + i] = b[i]
+            i = i + 1
+        }
+        f
+    }
+
+    /// The address of an `address` answer.
+    public static func address_of(f: &Frame) -> Result<SockAddr, WireError> {
+        if f.len != 32 { return WireError.Length(f.len) }
+        return Reply.record_at(&f, 8)
+    }
+
+    /// The record at `at`, which the caller has checked the frame holds.
+    static func record_at(f: &Frame, at: Int) -> Result<SockAddr, WireError> {
+        var b: [UInt8; ADDR_BYTES] = [0; ADDR_BYTES]
+        var i = 0
+        while i < ADDR_BYTES {
+            b[i] = f.bytes[at + i]
+            i = i + 1
+        }
+        return SockAddr.parse(&b)
+    }
+
+    /// A `Recv` answer.
+    public static func received(r: &Received) -> Frame {
+        var f = Frame.zeroed(24)
+        if r.cut { f.bytes[1] = RECV_CUT }
+        f.put_word(8, r.count)
+        f.put_word(16, r.total)
+        if let from = r.from {
+            f.len = 48
+            let b = from.encode()
+            var i = 0
+            while i < ADDR_BYTES {
+                f.bytes[24 + i] = b[i]
+                i = i + 1
+            }
+        }
+        f
+    }
+
+    /// The answer of a `Recv`: 24 bytes without the sender's address, 48 with
+    /// it; a flag the protocol lacks, or a count past the total, is refused.
+    public static func received_of(f: &Frame) -> Result<Received, WireError> {
+        if f.len != 24 && f.len != 48 { return WireError.Length(f.len) }
+        let flags = f.bytes[1]
+        if (flags & ~RECV_CUT) != 0 { return WireError.Flags(flags) }
+        let count = f.word(8)
+        let total = f.word(16)
+        if count > total { return WireError.Length(f.len) }
+        var from: SockAddr? = None
+        if f.len == 48 {
+            from = try Reply.record_at(&f, 24)
+        }
+        return Received(count: count, total: total, cut: (flags & RECV_CUT) != 0, from: from)
+    }
+
+    /// A `Resolve` answer: `r.count` addresses, no more than `RESOLVE_MAX`.
+    public static func resolved(r: &Resolved) -> Frame {
+        var f = Frame.zeroed((8 + r.count * IP4_BYTES) as UInt)
+        f.put_u32(4, r.count as UInt32)
+        var i = 0
+        while i < r.count * IP4_BYTES {
+            f.bytes[8 + i] = r.bytes[i]
+            i = i + 1
+        }
+        f
+    }
+
+    /// The addresses of a `Resolve` answer: a count past `RESOLVE_MAX`, or a
+    /// frame that is not exactly the count's, is refused.
+    public static func resolved_of(f: &Frame) -> Result<Resolved, WireError> {
+        if f.len < 8 { return WireError.Length(f.len) }
+        let n = f.u32(4)
+        if n > (RESOLVE_MAX as UInt32) { return WireError.Length(f.len) }
+        let count = n as Int
+        if f.len != ((8 + count * IP4_BYTES) as UInt) { return WireError.Length(f.len) }
+        var r = Resolved(count: count, bytes: [0; 64])
+        var i = 0
+        while i < count * IP4_BYTES {
+            r.bytes[i] = f.bytes[8 + i]
+            i = i + 1
+        }
+        return r
+    }
+}
+
+/// A `Recv` answer: the bytes are in the areas, `count` of them; `total` is the
+/// length the datagram had, and `cut` says that it was longer than the room.
+/// `from` is the sender of a datagram, and absent for a stream.
+public struct Received {
+    count: UInt64,
+    total: UInt64,
+    cut: Bool,
+    from: SockAddr?,
+}
+
+@synthesize
+extension Received: Equatable {}
+
+/// A `Resolve` answer: `count` IPv4 addresses, four bytes each in `bytes`.
+public struct Resolved {
+    count: Int,
+    bytes: [UInt8; 64],
+}
+
+@synthesize
+extension Resolved: Equatable {}
+
+extension Resolved {
+    /// The address at `i`, which is below `count`.
+    public func ip(&self, i: Int) -> [UInt8; 4] {
+        [self.bytes[i * 4], self.bytes[i * 4 + 1], self.bytes[i * 4 + 2], self.bytes[i * 4 + 3]]
     }
 }

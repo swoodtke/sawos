@@ -6,7 +6,9 @@ import nsproto.{AREAS, AREA_BYTES, BODY_BYTES, CLIENT_AT, DIRENT_HEAD, DIRENT_IN
                 DIRENT_NEXT_AT, DeviceNumber, DirRead, FLAG_CLIENT,
                 FLAG_INLINE, FLAG_NOWAIT, FLAG_OFFSET, FLAG_TOKEN, FLAG_WRITE, FileKind, Frame,
                 INLINE_DATA_AT, INLINE_PATH_AT, MAX_INLINE_DATA, MAX_REPLY_INLINE, NsErr, NsOp, NsStat, NsStatfs,
-                OpClass, OpenedFile, Reply, Request, WireError, device_id}
+                OpClass, OpenedFile, Reply, Request, WireError, device_id,
+                ADDR_BYTES, AF_INET, IP4_BYTES, MSG_PEEK, MSG_WAITALL, RECV_CUT, RESOLVE_MAX, Received,
+                Resolved, SHUT_RDWR, SOCK_PEER, SO_ERROR, SOL_SOCKET, SockAddr}
 
 /// Holds `ok`, naming what failed when it does not.
 func check(ok: Bool, what: String) {
@@ -76,6 +78,9 @@ func nowait_flag() {
 
 func main() {
     nowait_flag()
+    socket_ops()
+    socket_replies()
+    socket_errors()
     check(BODY_BYTES == 128 && AREAS == 2 && AREA_BYTES == 4096,
           "the body and the areas are the kernel's")
     check(FLAG_OFFSET == 1 && FLAG_TOKEN == 2 && FLAG_INLINE == 4 && FLAG_WRITE == 8 &&
@@ -96,7 +101,9 @@ func main() {
           NsOp.Serve.words() == 0, "the op that hands a service a connection")
     check(NsOp.from(raw: 0).is_none() && NsOp.from(raw: 11).is_none() &&
           NsOp.from(raw: 29).is_none() && NsOp.from(raw: 35).is_none() &&
-          NsOp.from(raw: 39).is_none() && NsOp.from(raw: 42).is_none(), "no other op")
+          NsOp.from(raw: 39).is_none() && NsOp.from(raw: 43).is_none() &&
+          NsOp.from(raw: 47).is_none() && NsOp.from(raw: 58).is_none() &&
+          NsOp.from(raw: 255).is_none(), "no other op")
     check(NsOp.Open.class() == OpClass.Path && NsOp.Statfs.class() == OpClass.Path &&
           NsOp.Read.class() == OpClass.Desc && NsOp.Image.class() == OpClass.Desc &&
           NsOp.Covers.class() == OpClass.Mount, "each op's connection")
@@ -332,4 +339,348 @@ func named_client(path: &[UInt8; MAX_INLINE_DATA]) {
 
 func inl_request(path: [UInt8; MAX_INLINE_DATA]) -> Request {
     Request.stat(0).with_inline(&path, 84)
+}
+
+/// 10.0.2.15, port 8080.
+func peer() -> SockAddr { SockAddr.inet([10, 0, 2, 15], 8080) }
+
+/// Whether decoding `f` and reading its address is refused as `want`.
+func address_refused(f: Frame, want: WireError) -> Bool {
+    match Request.decode(&f) {
+        case Err(e) -> e == want,
+        case Ok(r) -> match r.address() {
+            case Ok(_) -> false,
+            case Err(e) -> e == want,
+        },
+    }
+}
+
+/// The socket ops: numbers, words, bytes, the address record and each shape a
+/// hostile peer can send.
+func socket_ops() {
+    check(NsOp.MakePair as UInt8 == 42 && NsOp.MakePair.class() == OpClass.Service &&
+          NsOp.MakePair.words() == 1 && not NsOp.MakePair.is_socket(),
+          "the pair service's op")
+    check(NsOp.Bind as UInt8 == 48 && NsOp.Listen as UInt8 == 49 && NsOp.Accept as UInt8 == 50 &&
+          NsOp.Connect as UInt8 == 51 && NsOp.Shutdown as UInt8 == 52 &&
+          NsOp.SockName as UInt8 == 53 && NsOp.SockOpt as UInt8 == 54 &&
+          NsOp.Send as UInt8 == 55 && NsOp.Recv as UInt8 == 56 && NsOp.Resolve as UInt8 == 57,
+          "the socket ops' bytes")
+    let socket_ops = [NsOp.Bind, NsOp.Listen, NsOp.Accept, NsOp.Connect, NsOp.Shutdown,
+                      NsOp.SockName, NsOp.SockOpt, NsOp.Send, NsOp.Recv, NsOp.Resolve]
+    var i = 0
+    while i < socket_ops.len() {
+        check(socket_ops[i].class() == OpClass.Desc && socket_ops[i].is_socket() &&
+              not socket_ops[i].at_dir(), "a socket op is a description's")
+        i = i + 1
+    }
+    check(not NsOp.Read.is_socket() && not NsOp.Serve.is_socket() && not NsOp.Poll.is_socket(),
+          "no other op is a socket's")
+    check(NsOp.Bind.words() == 0 && NsOp.Connect.words() == 0 && NsOp.Accept.words() == 0 &&
+          NsOp.Listen.words() == 1 && NsOp.Shutdown.words() == 1 && NsOp.SockName.words() == 1 &&
+          NsOp.SockOpt.words() == 4 && NsOp.Send.words() == 2 && NsOp.Recv.words() == 2 &&
+          NsOp.Resolve.words() == 1, "the words each takes")
+
+    // The address record, byte by byte.
+    check(ADDR_BYTES == 24 && AF_INET == 2, "the record is 24 bytes, of family 2")
+    let rec = peer().encode()
+    check(rec[0] == 2 && rec[1] == 0, "the family, little-endian")
+    check(rec[2] == 0x90 && rec[3] == 0x1F, "the port 8080 is 0x1F90, low byte first")
+    check(rec[4] == 0 && rec[5] == 0 && rec[6] == 0 && rec[7] == 0, "the reserved word is zero")
+    check(rec[8] == 10 && rec[9] == 0 && rec[10] == 2 && rec[11] == 15, "the address in the order it is written")
+    var k = 12
+    while k < ADDR_BYTES {
+        check(rec[k] == 0, "the rest of the address's room is zero")
+        k = k + 1
+    }
+    check((try! SockAddr.parse(&rec)) == peer(), "a record reads back")
+    check(SockAddr.inet([0, 0, 0, 0], 0).encode()[2] == 0 && SockAddr.inet([1, 2, 3, 4], 0xFFFF).encode()[3] == 0xFF,
+          "port 0 and the largest port")
+
+    // Bind and Connect: the record rides inline at 24, and nothing else.
+    let bind = Request.bind(&peer()).encode()
+    check(bind.len == 48 && bind.bytes[0] == 48 && bind.bytes[1] == 4 && bind.bytes[3] == 24 &&
+          bind.bytes[INLINE_DATA_AT] == 2 && bind.bytes[INLINE_DATA_AT + 2] == 0x90 &&
+          bind.bytes[INLINE_DATA_AT + 3] == 0x1F && bind.bytes[INLINE_DATA_AT + 8] == 10 &&
+          bind.bytes[INLINE_DATA_AT + 11] == 15,
+          "a Bind is the head and the record inline")
+    check((try! (try! Request.decode(&bind)).address()) == peer(), "a Bind's address reads back")
+    let connect = Request.connect(&peer()).encode()
+    check(connect.len == 48 && connect.bytes[0] == 51 && connect.bytes[INLINE_DATA_AT + 3] == 0x1F,
+          "a Connect carries the same")
+    check(roundtrip(Request.bind(&peer())) && roundtrip(Request.connect(&peer())) &&
+          roundtrip(Request.send_to(100, 0, &peer())), "an address op round-trips")
+
+    // The rest, each with its words.
+    let listen = Request.listen(128).encode()
+    check(listen.len == 16 && listen.bytes[0] == 49 && listen.bytes[8] == 128, "a Listen is its backlog")
+    check(Request.accept().encode().len == 8 && Request.accept().encode().bytes[0] == 50, "an Accept is its head")
+    let down = Request.shutdown(SHUT_RDWR).encode()
+    check(down.len == 16 && down.bytes[0] == 52 && down.bytes[8] == 2, "a Shutdown is its how")
+    check(Request.sock_name(SOCK_PEER).encode().bytes[8] == 1 && Request.sock_name(SOCK_PEER).encode().len == 16,
+          "a SockName is its which")
+    let get = Request.get_opt(SOL_SOCKET, SO_ERROR).encode()
+    check(get.len == 40 && get.bytes[0] == 54 && get.bytes[8] == 1 && get.bytes[16] == 4 &&
+          get.bytes[24] == 0 && get.bytes[32] == 0, "a get is the level and the option")
+    let set = Request.set_opt(6, 1, 0x0102_0304_0506_0708).encode()
+    check(set.bytes[8] == 6 && set.bytes[16] == 1 && set.bytes[24] == 8 && set.bytes[31] == 1 &&
+          set.bytes[32] == 1, "a set carries a value, little-endian, and the set word")
+    check(roundtrip(Request.get_opt(1, 4)) && roundtrip(Request.set_opt(1, 9, 1)), "an option op round-trips")
+    let send = Request.send(1000, MSG_PEEK).encode()
+    check(send.len == 24 && send.bytes[0] == 55 && send.bytes[1] == 0 && send.bytes[8] == 0xE8 &&
+          send.bytes[9] == 3 && send.bytes[16] == 2, "a Send is its length and flags")
+    let to = Request.send_to(1000, 0, &peer()).encode()
+    check(to.len == 48 && to.bytes[1] == 4 && to.bytes[3] == 24 && to.bytes[INLINE_DATA_AT + 3] == 0x1F,
+          "a Send to a peer has the record after its words")
+    check(roundtrip(Request.send(5, 0)) && roundtrip(Request.recv(5, MSG_WAITALL)) &&
+          roundtrip(Request.listen(1)) && roundtrip(Request.accept()) &&
+          roundtrip(Request.shutdown(0)) && roundtrip(Request.sock_name(0)) &&
+          roundtrip(Request.make_pair(0x800)), "the rest round-trip")
+    check(Request.make_pair(0x800).encode().len == 16 && Request.make_pair(0x800).encode().bytes[0] == 42 &&
+          Request.make_pair(0x800).encode().bytes[9] == 8, "a MakePair is a MakePipe's shape")
+    var name: [UInt8; 104] = [0; 104]
+    name[0] = 0x61
+    let res = Request.resolve(4).encode()
+    check(res.len == 16 && res.bytes[0] == 57 && res.bytes[8] == 4 && res.bytes[1] == 0 &&
+          res.bytes[3] == 0, "a Resolve is its max, the name in an area")
+    check(roundtrip(Request.resolve(16)), "a Resolve round-trips")
+
+    // FLAG_NOWAIT: the ops a peer holds take it, no other.
+    check(nowait_roundtrip(Request.accept().nowait(), true) &&
+          nowait_roundtrip(Request.connect(&peer()).nowait(), true) &&
+          nowait_roundtrip(Request.send(5, 0).nowait(), true) &&
+          nowait_roundtrip(Request.recv(5, 0).nowait(), true) &&
+          nowait_roundtrip(Request.send_to(5, 0, &peer()).nowait(), true),
+          "an Accept, Connect, Send and Recv may be answered at once")
+    let held = [Request.listen(1), Request.shutdown(0), Request.sock_name(0), Request.get_opt(1, 4),
+                Request.make_pair(0)]
+    i = 0
+    while i < held.len() {
+        check(refused(held[i].nowait().encode(), WireError.Flags(FLAG_NOWAIT)), "a flag on a socket op nothing holds")
+        i = i + 1
+    }
+    check(refused(Request.bind(&peer()).nowait().encode(), WireError.Flags(FLAG_NOWAIT | FLAG_INLINE)),
+          "nor on a Bind")
+    check(refused(Request.resolve(1).nowait().encode(), WireError.Flags(FLAG_NOWAIT)),
+          "nor on a Resolve")
+    var tok = Request.recv(5, 0).nowait()
+    tok.flags = tok.flags | FLAG_TOKEN
+    check(refused(tok.encode(), WireError.Flags(FLAG_NOWAIT | FLAG_TOKEN)), "a token does not make a socket op a piece")
+
+    // Malformed records, each by name.
+    var bare = Frame.zeroed(8)
+    bare.bytes[0] = 48
+    check(refused(bare, WireError.Length(8)), "a Bind with no record")
+    var noflag = bind
+    noflag.bytes[1] = 0
+    noflag.bytes[3] = 0
+    noflag.len = 8
+    check(refused(noflag, WireError.Length(8)), "a Bind whose head says no inline bytes")
+    var cut = bind
+    cut.len = 47
+    check(refused(cut, WireError.Length(47)), "a record cut short, by the message")
+    var short = bind
+    short.bytes[3] = 23
+    short.len = 47
+    check(refused(short, WireError.Length(47)), "a record cut short, by the head")
+    var long = bind
+    long.bytes[3] = 25
+    long.len = 49
+    check(refused(long, WireError.Length(49)), "a record that is 25 bytes")
+    var trail = bind
+    trail.len = 49
+    check(refused(trail, WireError.Length(49)), "a byte after the record")
+    var wide = bind
+    wide.bytes[3] = 104
+    wide.len = 128
+    check(refused(wide, WireError.Length(128)), "a record that is the whole body")
+    var huge = bind
+    huge.bytes[3] = 105
+    check(refused(huge, WireError.Length(48)), "inline bytes past the body")
+    var family = bind
+    family.bytes[INLINE_DATA_AT] = 10
+    check(address_refused(family, WireError.UnknownFamily(10)), "a family the protocol lacks")
+    family.bytes[INLINE_DATA_AT] = 0
+    check(address_refused(family, WireError.UnknownFamily(0)), "family 0")
+    family.bytes[INLINE_DATA_AT] = 2
+    family.bytes[INLINE_DATA_AT + 1] = 1
+    check(address_refused(family, WireError.UnknownFamily(0x102)), "a family whose high byte is set")
+    var scope = bind
+    scope.bytes[INLINE_DATA_AT + 4] = 1
+    check(address_refused(scope, WireError.Reserved), "a scope word that is not zero")
+    var tail = bind
+    tail.bytes[INLINE_DATA_AT + 23] = 1
+    check(address_refused(tail, WireError.Reserved), "room past an IPv4 address that is not zero")
+    var mid = bind
+    mid.bytes[INLINE_DATA_AT + 12] = 1
+    check(address_refused(mid, WireError.Reserved), "room just past the address")
+    check(WireError.UnknownFamily(10).status() == NsErr.EAFNOSUPPORT &&
+          WireError.Reserved.status() == NsErr.EINVAL, "a family is EAFNOSUPPORT, a reserved byte EINVAL")
+    var lone = connect
+    lone.bytes[0] = 51
+    lone.len = 8
+    check(refused(lone, WireError.Length(8)), "a Connect with no record")
+    check(Request.bind(&peer()).address().is_ok() && Request.accept().address().is_err(),
+          "address() wants the record")
+
+    // A Send's record is optional, but whole.
+    var sh = Request.send(5, 0).encode()
+    check(Request.decode(&sh).is_ok(), "a Send needs no address")
+    var scut = to
+    scut.len = 47
+    check(refused(scut, WireError.Length(47)), "a Send's record cut short")
+    var strail = to
+    strail.len = 49
+    check(refused(strail, WireError.Length(49)), "a byte after a Send's record")
+    var sone = to
+    sone.bytes[3] = 4
+    sone.len = 28
+    check(refused(sone, WireError.Length(28)), "a Send's record of 4 bytes")
+
+    // The ops with no inline bytes refuse them.
+    let plain_ops = [Request.listen(1), Request.accept(), Request.shutdown(0), Request.sock_name(0),
+                     Request.recv(5, 0), Request.make_pair(0), Request.resolve(1)]
+    i = 0
+    while i < plain_ops.len() {
+        let inl = plain_ops[i].with_inline(&name, 3).encode()
+        check(refused(inl, WireError.Flags(FLAG_INLINE)), "inline bytes on an op that takes none, op {i}")
+        i = i + 1
+    }
+    // A SockOpt's four words reach the inline room's start, so the message is made by hand.
+    var opt = Request.get_opt(1, 4).encode()
+    opt.bytes[1] = FLAG_INLINE
+    opt.bytes[3] = 3
+    opt.len = 44
+    check(refused(opt, WireError.Flags(FLAG_INLINE)), "inline bytes on a SockOpt")
+    // Resolve's name is an area's: inline bytes are refused, whatever they hold.
+    let inl = Request.resolve(1).with_inline(&name, 3).encode()
+    check(refused(inl, WireError.Flags(FLAG_INLINE)), "a Resolve with an inline name")
+    let inl0 = Request.resolve(1).with_inline(&name, 0).encode()
+    check(refused(inl0, WireError.Flags(FLAG_INLINE)), "a Resolve with an empty inline name")
+    // Words short.
+    var words = Frame.zeroed(8)
+    words.bytes[0] = 54
+    check(refused(words, WireError.Length(8)), "a SockOpt with no words")
+    words.bytes[0] = 55
+    check(refused(words, WireError.Length(8)), "a Send with no words")
+    words.bytes[0] = 49
+    check(refused(words, WireError.Length(8)), "a Listen with no words")
+}
+
+/// The socket replies.
+func socket_replies() {
+    let af = Reply.address(&peer())
+    check(af.len == 32 && af.bytes[0] == 0 && af.bytes[8] == 2 && af.bytes[10] == 0x90 && af.bytes[11] == 0x1F &&
+          af.bytes[16] == 10 && af.bytes[19] == 15, "an address answer holds the record from 8")
+    check((try! Reply.address_of(&af)) == peer(), "an address answer reads back")
+    var cutf = af
+    cutf.len = 31
+    check(Reply.address_of(&cutf).is_err(), "an address answer cut short")
+    var longf = af
+    longf.len = 33
+    check(Reply.address_of(&longf).is_err(), "an address answer with a byte more")
+    var fam = af
+    fam.bytes[8] = 7
+    check(Reply.address_of(&fam).is_err(), "an address answer of another family")
+    var res = af
+    res.bytes[12] = 1
+    check(Reply.address_of(&res).is_err(), "an address answer with a reserved byte")
+
+    // Recv: with and without the sender.
+    let stream = Received(count: 5, total: 5, cut: false, from: None)
+    let sf = Reply.received(&stream)
+    check(sf.len == 24 && sf.bytes[1] == 0 && sf.bytes[8] == 5 && sf.bytes[16] == 5, "a stream's Recv answer")
+    check((try! Reply.received_of(&sf)) == stream, "reads back")
+    let dgram = Received(count: 100, total: 1500, cut: true, from: peer())
+    let df = Reply.received(&dgram)
+    check(df.len == 48 && df.bytes[1] == RECV_CUT && df.bytes[8] == 100 && df.bytes[16] == 0xDC &&
+          df.bytes[17] == 5 && df.bytes[24] == 2 && df.bytes[26] == 0x90 && df.bytes[32] == 10,
+          "a datagram's answer is cut and has the sender")
+    check((try! Reply.received_of(&df)) == dgram, "reads back, cut and all")
+    var odd = df
+    odd.len = 30
+    check(Reply.received_of(&odd).is_err(), "a Recv answer of 30 bytes")
+    odd.len = 25
+    check(Reply.received_of(&odd).is_err(), "of 25 bytes")
+    odd.len = 49
+    check(Reply.received_of(&odd).is_err(), "of 49 bytes")
+    odd = df
+    odd.len = 23
+    check(Reply.received_of(&odd).is_err(), "of 23 bytes")
+    var flags = df
+    flags.bytes[1] = 2
+    check(Reply.received_of(&flags).is_err(), "a flag the answer lacks")
+    var more = df
+    more.bytes[8] = 0xFF
+    more.bytes[9] = 0xFF
+    check(Reply.received_of(&more).is_err(), "more bytes than the datagram had")
+    var from = df
+    from.bytes[24] = 3
+    check(Reply.received_of(&from).is_err(), "a sender of another family")
+
+    // Resolve.
+    var r = Resolved(count: 2, bytes: [0; 64])
+    r.bytes[0] = 93
+    r.bytes[1] = 184
+    r.bytes[2] = 216
+    r.bytes[3] = 34
+    r.bytes[4] = 127
+    r.bytes[7] = 1
+    let rf = Reply.resolved(&r)
+    check(rf.len == 16 && rf.bytes[4] == 2 && rf.bytes[8] == 93 && rf.bytes[11] == 34 && rf.bytes[12] == 127,
+          "a Resolve answer: the count at 4, four bytes each")
+    let back = try! Reply.resolved_of(&rf)
+    check(back == r && back.count == 2 && back.ip(1)[0] == 127 && back.ip(1)[3] == 1, "reads back")
+    check((try! Reply.resolved_of(&Reply.resolved(&Resolved(count: 0, bytes: [0; 64])))).count == 0 &&
+          Reply.resolved(&Resolved(count: 0, bytes: [0; 64])).len == 8, "no address")
+    check(RESOLVE_MAX == 16 && IP4_BYTES == 4, "sixteen of four")
+    let full = Resolved(count: 16, bytes: [7; 64])
+    check(Reply.resolved(&full).len == 72 && (try! Reply.resolved_of(&Reply.resolved(&full))) == full,
+          "sixteen addresses fill 72 bytes")
+    var over = Frame.zeroed((8 + 17 * IP4_BYTES) as UInt)
+    over.bytes[4] = 17
+    check(Reply.resolved_of(&over).is_err(), "seventeen addresses in a frame that holds them are refused")
+    var wide = Reply.resolved(&r)
+    wide.bytes[4] = 3
+    check(Reply.resolved_of(&wide).is_err(), "a count the frame does not hold")
+    var fewer = Reply.resolved(&r)
+    fewer.bytes[4] = 1
+    check(Reply.resolved_of(&fewer).is_err(), "a frame longer than its count")
+    var huge = Reply.resolved(&r)
+    huge.bytes[7] = 0x80
+    check(Reply.resolved_of(&huge).is_err(), "a count with its top bit set")
+    check(Reply.resolved_of(&Frame.zeroed(7)).is_err(), "a Resolve answer cut before its count")
+}
+
+/// The errors and the kind the sockets add.
+func socket_errors() {
+    check(NsErr.ENOTSOCK as UInt8 == 88 && NsErr.EDESTADDRREQ as UInt8 == 89 &&
+          NsErr.EMSGSIZE as UInt8 == 90 && NsErr.EPROTOTYPE as UInt8 == 91 &&
+          NsErr.ENOPROTOOPT as UInt8 == 92 && NsErr.EPROTONOSUPPORT as UInt8 == 93 &&
+          NsErr.EOPNOTSUPP as UInt8 == 95 && NsErr.EAFNOSUPPORT as UInt8 == 97 &&
+          NsErr.EADDRINUSE as UInt8 == 98 && NsErr.EADDRNOTAVAIL as UInt8 == 99 &&
+          NsErr.ENETDOWN as UInt8 == 100 && NsErr.ENETUNREACH as UInt8 == 101 &&
+          NsErr.ECONNABORTED as UInt8 == 103 && NsErr.ECONNRESET as UInt8 == 104 &&
+          NsErr.ENOBUFS as UInt8 == 105 && NsErr.EISCONN as UInt8 == 106 &&
+          NsErr.ENOTCONN as UInt8 == 107 && NsErr.ETIMEDOUT as UInt8 == 110 &&
+          NsErr.ECONNREFUSED as UInt8 == 111 && NsErr.EHOSTUNREACH as UInt8 == 113 &&
+          NsErr.EALREADY as UInt8 == 114 && NsErr.EINPROGRESS as UInt8 == 115,
+          "the network's errors are Linux's numbers")
+    check(NsErr.from(raw: 94).is_none() && NsErr.from(raw: 96).is_none() &&
+          NsErr.from(raw: 102).is_none() && NsErr.from(raw: 108).is_none() &&
+          NsErr.from(raw: 112).is_none() && NsErr.from(raw: 116).is_none() &&
+          NsErr.from(raw: 40).is_none() && NsErr.from(raw: 87).is_none(), "no other status")
+    check(Reply.status(NsErr.EINPROGRESS).bytes[0] == 115 &&
+          (try! Reply.status(NsErr.ECONNREFUSED).status()) == NsErr.ECONNREFUSED, "a status reads back")
+    check(FileKind.Socket as UInt8 == 6 && FileKind.from(raw: 6) == FileKind.Socket &&
+          FileKind.from(raw: 7).is_none() && FileKind.from(raw: 0).is_none(), "the kind is 6")
+    let o = Reply.opened(&OpenedFile(kind: FileKind.Socket, size: 0))
+    check(o.bytes[1] == 6 && (try! Reply.opened_of(&o)).kind == FileKind.Socket, "an open answers it")
+    var bad = o
+    bad.bytes[1] = 7
+    check(Reply.opened_of(&bad).is_err(), "and 7 is no kind")
+    let st = NsStat(dev: 1, rdev: 0, kind: FileKind.Socket, mode: 0x1B6, nlink: 1, ino: 3, size: 0,
+                    blocks: 0, atime_sec: 0, atime_nsec: 0, mtime_sec: 0, mtime_nsec: 0,
+                    ctime_sec: 0, ctime_nsec: 0)
+    check((try! Reply.stat_of(&Reply.stat(&st))).kind == FileKind.Socket, "a stat carries it")
 }

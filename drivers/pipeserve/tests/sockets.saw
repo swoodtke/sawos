@@ -1,0 +1,34 @@
+// A pipe is no socket: each socket op sent to an end is answered as an op the
+// protocol lacks is, `ENOSYS`, and the pipe is as it was. The pair op, which is
+// the service's, is `EINVAL` on a pipe's end like every service op.
+
+import nscore.areas.{Source}
+import nscore.fake.{Lent, Net}
+import nsproto.{NsErr, Request, SockAddr}
+import pipeserve.harness.{check, make_pipe, serve, test_core, test_store}
+
+func main() {
+    var net = Net.new()
+    var store = test_store()
+    var core = test_core(64)
+    let ends = make_pipe(&var net, &var core, &var store, 7, 0)
+    let peer = SockAddr.inet([10, 0, 2, 2], 80)
+    let requests = [Request.bind(&peer), Request.listen(4), Request.accept(), Request.connect(&peer),
+                    Request.shutdown(2), Request.sock_name(0), Request.get_opt(1, 4),
+                    Request.send(8, 0), Request.send_to(8, 0, &peer), Request.recv(8, 0),
+                    Request.resolve(4), Request.accept().nowait()]
+    for i in 0..requests.len() {
+        for way in 0..2 {
+            let slot = if way == 0 { ends.read } else { ends.write }
+            let e = net.call(0, Source.Desc(slot), &requests[i], 7, Lent.absent(), Lent.absent())
+            serve(&var net, 0, &var core, &var store)
+            check(net.answered(e) && net.status(e) == NsErr.ENOSYS,
+                  "socket op {requests[i].op as UInt8} on a pipe's end is an op it lacks")
+        }
+    }
+    check(core.pipes_open() == 1 && core.ends_open() == 2 && core.held_count() == 0,
+          "the pipe is as it was")
+    let e = net.call(0, Source.Desc(ends.write), &Request.make_pair(0), 7, Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var core, &var store)
+    check(net.status(e) == NsErr.EINVAL, "a pair is not made on an end")
+}

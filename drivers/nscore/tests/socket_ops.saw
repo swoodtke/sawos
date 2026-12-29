@@ -1,0 +1,47 @@
+// A tree holds files and no sockets: each socket op, sent to a file, a
+// directory or a device, is answered as an op the protocol lacks is, `ENOSYS`,
+// and changes nothing. The pair op is a service's, and arrives on the
+// namespace connection as the pipe service's op does.
+
+import nscore.{NsCore, Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{check, open_at, serve, test_core}
+import nscore.testfs.{TestFs}
+import nsproto.{FileKind, NsErr, NsOp, Request, SockAddr}
+
+func main() {
+    let peer = SockAddr.inet([127, 0, 0, 1], 80)
+    let requests = [Request.bind(&peer), Request.listen(4), Request.accept(), Request.connect(&peer),
+                    Request.shutdown(2), Request.sock_name(0), Request.get_opt(1, 4),
+                    Request.set_opt(1, 2, 1), Request.send(8, 0), Request.send_to(8, 0, &peer),
+                    Request.recv(8, 0), Request.resolve(4),
+                    Request.accept().nowait(), Request.recv(8, 0).nowait()]
+    for i in 0..requests.len() {
+        on("/f", &requests[i], i)
+        on("/d", &requests[i], i)
+        on("/dev", &requests[i], i)
+    }
+}
+
+func on(path: String, req: &Request, i: Int) {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = test_core(false)
+    let f = fs.add_filled("/f", 100, 0x52)
+    fs.add_dir("/d")
+    fs.add_node("/dev", FileKind.CharDevice)
+    var flags: UInt32 = 0x20_0002
+    if path.equals("/d") { flags = 0 }
+    let slot = open_at(&var net, 0, &var core, &var fs, 1, path, flags)
+    let ops = net.area_ops
+    let e = net.call(0, Source.Desc(slot), &req, 7, Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(net.answered(e) && net.status(e) == NsErr.ENOSYS,
+          "socket op {req.op as UInt8} (request {i}) on {path} is an op the server lacks")
+    check(fs.others == 0, "the tree is not asked")
+    check(net.area_ops == ops && fs.writes == 0 && fs.size_of(f) == 100 &&
+          core.descs.items[slot].offset == 0, "and changes nothing")
+    let st = net.call(0, Source.Desc(slot), &Request.fstat(), 7, Lent.absent(), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(net.status(st) == NsErr.Ok, "and its owner is served after it")
+}
