@@ -1,0 +1,127 @@
+// How many files one program can hold open at once, and what stops it: files of
+// `/tmp`, which it writes and reads, and then one file of the archive and one of
+// `/dev` again and again, all of them open together. It gives the last two kinds
+// back, since a program is started from a file of the archive, starts a second
+// program beside it that opens its first of `/tmp`, and closes the rest.
+//
+// In this order, each line starting with its step:
+//   opened   how many were open when the next was refused, and why;
+//   held     each of them holds what was written to it;
+//   archive  the same count for the archive, with those of `/tmp` open;
+//   dev      and for `/dev`, with both open;
+//   beside   a second program, started while all are open, opens a file of its
+//            own;
+//   closed   one more can be opened once they are closed.
+
+import std.data.{Data}
+import std.env.{Env}
+import std.file.{File}
+import std.path.{Path}
+import std.process.{Command}
+import std.systemerror.{SystemError, SystemErrorKind}
+
+/// More than any table allows, so a refusal is what ends the opening.
+static ATTEMPTS: Int = 300
+
+func main() -> Int {
+    let mode = try Env.argument(1) catch { "parent" }
+    if mode == "child" {
+        return second()
+    }
+    parent()
+    0
+}
+
+/// The second program: its first file of `/tmp`.
+func second() -> Int {
+    match File.open_update(Path(s: "tmp/many-second")) {
+        case Ok(_) -> {
+            print("beside: the second program opens its first file true")
+            return 0
+        },
+        case Err(e) -> {
+            print("beside: the second program opens its first file {}", e.kind())
+            return 1
+        },
+    }
+}
+
+/// Opens the file at `path` until it is refused, says how many times under
+/// `label`, and hands the open ones over.
+func fill(label: String, path: String) -> Vector<File> {
+    var held = Vector<File>()
+    var refusal = "none"
+    while held.len() < ATTEMPTS {
+        match File.open(Path(s: path)) {
+            case Ok(file) -> { try! held.push(move file) },
+            case Err(e) -> {
+                refusal = "{e.kind()}"
+                break
+            },
+        }
+    }
+    print("{}: {} files, and then {}", label, held.len(), refusal)
+    move held
+}
+
+/// `fill` for the archive and `/dev`, which hold all they are given at once.
+func read_only() {
+    let archive = fill("archive", "/bin/std-many")
+    let dev = fill("dev", "/dev/null")
+    let _ = move archive
+    let _ = move dev
+}
+
+func parent() {
+    var held = Vector<File>()
+    var refusal = "none"
+    var n = 0
+    while n < ATTEMPTS {
+        match File.open_update(Path(s: "tmp/many-{n}")) {
+            case Ok(file) -> {
+                try! held.push(move file)
+                n = n + 1
+            },
+            case Err(e) -> {
+                refusal = "{e.kind()}"
+                break
+            },
+        }
+    }
+    print("opened: {} files, and then {}", held.len(), refusal)
+    var wrote = true
+    var i = 0
+    while i < held.len() {
+        let text = try! "file {i}".to_data()
+        match held[i].write(text) {
+            case Ok(_) -> {},
+            case Err(_) -> { wrote = false },
+        }
+        i = i + 1
+    }
+    var intact = true
+    i = 0
+    while i < held.len() {
+        let _ = try! held[i].seek_start(0)
+        let back = try! held[i].read()
+        if try! back.to_string() != "file {i}" {
+            intact = false
+        }
+        i = i + 1
+    }
+    print("held: each file holds what was written to it {}", wrote && intact)
+    read_only()
+    var child = Command(program: try! Env.argument(0))
+    try! child.arg("child")
+    match child.wait() {
+        case Ok(status) -> print("beside: {}", status),
+        case Err(e) -> print("beside: could not start {}", e.kind()),
+    }
+    while held.len() > 0 {
+        held.truncate(to: held.len() - 1)
+    }
+    match File.open_update(Path(s: "tmp/many-again")) {
+        case Ok(_) -> print("closed: one more opens true"),
+        case Err(e) -> print("closed: one more opens {}", e.kind()),
+    }
+}

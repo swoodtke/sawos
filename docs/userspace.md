@@ -501,6 +501,18 @@ there is nobody to ask, and "nobody has this number" would be another answer. Th
 0 of the four users of a process is only a number. `Env.variables()` lists the
 process's own table, every entry as it is, one that is no text too.
 
+**How many files a program can count on.** In an image over `images/std-arm64.toml`,
+one program that is alone holds 64 files open at once in `/tmp` and 32 in the
+archive and in `/dev`. A server's table of open descriptions is 256 places in
+`tmpfs` and 128 in the others (its `pipes` row less one), and a client is granted a
+place while it holds fewer than are left less half the table (`nscore`'s `share`):
+alone, a quarter of the table, and a program that starts after it half of what is
+left of the shared half, a second the half of that, so that every program has its
+first whatever the others hold. The next file is `ResourcesExhausted`. Starting a
+program opens its file in the archive for a moment, so a program that holds all 32
+there has to give one back before it can start another. A program's own descriptors are 256 (`sosstd`'s table), which is not the first bound it meets.
+An image that states its own rows has the counts they make.
+
 **What it does not have.** A lock on an open file is `Unsupported`, and there are
 no symbolic links. Sockets are not served: a program that names one does not
 link. A file's change descriptor, the terminal's seams and the memory of a group
