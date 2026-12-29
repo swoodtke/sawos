@@ -373,6 +373,20 @@ program that runs over its stack ends by `SIGSEGV`, and `procd` says on the
 console that it did. The heap grows in the same pool, by chunks, beside the
 other processes'.
 
+**What its parent gave it, it takes by number.** `File.inherited(number: n)`
+takes descriptor `n` (3 or above) as a `File`, and says what its open file is
+open for: the spawn record's flags, reading, writing or both. The record's
+descriptors are the inherited ones, each until the program takes it: a second
+`inherited` of the number, a number the program opened, duplicated or put a
+description on itself, one it closed and used again, and a copy of an inherited
+descriptor are `InvalidDescriptor`; 0, 1 and 2 are `InvalidArgument`, and are
+`File.stdin()`, `stdout()` and `stderr()`. A read of a descriptor open for
+writing only, and a write of one open for reading only, are refused at once as
+`InvalidDescriptor`, in a task as in a thread. `File.pipe()` makes a pipe whose
+ends a child is given by `redirect_stdin`, `redirect_stdout` and `pass`; its
+writing end raises no signal in the program that made it, and a write to a pipe
+nobody reads ends the program that was given the end by `SIGPIPE`.
+
 **What it says goes to its descriptors.** `print` writes to descriptor 1, and a
 write to a pipe nobody reads ends the program as `SIGPIPE` would. A panic's text
 goes to descriptor 2 in a bounded time, and the process ends by `SIGABRT`; when

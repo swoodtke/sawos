@@ -282,10 +282,18 @@ def judge_program(d, base, result, out, err):
             lines = [l for l in out if not l.startswith("panic at ")]
             if lines != [own(t) for t in d.prints]:
                 return _first_difference(lines, [own(t) for t in d.prints])
-        return None
+        return _held_to_streams(
+            d, own, [l for l in out if not l.startswith("panic at ")], err)
     want_exit = d.exit if d.exit is not None else (d.exits or 0)
     if result != f"exit={want_exit}":
         return f"it ended {result}, the header says exit={want_exit}"
+    return _held_to_streams(d, own, out, err)
+
+
+def _held_to_streams(d, own, out, err):
+    """None when the lines `out` and `err` a program printed hold what its
+    header states of its standard output and standard error, whether it ended
+    or panicked; else the first way they do not."""
     cursor = 0
     body = "\n".join(out)
     for want in d.output_contains:
@@ -306,7 +314,7 @@ def judge_program(d, base, result, out, err):
         want = [own(t) for t in d.output]
         if got != want:
             return _first_difference(got, want)
-    if d.prints is not None:
+    if d.prints is not None and not d.panic:
         want = [own(t) for t in d.prints]
         if out != want:
             return _first_difference(out, want)
@@ -523,6 +531,8 @@ _PROGRAMS = {
     "compiler/tests/run/two_lines.saw": "// prints: a\n// prints: b\nfunc main() {}\n",
     "tests/corpus/panics.saw": ("// EXPECT: panic\n"
                                 "// EXPECT-PANIC-CONTAINS: panics.saw:3: boom\n"
+                                "// EXPECT-OUTPUT:\n// before\n"
+                                "// EXPECT-STDERR-CONTAINS: note\n"
                                 "func main() {}\n"),
     "tests/corpus/exits.saw": ("// EXPECT: success\n// EXPECT-EXIT: 3\n"
                                "// EXPECT-OUTPUT:\n// hello\nfunc main() {}\n"),
@@ -560,7 +570,8 @@ by-design = true
 # What the guest prints for each: the lines of the program, then its result.
 _RAN = {
     "r-two-lines": (["a", "b"], [], "exit=0"),
-    "c-panics": ([], ["panic at main.saw:3: boom"], "signal=SIGABRT"),
+    "c-panics": (["before"], ["note", "panic at main.saw:3: boom"],
+                 "signal=SIGABRT"),
     "c-exits": (["hello"], [], "exit=3"),
     "c-stderr": ([], ["warned"], "exit=0"),
     "c-fails": (["y"], [], "exit=0"),
@@ -625,6 +636,11 @@ def _fixtures():
         ("a panic at a line that moved", with_(
             "c-panics", err=["panic at main.saw:4: boom"]),
          "the panic does not contain 'main.saw:3: boom'"),
+        ("a program that panics prints another line", with_(
+            "c-panics", out=["after"]), "output line 1"),
+        ("a program that panics says nothing on standard error", with_(
+            "c-panics", err=["panic at main.saw:3: boom"]),
+         "standard error does not contain 'note'"),
         ("standard error lacks its text", with_("c-stderr", err=["fine"]),
          "standard error does not contain 'warned'"),
         ("an expected failure passes", with_("c-fails", out=["x"]),

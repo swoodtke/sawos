@@ -62,6 +62,15 @@ static W_DIRECTORY: UInt32 = 0x4000
 static W_REMOVEDIR: UInt32 = 0x200
 static AT_NOFOLLOW: UInt32 = 0x100
 
+/// What `inherit` answers for an open file open for reading only, for writing
+/// only and for both, and the numbers it takes: from 3 to what a system call
+/// does.
+public static INHERIT_READ: Int = 1
+public static INHERIT_WRITE: Int = 2
+public static INHERIT_BOTH: Int = 3
+static FIRST_INHERITED: Int = 3
+static LARGEST_DESCRIPTOR: Int = 2_147_483_647
+
 /// The events of `Poll` a writer waits for, as Linux numbers them, and the
 /// codes of the two refusals a stream's writer tells apart.
 static POLLIN: UInt32 = 1
@@ -145,6 +154,12 @@ public struct State: NoCopy {
     /// Each descriptor's description: an index of `descs`, `FREE` or
     /// `RESERVED`.
     private slots: Vector<Int>,
+    /// Whether the descriptor's open file was given to the process at its
+    /// start and nobody has taken it since, indexed as `slots` is. A close
+    /// clears it, so a number used again is not inherited, and so does
+    /// whatever else puts a description on a number, which only ever picks a
+    /// free one.
+    private given: Vector<Bool>,
     private descs: Vector<Desc>,
     /// The canonical path each directory description was opened by, or none
     /// (empty), indexed as `descs` is: what a name a mount covers is reached by
@@ -342,6 +357,23 @@ extension State {
         return
     }
 
+    /// What descriptor `fd`'s open file is open for, if the process was given
+    /// it and nobody took it: the mark is cleared.
+    func take_given(&var self, fd: Int) -> Result<Int, IoError> {
+        if fd >= self.slots.len() || self.slots[fd] < 0 || not self.given[fd] {
+            return IoError.of(NsErr.EBADF)
+        }
+        self.given[fd] = false
+        let mode = self.descs[self.slots[fd]].flags & W_ACCMODE
+        if mode == 0 {
+            return INHERIT_READ
+        }
+        if mode == W_WRONLY {
+            return INHERIT_WRITE
+        }
+        INHERIT_BOTH
+    }
+
     /// Whether the description `d` is unused, which frees it.
     func retire(&var self, d: Int) -> Bool {
         if self.descs[d].refs == 0 && self.descs[d].busy == 0 {
@@ -364,6 +396,7 @@ extension State {
         }
         let d = self.slots[fd]
         self.slots[fd] = FREE
+        self.given[fd] = false
         self.descs[d].refs = self.descs[d].refs - 1
         if self.retire(d) {
             return self.descs[d].conn
@@ -560,6 +593,7 @@ extension Core<K> {
             return IoError.of(NsErr.EINVAL)
         }
         var table = Vector<Int>()
+        var given = Vector<Bool>()
         var descs = Vector<Desc>()
         var root = Vector<UInt8>()
         var pool = Vector<Bool>()
@@ -571,10 +605,11 @@ extension Core<K> {
         n = 0
         while n < settings.descriptors {
             try table.push(FREE) catch { return IoError.of(NsErr.ENOMEM) }
+            try given.push(false) catch { return IoError.of(NsErr.ENOMEM) }
             n = n + 1
         }
         try root.push(0x2F) catch { return IoError.of(NsErr.ENOMEM) }
-        let state = State(slots: move table, descs: move descs, paths: Vector<Vector<UInt8>>(),
+        let state = State(slots: move table, given: move given, descs: move descs, paths: Vector<Vector<UInt8>>(),
                           cwd: move root, umask: 0, tokens: move pool)
         Core(kernel: move kernel, state: Gate.new(move state), list_bytes: settings.list_bytes,
              raw: Atomic(NO_RAW))
@@ -669,6 +704,29 @@ extension Core<K> {
         let got = borrow var s = self.state.lock() {
             s.adopt(fd, &Made(conn: conn, kind: kind, flags: flags))
         }
+        return got
+    }
+
+    /// `adopt` for a descriptor the process was started with: `inherit` takes
+    /// it, once.
+    public func adopt_inherited(&self, fd: Int, conn: Conn, kind: FileKind,
+                                flags: UInt32) -> Result<Void, IoError> {
+        try self.adopt(fd, conn, kind, flags)
+        borrow var s = self.state.lock() { s.given[fd] = true }
+        return
+    }
+
+    /// Take over descriptor `fd`, which the process was started with and
+    /// nobody has taken since: what its open file is open for, `INHERIT_READ`,
+    /// `INHERIT_WRITE` or `INHERIT_BOTH`. The descriptor is no longer inherited
+    /// after, whether or not it stays open. `EINVAL` for a number below 3 or
+    /// past 32 bits, `EBADF` for any other that is not inherited: nothing is
+    /// open there, the program made it, or it was taken before.
+    public func inherit(&self, fd: Int) -> Result<Int, IoError> {
+        if fd < FIRST_INHERITED || fd > LARGEST_DESCRIPTOR {
+            return IoError.of(NsErr.EINVAL)
+        }
+        let got = borrow var s = self.state.lock() { s.take_given(fd) }
         return got
     }
 
@@ -1070,6 +1128,10 @@ extension Core<K> {
     /// the thread until that is so.
     public func readable(&self, fd: Int, wait: Bool) -> Result<Bool, IoError> {
         let lease = try self.hold(fd)
+        if (lease.flags & W_ACCMODE) == W_WRONLY {
+            self.unhold(&lease)
+            return IoError.of(NsErr.EBADF)
+        }
         if lease.kind == FileKind.Regular || lease.kind == FileKind.Directory {
             self.unhold(&lease)
             return true
@@ -1088,7 +1150,9 @@ extension Core<K> {
     public func write_now(&self, fd: Int, bytes: &[UInt8]) -> Result<Int, IoError> {
         let lease = try self.hold(fd)
         var result: Result<Int, IoError> = IoError.of(NsErr.EINVAL)
-        if lease.kind == FileKind.Directory {
+        if (lease.flags & W_ACCMODE) == 0 {
+            result = IoError.of(NsErr.EBADF)
+        } else if lease.kind == FileKind.Directory {
             result = IoError.of(NsErr.EISDIR)
         } else if lease.kind == FileKind.Regular {
             let p = self.write_loop(&lease, &bytes, false, 0, -1)

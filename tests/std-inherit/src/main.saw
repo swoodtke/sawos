@@ -1,0 +1,320 @@
+// What a program takes of the open files its parent gave it, through Saw's
+// standard library and nothing of this system: the program starts itself as its
+// children (the first argument names what a child does) and says what it finds,
+// line by line. The same lines are the output on a Mac and on sawos.
+//
+// With no argument it is the parent, and what it does is, in this order:
+//   file       a file as descriptor 3, read by a child that takes it once,
+//              and finds 0, 1 and 2, a number nothing is open at and the one it
+//              took already refused;
+//   out        the writing end of a pipe as 4, which a task of the parent reads;
+//   in         the reading end as the child's standard input, which a task of
+//              the parent writes;
+//   directions the ends of a pipe read and written the wrong way round, in a
+//              task and in a thread, which is refused at once;
+//   sigpipe    a child that writes to a pipe nobody reads any more is ended by
+//              SIGPIPE, which the parent sees once it lets go of the reader;
+//   duplicate  a duplicate of the writing end keeps the reader from its end;
+//   env        an environment entry that is not text, whole in the child.
+
+import std.data.{Data}
+import std.env.{Env}
+import std.file.{File}
+import std.path.{Path, SystemText}
+import std.process.{Child, Command, ExitStatus}
+import std.systemerror.{SystemError, SystemErrorKind}
+import std.thread.{Thread}
+
+static FILE_NUMBER: Int = 3
+static PIPE_NUMBER: Int = 4
+
+func me() -> String {
+    try! Env.argument(0)
+}
+
+func command(mode: String) -> Command {
+    var c = Command(program: me())
+    try! c.arg(mode)
+    move c
+}
+
+func text_of(data: Data) -> String {
+    try! data.to_string()
+}
+
+func data_of(text: String) -> Data {
+    try! text.to_data()
+}
+
+/// Whether `result` is the failure of kind `kind`.
+func refused_as<T>(result: Result<T, SystemError>, kind: SystemErrorKind) -> Bool {
+    match result {
+        case Ok(_) -> false,
+        case Err(e) -> e.kind() == kind,
+    }
+}
+
+func refused(result: Result<Int, SystemError>) -> Bool {
+    refused_as(result, SystemErrorKind.InvalidDescriptor)
+}
+
+func main() -> Int {
+    let mode = try Env.argument(1) catch { "parent" }
+    if mode == "reads" {
+        return reads()
+    }
+    if mode == "writes" {
+        return writes()
+    }
+    if mode == "echoes" {
+        return echoes()
+    }
+    if mode == "floods" {
+        return floods()
+    }
+    if mode == "env" {
+        return environment()
+    }
+    if mode == "c" {
+        with_c()
+        return 0
+    }
+    parent()
+    return 0
+}
+
+// The children.
+
+/// Takes descriptor 3, a file opened for reading, and reads it.
+func reads() -> Int {
+    var file = try File.inherited(FILE_NUMBER) catch {
+        print("child: no file: {}", error)
+        return 1
+    }
+    let data = try file.read(64) catch {
+        print("child: read: {}", error)
+        return 1
+    }
+    print("child: read '{}'", text_of(data))
+    print("child: a write of it is refused: {}", refused(file.write(data_of("x"))))
+    print("child: 3 again is refused: {}", refused_as(File.inherited(FILE_NUMBER), SystemErrorKind.InvalidDescriptor))
+    var n = 0
+    while n < 3 {
+        print("child: {} is invalid: {}", n, refused_as(File.inherited(n), SystemErrorKind.InvalidArgument))
+        n = n + 1
+    }
+    print("child: nothing at 9: {}", refused_as(File.inherited(9), SystemErrorKind.InvalidDescriptor))
+    return 0
+}
+
+/// Takes descriptor 4, the writing end of a pipe, and writes to it.
+func writes() -> Int {
+    var out = try File.inherited(PIPE_NUMBER) catch {
+        print("child: no pipe: {}", error)
+        return 1
+    }
+    let _ = try out.write(data_of("from the child")) catch {
+        print("child: write: {}", error)
+        return 1
+    }
+    print("child: a read of the writing end is refused: {}", refused_as(out.read(8), SystemErrorKind.InvalidDescriptor))
+    return 0
+}
+
+/// Says what its standard input holds.
+func echoes() -> Int {
+    var input = File.stdin()
+    let text = read_all_of(&var input)
+    print("child: standard input was {} bytes", text.len())
+    return 0
+}
+
+/// Writes to descriptor 4 until a signal ends it.
+func floods() -> Int {
+    let out = try File.inherited(PIPE_NUMBER) catch { return 1 }
+    var n = 0
+    while n < 100000 {
+        let _ = out.write(data_of("0123456789"))
+        n = n + 1
+    }
+    return 0
+}
+
+/// Says the bytes of one variable.
+func environment() -> Int {
+    for variable in try! Env.variables() {
+        if variable.name.is("INHERIT_RAW") {
+            let bytes = variable.value.bytes()
+            var i = 0
+            var line = ""
+            while i < bytes.len() {
+                line = "{line} {bytes[i]}"
+                i = i + 1
+            }
+            print("child: the value is{line}")
+        }
+    }
+    return 0
+}
+
+// The parent.
+
+/// Everything `file` has to read, up to its end.
+func read_all_of(file: &var File) -> String {
+    var out = ""
+    while true {
+        let data = try file.read(64) catch {
+            return "{out} (error {error})"
+        }
+        if data.is_empty() {
+            return out
+        }
+        let piece = text_of(data)
+        out = "{out}{piece}"
+    }
+    out
+}
+
+func read_all(reader: File) -> String {
+    var file = move reader
+    read_all_of(&var file)
+}
+
+func write_all(writer: File, text: String) -> Int {
+    let file = move writer
+    let wrote = try file.write(data_of(text)) catch { return -1 }
+    wrote
+}
+
+func says(what: String, status: ExitStatus) {
+    print("{}: the child {}", what, status)
+}
+
+func parent() {
+    file()
+    out()
+    input()
+    directions()
+    sigpipe()
+    duplicate()
+    environ()
+}
+
+func file() {
+    let made = try! File.create(Path(s: "/tmp/std-inherit.txt"))
+    let _ = try! made.write(data_of("from the file"))
+    let _ = move made
+    let opened = try! File.open(Path(s: "/tmp/std-inherit.txt"))
+    var c = command("reads")
+    try! c.pass(move opened, FILE_NUMBER)
+    says("file", try! c.wait())
+    let _ = File.remove(Path(s: "/tmp/std-inherit.txt"))
+}
+
+func out() {
+    let (made, writer) = try! File.pipe()
+    var c = command("writes")
+    try! c.pass(move writer, PIPE_NUMBER)
+    let child = try! c.spawn()
+    // The parent's copy was given away: the reader ends with the child.
+    let group = TaskGroup()
+    let reading = group.spawn(read_all(move made))
+    let got = reading.join()
+    says("out", try! child.wait())
+    print("out: the parent read '{}'", got)
+}
+
+func input() {
+    let (made, writer) = try! File.pipe()
+    var c = command("echoes")
+    try! c.redirect_stdin(&made)
+    let child = try! c.spawn()
+    let _ = move made
+    let group = TaskGroup()
+    let writing = group.spawn(write_all(move writer, "one\ntwo\n"))
+    let wrote = writing.join()
+    says("in", try! child.wait())
+    print("in: the parent wrote {} bytes", wrote)
+}
+
+func wrong_way(reader: File, writer: File) -> Int {
+    var r = move reader
+    var w = move writer
+    var count = 0
+    if refused_as(w.read(8), SystemErrorKind.InvalidDescriptor) {
+        count = count + 1
+    }
+    if refused(r.write(data_of("x"))) {
+        count = count + 1
+    }
+    count
+}
+
+func wrong_way_thread(reader: File, writer: File) blocking -> Int {
+    wrong_way(move reader, move writer)
+}
+
+func directions() {
+    let (r1, w1) = try! File.pipe()
+    let group = TaskGroup()
+    let task = group.spawn(wrong_way(move r1, move w1))
+    print("directions: a task is refused {} of 2", task.join())
+    let (r2, w2) = try! File.pipe()
+    var thread = try! Thread.spawn { [move r2, move w2] in wrong_way_thread(move r2, move w2) }
+    print("directions: a thread is refused {} of 2", thread.join())
+}
+
+func sigpipe() {
+    let (made, writer) = try! File.pipe()
+    var c = command("floods")
+    try! c.pass(move writer, PIPE_NUMBER)
+    let child = try! c.spawn()
+    var reader = move made
+    let first = try! reader.read(4)
+    print("sigpipe: read {} bytes", first.len())
+    // The reader goes while the child writes.
+    let _ = move reader
+    print("sigpipe: the child {}", try! child.wait())
+}
+
+func duplicate() {
+    let (made, writer) = try! File.pipe()
+    let copy = try! writer.duplicate()
+    let _ = move writer
+    let _ = try! copy.write(data_of("through the copy"))
+    var reader = move made
+    print("duplicate: read '{}'", text_of(try! reader.read(64)))
+    let _ = move copy
+    let end = try! reader.read(64)
+    print("duplicate: the end once the copy is closed: {}", end.is_empty())
+}
+
+func environ() {
+    var raw = Data()
+    try! raw.push(0xFF)
+    try! raw.push(0x41)
+    var c = command("env")
+    try! c.env(try! SystemText(text: "INHERIT_RAW"), try! SystemText(bytes: raw))
+    says("env", try! c.wait())
+}
+
+/// A child written in C is given the same: a file as 3 and a pipe's end as 4.
+/// Its program is in the guest's archive and not on a host, so this is a run
+/// of its own.
+func with_c() {
+    let made = try! File.create(Path(s: "/tmp/std-inherit.txt"))
+    let _ = try! made.write(data_of("from the file"))
+    let _ = move made
+    let opened = try! File.open(Path(s: "/tmp/std-inherit.txt"))
+    let (pipe_reader, writer) = try! File.pipe()
+    var c = Command(program: "/bin/inherit-c")
+    try! c.pass(move opened, FILE_NUMBER)
+    try! c.pass(move writer, PIPE_NUMBER)
+    let child = try! c.spawn()
+    let group = TaskGroup()
+    let reading = group.spawn(read_all(move pipe_reader))
+    let got = reading.join()
+    says("c", try! child.wait())
+    print("c: the parent read '{}'", got)
+    let _ = File.remove(Path(s: "/tmp/std-inherit.txt"))
+}

@@ -1,0 +1,128 @@
+// `inherit`: a descriptor the process was started with is taken once, and then
+// says what its open file is open for; one the program made, one taken before,
+// one closed and used again, and a copy of one are none, and the numbers below 3
+// are no inherited file's. A descriptor open for one direction only is refused
+// at once for the other by the two questions that say whether to wait.
+
+import nscore.testfs.{TestFs}
+import nsproto.{FileKind}
+import sosstd.core.{INHERIT_BOTH, INHERIT_READ, INHERIT_WRITE}
+import sosstd.harness.{DESCRIPTORS, bytes, check, code_of, core_for}
+import sosstd.kernel.{Conn}
+import sosstd.meta.{Access, OpenFlags}
+
+static EBADF: Int = 9
+static EINVAL: Int = 22
+static READ_ONLY: UInt32 = 0
+static WRITE_ONLY: UInt32 = 1
+static READ_WRITE: UInt32 = 2
+
+func tree() -> TestFs {
+    var t = TestFs.new()
+    let _ = t.add_file("/a", "hello")
+    let _ = t.add_node("/pipe", FileKind.Pipe)
+    t
+}
+
+func main() {
+    modes()
+    taken_once()
+    never_given()
+    closed_and_again()
+    copies()
+    standard_numbers()
+    directions()
+}
+
+func modes() {
+    let core = core_for(tree())
+    try! core.adopt_inherited(3, Conn(id: 30), FileKind.Pipe, READ_ONLY)
+    try! core.adopt_inherited(4, Conn(id: 31), FileKind.Pipe, WRITE_ONLY)
+    try! core.adopt_inherited(5, Conn(id: 32), FileKind.Pipe, READ_WRITE)
+    check(try! core.inherit(3) == INHERIT_READ, "an open file for reading says 1")
+    check(try! core.inherit(4) == INHERIT_WRITE, "for writing says 2")
+    check(try! core.inherit(5) == INHERIT_BOTH, "for both says 3")
+}
+
+func taken_once() {
+    let core = core_for(tree())
+    try! core.adopt_inherited(3, Conn(id: 30), FileKind.Pipe, READ_ONLY)
+    check(try! core.inherit(3) == INHERIT_READ, "the first take")
+    check(code_of(&core.inherit(3)) == EBADF, "the second is refused")
+    check(try! core.kind(3) == FileKind.Pipe, "and the descriptor is still open")
+}
+
+func never_given() {
+    let core = core_for(tree())
+    let a = bytes("/a")
+    let one = try! core.open(&a[..], OpenFlags.of(Access.ReadOnly), 0)
+    check(one < 3, "the program's own file takes the lowest number")
+    let own = try! core.dup_from(one, 3)
+    check(code_of(&core.inherit(own)) == EBADF, "a file the program opened is no inherited one")
+    try! core.adopt(7, Conn(id: 33), FileKind.Pipe, READ_ONLY)
+    check(code_of(&core.inherit(7)) == EBADF, "a description put on a number is none")
+    check(code_of(&core.inherit(9)) == EBADF, "nothing open there")
+    check(code_of(&core.inherit(DESCRIPTORS)) == EBADF, "a number past the table")
+    check(code_of(&core.inherit(2_147_483_647)) == EBADF, "the largest number")
+}
+
+func closed_and_again() {
+    let core = core_for(tree())
+    try! core.adopt_inherited(3, Conn(id: 30), FileKind.Pipe, READ_ONLY)
+    try! core.close(3)
+    check(code_of(&core.inherit(3)) == EBADF, "a closed one")
+    try! core.adopt(3, Conn(id: 31), FileKind.Pipe, WRITE_ONLY)
+    check(code_of(&core.inherit(3)) == EBADF, "a number used again is no inherited one")
+    // The same, with the number found by the table and not named.
+    try! core.adopt_inherited(4, Conn(id: 32), FileKind.Pipe, READ_ONLY)
+    try! core.close(4)
+    let a = bytes("/a")
+    var n = 0
+    while n < 4 {
+        let _ = try! core.open(&a[..], OpenFlags.of(Access.ReadOnly), 0)
+        n = n + 1
+    }
+    check(code_of(&core.inherit(4)) == EBADF, "a file opened on the number")
+}
+
+func copies() {
+    let core = core_for(tree())
+    try! core.adopt_inherited(3, Conn(id: 30), FileKind.Pipe, READ_WRITE)
+    let twin = try! core.dup_from(3, 8)
+    check(code_of(&core.inherit(twin)) == EBADF, "a copy is not inherited")
+    check(try! core.inherit(3) == INHERIT_BOTH, "the original is")
+    check(code_of(&core.inherit(3)) == EBADF, "once")
+    try! core.close(3)
+    check(code_of(&core.inherit(twin)) == EBADF, "and the copy stays none")
+}
+
+func standard_numbers() {
+    let core = core_for(tree())
+    try! core.adopt_inherited(0, Conn(id: 20), FileKind.Pipe, READ_ONLY)
+    try! core.adopt_inherited(1, Conn(id: 21), FileKind.Pipe, WRITE_ONLY)
+    try! core.adopt_inherited(2, Conn(id: 22), FileKind.Pipe, WRITE_ONLY)
+    check(code_of(&core.inherit(0)) == EINVAL, "0 is invalid")
+    check(code_of(&core.inherit(1)) == EINVAL, "1 is invalid")
+    check(code_of(&core.inherit(2)) == EINVAL, "2 is invalid")
+    check(code_of(&core.inherit(-1)) == EINVAL, "below 0")
+    check(code_of(&core.inherit(2_147_483_648)) == EINVAL, "past 32 bits")
+    check(try! core.kind(1) == FileKind.Pipe, "and the standard streams stay open")
+}
+
+func directions() {
+    let core = core_for(tree())
+    let _zero = try! core.open(&bytes("/a")[..], OpenFlags.of(Access.ReadOnly), 0)
+    let writer = try! core.open(&bytes("/pipe")[..], OpenFlags.of(Access.WriteOnly), 0)
+    let reader = try! core.open(&bytes("/pipe")[..], OpenFlags.of(Access.ReadOnly), 0)
+    let both = try! core.open(&bytes("/pipe")[..], OpenFlags.of(Access.ReadWrite), 0)
+    let before = core.kernel.calls()
+    check(code_of(&core.readable(writer, false)) == EBADF, "a read of a writing end is refused")
+    check(code_of(&core.readable(writer, true)) == EBADF, "and does not wait")
+    check(code_of(&core.write_now(reader, &bytes("x")[..])) == EBADF, "a write of a reading end is refused")
+    check(core.kernel.calls() == before, "and nothing was asked of the server")
+    check(try! core.readable(reader, false), "the reading end is read")
+    let _ = try! core.write_now(writer, &bytes("x")[..])
+    let _ = try! core.readable(both, false)
+    let _ = try! core.write_now(both, &bytes("x")[..])
+    check(core.kernel.calls() > before, "the other direction is asked of the server")
+}
