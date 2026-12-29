@@ -1,0 +1,132 @@
+// Walks from `/` by directories held open across the file systems the image
+// mounts over names of its tree: `/tmp` over the archive's `tmp`, and a second
+// one over `/data/t/m`. No word of this system is in it, but a Mac has no such
+// mounts, so only sawos runs it.
+//
+// In this order, each line starting with its step:
+//   root      what `/` lists, and its parent, which is itself;
+//   tmp       the name a mount covers, opened from `/`: another file system,
+//             its parent `/`, and what is made in it from the held directory;
+//   data      a name that is not covered, opened from `/`, and the mount below
+//             it, whose parent is the directory it was opened from;
+//   all       `Directory.remove_all` of the tree that holds a mount point,
+//             which stops there, naming the place, with what is under the
+//             mount still there.
+
+import std.data.{Data}
+import std.directory.{Directory}
+import std.file.{File}
+import std.path.{Path, SystemText}
+import std.systemerror.{SystemError, SystemErrorKind}
+
+func name(text: String) -> SystemText {
+    try! SystemText(text: text)
+}
+
+/// The names of the directory at `path`, sorted, each followed by a space.
+func names(path: String) -> String {
+    let listed = try! Directory.list(Path(s: path))
+    var texts = Vector<String>()
+    var i = 0
+    while i < listed.len() {
+        try! texts.push(listed[i].file_name()!.shown())
+        i = i + 1
+    }
+    var a = 1
+    while a < texts.len() {
+        var b = a
+        while b > 0 && texts[b - 1] > texts[b] {
+            let held = texts[b]
+            texts[b] = texts[b - 1]
+            texts[b - 1] = held
+            b = b - 1
+        }
+        a = a + 1
+    }
+    var out = StringBuilder()
+    i = 0
+    while i < texts.len() {
+        try! out.append(texts[i])
+        try! out.append(" ")
+        i = i + 1
+    }
+    out.build()
+}
+
+/// Whether `listing` holds the name `entry`.
+func has(listing: String, entry: String) -> Bool {
+    var i = 0
+    var start = 0
+    while i < listing.len() {
+        if listing.byte_at(i) == 0x20 {
+            if listing.substring(start, i) == entry {
+                return true
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    false
+}
+
+func main() -> Result<Void, SystemError> {
+    try tmp_part()
+    try data_part()
+    try all_part()
+    return
+}
+
+func tmp_part() -> Result<Void, SystemError> {
+    let root = try Directory.open(Path(s: "/"))
+    let root_at = try root.metadata()
+    print("root: lists {}", names("/"))
+    let above = try root.open_parent()
+    let above_at = try above.metadata()
+    print("root: its parent is itself {}", root_at.is_same_file(&above_at))
+
+    let tmp = try root.open_directory(name("tmp"))
+    let tmp_at = try tmp.metadata()
+    print("tmp: another file system {}", tmp_at.device != root_at.device)
+    let tmp_up = try tmp.open_parent()
+    let tmp_up_at = try tmp_up.metadata()
+    print("tmp: its parent is /, which it was opened from {}", tmp_up_at.is_same_file(&root_at))
+    var made = try tmp.create_file(name("from-root"))
+    let hello = try! "hello".to_data()
+    let _ = try made.write(hello)
+    try made.close()
+    print("tmp: made from the held directory, and listed by its path {}", has(names("/tmp"), "from-root"))
+    let named = try root.metadata(name("tmp"))
+    print("tmp: the name's record is the mounted directory's {}", named.device == tmp_at.device)
+    return
+}
+
+func data_part() -> Result<Void, SystemError> {
+    let root = try Directory.open(Path(s: "/"))
+    let root_at = try root.metadata()
+    let data = try root.open_directory(name("data"))
+    let data_at = try data.metadata()
+    print("data: the same file system {}", data_at.device == root_at.device)
+    let t = try data.open_directory(name("t"))
+    let t_at = try t.metadata()
+    let m = try t.open_directory(name("m"))
+    let m_at = try m.metadata()
+    print("data: the mount below is another file system {}", m_at.device != t_at.device)
+    let m_up = try m.open_parent()
+    let m_up_at = try m_up.metadata()
+    print("data: its parent is the directory it was opened from {}", m_up_at.is_same_file(&t_at))
+    var keep = try m.create_file(name("keep.txt"))
+    let hello = try! "hello".to_data()
+    let _ = try keep.write(hello)
+    try keep.close()
+    return
+}
+
+func all_part() -> Result<Void, SystemError> {
+    let result = Directory.remove_all(Path(s: "/data/t"))
+    match result {
+        case Ok(_) -> print("all: removed"),
+        case Err(e) -> print("all: stopped with {} at {}", e.kind(), e.subject() ?? "(none)"),
+    }
+    print("all: what is under the mount is still there: {}", names("/data/t/m"))
+    return
+}

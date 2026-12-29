@@ -445,8 +445,8 @@ name = "table-full-after-the-server"
 why = "the descriptor is looked for only once the server has made the file"
 test = "descriptors"
 file = "src/core.saw"
-old = "        let taken = try self.reserve(0)\n        let made = try self.open_reserved(&path, &flags, mode) catch {\n            self.unreserve(&taken)\n            return error\n        }"
-new = "        let made = try self.open_reserved(&path, &flags, mode)\n        let taken = try self.reserve(0)"
+old = "        let taken = try self.reserve(0)\n        var kept = Vector<UInt8>()\n        let made = try self.open_reserved(&path, &flags, mode, &var kept) catch {\n            self.unreserve(&taken)\n            return error\n        }"
+new = "        var kept = Vector<UInt8>()\n        let made = try self.open_reserved(&path, &flags, mode, &var kept)\n        let taken = try self.reserve(0)"
 
 [[mutant]]
 name = "write-piece-sent-twice"
@@ -512,6 +512,7 @@ why = "the last close leaves its description in use, so each open makes a new on
 test = "freed"
 file = "src/core.saw"
 old = '''            self.descs[d].used = false
+            self.paths[d] = Vector<UInt8>()
             return true
         }
         false'''
@@ -613,33 +614,33 @@ name = "refused-connection-kept"
 why = "a connection carried with a refusal is not released"
 test = "misanswers"
 file = "src/core.saw"
-old = '''                try said(&reply) catch {
-                    self.kernel.release(conn)
-                    return error
-                }'''
-new = '''                try said(&reply) catch {
-                    return error
-                }'''
+old = '''        try said(&reply) catch {
+            self.kernel.release(conn)
+            return error
+        }'''
+new = '''        try said(&reply) catch {
+            return error
+        }'''
 
 [[mutant]]
 name = "unreadable-record-connection-kept"
 why = "a connection carried with a record that cannot be read is not released"
 test = "misanswers"
 file = "src/core.saw"
-old = '''                let record = try Reply.opened_of(&reply) catch {
-                    self.kernel.release(conn)
-                    return IoError.Failed'''
-new = '''                let record = try Reply.opened_of(&reply) catch {
-                    return IoError.Failed'''
+old = '''        let record = try Reply.opened_of(&reply) catch {
+            self.kernel.release(conn)
+            return IoError.Failed'''
+new = '''        let record = try Reply.opened_of(&reply) catch {
+            return IoError.Failed'''
 
 [[mutant]]
 name = "directory-flag-connection-kept"
 why = "a file opened as a directory keeps its connection"
 test = "misanswers"
 file = "src/core.saw"
-old = '''                    self.kernel.release(conn)
-                    return IoError.of(NsErr.ENOTDIR)'''
-new = "                    return IoError.of(NsErr.ENOTDIR)"
+old = '''            self.kernel.release(conn)
+            return IoError.of(NsErr.ENOTDIR)'''
+new = "            return IoError.of(NsErr.ENOTDIR)"
 
 [[mutant]]
 name = "rewind-during-listing"
@@ -1406,3 +1407,91 @@ test = "trailing"
 file = "src/core.saw"
 old = "        if ends_in_dot(&path) {\n            let _ = try self.stat_as_is(&path, true)\n        }\n"
 new = ""
+
+[[mutant]]
+name = "held-guard-dropped"
+why = "a directory's path is believed without holding it to the directory held"
+test = "held_dirs"
+file = "src/core.saw"
+old = "        if mine.dev != named.dev || mine.ino != named.ino {"
+new = "        if false {"
+
+[[mutant]]
+name = "held-op-exdev-refused"
+why = "a name the server holds apart is refused instead of asked by the path"
+test = "held_dirs"
+file = "src/core.saw"
+old = "                if not e.is_status(NsErr.EXDEV) || req.op == NsOp.Rename || req.op == NsOp.Link {"
+new = "                if true {"
+
+[[mutant]]
+name = "held-open-exdev-refused"
+why = "an open of a name the server holds apart is refused instead of made by the path"
+test = "held_dirs"
+file = "src/core.saw"
+old = "                        if not e.is_status(NsErr.EXDEV) {\n                            return e"
+new = "                        if true {\n                            return e"
+
+[[mutant]]
+name = "held-path-not-kept"
+why = "a directory opened by a path keeps none"
+test = "held_dirs"
+file = "src/core.saw"
+old = "        if made.kind == FileKind.Directory {\n            borrow var s"
+new = "        if false {\n            borrow var s"
+
+[[mutant]]
+name = "held-path-outlives"
+why = "a description freed keeps its path for the next to take"
+test = "held_dirs"
+file = "src/core.saw"
+old = "            self.descs[d].used = false\n            self.paths[d] = Vector<UInt8>()\n"
+new = "            self.descs[d].used = false\n"
+
+[[mutant]]
+name = "held-listing-place-lost"
+why = "a listing from a cookie does not say where it goes on"
+test = "held_dirs"
+file = "src/core.saw"
+old = "        return Listing(entries: move entries, next: next)"
+new = "        return Listing(entries: move entries, next: cookie)"
+
+[[mutant]]
+name = "held-op-by-path"
+why = "a name in a held directory is asked by the path the directory was opened by, which another directory may have now"
+test = "held_dirs"
+file = "src/core.saw"
+old = "            case Ok(_) -> return reply,\n            case Err(e) -> {\n                // A name the server holds apart"
+new = "            case Ok(_) -> {\n                let abs = try self.guarded(&lease, &name)\n                let again = try self.kernel.exchange(Target.Namespace, &req, &abs[..]) catch {\n                    return IoError.failed(&error)\n                }\n                try said(&again)\n                return again\n            },\n            case Err(e) -> {\n                // A name the server holds apart"
+
+[[mutant]]
+name = "seam-remove-what"
+why = "removing a directory by a name in a held one sends the removal of a file"
+test = "seams"
+file = "src/seams.saw"
+old = "            match core.remove_in(fd, &path, what == 1) {"
+new = "            match core.remove_in(fd, &path, false) {"
+
+[[mutant]]
+name = "seam-directory-parent"
+why = "`..` is refused as any name is, so no walk goes up by a held directory"
+test = "seams"
+file = "src/seams.saw"
+old = "    if directory != -1 && path.len() == 2 && path[0] == 0x2E && path[1] == 0x2E {"
+new = "    if false {"
+
+[[mutant]]
+name = "seam-rename-mixed-sides"
+why = "a rename between a path and a held directory swaps its sides"
+test = "seams"
+file = "src/seams.saw"
+old = "                case In(d) -> return rename_mixed(&core, true, &from, d, &to),"
+new = "                case In(d) -> return rename_mixed(&core, false, &from, d, &to),"
+
+[[mutant]]
+name = "seam-open-permission"
+why = "a permission past 0777 is passed on"
+test = "seams"
+file = "src/seams.saw"
+old = "    if permission < 0 || permission > 0o777 {"
+new = "    if false {"

@@ -1,0 +1,204 @@
+// A name opened in a directory a descriptor holds, the directory's parent, a
+// listing that keeps its own place, and what a name the server holds apart
+// (a mount point, an alias) is: asked again by the path the directory was
+// opened by, once that path is held to lead to the same directory, and `EXDEV`
+// when it is not, or when the directory has no path.
+
+import nscore.testfs.{TestFs}
+import nsproto.{FileKind, NsOp}
+import sosstd.core.{Core}
+import sosstd.fake.{FakeKernel}
+import sosstd.harness.{bytes, check, code_of, core_over, core_for}
+import sosstd.kernel.{Target}
+import sosstd.meta.{Access, OpenFlags}
+import nsproto.{Request}
+
+static EXDEV: Int = 18
+static EINVAL: Int = 22
+static ENOTDIR: Int = 20
+static EBADF: Int = 9
+
+/// A tree has room for six nodes.
+func tree(names: [String; 6]) -> TestFs {
+    var t = TestFs.new()
+    var i = 0
+    while i < 6 {
+        let n = names[i]
+        if n.len() > 0 {
+            // A name that ends in `/` is a directory.
+            if n.byte_at(n.len() - 1) == 0x2F {
+                let _ = t.add_dir(n.substring(0, n.len() - 1))
+            } else {
+                let _ = t.add_file(n, "xx")
+            }
+        }
+        i = i + 1
+    }
+    t
+}
+
+func dir_flags() -> OpenFlags {
+    var flags = OpenFlags.of(Access.ReadOnly)
+    flags.directory = true
+    flags
+}
+
+func dir(core: &Core<FakeKernel>, path: String) -> Int {
+    try! core.open(&bytes(path)[..], dir_flags(), 0)
+}
+
+func ino_of(core: &Core<FakeKernel>, fd: Int) -> UInt64 {
+    (try! core.stat_fd(fd)).ino
+}
+
+func main() {
+    a_name_in_a_directory()
+    the_parent()
+    listings_with_their_own_places()
+    a_name_held_apart()
+    a_path_that_leads_elsewhere()
+    a_directory_with_no_path()
+}
+
+func a_name_in_a_directory() {
+    let core = core_for(tree(["/d/", "/d/x", "/d/sub/", "/d/sub/y", "", ""]))
+    let d = dir(&core, "/d")
+    let before = core.kernel.calls()
+    let x = try! core.open_in(d, &bytes("x")[..], OpenFlags.of(Access.ReadOnly), 0)
+    check(core.kernel.calls() == before + 1, "is one request, on the directory's connection")
+    check(try! core.kind(x) == FileKind.Regular, "a file")
+    var two: [UInt8; 2] = [0; 2]
+    check(try! core.read(x, &var two[..]) == 2 && two[0] == 0x78, "which reads")
+    let sub = try! core.open_in(d, &bytes("sub")[..], dir_flags(), 0)
+    check(try! core.kind(sub) == FileKind.Directory, "a directory")
+    let y = try! core.open_in(sub, &bytes("y")[..], OpenFlags.of(Access.ReadOnly), 0)
+    check(try! core.kind(y) == FileKind.Regular, "and a name in it")
+    check(code_of(&core.open_in(d, &bytes("nope")[..], OpenFlags.of(Access.ReadOnly), 0)) == 2,
+          "a name that is not there is ENOENT")
+    check(code_of(&core.open_in(d, &bytes("x")[..], dir_flags(), 0)) == ENOTDIR,
+          "a file opened as a directory is ENOTDIR")
+    let calls = core.kernel.calls()
+    check(code_of(&core.open_in(d, &bytes("a/b")[..], OpenFlags.of(Access.ReadOnly), 0)) == EINVAL &&
+          code_of(&core.open_in(d, &bytes("..")[..], OpenFlags.of(Access.ReadOnly), 0)) == EINVAL &&
+          code_of(&core.open_in(d, &bytes("")[..], OpenFlags.of(Access.ReadOnly), 0)) == EINVAL,
+          "a name that is no plain one is refused")
+    check(core.kernel.calls() == calls, "before a request is made")
+    check(code_of(&core.open_in(99, &bytes("x")[..], OpenFlags.of(Access.ReadOnly), 0)) == EBADF,
+          "a closed descriptor is EBADF")
+    check(code_of(&core.open_in(x, &bytes("x")[..], OpenFlags.of(Access.ReadOnly), 0)) == ENOTDIR,
+          "a file's is ENOTDIR")
+    check(core.descriptions() == 5, "no description was left by a refusal")
+}
+
+func the_parent() {
+    let core = core_for(tree(["/d/", "/d/sub/", "", "", "", ""]))
+    let d = dir(&core, "/d")
+    let sub = try! core.open_in(d, &bytes("sub")[..], dir_flags(), 0)
+    // The fake's server has no parent to give: its root's is the namespace's,
+    // and the path leads there.
+    let up = try! core.parent_in(sub)
+    check(ino_of(&core, up) == ino_of(&core, d), "the parent is the directory above")
+    let root = try! core.parent_in(up)
+    check(ino_of(&core, root) == ino_of(&core, dir(&core, "/")), "and its parent the root")
+    let again = try! core.parent_in(root)
+    check(ino_of(&core, again) == ino_of(&core, root), "whose parent is the root")
+    check(code_of(&core.parent_in(99)) == EBADF, "a closed descriptor is EBADF")
+}
+
+func listings_with_their_own_places() {
+    var t = TestFs.new()
+    let _ = t.add_dir("/d")
+    var lead: UInt8 = 0x61
+    while lead < 0x64 {
+        var b = StringBuilder()
+        try! b.append(Byte(lead))
+        var i = 1
+        while i < 100 {
+            try! b.append(Byte(0x78))
+            i = i + 1
+        }
+        let _ = t.add_file("/d/{b.build()}", "")
+        lead = lead + 1
+    }
+    // An answer of 273 bytes holds two of these entries, not three.
+    let core = core_over(t, 8, 273)
+    let fd = dir(&core, "/d")
+    let a = try! core.list_at(fd, 0)
+    let b = try! core.list_at(fd, 0)
+    check(a.entries.len() == 2 && b.entries.len() == 2 && a.next == b.next && a.next != 0,
+          "two listings of one description both start at the beginning")
+    let rest = try! core.list_at(fd, a.next)
+    check(rest.entries.len() == 1 && rest.entries[0].name[0] == 0x63, "and go on from their own")
+    let end = try! core.list_at(fd, rest.next)
+    check(end.entries.len() == 0 && end.next == rest.next, "to an end that leaves the place")
+    check((try! core.read_dir(fd)).len() == 2, "the description's own listing is a third")
+    check(code_of(&core.list_at(99, 0)) == EBADF, "a closed descriptor is EBADF")
+}
+
+func a_name_held_apart() {
+    let core = core_for(tree(["/d/", "/d/sub/", "/d/sub/y", "/d/m/", "/e/", "/e/z"]))
+    let d = dir(&core, "/d")
+    let sub = try! core.open_in(d, &bytes("sub")[..], dir_flags(), 0)
+    core.kernel.alias("/d/m", "/e")
+    // A Lookup of the name is `EXDEV`; the path says what is there.
+    let m = try! core.stat_in(d, &bytes("m")[..])
+    check(m.kind == FileKind.Directory && m.ino == ino_of(&core, dir(&core, "/e")),
+          "stat of an alias is the target's, which the path leads to")
+    let opened = try! core.open_in(d, &bytes("m")[..], dir_flags(), 0)
+    check(ino_of(&core, opened) == ino_of(&core, dir(&core, "/e")), "so is an open of it")
+    let z = try! core.open_in(opened, &bytes("z")[..], OpenFlags.of(Access.ReadOnly), 0)
+    check(try! core.kind(z) == FileKind.Regular, "and a name in what it opened")
+    let calls = core.kernel.calls()
+    check(code_of(&core.mkdir_in(d, &bytes("m")[..], 0o755)) == 0 &&
+          core.kernel.last_op() == NsOp.Mkdir && core.kernel.last_a_is("/d/m"),
+          "mkdir of it is the path's op, by the path")
+    check(code_of(&core.remove_in(d, &bytes("m")[..], true)) == 0 &&
+          core.kernel.last_op() == NsOp.Unlink && core.kernel.last_a_is("/d/m"),
+          "and so is a removal")
+    check(core.kernel.calls() > calls + 2, "each after the directory's own answer and the guard")
+    // `sub` is the directory its path leads to, and a name in it that is not
+    // held apart does not ask for the path.
+    let before = core.kernel.calls()
+    let _ = try! core.stat_in(sub, &bytes("y")[..])
+    check(core.kernel.calls() == before + 1, "a name that is not held apart is one request")
+}
+
+func a_path_that_leads_elsewhere() {
+    let core = core_for(tree(["/d/", "/d/sub/", "/d/sub/q/", "/e/", "", ""]))
+    let d = dir(&core, "/d")
+    let sub = try! core.open_in(d, &bytes("sub")[..], dir_flags(), 0)
+    core.kernel.alias("/d/sub/q", "/e")
+    let with_path = try! core.stat_in(sub, &bytes("q")[..])
+    check(with_path.kind == FileKind.Directory, "the path leads to the directory held")
+    // The name `sub` now leads to another directory: what was held is not
+    // there by its path any more.
+    core.kernel.alias("/d/sub", "/e")
+    check(code_of(&core.stat_in(sub, &bytes("q")[..])) == EXDEV, "stat is EXDEV")
+    check(code_of(&core.stat_in(sub, &bytes("nope")[..])) == 2,
+          "a name that is not held apart is the held directory's, wherever the path leads")
+    check(code_of(&core.open_in(sub, &bytes("q")[..], dir_flags(), 0)) == EXDEV, "open is EXDEV")
+    check(code_of(&core.mkdir_in(sub, &bytes("q")[..], 0o755)) == EXDEV, "mkdir is EXDEV")
+    check(code_of(&core.access_in(sub, &bytes("q")[..], 4)) == EXDEV, "access is EXDEV")
+    check(code_of(&core.rename_in(sub, &bytes("q")[..], sub, &bytes("r")[..])) == EXDEV,
+          "and a rename of it is EXDEV")
+    check(code_of(&core.parent_in(sub)) == EXDEV, "and so is the way up, which the fake's server has not")
+}
+
+func a_directory_with_no_path() {
+    let core = core_for(tree(["/d/", "/d/m/", "/d/x", "/e/", "", ""]))
+    core.kernel.alias("/d/m", "/e")
+    // A description that had a path and was closed leaves none to the next.
+    try! core.close(dir(&core, "/d"))
+    // A description the process was given, not opened: it has no path.
+    let opened = try! core.kernel.open(Target.Namespace, &Request.open(0, 0), &bytes("/d")[..])
+    let fd = match opened {
+        case Made(_, conn) -> try! core.adopt_from(0, conn, FileKind.Directory, 0),
+        case Refused(_) -> -1,
+    }
+    check(fd >= 0, "a description is adopted")
+    check(code_of(&core.stat_in(fd, &bytes("m")[..])) == EXDEV, "a name held apart is EXDEV")
+    check(code_of(&core.open_in(fd, &bytes("m")[..], dir_flags(), 0)) == EXDEV, "open too")
+    check(code_of(&core.parent_in(fd)) == EXDEV, "and the parent at the root of its server")
+    let x = try! core.stat_in(fd, &bytes("x")[..])
+    check(x.size == 2, "a name that is not, is looked up")
+}

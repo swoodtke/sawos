@@ -450,15 +450,28 @@ descriptor each time, finds the questions of the wait before it asked, so a pipe
 that says nothing is asked once and not once for each wait; closing the descriptor
 takes its entries off and leaves the questions with their servers.
 
+**Directories held open.** A name opened, made, removed, renamed or looked at in a
+directory a descriptor holds goes to that directory's own description with the
+name alone (`Lookup`, and the path ops on a description), so the directory is the
+same one after it was moved, and one that was removed has no names. `..` is the
+directory that holds it now. A listing of one keeps its place in the stream, so
+two listings of one directory have two. A name the server's namespace holds apart
+(a mount point, an alias) answers `EXDEV`; the description of a directory opened by
+a path keeps that path, and the name is asked again by it, for a stat, an open or
+the path ops, once `fstat` of the description and `stat` of the path agree on the
+device and the number. A directory with no path, one the path no longer leads to,
+and a `rename` between two servers are `DifferentFileSystem`; at the root of a
+server `..` goes by the path the same way. The path costs its bytes, at most
+`PATH_MAX`, for each directory a program holds, until the description is closed.
+
 **What it does not have.** A lock on an open file is `Unsupported`, and there are
 no symbolic links. Sockets are not served: a program that names one does not
-link. The directory seams (a directory held open and what is done inside it), a
-file's change descriptor, the process seams of a process's identity, its group and
-its signals, the terminal's, the system's name and the accounts' are `Unsupported`,
-each in the form the ABI gives it (a negative tag, no text with a positive tag, or a
-kind of `-1`), as is a `proc_start` record with the flag that starts a child with
-signals ignored (`Invalid`, as for a runtime without the flag). The environment's
-whole list is served from the process's own table.
+link. A file's change descriptor, the process seams of a process's identity, its
+group and its signals, the terminal's, the system's name and the accounts' are
+`Unsupported`, each in the form the ABI gives it (a negative tag, or no text with
+a positive tag), as is a `proc_start` record with the flag that starts a child
+with signals ignored (`Invalid`, as for a runtime without the flag). The
+environment's whole list is served from the process's own table.
 `tools/stdseams.py` holds the list of seams that nothing here answers
 (`rt/stdport/src/unsupported.saw`) to what every module of the toolchain's std but
 the sockets' asks for, so a release that asks for one more is found by its name.

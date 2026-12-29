@@ -42,7 +42,7 @@
 //! not one unit against another client's write.
 
 import nsproto.{AREA_BYTES, DIRENT_HEAD, DIRENT_MAX, FileKind, Frame, MAX_INLINE_DATA, NAME_MAX,
-                NsErr, NsStat, PIECE_BYTES, Reply, Request}
+                NsErr, NsOp, NsStat, PIECE_BYTES, Reply, Request}
 import sosstd.errors.{IoError}
 import sosstd.gate.{Gate}
 import sosstd.kernel.{Claim, Conn, Failure, Kernel, Opened, Resolve, Target}
@@ -146,6 +146,11 @@ public struct State: NoCopy {
     /// `RESERVED`.
     private slots: Vector<Int>,
     private descs: Vector<Desc>,
+    /// The canonical path each directory description was opened by, or none
+    /// (empty), indexed as `descs` is: what a name a mount covers is reached by
+    /// when its server cannot. A path is kept for a directory only, as long as
+    /// the description lives, and costs its bytes, at most `ABSOLUTE_MAX`.
+    private paths: Vector<Vector<UInt8>>,
     /// The working directory, a canonical absolute path.
     private cwd: Vector<UInt8>,
     private umask: UInt32,
@@ -187,6 +192,12 @@ public enum Peek {
     case NotNow,
     /// The descriptor is not open.
     case Closed,
+}
+
+/// A listing's entries and where it goes on.
+public struct Listing: NoCopy {
+    entries: Vector<DirEntry>,
+    next: UInt64,
 }
 
 /// A descriptor and its description, both taken.
@@ -239,6 +250,10 @@ extension State {
         try self.descs.push(BLANK) catch {
             return IoError.of(NsErr.ENOMEM)
         }
+        try self.paths.push(Vector<UInt8>()) catch {
+            self.descs.truncate(to: d)
+            return IoError.of(NsErr.ENOMEM)
+        }
         self.descs[d].used = true
         return d
     }
@@ -273,6 +288,7 @@ extension State {
     func unreserve(&var self, taken: &Taken) {
         self.slots[taken.fd] = FREE
         self.descs[taken.desc].used = false
+        self.paths[taken.desc] = Vector<UInt8>()
     }
 
     /// Fill what was taken with a new description.
@@ -299,6 +315,16 @@ extension State {
               write_now: waits && self.descs[d].nonblock)
     }
 
+    /// Keep `path` as the path of the directory description `d`.
+    func keep_path(&var self, d: Int, path: Vector<UInt8>) {
+        self.paths[d] = move path
+    }
+
+    /// The path kept for the description `d`, empty when there is none.
+    func kept_path(&self, d: Int) -> Vector<UInt8> {
+        self.paths[d].copy()
+    }
+
     /// Mark the description of `fd`, or clear the mark.
     func set_nonblock(&var self, fd: Int, on: Bool) -> Result<Void, IoError> {
         if fd < 0 || fd >= self.slots.len() || self.slots[fd] < 0 {
@@ -312,6 +338,7 @@ extension State {
     func retire(&var self, d: Int) -> Bool {
         if self.descs[d].refs == 0 && self.descs[d].busy == 0 {
             self.descs[d].used = false
+            self.paths[d] = Vector<UInt8>()
             return true
         }
         false
@@ -539,8 +566,8 @@ extension Core<K> {
             n = n + 1
         }
         try root.push(0x2F) catch { return IoError.of(NsErr.ENOMEM) }
-        let state = State(slots: move table, descs: move descs, cwd: move root, umask: 0,
-                          tokens: move pool)
+        let state = State(slots: move table, descs: move descs, paths: Vector<Vector<UInt8>>(),
+                          cwd: move root, umask: 0, tokens: move pool)
         Core(kernel: move kernel, state: Gate.new(move state), list_bytes: settings.list_bytes)
     }
 
@@ -657,12 +684,22 @@ extension Core<K> {
             return try self.dup(stream)
         }
         let taken = try self.reserve(0)
-        let made = try self.open_reserved(&path, &flags, mode) catch {
+        var kept = Vector<UInt8>()
+        let made = try self.open_reserved(&path, &flags, mode, &var kept) catch {
             self.unreserve(&taken)
             return error
         }
         self.install(&taken, &made)
+        self.keep(&taken, &made, move kept)
         return taken.fd
+    }
+
+    /// Keep `path` as the path of the directory `made` opened, on its
+    /// description; a file's description keeps none.
+    func keep(&self, taken: &Taken, made: &Made, path: Vector<UInt8>) {
+        if made.kind == FileKind.Directory {
+            borrow var s = self.state.lock() { s.keep_path(taken.desc, move path) }
+        }
     }
 
     /// The descriptor `/dev/stdin`, `/dev/stdout` and `/dev/stderr` name, which
@@ -681,8 +718,8 @@ extension Core<K> {
         None
     }
 
-    func open_reserved(&self, path: &[UInt8], flags: &OpenFlags,
-                       mode: UInt32) -> Result<Made, IoError> {
+    func open_reserved(&self, path: &[UInt8], flags: &OpenFlags, mode: UInt32,
+                       kept: &var Vector<UInt8>) -> Result<Made, IoError> {
         let looked = self.prepare(&path, mode)
         let prepared = try move looked
         if names_directory(&path) {
@@ -714,23 +751,35 @@ extension Core<K> {
                 return IoError.Failed
             },
             case Made(reply, conn) -> {
-                try said(&reply) catch {
-                    self.kernel.release(conn)
-                    return error
+                let made = try self.made_of(&reply, conn, &flags, wire)
+                if made.kind == FileKind.Directory {
+                    kept = prepared.path.copy()
                 }
-                let record = try Reply.opened_of(&reply) catch {
-                    self.kernel.release(conn)
-                    return IoError.Failed
-                }
-                // Not every server holds `O_DIRECTORY` to a directory.
-                if flags.directory && record.kind != FileKind.Directory {
-                    self.kernel.release(conn)
-                    return IoError.of(NsErr.ENOTDIR)
-                }
-                return Made(conn: conn, kind: record.kind,
-                            flags: wire & (W_ACCMODE | W_APPEND | W_NONBLOCK))
+                return made
             },
         }
+    }
+
+    /// The description a successful open answered, on `conn`, the connection
+    /// it carried: released when the answer is no description of what was
+    /// asked.
+    func made_of(&self, reply: &Frame, conn: Conn, flags: &OpenFlags,
+                 wire: UInt32) -> Result<Made, IoError> {
+        try said(&reply) catch {
+            self.kernel.release(conn)
+            return error
+        }
+        let record = try Reply.opened_of(&reply) catch {
+            self.kernel.release(conn)
+            return IoError.Failed
+        }
+        // Not every server holds `O_DIRECTORY` to a directory.
+        if flags.directory && record.kind != FileKind.Directory {
+            self.kernel.release(conn)
+            return IoError.of(NsErr.ENOTDIR)
+        }
+        return Made(conn: conn, kind: record.kind,
+                    flags: wire & (W_ACCMODE | W_APPEND | W_NONBLOCK))
     }
 
     /// Close `fd`. The kernel side is told first (`Kernel.closing`), whatever
@@ -1434,8 +1483,45 @@ extension Core<K> {
                                                   &second) catch {
             return IoError.failed(&error)
         }
-        try said(&reply)
-        return reply
+        match said(&reply) {
+            case Ok(_) -> return reply,
+            case Err(e) -> {
+                // A name the server holds apart (a mount point, an alias) is
+                // the namespace's: the same request goes by the directory's
+                // path, which the guard has held to be this directory.
+                if not e.is_status(NsErr.EXDEV) || req.op == NsOp.Rename || req.op == NsOp.Link {
+                    return e
+                }
+                let abs = try self.guarded(&lease, &name)
+                let again = try self.kernel.exchange(Target.Namespace, &req, &abs[..]) catch {
+                    return IoError.failed(&error)
+                }
+                try said(&again)
+                return again
+            },
+        }
+    }
+
+    /// The canonical path of `name` in the directory `lease` holds (`..` is its
+    /// parent, and the root's is the root), by the path the description was
+    /// opened by, once it is held to be the same directory: `fstat` of the
+    /// description and `stat` of the path say the same device and serial number. A directory with no path,
+    /// one that is not found by it any more and one that is another file are
+    /// `EXDEV`, which the seam answers as a name on another file system.
+    func guarded(&self, lease: &Lease, name: &[UInt8]) -> Result<Vector<UInt8>, IoError> {
+        let here = borrow var s = self.state.lock() { s.kept_path(lease.desc) }
+        if here.len() == 0 {
+            return IoError.of(NsErr.EXDEV)
+        }
+        let held = try self.on_desc(&lease, &Request.fstat())
+        let mine = try self.metadata_of(&held)
+        let named = try self.stat_as_is(&here[..], true) catch {
+            return IoError.of(NsErr.EXDEV)
+        }
+        if mine.dev != named.dev || mine.ino != named.ino {
+            return IoError.of(NsErr.EXDEV)
+        }
+        return try absolute(&here[..], &name) catch { return IoError.of(NsErr.EXDEV) }
     }
 
     /// The record of the file `name` names in the directory `fd` holds.
@@ -1563,6 +1649,109 @@ extension Core<K> {
             return IoError.Failed
         }
         return (word, dev)
+    }
+
+    /// Open `name` in the directory `fd` holds, as a description of its own:
+    /// the lowest free descriptor. The server looks the name up in that
+    /// directory wherever it is now. A directory opened this way keeps its
+    /// parent's path and the name, for the one case that needs it (`guarded`).
+    public func open_in(&self, fd: Int, name: &[UInt8], flags: OpenFlags,
+                        mode: UInt32) -> Result<Int, IoError> {
+        if not plain_name(&name) {
+            return IoError.of(NsErr.EINVAL)
+        }
+        return try self.open_held_in(fd, &name, &flags, mode)
+    }
+
+    /// Open the directory that holds the one `fd` holds, as it does now. At
+    /// the root of its server that is the path's parent, once the path is held
+    /// to be the directory, and the root's is the root.
+    public func parent_in(&self, fd: Int) -> Result<Int, IoError> {
+        var up = Vector<UInt8>()
+        try up.push(0x2E) catch { return IoError.of(NsErr.ENOMEM) }
+        try up.push(0x2E) catch { return IoError.of(NsErr.ENOMEM) }
+        var flags = OpenFlags.of(Access.ReadOnly)
+        flags.directory = true
+        return try self.open_held_in(fd, &up[..], &flags, 0)
+    }
+
+    func open_held_in(&self, fd: Int, name: &[UInt8], flags: &OpenFlags,
+                      mode: UInt32) -> Result<Int, IoError> {
+        let taken = try self.reserve(0)
+        let lease = try self.hold(fd) catch {
+            self.unreserve(&taken)
+            return error
+        }
+        var kept = Vector<UInt8>()
+        let looked = self.lookup_held(&lease, &name, &flags, mode, &var kept)
+        self.unhold(&lease)
+        let made = try looked catch {
+            self.unreserve(&taken)
+            return error
+        }
+        self.install(&taken, &made)
+        self.keep(&taken, &made, move kept)
+        return taken.fd
+    }
+
+    /// A `Lookup` of `name` on the directory `lease` holds, and in `kept` the
+    /// path of what it opened when that is a directory and a path is known.
+    func lookup_held(&self, lease: &Lease, name: &[UInt8], flags: &OpenFlags, mode: UInt32,
+                     kept: &var Vector<UInt8>) -> Result<Made, IoError> {
+        if lease.kind != FileKind.Directory {
+            return IoError.of(NsErr.ENOTDIR)
+        }
+        let wire = wire_flags(&flags)
+        let bits = borrow var s = self.state.lock() { s.masked(mode) }
+        let opened = try self.kernel.open(Target.Description(lease.conn), &Request.lookup(wire, bits),
+                                          &name) catch {
+            return IoError.failed(&error)
+        }
+        match opened {
+            case Refused(reply) -> {
+                match said(&reply) {
+                    case Err(e) -> {
+                        if not e.is_status(NsErr.EXDEV) {
+                            return e
+                        }
+                        // A name the namespace holds apart: by the path.
+                        let abs = try self.guarded(&lease, &name)
+                        let made = try self.open_reserved(&abs[..], &flags, mode, &var kept)
+                        return made
+                    },
+                    case Ok(_) -> return IoError.Failed,
+                }
+            },
+            case Made(reply, conn) -> {
+                let made = try self.made_of(&reply, conn, &flags, wire)
+                if made.kind == FileKind.Directory {
+                    // Where the directory was opened from, less what moved
+                    // since: a hint the guard holds before it is used.
+                    let here = borrow var s = self.state.lock() { s.kept_path(lease.desc) }
+                    if here.len() > 0 {
+                        kept = try absolute(&here[..], &name) catch { Vector<UInt8>() }
+                    }
+                }
+                return made
+            },
+        }
+    }
+
+    /// The entries of the directory `fd` holds from `cookie` (0 for the
+    /// first), at most one answer of `Settings.list_bytes`, and the cookie to
+    /// go on from: the same one when there are none. The place is the
+    /// caller's, so two listings of one description have two places.
+    public func list_at(&self, fd: Int, cookie: UInt64) -> Result<Listing, IoError> {
+        let lease = try self.hold(fd)
+        var next = cookie
+        let result = if lease.kind != FileKind.Directory {
+            Result<Vector<DirEntry>, IoError>.Err(IoError.of(NsErr.ENOTDIR))
+        } else {
+            self.list_from(&lease, cookie, &var next)
+        }
+        self.unhold(&lease)
+        let entries = try move result
+        return Listing(entries: move entries, next: next)
     }
 
     // The working directory.

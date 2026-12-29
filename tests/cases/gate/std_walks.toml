@@ -1,0 +1,122 @@
+format = 1
+
+[[case]]
+name = "std_walks"
+# An ordinary Saw program that works in directories it holds open
+# (`tests/std-walks`), built over the standard library's runtime and started by
+# `procd` (`tests/images/std_walks_arm64.toml`), with `/tmp` to work in: a
+# directory moved while it is held is still that directory, its parent is the new
+# one, what is made in it lands there, and the old name leads to another
+# directory it never reaches; one removed has no names and a listing of none; two
+# listings of one directory have a place each; `Directory.remove_all` removes a
+# tree and refuses what is no tree, and ends, with what is outside the tree whole,
+# while another thread moves parts of it away. The same program is built for the
+# host and run in a directory with an empty `tmp/`, and what it prints is what the
+# guest printed, line for line.
+arches = ["arm64"]
+image-file = { arm64 = "std_walks_arm64.toml" }
+timeout-s = 300
+expect-out = ["{banner}", "SOS posixrun: fd1: posixrun: /bin/std-walks status 0\n"]
+expect-absent = ["FAILED"]
+
+[case.same-as-host]
+package = "tests/std-walks"
+dirs = ["tmp"]
+prefix = "SOS posixrun: fd1: "
+then = "posixrun: /bin/std-walks status 0"
+
+[[case]]
+name = "std_mounts"
+# An ordinary Saw program that walks from `/` by directories it holds open
+# (`tests/std-mounts`) over the file systems the image mounts over names of its
+# tree: a name a mount covers opens, from the held directory, as the mounted
+# file system's root; the way up from the root of a mount is the directory it
+# was opened from; a name that is not covered stays in its file system; and
+# `Directory.remove_all` of a tree that holds a mount point stops there, naming
+# the place, with what is under the mount still there.
+arches = ["arm64"]
+image-file = { arm64 = "std_walks_arm64.toml" }
+timeout-s = 300
+expect-out = [
+  "{banner}",
+  { lines = '''
+SOS posixrun: fd1: root: lists bin data tmp 
+SOS posixrun: fd1: root: its parent is itself true
+SOS posixrun: fd1: tmp: another file system true
+SOS posixrun: fd1: tmp: its parent is /, which it was opened from true
+SOS posixrun: fd1: tmp: made from the held directory, and listed by its path true
+SOS posixrun: fd1: tmp: the name's record is the mounted directory's true
+SOS posixrun: fd1: data: the same file system true
+SOS posixrun: fd1: data: the mount below is another file system true
+SOS posixrun: fd1: data: its parent is the directory it was opened from true
+SOS posixrun: fd1: all: stopped with different file system at /data/t/m
+SOS posixrun: fd1: all: what is under the mount is still there: keep.txt 
+SOS posixrun: fd1: posixrun: /bin/std-mounts status 0
+''' },
+]
+expect-absent = ["FAILED"]
+
+[[case]]
+name = "std_mounts_mutant_covered_refused"
+# A name a mount covers, opened from the held directory, is refused as another
+# file system's instead of being asked by the directory's path; `..` still goes
+# by it.
+like = "std_mounts"
+red-by = ["tmp: another file system true"]
+
+[[case.mutate]]
+package = "rt/std"
+file = "src/core.saw"
+old = "                        if not e.is_status(NsErr.EXDEV) {\n                            return e"
+new = "                        if not e.is_status(NsErr.EXDEV) || name.len() != 2 {\n                            return e"
+
+[[case]]
+name = "std_mounts_mutant_parent_at_root"
+# The way up from the root of a mounted file system is refused instead of going
+# by the path the directory was opened by.
+like = "std_mounts"
+red-by = ["root: its parent is itself true"]
+
+[[case.mutate]]
+package = "rt/std"
+file = "src/core.saw"
+old = "        if here.len() == 0 {\n            return IoError.of(NsErr.EXDEV)\n        }\n        let held = try self.on_desc(&lease, &Request.fstat())"
+new = "        if here.len() == 0 || (name.len() == 2 && name[1] == 0x2E) {\n            return IoError.of(NsErr.EXDEV)\n        }\n        let held = try self.on_desc(&lease, &Request.fstat())"
+
+[[case]]
+name = "std_walks_mutant_dirent_kind"
+# A listing's entries say no kind, though the server gave one.
+like = "std_walks"
+red-by = ["(none given: true)"]
+
+[[case.mutate]]
+package = "rt/stdport"
+file = "src/files.saw"
+old = "    (UnsafeMemory<UInt8, Normal>((entry as UInt) - 1).read()) as Int"
+new = "    -1"
+
+[[case]]
+name = "std_walks_mutant_entries_shared"
+# A stream over a held directory reads through the caller's own descriptor,
+# which the stream's end closes.
+like = "std_walks"
+red-by = ["posixrun: /bin/std-walks status 0"]
+
+[[case.mutate]]
+package = "rt/stdport"
+file = "src/files.saw"
+old = "        case Ok(own) -> return stream_over(own, status_out),"
+new = "        case Ok(_) -> return stream_over(fd, status_out),"
+
+[[case]]
+name = "std_walks_mutant_held_by_path"
+# A name in a held directory is asked by the path the directory was opened by,
+# which leads elsewhere once the directory is moved.
+like = "std_walks"
+red-by = ["moved:"]
+
+[[case.mutate]]
+package = "rt/std"
+file = "src/core.saw"
+old = "            case Ok(_) -> return reply,\n            case Err(e) -> {\n                // A name the server holds apart"
+new = "            case Ok(_) -> {\n                let abs = try self.guarded(&lease, &name)\n                let again = try self.kernel.exchange(Target.Namespace, &req, &abs[..]) catch {\n                    return IoError.failed(&error)\n                }\n                try said(&again)\n                return again\n            },\n            case Err(e) -> {\n                // A name the server holds apart"

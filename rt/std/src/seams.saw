@@ -426,6 +426,205 @@ public func fs_link<K: Kernel>(core: &Core<K>, existing_directory: Int, existing
     }
 }
 
+// -----------------------------------------------------------------------------
+// Names in a directory a descriptor holds
+// -----------------------------------------------------------------------------
+
+/// How a seam's `open` mode opens: 0 reads an existing file, 1 writes from the
+/// beginning, making the file or emptying it, 2 appends, making it, 3 writes a
+/// file it makes and is refused for one that is there, 4 reads and writes, making
+/// the file and emptying nothing. Anything else is none.
+public func open_flags_of(mode: Int) -> OpenFlags? {
+    if mode == 0 {
+        return OpenFlags.of(Access.ReadOnly)
+    }
+    if mode == 1 {
+        var flags = OpenFlags.of(Access.WriteOnly)
+        flags.create = true
+        flags.trunc = true
+        return flags
+    }
+    if mode == 2 {
+        var flags = OpenFlags.of(Access.WriteOnly)
+        flags.create = true
+        flags.append = true
+        return flags
+    }
+    if mode == 3 {
+        var flags = OpenFlags.of(Access.WriteOnly)
+        flags.create = true
+        flags.excl = true
+        return flags
+    }
+    if mode == 4 {
+        var flags = OpenFlags.of(Access.ReadWrite)
+        flags.create = true
+        return flags
+    }
+    None
+}
+
+/// `fs_open` of `path` in `directory`: the descriptor. No name is a link, so
+/// `follow` changes nothing. A `permission` past `0777` is `Invalid`.
+public func fs_open_at<K: Kernel>(core: &Core<K>, directory: Int, path: &[UInt8], mode: Int,
+                                  permission: Int) -> Answer {
+    guard let flags = open_flags_of(mode) else {
+        return Answer.tag(TAG_INVALID)
+    }
+    if permission < 0 || permission > 0o777 {
+        return Answer.tag(TAG_INVALID)
+    }
+    let place = try place_of(directory, &path) catch { return error }
+    let bits = UInt32.from(truncating: permission)
+    match place {
+        case Path -> {
+            match core.open(&path, flags, bits) {
+                case Ok(fd) -> return Answer.ok(fd),
+                case Err(e) -> return Answer.failed(&e),
+            }
+        },
+        case In(fd) -> {
+            match core.open_in(fd, &path, flags, bits) {
+                case Ok(opened) -> return Answer.ok(opened),
+                case Err(e) -> return Answer.failed(&e),
+            }
+        },
+    }
+}
+
+/// The directory `path` names in `directory`, as a descriptor. `..` alone is
+/// the directory that holds `directory` now, which this seam alone takes. What
+/// is no directory is `NotDirectory`, and nothing waits.
+public func fs_directory_open<K: Kernel>(core: &Core<K>, directory: Int, path: &[UInt8]) -> Answer {
+    var flags = OpenFlags.of(Access.ReadOnly)
+    flags.directory = true
+    if directory != -1 && path.len() == 2 && path[0] == 0x2E && path[1] == 0x2E {
+        if directory > DESCRIPTOR_MAX || directory < 0 {
+            return Answer.tag(TAG_INVALID)
+        }
+        match core.parent_in(directory) {
+            case Ok(fd) -> return Answer.ok(fd),
+            case Err(e) -> return Answer.failed(&e),
+        }
+    }
+    let place = try place_of(directory, &path) catch { return error }
+    match place {
+        case Path -> {
+            match core.open(&path, flags, 0) {
+                case Ok(fd) -> return Answer.ok(fd),
+                case Err(e) -> return Answer.failed(&e),
+            }
+        },
+        case In(fd) -> {
+            match core.open_in(fd, &path, flags, 0) {
+                case Ok(opened) -> return Answer.ok(opened),
+                case Err(e) -> return Answer.failed(&e),
+            }
+        },
+    }
+}
+
+/// Remove `path` in `directory`: `what` 0 a name that is no directory, 1 an empty
+/// directory, another value `Invalid`.
+public func fs_remove_at<K: Kernel>(core: &Core<K>, directory: Int, path: &[UInt8],
+                                    what: Int) -> Answer {
+    if what != 0 && what != 1 {
+        return Answer.tag(TAG_INVALID)
+    }
+    let place = try place_of(directory, &path) catch { return error }
+    match place {
+        case Path -> {
+            let removed = if what == 1 { core.rmdir(&path) } else { core.unlink(&path) }
+            match removed {
+                case Ok(_) -> return Answer.ok(0),
+                case Err(e) -> return Answer.failed(&e),
+            }
+        },
+        case In(fd) -> {
+            match core.remove_in(fd, &path, what == 1) {
+                case Ok(_) -> return Answer.ok(0),
+                case Err(e) -> return Answer.failed(&e),
+            }
+        },
+    }
+}
+
+/// Make the directory `path` in `directory`, `mode` less the creation mask.
+public func fs_mkdir_at<K: Kernel>(core: &Core<K>, directory: Int, path: &[UInt8],
+                                   mode: Int) -> Answer {
+    if mode < 0 || mode > 0o777 {
+        return Answer.tag(TAG_INVALID)
+    }
+    let place = try place_of(directory, &path) catch { return error }
+    let bits = UInt32.from(truncating: mode)
+    match place {
+        case Path -> {
+            match core.mkdir(&path, bits) {
+                case Ok(_) -> return Answer.ok(0),
+                case Err(e) -> return Answer.failed(&e),
+            }
+        },
+        case In(fd) -> {
+            match core.mkdir_in(fd, &path, bits) {
+                case Ok(_) -> return Answer.ok(0),
+                case Err(e) -> return Answer.failed(&e),
+            }
+        },
+    }
+}
+
+/// A rename between a path and a name in a directory a descriptor holds: the
+/// directory that holds the path's name is opened for the call.
+func rename_mixed<K: Kernel>(core: &Core<K>, path_is_from: Bool, path: &[UInt8], fd: Int,
+                             other: &[UInt8]) -> Answer {
+    let (parent, name) = try split_path(&path) catch { return error }
+    var flags = OpenFlags.of(Access.ReadOnly)
+    flags.directory = true
+    let held = try core.open(&parent[..], flags, 0) catch { return Answer.failed(&error) }
+    let result = if path_is_from {
+        core.rename_in(held, &name[..], fd, &other)
+    } else {
+        core.rename_in(fd, &other, held, &name[..])
+    }
+    let _closed = core.close(held)
+    match result {
+        case Ok(_) -> return Answer.ok(0),
+        case Err(e) -> return Answer.failed(&e),
+    }
+}
+
+/// Rename `from` in `from_directory` to `to` in `to_directory`. Two directories
+/// of two servers are `DifferentFileSystem`, as the core answers.
+public func fs_rename_at<K: Kernel>(core: &Core<K>, from_directory: Int, from: &[UInt8],
+                                    to_directory: Int, to: &[UInt8]) -> Answer {
+    let a = try place_of(from_directory, &from) catch { return error }
+    let b = try place_of(to_directory, &to) catch { return error }
+    match a {
+        case Path -> {
+            match b {
+                case Path -> {
+                    match core.rename(&from, &to) {
+                        case Ok(_) -> return Answer.ok(0),
+                        case Err(e) -> return Answer.failed(&e),
+                    }
+                },
+                case In(d) -> return rename_mixed(&core, true, &from, d, &to),
+            }
+        },
+        case In(c) -> {
+            match b {
+                case Path -> return rename_mixed(&core, false, &to, c, &from),
+                case In(d) -> {
+                    match core.rename_in(c, &from, d, &to) {
+                        case Ok(_) -> return Answer.ok(0),
+                        case Err(e) -> return Answer.failed(&e),
+                    }
+                },
+            }
+        },
+    }
+}
+
 /// No file is a symbolic link: making one is `Unsupported`.
 public func fs_symlink() -> Answer {
     Answer.tag(TAG_UNSUPPORTED)

@@ -9,7 +9,7 @@ import sosstd.fake.{FakeKernel}
 import sosstd.harness.{bytes, check, core_for}
 import sosstd.meta.{Access, Metadata, OpenFlags, TimeSpec, UTIME_NOW, UTIME_OMIT}
 import sosstd.seams.{Answer, STATUS_WORDS, split_path, descriptor_is_terminal, descriptor_status, fs_access, fs_creation_mask,
-                     fs_link, fs_readlink, fs_set_mode, fs_set_owner, fs_set_times, fs_status, fs_symlink,
+                     fs_directory_open, fs_link, fs_mkdir_at, fs_open_at, fs_readlink, fs_remove_at, fs_rename_at, fs_set_mode, fs_set_owner, fs_set_times, fs_status, fs_symlink,
                      kind_word, one_component, status_words, time_pair}
 
 static NOT_FOUND: Int = 10
@@ -17,6 +17,7 @@ static EXISTS: Int = 12
 static INVALID: Int = 14
 static BAD_DESCRIPTOR: Int = 22
 static UNSUPPORTED: Int = 25
+static NOT_DIRECTORY: Int = 27
 static SENTINEL: Int64 = 0x5A5A
 
 func tree() -> TestFs {
@@ -56,6 +57,7 @@ func main() unsafe {
     links_that_are_none()
     mask_answers()
     terminal_answers()
+    names_in_directories()
     places()
 }
 
@@ -286,6 +288,44 @@ func cut(text: String) -> String {
         },
         case Err(_) -> return "refused",
     }
+}
+
+func names_in_directories() {
+    let core = core_for(tree())
+    let held = dir(&core, "/d")
+    let x = fs_open_at(&core, held, &bytes("x")[..], 0, 0)
+    check(x.status >= 0 && try! core.kind(x.status) == FileKind.Regular, "a name in a held directory opens")
+    check(fs_open_at(&core, -1, &bytes("/f")[..], 0, 0).status >= 0, "and a path")
+    check(fs_open_at(&core, held, &bytes("x")[..], 5, 0).status == 0 - INVALID, "a mode of 5")
+    check(fs_open_at(&core, held, &bytes("x")[..], 0, 0o1000).status == 0 - INVALID, "a permission past 0777")
+    check(fs_open_at(&core, held, &bytes("a/b")[..], 0, 0).status == 0 - INVALID, "a name with a /")
+    check(fs_open_at(&core, held, &bytes("..")[..], 0, 0).status == 0 - INVALID, "..")
+    check(fs_open_at(&core, held, &bytes("nope")[..], 0, 0).status == 0 - NOT_FOUND, "a name that is not there")
+    // The directory seam.
+    let sub = fs_directory_open(&core, -1, &bytes("/d")[..])
+    check(sub.status >= 0 && try! core.kind(sub.status) == FileKind.Directory, "a path names a directory")
+    check(fs_directory_open(&core, -1, &bytes("/f")[..]).status == 0 - NOT_DIRECTORY, "a file by its path")
+    check(fs_directory_open(&core, held, &bytes("x")[..]).status == 0 - NOT_DIRECTORY, "a file in a directory")
+    check(fs_directory_open(&core, held, &bytes("a/b")[..]).status == 0 - INVALID, "a name with a /")
+    check(fs_directory_open(&core, 99, &bytes("..")[..]).status == 0 - BAD_DESCRIPTOR, "`..` of a descriptor not open")
+    let up = fs_directory_open(&core, held, &bytes("..")[..])
+    check(up.status >= 0 && try! core.kind(up.status) == FileKind.Directory, "`..` is the parent")
+    // Removal, a new directory and a rename.
+    check(fs_remove_at(&core, held, &bytes("x")[..], 0).status == 0 && core.kernel.last_op() == NsOp.Unlink &&
+          core.kernel.word(0) == 0 && core.kernel.last_a_is("/d/x"), "a name is removed")
+    check(fs_remove_at(&core, held, &bytes("x")[..], 1).status == 0 && core.kernel.word(0) == 0x200,
+          "a directory by what 1")
+    check(fs_remove_at(&core, held, &bytes("x")[..], 2).status == 0 - INVALID, "what of 2")
+    check(fs_remove_at(&core, -1, &bytes("/f")[..], 0).status == 0 && core.kernel.last_a_is("/f"), "and a path")
+    check(fs_mkdir_at(&core, held, &bytes("s")[..], 0o755).status == 0 && core.kernel.last_op() == NsOp.Mkdir &&
+          core.kernel.last_a_is("/d/s"), "a directory is made in a held one")
+    check(fs_mkdir_at(&core, held, &bytes("s")[..], 0o1000).status == 0 - INVALID, "a mode past 0777")
+    check(fs_rename_at(&core, held, &bytes("x")[..], held, &bytes("y")[..]).status == 0 &&
+          core.kernel.last_op() == NsOp.Rename && core.kernel.last_b_is("/d/y"), "a rename in a directory")
+    check(fs_rename_at(&core, -1, &bytes("/f")[..], held, &bytes("g")[..]).status == 0 &&
+          core.kernel.last_a_is("/f") && core.kernel.last_b_is("/d/g"), "a path into a directory")
+    check(fs_rename_at(&core, held, &bytes("x")[..], held, &bytes("a/b")[..]).status == 0 - INVALID,
+          "a name with a /")
 }
 
 func places() {

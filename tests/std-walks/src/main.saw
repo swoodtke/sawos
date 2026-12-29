@@ -1,0 +1,276 @@
+// Directories held open, through Saw's standard library and nothing of this
+// system. It runs in a directory that has an empty `tmp/`, and the same lines
+// are the output on a Mac and on sawos.
+//
+// In this order, each line starting with its step:
+//   moved     a directory held while its name is moved: what it still is, who
+//             holds it now, where what is made in it lands, and what the old
+//             name leads to instead;
+//   removed   the same directory once its last name is removed;
+//   listings  two listings of one directory at once, with the kinds the
+//             system gives;
+//   all       `Directory.remove_all` of a tree, and what it refuses;
+//   race      the same while another thread moves parts of the tree out of it.
+
+import std.data.{Data}
+import std.directory.{Directory}
+import std.file.{File, FileKind}
+import std.path.{Path, SystemText}
+import std.systemerror.{SystemError, SystemErrorKind}
+import std.thread.{Thread}
+
+func name(text: String) -> SystemText {
+    try! SystemText(text: text)
+}
+
+func make(path: String, text: String) {
+    var f = try! File.create(Path(s: path))
+    let _ = try! f.write(try! text.to_data())
+    try! f.close()
+}
+
+func kind_name(k: FileKind) -> String {
+    match k {
+        case File -> "file",
+        case Directory -> "directory",
+        case _ -> "other",
+    }
+}
+
+func kind_of(r: &Result<Void, SystemError>) -> String {
+    match r {
+        case Ok(_) -> "ok",
+        case Err(e) -> "{e.kind()}",
+    }
+}
+
+func step(label: String, result: &Result<Void, SystemError>) {
+    match result {
+        case Ok(_) -> {},
+        case Err(e) -> print("{}: failed with {}", label, e.kind()),
+    }
+}
+
+func main() -> Result<Void, SystemError> {
+    step("moved", &moved())
+    step("removed", &removed())
+    step("listings", &listings())
+    step("all", &everything())
+    step("race", &racing())
+    return
+}
+
+/// `texts` in order, by insertion.
+func sorted(texts: &var Vector<String>) {
+    var a = 1
+    while a < texts.len() {
+        var b = a
+        while b > 0 && texts[b - 1] > texts[b] {
+            let held = texts[b]
+            texts[b] = texts[b - 1]
+            texts[b - 1] = held
+            b = b - 1
+        }
+        a = a + 1
+    }
+}
+
+/// The names of the directory at `path`, sorted, each followed by a space.
+func names(path: String) -> String {
+    let listed = try! Directory.list(Path(s: path))
+    var texts = Vector<String>()
+    var i = 0
+    while i < listed.len() {
+        try! texts.push(listed[i].file_name()!.shown())
+        i = i + 1
+    }
+    sorted(&var texts)
+    var out = StringBuilder()
+    i = 0
+    while i < texts.len() {
+        try! out.append(texts[i])
+        try! out.append(" ")
+        i = i + 1
+    }
+    out.build()
+}
+
+/// Whether `held` is the directory `path` leads to now.
+func is_at(held: &Directory, path: String) -> Bool {
+    let there = try! Directory.open(Path(s: path))
+    let there_at = try! there.metadata()
+    let held_at = try! held.metadata()
+    held_at.is_same_file(&there_at)
+}
+
+/// Whether the directory that holds `held` now is the one at `path`.
+func above_is_at(held: &Directory, path: String) -> Bool {
+    let above = try! held.open_parent()
+    let above_at = try! above.metadata()
+    let there = try! Directory.open(Path(s: path))
+    let there_at = try! there.metadata()
+    above_at.is_same_file(&there_at)
+}
+
+func moved() -> Result<Void, SystemError> {
+    try Directory.create_all(Path(s: "tmp/w/a/b"))
+    make("tmp/w/a/b/f1", "one")
+    let held = try Directory.open(Path(s: "tmp/w/a/b"))
+    try File.rename(Path(s: "tmp/w/a/b"), Path(s: "tmp/w/c"))
+    print("moved: still the directory now at its new name {}", is_at(&held, "tmp/w/c"))
+    print("moved: its parent is the new one {}", above_is_at(&held, "tmp/w"))
+    var made = try held.create_file(name("g"))
+    let gg = try! "gg".to_data()
+    let _ = try made.write(gg)
+    try made.close()
+    try held.create_directory(name("sub"))
+    print("moved: made in it, listed at its new name: {}", names("tmp/w/c"))
+    try held.rename(name("g"), &held, name("g2"))
+    print("moved: renamed in it: {}", names("tmp/w/c"))
+    let g2 = try held.metadata(name("g2"))
+    print("moved: a size by its name {}", g2.size)
+    // Another directory is at the old name now.
+    try Directory.create_all(Path(s: "tmp/w/a/b"))
+    make("tmp/w/a/b/marker", "m")
+    print("moved: a name of the new one is not in the held one: {}", match held.metadata(name("marker")) {
+        case Ok(_) -> "found",
+        case Err(e) -> "{e.kind()}",
+    })
+    print("moved: a name of the held one is not in the new one: {}", names("tmp/w/a/b"))
+    let sub = try held.open_directory(name("sub"))
+    let up = try sub.open_parent()
+    let up_at = try up.metadata()
+    let held_now = try held.metadata()
+    print("moved: a directory in it opens, and its parent is it {}", up_at.is_same_file(&held_now))
+    return
+}
+
+func removed() -> Result<Void, SystemError> {
+    let held = try Directory.open(Path(s: "tmp/w/c"))
+    let above = try held.open_parent()
+    try held.remove_file(name("g2"))
+    try held.remove_file(name("f1"))
+    try held.remove_directory(name("sub"))
+    try above.remove_directory(name("c"))
+    print("removed: the name is gone {}", not Directory.exists(Path(s: "tmp/w/c")))
+    print("removed: a file made in it {}", match held.create_file(name("late")) {
+        case Ok(_) -> "made",
+        case Err(e) -> "{e.kind()}",
+    })
+    print("removed: a name looked up in it {}", match held.open_directory(name("sub")) {
+        case Ok(_) -> "found",
+        case Err(e) -> "{e.kind()}",
+    })
+    var listing = try held.entries()
+    var count = 0
+    while let _ = try listing.next() {
+        count = count + 1
+    }
+    print("removed: its listing has {} names", count)
+    return
+}
+
+func listings() -> Result<Void, SystemError> {
+    try Directory.create_all(Path(s: "tmp/l/dir"))
+    make("tmp/l/one", "1")
+    make("tmp/l/two", "22")
+    let held = try Directory.open(Path(s: "tmp/l"))
+    var a = try held.entries()
+    var b = try held.entries()
+    var kinds_a = 0
+    var count_a = 0
+    var count_b = 0
+    // One entry of the first, then the whole of the second, then the rest of
+    // the first: each has its place.
+    if let first = try a.next() {
+        count_a = count_a + 1
+        if let k = first.kind {
+            if k == FileKind.Directory {
+                kinds_a = kinds_a + 1
+            }
+        }
+    }
+    while let _ = try b.next() {
+        count_b = count_b + 1
+    }
+    while let entry = try a.next() {
+        count_a = count_a + 1
+        if let k = entry.kind {
+            if k == FileKind.Directory {
+                kinds_a = kinds_a + 1
+            }
+        }
+    }
+    print("listings: {} and {} names, {} directory among them", count_a, count_b, kinds_a)
+    var kinds = Vector<String>()
+    var again = try held.entries()
+    var any_none = false
+    while let entry = try again.next() {
+        if let k = entry.kind {
+            try! kinds.push("{entry.name.shown()}={kind_name(k)}")
+        } else {
+            any_none = true
+        }
+    }
+    sorted(&var kinds)
+    var line = StringBuilder()
+    var i = 0
+    while i < kinds.len() {
+        try! line.append(kinds[i])
+        try! line.append(" ")
+        i = i + 1
+    }
+    print("listings: the kinds the system gives: {}(none given: {})", line.build(), any_none)
+    return
+}
+
+func tree(root: String, width: Int) {
+    try! Directory.create_all(Path(s: "{root}"))
+    var i = 0
+    while i < width {
+        try! Directory.create_all(Path(s: "{root}/d{i}/e/f"))
+        make("{root}/d{i}/e/f/x", "x")
+        make("{root}/d{i}/e/y", "y")
+        make("{root}/d{i}/z", "z")
+        i = i + 1
+    }
+    make("{root}/top", "t")
+}
+
+func everything() -> Result<Void, SystemError> {
+    tree("tmp/t", 4)
+    try Directory.create_all(Path(s: "tmp/keep"))
+    make("tmp/keep/k", "k")
+    print("all: removed {}", kind_of(&Directory.remove_all(Path(s: "tmp/t"))))
+    print("all: the tree is gone {}, its neighbour is not: {}", not Directory.exists(Path(s: "tmp/t")), names("tmp/keep"))
+    print("all: a name that is not there {}", kind_of(&Directory.remove_all(Path(s: "tmp/nothing"))))
+    print("all: a file {}", kind_of(&Directory.remove_all(Path(s: "tmp/keep/k"))))
+    print("all: a path ending in a slash {}", kind_of(&Directory.remove_all(Path(s: "tmp/keep/"))))
+    print("all: its neighbour is gone {}", not Directory.exists(Path(s: "tmp/keep")))
+    return
+}
+
+func racing() -> Result<Void, SystemError> {
+    try Directory.create_all(Path(s: "tmp/out"))
+    try Directory.create_all(Path(s: "tmp/safe"))
+    make("tmp/safe/s", "s")
+    tree("tmp/r", 12)
+    var mover = try! Thread.spawn {
+        var k = 0
+        while k < 12 {
+            let _ = File.rename(Path(s: "tmp/r/d{k}/e"), Path(s: "tmp/out/e{k}"))
+            k = k + 1
+        }
+    }
+    let result = Directory.remove_all(Path(s: "tmp/r"))
+    let _ = mover.join()
+    // The walk went on in the directories it held, or found them gone: it
+    // ended, and nothing outside the tree was touched.
+    print("race: ended, and what is outside the tree is whole {}", names("tmp/safe") == "s ")
+    let left = match result {
+        case Ok(_) -> true,
+        case Err(e) -> e.kind() == SystemErrorKind.NotFound,
+    }
+    print("race: ended well, or at a directory that was moved {}", left)
+    return
+}
