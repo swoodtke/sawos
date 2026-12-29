@@ -1380,12 +1380,13 @@ def _check_callers(runner, source=inspect.getsource):
         _need(f"{what} run holds the builds' read lists to their keys",
               re.search(r"failed \+= _check_reads\(\)\n\s*_ENDED\.add", text),
               "no look at what the builds read")
-    for what, run, skipped, kernels, owned in (
+    for what, run, skipped, kernels, owned, build in (
             ("the gate's", runner._run_arch, r"_skipped\(case, carch\)",
-             "build_cases", r"_case_builds\(build_cases\)"),
+             "build_cases", r"_case_builds\(build_cases\)",
+             "_build_kernels("),
             ("the boards'", runner._xtensa_smoke,
              r"_skipped\(case, case_arch\(case\)\)", "built_cases",
-             r"_case_builds\(process_cases\)")):
+             r"_case_builds\(process_cases\)", "_build_kernel_sets(")):
         text = source(run)
         decided = [m.start() for m in re.finditer(r"_decide_builds\(", text)]
         _need(f"{what} run decides which cases are built once",
@@ -1399,7 +1400,7 @@ def _check_callers(runner, source=inspect.getsource):
               "its kernels are of other cases")
         _need(f"{what} run builds the packages of the cases it builds",
               re.search(owned, text), owned)
-        for phase in ("_build_kernels(", owned.replace("\\", "")):
+        for phase in (build, owned.replace("\\", "")):
             at = text.find(phase)
             _need(f"{what} run decides before `{phase}`",
                   0 <= decided[0] < at, (decided, at))

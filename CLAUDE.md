@@ -986,10 +986,12 @@ item of a case pool does. Its rows are printed after the cases', a failing one
 is also named when it fails, and the run is red; a run that ends early, by an
 interrupt of a mere wait too (`_wait_or_end`), ends its commands (`_CANCEL`).
 Its time is a lap of its own, `product (beside the cases)`. `--mutant
-product_beside,product_beside_red` holds these rules. Nothing reaches the
-network: every run has a sawos cache of its own
-and a git limited to local transports (`_product_run`). The S3 and ESP32
-smokes each end with the same phase for the template's image of their board
+product_beside,product_beside_red` holds these rules, and that a smoke's phase is
+never at work beside a case that runs alone: its commands are shared holders of
+the gate which such a case takes alone. Nothing reaches the network: every run
+has a sawos cache of its own and a git limited to local transports
+(`_product_run`). The S3 and ESP32 smokes each run the same phase, from their
+first lap, beside their builds and cases, for the template's image of their board
 (`hello-esp32s3`, `hello-esp32`): `test`, `flash`'s lines held to the board
 image it wrote, a build at `rom` and one at another clock key (a product
 image that states no clock key builds at `pll80` on both boards), and the
@@ -1303,8 +1305,15 @@ cases (link, boot, judge) go `-j N` at a time, each case on files named by the
 case, and `-j 1` is its serial run. The cases built at the 160 and 240 MHz
 clock keys or at a console key other than `rom` (`_s3_runs_alone`) are built
 beside the others and each booted alone, with no other case linking or booting,
-since a boot that shares its cores misses the run's deadline (`_Place`).
+since a boot that shares its cores misses the run's deadline (`_Place`); no
+build, nor a command of the smoke's product phase (shared holders of the same
+gate), is at work beside one. The kernels of every set of build keys are
+compiled in one pool (`_build_kernel_sets`), and the cases are started in an
+order that is a function of the cases alone (`_start_order`): the ones that
+hang for their timeout first, the rest as listed, the ones that run alone last,
+so that they find the other work done; the report stays in the list's order.
 `-j 1` is the serial harness, kept reachable for exactly that comparison.
+`--mutant smoke_order,smoke_order_red` holds the order and the pool.
 
 **No case asserts a value that depends on host time (user ruling).** The
 emulators' clocks follow host time, so a loaded host stretches every duration

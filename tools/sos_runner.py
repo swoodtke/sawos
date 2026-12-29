@@ -495,6 +495,17 @@ class _SharedOrAlone:
                 self._cond.notify_all()
 
 
+def _start_order(cases, alone, hangs):
+    """The places of `cases` in the order a pool starts them: the ones that
+    `hangs` (a boot only the harness's timeout ends) first, so that the run
+    does not end waiting for the last of them, then the rest as listed, and
+    last the ones that run `alone`, which then find the other work done and
+    wait for no case in flight. The order is a function of the cases alone."""
+    def rank(case):
+        return 2 if alone(case) else 0 if hangs(case) else 1
+    return sorted(range(len(cases)), key=lambda at: (rank(cases[at]), at))
+
+
 class _Place:
     """A case's place at a `_SharedOrAlone` gate: beside the others from the
     start, and from `boot` on by itself when it is to run `alone`."""
@@ -2600,9 +2611,16 @@ def _watch_command(proc, timeout, memory):
 def _run_ended(cmd, stdin, timeout=None, memory=None, **kw):
     """`_run_started`, in a job slot when the thread runs its commands one at
     a time beside the pools' (`_SLOT_LOCAL.per_command`, the product phase's):
-    the command's time does not begin before it has one."""
-    with (_in_slot() if getattr(_SLOT_LOCAL, "per_command", False)
-          else contextlib.nullcontext()):
+    the command's time does not begin before it has one. When the phase has a
+    `_SharedOrAlone` gate (`_SLOT_LOCAL.gate`, a smoke's), the command is one
+    of its shared holders: it never runs beside a case that runs alone."""
+    if not getattr(_SLOT_LOCAL, "per_command", False):
+        return _run_started(cmd, stdin, timeout, memory, **kw)
+    # The slot first: a command that held the gate and waited for a slot
+    # would be waited for by the cases that run alone, which hold the slots
+    # while they wait for it.
+    gate = getattr(_SLOT_LOCAL, "gate", None)
+    with _in_slot(), (gate.shared() if gate else contextlib.nullcontext()):
         return _run_started(cmd, stdin, timeout, memory, **kw)
 
 
@@ -3221,7 +3239,7 @@ def _print_timing_summary_raw(suite, jobs, narrowed):
     print(f"  timing written to {os.path.relpath(path, REPO_ROOT)}")
 
 
-def _map_ordered(jobs, items, work, phase=None):
+def _map_ordered(jobs, items, work, phase=None, order=None):
     """`work(item)` over `items`, `jobs` at a time, yielding in item order.
 
     The ordering is the whole point. A parallel suite that reported in
@@ -3248,6 +3266,10 @@ def _map_ordered(jobs, items, work, phase=None):
     `phase`, when given, names the pool for the profile: each item's time
     between its submission and its start, the wait for a job slot, is
     recorded under it.
+
+    `order`, when given, is every place in `items` once, in the order the
+    items are started in a pool; the results are yielded as before. Run
+    inline (`jobs <= 1`) the items go in their own order.
     """
     inherited = getattr(_SLOT_LOCAL, "held", False)
 
@@ -3276,8 +3298,11 @@ def _map_ordered(jobs, items, work, phase=None):
         return slotted(item)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
-        futures = [pool.submit(timed if phase else slotted, item)
-                   for item in items]
+        # Items start in the order of `order` (their places in `items`) and
+        # are yielded in the order of `items`.
+        futures = [None] * len(items)
+        for at in (range(len(items)) if order is None else order):
+            futures[at] = pool.submit(timed if phase else slotted, items[at])
         try:
             for fut in futures:
                 yield fut.result()
@@ -6054,6 +6079,97 @@ def _kernel_entries(cases):
     return by_key
 
 
+def _check_smoke_order(runner=None):
+    """Hold the order and the pool of a board smoke's work, each in a process
+    of its own that imports `runner` (the runner, or a copy for a red case):
+
+    - The order a pool starts the cases in (`_start_order`), by a table: the
+      cases that hang first, then the rest as listed, last the ones that run
+      alone, and one that hangs and runs alone with them; ties keep the
+      list's order. The report's order is the list's (`_map_ordered`'s
+      `order`), whatever the start.
+    - The kernels of every set of keys are compiled in one pool: with two
+      sets of one entry each, both compiles are at work at once, and an entry
+      that fails is named by its set and its key, the other entries
+      compiled."""
+    runner = runner or os.path.abspath(__file__)
+    order = '''
+cases = [dict(n=name, **kw) for name, kw in (
+    ("a", {}), ("b", {"alone": 1}), ("c", {"hangs": 1}), ("d", {}),
+    ("e", {"alone": 1, "hangs": 1}), ("f", {"hangs": 1}))]
+got = r._start_order(cases, lambda c: "alone" in c, lambda c: "hangs" in c)
+print("start", "".join(cases[at]["n"] for at in got))
+seen = []
+def work(item):
+    seen.append(item)
+    time.sleep(0.3)
+    return item
+out = list(r._map_ordered(2, "uvwxyz", work, None, [5, 4, 3, 2, 1, 0]))
+print("yielded", "".join(out), "started", "".join(sorted(seen[:2])))
+'''
+    pool = '''
+import threading
+inside, peak, lock = [0], [0], threading.Lock()
+both = threading.Event()
+def fake(builder, args):
+    with lock:
+        inside[0] += 1
+        peak[0] = max(peak[0], inside[0])
+        if inside[0] == 2:
+            both.set()
+    both.wait(5)
+    with lock:
+        inside[0] -= 1
+    if args[2].endswith("bad.saw"):
+        raise r.ToolError("it is refused")
+r._run_sosimage = fake
+r._kernel_object = lambda arch, key: "/dev/null/" + key.replace("/", "_")
+r.os.makedirs = lambda *a, **k: None
+got = r._build_kernel_sets("builder", [
+    ("one", "p1", {"name": "x"}, [{"src": "a/good.saw"}]),
+    ("two", "p2", {"name": "y"}, [{"src": "b/bad.saw"}])], 2)
+print("peak", peak[0], {k: {s: str(f) for s, f in v.items()}
+                        for k, v in got.items()})
+'''
+    said = _in_runner(runner, order, timeout=30)
+    if "start cfadbe" not in said:
+        raise ToolError("the cases were not started in the order of hanging, "
+                        f"the rest, alone: {said.strip()[-300:]}")
+    if "yielded uvwxyz started yz" not in said:
+        raise ToolError("the results were not in the cases' order, or the "
+                        f"start was not the one given: {said.strip()[-300:]}")
+    said = _in_runner(runner, pool, timeout=30)
+    if "peak 2 " not in said:
+        raise ToolError("the kernels of two sets of keys were not at work "
+                        f"together: {said.strip()[-300:]}")
+    if ("{'one': {'a/good.saw': 'None'}, 'two': {'b/bad.saw': "
+            "'it is refused'}}") not in said:
+        raise ToolError("a kernel's failure was not named by its set and its "
+                        f"key: {said.strip()[-300:]}")
+
+
+def _check_smoke_order_red():
+    """`_check_smoke_order`'s red cases: alone cases first, a pool that starts
+    in the list's order, a pool for each set, and a failure lost."""
+    _red_cases(_check_smoke_order, [
+        ("order_alone_first",
+         "        return 2 if alone(case) else 0 if hangs(case) else 1\n",
+         "        return 0 if alone(case) else 0 if hangs(case) else 1\n",
+         "were not started in the order"),
+        ("order_ignored",
+         "        for at in (range(len(items)) if order is None else order):\n",
+         "        for at in range(len(items)):\n",
+         "not the one given"),
+        ("pool_per_set",
+         "_map_ordered(jobs, work, compile_entry,\n",
+         "_map_ordered(1, work, compile_entry,\n",
+         "were not at work together"),
+        ("pool_failure_lost",
+         "[item[3]] = failure\n    return failures",
+         "[item[3]] = None\n    return failures",
+         "was not named by its set")])
+
+
 def _check_kernel_entries(entries=_kernel_entries):
     """Hold `_kernel_entries` to its rule: mutants that name one kernel and
     make the same edits share it, mutants that name none have one each, and
@@ -6121,10 +6237,29 @@ def _build_kernels(builder, profile, arch, cases, jobs):
     The compiles run `jobs` at a time and print nothing: an entry that fails
     is reported by each case that boots it, with the builder's message.
     """
-    by_key = _kernel_entries(cases)
-    entries = list(by_key)
+    return _build_kernel_sets(builder, [(None, profile, arch, cases)],
+                              jobs)[None]
 
-    def compile_entry(key):
+
+def _build_kernel_sets(builder, sets, jobs):
+    """`sosimage kernel` once for each entry of each of `sets`, `(label,
+    profile, arch, cases)`, in one pool: the entries of every set are at work
+    together, `jobs` at a time. Returns, for each label, each entry's failure
+    or None. Each set's entries are read first (`_kernel_entries`), so that a
+    refusal of them is raised before anything is compiled.
+
+    A set's own state is in its arch's build directory (the kernel's object,
+    a mutant's copy of the core and its profile), which no other set shares,
+    and an entry that two sets compile the same is the build store's to make
+    once (`buildstore`'s `one_compiles`)."""
+    work = []
+    for label, profile, arch, cases in sets:
+        by_key = _kernel_entries(cases)
+        work += [(label, profile, arch, key, case)
+                 for key, case in by_key.items()]
+
+    def compile_entry(item):
+        _label, profile, arch, key, case = item
         src = key.partition("#")[0]
         out = _kernel_object(arch, key)
         os.makedirs(os.path.dirname(out), exist_ok=True)
@@ -6132,14 +6267,17 @@ def _build_kernels(builder, profile, arch, cases, jobs):
             with _unit("kernel compiles"):
                 use = profile
                 if "#" in key:
-                    use = _mutant_profile(arch, profile, by_key[key])
+                    use = _mutant_profile(arch, profile, case)
                 _run_sosimage(builder, ["kernel", use, src, out])
             return None
         except ToolError as e:
             return e
 
-    return dict(zip(entries, _map_ordered(jobs, entries, compile_entry,
-                                              "kernel compiles")))
+    failures = {label: {} for label, *_ in sets}
+    for item, failure in zip(work, _map_ordered(jobs, work, compile_entry,
+                                                "kernel compiles")):
+        failures[item[0]][item[3]] = failure
+    return failures
 
 
 def _image_description(case, arch, kernel_obj, output, flash=None,
@@ -8578,6 +8716,10 @@ def _check_product_beside(runner=None):
       once, the longest overlap of their times counted from the times each
       writes down, and have two (a check that never saw the slots full would
       hold nothing).
+    - Alone: a phase whose commands are shared holders of a `_SharedOrAlone`
+      gate and cases that take it alone, each with its time written down,
+      never have a command and a case at work together, both are at work, and
+      the run ends with every job slot held by a case that waits to be alone.
     - A failing row of the phase is reported while the cases still run, as a
       line printed before the pool's last item ends, and the phase answers it
       as failed, with the row's reason among its lines. The time it is said
@@ -8619,6 +8761,32 @@ at = most = 0
 for _, step in edges:
     at += step; most = max(most, at)
 print('overlap', most)
+'''
+    alone = f'''
+where = {where!r}
+builder = where + '/builder'
+open(builder, 'w').write('x')
+gate = r._SharedOrAlone()
+spans = []
+def rows_of(scratch, builder):
+    def commands():
+        for _ in range(10):
+            out = r._run_ended([sys.executable, '-c', 'import time; a = time.time(); time.sleep(0.2); print(a, time.time())'], r.subprocess.DEVNULL).stdout.split()
+            spans.append(('product', float(out[0]), float(out[1])))
+    return [('commands', lambda: commands())]
+phase = r._BesidePhase(rows_of, 3, lambda scratch: scratch, builder, gate)
+def case(i):
+    time.sleep(0.5)
+    with gate.alone():
+        began = time.time(); time.sleep(0.2)
+        spans.append(('alone', began, time.time()))
+list(r._map_ordered(3, range(3), case, 'cases'))
+phase.finish()
+both = [(a, b) for a in spans if a[0] == 'product' for b in spans
+        if b[0] == 'alone' and a[1] < b[2] and b[1] < a[2]]
+print('product', sum(1 for x in spans if x[0] == 'product'),
+      'alone', sum(1 for x in spans if x[0] == 'alone'),
+      'together', len(both))
 '''
     report = f'''
 where = {where!r}
@@ -8734,6 +8902,11 @@ print('copy left', os.path.exists(open(where + '/scratch').read()))
             raise ToolError("the phase's commands and the cases' items were "
                             "not held to the two job slots: "
                             f"{said.strip()[-200:]}")
+        said = _in_runner(runner, alone, timeout=40)
+        if "product 10 alone 3 together 0" not in said:
+            raise ToolError("a command of the phase and a case that ran "
+                            "alone were at work together, or one of them "
+                            f"never was: {said.strip()[-300:]}")
         said = _in_runner(runner, report, timeout=60)
         lines = said.splitlines()
         row = next((i for i, l in enumerate(lines)
@@ -8784,10 +8957,21 @@ def _check_product_beside_red():
     that tell no writes."""
     _red_cases(_check_product_beside, [
         ("beside_no_slot",
-         '    with (_in_slot() if getattr(_SLOT_LOCAL, "per_command", False)\n'
-         '          else contextlib.nullcontext()):',
-         '    with contextlib.nullcontext():',
+         "    with _in_slot(), (gate.shared() if gate else "
+         "contextlib.nullcontext()):",
+         "    with (gate.shared() if gate else contextlib.nullcontext()):",
          "were not held to the two job slots"),
+        ("beside_no_gate",
+         "    with _in_slot(), (gate.shared() if gate else "
+         "contextlib.nullcontext()):",
+         "    with _in_slot():",
+         "were at work together"),
+        ("beside_gate_first",
+         "    with _in_slot(), (gate.shared() if gate else "
+         "contextlib.nullcontext()):",
+         "    with (gate.shared() if gate else contextlib.nullcontext()), "
+         "_in_slot():",
+         "did not end in 40s"),
         ("beside_not_failed",
          "        return self.result\n\n\n",
          "        return (self.result[0] + self.result[1], 0)\n\n\n",
@@ -15582,6 +15766,20 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         return 1
     _lap("blade and image builder")
 
+    # The cases that run alone take this gate alone; the product phase's
+    # commands are shared holders of it.
+    gate = _SharedOrAlone()
+    # The product phase works in a copy of the tree on a thread of its own,
+    # beside the builds and the cases (`_BesidePhase`). The copy is made
+    # first, before anything more is written in the tree; a run that ends
+    # early ends the phase's commands (`_end_beside`).
+    beside = None
+    if run_product:
+        _pristine_tree()
+        beside = _BesidePhase(_product_rows_esp32 if esp32
+                              else _product_rows_esp32s3, jobs, gate=gate)
+        _BESIDE_LIVE.append(beside)
+
     # The native half is one compile for every case at one set of keys.
     # `boot.S` holds the vectors and the trap entry; `mspi.c` is the PSRAM's
     # command layer, which the link drops from every image that does not
@@ -15741,19 +15939,24 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                 if variant(c) == key):
             continue
         firsts.setdefault(key[3], key)
+    # Every set of keys' entries are compiled in one pool: a pool for each
+    # set, one after another, has the cores wait for the slowest entry of
+    # each of them.
+    kernel_sets = []
     for key in ([] if python_path else keys_used):
         entries = [c for c in built_cases
                    if variant(c) == key and "src" in c]
         if key in firsts.values():
             entries.append({"src": main_src})
-        try:
-            failures = _build_kernels(builder, profiles[key],
-                                      variant_arch(key), entries, jobs)
-        except ToolError as e:
-            print(f"{CROSS} the smoke's kernels cannot be built\n{e}",
-                  file=sys.stderr)
-            sys.exit(1)
-        for src, failure in failures.items():
+        kernel_sets.append((key, profiles[key], variant_arch(key), entries))
+    try:
+        failures = _build_kernel_sets(builder, kernel_sets, jobs)
+    except ToolError as e:
+        print(f"{CROSS} the smoke's kernels cannot be built\n{e}",
+              file=sys.stderr)
+        sys.exit(1)
+    for key, failed_entries in failures.items():
+        for src, failure in failed_entries.items():
             kernel_failures[(src, key)] = failure
     _lap("kernel compiles")
 
@@ -16693,13 +16896,15 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             row += 1
             tags[case["name"]] = f"[{row}/{rows}]"
     linked = 0
-    gate = _SharedOrAlone()
+
+    def runs_alone(case):
+        return (_s3_runs_alone(variant(case)[0], variant(case)[5])
+                and case["name"] not in skips
+                and (_profile_name(case_arch(case)), case["name"])
+                not in _DECIDED)
 
     def run_guarded(case):
-        alone = (_s3_runs_alone(variant(case)[0], variant(case)[5])
-                 and case["name"] not in skips
-                 and (_profile_name(case_arch(case)), case["name"])
-                 not in _DECIDED)
+        alone = runs_alone(case)
         with _Place(gate, alone) as place:
             with _CaseTimer(target, case["name"]) as rec:
                 result = run_case(case, tags[case["name"]], place)
@@ -16737,8 +16942,11 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
                 return result
 
     passed_names, failed_names, linked_names = set(), set(), set()
+    order = _start_order(cases, runs_alone,
+                         lambda c: bool(c.get("hangs"))
+                         and c["name"] not in skips)
     for case, (bad, only, lines) in zip(
-            cases, _map_ordered(jobs, cases, run_guarded, "cases")):
+            cases, _map_ordered(jobs, cases, run_guarded, "cases", order)):
         for line in lines:
             print(line)
         if bad:
@@ -16769,10 +16977,8 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
             board_only += f" ({not_built} of them not built)"
     print()
     if run_product:
-        _lap_restart()
-        passed, product_failed = _product_phase(
-            _product_rows_esp32 if esp32 else _product_rows_esp32s3)
-        _lap("product", list(_PRODUCT_ROWS))
+        passed, product_failed = beside.finish()
+        _BESIDE_LIVE.remove(beside)
         ran += passed + product_failed
         failed += product_failed
     if not _end_verdicts([target], bool(wanted) or only_product):
@@ -16810,8 +17016,9 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
 # does, and a case could be linking with it, so the copy has Blade, the
 # builder and `.sawlang` of its own. The builder the cases read must be the one
 # the run built, byte for byte, and no file of the tree beside it written
-# (`product_builder_unchanged`). The smokes' phases run after their cases, in
-# the tree.
+# (`product_builder_unchanged`). A smoke's phase works so too, from the first
+# lap on, and its commands are shared holders of the gate its cases that run
+# alone take alone (`_SharedOrAlone`), so that none runs beside one.
 #
 # `--case product` runs the phase alone; a run narrowed to other cases, or to
 # a profile that is not riscv32, leaves it out.
@@ -16898,6 +17105,24 @@ def _file_sha256(path):
     import hashlib
     with open(path, "rb") as f:
         return hashlib.sha256(f.read()).hexdigest()
+
+
+def _builder_unchanged(builder_before, root):
+    """The phase builds in its copy `root`: the builder the cases link with is
+    the run's own, byte for byte, and nothing else of the tree they read was
+    written, while the copy has the builder the phase built."""
+    after = _file_sha256(SOSIMAGE_BINARY)
+    if after != builder_before:
+        return (f"{SOSIMAGE_BINARY} is not the builder this run built "
+                f"(sha256 {after}, was {builder_before})")
+    written = _tree_written(_PRODUCT_STAMP[0], _tree_stamp(REPO_ROOT))
+    if written:
+        return ("written in the tree the cases read while the phase ran: "
+                + ", ".join(written[:8]))
+    if not os.path.isfile(os.path.join(
+            root, "tools", "sosimage", ".build", "host", "sosimage")):
+        return "the phase's copy of the tree built no image builder"
+    return None
 
 
 def _product_rows(scratch, builder_before):
@@ -17448,23 +17673,6 @@ def _product_rows(scratch, builder_before):
                 return f"verdict{args} is {got!r}, not {want!r}"
         return None
 
-    def builder_unchanged():
-        # The phase builds in its copy: the builder the cases link with is
-        # the run's own, byte for byte, and nothing else of the tree they read
-        # was written, while the copy has the builder the phase built.
-        after = _file_sha256(SOSIMAGE_BINARY)
-        if after != builder_before:
-            return (f"{SOSIMAGE_BINARY} is not the builder this run built "
-                    f"(sha256 {after}, was {builder_before})")
-        written = _tree_written(_PRODUCT_STAMP[0], _tree_stamp(REPO_ROOT))
-        if written:
-            return ("written in the tree the cases read while the phase ran: "
-                    + ", ".join(written[:8]))
-        if not os.path.isfile(os.path.join(
-                root, "tools", "sosimage", ".build", "host", "sosimage")):
-            return "the phase's copy of the tree built no image builder"
-        return None
-
     return [
         ("product_new", made),
         ("product_new_exists", made_twice),
@@ -17566,7 +17774,8 @@ def _product_rows(scratch, builder_before):
         ("product_sawlang_pin_differs", lang_pin_differs),
         ("product_sawlang_pin_same", lang_pin_same),
         ("product_verdict", verdicts),
-        ("product_builder_unchanged", builder_unchanged),
+        ("product_builder_unchanged",
+         lambda: _builder_unchanged(builder_before, root)),
     ]
 
 
@@ -17656,14 +17865,16 @@ def _product_rows_xtensa(board, scratch, builder_before):
     at = spec["at"]
     clock = spec["clock"]
     product = os.path.join(scratch, "product")
-    tree = {"SAWOS_ROOT": REPO_ROOT}
+    root = _ptree()
+    tool_py = os.path.join(root, "tools", "product.py")
+    tree = {"SAWOS_ROOT": root}
     image = spec["image"]
     keyed = spec["keyed"]
     # What only an image at the keyed clock carries: its clock line's text.
     clock_code = spec["code"]
 
     def made():
-        r = _product_run([sys.executable, PRODUCT_TOOL, "new", product])
+        r = _product_run([sys.executable, tool_py, "new", product])
         if r.returncode != 0:
             return f"new failed ({r.returncode}): {r.stdout}{r.stderr}"
         return None
@@ -17901,13 +18112,6 @@ def _product_rows_xtensa(board, scratch, builder_before):
             return f"the refused image left {left}"
         return None
 
-    def builder_unchanged():
-        after = _file_sha256(SOSIMAGE_BINARY)
-        if after != builder_before:
-            return (f"{SOSIMAGE_BINARY} is not the builder this run built "
-                    f"(sha256 {after}, was {builder_before})")
-        return None
-
     rows = [
         ("product_new", made),
         ("product_test_passes", tests_pass),
@@ -17943,7 +18147,8 @@ def _product_rows_xtensa(board, scratch, builder_before):
         rows.append(("product_flash_key_needs_pll", key_refused(
             "x-dio80", 'clock = "rom"\nflash = "dio80"',
             "dio80 needs a clock key on the PLL: pll80, pll160 or pll240")))
-    rows.append(("product_builder_unchanged", builder_unchanged))
+    rows.append(("product_builder_unchanged",
+                 lambda: _builder_unchanged(builder_before, root)))
     return rows
 
 
@@ -18078,8 +18283,9 @@ class _BesidePhase:
     its commands (`finish` with `cancel`) and wait for it."""
 
     def __init__(self, rows_of, jobs, tree_for=_phase_tree,
-                 builder=SOSIMAGE_BINARY):
+                 builder=SOSIMAGE_BINARY, gate=None):
         self.lines = []
+        self.gate = gate
         self.tree_for, self.builder = tree_for, builder
         self.result = None
         self.began = time.monotonic()
@@ -18091,6 +18297,7 @@ class _BesidePhase:
 
     def _work(self, rows_of):
         _SLOT_LOCAL.per_command = True
+        _SLOT_LOCAL.gate = self.gate
         try:
             self.result = _product_phase(rows_of, self.lines.append,
                                          self.tree_for, self.builder)
@@ -18120,6 +18327,18 @@ class _BesidePhase:
         print(f"time: product (beside the cases) {_fmt_secs(seconds)}",
               flush=True)
         return self.result
+
+
+# The product phases of the smokes that are running, which a run that ends
+# early ends (`_end_beside`).
+_BESIDE_LIVE = []
+
+
+def _end_beside():
+    """End the commands of every product phase still running beside a smoke
+    that has stopped, and wait for them."""
+    while _BESIDE_LIVE:
+        _BESIDE_LIVE.pop().finish(cancel=True)
 
 
 def _wipe_and_seed_checks(blade_bin, jobs):
@@ -18172,6 +18391,8 @@ def _wipe_and_seed_checks(blade_bin, jobs):
     _check_freshness_judge()
     _check_kernel_entries()
     _check_kernel_entries_red()
+    _check_smoke_order()
+    _check_smoke_order_red()
     _check_call_tree()
     _check_call_tree_red()
     _check_arch_regions()
@@ -18522,10 +18743,14 @@ def main():
             print(f"{RED}-j must be at least 1 (got {jobs}){RESET}",
                   file=sys.stderr)
             sys.exit(2)
-        sys.exit(_xtensa_smoke(args.board, wanted, emit, args.out,
-                               args.clock, args.flash, args.console,
-                               args.prof, args.hot, args.full,
-                               1 if _python_builder() else jobs))
+        try:
+            status = _xtensa_smoke(args.board, wanted, emit, args.out,
+                                   args.clock, args.flash, args.console,
+                                   args.prof, args.hot, args.full,
+                                   1 if _python_builder() else jobs)
+        finally:
+            _end_beside()
+        sys.exit(status)
 
     if args.board != "virt":
         # ------------------------------------------------------------------
@@ -19111,7 +19336,8 @@ def main():
                                "bounds_given", "bounds_given_red",
                                "signal_reaches_children",
                                "signal_reaches_children_red", "build_keys",
-                               "product_beside", "product_beside_red")]
+                               "product_beside", "product_beside_red",
+                               "smoke_order", "smoke_order_red")]
             if "all" in wanted:
                 checks = ["layouts", "layouts_mutant", "regcomp_alloc",
                           "regcomp_alloc_mutant", "vendored_musl",
@@ -19123,7 +19349,8 @@ def main():
                           "memory_bound", "memory_bound_red", "bounds_given",
                           "bounds_given_red", "signal_reaches_children",
                           "signal_reaches_children_red", "build_keys",
-                          "product_beside", "product_beside_red"]
+                          "product_beside", "product_beside_red",
+                          "smoke_order", "smoke_order_red"]
             if "suite_lock" in checks:
                 _check_suite_lock()
                 _check_suite_lock_red()
@@ -19139,7 +19366,9 @@ def main():
                     ("signal_reaches_children_red",
                      _check_signal_reaches_children_red),
                     ("product_beside", _check_product_beside),
-                    ("product_beside_red", _check_product_beside_red)):
+                    ("product_beside_red", _check_product_beside_red),
+                    ("smoke_order", _check_smoke_order),
+                    ("smoke_order_red", _check_smoke_order_red)):
                 if name in checks:
                     check()
             if "gate_choice" in checks:
