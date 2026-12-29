@@ -683,6 +683,47 @@ func rt_lock_owner() unsafe -> Int {
     sos_rt_lock_owner()
 }
 
+/// How many more allocations the test hook lets through, and one: zero when
+/// no limit is armed (the state every program starts in), `n + 1` when `n`
+/// more are permitted, one when none is. The word is read once by every
+/// allocation, and written only by the hook and by an allocation it counts.
+static ALLOC_DENY: Atomic<Int>
+
+/// The test hook of the allocator ABI (`__saw_rt_alloc_deny_after`): permit
+/// `allow` more allocations and refuse every one after, as a null pointer;
+/// a negative `allow` disarms the limit, and so does the largest `Int`, since
+/// the word holds `allow + 1`, which that value cannot be made into: a limit
+/// that large is none. Denial is a mode, armed until disarmed, and nothing
+/// re-arms it.
+@export("__saw_rt_alloc_deny_after")
+func rt_alloc_deny_after(allow: Int) {
+    if allow < 0 || allow == Int.max {
+        ALLOC_DENY.store(0)
+    } else {
+        ALLOC_DENY.store(allow + 1)
+    }
+}
+
+/// Whether one more allocation is permitted while a limit is armed, counting
+/// it. The count moves by compare-and-swap, so two threads never take the
+/// same last allowance.
+func alloc_permitted() -> Bool {
+    var answer = true
+    var decided = false
+    while not decided {
+        let left = ALLOC_DENY.load()
+        if left == 0 {
+            decided = true
+        } else if left == 1 {
+            answer = false
+            decided = true
+        } else if ALLOC_DENY.compare_exchange(left, left - 1).is_ok() {
+            decided = true
+        }
+    }
+    answer
+}
+
 /// Hand out `size` bytes aligned to `align`: from the default heap, growing
 /// it as it needs, and then from the arena; or a null pointer when neither
 /// holds such a block. Each heap's lock is given back before the next is
@@ -694,6 +735,9 @@ func rt_lock_owner() unsafe -> Int {
 /// an `AllocError`, each allocating operation all-or-nothing on it.
 @export("__saw_rt_alloc")
 func rt_alloc(size: UInt, align: UInt) unsafe -> UnsafePointer<Int8> {
+    if ALLOC_DENY.load() != 0 && not alloc_permitted() {
+        return 0 as UnsafePointer<Int8>
+    }
     var block = heap_alloc(DEFAULT_HEAP, size, align)
     if block == 0 {
         let section = window_open()

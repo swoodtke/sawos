@@ -1275,7 +1275,12 @@ def _check_environment(runner):
 
 def _check_descriptions(runner):
     """Every described image of the tree names packages that are there and
-    files that are, so that its key can be made."""
+    files that are, so that its key can be made. The packages of a shard of the
+    toolchain's programs are made first, as they are before a case's key is
+    asked for."""
+    for case in runner._gate_cases():
+        if (case.get("suite") or {}).get("programs"):
+            runner._sawlang_prepare(case, runner.REPO_ROOT)
     count = 0
     for name in sorted(os.listdir(os.path.join(runner.TESTS_DIR, "images"))):
         if not name.endswith(".toml"):

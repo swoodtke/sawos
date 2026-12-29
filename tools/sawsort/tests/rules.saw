@@ -1,0 +1,136 @@
+// The rules that place a program: each one read from the program, with a
+// program that meets it and one that does not.
+
+import sawsort.header.{read_header}
+import sawsort.lists.{Candidate, choose_gate}
+import sawsort.rules.{Facts, Placed, early, features, late}
+import sawsort.survey.{code_of, exports_in, names_of}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+/// The facts of a program with the header and text `text`.
+func facts(text: String, corpus: Bool, baseline: String, undefined: Vector<String>) -> Facts {
+    Facts(path: "tests/corpus/x.saw", corpus: corpus, header: read_header(&text), baseline: baseline,
+          code: code_of(&text), built: true, refusal: "", undefined: move undefined)
+}
+
+func early_of(text: String, corpus: Bool, baseline: String) -> String {
+    let f = facts(text, corpus, baseline, [])
+    match early(&f) {
+        case Some(p) -> "{p.place}: {p.rule}",
+        case None -> ""
+    }
+}
+
+func test_early() {
+    let ok = "// EXPECT: success\n// EXPECT-OUTPUT:\n// 1\nfunc main() \{ print(1) \}\n"
+    check(early_of(ok, true, "pass") == "", "a program that runs is not placed early")
+    check(early_of("// EXPECT: error\n", true, "pass").contains("EXPECT is error"), "an error test is no run")
+    check(early_of("// EXPECT: 12\n", true, "pass").starts_with("none: not a run"), "a value is no kind")
+    check(early_of("// prints: 1\n", false, "") == "", "a program of the run lane that states a run")
+    check(early_of("func main() \{\}\n", false, "").contains("states no run"), "a run program with no run")
+    check(early_of("// due: later\n// refuses: a.b at 1:1\n", false, "").contains("due"), "due")
+    check(early_of("// EXPECT: success\n// XFAIL: SL-1 x\n", true, "xfail").contains("XFAIL"), "xfail")
+    check(early_of("// EXPECT: success\n// COMPILE-FLAGS: --a\n", true, "pass").contains("COMPILE-FLAGS"), "flags")
+    check(early_of("// EXPECT: success\n// EXPECT-OUTPUTS: 1\n", true, "pass").contains("does not know"), "unknown")
+    check(early_of(ok, true, "refused").contains("refuses it"), "the toolchain's own refusal")
+    let tree = "// EXPECT: success\nfunc main() \{ print(\"COULD NOT LOCATE THE repo root\") \}\n"
+    check(early_of(tree, true, "pass").contains("root of sawlang"), "the tree's root")
+    let fd = "// EXPECT: success\nfunc main() \{ let p = \"/dev/fd/3\" \}\n"
+    check(early_of(fd, true, "pass").contains("/dev/fd"), "a descriptor by name")
+    let sh = "// EXPECT: success\nfunc main() \{ let p = \"/bin/sh\" \}\n"
+    check(early_of(sh, true, "pass").contains("program or a path of the host"), "a host path")
+    let tests = "// EXPECT: success\nfunc main() \{ let p = \"tests/cbor_vectors/a\" \}\n"
+    check(early_of(tests, true, "pass").contains("relative path"), "a file of the toolchain's tests")
+    let up = "// EXPECT: success\nfunc main() \{ let p = \"../../tests/f.tsv\" \}\n"
+    check(early_of(up, true, "pass").contains("relative path"), "a file two directories up")
+    let built = "// EXPECT: success\nfunc main() \{ let p = \".build/x.txt\" \}\n"
+    check(early_of(built, true, "pass").contains("relative path"), "a file of .build")
+    let own = "// EXPECT: success\nfunc main() \{ let p = \"/tmp/tests/x\" \}\n"
+    check(early_of(own, true, "pass") == "", "a path that merely holds tests/")
+    let said = "// EXPECT: success\n// it opens \"/bin/sh\" in a comment only\nfunc main() \{\}\n"
+    check(early_of(said, true, "pass") == "", "a path in a comment is no path")
+}
+
+func late_of(text: String, undefined: Vector<String>, built: Bool) -> String {
+    var f = facts(text, true, "pass", move undefined)
+    f.built = built
+    let served: Vector<String> = ["__saw_rt_alloc", "__saw_rt_write", "__saw_rt_sleep_ns"]
+    let p = late(&f, &served)
+    return "{p.place}: {p.rule}"
+}
+
+func test_late() {
+    let plain = "// EXPECT: success\nfunc main() \{\}\n"
+    check(late_of(plain, ["__saw_rt_alloc", "memcpy"], true).starts_with("whole"), "served seams run")
+    check(late_of(plain, ["__saw_rt_tcp_read"], true).contains("sockets"), "a socket seam")
+    check(late_of(plain, ["__saw_rt_resolve_ipv4"], true).contains("sockets"), "name lookup")
+    check(late_of(plain, ["__saw_rt_alloc_deny_after"], true).contains("__saw_rt_alloc_deny_after"), "a seam not served is named")
+    check(late_of(plain, ["__saw_rt_alloc"], false).contains("refuses"), "a compile that failed")
+    check(late_of(plain, ["getpid"], true).starts_with("whole"), "std's own C name is std's")
+    let own = "// EXPECT: success\nextern \"C\" \{\n    func getpid() -> Int32\n\}\nfunc main() \{\}\n"
+    check(late_of(own, ["getpid"], true).contains("C functions of its own"), "a C function of its own")
+    check(late_of(own, ["memcpy"], true).starts_with("whole"), "the compiler's C is not its own")
+}
+
+func has(names: &Vector<String>, name: String) -> Bool {
+    names.contains(&name)
+}
+
+func test_features() {
+    let text = "// EXPECT: panic\n// EXPECT-PANIC-CONTAINS: x\nimport modules.a\nfunc main() \{\}\n"
+    let f = facts(text, true, "pass", ["__saw_rt_alloc", "memcpy", "__saw_rt_sleep_ns"])
+    let got = features(&f)
+    check(has(&got, "__saw_rt_alloc") && has(&got, "__saw_rt_sleep_ns"), "its seams")
+    check(not has(&got, "memcpy"), "not the compiler's C")
+    check(has(&got, "kind: panic") && has(&got, "kind: modules beside it"), "its kinds")
+    check(not has(&got, "kind: run header"), "a corpus program has no run header")
+}
+
+func cand(path: String, features: Vector<String>) -> Candidate {
+    Candidate(path: path, features: move features)
+}
+
+func test_gate() {
+    var cands = Vector<Candidate>()
+    try! cands.push(cand("b.saw", ["s1", "s2"]))
+    try! cands.push(cand("a.saw", ["s1"]))
+    try! cands.push(cand("c.saw", ["s2", "s3"]))
+    try! cands.push(cand("d.saw", ["s3"]))
+    try! cands.push(cand("e.saw", []))
+    let got = choose_gate(&cands, 1)
+    check(got.len() == 2, "two programs take all three: {got.len()}")
+    check(got.get(0) == "b.saw" && got.get(1) == "c.saw", "the most new first, byte order between equals: {got.join(" ")}")
+    let twice = choose_gate(&cands, 2)
+    check(twice.len() == 4, "each taken twice takes more programs: {twice.join(" ")}")
+    var tied = Vector<Candidate>()
+    try! tied.push(cand("z.saw", ["s1"]))
+    try! tied.push(cand("m.saw", ["s1"]))
+    check(choose_gate(&tied, 1).get(0) == "m.saw", "the first in byte order wins a tie")
+    var none = Vector<Candidate>()
+    check(choose_gate(&none, 1).len() == 0, "no program, no shard")
+}
+
+func test_survey() {
+    let text = "@export(\"__saw_rt_a\")\nfunc a() \{\}\n@export(\"sos_b\")\nfunc b() \{\}\n"
+    let got = exports_in(&text)
+    check(got.len() == 2 && got.get(0) == "__saw_rt_a" && got.get(1) == "sos_b", "exports")
+    let listing = "                 U __saw_rt_alloc\n                 U memcpy\n\n"
+    let names = names_of(&listing)
+    check(names.len() == 2 && names.get(0) == "__saw_rt_alloc" && names.get(1) == "memcpy", "nm -u names")
+    let code = "// c\nfunc a() \{\}\n  // d\nfunc b() \{\}\n"
+    check(code_of(&code) == "func a() \{\}\nfunc b() \{\}\n", "code without comment lines")
+}
+
+func main() {
+    test_early()
+    test_late()
+    test_features()
+    test_gate()
+    test_survey()
+}

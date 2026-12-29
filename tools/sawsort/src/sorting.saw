@@ -1,0 +1,61 @@
+//! The sorting itself: every program of the toolchain's tests placed by the
+//! rules, and the list written from the placements.
+
+import sawsort.failure.{SortError}
+import sawsort.header.{read_header}
+import sawsort.lists.{Candidate, Placement, choose_gate, gate_rule, gate_times, write_list}
+import sawsort.rules.{Facts, early, features, late}
+import sawsort.survey.{code_of, program_paths, read_baseline, served_seams, undefined_symbols}
+import sawsort.tool.{read_text}
+
+/// Where each program of the toolchain's tree at `tool` runs, written as the
+/// list. `sawos` is this tree, whose runtime defines the seams; `sawc` the
+/// toolchain's compiler, run in `scratch`.
+public func sort_tree(tool: String, sawos: String, sawc: String, scratch: String) -> Result<String, SortError> {
+    let served = try served_seams(sawos)
+    let paths = try program_paths(tool)
+    let baseline = try read_baseline(tool)
+    var items = Vector<Placement>()
+    var cands = Vector<Candidate>()
+    var built = 0
+    var i = 0
+    while i < paths.len() {
+        let path = paths.get(i) ?? ""
+        i = i + 1
+        let text = try read_text("{tool}/{path}")
+        let corpus = path.starts_with("tests/corpus/")
+        let verdict = if corpus { baseline.get(path.substring(13, path.len())) ?? "" } else { "" }
+        var facts = Facts(path: path, corpus: corpus, header: read_header(&text), baseline: verdict,
+                          code: code_of(&text), built: false, refusal: "", undefined: Vector<String>())
+        if let settled = early(&facts) {
+            try! items.push(Placement(path: path, place: settled.place, rule: settled.rule))
+            continue
+        }
+        match undefined_symbols(sawc, tool, path, scratch) {
+            case Ok(names) -> {
+                facts.built = true
+                facts.undefined = move names
+                built = built + 1
+            },
+            case Err(e) -> { facts.refusal = e.message }
+        }
+        let placed = late(&facts, &served)
+        if placed.place == "whole" {
+            try! cands.push(Candidate(path: path, features: features(&facts)))
+        }
+        try! items.push(Placement(path: path, place: placed.place, rule: placed.rule))
+    }
+    if built == 0 {
+        return SortError(message: "the compiler {sawc} built none of the programs: nothing can be sorted")
+    }
+    let gate = choose_gate(&cands, gate_times())
+    i = 0
+    while i < items.len() {
+        if gate.contains(&items[i].path) {
+            items[i].place = "gate"
+            items[i].rule = gate_rule(gate_times())
+        }
+        i = i + 1
+    }
+    return try write_list(&items)
+}

@@ -438,7 +438,12 @@ tools/             # sos_runner.py (the harness: how a case is built, booted
                    # libctest.py (libc-test's lists held to its tests) +
                    # posixsuite.py (the host side of a `suite` case: the
                    # transcript of a single-boot run held to its
-                   # `expected.toml` and shard lists, with its fixtures)
+                   # `expected.toml` and shard lists, with its fixtures) +
+                   # sawtests.py (the host side of sawlang's own programs
+                   # run here: the list held to the toolchain's tree by
+                   # names, each program's header read and its run judged by
+                   # it, the packages and image of a shard, with its
+                   # fixtures)
 tools/vendor/      # the re-import tool for vendored C, a hosted Saw package:
                    # `vendor musl pin|import|check` holds a release or the
                    # vendored tree to the pin and writes what is generated
@@ -452,6 +457,17 @@ tools/vendor/      # the re-import tool for vendored C, a hosted Saw package:
                    # Apache-2.0 (src/terms.saw); `vendor zone write|check`
                    # makes a time-zone file from a text and holds it to that
                    # text; hosted tests in tests/
+tools/sawsort/     # sorts the programs of sawlang's own tests (the
+                   # toolchain's `tests/corpus` and `compiler/tests/run`, none
+                   # copied here) into the gate's shard, the whole set and
+                   # what does not run here, each with the rule that put it
+                   # there, by their headers, their text, the toolchain's own
+                   # `corpus_diff.tsv` and the seams their objects ask for
+                   # against the ones this tree serves; a hosted Saw package
+                   # that writes `tests/sawlang/programs.toml`, with hosted
+                   # tests. `tests/sawlang/` holds that list, the expected
+                   # failures (each with its reason, and its issue or
+                   # `by-design`) and the gate's generated `gate.list`
 tools/netpeer/     # the network peer a `net` case boots beside QEMU: a hosted
                    # Saw package that answers the guest's frames over a
                    # loopback stream (ARP, ICMP echo, the scripts of
@@ -510,6 +526,12 @@ every up-to-date check. A fetched tree is the pin's and cannot change during
 the run. A checkout `SAWLANG_ROOT` names may be a live tree, so it keeps the
 shim, as do a compiler named by `SAWC` and a checkout whose shim fails or
 leaves no stage-2 binary.
+
+**A new pin sorts sawlang's programs again.** `tests/sawlang/programs.toml`
+names every program of the toolchain's tests, and the gate refuses a toolchain
+with one the list lacks. Build `tools/sawsort` and run `sawsort sort TOOLCHAIN
+SAWOS SAWC SCRATCH OUT`, then `python3 tools/sawtests.py write`, which makes the
+gate's list and image, and read what the difference says.
 
 Bump `sawlang.pin`'s two lines together, rigorously. A `$PATH` sawc is checked
 by version only, while a fetch is checked by SHA, so a version line that

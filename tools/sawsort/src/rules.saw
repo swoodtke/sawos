@@ -1,0 +1,163 @@
+//! The rules that put a program of the toolchain's tests where it belongs
+//! here. Every rule reads the program: its header, its text, what its own
+//! compile says it asks of a runtime, or what the toolchain's own run of it
+//! came to. A reason is the rule's sentence and never a name written by hand.
+
+import sawsort.header.{Header}
+
+/// What is known of a program before it is placed.
+public struct Facts: NoCopy {
+    /// The path from the toolchain's top, `tests/corpus/x.saw`.
+    path: String
+    /// Whether the program is of `tests/corpus`; else of `compiler/tests/run`.
+    corpus: Bool
+    header: Header
+    /// The toolchain's own verdict of it (corpus_diff.tsv): `pass`,
+    /// `refused`, `xfail`, or "" for a program that file does not hold.
+    baseline: String
+    /// The text of the program without its comment lines.
+    code: String
+    /// Whether the compile for the target was made, and when it was and
+    /// refused the program, its first line.
+    built: Bool
+    refusal: String
+    /// The names the program's object leaves undefined.
+    undefined: Vector<String>
+}
+
+/// Where a program goes and why: `place` is "gate", "whole" or "none".
+public struct Placed {
+    place: String
+    rule: String
+}
+
+func unplaced(rule: String) -> Placed {
+    Placed(place: "none", rule: rule)
+}
+
+/// The sentence for a corpus program whose `EXPECT` is no run: it names a
+/// kind of the toolchain's, or says it is none.
+func not_a_run(expect: String) -> String {
+    if expect == "error" || expect == "compiles" || expect == "object" || expect == "docs" ||
+        expect == "skip" {
+        return "not a run: the header says EXPECT is {expect}"
+    }
+    return "not a run: the header states no EXPECT of success or panic"
+}
+
+/// The placement the rules that need no compile make, or None when the
+/// program has to be compiled to be placed.
+public func early(f: &Facts) -> Placed? {
+    if f.header.unknown.len() > 0 {
+        return unplaced("its header states a directive the runner does not know")
+    }
+    if f.corpus {
+        if f.header.expect != "success" && f.header.expect != "panic" {
+            return unplaced(not_a_run(f.header.expect))
+        }
+    } else {
+        if f.header.due {
+            return unplaced("not a run: due marks a program sawc cannot build yet")
+        }
+        if not f.header.run {
+            return unplaced("not a run: the header states no run")
+        }
+    }
+    if f.header.xfail {
+        return unplaced("known broken for sawlang (XFAIL)")
+    }
+    if f.header.flags {
+        return unplaced("flags of its own (COMPILE-FLAGS), which an image's build does not take")
+    }
+    if f.baseline == "refused" {
+        return unplaced("sawc refuses it (the toolchain's own corpus_diff.tsv says refused)")
+    }
+    if f.code.contains("repo root") || f.code.contains("REPO ROOT") {
+        return unplaced("looks for the root of sawlang's own tree")
+    }
+    if f.code.contains("/dev/fd") {
+        return unplaced("opens a descriptor by /dev/fd")
+    }
+    if f.code.contains("\"/bin/") || f.code.contains("\"/usr/") || f.code.contains("\"/proc/") ||
+        f.code.contains("\"/etc/") || f.code.contains("\"/System/") || f.code.contains("\"/Users/") {
+        return unplaced("runs or names a program or a path of the host")
+    }
+    if f.code.contains("\"tests/") || f.code.contains("\"../../tests/") || f.code.contains("\".build/") {
+        return unplaced("reads files of sawlang's own tree by a relative path")
+    }
+    return None
+}
+
+/// The family of a seam: what its absence means.
+func is_socket_seam(name: String) -> Bool {
+    name.starts_with("__saw_rt_tcp_") || name.starts_with("__saw_rt_resolve_") ||
+        name.starts_with("__saw_rt_socket_")
+}
+
+/// Whether `name` is a symbol std and the compiler ask of every program:
+/// the compiler's own three.
+func is_compiler_c(name: String) -> Bool {
+    name == "memcpy" || name == "memmove" || name == "memset"
+}
+
+/// The placement of a program whose compile was made (or refused): it is none
+/// where it names C of its own or a seam that is not served, else `whole`.
+/// `served` holds each seam this tree defines.
+public func late(f: &Facts, served: &Vector<String>) -> Placed {
+    if not f.built {
+        return unplaced("sawc refuses it (its own compile for the target)")
+    }
+    let own = f.code.contains("extern \"C\"")
+    var i = 0
+    while i < f.undefined.len() {
+        let name = f.undefined.get(i) ?? ""
+        i = i + 1
+        if not name.starts_with("__saw_rt_") {
+            if is_compiler_c(name) {
+                continue
+            }
+            if own {
+                return unplaced("names C functions of its own (an extern block)")
+            }
+            continue
+        }
+        if not served.contains(&name) {
+            if is_socket_seam(name) {
+                return unplaced("sockets: a seam of TCP, name lookup or sockets is not served")
+            }
+            return unplaced("a seam it asks for is not served: {name}")
+        }
+    }
+    return Placed(place: "whole", rule: "applies: every seam it asks for is served")
+}
+
+/// What a program takes of the runtime and of the judge, as names: each seam
+/// of its object and the kinds of end its header states. The gate's shard is
+/// chosen to cover each name once.
+public func features(f: &Facts) -> Vector<String> {
+    var out = Vector<String>()
+    var i = 0
+    while i < f.undefined.len() {
+        let name = f.undefined.get(i) ?? ""
+        i = i + 1
+        if name.starts_with("__saw_rt_") {
+            try! out.push(name)
+        }
+    }
+    if f.header.panics {
+        try! out.push("kind: panic")
+    }
+    if f.header.exits {
+        try! out.push("kind: exit status")
+    }
+    if f.header.stderr {
+        try! out.push("kind: standard error")
+    }
+    if f.code.contains("import modules.") {
+        try! out.push("kind: modules beside it")
+    }
+    if not f.corpus {
+        try! out.push("kind: run header")
+    }
+    return move out
+}

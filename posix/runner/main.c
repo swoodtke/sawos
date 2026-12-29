@@ -6,6 +6,8 @@
  *
  *   shard NAME               the shard's name, printed on the ready line
  *   guard SECONDS            the hang guard's length
+ *   streams separate         keep a test's standard error apart from its
+ *                            standard output (by default one file holds both)
  *   test NAME PROGRAM [ARG]  a test: the program's archive path is argv[0],
  *                            and ARG... follow it
  *
@@ -54,6 +56,8 @@ static struct test *tests;
 static int ntests;
 static char *shard = "";
 static unsigned guard_s;
+/* Whether a test's standard error is kept in a file of its own. */
+static int separate;
 
 static volatile sig_atomic_t guard_fired;
 
@@ -178,6 +182,9 @@ static int load_list(void)
 			shard = words[1];
 		} else if (strcmp(words[0], "guard") == 0 && nw == 2) {
 			guard_s = (unsigned)atoi(words[1]);
+		} else if (strcmp(words[0], "streams") == 0 && nw == 2 &&
+			   strcmp(words[1], "separate") == 0) {
+			separate = 1;
 		} else if (strcmp(words[0], "test") == 0 && nw >= 3) {
 			struct test *t;
 			int i;
@@ -313,16 +320,15 @@ static size_t line_end(const char *buf, size_t len, size_t i, size_t *next)
 	return end;
 }
 
-/* Prints the test's output, each line indented, and after it a SUB line for
- * each line that is a testcase's verdict. */
-static void print_output(const char *name, const char *dir)
+/* Reads the file `file` of the test's directory into `buf`, at most OUT_MAX
+ * bytes, and answers how many. */
+static size_t read_file(const char *dir, const char *file, char *buf)
 {
 	char path[DIR_PATH_MAX];
-	static char buf[OUT_MAX];
-	size_t len = 0, i, next;
+	size_t len = 0;
 	int fd;
 
-	snprintf(path, sizeof path, "%s/out", dir);
+	snprintf(path, sizeof path, "%s/%s", dir, file);
 	fd = open(path, O_RDONLY);
 	if (fd >= 0) {
 		while (len < OUT_MAX) {
@@ -334,6 +340,35 @@ static void print_output(const char *name, const char *dir)
 		}
 		close(fd);
 	}
+	return len;
+}
+
+/* Prints the test's standard error, a line at a time, each after the marker
+ * `@posixrun ERR `: a line of a test is never printed without its indent, so
+ * the marker cannot be forged. */
+static void print_errors(const char *dir)
+{
+	static char buf[OUT_MAX];
+	size_t len = read_file(dir, "err", buf), i, next;
+
+	for (i = 0; i < len; i = next) {
+		size_t end = line_end(buf, len, i, &next);
+
+		puts_("@posixrun ERR ");
+		put(buf + i, end - i);
+		put("\n", 1);
+	}
+	if (len >= OUT_MAX)
+		puts_("@posixrun CUT err\n");
+}
+
+/* Prints the test's output, each line indented, and after it a SUB line for
+ * each line that is a testcase's verdict. */
+static void print_output(const char *name, const char *dir)
+{
+	static char buf[OUT_MAX];
+	size_t len = read_file(dir, "out", buf), i, next;
+
 	for (i = 0; i < len; i = next) {
 		size_t end = line_end(buf, len, i, &next);
 
@@ -357,11 +392,13 @@ static void print_output(const char *name, const char *dir)
 			put("\n", 1);
 		}
 	}
+	if (separate)
+		print_errors(dir);
 }
 
 /* Spawns the test with its directory as cwd, nothing on stdin, one file for
- * stdout and stderr, a process group of its own and default dispositions.
- * Answers the error number, or 0. */
+ * stdout and stderr (one each, with `streams separate`), a process group of
+ * its own and default dispositions. Answers the error number, or 0. */
 static int start(const struct test *t, const char *dir, pid_t *pid)
 {
 	posix_spawn_file_actions_t fa;
@@ -379,7 +416,12 @@ static int start(const struct test *t, const char *dir, pid_t *pid)
 	posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
 	posix_spawn_file_actions_addopen(&fa, 1, "out",
 					 O_WRONLY | O_CREAT | O_TRUNC, 0644);
-	posix_spawn_file_actions_adddup2(&fa, 1, 2);
+	if (separate)
+		posix_spawn_file_actions_addopen(&fa, 2, "err",
+						 O_WRONLY | O_CREAT | O_TRUNC,
+						 0644);
+	else
+		posix_spawn_file_actions_adddup2(&fa, 1, 2);
 	posix_spawnattr_setpgroup(&attr, 0);
 	posix_spawnattr_setsigdefault(&attr, &all);
 	posix_spawnattr_setsigmask(&attr, &none);

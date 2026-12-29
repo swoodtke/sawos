@@ -1,0 +1,105 @@
+//! Files, directories and the programs the tool runs.
+
+import std.data.{Data}
+import std.directory.{Directory}
+import std.file.{File}
+import std.path.{Path}
+import std.process.{Command}
+import sawsort.failure.{SortError}
+
+/// Runs `argv` (the program, then its arguments) to completion with `env`
+/// ("NAME=value" strings) added to its environment, and answers what it
+/// printed on its standard output; one that cannot be started or exits with
+/// anything but 0 is a failure carrying what it printed.
+public func run_for_stdout(argv: &Vector<String>, env: &Vector<String>) -> Result<String, SortError> {
+    guard let program = argv.get(0) else {
+        return SortError(message: "internal: a command with no program")
+    }
+    var cmd = Command(program: program)
+    var i = 1
+    while i < argv.len() {
+        try! cmd.arg(argv.get(i) ?? "")
+        i = i + 1
+    }
+    var e = 0
+    while e < env.len() {
+        let pair = env.get(e) ?? ""
+        e = e + 1
+        guard let at = pair.index_of("=") else {
+            return SortError(message: "internal: the environment entry {pair} has no =")
+        }
+        try! cmd.env(pair.substring(0, at), pair.substring(at + 1, pair.len()))
+    }
+    let out = try cmd.output() catch {
+        return SortError(message: "could not run {argv.join(" ")}: {error}")
+    }
+    if not out.success() {
+        return SortError(message: "{argv.join(" ")} failed ({out.exit_code}): {out.stdout}")
+    }
+    return out.stdout
+}
+
+/// The file at `path` as text.
+public func read_text(path: String) -> Result<String, SortError> {
+    var f = try File.open(Path(s: path)) catch {
+        return SortError(message: "could not open {path}: {error}")
+    }
+    let bytes = try f.read() catch {
+        return SortError(message: "could not read {path}: {error}")
+    }
+    let text = try bytes.to_string() catch {
+        return SortError(message: "{path} is not UTF-8 text")
+    }
+    return text
+}
+
+/// Replaces the file at `path` with `text`.
+public func write_text(path: String, text: String) -> Result<Void, SortError> {
+    let bytes = try! text.to_data()
+    let size = bytes.len()
+    let f = try File.create(Path(s: path)) catch {
+        return SortError(message: "could not create {path}: {error}")
+    }
+    let written = try f.write(bytes) catch {
+        return SortError(message: "could not write {path}: {error}")
+    }
+    if written != size {
+        return SortError(message: "short write to {path} ({written} of {size} bytes)")
+    }
+    return
+}
+
+/// Whether `path` is a directory.
+public func is_directory(path: String) -> Bool {
+    Directory.exists(Path(s: path))
+}
+
+/// Every file under the directory `root`, as paths from `root` with `/`
+/// between the names, in byte order. A directory is walked and not listed.
+public func files_under(root: String) -> Result<Vector<String>, SortError> {
+    var out = Vector<String>()
+    try walk(root, "", &var out)
+    out.sort()
+    return move out
+}
+
+func walk(root: String, below: String, out: &var Vector<String>) -> Result<Void, SortError> {
+    let here = if below.is_empty() { root } else { "{root}/{below}" }
+    let entries = try Directory.list(Path(s: here)) catch {
+        return SortError(message: "could not list {here}: {error}")
+    }
+    var i = 0
+    while i < entries.len() {
+        let name = try (entries.get(i)!).file_name()!.text() catch {
+            return SortError(message: "{here}: {error}")
+        }
+        i = i + 1
+        let relative = if below.is_empty() { name } else { "{below}/{name}" }
+        if is_directory("{root}/{relative}") {
+            try walk(root, relative, &var out)
+        } else {
+            try! out.push(relative)
+        }
+    }
+    return
+}

@@ -8,7 +8,10 @@ of a shard and prints a line for each step:
     @posixrun START NAME
       (the test's output, each line indented by two blanks)
     @posixrun SUB NAME PASS|FAIL testcase     (a testcase the output named)
-    @posixrun CUT                             (the output was cut short)
+    @posixrun ERR LINE                        (a line of standard error, with
+                                              `streams separate`)
+    @posixrun CUT [err]                       (the output, or the standard
+                                              error, was cut short)
     @posixrun RESULT NAME exit=N | signal=NAME | hung | error=WHAT
     @posixrun LEFT NAME                       (what it left is still there)
     @posixrun UNKNOWN WORD                    (a name it was typed and lacks)
@@ -21,7 +24,8 @@ of the test it is about. It also checks that every test the expected file names
 lies in exactly one shard of its suite.
 
 The list of a shard (`/etc/posixrun.list` in its image) is one directive to a
-line: `shard NAME`, `guard SECONDS`, `test NAME PROGRAM [ARG...]`; blank lines
+line: `shard NAME`, `guard SECONDS`, `streams separate` (a test's standard error
+is kept apart from its standard output), `test NAME PROGRAM [ARG...]`; blank lines
 and lines starting with `#` are skipped.
 
 The expected file is TOML, a `[[test]]` array of entries:
@@ -83,6 +87,8 @@ def read_list(path):
                 shard = words[1]
             elif words[0] == "guard" and len(words) == 2 and words[1].isdigit():
                 guard = int(words[1])
+            elif words[0] == "streams" and words == ["streams", "separate"]:
+                pass
             elif words[0] == "test" and len(words) >= 3:
                 if any(words[1] == t for t, _ in tests):
                     raise SuiteError(f"{where}: test {words[1]!r} twice")
@@ -102,6 +108,12 @@ def read_list(path):
     if not guard:
         raise SuiteError(f"{path}: a list has a nonzero `guard`")
     return shard, guard, tests
+
+
+def separate_streams(path):
+    """Whether the shard's list says `streams separate`."""
+    with open(path) as f:
+        return any(line.split() == ["streams", "separate"] for line in f)
 
 
 def read_expected(path):
@@ -219,8 +231,8 @@ def _line(run, line):
                             f"RESULT")
         if any(t["name"] == rest for t in run["tests"]):
             problems.append(f"the test {rest!r} started twice")
-        cur = {"name": rest, "out": [], "subs": [], "result": None,
-               "cut": False}
+        cur = {"name": rest, "out": [], "err": [], "subs": [],
+               "result": None, "cut": False, "cut_err": False}
         run["tests"].append(cur)
         run["open"] = cur
     elif word == "SUB":
@@ -237,9 +249,17 @@ def _line(run, line):
         else:
             cur["result"] = found.group(2)
             run["open"] = None
-    elif word == "CUT":
+    elif word == "ERR":
         if cur is None:
-            problems.append("a CUT line outside a test")
+            problems.append("an ERR line outside a test")
+        else:
+            cur["err"].append(rest)
+    elif word == "CUT":
+        if cur is None or rest not in ("", "err"):
+            problems.append(f"a CUT line outside a test or malformed: "
+                            f"{line!r}")
+        elif rest == "err":
+            cur["cut_err"] = True
         else:
             cur["cut"] = True
     elif word == "LEFT":

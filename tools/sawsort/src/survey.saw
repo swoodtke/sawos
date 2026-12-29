@@ -1,0 +1,156 @@
+//! What the sorting reads: the toolchain's tree, the seams this tree serves,
+//! the toolchain's own verdicts and what its compiler says a program asks of
+//! a runtime.
+
+import sawsort.failure.{SortError}
+import sawsort.tool.{files_under, read_text, run_for_stdout}
+
+/// The names `@export("NAME")` gives in the text `text`.
+public func exports_in(text: &String) -> Vector<String> {
+    var out = Vector<String>()
+    let pieces = try! text.split("@export(\"")
+    var i = 1
+    while i < pieces.len() {
+        let piece = pieces.get(i) ?? ""
+        i = i + 1
+        if let end = piece.index_of("\"") {
+            try! out.push(piece.substring(0, end))
+        }
+    }
+    return move out
+}
+
+/// Each seam the runtime a Saw program is built over defines: the exports of
+/// the runtime package, the system interface and the common runtime of the
+/// tree at `sawos`, sorted.
+public func served_seams(sawos: String) -> Result<Vector<String>, SortError> {
+    var out = Vector<String>()
+    var d = 0
+    while d < 3 {
+        let dir = if d == 0 { "rt/stdport/src" } else if d == 1 { "kernel/sysapi/src" } else { "rt/common/src" }
+        d = d + 1
+        let files = try files_under("{sawos}/{dir}")
+        var f = 0
+        while f < files.len() {
+            let name = files.get(f) ?? ""
+            f = f + 1
+            if name.ends_with(".saw") {
+                let text = try read_text("{sawos}/{dir}/{name}")
+                let found = exports_in(&text)
+                var e = 0
+                while e < found.len() {
+                    let seam = found.get(e) ?? ""
+                    e = e + 1
+                    if not out.contains(&seam) {
+                        try! out.push(seam)
+                    }
+                }
+            }
+        }
+    }
+    out.sort()
+    return move out
+}
+
+/// The programs of the toolchain's tree at `tool`, as paths from its top, in
+/// byte order: every `.saw` of `tests/corpus` outside a directory that holds
+/// modules, and each of `compiler/tests/run` itself.
+public func program_paths(tool: String) -> Result<Vector<String>, SortError> {
+    var out = Vector<String>()
+    let corpus = try files_under("{tool}/tests/corpus")
+    var i = 0
+    while i < corpus.len() {
+        let rel = corpus.get(i) ?? ""
+        i = i + 1
+        let under = "/{rel}"
+        if rel.ends_with(".saw") && not under.contains("/modules/") && not under.contains("/module_tests/") {
+            try! out.push("tests/corpus/{rel}")
+        }
+    }
+    let run = try files_under("{tool}/compiler/tests/run")
+    i = 0
+    while i < run.len() {
+        let rel = run.get(i) ?? ""
+        i = i + 1
+        if rel.ends_with(".saw") && not rel.contains("/") {
+            try! out.push("compiler/tests/run/{rel}")
+        }
+    }
+    out.sort()
+    return move out
+}
+
+/// The toolchain's own verdict of each corpus program, from its baseline
+/// `corpus_diff.tsv`: the path from `tests/corpus` and the bucket.
+public func read_baseline(tool: String) -> Result<Map<String, String>, SortError> {
+    let text = try read_text("{tool}/compiler/tests/corpusdiff/corpus_diff.tsv")
+    var out = Map<String, String>()
+    let lines = try! text.split("\n")
+    var i = 1
+    while i < lines.len() {
+        let fields = try! (lines.get(i) ?? "").split("\t")
+        i = i + 1
+        if fields.len() >= 2 {
+            out[fields.get(0) ?? ""] = fields.get(1) ?? ""
+        }
+    }
+    return move out
+}
+
+/// The text of a program without its comment lines and its blank ones.
+public func code_of(text: &String) -> String {
+    var out = StringBuilder()
+    let lines = try! text.split("\n")
+    var i = 0
+    while i < lines.len() {
+        let line = lines.get(i) ?? ""
+        i = i + 1
+        let bare = line.trim()
+        if not bare.is_empty() && not bare.starts_with("//") {
+            try! out.append(line)
+            try! out.append("\n")
+        }
+    }
+    return out.build()
+}
+
+/// The names the object of the program `path` leaves undefined, as the
+/// compiler `sawc` builds it for the target at the lowest speed, without
+/// linking it; an error when the compiler refuses it. `scratch` is where the
+/// object and the compiler's cache go; the object is removed.
+public func undefined_symbols(sawc: String, tool: String, path: String, scratch: String) -> Result<Vector<String>, SortError> {
+    let obj = "{scratch}/probe.o"
+    let argv: Vector<String> = [sawc, "build", "-c", "-O0", "--runtime", "--target",
+                                "aarch64-unknown-none-elf", "--std-root", "{tool}/std",
+                                "{tool}/{path}", "-o", obj]
+    let env: Vector<String> = ["SAWC_CACHE_DIR={scratch}/cache"]
+    let none: Vector<String> = []
+    let clear: Vector<String> = ["rm", "-f", obj, "{obj}.ll"]
+    let listing: Vector<String> = ["nm", "-u", obj]
+    let _ = try run_for_stdout(&argv, &env) catch {
+        let _ = run_for_stdout(&clear, &none)
+        return error
+    }
+    let symbols = try run_for_stdout(&listing, &none) catch {
+        let _ = run_for_stdout(&clear, &none)
+        return error
+    }
+    let _ = run_for_stdout(&clear, &none)
+    return names_of(&symbols)
+}
+
+/// The names `nm -u` printed in `listing`: the last word of each line.
+public func names_of(listing: &String) -> Vector<String> {
+    var out = Vector<String>()
+    let lines = try! listing.split("\n")
+    var i = 0
+    while i < lines.len() {
+        let line = (lines.get(i) ?? "").trim()
+        i = i + 1
+        if not line.is_empty() {
+            let words = try! line.split(" ")
+            try! out.push(words.get(words.len() - 1) ?? "")
+        }
+    }
+    return move out
+}

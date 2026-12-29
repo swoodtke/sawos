@@ -1645,6 +1645,18 @@ An edit of one file. `old` must match the file once.
 - `cut` -- list of strings, optional. Tests whose output the runner cuts.
 - `errors` -- table from test to string, optional. Tests the runner must report
   an error of, and which.
+- `programs` -- path, optional. The list of the programs of the toolchain's own
+  tests (`tests/sawlang/programs.toml`): the case runs the programs of its
+  `gate` group, which the runner makes packages of from the toolchain's tree
+  (`tools/sawtests.py`), and judges each by the directives of its own header
+  rather than by `expected`'s tests, which here lists the programs that are
+  expected to fail, each with its reason and either `issue`, the number of the
+  issue that holds the fault, or `by-design = true`, a difference that stays. The
+  shard's list states `streams separate`, so a program's standard error is
+  kept apart from its standard output. The same list gives the cases
+  `sawlang_whole` (every program that runs, sixty to a case, as
+  `sawlang_whole_NN`), which are not in the gate and are named with `--case`,
+  on `arm64` or `arm64-hvf`.
 
 ### `[case.same-as-host]`
 

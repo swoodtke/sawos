@@ -531,7 +531,8 @@ NET_KEYS = {
 
 SUITE_KEYS = {
     "list": must(path), "expected": must(path), "cut": listed(text),
-    "errors": table_of(text), "only": listed(text), "unknown": listed(text)}
+    "errors": table_of(text), "only": listed(text), "unknown": listed(text),
+    "programs": path}
 
 SAME_AS_HOST_KEYS = {
     "package": must(path), "args": listed(text), "files": table_of(path),

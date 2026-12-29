@@ -119,6 +119,7 @@ import espressif
 import gatecheck
 import libctest
 import posixsuite
+import sawtests
 import radiolink
 import stdseams
 import toolchain
@@ -1208,6 +1209,10 @@ def _resolve_case(case, arch, packager, trees=True):
     case's `input_env` is the environment of that build alone.
     """
     name = case["name"]
+    if (case.get("suite") or {}).get("programs"):
+        # The shard's packages are made before the build's key is asked for,
+        # which holds their bytes.
+        _sawlang_prepare(case, REPO_ROOT)
     if trees and (case.get("root_pkg") or case.get("children")):
         tree = _case_tree(case)
         if case.get("root_pkg"):
@@ -9298,7 +9303,7 @@ def _verdict_code(suite):
     """The runner's files that have a part in a verdict: those of every case,
     and with `suite` the judge of the suites."""
     return [*(os.path.join(REPO_ROOT, "tools", n) for n in VERDICT_CODE),
-            *([posixsuite.__file__] if suite else ())]
+            *([posixsuite.__file__, sawtests.__file__] if suite else ())]
 
 
 def _run_name():
@@ -9328,6 +9333,14 @@ def _verdict_parts(case, arch, qemu, files):
     if case.get("suite"):
         for name in ("list", "expected"):
             found[name] = verdicts.file_digest(case["suite"][name])
+        if case["suite"].get("programs"):
+            # The judge reads each program's header from the toolchain's
+            # tree: what it reads is part of the verdict.
+            found["programs"] = verdicts.file_digest(
+                case["suite"]["programs"])
+            found["headers"] = [
+                verdicts.file_digest(os.path.join(tc().root, path))
+                for path in _sawlang_paths(case)]
     # What the host's program prints is read by the judge and is no file
     # of the run's. One that fails is the judge's to tell, by the same text.
     if case.get("same_as_host"):
@@ -10445,9 +10458,37 @@ def _suite_names(case):
     return posixsuite.selection(suite, suite.get("only"))
 
 
+def _sawlang_paths(case):
+    """The programs of a sawlang shard: the case's own (a shard made on
+    demand states them), else the gate's of the list."""
+    if case.get("_sawlang_paths") is not None:
+        return case["_sawlang_paths"]
+    return sawtests.gate_paths(sawtests.read_list(case["suite"]["programs"]))
+
+
+def _sawlang_shard(case):
+    """The shard's name, which its image and packages are named by."""
+    return case.get("_sawlang_shard", "sawlang_gate")
+
+
+def _sawlang_prepare(case, tree):
+    """Make the packages of a sawlang shard from the toolchain's tree, before
+    the shard's image is built."""
+    sawtests.materialize(tc().root, tree, _sawlang_shard(case),
+                         _sawlang_paths(case))
+
+
 def _suite_problems(case, out, timed_out):
     if isinstance(out, bytes):
         out = out.decode(errors="replace")
+    if case["suite"].get("programs"):
+        try:
+            return sawtests.judge(
+                _sawlang_paths(case), tc().root,
+                sawtests.read_expected(case["suite"]["expected"]), out,
+                timed_out, set(_suite_names(case)))
+        except (sawtests.SawtestsError, posixsuite.SuiteError) as e:
+            return [str(e)]
     try:
         return posixsuite.judge(case["suite"], _suite_names(case), out,
                                 timed_out)
@@ -10460,7 +10501,7 @@ def _suite_shards(cases):
     families = {}
     for case in cases:
         suite = case.get("suite")
-        if suite:
+        if suite and not suite.get("programs"):
             lists = families.setdefault(suite["expected"], [])
             if suite["list"] not in lists:
                 lists.append(suite["list"])
@@ -10490,8 +10531,10 @@ def _check_suite_parser():
     try:
         posixsuite.check_judge(_suite_scratch("judge"))
         posixsuite.check_files(_suite_scratch("files"))
-    except posixsuite.SuiteError as e:
+        sawtests.check_judge(_suite_scratch("sawlang"))
+    except (posixsuite.SuiteError, sawtests.SawtestsError) as e:
         raise ToolError(f"the suite checks: {e}")
+    _check_sawlang_lists()
 
 
 def _check_suite_parser_red():
@@ -10501,7 +10544,8 @@ def _check_suite_parser_red():
     try:
         posixsuite.check_judge_red(_suite_scratch("judge-red"))
         posixsuite.check_files_red(_suite_scratch("files-red"))
-    except posixsuite.SuiteError as e:
+        sawtests.check_judge_red(_suite_scratch("sawlang-red"))
+    except (posixsuite.SuiteError, sawtests.SawtestsError) as e:
         raise ToolError(f"the suite checks' red cases: {e}")
 
 
@@ -10549,6 +10593,11 @@ def _select_cases(case_options, test_options):
         wanted = [w.replace("-", "_") for w in split(case_options)]
         product = PRODUCT_PHASE in wanted
         by_name = {c["name"].replace("-", "_"): c for c in every}
+        if any(w.startswith(SAWLANG_WHOLE) for w in wanted):
+            by_name.update(_sawlang_whole_cases(by_name))
+            wanted = [n for w in wanted for n in (
+                [m for m in by_name if m.startswith(SAWLANG_WHOLE + "_")]
+                if w == SAWLANG_WHOLE else [w])]
         wanted = [w for w in dict.fromkeys(wanted) if w != PRODUCT_PHASE]
         unknown = [w for w in wanted if w not in by_name]
         if unknown:
@@ -10563,6 +10612,76 @@ def _select_cases(case_options, test_options):
     if test_options:
         return _suite_apply_tests(chosen, every, split(test_options)), product
     return every if chosen is None else chosen, product
+
+
+# The name of the sawlang programs run on demand: `sawlang_whole` is every
+# shard of them, `sawlang_whole_NN` one. The gate has none of them; each is made
+# from the list when it is asked for.
+SAWLANG_WHOLE = "sawlang_whole"
+SAWLANG_SHARD = 60
+
+
+def _sawlang_whole_cases(by_name):
+    """The on-demand cases of sawlang's programs: the programs of the list that
+    run (the gate's shard and the rest), `SAWLANG_SHARD` to a case, each made as
+    the gate's case is, with its list and image description written under
+    `.build/sawlang`. They are the arm64 images, run on `arm64` or on
+    `arm64-hvf` alike."""
+    base = by_name["sawlang_gate"]
+    groups = sawtests.read_list(base["suite"]["programs"])
+    paths = sorted(p for g in groups if g["place"] != "none"
+                   for p in g["paths"])
+    with open(os.path.join(TESTS_DIR, "images", "posix_suite_arm64.toml")) as f:
+        image = f.read()
+    out = {}
+    for n in range(0, (len(paths) + SAWLANG_SHARD - 1) // SAWLANG_SHARD):
+        mine = paths[n * SAWLANG_SHARD:(n + 1) * SAWLANG_SHARD]
+        name = f"{SAWLANG_WHOLE}_{n:02d}"
+        work = os.path.join(REPO_ROOT, sawtests.WORK, name)
+        os.makedirs(work, exist_ok=True)
+        list_path = os.path.join(work, "run.list")
+        image_path = os.path.join(work, "image.toml")
+        with open(list_path, "w") as f:
+            f.write(sawtests.list_text(name, mine))
+        with open(image_path, "w") as f:
+            f.write(sawtests.image_text(
+                image, name, mine, os.path.join(sawtests.WORK, name,
+                                                "run.list")))
+        out[name] = dict(
+            base, name=name,
+            image_file={"arm64": os.path.relpath(
+                image_path, os.path.join(TESTS_DIR, "images"))},
+            suite=dict(base["suite"], list=list_path),
+            _sawlang_paths=mine, _sawlang_shard=name)
+    return out
+
+
+def _check_sawlang_lists():
+    """The list of sawlang's programs holds the toolchain's tree by names, and
+    the gate's files are what the list makes."""
+    try:
+        groups = sawtests.read_list(os.path.join(REPO_ROOT, sawtests.LIST))
+        sawtests.check_expected(sawtests.read_expected(
+            os.path.join(REPO_ROOT, sawtests.EXPECTED)), groups)
+        sawtests.check_names(groups, tc().root)
+        paths = sawtests.gate_paths(groups)
+        with open(os.path.join(REPO_ROOT, sawtests.GATE_LIST)) as f:
+            if f.read() != sawtests.list_text("sawlang_gate", paths):
+                raise sawtests.SawtestsError(
+                    f"{sawtests.GATE_LIST} is not what the list makes of the "
+                    f"gate's programs: run `python3 tools/sawtests.py write`")
+        with open(os.path.join(TESTS_DIR, "images",
+                               "posix_suite_arm64.toml")) as f:
+            image = f.read()
+        with open(os.path.join(REPO_ROOT, sawtests.GATE_IMAGE)) as f:
+            if f.read() != sawtests.image_text(image, "sawlang_gate", paths,
+                                               sawtests.GATE_LIST):
+                raise sawtests.SawtestsError(
+                    f"{sawtests.GATE_IMAGE} is not what the list makes of "
+                    f"the gate's programs: run `python3 tools/sawtests.py "
+                    f"write`")
+    except (sawtests.SawtestsError, OSError) as e:
+        raise ToolError(f"the list of sawlang's programs: {e}")
 
 
 def _check_select_cases():
@@ -11761,6 +11880,8 @@ def _build_image_file(packager, profile, arch, case, env, board=False):
         # `.espressif`.
         _radio_espressif()
     tree = _case_tree(case)
+    if (case.get("suite") or {}).get("programs"):
+        _sawlang_prepare(case, tree)
     description = _in_tree(os.path.join(TESTS_DIR, "images",
                                         case["image_file"][arch["name"]]),
                            tree)

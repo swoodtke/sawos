@@ -299,6 +299,9 @@ def _check_key(runner, scratch):
     expected = _write(os.path.join(at, "expected"), "expected")
     code = [_write(os.path.join(at, "code", n), n) for n in ("a.py", "b.py")]
     judge = _write(os.path.join(at, "code", "suite.py"), "suite")
+    programs_judge = _write(os.path.join(at, "code", "programs.py"), "programs")
+    programs = _write(os.path.join(at, "programs"), "programs")
+    program = _write(os.path.join(at, "toolchain", "one.saw"), "// prints: 1")
     library = _write(os.path.join(at, "lib"), "library")
     arch = runner.ARCHES[0]
     base = {"name": "it", "expect_out": ["{banner}", "x"], "red_by": ["y"],
@@ -306,6 +309,9 @@ def _check_key(runner, scratch):
 
     class Judge:
         __file__ = judge
+
+    class ProgramsJudge:
+        __file__ = programs_judge
 
     def parts(case=None, profile=arch, stall=0, words=("os",), red=(),
               pc=(0, 1), host=(0, ["a"])):
@@ -317,9 +323,13 @@ def _check_key(runner, scratch):
                           timeouts=dict.fromkeys(red, "why"))):
             tools = verdicts.Tools([(os.path.basename(qemu), qemu,
                                      verdicts.emulator_files(qemu)),
-                                    ("the runner", code[0], [*code, judge])])
+                                    ("the runner", code[0],
+                                     [*code, judge, programs_judge])])
             with _with(runner, VERDICT_CODE=code, posixsuite=Judge,
-                       _TOOLS=tools, NET_STALL_ENV_MS=stall):
+                       sawtests=ProgramsJudge, _TOOLS=tools,
+                       tc=lambda: types.SimpleNamespace(
+                           root=os.path.join(at, "toolchain")),
+                       NET_STALL_ENV_MS=stall):
                 return runner._verdict_parts({**base, **(case or {})}, profile,
                                              qemu, {"image": image,
                                                     "peer": peer})
@@ -353,8 +363,16 @@ def _check_key(runner, scratch):
         moves(what, part, edited(path, parts))
     for path, what, part in ((listed, "a suite's list", "row"),
                              (expected, "a suite's expected file", "row"),
-                             (judge, "the suites' judge", "code")):
+                             (judge, "the suites' judge", "code"),
+                             (programs_judge, "the programs' judge", "code")):
         moves(what, part, edited(path, lambda: parts(suite)), was_suite)
+    # A suite of the toolchain's own programs is judged by their headers.
+    run = {"suite": {**suite["suite"], "programs": programs},
+           "_sawlang_paths": ["one.saw"]}
+    was_run = parts(run)
+    for path, what in ((programs, "the list of the toolchain's programs"),
+                       (program, "a program the toolchain's tree holds")):
+        moves(what, "row", edited(path, lambda: parts(run)), was_run)
     _need("the suites' judge is no part of another case's key",
           edited(judge, parts) == was)
     for name in ("new.rom", os.path.join("..", "..", "etc", "qemu.conf"),
