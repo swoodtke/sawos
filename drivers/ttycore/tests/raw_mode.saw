@@ -1,0 +1,90 @@
+// A raw mode as a program asks for it: the settings read off the wire and
+// made raw (`Termios.raw`) put keys through one at a time, unechoed and
+// unedited. Without `signals` the signal keys are bytes; with it they raise
+// their signals as they do cooked. Output processing is the terminal's own,
+// and the settings go over the wire and come back whole.
+
+import ttycore.{ECHO, ICANON, ICRNL, ISIG, IXON, OPOST, SIGINT, Termios, Tty, VMIN, VTIME,
+                WIRE_BYTES}
+import ttycore.fake.{FakeUart, reads, shows, type_byte, type_text}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func through_the_wire(t: &Termios) -> Termios {
+    var wire: [UInt8; WIRE_BYTES] = [0; WIRE_BYTES]
+    t.to_wire(&var wire[..])
+    Termios.from_wire(&wire[..])!
+}
+
+func wire_round_trip() {
+    let t = Termios.standard()
+    let back = through_the_wire(&t)
+    check(back.iflag == t.iflag && back.oflag == t.oflag && back.cflag == t.cflag,
+          "the flag words come back")
+    check(back.lflag == t.lflag && back.line == t.line, "the local flags and line come back")
+    var same = true
+    var i = 0
+    while i < 19 {
+        if back.cc[i] != t.cc[i] { same = false }
+        i = i + 1
+    }
+    check(same, "the control characters come back")
+    var short: [UInt8; 35] = [0; 35]
+    check(Termios.from_wire(&short[..]) == None, "35 bytes are not a termios")
+}
+
+func the_flags() {
+    let r = Termios.standard().raw(false)
+    check(not r.local(ICANON) && not r.local(ECHO), "no line editing and no echo")
+    check(not r.local(ISIG), "no signal keys")
+    check(not r.input_flag(ICRNL) && not r.input_flag(IXON), "no CR translation, no flow control")
+    check(r.cc[VMIN] == 1 && r.cc[VTIME] == 0, "one byte, no timeout")
+    check(r.oflag == Termios.standard().oflag, "output is untouched")
+    check(Termios.standard().raw(true).local(ISIG), "with signals the keys stay")
+    var t = Termios.standard()
+    t.cc[VMIN] = 5
+    t.cc[VTIME] = 9
+    check(t.raw(false).cc[VMIN] == 1 && t.raw(false).cc[VTIME] == 0, "a wait is no part of it")
+}
+
+func keys_one_at_a_time() {
+    var t = Tty<64, 128>.new()
+    var uart = FakeUart.new()
+    let mode = through_the_wire(&Termios.standard().raw(false))
+    t.set_termios(&mode)
+    type_text(&var t, "a")
+    check(reads(&var t, 64, "a"), "a key is readable at once")
+    check(shows(&var t, &var uart, ""), "and not echoed")
+    type_byte(&var t, 13)
+    check(reads(&var t, 64, "\r"), "Return arrives as 13")
+    type_byte(&var t, 3)
+    check(reads(&var t, 64, "\u{3}"), "Ctrl-C arrives as 3")
+    check(t.take_signals() == 0, "and sends no signal")
+    type_byte(&var t, 127)
+    check(reads(&var t, 64, "\u{7F}"), "DEL is a key, not an erase")
+    let _ = t.write_out(10)
+    check(shows(&var t, &var uart, "\r\n"), "a newline still starts a new line")
+    check((Termios.standard().oflag & OPOST) != 0, "the standard output processing is on")
+}
+
+func keys_with_signals() {
+    var t = Tty<64, 128>.new()
+    let mode = through_the_wire(&Termios.standard().raw(true))
+    t.set_termios(&mode)
+    type_text(&var t, "a")
+    check(reads(&var t, 64, "a"), "a key is readable at once")
+    type_byte(&var t, 3)
+    check(t.take_signals() == (1u32 << (SIGINT as UInt32)), "Ctrl-C raises SIGINT")
+}
+
+func main() {
+    wire_round_trip()
+    the_flags()
+    keys_one_at_a_time()
+    keys_with_signals()
+}

@@ -1,0 +1,167 @@
+// The terminal as a Saw program finds it, through `std.terminal` and nothing of
+// this system. With no argument it is the parent: it asks what the terminal is
+// and starts itself as children, each in a group of its own that it makes the
+// terminal's foreground group, that go raw and are ended in a way of their own
+// (the first argument names which), and after each it reads a line, which must
+// come edited: the terminal is as it was before the child. What a child reads,
+// a key at a time, it says as it goes; the keys are typed after the lines
+// that ask for them.
+//
+//   raw      keys one at a time, Ctrl-C among them a byte; ended by `SIGKILL`
+//   signals  the signal keys kept: Ctrl-C ends the child by `SIGINT`
+//   panic    ended by a panic
+//   exit     ended by `Process.exit`, which drops nothing
+
+import std.console.{read_line}
+import std.env.{Env}
+import std.file.{File}
+import std.path.{Path}
+import std.process.{Command, Process}
+import std.signal.{SystemSignal}
+import std.systemerror.{SystemErrorKind}
+import std.terminal.{Terminal}
+
+func main() -> Int {
+    let mode = try Env.argument(1) catch { "parent" }
+    if mode == "raw" {
+        return keys(false, 3, true)
+    }
+    if mode == "signals" {
+        return keys(true, 1, false)
+    }
+    if mode == "panic" {
+        return ends_raw(false)
+    }
+    if mode == "exit" {
+        return ends_raw(true)
+    }
+    return parent()
+}
+
+func terminal() -> Terminal {
+    var input = File.stdin()
+    guard let held = try! Terminal.of(&input) else {
+        panic("standard input is no terminal")
+    }
+    return move held
+}
+
+// -- the children --------------------------------------------------------------
+
+/// Goes raw, reads `count` keys one at a time and says each, then ends itself
+/// by `SIGKILL` or, with no end of its own, waits to be ended by a signal key.
+func keys(signals: Bool, count: Int, kills: Bool) -> Int {
+    let held = terminal()
+    wait_foreground(&held)
+    let raw = try! held.raw(signals: signals)
+    let label = if signals { "signals" } else { "raw" }
+    print("tstd: {label} child is raw")
+    var input = File.stdin()
+    var n = 0
+    while n < count {
+        let key = try! input.read(size: 1)
+        print("tstd: {label} child read key {key[0]}")
+        n = n + 1
+    }
+    if kills {
+        print("tstd: {label} child kills itself")
+        let _ = Process.signal(Process.id(), SystemSignal.named("KILL")!)
+    } else {
+        print("tstd: {label} child waits for a key that is a signal")
+        let _ = try! input.read(size: 1)
+    }
+    idle()
+}
+
+/// Waits until this process's group is the terminal's foreground group, which
+/// its parent makes it after starting it.
+func wait_foreground(held: &Terminal) {
+    let who = try! Process.identity()
+    while {
+        let now = try! held.foreground_group()
+        if now == who.group {
+            break
+        }
+        sleep(Duration.ms(5))
+    }
+}
+
+/// Waits for a signal.
+func idle() -> Never {
+    while {
+        sleep(Duration.ms(5))
+    }
+}
+
+/// Goes raw and ends with the raw mode still held, by a panic or by `exit`.
+func ends_raw(by_exit: Bool) -> Int {
+    let held = terminal()
+    wait_foreground(&held)
+    let raw = try! held.raw()
+    if by_exit {
+        print("tstd: exit child is raw, and exits")
+        Process.exit(3)
+    }
+    print("tstd: panic child is raw, and panics")
+    panic("raw")
+}
+
+// -- the parent ----------------------------------------------------------------
+
+func parent() -> Int {
+    let held = terminal()
+    let path = try! held.path()
+    let named = try! path.to_string()
+    print("tstd: the terminal is {named}")
+    let size = try! held.size()
+    print("tstd: its size is {size.rows} by {size.columns}")
+    let who = try! Process.identity()
+    let group = try! held.foreground_group()
+    print("tstd: its foreground group is this process's: {group == who.group}")
+    let tty = try! Terminal.controlling()
+    let tty_path = try! tty.path()
+    let tty_named = try! tty_path.to_string()
+    print("tstd: /dev/tty is {tty_named}")
+    var null = try! File.open(Path(s: "/dev/null"))
+    let behind = try! Terminal.of(&null)
+    print("tstd: /dev/null is a terminal: {behind != None}")
+    twice(&held)
+    scene(&held, who.group, "raw", "A")
+    scene(&held, who.group, "signals", "B")
+    scene(&held, who.group, "panic", "C")
+    scene(&held, who.group, "exit", "D")
+    print("tstd: done")
+    return 0
+}
+
+/// A second raw mode while one is held is refused, and the first is put back.
+func twice(held: &Terminal) {
+    var first = try! held.raw(signals: true)
+    match held.raw() {
+        case Ok(_) -> print("tstd: two raw modes at once"),
+        case Err(e) -> print("tstd: a second raw mode is refused: {e.kind() == SystemErrorKind.AlreadyExists}"),
+    }
+    try! first.restore()
+    let again = try! held.raw()
+    let _ = move again
+    print("tstd: and one is taken again once it is put back")
+}
+
+/// Starts this program as `mode`, makes its group the foreground group, waits
+/// for it, takes the terminal back and reads a line.
+func scene(held: &Terminal, own: Int, mode: String, label: String) {
+    var c = Command(program: try! Env.argument(0))
+    try! c.arg(mode)
+    c.new_process_group()
+    let child = try! c.spawn()
+    let leads = child.process_group()!
+    try! held.set_foreground_group(leads)
+    let status = try! child.wait()
+    try! held.set_foreground_group(own)
+    let back = try! held.foreground_group()
+    print("tstd: {label}: the foreground group is this process's again: {back == own}")
+    print("tstd: {label}: the child {status}")
+    print("tstd: {label}: type a line")
+    let line = try! read_line()
+    print("tstd: {label}: the line is {line!}")
+}

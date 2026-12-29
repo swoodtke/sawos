@@ -1,0 +1,225 @@
+//! The terminal seams over the core: a terminal's size, name and foreground
+//! group, and raw mode that is always put back.
+//!
+//! A terminal is a description whose server is a terminal's (`FileKind.Terminal`);
+//! everything is one `Ioctl` on it, by Linux's command numbers. Anything else
+//! behind the descriptor is `Other`, as `ENOTTY` is, and a closed descriptor is
+//! `InvalidDescriptor`.
+//!
+//! **Raw mode is a description of its own.** The settings are asked of the
+//! terminal's server on a description opened for the purpose, as `TCSETSHELD`:
+//! the server keeps them for as long as that description lives and puts back
+//! what it had when the description's last connection goes, whatever ended the
+//! process. The description is held in a descriptor of this process that the
+//! program is never told the number of, at 3 or above, so a child, which is given
+//! only the descriptors a spawn names, never has it and cannot keep the
+//! terminal raw after this process has gone. The descriptor the program asked
+//! about is not touched: it is shared with whoever else holds that description.
+//! One terminal is raw at a time (`Core.raw`).
+
+import nsproto.{FileKind, NsErr}
+import sosstd.core.{Core, NO_RAW, RAW_TAKING}
+import sosstd.errors.{IoError}
+import sosstd.kernel.{Kernel}
+import sosstd.meta.{Access, OpenFlags}
+import sosstd.seams.{Answer, DESCRIPTOR_MAX}
+import sosstdstart.tags.{TAG_EXISTS, TAG_INVALID}
+import ttycore.{Termios, WIRE_BYTES}
+
+static TCGETS: UInt32 = 0x5401
+static TIOCGPGRP: UInt32 = 0x540F
+static TIOCSPGRP: UInt32 = 0x5410
+static TIOCGWINSZ: UInt32 = 0x5413
+static TCSETSHELD: UInt32 = 0x54A1
+static TIOCGNAME: UInt32 = 0x54A0
+
+/// The bytes the server's name answer holds, and where the terminals are
+/// put in the namespace.
+static NAME_BYTES: Int = 16
+static WINSIZE_BYTES: Int = 8
+
+/// The lowest descriptor the raw description may have: above the standard
+/// streams, which a spawn passes on by number.
+static LOWEST: Int = 3
+
+func prefix() -> String { "/dev/term/" }
+
+func bytes_of(text: String) -> Vector<UInt8> {
+    var v = Vector<UInt8>()
+    var i = 0
+    while i < text.len() {
+        try! v.push(text.byte_at(i))
+        i = i + 1
+    }
+    move v
+}
+
+/// The answer of a refusal.
+func refused(e: &IoError) -> Answer { Answer.failed(&e) }
+
+/// Whether a terminal is behind `fd`: nothing, or the answer that says why not.
+func behind<K: Kernel>(core: &Core<K>, fd: Int) -> Result<Void, Answer> {
+    if fd < 0 || fd > DESCRIPTOR_MAX {
+        return Answer.tag(TAG_INVALID)
+    }
+    let kind = try core.kind(fd) catch {
+        return refused(&error)
+    }
+    if kind != FileKind.Terminal {
+        return refused(&IoError.of(NsErr.ENOTTY))
+    }
+    return
+}
+
+/// The size of the terminal behind `fd`: rows, then columns.
+public func terminal_size<K: Kernel>(core: &Core<K>, fd: Int) -> Result<(Int, Int), Answer> {
+    try behind(&core, fd)
+    let none = Vector<UInt8>()
+    var out: [UInt8; WINSIZE_BYTES] = [0; WINSIZE_BYTES]
+    let n = try core.ioctl(fd, TIOCGWINSZ, &none[..], &var out[..]) catch {
+        return refused(&error)
+    }
+    if n < WINSIZE_BYTES {
+        return refused(&IoError.Failed)
+    }
+    let rows = (out[0] as Int) | ((out[1] as Int) << 8)
+    let columns = (out[2] as Int) | ((out[3] as Int) << 8)
+    return (rows, columns)
+}
+
+/// The path of the terminal behind `fd`, as the namespace names it.
+public func terminal_name<K: Kernel>(core: &Core<K>, fd: Int) -> Result<Vector<UInt8>, Answer> {
+    try behind(&core, fd)
+    return try name_path(&core, fd)
+}
+
+/// The name the terminal's server gives itself, behind the place the image
+/// puts its terminals at.
+func name_path<K: Kernel>(core: &Core<K>, fd: Int) -> Result<Vector<UInt8>, Answer> {
+    let none = Vector<UInt8>()
+    var out: [UInt8; NAME_BYTES] = [0; NAME_BYTES]
+    let n = try core.ioctl(fd, TIOCGNAME, &none[..], &var out[..]) catch {
+        return refused(&error)
+    }
+    var path = bytes_of(prefix())
+    var i = 0
+    while i < n && out[i] != 0 {
+        try path.push(out[i]) catch { return refused(&IoError.of(NsErr.ENOMEM)) }
+        i = i + 1
+    }
+    return move path
+}
+
+/// The foreground group of the terminal behind `fd`.
+public func terminal_group<K: Kernel>(core: &Core<K>, fd: Int) -> Result<Int, Answer> {
+    try behind(&core, fd)
+    let none = Vector<UInt8>()
+    var out: [UInt8; 4] = [0; 4]
+    let n = try core.ioctl(fd, TIOCGPGRP, &none[..], &var out[..]) catch {
+        return refused(&error)
+    }
+    if n < 4 {
+        return refused(&IoError.Failed)
+    }
+    let low = (out[0] as Int) | ((out[1] as Int) << 8)
+    return low | ((out[2] as Int) << 16) | ((out[3] as Int) << 24)
+}
+
+/// Makes `group` the foreground group of the terminal behind `fd`.
+public func terminal_set_group<K: Kernel>(core: &Core<K>, fd: Int, group: Int) -> Answer {
+    if group < 1 || group > 2147483647 {
+        return Answer.tag(TAG_INVALID)
+    }
+    try behind(&core, fd) catch { return error }
+    var word: [UInt8; 4] = [0; 4]
+    word[0] = UInt8.from(truncating: group)
+    word[1] = UInt8.from(truncating: group >> 8)
+    word[2] = UInt8.from(truncating: group >> 16)
+    word[3] = UInt8.from(truncating: group >> 24)
+    var out: [UInt8; 1] = [0; 1]
+    let _ = try core.ioctl(fd, TIOCSPGRP, &word[..], &var out[..]) catch {
+        return refused(&error)
+    }
+    Answer.ok(0)
+}
+
+/// Raw mode: `1` and `2` make the terminal behind `fd` raw (with the signal
+/// keys kept for `2`), `0` puts back the terminal that is raw.
+public func terminal_set_raw<K: Kernel>(core: &Core<K>, fd: Int, mode: Int) -> Answer {
+    if mode < 0 || mode > 2 {
+        return Answer.tag(TAG_INVALID)
+    }
+    if fd < 0 || fd > DESCRIPTOR_MAX {
+        return Answer.tag(TAG_INVALID)
+    }
+    if mode == 0 {
+        return put_back(&core)
+    }
+    try behind(&core, fd) catch { return error }
+    if not core.raw.compare_exchange(NO_RAW, RAW_TAKING).is_ok() {
+        return Answer.tag(TAG_EXISTS)
+    }
+    let held = hold_own(&core, fd, mode == 2)
+    match held {
+        case Ok(own) -> {
+            core.raw.store(own)
+            return Answer.ok(0)
+        },
+        case Err(answer) -> {
+            core.raw.store(NO_RAW)
+            return answer
+        },
+    }
+}
+
+/// Opens a description of the terminal behind `fd` of its own and sets raw
+/// settings on it, held: the descriptor of that description.
+func hold_own<K: Kernel>(core: &Core<K>, fd: Int, signals: Bool) -> Result<Int, Answer> {
+    let path = try name_path(&core, fd)
+    let own = try core.open_from(&path[..], OpenFlags.of(Access.ReadWrite), 0, LOWEST) catch {
+        return refused(&error)
+    }
+    let set = settings(&core, own, signals)
+    match set {
+        case Ok(_) -> return own,
+        case Err(answer) -> {
+            let _ = core.close(own)
+            return answer
+        },
+    }
+}
+
+/// The terminal's settings, made raw, set on `own` as a held mode.
+func settings<K: Kernel>(core: &Core<K>, own: Int, signals: Bool) -> Result<Void, Answer> {
+    let none = Vector<UInt8>()
+    var now: [UInt8; WIRE_BYTES] = [0; WIRE_BYTES]
+    let n = try core.ioctl(own, TCGETS, &none[..], &var now[..]) catch {
+        return refused(&error)
+    }
+    guard let current = Termios.from_wire(&now[0..n]) else {
+        return refused(&IoError.Failed)
+    }
+    var wire: [UInt8; WIRE_BYTES] = [0; WIRE_BYTES]
+    current.raw(signals).to_wire(&var wire[..])
+    var out: [UInt8; 1] = [0; 1]
+    let _ = try core.ioctl(own, TCSETSHELD, &wire[..], &var out[..]) catch {
+        return refused(&error)
+    }
+    return
+}
+
+/// Puts the terminal that is raw back: its description closes, and its server
+/// brings the settings from before. None raw is `0`.
+func put_back<K: Kernel>(core: &Core<K>) -> Answer {
+    let own = core.raw.load()
+    if own < 0 {
+        return Answer.ok(0)
+    }
+    if not core.raw.compare_exchange(own, NO_RAW).is_ok() {
+        return Answer.ok(0)
+    }
+    // A close is refused only for a descriptor that is closed already, and then
+    // the description, and the raw mode with it, has gone.
+    let _ = core.close(own)
+    Answer.ok(0)
+}

@@ -510,14 +510,26 @@ alone, a quarter of the table, and a program that starts after it half of what i
 left of the shared half, a second the half of that, so that every program has its
 first whatever the others hold. The next file is `ResourcesExhausted`. Starting a
 program opens its file in the archive for a moment, so a program that holds all 32
-there has to give one back before it can start another. A program's own descriptors are 256 (`sosstd`'s table), which is not the first bound it meets.
+there has to give one back before it can start another. A program's own
+descriptors are 256 (`sosstd`'s table), which is not the first bound it meets.
 An image that states its own rows has the counts they make.
+
+**The terminal** (`std.terminal`). A program asks the terminal behind a descriptor
+its path (`/dev/term/0`), its size and its foreground group, and anything else
+behind it is no terminal, as on any system. The size is 0 by 0 until something
+sets one with `TIOCSWINSZ`, since a serial line has none: a program that needs a
+width picks its own. Raw mode is held on a description that the process opens for
+itself, so the terminal is as it was before as soon as that is gone, however the
+program ends: by a return, an exit, a panic or a signal, `SIGKILL` among them. One terminal is raw at a time in a process, and while one process holds
+the terminal raw another is refused (`EBUSY`). Three limits: the terminal is looked
+for under `/dev/term`, so in an image that mounts `ttyd` elsewhere there is no raw
+mode; there are no sessions, so whoever has a terminal's descriptor may set its
+foreground group; and a group that nobody has is taken.
 
 **What it does not have.** A lock on an open file is `Unsupported`, and there are
 no symbolic links. Sockets are not served: a program that names one does not
-link. A file's change descriptor, the terminal's seams and the memory of a group
-are `Unsupported`, each in the form the ABI gives it (a negative tag, or no text
-with a positive tag).
+link. A file's change descriptor and the memory of a group are `Unsupported`,
+each in the form the ABI gives it (a negative tag).
 `tools/stdseams.py` holds the list of seams that nothing here answers
 (`rt/stdport/src/unsupported.saw`) to what every module of the toolchain's std but
 the sockets' asks for, so a release that asks for one more is found by its name.

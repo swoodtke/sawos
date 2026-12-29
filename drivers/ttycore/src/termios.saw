@@ -3,6 +3,8 @@
 //! reads.
 
 /// Input flags.
+public static INLCR: UInt32 = 0x40
+public static IGNCR: UInt32 = 0x80
 public static ICRNL: UInt32 = 0x100
 public static IXON: UInt32 = 0x400
 /// Input is UTF-8: an erase takes a whole character, and a continuation byte
@@ -39,6 +41,10 @@ public static VMIN: Int = 6
 
 /// The control characters the kernel's `struct termios` holds.
 public static NCCS: Int = 19
+
+/// The bytes of a `struct termios` on the wire: four flag words, the line
+/// number and the control characters.
+public static WIRE_BYTES: Int = 36
 
 /// The signals the terminal's characters raise.
 public static SIGINT: Int = 2
@@ -79,4 +85,69 @@ extension Termios {
 
     /// Whether `flag` is set in the local flags.
     public func local(&self, flag: UInt32) -> Bool { (self.lflag & flag) != 0 }
+}
+
+func word_at(b: &[UInt8], at: Int) -> UInt32 {
+    let low = (b[at] as UInt32) | ((b[at + 1] as UInt32) << 8)
+    let high = ((b[at + 2] as UInt32) << 16) | ((b[at + 3] as UInt32) << 24)
+    low | high
+}
+
+func put_word(b: &var [UInt8], at: Int, v: UInt32) {
+    b[at] = UInt8.from(truncating: v)
+    b[at + 1] = UInt8.from(truncating: v >> 8)
+    b[at + 2] = UInt8.from(truncating: v >> 16)
+    b[at + 3] = UInt8.from(truncating: v >> 24)
+}
+
+extension Termios {
+    /// The settings `bytes` hold as `TCGETS` answers them, or none when they
+    /// are shorter than `WIRE_BYTES`.
+    public static func from_wire(bytes: &[UInt8]) -> Termios? {
+        if bytes.len() < WIRE_BYTES { return None }
+        var cc: [UInt8; NCCS] = [0; NCCS]
+        var i = 0
+        while i < NCCS {
+            cc[i] = bytes[17 + i]
+            i = i + 1
+        }
+        Termios(iflag: word_at(&bytes, 0), oflag: word_at(&bytes, 4),
+                cflag: word_at(&bytes, 8), lflag: word_at(&bytes, 12),
+                line: bytes[16], cc: cc)
+    }
+
+    /// Writes the settings into the first `WIRE_BYTES` of `out`, as `TCSETS`
+    /// takes them. `out` must hold that many.
+    public func to_wire(&self, out: &var [UInt8]) {
+        put_word(&var out, 0, self.iflag)
+        put_word(&var out, 4, self.oflag)
+        put_word(&var out, 8, self.cflag)
+        put_word(&var out, 12, self.lflag)
+        out[16] = self.line
+        var i = 0
+        while i < NCCS {
+            out[17 + i] = self.cc[i]
+            i = i + 1
+        }
+    }
+
+    /// These settings made raw: no echo, no line editing, no translation of
+    /// `CR` and `NL`, no flow control keys and no `IEXTEN` keys, a read that
+    /// returns after one byte with no timeout. Output processing is as it was.
+    /// With `signals` the keys that raise signals stay; without, they are
+    /// bytes like any other.
+    public func raw(&self, signals: Bool) -> Termios {
+        var t = self
+        t.iflag = t.iflag & ~(ICRNL | INLCR | IGNCR | IXON)
+        var local = t.lflag & ~(ICANON | ECHO | ECHOE | ECHOK | ECHONL | ECHOCTL | ECHOKE | IEXTEN)
+        if signals {
+            local = local | ISIG
+        } else {
+            local = local & ~ISIG
+        }
+        t.lflag = local
+        t.cc[VMIN] = 1
+        t.cc[VTIME] = 0
+        t
+    }
 }

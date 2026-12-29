@@ -42,7 +42,7 @@
 //! not one unit against another client's write.
 
 import nsproto.{AREA_BYTES, DIRENT_HEAD, DIRENT_MAX, FileKind, Frame, MAX_INLINE_DATA, NAME_MAX,
-                NsErr, NsOp, NsStat, PIECE_BYTES, Reply, Request}
+                REPLY_INLINE_AT, NsErr, NsOp, NsStat, PIECE_BYTES, Reply, Request}
 import sosstd.errors.{IoError}
 import sosstd.gate.{Gate}
 import sosstd.kernel.{Claim, Conn, Failure, Kernel, Opened, Resolve, Target}
@@ -230,7 +230,15 @@ public struct Core<K: Kernel>: NoCopy {
     kernel: K,
     state: Gate<State>,
     list_bytes: Int,
+    /// The descriptor of the description a raw terminal is held on (see
+    /// `sosstd.terminal`), `NO_RAW` when none is, `RAW_TAKING` while one is
+    /// being made.
+    raw: Atomic<Int>,
 }
+
+/// What `Core.raw` holds when no terminal is raw, and while one is being made.
+public static NO_RAW: Int = -1
+public static RAW_TAKING: Int = -2
 
 static BLANK: Desc = Desc(used: false, refs: 0, busy: 0, conn: Conn(id: 0),
                           kind: FileKind.Regular, flags: 0, nonblock: false, cookie: 0,
@@ -568,7 +576,8 @@ extension Core<K> {
         try root.push(0x2F) catch { return IoError.of(NsErr.ENOMEM) }
         let state = State(slots: move table, descs: move descs, paths: Vector<Vector<UInt8>>(),
                           cwd: move root, umask: 0, tokens: move pool)
-        Core(kernel: move kernel, state: Gate.new(move state), list_bytes: settings.list_bytes)
+        Core(kernel: move kernel, state: Gate.new(move state), list_bytes: settings.list_bytes,
+             raw: Atomic(NO_RAW))
     }
 
     // The table, one window each.
@@ -680,10 +689,16 @@ extension Core<K> {
     /// answer the lowest free descriptor. The permission bits of a file made
     /// are `mode` less the umask.
     public func open(&self, path: &[UInt8], flags: OpenFlags, mode: UInt32) -> Result<Int, IoError> {
+        return try self.open_from(&path, flags, mode, 0)
+    }
+
+    /// `open`, the descriptor the lowest free one numbered `lowest` or above.
+    public func open_from(&self, path: &[UInt8], flags: OpenFlags, mode: UInt32,
+                          lowest: Int) -> Result<Int, IoError> {
         if let stream = self.standard_stream(&path) {
             return try self.dup(stream)
         }
-        let taken = try self.reserve(0)
+        let taken = try self.reserve(lowest)
         var kept = Vector<UInt8>()
         let made = try self.open_reserved(&path, &flags, mode, &var kept) catch {
             self.unreserve(&taken)
@@ -818,6 +833,43 @@ extension Core<K> {
     }
 
     // The requests that go to a description.
+
+    /// A control request: `command` with `input` as its argument on the
+    /// description `fd` holds. The server's answer bytes go to the front of
+    /// `out`, and their count is the answer: 0 for a status alone.
+    public func ioctl(&self, fd: Int, command: UInt32, input: &[UInt8],
+                      out: &var [UInt8]) -> Result<Int, IoError> {
+        if input.len() > MAX_INLINE_DATA {
+            return IoError.of(NsErr.EINVAL)
+        }
+        var req = Request.ioctl(command)
+        if input.len() > 0 {
+            var inline: [UInt8; MAX_INLINE_DATA] = [0; MAX_INLINE_DATA]
+            var i = 0
+            while i < input.len() {
+                inline[i] = input[i]
+                i = i + 1
+            }
+            req = req.with_inline(&inline, input.len())
+        }
+        let lease = try self.hold(fd)
+        let result = self.on_desc(&lease, &req)
+        self.unhold(&lease)
+        let reply = try result
+        if reply.len < (REPLY_INLINE_AT as UInt) {
+            return 0
+        }
+        let n = try Reply.data_len(&reply) catch { return IoError.Failed }
+        if n > out.len() {
+            return IoError.Failed
+        }
+        var i = 0
+        while i < n {
+            out[i] = reply.bytes[REPLY_INLINE_AT + i]
+            i = i + 1
+        }
+        return n
+    }
 
     /// A request on the description held by `lease`, nothing lent, answered
     /// once its status is `Ok`.

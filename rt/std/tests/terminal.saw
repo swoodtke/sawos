@@ -1,0 +1,180 @@
+// The terminal seams over the core and a fake terminal: its size, name and
+// foreground group, each refusal with the tag the ABI names, and raw mode,
+// which is the settings made raw and held on a description of the process's
+// own, put back by closing it, one terminal at a time.
+
+import nscore.testfs.{TestFs}
+import nsproto.{FileKind}
+import sosstd.core.{Core}
+import sosstd.fake.{FakeKernel}
+import sosstd.harness.{bytes, check, core_for}
+import sosstd.meta.{Access, OpenFlags}
+import sosstd.seams.{Answer}
+import sosstd.terminal.{terminal_group, terminal_name, terminal_set_group, terminal_set_raw,
+                        terminal_size}
+import ttycore.{ECHO, ICANON, ICRNL, ISIG, Termios, VMIN, WIRE_BYTES}
+
+static OTHER: Int = 16
+static BAD_DESCRIPTOR: Int = 22
+static INVALID: Int = 14
+static EXISTS: Int = 12
+
+func tree(rows: UInt16, cols: UInt16) -> TestFs {
+    var t = TestFs.new()
+    let _ = t.add_dir("/dev")
+    let _ = t.add_dir("/dev/term")
+    let _ = t.add_node("/dev/term/0", FileKind.Terminal)
+    let _ = t.add_file("/f", "hello")
+    let _ = t.add_node("/null", FileKind.CharDevice)
+    t.term.rows = rows
+    t.term.cols = cols
+    var wire: [UInt8; WIRE_BYTES] = [0; WIRE_BYTES]
+    Termios.standard().to_wire(&var wire[..])
+    var i = 0
+    while i < WIRE_BYTES {
+        t.term.termios[i] = wire[i]
+        i = i + 1
+    }
+    t
+}
+
+func open(core: &Core<FakeKernel>, path: String) -> Int {
+    try! core.open(&bytes(path)[..], OpenFlags.of(Access.ReadWrite), 0)
+}
+
+func held_settings(core: &Core<FakeKernel>) -> Termios {
+    var wire: [UInt8; WIRE_BYTES] = [0; WIRE_BYTES]
+    var i = 0
+    while i < WIRE_BYTES {
+        wire[i] = core.kernel.terminal_byte(i)
+        i = i + 1
+    }
+    Termios.from_wire(&wire[..])!
+}
+
+func size_is_none_until_set() {
+    let core = core_for(tree(0, 0))
+    let tty = open(&core, "/dev/term/0")
+    let (rows, columns) = try! terminal_size(&core, tty)
+    check(rows == 0 && columns == 0, "a terminal that has no size says 0 by 0")
+    let sized = core_for(tree(24, 132))
+    let tty2 = open(&sized, "/dev/term/0")
+    let (r2, c2) = try! terminal_size(&sized, tty2)
+    check(r2 == 24 && c2 == 132, "a size that was set is read back")
+}
+
+func name_is_the_path() {
+    let core = core_for(tree(0, 0))
+    let tty = open(&core, "/dev/term/0")
+    let path = try! terminal_name(&core, tty)
+    check(path.len() == 11 && path[0] == 0x2F && path[10] == 0x30, "/dev/term/0")
+}
+
+func no_terminal_behind() {
+    let core = core_for(tree(0, 0))
+    let file = open(&core, "/f")
+    let null = open(&core, "/null")
+    let a = terminal_size(&core, file)
+    let b = terminal_size(&core, null)
+    let c = terminal_size(&core, 9)
+    let d = terminal_size(&core, -1)
+    check(tag_of(&a) == OTHER, "a file is Other")
+    check(tag_of(&b) == OTHER, "a device that is no terminal is Other")
+    check(tag_of(&c) == BAD_DESCRIPTOR, "a closed descriptor is InvalidDescriptor")
+    check(tag_of(&d) == INVALID, "a number no descriptor has is Invalid")
+    check(name_tag(terminal_name(&core, file)) == OTHER, "its name: Other")
+    check(name_tag(terminal_name(&core, 9)) == BAD_DESCRIPTOR, "its name: closed")
+    check(group_tag(terminal_group(&core, null)) == OTHER, "its group: Other")
+    check(terminal_set_group(&core, file, 2).status == 0 - OTHER, "set group: Other")
+    check(terminal_set_raw(&core, file, 1).status == 0 - OTHER, "raw: Other")
+    check(terminal_set_raw(&core, 9, 1).status == 0 - BAD_DESCRIPTOR, "raw: closed")
+    check(core.raw.load() < 0, "nothing is raw after the refusals")
+    check(not core.kernel.terminal_saw(0x54A1), "and no mode was asked of a server")
+}
+
+func tag_of(r: &Result<(Int, Int), Answer>) -> Int {
+    match r {
+        case Ok(_) -> 0,
+        case Err(a) -> 0 - a.status,
+    }
+}
+
+func name_tag(r: Result<Vector<UInt8>, Answer>) -> Int {
+    match r {
+        case Ok(_) -> 0,
+        case Err(a) -> 0 - a.status,
+    }
+}
+
+func group_tag(r: Result<Int, Answer>) -> Int {
+    match r {
+        case Ok(_) -> 0,
+        case Err(a) -> 0 - a.status,
+    }
+}
+
+func the_group() {
+    let core = core_for(tree(0, 0))
+    let tty = open(&core, "/dev/term/0")
+    let g1 = try! terminal_group(&core, tty)
+    check(g1 == 1, "the group is the first process's")
+    check(terminal_set_group(&core, tty, 7).status == 0, "a group is set")
+    let g2 = try! terminal_group(&core, tty)
+    check(g2 == 7, "and read back")
+    check(terminal_set_group(&core, tty, 0).status == 0 - INVALID, "a group below 1 is Invalid")
+    check(terminal_set_group(&core, tty, -3).status == 0 - INVALID, "a negative one too")
+    let g3 = try! terminal_group(&core, tty)
+    check(g3 == 7, "and nothing changed")
+}
+
+func raw_is_held_on_its_own() {
+    let core = core_for(tree(0, 0))
+    let tty = open(&core, "/dev/term/0")
+    let conns = core.kernel.open_conns()
+    check(terminal_set_raw(&core, tty, 1).status == 0, "raw is set")
+    check(core.kernel.open_conns() == conns + 1, "on a description of its own")
+    check(core.kernel.terminal_held() == 1, "which holds the mode")
+    let t = held_settings(&core)
+    check(not t.local(ICANON) && not t.local(ECHO) && not t.local(ISIG), "no lines, echo or signal keys")
+    check(not t.input_flag(ICRNL) && t.cc[VMIN] == 1, "and a key at a time")
+    check(core.raw.load() >= 3, "its descriptor is above the standard streams")
+    check(core.raw.load() != tty, "and is not the terminal's the program holds")
+    check(terminal_set_raw(&core, tty, 2).status == 0 - EXISTS, "a second raw is Exists")
+    check(core.kernel.terminal_held() == 1, "and asks the server nothing")
+    check(terminal_set_raw(&core, tty, 0).status == 0, "the put-back is 0")
+    check(core.kernel.open_conns() == conns, "its description is closed")
+    check(core.raw.load() < 0, "and none is raw")
+    check(terminal_set_raw(&core, tty, 0).status == 0, "a put-back with none raw is 0")
+    let (rr, cc) = try! terminal_size(&core, tty)
+    check(rr == 0 && cc == 0, "the program's descriptor still serves")
+    check(terminal_set_raw(&core, tty, 2).status == 0, "raw again, with the signal keys")
+    check(held_settings(&core).local(ISIG), "which stay")
+    check(core.kernel.terminal_held() == 2, "held again")
+    check(terminal_set_raw(&core, tty, 3).status == 0 - INVALID, "a mode of 3 is Invalid")
+    check(terminal_set_raw(&core, tty, -1).status == 0 - INVALID, "a mode of -1 is Invalid")
+    check(core.raw.load() >= 3, "and the raw mode stands")
+    let _ = core.close(core.raw.load())
+    check(terminal_set_raw(&core, tty, 0).status == 0, "a put-back of one closed meanwhile is 0")
+    check(core.raw.load() < 0, "and leaves none raw")
+}
+
+func a_refused_hold_leaves_nothing() {
+    let core = core_for(tree(0, 0))
+    let tty = open(&core, "/dev/term/0")
+    core.kernel.terminal_refuses_hold(true)
+    let conns = core.kernel.open_conns()
+    check(terminal_set_raw(&core, tty, 1).status == 0 - OTHER, "a terminal another holds is refused")
+    check(core.raw.load() < 0, "nothing is raw")
+    check(core.kernel.open_conns() == conns, "and no description is left")
+    core.kernel.terminal_refuses_hold(false)
+    check(terminal_set_raw(&core, tty, 1).status == 0, "and the next one is taken")
+}
+
+func main() {
+    size_is_none_until_set()
+    name_is_the_path()
+    no_terminal_behind()
+    the_group()
+    raw_is_held_on_its_own()
+    a_refused_hold_leaves_nothing()
+}

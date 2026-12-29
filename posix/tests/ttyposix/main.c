@@ -292,8 +292,8 @@ int main(int argc, char **argv)
 	check(tcsetattr(0, TCSANOW, &t) == 0 && tcgetattr(0, &v) == 0 && (v.c_lflag & ECHO),
 	      "and the settings are put back");
 	memset(&ws, 0, sizeof ws);
-	check(ioctl(0, TIOCGWINSZ, &ws) == 0 && ws.ws_row == 24 && ws.ws_col == 80,
-	      "TIOCGWINSZ is 24 by 80");
+	check(ioctl(0, TIOCGWINSZ, &ws) == 0 && ws.ws_row == 0 && ws.ws_col == 0,
+	      "TIOCGWINSZ is 0 by 0");
 	say("ttyp: ", "ready");
 	n = read(0, line, sizeof line - 1);
 	check(n == 6 && memcmp(line, "hello\n", 6) == 0, "a typed line is read through musl");

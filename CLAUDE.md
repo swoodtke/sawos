@@ -243,8 +243,11 @@ rt/std/            # `sosstd`: the core of Saw's standard library on sawos,
                    # working directory, as a client of the namespace servers
                    # (`nsproto`) over a `Kernel` trait, which `sosstdport`
                    # implements and the tests implement over `nscore`'s fake
-                   # servers (`fake`); `gate` is the lock whose table the panic
-                   # path may ask about without waiting; its tests are in
+                   # servers (`fake`); `terminal` is the terminal's seams (size,
+                   # name, group, and a raw mode held on a description of its
+                   # own that ttyd puts back when it closes); `gate` is the lock
+                   # whose table the panic path may ask about without waiting;
+                   # its tests are in
                    # `tests/`, `tests/paths.txt` the table of paths that
                    # `posix/rt`'s test reads too
 rt/stdstart/       # `sosstdstart`: what the start of a Saw program works out,

@@ -1,0 +1,121 @@
+//! A terminal's answers to `Ioctl`, for the tests of what asks a terminal:
+//! the settings it holds, its name, its size and its foreground group, by
+//! Linux's command numbers, and a log of the commands it was sent.
+//!
+//! It has no description to hold a mode for, so a `TCSETSHELD` is a set that
+//! is counted (`held`); it answers `EBUSY` to one when `refuse_hold` says
+//! another description holds a mode.
+
+import nsproto.{MAX_INLINE_DATA, MAX_REPLY_INLINE, Frame, NsErr, Reply, Request}
+
+public static TERMIOS_WIRE: Int = 36
+public static NAME_WIRE: Int = 16
+
+public static TCGETS: UInt32 = 0x5401
+public static TCSETS: UInt32 = 0x5402
+public static TIOCGPGRP: UInt32 = 0x540F
+public static TIOCSPGRP: UInt32 = 0x5410
+public static TIOCGWINSZ: UInt32 = 0x5413
+public static TIOCSWINSZ: UInt32 = 0x5414
+public static TIOCGNAME: UInt32 = 0x54A0
+public static TCSETSHELD: UInt32 = 0x54A1
+
+/// How many commands the log keeps.
+public static LOG_MAX: Int = 16
+
+public struct TermModel {
+    /// The settings `TCGETS` answers and `TCSETS` and `TCSETSHELD` replace.
+    termios: [UInt8; TERMIOS_WIRE],
+    /// The size and the foreground group.
+    rows: UInt16,
+    cols: UInt16,
+    group: Int,
+    /// The name `TIOCGNAME` answers, in `NAME_WIRE` bytes.
+    name: [UInt8; NAME_WIRE],
+    /// A mode is held: `TCSETSHELD`s taken, and whether the next is refused.
+    held: Int,
+    refuse_hold: Bool,
+    /// The commands sent, in order, up to `LOG_MAX`, and how many were sent.
+    log: [UInt32; LOG_MAX],
+    sent: Int,
+}
+
+extension TermModel {
+    public static func new() -> TermModel {
+        var name: [UInt8; NAME_WIRE] = [0; NAME_WIRE]
+        name[0] = 0x30
+        TermModel(termios: [0; TERMIOS_WIRE], rows: 0, cols: 0, group: 1, name: name,
+                  held: 0, refuse_hold: false, log: [0; LOG_MAX], sent: 0)
+    }
+
+    /// Whether the log holds `command` at all.
+    public func saw(&self, command: UInt32) -> Bool {
+        var i = 0
+        while i < self.sent && i < LOG_MAX {
+            if self.log[i] == command { return true }
+            i = i + 1
+        }
+        false
+    }
+
+    /// The answer to `req`, an `Ioctl`.
+    public func answer(&var self, req: &Request) -> Result<Frame, NsErr> {
+        let cmd = req.a as UInt32
+        if self.sent < LOG_MAX { self.log[self.sent] = cmd }
+        self.sent = self.sent + 1
+        var out: [UInt8; MAX_REPLY_INLINE] = [0; MAX_REPLY_INLINE]
+        if cmd == TCGETS {
+            var i = 0
+            while i < TERMIOS_WIRE {
+                out[i] = self.termios[i]
+                i = i + 1
+            }
+            return Reply.data(&out, TERMIOS_WIRE)
+        }
+        if cmd == TCSETS || cmd == TCSETSHELD {
+            if req.inline_len < TERMIOS_WIRE { return NsErr.EINVAL }
+            if cmd == TCSETSHELD {
+                if self.refuse_hold { return NsErr.EBUSY }
+                self.held = self.held + 1
+            }
+            var i = 0
+            while i < TERMIOS_WIRE {
+                self.termios[i] = req.inline[i]
+                i = i + 1
+            }
+            return Reply.status(NsErr.Ok)
+        }
+        if cmd == TIOCGNAME {
+            var i = 0
+            while i < NAME_WIRE {
+                out[i] = self.name[i]
+                i = i + 1
+            }
+            return Reply.data(&out, NAME_WIRE)
+        }
+        if cmd == TIOCGWINSZ {
+            out[0] = UInt8.from(truncating: self.rows)
+            out[1] = UInt8.from(truncating: self.rows >> 8)
+            out[2] = UInt8.from(truncating: self.cols)
+            out[3] = UInt8.from(truncating: self.cols >> 8)
+            return Reply.data(&out, 8)
+        }
+        if cmd == TIOCSWINSZ {
+            if req.inline_len < 8 { return NsErr.EINVAL }
+            self.rows = (req.inline[0] as UInt16) | ((req.inline[1] as UInt16) << 8)
+            self.cols = (req.inline[2] as UInt16) | ((req.inline[3] as UInt16) << 8)
+            return Reply.status(NsErr.Ok)
+        }
+        if cmd == TIOCGPGRP {
+            out[0] = UInt8.from(truncating: self.group)
+            out[1] = UInt8.from(truncating: self.group >> 8)
+            return Reply.data(&out, 4)
+        }
+        if cmd == TIOCSPGRP {
+            if req.inline_len < 4 { return NsErr.EINVAL }
+            self.group = (req.inline[0] as Int) | ((req.inline[1] as Int) << 8)
+            return Reply.status(NsErr.Ok)
+        }
+        NsErr.ENOTTY
+    }
+}
