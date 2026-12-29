@@ -321,6 +321,14 @@ func rt_write_line(parts: UnsafePointer<Int8>, count: UInt) unsafe -> Int {
 func rt_write_error(ptr: UnsafePointer<Int8>, len: UInt) unsafe {
     if OUTPUT_HOOK.load() != 0 {
         let me = sos_rt_thread_id()
+        if REPORT_THREAD.load() == me {
+            // The report's writes are bounded together, the lock held or not.
+            if report_write(ptr, len) {
+                return
+            }
+            sos_rt_write(ptr, len)
+            return
+        }
         let row = if (OUTPUT.load() & ~waiters_bit()) == me { -1 } else { claim_find(me) }
         if row < 0 {
             rt_output_lock()
@@ -515,6 +523,16 @@ func rt_panic(ptr: UnsafePointer<Int8>, len: UInt) unsafe -> Never {
         // it for the bound of a panic's text and goes on without it
         // (`rt_output_lock_bounded`), and a second thread's panic, which
         // another's holds up, waits for nothing.
+        if len == 0 && REPORT_THREAD.load() == sos_rt_thread_id() && REPORT_STATE.load() == CLAIM_KEPT {
+            // No standard error took the report's message: the kernel's line
+            // has it.
+            var n = REPORT_LEN.load()
+            if n > STASH_BYTES {
+                n = STASH_BYTES
+            }
+            sos_rt_abort(REPORT_AT.load() as UnsafePointer<Int8>, UInt.from(truncating: n),
+                         AbortCode.Panic as UInt32)
+        }
         let stashed = STASH_LEN.load()
         if len == 0 && stashed != 0 && STASH_OWNER.load() == sos_rt_thread_id() {
             sos_rt_abort((((&var STASH) as UnsafePointer<UInt8>) as UInt) as UnsafePointer<Int8>,
@@ -966,13 +984,58 @@ func rt_output_claim() unsafe {
 
 /// A panic's report is about to be written (`runtime/ABI.md`,
 /// `__saw_rt_panic_begins`): a program that runs tasks calls this before the
-/// report's first write, and the report takes no lock of its own. The lock is
-/// claimed here and never given back, so the report lands whole, and a holder
-/// that is blocked in a write nobody reads does not hold it back past the bound
-/// of a claim. The message is not kept: `__saw_rt_panic` follows with no text.
+/// report's first write, and the report takes no lock of its own. The calling
+/// thread is the report's from here on (`REPORT_THREAD`): each of its writes to
+/// the error stream is bounded, by the instant the claim below began its bound
+/// from, whether the lock is its own or not. The lock is claimed here and never
+/// given back, so the report lands whole, and a holder that is blocked in a
+/// write nobody reads does not hold it back past the bound of a claim. The
+/// message is kept by its address, which stays valid until `__saw_rt_panic`:
+/// the kernel's line has it when the report's first write was not taken.
 @export("__saw_rt_panic_begins")
 func rt_panic_begins(ptr: UnsafePointer<Int8>, len: UInt) unsafe {
+    let me = sos_rt_thread_id()
+    if REPORT_THREAD.compare_exchange(0, me).is_ok() {
+        REPORT_AT.store(Int.from(truncating: ptr as UInt))
+        REPORT_LEN.store(Int.from(truncating: len))
+        REPORT_STATE.store(CLAIM_FRESH)
+    }
     rt_output_claim()
+}
+
+/// The thread whose report has begun, or 0, and the message it began with, and
+/// how the report's writes have gone (`CLAIM_FRESH`: none yet; `CLAIM_LIVE`:
+/// the writer took the first and each since; `CLAIM_KEPT`: the first was
+/// refused, so the message is the kernel's line's, and nothing more is tried;
+/// `CLAIM_WEDGED`: a write after the first was refused, and nothing more is
+/// tried).
+static REPORT_THREAD: Atomic<Int>
+static REPORT_AT: Atomic<Int>
+static REPORT_LEN: Atomic<Int>
+static REPORT_STATE: Atomic<Int>
+
+/// The thread whose report has begun, or 0.
+public func report_thread() -> Int {
+    REPORT_THREAD.load()
+}
+
+/// One write of the report: the writer's bounded send. Whether it was taken; a
+/// write that was not has ended the tries, and its text goes to the console.
+func report_write(ptr: UnsafePointer<Int8>, len: UInt) unsafe -> Bool {
+    let how = REPORT_STATE.load()
+    if how != CLAIM_FRESH && how != CLAIM_LIVE {
+        return false
+    }
+    let answer = through_hook(HOOK_BOUNDED, ptr as UInt, len)
+    if answer == 0 {
+        REPORT_STATE.store(CLAIM_LIVE)
+        return true
+    }
+    if answer == HOOK_NATIVE {
+        return false
+    }
+    REPORT_STATE.store(if how == CLAIM_FRESH { CLAIM_KEPT } else { CLAIM_WEDGED })
+    false
 }
 
 /// The claims that have begun and not ended, which a try of the lock does not
