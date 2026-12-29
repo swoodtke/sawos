@@ -446,6 +446,8 @@ package is a hand-written root, whose processes give only `name` and
   server reads. See `[archive]`.
 - `mount` -- array of `[[mount]]` tables, optional, stock root only. The
   namespace servers mounted into one another.
+- `first` -- table, optional, stock root only. The program the spawner starts
+  first. See `[first]`.
 
 ### `[image]`
 
@@ -474,6 +476,14 @@ package is a hand-written root, whose processes give only `name` and
 - `heap-ram` -- string, optional, stock root only. The name of the board's
   RAM range every heap's pool lies in, for a heap with no range of its own
   (a process's `heap-ram`). Default: the board's `[ram.default] pool`.
+- `base` -- boolean, optional. Default `false`. `true` makes the description
+  a base that other images extend: it is read and held to its board like any
+  image and is not built by itself, and it has no `[first]`. See
+  [Extending a base](#extending-a-base).
+- `extends` -- path, optional. The base this image is made over, in a
+  package's form (`sawos:images/NAME.toml`, or a path from the product's
+  root). An image that extends has no `board`, and states little besides
+  this. See [Extending a base](#extending-a-base).
 
 ### `[limits]`
 
@@ -751,6 +761,23 @@ One entry of `files`. Exactly one of `package`, `link`, `dir` and `file`.
   entries of it agree on `std` and `stack`. The program's arena is 64 KiB
   whatever the image's `arena` says: its heap grows in its pool.
 
+### `[first]`
+
+The program the spawner (`[image] spawner`) starts first, with the console's
+terminal as its descriptors 0, 1 and 2, as pid 1. The builder writes it as the
+spawner's build input `firstprograms`, so an image states the program as data
+and not as a Saw file; an image that gives that input a path as well is
+refused. The spawner's declaration must have the input. The process server
+ends, with the first program's status, when that program ends, and the stock
+root ends the machine with it when the spawner's `on-exit` is `"shutdown"`.
+
+- `args` -- list of strings, required. The program's argv. The first is its
+  canonical absolute path, a file of the image's `[archive]` (a package, a
+  file or a link; a directory or a path the archive lacks is refused). Words
+  are printable ASCII.
+- `env` -- list of strings, optional. Default: none. The program's
+  environment, each `NAME=value` with a name. Words are printable ASCII.
+
 ### `[[mount]]`
 
 A namespace server mounted into another. The stock root makes one connection
@@ -772,6 +799,40 @@ for its second) and its inlet to the server under the tag of the server's
 - `server` -- name, required. The process mounted there. Its declaration has
   a `mount` record, and a server is mounted once. A process is not mounted on
   itself, and its `Normal` band may not be above its host's.
+
+### Extending a base
+
+An image whose `[image]` has `extends` is the base's description with what
+the image states in its place. The base is a description of the same format
+whose `[image]` says `base = true`: the processes, mounts, pools and limits
+that programs of one kind need, with a comment on each number that says what
+it allows. A base extends none, has no `[first]`, and is read, held to its
+board and checked with the tree's descriptions and not built by itself.
+
+The image that extends it states:
+
+- `[image] name` and `extends`, and no other key of `[image]`: the board, the
+  tick, the console and the spawner are the base's.
+- `[archive] files`, added after the base's entries. A path the base's
+  archive has is refused by name; a link may name one of the base's files.
+- `[first]`, which it must state: a base runs nothing, so an image that
+  extends one and has no `[first]` is refused, at its `extends`.
+- `[limits]`: each count it states, and each of its `quota`, replaces the
+  base's, and a count it does not state is the base's.
+- `[[pool]]` with `name` and `len`: the length of a pool the base has, which
+  replaces the base's; a pool the base lacks, and one stated twice, is
+  refused.
+
+A refusal after the merge names the file of the line it tells: the base's for
+what the base states and the image's for what the image states, a pool's
+`len` replaced among it. A product may keep a base of its own in `images/`;
+`build` and `test` of the product's tools, named no image, pass over a base,
+and one that is named is refused.
+
+Any other table or key is refused by its name: an image that needs another
+process, a mount or a quota states its rows itself, as the base does. When a
+limit or a pool length the image states makes a total too small or a region
+too long, the builder's refusal names those keys, in the image's file.
 
 ## mountconfig
 

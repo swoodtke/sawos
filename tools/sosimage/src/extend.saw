@@ -1,0 +1,379 @@
+//! An image that extends a base: `[image] extends = "sawos:images/NAME.toml"`.
+//!
+//! A base is an ordinary description whose `[image]` says `base = true`: the
+//! servers, mounts, pools and limits that every program of one kind needs. It
+//! is read, held to its board and checked with the tree's descriptions, and is
+//! not built by itself. An image extends one base, and a base extends none.
+//! The path is a package's form (`sawos:PATH` in the sawos tree, or a path
+//! from the product's root).
+//!
+//! The image that extends it states what is its own and nothing else:
+//!
+//!     format = 1
+//!     [image]
+//!     name = "box"                        # the image's name
+//!     extends = "sawos:images/std-arm64.toml"
+//!     [first]                             # the program `procd` starts
+//!     args = ["/bin/box", "cat", "/etc/motd"]
+//!     [archive]
+//!     files = [ ... ]                     # added to the base's
+//!     [limits]                            # a count replaces the base's
+//!     [[pool]]                            # a pool's `len` replaces the base's
+//!
+//! The result is the base's description with the image's name, its first
+//! program, its archive entries after the base's and its limits and pool
+//! lengths in place of the base's (`ImageFile.parse_extending`). A path the base's
+//! archive has is refused by name, as is any other table or key: an image that
+//! needs a process, a mount or a quota states its rows itself, as the base
+//! does. The keys the image states in place of the base's are kept in the
+//! result's `overrides`, so that a refusal further on, a total too small or a
+//! pool too short, names them in the image's file (`blame`).
+
+import toml.{TomlKind, TomlPosition, TomlTable}
+import sosimage.archive.{ArchiveEntry, check_entries, read_archive_entries}
+import sosimage.board.{Board, LimitsSpec, NamedCount, expect_table, require_table}
+import sosimage.failure.{BuildError}
+import sosimage.first.{read_first}
+import sosimage.imagefile.{Entry, ImageFile, PoolEntry, image_board, read_pool}
+import sosimage.rules.{BASE_LINES, at_text, check_format, check_name, check_path, holds, joined,
+                       own_file, parse_description, raised, refused, text, toml_refused,
+                       where_is}
+import sosimage.tool.{read_text}
+
+/// The top-level tables an image that extends a base states.
+func extending_tables() -> Vector<String> {
+    ["format", "image", "archive", "first", "limits", "pool"]
+}
+
+/// The keys of `[image]` in an image that extends a base.
+func extending_image_keys() -> Vector<String> {
+    ["name", "extends"]
+}
+
+/// The keys of a `[[pool]]` in an image that extends a base.
+func extending_pool_keys() -> Vector<String> {
+    ["name", "len"]
+}
+
+/// The sentence a refusal of something an extending image may not state ends
+/// with.
+func states_its_own() -> String {
+    "an image that extends a base states its name, first program, archive entries, limits and pool lengths: an image that needs more states its rows itself, as the base does"
+}
+
+/// A description read with its base's text, when it extends one.
+public struct ImageText {
+    file: String
+    text: String
+    /// The base's file and text; empty when the description extends none.
+    base_file: String
+    base_text: String
+}
+
+@synthesize
+extension ImageText: ExplicitCopy {}
+
+/// The base the description `text` names in `[image] extends`, as it is
+/// written there; empty when it names none.
+public func image_extends(source: String, file: String) -> Result<String, BuildError> {
+    let doc = try parse_description(source, file)
+    borrow let root = doc.root() {
+        if let i = root.table("image") {
+            if i.contains("extends") {
+                let path = try text(&i, "extends", file)
+                try check_path(path, file, where_is(&i, "extends"), "`extends` in [image]")
+                return path
+            }
+        }
+        return ""
+    }
+}
+
+/// The file the base `path` names: `sawos:PATH` in the sawos tree, or a path
+/// from the product's root.
+func base_file_of(path: String, sawos: String, product: String) -> String {
+    if path.starts_with("sawos:") {
+        return "{sawos}/{path.substring(6, path.len())}"
+    }
+    return "{product}/{path}"
+}
+
+/// Reads the description at `file`, and its base's when it extends one.
+public func load_image(file: String, sawos: String,
+                       product: String) -> Result<ImageText, BuildError> {
+    let own = try read_text(file)
+    let path = try image_extends(own, file)
+    if path.is_empty() {
+        return ImageText(file: file, text: own, base_file: "", base_text: "")
+    }
+    let base = base_file_of(path, sawos, product)
+    let base_text = try read_text(base) catch {
+        return BuildError(message: "{file}: `extends` names {path}, which cannot be read: {error}")
+    }
+    let further = try image_extends(base_text, base)
+    if not further.is_empty() {
+        return BuildError(message: "{file}: `extends` names {path}, which extends {further} itself: a base extends none")
+    }
+    return ImageText(file: file, text: own, base_file: base, base_text: base_text)
+}
+
+extension ImageText {
+    /// The name of the board the image is for: its own, or its base's.
+    public func board(&self) -> Result<String, BuildError> {
+        if self.base_file.is_empty() {
+            return try image_board(self.text, self.file)
+        }
+        return try image_board(self.base_text, self.base_file)
+    }
+
+    /// The image, merged over its base when it extends one.
+    public func parse(&self, board: &Board, grain: UInt64) -> Result<ImageFile, BuildError> {
+        if self.base_file.is_empty() {
+            return try ImageFile.parse(self.text, self.file, &board, grain)
+        }
+        return try parse_extending(self.text, self.file, self.base_text, self.base_file, &board,
+                                   grain)
+    }
+}
+
+/// Reads the description `text`, which extends the base `base_text` of the
+/// file `base_file`, against `board` at its protection grain `grain`.
+public func parse_extending(text: String, file: String, base_text: String, base_file: String,
+                            board: &Board, grain: UInt64) -> Result<ImageFile, BuildError> {
+    var lines = 1
+    var at = 0
+    while at < text.len() {
+        if text.byte_at(at) == 10 {
+            lines = lines + 1
+        }
+        at = at + 1
+    }
+    if lines > BASE_LINES {
+        return BuildError(message: "{file}: the description has {lines} lines, more than the {BASE_LINES} an image that extends a base may have")
+    }
+    let doc = try parse_description(text, file)
+    borrow let root = doc.root() {
+        return try extend_root(&root, file, base_text, base_file, &board, grain)
+    }
+}
+
+/// Refuses each key of `t` that `allowed` does not hold, naming it and the
+/// table `what`.
+func only_own(t: &TomlTable, allowed: &Vector<String>, file: String,
+              what: String) -> Result<Void, BuildError> {
+    let keys = try! t.keys()
+    var i = 0
+    while i < keys.len() {
+        let key = keys.get(i) ?? ""
+        i = i + 1
+        if not holds(&allowed, key) {
+            return refused(file, where_is(&t, key),
+                           "`{key}` in {what} is not stated by an image that extends a base; {states_its_own()}")
+        }
+    }
+    return
+}
+
+/// `base` with each count of `over` in its place, and the counts it lacks
+/// after.
+func overlay(base: &Vector<NamedCount>, over: &Vector<NamedCount>) -> Vector<NamedCount> {
+    var out = Vector<NamedCount>()
+    var i = 0
+    while i < base.len() {
+        var one = base.get(i)!
+        var j = 0
+        while j < over.len() {
+            let other = over.get(j)!
+            if other.name.equals(one.name) {
+                one = other
+            }
+            j = j + 1
+        }
+        try! out.push(one)
+        i = i + 1
+    }
+    i = 0
+    while i < over.len() {
+        let one = over.get(i)!
+        var found = false
+        var j = 0
+        while j < base.len() {
+            if (base.get(j)!).name.equals(one.name) {
+                found = true
+            }
+            j = j + 1
+        }
+        if not found {
+            try! out.push(one)
+        }
+        i = i + 1
+    }
+    return move out
+}
+
+func extend_root(root: &TomlTable, file: String, base_text: String, base_file: String,
+                 board: &Board, grain: UInt64) -> Result<ImageFile, BuildError> {
+    let tables = extending_tables()
+    try only_own(&root, &tables, file, "an image description")
+    try check_format(&root, file)
+    try require_table(&root, "image", file)
+    var name = ""
+    var extends = ""
+    var extends_at = root.defined_at()
+    if let i = root.table("image") {
+        let keys = extending_image_keys()
+        try only_own(&i, &keys, file, "[image]")
+        name = try text(&i, "name", file)
+        try check_name(name, file, where_is(&i, "name"), "an image's name")
+        extends = try text(&i, "extends", file)
+        extends_at = where_is(&i, "extends")
+    }
+
+    // The base: one level, and a base.
+    let further = try image_extends(base_text, base_file)
+    if not further.is_empty() {
+        return refused(file, extends_at,
+                       "`extends` names {extends}, which extends {further} itself: a base extends none")
+    }
+    // The base's positions are raised past the image's own, so that each is
+    // told in its file (`joined`).
+    let both = joined(file, base_file)
+    let base = try ImageFile.parse(raised(base_text), both, &board, grain)
+    if not base.base {
+        return refused(file, extends_at,
+                       "`extends` names {extends}, which is no base: a base states `base = true` in its [image]")
+    }
+    var image = base.copy()
+    image.file = both
+    image.name = name
+    image.base = false
+    image.extends = extends
+    var overrides = Vector<Entry>()
+
+    // [limits]: a count replaces the base's.
+    try expect_table(&root, "limits", file)
+    if let l = root.table("limits") {
+        let own = try LimitsSpec.read(&l, file, "[limits]")
+        image.limits = LimitsSpec(totals: overlay(&image.limits.totals, &own.totals),
+                                  quota: overlay(&image.limits.quota, &own.quota))
+        image.has_limits = true
+        var i = 0
+        while i < own.totals.len() {
+            let key = (own.totals.get(i)!).name
+            i = i + 1
+            try! overrides.push(Entry(process: "", key: "`{key}` in [limits]", value: "",
+                                      at: where_is(&l, key)))
+        }
+        if let q = l.table("quota") {
+            i = 0
+            while i < own.quota.len() {
+                let key = (own.quota.get(i)!).name
+                i = i + 1
+                try! overrides.push(Entry(process: "", key: "`{key}` in [limits] quota",
+                                          value: "", at: where_is(&q, key)))
+            }
+        }
+    }
+
+    // [[pool]]: a base's pool's length is replaced.
+    let _ = try root.expect("pool", TomlKind.Array) catch {
+        return toml_refused(file, error)
+    }
+    var stated = Vector<PoolEntry>()
+    if let a = root.array("pool") {
+        var i = 0
+        while i < a.len() {
+            if let p = a.table(i) {
+                i = i + 1
+                let keys = extending_pool_keys()
+                try only_own(&p, &keys, file, "[[pool]]")
+                let pool = try read_pool(&p, &board, file)
+                var k = 0
+                while k < stated.len() {
+                    let other = stated.get(k)!
+                    if other.name.equals(pool.name) {
+                        return refused(file, pool.at, "the pool `{pool.name}` is named twice, here and at {at_text(file, other.at)}")
+                    }
+                    k = k + 1
+                }
+                try! stated.push(pool)
+                var found = false
+                var j = 0
+                while j < image.pools.len() {
+                    if (image.pools.get(j)!).name.equals(pool.name) {
+                        found = true
+                        var one = image.pools.get(j)!
+                        one.len = pool.len
+                        one.at = where_is(&p, "len")
+                        image.pools[j] = one
+                    }
+                    j = j + 1
+                }
+                if not found {
+                    return refused(file, pool.at,
+                                   "the pool `{pool.name}` is none of {extends}'s: an image that extends a base states the length of a pool the base has")
+                }
+                try! overrides.push(Entry(process: "", key: "the length of the pool `{pool.name}`",
+                                          value: "", at: where_is(&p, "len")))
+            } else {
+                return refused(file, a.position(i) ?? a.defined_at(),
+                               "`pool` is an array of tables: write each as [[pool]]")
+            }
+        }
+    }
+
+    // [archive]: entries after the base's, none at a path the base has.
+    try expect_table(&root, "archive", file)
+    if let t = root.table("archive") {
+        let own = try read_archive_entries(&t, file)
+        var all = image.archive.copy()
+        var i = 0
+        while i < own.len() {
+            let entry = own.get(i)!
+            i = i + 1
+            var j = 0
+            while j < image.archive.len() {
+                if (image.archive.get(j)!).path.equals(entry.path) {
+                    return refused(file, entry.at,
+                                   "the archive path `{entry.path}` is {extends}'s: an image adds entries to its base's archive and does not replace them")
+                }
+                j = j + 1
+            }
+            try! all.push(entry)
+        }
+        try check_entries(&all, both)
+        image.archive = move all
+        image.has_archive = true
+    }
+
+    // [first]
+    try expect_table(&root, "first", file)
+    if let f = root.table("first") {
+        image.first = try read_first(&f, file)
+        image.has_first = true
+    }
+    image.overrides = move overrides
+    if not image.has_first {
+        return refused(file, extends_at,
+                       "the image has no [first]: {extends} is a base, which runs nothing, and the image states the program `procd` starts first")
+    }
+    try image.check_first()
+    return move image
+}
+
+/// `message`, a refusal of an image that extends a base, with a sentence that
+/// names what the image states in place of its base's, in its own file: one of
+/// them may be what is too small.
+public func blame(message: String, image: &ImageFile) -> String {
+    if image.overrides.len() == 0 {
+        return message
+    }
+    var words = Vector<String>()
+    var i = 0
+    while i < image.overrides.len() {
+        let one = image.overrides.get(i)!
+        i = i + 1
+        try! words.push("{one.key} ({own_file(image.file)}: {one.at})")
+    }
+    return "{message}; the image states in place of {image.extends}'s: {words.join(", ")}"
+}

@@ -8594,6 +8594,7 @@ def _check_bounds_given(runner=None):
     want = [("_check_hosted_mutant", True, False),
             ("_check_layouts", False, False),
             ("_check_documents", False, True),
+            ("box_hosted", False, False),
             ("test", False, True)]
     if calls != sorted(want):
         raise ToolError("`_blade_test` is called as it must not be: "
@@ -16438,7 +16439,8 @@ def _product_rows(scratch, builder_before):
             if f'sha = "{head}"' not in f.read():
                 return f"its sawos.pin does not pin {head}"
         for rel in ("tools/sawos.py", "images/hello-riscv32.toml",
-                    "hello/Saw.toml"):
+                    "hello/Saw.toml", "box/Saw.toml", "images/box-arm64.toml",
+                    "data/motd.txt"):
             if not os.path.isfile(os.path.join(product, rel)):
                 return f"it has no {rel}"
         for _root, dirs, files in os.walk(product):
@@ -16697,7 +16699,8 @@ def _product_rows(scratch, builder_before):
         # tools, which this run does not need.
         os.remove(os.path.join(product, "images", "hello-esp32s3.toml"))
         shutil.copytree(PRODUCT_FIXTURE, product, dirs_exist_ok=True)
-        r = _sawos_py(product, ["build"], tree)
+        # The arm64 images are built by the `test` that boots them.
+        r = _sawos_py(product, ["build", "hello-riscv32", "fails"], tree)
         if r.returncode != 0:
             return f"build failed ({r.returncode}): {r.stdout}{r.stderr}"
         for rel in ("hello-riscv32/hello-riscv32.elf", "fails/fails.elf",
@@ -16724,6 +16727,207 @@ def _product_rows(scratch, builder_before):
                              "expect_clean_exit": False, "expect_status": 1},
                             ARCHES[0], r.returncode, r.stdout, False)
         return None if ok else f"{reason}; stderr {r.stderr!r}"
+
+    arm64 = next(a for a in ARCHES if a["name"] == "arm64")
+    box = os.path.join(product, "box")
+    box_images = ("box-arm64", "box-fails-arm64")
+    boxed = {}
+
+    def box_tested():
+        # One run of `test` for the three images: each row below judges its
+        # part of the transcript.
+        if "run" not in boxed:
+            # The failing image is the template's with its file left out of
+            # the archive: `box cat` cannot open it and `box run` ends with
+            # that status. Its `[first]` is the template's, so `procd`, whose
+            # build input it is, is built once for both.
+            with open(os.path.join(product, "images",
+                                   "box-arm64.toml")) as f:
+                text = f.read()
+            motd = '  { path = "/etc/motd", file = "data/motd.txt" },\n'
+            if motd not in text:
+                raise ToolError("the template's image has no /etc/motd")
+            with open(os.path.join(product, "images",
+                                   "box-fails-arm64.toml"), "w") as f:
+                f.write(text.replace(motd, "").replace(
+                    'name = "box-arm64"', 'name = "box-fails-arm64"'))
+            boxed["run"] = _sawos_py(product, ["test", *box_images], tree)
+        return boxed["run"]
+
+    def box_part(name):
+        """What `test` printed up to the verdict of one image, after the
+        verdict of the one before it: `(text, all)`, text None without one."""
+        out = box_tested().stdout
+        at = 0
+        for image in box_images:
+            end = out.find(f"test {image}: ", at)
+            if end < 0:
+                continue
+            end = out.find("\n", end) + 1
+            if image == name:
+                return out[at:end], out
+            at = end
+        return None, out
+
+    def box_hosted():
+        # The package builds and tests on the host with nothing of ours: its
+        # own `blade test`, in its own directory.
+        env = _environ()
+        env["SAWC"] = tc().sawc_env_value()
+        blade = _build_blade(os.path.join(product, "build", "host"))
+        r = _blade_test(blade, box, env)
+        if r.returncode != 0 or "1 passed" not in r.stdout:
+            return (f"blade test in box/ exited {r.returncode}: "
+                    f"{r.stdout}{r.stderr}")
+        return None
+
+    def box_ordinary():
+        found = tool.sawos_lines(box)
+        return None if not found else "box/ says: " + "; ".join(found)
+
+    def box_names(file, text, why):
+        """The package with `text` added to `file` is found to say `why`."""
+        def check():
+            copy = os.path.join(scratch, "box-names")
+            shutil.rmtree(copy, ignore_errors=True)
+            shutil.copytree(box, copy,
+                            ignore=shutil.ignore_patterns(".build", "Saw.lock"))
+            with open(os.path.join(copy, file), "a") as f:
+                f.write(text)
+            found = tool.sawos_lines(copy)
+            if not any(why in line for line in found):
+                return f"{file} with {text!r} added is found {found!r}, not {why!r}"
+            return None
+        return check
+
+    def box_passes():
+        part, out = box_part("box-arm64")
+        if part is None:
+            return f"no verdict for box-arm64: {out}"
+        if not os.path.isfile(os.path.join(product, "build", "box-arm64",
+                                           "box-arm64.elf")):
+            return "`test` built no build/box-arm64/box-arm64.elf"
+        ok, reason = _check({"expect_out": [
+            "{banner}",
+            "SOS procd: first program /bin/box: pid 1",
+            "a banner from the environment",
+            "a file the product put in the image",
+            "typed on standard input",
+            "root: procd ended status=65536",
+            "test box-arm64: passed"],
+            "expect_clean_exit": True}, arm64, 0, part, False)
+        return None if ok else f"{reason}; stderr {box_tested().stderr!r}"
+
+    def box_ends_with(name, status, line):
+        def check():
+            part, out = box_part(name)
+            if part is None:
+                return f"no verdict for {name}: {out}"
+            want = (f"test {name}: failed (the kernel's exit status is "
+                    f"{status})")
+            if want not in part:
+                return f"{name}: {line}: expected {want!r} in {part!r}"
+            if box_tested().returncode != 1:
+                return (f"test exited {box_tested().returncode}, not 1, "
+                        "with an image failing")
+            return None
+        return check
+
+    def refusal_notes():
+        for message, want in (
+                ("note\nnote two\nerror: reason", "note\nnote two\nerror: reason"),
+                ("error: reason", "error: reason"),
+                ("reason", "error: reason"),
+                ("note\nerror: a\nerror: b", "note\nerror: a\nerror: b")):
+            got = tool.refusal_text(message)
+            if got != want:
+                return f"refusal_text({message!r}) is {got!r}, not {want!r}"
+        return None
+
+    def bases_passed_over():
+        # A product's own base is no image: `build` and `test` with no names
+        # pass over it, and a name that is a base's is still taken, for the
+        # builder to refuse.
+        path = os.path.join(scratch, "own-base")
+        folder = os.path.join(path, "images")
+        os.makedirs(folder)
+        for name, extra in (("base", "base = true\n"), ("image", "")):
+            with open(os.path.join(folder, f"{name}.toml"), "w") as f:
+                f.write(f'format = 1\n[image]\nname = "{name}"\n'
+                        f'board = "arm64-virt"\n{extra}')
+        every = [n for n, _p in tool.image_files(path, [])]
+        named = [n for n, _p in tool.image_files(path, ["base"])]
+        if every != ["image"] or named != ["base"]:
+            return f"with no names {every!r}, named {named!r}"
+        os.remove(os.path.join(folder, "image.toml"))
+        try:
+            tool.image_files(path, [])
+        except tool.Refusal as e:
+            return None if "is a base" in str(e) else str(e)
+        return "a product of bases alone is taken"
+
+    def chain_refused():
+        # An image whose base extends another gets the builder's refusal,
+        # and not the tool's for a board it cannot tell.
+        path = bare("chain")
+        folder = os.path.join(path, "images")
+        os.makedirs(folder)
+        for name, lines in (
+                ("a", 'name = "a"\nextends = "images/b.toml"\n'),
+                ("b", 'name = "b"\nbase = true\nextends = "images/c.toml"\n'),
+                ("c", 'name = "c"\nbase = true\nboard = "arm64-virt"\n')):
+            with open(os.path.join(folder, f"{name}.toml"), "w") as f:
+                f.write(f"format = 1\n[image]\n{lines}")
+        return _refused(_sawos_py(path, ["build", "a"], tree), 1,
+                        "which extends images/c.toml itself: a base extends "
+                        "none")
+
+    def lang_pin(name, text):
+        path = bare(name)
+        with open(os.path.join(path, "sawlang.pin"), "w") as f:
+            f.write(text)
+        return path
+
+    def lang_pin_differs():
+        path = lang_pin("lang-other", 'version = "0.1.0"\nsha = "' + "a" * 40
+                        + '"\n')
+        r = _sawos_py(path, ["build"], tree)
+        return _refused(r, 1, "sawlang.pin pins sawlang 0.1.0 ("
+                        + "a" * 40 + ")") or (
+            None if "cp .sawos/sawlang.pin sawlang.pin" in r.stderr
+            and "builds with sawlang " in r.stderr
+            else f"the line does not name the mend and our release: "
+                 f"{r.stderr!r}")
+
+    def lang_pin_same():
+        with open(os.path.join(REPO_ROOT, "sawlang.pin")) as f:
+            ours = f.read()
+        path = lang_pin("lang-same", ours)
+        return _refused(_sawos_py(path, ["build"], tree), 1,
+                        "there is no image description in")
+
+    def run_forwards_status():
+        # `run`'s way of boot: an emulator that writes the kernel's last line
+        # and exits 0 ends `attached` with the line's number, and a board
+        # that has no such line keeps the emulator's own status.
+        import io
+        said = ("import sys\nsys.stdout.write('console\\n"
+                "SOS exit status 6\\n')\n")
+        arm = next(a for a in ARCHES if a["name"] == "arm64")
+        rv = next(a for a in ARCHES if a["name"] == "riscv32")
+        out = os.path.join(scratch, "forwarded")
+        with open(out, "wb") as sink:
+            kernel = tool.forward(sys.modules[__name__], arm,
+                                  [sys.executable, "-c", said], sink.fileno())
+            own = tool.forward(sys.modules[__name__], rv,
+                               [sys.executable, "-c", said + "sys.exit(3)\n"],
+                               sink.fileno())
+        with open(out) as f:
+            printed = f.read()
+        if kernel != 6 or own != 3 or printed.count("SOS exit status 6") != 2:
+            return (f"attached ended with {kernel} and {own}, not 6 and 3; "
+                    f"it passed on {printed!r}")
+        return None
 
     def runs():
         r = _sawos_py(product, ["run", "fails"], tree)
@@ -16813,6 +17017,44 @@ def _product_rows(scratch, builder_before):
         ("product_test_passes", tests_pass),
         ("product_test_fails", tests_fail),
         ("product_run_status", runs),
+        ("product_box_hosted", box_hosted),
+        ("product_box_is_ordinary", box_ordinary),
+        ("product_box_sawos_import", box_names(
+            "src/main.saw", "import sos.{SosStatus}\n",
+            "imports a module of the system's runtime")),
+        ("product_box_sawos_runtime", box_names(
+            "src/commands.saw", "import sosmain\n",
+            "imports a module of the system's runtime")),
+        ("product_box_sawos_foreign", box_names(
+            "src/commands.saw", "extern func puts(s: UInt) -> Int\n",
+            "declares a foreign name")),
+        ("product_box_sawos_word", box_names(
+            "src/main.saw", "// runs on SawOS\n", "names sawos")),
+        ("product_box_sawos_table", box_names(
+            "Saw.toml", '[sos]\nemit = "sosimg"\n', "has an [sos] table")),
+        ("product_box_sawos_key", box_names(
+            "Saw.toml", 'runtime = true\n', "has a `runtime` key")),
+        ("product_box_sawos_public", box_names(
+            "src/main.saw", "public import sosmain\n",
+            "imports a module of the system's runtime")),
+        ("product_box_sawos_same_line", box_names(
+            "src/main.saw", "import std.data.{Data}; import sosmain\n",
+            "imports a module of the system's runtime")),
+        ("product_box_sawos_climbing_path", box_names(
+            "Saw.toml", '[dependencies]\nx = { path = "a/../../x" }\n',
+            "depends on x by a path outside the package")),
+        ("product_box_sawos_path", box_names(
+            "Saw.toml", '[dependencies]\nleaf = { path = "../leaf" }\n',
+            "depends on leaf by a path outside the package")),
+        ("product_box_test_passes", box_passes),
+        ("product_box_test_status", box_ends_with(
+            "box-fails-arm64", 1, "a program that ends with code 1")),
+        ("product_run_forwards_status", run_forwards_status),
+        ("product_refusal_notes", refusal_notes),
+        ("product_own_base_passed_over", bases_passed_over),
+        ("product_base_chain_refused", chain_refused),
+        ("product_sawlang_pin_differs", lang_pin_differs),
+        ("product_sawlang_pin_same", lang_pin_same),
         ("product_verdict", verdicts),
         ("product_builder_unchanged", builder_unchanged),
     ]

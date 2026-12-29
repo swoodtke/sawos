@@ -89,14 +89,15 @@ import sosimage.layout.{Ask, Placement, SlotAsk, Stagger, check_slot_pages, chec
                         ram_span, region_align, root_trial, stagger_offset}
 import sosimage.archive.{ArchiveKind, archive_nodes, archive_packages, newc, std_of}
 import sosimage.package.{Extras, ModulePath, Optimize, StdBuild, build_process, std_arena, check_header_bands, stock_root_extras, write_input,
-                         write_mount_input, write_wifi_input}
+                         write_first_input, write_mount_input, write_wifi_input}
 import sosimage.plan.{ImagePlan, PlanSlabs, check_plan, plan_image, quota_of}
 import sosimage.declaration.{Declaration}
 import sosimage.envinput.{ssid_variable, wifi_from_environment}
 import sosimage.failure.{BuildError}
 import sosimage.hex.{hex}
 import sosimage.image.{BLOB_ALIGN, FlashOutput, ImageSpec, RowSpec}
-import sosimage.imagefile.{Bindings, ImageFile, InputSource, ProcessEntry, bind, image_board}
+import sosimage.extend.{blame, load_image}
+import sosimage.imagefile.{Bindings, ImageFile, InputSource, ProcessEntry, bind}
 import sosimage.kernel.{
     ATTACHMENTS, EVENTS, HANDLE_BLOCKS, INTERRUPTS, IOMEMORIES, KernelFacts, MAPPINGS,
     MEMORIES, PIPES, PROCESSES, PROCESS_RECORDS, QUOTA_KINDS, THREADS, TIMERS, WAITERS,
@@ -105,7 +106,7 @@ import sosimage.limits.{ImageLimits, PlanNeeds, plan_limits}
 import sosimage.profile.{Profile}
 import sosimage.regions.{BOOT_FLAG_NO_TICK, RegionKind}
 import sosimage.tool.{read_file, read_text, write_file, write_lines}
-import sosimage.rules.{refused}
+import sosimage.rules.{own_file, refused}
 
 /// The built-in heap a process is linked with when neither its declaration
 /// nor its image sizes it: the user scripts' own default, which the builder
@@ -350,15 +351,17 @@ func kernel_entry(sawos: String) -> Result<String, BuildError> {
 /// `board_link_args` after the image's own (`sosimage.board_image`).
 public func build_image(profile: &Profile, sawos: String, product: String, path: String,
                         out: String, for_board: Bool) -> Result<Linked, BuildError> {
-    let text = try read_text(path)
-    let board_name = try image_board(text, path)
-    let board = try find_board(sawos, board_name)
+    let loaded = try load_image(path, sawos, product)
+    let board = try find_board(sawos, try loaded.board())
     try ensure_directory(out)
     let facts = try hal_facts(&profile, &board, "{out}/hal")
     try check_board(&board, &profile, &facts, sawos)
     try check_procd_stack(&board, &facts, sawos)
     try check_board_cache(&board, &profile, "{out}/hal")
-    let image = try ImageFile.parse(text, path, &board, facts.grain)
+    let image = try loaded.parse(&board, facts.grain)
+    if image.base {
+        return refused(path, image.root_at, "the image is a base (`base = true` in [image]), which other images extend and which is not built by itself")
+    }
     // Everything below is built at the image's build keys.
     let profile = try keyed_profile(&profile, &board, &image)
     if image.keys.len() > 0 {
@@ -419,11 +422,15 @@ public func build_image(profile: &Profile, sawos: String, product: String, path:
         try build_kernel(&profile, entry, kernel)
         let kernel_facts = try KernelFacts.read(kernel)
         if stated.len() > 0 {
-            limits = try image_limits(&stated, &kernel_facts, image.name)
+            limits = try image_limits(&stated, &kernel_facts, image.name) catch {
+                return BuildError(message: blame(error.message, &image))
+            }
         }
         let defaults = quota_defaults(&limits, &kernel_facts)
         let slabs = plan_slabs(&limits, &kernel_facts)
-        needs = try check_plan(&plan, &kernel_facts, &defaults, &slabs, path)
+        needs = try check_plan(&plan, &kernel_facts, &defaults, &slabs, path) catch {
+            return BuildError(message: blame(error.message, &image))
+        }
         wants_blocks = needs.wants_blocks(&kernel_facts)
 
         var i = 0
@@ -542,7 +549,9 @@ public func build_image(profile: &Profile, sawos: String, product: String, path:
                            early: pool.unused, at: pool.at))
     }
     try! asks.append(&heap_asks)
-    let regions = try place(&board, root_region, align, stack, &asks, path)
+    let regions = try place(&board, root_region, align, stack, &asks, path) catch {
+        return BuildError(message: blame(error.message, &image))
+    }
     try check_windows(&board, &facts, &image, &regions, &heap_bytes, path)
     var slots = Vector<Span>()
     if let flash = board.flash {
@@ -628,7 +637,10 @@ public func build_image(profile: &Profile, sawos: String, product: String, path:
             a = a + 1
         }
     }
-    link(&profile, &spec)
+    let linked = try link(&profile, &spec) catch {
+        return BuildError(message: blame(error.message, &image))
+    }
+    return move linked
 }
 
 /// Builds the image's archive into `OUT/archive.cpio` and answers its path:
@@ -724,7 +736,7 @@ public func keyed_profile(profile: &Profile, board: &Board,
             continue
         }
         guard let key = board.key(choice.key) else {
-            return BuildError(message: "{image.file}: internal: the build key {choice.key} is not the board {board.name}'s")
+            return BuildError(message: "{own_file(image.file)}: internal: the build key {choice.key} is not the board {board.name}'s")
         }
         var mapped = false
         var p = 0
@@ -736,7 +748,7 @@ public func keyed_profile(profile: &Profile, board: &Board,
             p = p + 1
         }
         if not mapped {
-            return BuildError(message: "{image.file}: internal: the profile maps no module {key.module}")
+            return BuildError(message: "{own_file(image.file)}: internal: the profile maps no module {key.module}")
         }
     }
     return move out
@@ -881,6 +893,10 @@ public func process_extras(d: &Declaration, bound: &Bindings, board: &Board, pro
         if not value.process.equals(process) {
             continue
         }
+        if value.source == InputSource.First {
+            try! modules.push(try write_first_input(out, process, value.input, &bound.first))
+            continue
+        }
         if value.source == InputSource.Mounts {
             try! modules.push(try write_mount_input(out, process, value.input,
                                                     &bound.mount_points))
@@ -907,11 +923,16 @@ public func process_extras(d: &Declaration, bound: &Bindings, board: &Board, pro
 public func input_path(source: InputSource, path: String, dir: String, hal: String,
                        sawos: String, product: String) -> String {
     match source {
-        case Image -> "{product}/{path}",
+        case Image -> if path.starts_with("sawos:") {
+            "{sawos}/{path.substring(6, path.len())}"
+        } else {
+            "{product}/{path}"
+        },
         case Board -> "{sawos}/{hal}/{path}",
         case Driver -> "{dir}/{path}",
         case Environment -> "{dir}/{path}",
-        case Mounts -> ""
+        case Mounts -> "",
+        case First -> ""
     }
 }
 

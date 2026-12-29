@@ -19,8 +19,10 @@ this tree.
                           PRODUCT/build/IMAGE/
         run IMAGE         builds the image and boots it under its board's
                           emulator with the terminal attached and no
-                          deadline; exits with the emulator's status, which
-                          is the kernel's
+                          deadline; exits with the kernel's status, which is
+                          the emulator's, or on a board whose kernel stops the
+                          machine with PSCI the number its last console line
+                          says
         test [IMAGE...]   builds each image, boots it with the harness's
                           deadline, prints its console, then
                           `test IMAGE: passed` when the kernel exited with 0
@@ -41,7 +43,9 @@ in place in `tools/sosimage/`; `.sawlang` is written at this tree's top. A
 board's profile and its native objects are written into
 PRODUCT/build/<profile>/.
 
-An image's board is read from its `[image] board`, and is built for when it
+An image's board is read from its `[image] board`, or from its base's when
+it extends one (`[image] extends`, a description of the tree's `images/` or
+of the product's own, `docs/formats.md`), and is built for when it
 is one of the gate's profiles (`sos_runner.ARCHES`), the ESP32-S3
 (`sos_runner.ESP32S3_ARCH`) or the ESP32 (`sos_runner.ESP32_ARCH`), each of
 the last two with Espressif's tools; any other is refused, naming the board.
@@ -54,11 +58,18 @@ instead, refusing a key or a value the board's `board.toml` does not list;
 its `hot` key has no module, and the profile carries its value to the link,
 where the board's `[hot]` default stands for an image that states none.
 
-A refusal prints `error: ` and its reason on standard error and exits 1; a
-command line this file does not take exits 2.
+A refusal prints `error: ` and its reason on standard error and exits 1; what
+the image builder said before it, the lines that say where each input came
+from, stands ahead of that line without the word (`refusal_text`). A command
+line this file does not take exits 2.
+
+`sawos_lines(PACKAGE)` is the check of an ordinary package, one a Mac builds
+with nothing of this system in it (`templates/product/box`): the lines of it
+that say anything of sawos.
 """
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -129,6 +140,111 @@ def new(dest):
     print(f"made the product {dest}, pinned to sawos {sha}")
 
 
+# What an ordinary package, one a Mac builds with `blade build`, may not have
+# in it: a module of this system's runtime (every one's name begins with
+# `sos`), a foreign function, and a manifest table or key that makes a package
+# a process of an image.
+SOS_IMPORT = re.compile(r"(?:^|;)\s*(?:public\s+)?import\s+sos\w*\b")
+FOREIGN = re.compile(r"\bextern\b|@export\b")
+PROCESS_KEYS = ("native", "runtime")
+
+
+def sawos_lines(package):
+    """The lines of the package in the directory `package` that say anything
+    of this system, as `FILE:LINE: WHY`, none for an ordinary package: any line
+    that holds the word `sawos` (a path into the tree is one), an `import` of a
+    module whose name begins with `sos`, an `extern` or `@export`, and in
+    `Saw.toml` an `[sos]` table, a `native` or `runtime` key or a dependency
+    by a path that leaves the package. What is left is a package that
+    `blade build` and `blade test` make on a Mac with nothing of ours."""
+    found = []
+    for folder, dirs, files in os.walk(package):
+        dirs[:] = [d for d in dirs if d not in (".build", "build", ".blade")]
+        for name in sorted(files):
+            if not name.endswith((".saw", ".toml")):
+                continue
+            path = os.path.join(folder, name)
+            shown = os.path.relpath(path, package)
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            for n, line in enumerate(text.splitlines(), 1):
+                if "sawos" in line.lower():
+                    found.append(f"{shown}:{n}: names sawos")
+                if name.endswith(".saw"):
+                    if SOS_IMPORT.search(line):
+                        found.append(f"{shown}:{n}: imports a module of the "
+                                     "system's runtime")
+                    if FOREIGN.search(line):
+                        found.append(f"{shown}:{n}: declares a foreign name")
+            if name == "Saw.toml":
+                try:
+                    manifest = tomllib.loads(text)
+                except tomllib.TOMLDecodeError as e:
+                    found.append(f"{shown}: unreadable ({e})")
+                    continue
+                if "sos" in manifest:
+                    found.append(f"{shown}: has an [sos] table")
+                for key in PROCESS_KEYS:
+                    if key in manifest.get("package", {}) or key in manifest:
+                        found.append(f"{shown}: has a `{key}` key")
+                for kind in ("dependencies", "dev-dependencies"):
+                    for dep, how in manifest.get(kind, {}).items():
+                        where = how.get("path", "") if isinstance(how, dict) \
+                            else ""
+                        leaves = os.path.normpath(where).split(os.sep)[0] == ".."
+                        if leaves or os.path.isabs(where):
+                            found.append(f"{shown}: depends on {dep} by a "
+                                         f"path outside the package ({where})")
+    return found
+
+
+def refusal_text(message):
+    """A refusal as it is printed: `error: ` and the reason. What the image
+    builder printed before its own refusal (the lines that say where each input
+    came from) is no error, and stands ahead of the one line that is."""
+    if message.startswith("error: "):
+        message = message[len("error: "):]
+    notes, found, reason = message.rpartition("\nerror: ")
+    if not found:
+        return f"error: {message}"
+    return f"{notes}\nerror: {reason}"
+
+
+LANG_PIN = "sawlang.pin"
+
+
+def read_lang_pin(path):
+    """The `version` and `sha` of the sawlang pin at `path`, as strings."""
+    found = {}
+    with open(path) as f:
+        for raw in f:
+            line = raw.split("#", 1)[0].strip()
+            key, eq, value = line.partition("=")
+            if eq and len(value.strip()) >= 2:
+                found[key.strip()] = value.strip()[1:-1]
+    return found.get("version", "?"), found.get("sha", "?")
+
+
+def check_lang_pin(product):
+    """Refuses a product whose own `sawlang.pin` names another release than
+    this tree's. A product that depends on a library of the toolchain by a
+    path (`regex = { path = ".toolchain/libs/regex" }`) has its program built
+    by this tree's compiler and over this tree's std, against the library of
+    the release its own pin names; two releases are two sets of sources that
+    were never compiled together."""
+    own = os.path.join(product, LANG_PIN)
+    if not os.path.isfile(own):
+        return
+    mine, theirs = read_lang_pin(own), read_lang_pin(
+        os.path.join(REPO_ROOT, LANG_PIN))
+    if mine[1] != theirs[1]:
+        raise Refusal(
+            f"{own} pins sawlang {mine[0]} ({mine[1]}), and the sawos tree "
+            f"builds with sawlang {theirs[0]} ({theirs[1]}): "
+            f"`cp .sawos/{LANG_PIN} {LANG_PIN}` and make `.toolchain` again, "
+            f"or pin a sawos commit built with {mine[0]}")
+
+
 def read_toml(path):
     try:
         with open(path, "rb") as f:
@@ -148,7 +264,14 @@ def image_files(product, names):
     if not names:
         if not found:
             raise Refusal(f"there is no image description in {folder}")
-        names = found
+        # A base is no image: it is built by naming it, which the builder
+        # refuses.
+        names = [n for n in found
+                 if not read_toml(os.path.join(folder, f"{n}.toml"))
+                 .get("image", {}).get("base") is True]
+        if not names:
+            raise Refusal(f"every description in {folder} is a base, and "
+                          "none is an image: name an image to build")
     for name in names:
         if name not in found:
             raise Refusal(f"there is no image `{name}` in {folder}; its "
@@ -178,10 +301,30 @@ def board_profiles(runner):
     return profiles
 
 
-def image_profile(path, profiles):
-    """The image at `path`'s name, and the profile its board is built with."""
+def base_board(path, extends, product):
+    """The board of the base `extends` names in the image at `path`: a
+    `sawos:` path is in this tree and any other is from the product's root."""
+    where = (os.path.join(REPO_ROOT, extends[len("sawos:"):])
+             if extends.startswith("sawos:")
+             else os.path.join(product, extends))
+    if not os.path.isfile(where):
+        raise Refusal(f"{path}: `extends` names {extends}, which is not a "
+                      f"file ({where})")
+    return read_toml(where).get("image", {}).get("board")
+
+
+def image_profile(path, profiles, product):
+    """The image at `path`'s name, and the profile its board is built with;
+    an image that extends a base is for the base's board."""
     image = read_toml(path).get("image", {})
     name, board = image.get("name"), image.get("board")
+    if board is None and isinstance(image.get("extends"), str):
+        board = base_board(path, image["extends"], product)
+        if board is None and isinstance(name, str):
+            # A base that has none, because it extends another: any board
+            # will do for the builder to say so, which it does before it
+            # needs one.
+            board = next(b for b in sorted(profiles) if profiles[b])
     if not isinstance(name, str) or not isinstance(board, str):
         raise Refusal(f"{path} names no image and board in `[image]`")
     if board not in profiles:
@@ -204,6 +347,25 @@ def verdict(name, status, timed_out, deadline):
         return False, (f"test {name}: failed (the kernel's exit status is "
                        f"{status})")
     return True, f"test {name}: passed"
+
+
+def forward(runner, arch, command, out_fd):
+    """Run `command`, the emulator, passing its console to `out_fd` as it is
+    written; answer the kernel's status: the emulator's own, or on a board
+    whose kernel says it on the console (`_console_exit`) the number of the
+    last line."""
+    proc = subprocess.Popen(command, stdout=subprocess.PIPE)
+    tail = b""
+    while True:
+        chunk = os.read(proc.stdout.fileno(), 4096)
+        if not chunk:
+            break
+        os.write(out_fd, chunk)
+        tail = (tail + chunk)[-256:]
+    status = proc.wait()
+    status, _out = runner._console_exit(
+        arch, status, tail.decode(errors="replace"), False)
+    return status
 
 
 class Session:
@@ -290,6 +452,14 @@ class Session:
                 qemu, image, machine=self.machine(arch))
         return [qemu, *arch["qemu_args"], "-nographic", "-kernel", image]
 
+    def attached(self, arch, image):
+        """Boot `image` with the terminal attached and no deadline; answer the
+        kernel's status. The console is passed through as it is written, and
+        a board that says its status there (`_console_exit`) has it read from
+        the last line."""
+        return forward(self.runner, arch, self.boot_command(arch, image),
+                       sys.stdout.fileno())
+
     def boot(self, arch, image):
         """Boot `image` with the harness's deadline; answer (status, console,
         whether it was killed at the deadline, the deadline)."""
@@ -300,6 +470,9 @@ class Session:
                 qemu, image, deadline, machine=self.machine(arch))
             return status, out, status is None, deadline
         status, out, timed_out = self.runner._run_qemu(qemu, arch, image)
+        # A board whose kernel stops the machine with PSCI says its status on
+        # the console's last line, and the emulator's own is 0.
+        status, out = self.runner._console_exit(arch, status, out, timed_out)
         return status, out, timed_out, self.runner.QEMU_TIMEOUT_S
 
 
@@ -308,12 +481,13 @@ def product_command(command, product, names):
     import sos_runner as runner
 
     product = os.path.abspath(product)
+    check_lang_pin(product)
     if command in ONE_IMAGE and len(names) != 1:
         raise Refusal(f"{command} takes one image")
     profiles = board_profiles(runner)
     images = []
     for file, path in image_files(product, names):
-        name, arch = image_profile(path, profiles)
+        name, arch = image_profile(path, profiles, product)
         images.append((file, path, name, arch))
     arches = []
     for _f, _p, _n, arch in images:
@@ -330,7 +504,7 @@ def product_command(command, product, names):
         return 0
     if command == "run":
         _file, _path, _name, arch = images[0]
-        return subprocess.call(session.boot_command(arch, booted[0]))
+        return session.attached(arch, booted[0])
     passed = True
     for (file, _path, _name, arch), image in zip(images, booted):
         status, out, timed_out, deadline = session.boot(arch, image)
@@ -365,7 +539,7 @@ def main(argv):
             return 2
         return product_command(command, argv[1], argv[2:])
     except Refusal as e:
-        print(f"error: {e}", file=sys.stderr)
+        print(refusal_text(str(e)), file=sys.stderr)
         return 1
 
 

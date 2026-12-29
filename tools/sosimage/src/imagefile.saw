@@ -57,7 +57,7 @@
 //! `uartproto`.
 
 import toml.{TomlKind, TomlPosition, TomlTable}
-import sosimage.archive.{ArchiveEntry, read_std, archive_dirs, archive_entry_keys, archive_table_keys,
+import sosimage.archive.{ArchiveEntry, ArchiveKind, read_std, archive_dirs, archive_entry_keys, archive_table_keys,
                          read_archive}
 import sosimage.mounts.{check_ring, MountEntry, MountPoint, mount_table_keys, read_mount}
 import sosimage.board.{Board, MAX_CORES, LimitsSpec, RefUse, Window, expect_table,
@@ -67,14 +67,15 @@ import sosimage.declaration.{band_names, read_bands, read_cores, BootRecord, Dec
                              read_rights}
 import sosimage.envinput.{ssid_variable, wifi_from_environment}
 import sosimage.failure.{BuildError}
+import sosimage.first.{FirstProgram, first_input, first_table_keys, read_first}
 import sosimage.heapsize.{first_growth}
 import sosimage.hex.{hex}
 import sosimage.layout.{choose_range}
 import sosimage.rights.{ceiling_keys}
 import sosimage.rules.{
-    check_format, check_name, check_path, check_process_name, check_ram_name,
-    KeyTable, element_at, flag, holds, only_keys, optional_size, optional_text, parse_description, parse_ref, refused,
-    size, strings, text, toml_refused, where_is,
+    at_text, check_format, check_name, check_path, check_process_name, check_ram_name,
+    KeyTable, element_at, flag, holds, only_keys, optional_size, optional_text, own_file, parse_description,
+    parse_ref, refused, size, strings, text, toml_refused, where_is,
 }
 
 /// A stock-root process's device need, as the image binds it.
@@ -186,6 +187,18 @@ public struct ImageFile {
     /// `[image] heap-ram`: the range every heap's pool lies in that its
     /// process's `heap-ram` does not place; the board's default when empty.
     heap_ram: String
+    /// `[image] base = true`: the description is a base other images extend,
+    /// and is not built by itself.
+    base: Bool
+    /// `[image] extends`: the base this image was merged over (`sosimage.extend`),
+    /// as the image names it; empty when it extends none.
+    extends: String
+    /// `[first]`, when `has_first`.
+    has_first: Bool
+    first: FirstProgram
+    /// What an image that extends states in place of its base's, as
+    /// `KEY` (in `value`) and where it is written, for a refusal to name.
+    overrides: Vector<Entry>
     has_limits: Bool
     limits: LimitsSpec
     /// `[keys]`, in file order.
@@ -325,6 +338,7 @@ extension ImageFile {
         var spawner_at = root.defined_at()
         var arena: UInt64? = None
         var heap_ram = ""
+        var base = false
         var stock_keys = Vector<TomlPosition>()
         if let i = root.table("image") {
             let image_keys = image_table_keys()
@@ -347,6 +361,11 @@ extension ImageFile {
                 spawner = try text(&i, "spawner", file)
                 spawner_at = where_is(&i, "spawner")
             }
+            if i.contains("extends") {
+                return refused(file, where_is(&i, "extends"),
+                               "`extends` in [image] names a base, which a description that extends is read with (`parse_extending`)")
+            }
+            base = try flag(&i, "base", false, file)
             arena = try optional_size(&i, "arena", board.word, file, "[image]")
             if i.contains("arena") {
                 try! stock_keys.push(where_is(&i, "arena"))
@@ -365,6 +384,18 @@ extension ImageFile {
         if let l = root.table("limits") {
             limits = try LimitsSpec.read(&l, file, "[limits]")
             has_limits = true
+        }
+
+        var has_first = false
+        var first = FirstProgram.none()
+        try expect_table(&root, "first", file)
+        if let f = root.table("first") {
+            if base {
+                return refused(file, f.defined_at(),
+                               "[first] is in a base, which no one runs: the image that extends it states its first program")
+            }
+            first = try read_first(&f, file)
+            has_first = true
         }
 
         var keys = Vector<KeyChoice>()
@@ -469,7 +500,7 @@ extension ImageFile {
                     while j < pools.len() {
                         let other = pools.get(j)!
                         if other.name.equals(pool.name) {
-                            return refused(file, pool.at, "the pool `{pool.name}` is named twice, here and at {other.at}")
+                            return refused(file, pool.at, "the pool `{pool.name}` is named twice, here and at {at_text(file, other.at)}")
                         }
                         j = j + 1
                     }
@@ -502,7 +533,7 @@ extension ImageFile {
                 while j < row_devices.len() {
                     let other = row_devices.get(j)!
                     if other.window.device.equals(window.device) {
-                        return refused(file, at, "[rows] devices names {window.device} twice, here and at {other.at}")
+                        return refused(file, at, "[rows] devices names {window.device} twice, here and at {at_text(file, other.at)}")
                     }
                     j = j + 1
                 }
@@ -604,10 +635,12 @@ extension ImageFile {
             try check_ring(&mounts, file)
         }
 
-        return ImageFile(file: file, name: name, board: board_name, tick: tick,
+        let image = ImageFile(file: file, name: name, board: board_name, tick: tick,
                          console: console, console_at: console_at,
                          spawner: spawner, spawner_at: spawner_at, arena: arena,
-                         heap_ram: heap_ram, has_limits: has_limits, limits: move limits,
+                         heap_ram: heap_ram, base: base, extends: "",
+                         has_first: has_first, first: move first,
+                         overrides: Vector<Entry>(), has_limits: has_limits, limits: move limits,
                          keys: move keys,
                          stock: stock,
                          root_package: root_package, root_at: root_at,
@@ -622,6 +655,36 @@ extension ImageFile {
                          row_devices: move row_devices, row_pools: move row_pools,
                          has_archive: has_archive, archive: move archive, archive_at: archive_at,
                          mounts: move mounts)
+        try image.check_first()
+        return move image
+    }
+
+    /// Holds `[first]` to the image: it needs a spawner, and its program is a
+    /// file of the archive.
+    public func check_first(&self) -> Result<Void, BuildError> {
+        if not self.has_first {
+            return
+        }
+        if self.spawner == None {
+            return refused(self.file, self.first.at,
+                           "[first] is the program the process server starts, and the image names no `spawner` in [image]: name the process server there")
+        }
+        let path = self.first.args.get(0) ?? ""
+        var i = 0
+        while i < self.archive.len() {
+            let entry = self.archive.get(i)!
+            i = i + 1
+            if not entry.path.equals(path) {
+                continue
+            }
+            if entry.kind == ArchiveKind.Dir {
+                return refused(self.file, self.first.args_at,
+                               "the first program `{path}` is a directory of the archive")
+            }
+            return
+        }
+        return refused(self.file, self.first.args_at,
+                       "the first program `{path}` is no entry of the archive: the program is a file the image's archive holds")
     }
 
     /// The process named `name`.
@@ -642,12 +705,12 @@ extension ImageFile {
 /// The keys of an image description's top level.
 public func image_description_keys() -> Vector<String> {
     ["format", "image", "limits", "keys", "root", "system", "setup", "process",
-     "pool", "rows", "archive", "mount"]
+     "pool", "rows", "archive", "mount", "first"]
 }
 
 /// The keys of `[image]`.
 public func image_table_keys() -> Vector<String> {
-    ["name", "board", "tick", "console", "spawner", "arena", "heap-ram"]
+    ["name", "board", "tick", "console", "spawner", "arena", "heap-ram", "base", "extends"]
 }
 
 /// The keys of `[root]`.
@@ -703,6 +766,7 @@ public func image_tables() -> Vector<KeyTable> {
     try! out.push(KeyTable.of("[archive]", archive_table_keys()))
     try! out.push(KeyTable.of("[archive] files", archive_entry_keys()))
     try! out.push(KeyTable.of("[[mount]]", mount_table_keys()))
+    try! out.push(KeyTable.of("[first]", first_table_keys()))
     return move out
 }
 
@@ -805,10 +869,10 @@ func read_process(p: &TomlTable, stock: Bool, board: &Board, parts: &var Parts,
     while i < parts.processes.len() {
         let other = parts.processes.get(i)!
         if other.name.equals(name) {
-            return refused(file, at, "the process `{name}` is named twice, here and at {other.at}")
+            return refused(file, at, "the process `{name}` is named twice, here and at {at_text(file, other.at)}")
         }
         if other.name.to_lowercase().equals(name.to_lowercase()) {
-            return refused(file, at, "the process `{name}` differs from `{other.name}`, at {other.at}, only by case: a process's name names its files, and a volume that does not tell case apart would make them one")
+            return refused(file, at, "the process `{name}` differs from `{other.name}`, at {at_text(file, other.at)}, only by case: a process's name names its files, and a volume that does not tell case apart would make them one")
         }
         i = i + 1
     }
@@ -939,7 +1003,7 @@ func key_noun(key: String) -> String {
 }
 
 /// One `[[pool]]`.
-func read_pool(p: &TomlTable, board: &Board, file: String) -> Result<PoolEntry, BuildError> {
+public func read_pool(p: &TomlTable, board: &Board, file: String) -> Result<PoolEntry, BuildError> {
     let pool_keys = pool_table_keys()
     try only_keys(&p, &pool_keys, file, "[[pool]]")
     let name = try text(&p, "name", file)
@@ -1014,7 +1078,10 @@ public enum InputSource {
     /// The builder: the module `mountconfig` of a process that hosts mounts,
     /// written from the image's `[[mount]]` entries (`sosimage.mounts`). It
     /// has no path.
-    case Mounts
+    case Mounts,
+    /// The builder: the module `firstprograms` of the spawner, written from the
+    /// image's `[first]`. It has no path.
+    case First
 }
 
 @synthesize
@@ -1050,6 +1117,9 @@ public struct Bindings {
     /// Each mount, in the image's order, with the tag its host's handle is
     /// given under.
     mount_points: Vector<MountPoint>
+    /// The image's `[first]`, which the module of `InputSource.First` is
+    /// written from.
+    first: FirstProgram
 }
 
 @synthesize
@@ -1097,6 +1167,7 @@ public func bind(image: &ImageFile, board: &Board, decls: &Vector<Declaration>,
     try console_right(&image, &decls)
     try spawner_right(&image, &decls)
     try servers_end_stated(&image, &decls)
+    try first_held(&image, &decls)
     try bind_archive(&image, &decls)
     let mount_points = try bind_mounts(&image, &decls)
 
@@ -1130,7 +1201,8 @@ public func bind(image: &ImageFile, board: &Board, decls: &Vector<Declaration>,
         }
     }
     return Bindings(windows: move windows, inputs: move values, ranges: move ranges,
-                    heaps: move heaps, notes: move notes, mount_points: move mount_points)
+                    heaps: move heaps, notes: move notes, mount_points: move mount_points,
+                    first: image.first.copy())
 }
 
 /// `bind` for the heaps of `process`, whose declaration is `d`, appended to
@@ -1171,7 +1243,7 @@ func bind_heaps(image: &ImageFile, board: &Board, d: &Declaration, process: &Pro
             return refused(d.file, heap.len_at, "{what}'s pool is {hex(heap.len)} bytes, below the {hex(least)} its first growth takes on the board {board.name}: its control block, sized for the pool, and one block, at least a KiB or a grain")
         }
         guard let r = board.range(range) else {
-            return BuildError(message: "{file}: internal: the range {range} vanished")
+            return BuildError(message: "{own_file(file)}: internal: the range {range} vanished")
         }
         if heap.fast && not r.fast {
             return refused(file, process.at, "{what} declares ram = \"fast\", and its pool is placed in {range}, a slow range")
@@ -1307,6 +1379,15 @@ func bind_process(image: &ImageFile, board: &Board, d: &Declaration,
                                         source: InputSource.Mounts))
             continue
         }
+        if input.equals(first_input()) && image.has_first && is_spawner(&image, process.name) {
+            if let given = image.entry(&image.inputs, process.name, input) {
+                return refused(file, given.at, "`{input}` of the process {process.name} is given a path, and the image has a [first], which the builder writes it from: an image states one of them")
+            }
+            try! values.push(InputValue(process: process.name, input: input, path: "",
+                                        source: InputSource.First))
+            try! notes.push("{process.name}: input `{input}` from [first]")
+            continue
+        }
         let board_value = board_value_of(&board, &windows, process.name, input)
         if let given = image.entry(&image.inputs, process.name, input) {
             if given.value.equals(env_value()) {
@@ -1338,6 +1419,36 @@ func bind_process(image: &ImageFile, board: &Board, d: &Declaration,
         return refused(file, process.at, "the input `{input}` of the process {process.name} has no value: the image gives none, no device it is bound to fixes it, and {process.package} has no default for it")
     }
     return ram
+}
+
+/// Whether `name` is the image's spawner.
+func is_spawner(image: &ImageFile, name: String) -> Bool {
+    if let spawner = image.spawner {
+        return spawner.equals(name)
+    }
+    false
+}
+
+/// Holds `[first]` to the spawner's declaration: the process server has the
+/// input it is written to.
+func first_held(image: &ImageFile, decls: &Vector<Declaration>) -> Result<Void, BuildError> {
+    if not image.has_first {
+        return
+    }
+    guard let spawner = image.spawner else {
+        return
+    }
+    guard let n = find_process(&image, spawner) else {
+        return
+    }
+    borrow let d = decls[n] {
+        if not holds(&d.inputs, first_input()) {
+            let process = image.processes.get(n)!
+            return refused(image.file, image.first.at,
+                           "[first] is written to the input `{first_input()}`, which the spawner {spawner}'s package {process.package} does not have: its inputs are {inputs_listed(&d)}")
+        }
+    }
+    return
 }
 
 /// The value of an image's input that asks for the environment, in place of

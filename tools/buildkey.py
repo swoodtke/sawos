@@ -167,7 +167,7 @@ def description_names(path, root):
     here = os.path.dirname(os.path.abspath(path))
     packages, others = [], []
 
-    def walk(value):
+    def walk(value, here):
         if isinstance(value, dict):
             if value.get("std") is True and "package" in value:
                 # An archive's std program is built over the runtime and the
@@ -175,10 +175,10 @@ def description_names(path, root):
                 packages.append(STD_RUNTIME)
                 others.extend(STD_FLOOR)
             for v in value.values():
-                walk(v)
+                walk(v, here)
         elif isinstance(value, list):
             for v in value:
-                walk(v)
+                walk(v, here)
         elif isinstance(value, str) and value and len(value) < 400 \
                 and "\n" not in value:
             if value.startswith("sawos:"):
@@ -197,7 +197,16 @@ def description_names(path, root):
                     if where.startswith(root + os.sep) and \
                             os.path.exists(where):
                         others.append(os.path.relpath(where, root))
-    walk(found)
+    walk(found, here)
+    # An image that extends a base is made of the base's processes, pools and
+    # archive too: its description is read with the base's.
+    base = found.get("image", {}).get("extends")
+    if isinstance(base, str):
+        where = os.path.normpath(os.path.join(
+            root, base[len("sawos:"):] if base.startswith("sawos:") else base))
+        if os.path.isfile(where):
+            with open(where, "rb") as f:
+                walk(tomllib.load(f), os.path.dirname(where))
     return sorted(set(packages)), sorted(set(others))
 
 

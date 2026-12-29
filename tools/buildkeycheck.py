@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shutil
+import tomllib
 import types
 
 import buildkey
@@ -79,7 +80,12 @@ FILES = {
                            '[[process]]\nname = "a"\n'
                            'package = "sawos:pkg/top"\n'
                            'inputs = { k = "tests/data.bin" }\n',
-    "tests/data.bin": "data",
+    "tests/data.bin": "data", "tests/data2.bin": "the base's data",
+    "images/b.toml": 'format = 1\n[image]\nbase = true\n[[process]]\n'
+                     'name = "b"\npackage = "sawos:pkg/leaf"\n'
+                     'inputs = { k = "sawos:tests/data2.bin" }\n',
+    "tests/images/e.toml": 'format = 1\n[image]\nname = "e"\n'
+                           'extends = "sawos:images/b.toml"\n',
     # A program built over the standard library's runtime: its description
     # says `std = true`, and the runtime, the board's script and the C of the
     # floor are what it is made of beside its own package.
@@ -289,6 +295,18 @@ def _check_key(scratch):
                       if was_described.parts[p] != now.parts[p])
         _need(f"{what} changes `{part}` of the key and no more",
               diff == [part], diff)
+    # An image that extends a base is made of the base's file and of what the
+    # base names too.
+    based = _spec(description="tests/images/e.toml", processes=[])
+    was_based = _key(at, based)
+    for what, rel in (("a description's base", "images/b.toml"),
+                      ("a package its base names", "pkg/leaf/lib.saw"),
+                      ("a file its base names", "tests/data2.bin")):
+        now = _edit(at, rel, lambda: _key(at, based))
+        diff = sorted(p for p in was_based.parts
+                      if was_based.parts[p] != now.parts[p])
+        _need(f"{what} changes `image` of the key and no more",
+              diff == ["image"], diff)
     # A program built over the standard library's runtime is made of the
     # runtime, the board's script and the C of the floor as well.
     std = _spec(description="tests/images/s.toml", processes=[])
@@ -1768,6 +1786,17 @@ def check_red(runner, scratch):
     def with_runtime(path, root):
         found, others = names(path, root)
         return sorted({*found, buildkey.STD_RUNTIME}), others
+    class Blind:
+        """`tomllib` that leaves out what a description extends."""
+        @staticmethod
+        def load(f):
+            found = tomllib.load(f)
+            found.get("image", {}).pop("extends", None)
+            return found
+    with _with(buildkey, tomllib=Blind):
+        _must_fail("a description read without its base",
+                   "a description's base changes `image`",
+                   lambda: _check_key(scratch))
     with _with(buildkey, description_names=with_runtime):
         _must_fail("every description given the std runtime",
                    "to an image that has none",

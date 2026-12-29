@@ -16,6 +16,96 @@ python3 tools/product.py new ../my-product
 
 That copies this directory and pins the checkout's commit.
 
+## A program from outside
+
+`box/` is an ordinary Saw package: it names nothing of sawos, and a Mac builds
+and tests it as it is.
+
+```bash
+cd box && blade build && blade test
+```
+
+It is two small commands in one program: `box cat [FILE...]` writes files, or
+standard input, and `box run [-i TEXT] PROGRAM [ARG...]` starts a child
+program, hands it TEXT as its standard input and ends with the child's status.
+`main` returns the status. The gate holds the package to this: no line of it
+says `sawos`, no `import` names a module whose name begins with `sos`, no
+`extern` or `@export` is in it, and its `Saw.toml` has no `[sos]` table, no
+`native` or `runtime` key and no dependency by a path that leaves the package
+(`sawos_lines` in `tools/product.py`).
+
+`images/box-arm64.toml` is the same package in an image:
+
+```toml
+format = 1
+
+[image]
+name = "box-arm64"
+extends = "sawos:images/std-arm64.toml"
+
+[first]
+args = ["/bin/box", "run", "-i", "typed on standard input", "/bin/box", "cat", "/etc/motd", "-"]
+env = ["PATH=/bin", "BOX_BANNER=a banner from the environment"]
+
+[archive]
+files = [
+  { path = "/bin/box", package = "box", std = true },
+  { path = "/etc/motd", file = "data/motd.txt" },
+]
+```
+
+- `extends` names a base of the sawos tree, which holds the servers (the
+  console's driver, the namespace and file servers, `/tmp`, `/dev`, pipes, the
+  terminal and the process server), the memory they need and the limits that
+  add up to it. Its comments say what each number allows. The image states its
+  own name, its archive's entries (after the base's) and `[first]`, and may
+  state a `[limits]` count or a `[[pool]]` `len` in place of the base's: a
+  pool is the memory something is made in, so a program that needs a bigger
+  `/tmp` or more memory for its children raises `tmpfiles` or `users`. Anything
+  else, a process, a mount, a quota, is refused by its name.
+- `[first]` is the program `procd` starts first, as pid 1, with the terminal
+  as its descriptors 0, 1 and 2: `args` is its argv, whose first word is its
+  path in the archive, and `env` its environment, each `NAME=value`. It must be
+  a file of the archive.
+- An archive entry with `package = "box"` is a path from the product's root,
+  and `std = true` builds the package as it is, over the standard library,
+  with no table of its own in its manifest. `stack` sets its main stack's
+  length. `file` is a file of the product put in the image; `/tmp` is the
+  base's, writable and empty at the start.
+
+```bash
+python3 tools/sawos.py test box-arm64     # builds the image, boots it, prints its console
+python3 tools/sawos.py run box-arm64      # the same, with the terminal attached
+```
+
+**How the program's status reaches `test`.** When the first program ends,
+`procd` ends with the status word of its end, as a shell's `wait` gives it (the
+exit code times 256, or the number of the signal that ended it), and the stock
+root stops the machine with the low byte of that word, or with 1 when the word
+is not 0 and the byte is (the base gives `procd` `on-exit = "shutdown"`). So a
+program that ends with 0 stops the machine with 0; one that ends with any other
+code, with 1; one that panics (it aborts, signal 6) or is killed, with the
+signal's number. The emulator of the arm64 board exits with 0 whatever the
+kernel meant, so the kernel says its status as the last line of the console
+(`SOS exit status N`), and `tools/sawos.py` reads N from it: `test` passes when
+it is 0 and fails otherwise, naming it (`test box-fails-arm64: failed (the
+kernel's exit status is 1)`), and `run` exits with N.
+
+A package may use a library of the sawlang release it is built with (`regex`,
+say) by a path in its own manifest, `regex = { path = ".toolchain/libs/regex" }`,
+where `.toolchain` is a link in the product's root to that release's checkout
+(sawbox's `tools/toolchain.sh` makes it), which a Mac build and the image's
+build both follow as written. The image is compiled by the sawos tree's
+compiler over the tree's std, so the release the product links must be the
+tree's: `tools/sawos.py` refuses a product whose `sawlang.pin` names another
+release, in one line that names both and the command that mends it
+(`cp .sawos/sawlang.pin sawlang.pin`). This template has no such dependency.
+
+An image that needs more than the base gives (another server, a mount, a
+quota) copies `images/std-arm64.toml` from the sawos tree (`.sawos/images/`),
+drops `base = true` and states its own rows; a copy has no `extends`, and
+states `[first]` as well.
+
 ## Building and booting
 
 ```bash
