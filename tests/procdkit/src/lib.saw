@@ -524,17 +524,78 @@ func sink_bytes(m: PipeMsg, r: PipeRequest) -> Vector<UInt8> {
         return move line
     }
     let n = req.a as Int
-    if req.op != nsproto.NsOp.Write || not req.is_inline() || req.inline_len != n {
+    if req.op != nsproto.NsOp.Write {
         reply_status(move request, &Reply.status(NsErr.EINVAL))
         return move line
     }
-    var i = 0
-    while i < n {
-        try! line.push(req.inline[i])
-        i = i + 1
+    if req.is_inline() && req.inline_len == n {
+        var i = 0
+        while i < n {
+            try! line.push(req.inline[i])
+            i = i + 1
+        }
+    } else if not read_lent(&request, n, &var line) {
+        reply_status(move request, &Reply.status(NsErr.EINVAL))
+        return move line
     }
     reply_status(move request, &Reply.count(n as UInt64))
     move line
+}
+
+/// The `n` bytes a write lends, as a writer of more than an inline body holds
+/// them: the first `AREA_BYTES` in area 0 and the rest in area 1. False when
+/// the areas hold fewer, or are gone.
+func read_lent(request: &PipeRequest, n: Int, line: &var Vector<UInt8>) -> Bool {
+    var piece: [UInt8; 256] = [0; 256]
+    var none: [UInt8; 1] = [0; 1]
+    var area = 0
+    while area < 2 && line.len() < n {
+        let lent = (try request.read_area(area, 0, &var none[0..0]) catch { return false }) as Int
+        var at = 0
+        while at < lent && line.len() < n {
+            var take = lent - at
+            if take > 256 { take = 256 }
+            if take > n - line.len() { take = n - line.len() }
+            let _ = try request.read_area(area, at as UInt, &var piece[0..take]) catch {
+                return false
+            }
+            var i = 0
+            while i < take {
+                try! line.push(piece[i])
+                i = i + 1
+            }
+            at = at + take
+        }
+        area = area + 1
+    }
+    line.len() == n
+}
+
+/// Serves a sink as `serve_up` does, but says nothing of each write: when the
+/// sink's last client is gone it says on `up` how many bytes came and a sum of
+/// them that depends on their order.
+public func serve_count(waiter: &Waiter, up: &PipeInlet?) {
+    var total = 0
+    var sum = 0
+    while {
+        let wake = try waiter.wait() catch { break }
+        if kind_gone(&wake) { break }
+        let w = move wake
+        let (_, what) = (move w).open()
+        match what {
+            case Message(m, r) -> {
+                let line = sink_bytes(move m, move r)
+                var i = 0
+                while i < line.len() {
+                    sum = (sum * 31 + (line[i] as Int)) % 1_000_000_007
+                    i = i + 1
+                }
+                total = total + line.len()
+            },
+            case _ -> {},
+        }
+    }
+    say(&up, "posixrun: sink: {total} bytes, sum {sum}")
 }
 
 /// `sink_bytes` of a line a Saw program of the cases wrote, which is text.
@@ -886,31 +947,41 @@ func line_frame(text: String) -> Frame {
     Request.write(n as UInt32).with_inline(&bytes, n).encode()
 }
 
-/// The `Write` of a line's bytes, inline.
-func bytes_frame(line: &Vector<UInt8>) -> Frame {
+/// The `Write` of the bytes of `line` from `at` on, as many as go inline.
+func bytes_frame(line: &Vector<UInt8>, at: Int) -> Frame {
     var bytes: [UInt8; MAX_INLINE_DATA] = [0; MAX_INLINE_DATA]
-    var n = line.len()
-    if n > MAX_INLINE_DATA { n = MAX_INLINE_DATA }
+    let n = (line.len() - at).min(MAX_INLINE_DATA)
     var i = 0
     while i < n {
-        bytes[i] = line[i]
+        bytes[i] = line[at + i]
         i = i + 1
     }
     Request.write(n as UInt32).with_inline(&bytes, n).encode()
 }
 
-/// `say`, for a line that need not be text.
+/// `say`, for a line that need not be text. One longer than a message holds
+/// goes in pieces, each answered before the next: none of it is left out.
 func say_bytes(fd: &PipeInlet?, line: &Vector<UInt8>) {
     if fd.is_none() { return }
-    let f = bytes_frame(&line)
-    let _ = fd!.send(&f.bytes, f.len)
+    var at = 0
+    while {
+        let f = bytes_frame(&line, at)
+        let _ = fd!.send(&f.bytes, f.len)
+        at = at + MAX_INLINE_DATA
+        if at >= line.len() { return }
+    }
 }
 
 /// One line on `fd`, when there is one.
 public func say(fd: &PipeInlet?, text: String) {
     if fd.is_none() { return }
-    let f = line_frame(text)
-    let _ = fd!.send(&f.bytes, f.len)
+    var line = Vector<UInt8>()
+    var i = 0
+    while i < text.len() {
+        try! line.push(text.byte_at(i))
+        i = i + 1
+    }
+    say_bytes(&fd, &line)
 }
 
 /// One line on `fd`, which carries `claim`.
