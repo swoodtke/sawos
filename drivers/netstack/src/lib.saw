@@ -12,8 +12,9 @@
 //!     id N and each echo reply;
 //!   - TCP's connections are ids from `tcp_listen` or `tcp_listen_on`,
 //!     `tcp_accept` and `tcp_connect`, whose data is written and read with
-//!     `tcp_write` and `tcp_read` and which end with `tcp_close` or
-//!     `tcp_abort` (`tcpconn`);
+//!     `tcp_write` and `tcp_read` (or `tcp_peek` and `tcp_discard`) and which
+//!     end with `tcp_close` or `tcp_abort`, `tcp_shutdown` closing one
+//!     direction only (`tcpconn`);
 //!   - `poll` ages what waits on time: it retries ARP requests and drops the
 //!     frames whose next hop never answered, and runs TCP's timers.
 //!
@@ -79,6 +80,10 @@
 //! a station that never answers ARP ends the one whose SYN, or SYN,ACK, waited
 //! for it the same way (`hop_unreachable`). Both are `CallError.Refused` or
 //! `CallError.HostUnreachable`. Any other unreachable is a counted drop.
+//!
+//! An interface that loses its address (`deconfigure`, or `configure` with
+//! another) ends the TCP connections made from it with `CallError.NetworkDown`.
+//! Its listeners stay, and so does what runs on 127.0.0.1.
 //!
 //! An echo request to our address is answered with an echo reply, unless it
 //! came from 0.0.0.0. A UDP datagram to a closed port is answered with a port
@@ -349,6 +354,11 @@ extension Stack {
         } else {
             true
         }
+        if changed {
+            if let old = self.settings {
+                self.tcp.addr_lost(old.addr())
+            }
+        }
         self.settings = config
         if changed {
             while self.pending.len() != 0 {
@@ -364,6 +374,9 @@ extension Stack {
     /// waited on a resolution is dropped (`Drop.ArpReaddressed`) and the ARP
     /// table forgotten, since the next address may be on another network.
     public func deconfigure(&var self) {
+        if let old = self.settings {
+            self.tcp.addr_lost(old.addr())
+        }
         self.settings = None
         while self.pending.len() != 0 {
             self.pending.remove(0)
@@ -992,8 +1005,12 @@ extension Stack {
         let port = self.tcp.ephemeral_port(cfg.addr(), to)
         let local = SocketAddr(addr: cfg.addr(), port: port)
         self.tcp_isn.at(now)
+        let lost = self.tcp.closed_lost()
         let id = try self.tcp.connect(local, to, now, &var self.tcp_isn,
                                       &var self.tcp_out)
+        if self.tcp.closed_lost() != lost {
+            self.tally.add(Count.ClosedLost)
+        }
         self.flush_tcp(now, &var sink)
         return id
     }
@@ -1019,13 +1036,62 @@ extension Stack {
         got
     }
 
-    /// Closes connection or listener `id` at `now`: a connection's FIN
-    /// follows its data (`tcpconn.Table.close`).
+    /// What connection `id` received, copied into `into` as `tcp_read` would,
+    /// and left to be read (`tcpconn.Table.peek`).
+    public func tcp_peek(&self, id: ConnId,
+                         into: &var [UInt8]) -> Result<Int, CallError> {
+        self.tcp.peek(id, &var into)
+    }
+
+    /// Takes `n` bytes of those `tcp_peek` showed, as `tcp_read` does
+    /// (`tcpconn.Table.discard`).
+    public func tcp_discard<S: Sink>(&var self, id: ConnId, n: Int,
+                                     now: UInt64,
+                                     sink: &var S) -> Result<Void, CallError> {
+        let taken = self.tcp.discard(id, n, now, &var self.tcp_out)
+        self.flush_tcp(now, &var sink)
+        taken
+    }
+
+    /// Closes connection or listener `id` at `now`, as its application's last
+    /// word: a connection's FIN follows its data, bytes that come after are
+    /// answered with a reset, and it has `tcpconn.CLOSE_LIFETIME_MS` to
+    /// finish before it is reset (`tcpconn.Table.close`). Its place is free for
+    /// a new connection to take; a connect that takes one with bytes still
+    /// unsent is counted (`Count.ClosedLost`).
     public func tcp_close<S: Sink>(&var self, id: ConnId, now: UInt64,
                                    sink: &var S) -> Result<Void, CallError> {
         let closed = self.tcp.close(id, now, &var self.tcp_out)
         self.flush_tcp(now, &var sink)
         closed
+    }
+
+    /// Closes the sending direction of connection or listener `id` at `now`:
+    /// a connection's FIN follows its data, and what the peer sends is read
+    /// still (`tcpconn.Table.shutdown`).
+    public func tcp_shutdown<S: Sink>(&var self, id: ConnId, now: UInt64,
+                                      sink: &var S) -> Result<Void, CallError> {
+        let closed = self.tcp.shutdown(id, now, &var self.tcp_out)
+        self.flush_tcp(now, &var sink)
+        closed
+    }
+
+    /// Turns the delay of short segments off or on for connection `id`
+    /// (`tcpconn.Table.set_nodelay`).
+    public func tcp_nodelay<S: Sink>(&var self, id: ConnId, on: Bool,
+                                     now: UInt64,
+                                     sink: &var S) -> Result<Void, CallError> {
+        let set = self.tcp.set_nodelay(id, on, now, &var self.tcp_out)
+        self.flush_tcp(now, &var sink)
+        set
+    }
+
+    /// Sets connection `id`'s keepalive times and count
+    /// (`tcpconn.Table.set_keepalive_times`).
+    public func tcp_keepalive_times(&var self, id: ConnId, idle_ms: UInt64,
+                                    interval_ms: UInt64,
+                                    probes: UInt32) -> Result<Void, CallError> {
+        self.tcp.set_keepalive_times(id, idle_ms, interval_ms, probes)
     }
 
     /// Ends connection or listener `id` at once, resetting a connection the
@@ -1053,6 +1119,12 @@ extension Stack {
     public func tcp_status(&self,
                            id: ConnId) -> Result<tcpconn.Status, CallError> {
         self.tcp.status(id)
+    }
+
+    /// How many ended connections hold their places for their application to
+    /// read what they received (`tcpconn.Table.kept`).
+    public func tcp_kept(&self) -> Int {
+        self.tcp.kept()
     }
 
     /// The TCP segments counted for `reason`.

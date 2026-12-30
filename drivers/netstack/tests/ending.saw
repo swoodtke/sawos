@@ -1,0 +1,1578 @@
+// How a TCP connection goes on and ends: what a close, a reset and a lost
+// address do, a look at received bytes without taking them, the delay of
+// short segments, and the keepalive's times.
+//
+// Two kinds of scene. The table's own, a `Bed`, is driven by a scripted peer
+// that answers with the segments the test chooses, on the test's clock; the
+// stack's, two stacks wired back to back (A is 10.0.0.1, B is 10.0.0.2 on
+// 10.0.0.0/24).
+
+import netstack.{CallError, Config, ConnId, Count, Delivery, Ipv4Addr, MacAddr,
+                 Queued, Sink, SinkError, SocketAddr, Stack, TcpDrop}
+import netstack.bytes.{put_bytes}
+import netstack.tcp
+import netstack.tcp.{ACK, FIN, Header, PSH, RST, SYN}
+import netstack.tcpconn.{
+    CLOSE_LIFETIME_MS, CONNECTIONS, IsnSource, KEEPALIVE_IDLE_MS, OpenError,
+    RECEIVE_BUFFER, SegmentError, SegmentSink, State, TIME_WAIT_MS, Table,
+}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func refused_call<T>(r: Result<T, CallError>, reason: CallError) -> Bool {
+    match r {
+        case Err(e) -> e == reason,
+        case Ok(_) -> false,
+    }
+}
+
+func taken<T>(r: Result<T, CallError>) -> Bool {
+    match r {
+        case Err(_) -> false,
+        case Ok(_) -> true,
+    }
+}
+
+func opened(r: Result<ConnId, OpenError>) -> Bool {
+    match r {
+        case Err(_) -> false,
+        case Ok(_) -> true,
+    }
+}
+
+// -----------------------------------------------------------------------------
+// The table's scene
+// -----------------------------------------------------------------------------
+
+static WIRE_KEPT: Int = 64
+static SEG_BYTES: Int = 1500
+
+/// The segments a table sent since the last `forget`, as headers.
+struct Wire {
+    count: Int,
+    src: [Ipv4Addr; WIRE_KEPT],
+    dst: [Ipv4Addr; WIRE_KEPT],
+    header: [Header; WIRE_KEPT],
+    data: [Int; WIRE_KEPT],
+}
+
+extension Wire {
+    static func fresh() -> Wire {
+        let none = Header(src_port: 0, dst_port: 0, seq: 0, ack: 0, flags: 0,
+                          window: 0, mss: None)
+        Wire(count: 0, src: [Ipv4Addr.unspecified(); WIRE_KEPT],
+             dst: [Ipv4Addr.unspecified(); WIRE_KEPT], header: [none; WIRE_KEPT],
+             data: [0; WIRE_KEPT])
+    }
+
+    func forget(&var self) {
+        self.count = 0
+    }
+
+    /// How many segments went to `port` with all of `flags` set.
+    func to_port(&self, port: UInt16, flags: UInt8) -> Int {
+        var n = 0
+        var i = 0
+        while i < self.count && i < WIRE_KEPT {
+            if self.header[i].dst_port == port && self.header[i].has(flags) {
+                n = n + 1
+            }
+            i = i + 1
+        }
+        n
+    }
+
+    /// How many segments went with all of `flags` set.
+    func with_flags(&self, flags: UInt8) -> Int {
+        var n = 0
+        var i = 0
+        while i < self.count && i < WIRE_KEPT {
+            if self.header[i].has(flags) {
+                n = n + 1
+            }
+            i = i + 1
+        }
+        n
+    }
+
+    /// The data bytes the segments carried in all.
+    func data_bytes(&self) -> Int {
+        var n = 0
+        var i = 0
+        while i < self.count && i < WIRE_KEPT {
+            n = n + self.data[i]
+            i = i + 1
+        }
+        n
+    }
+
+    /// The last segment sent.
+    func last(&self) -> Header {
+        check(self.count > 0 && self.count <= WIRE_KEPT, "a segment was sent")
+        self.header[self.count - 1]
+    }
+}
+
+extension Wire: SegmentSink {
+    func send(&var self, src: Ipv4Addr, dst: Ipv4Addr,
+              segment: &[UInt8]) -> Result<Void, SegmentError> {
+        let parsed = try! tcp.Received(segment: &segment, src: src, dst: dst)
+        if self.count < WIRE_KEPT {
+            self.src[self.count] = src
+            self.dst[self.count] = dst
+            self.header[self.count] = parsed.header
+            self.data[self.count] = parsed.data_bytes()
+        }
+        self.count = self.count + 1
+        return
+    }
+}
+
+struct FixedIsn {
+    value: UInt32,
+}
+
+extension FixedIsn: IsnSource {
+    func isn(&var self, local: SocketAddr, remote: SocketAddr) -> UInt32 {
+        self.value
+    }
+}
+
+struct Seg {
+    len: Int,
+    bytes: [UInt8; SEG_BYTES],
+}
+
+/// The byte of what the peer sends at offset `k`.
+func peer_byte(k: Int) -> UInt8 { ((k * 3 + 1) % 256) as UInt8 }
+
+/// The peer's segment from `from` to `to`, with `data` bytes of
+/// `peer_byte`.
+func segment(from: SocketAddr, to: SocketAddr, seq: UInt32, ack: UInt32,
+             flags: UInt8, window: UInt16, data: Int = 0,
+             mss: UInt16? = None) -> Seg {
+    var s = Seg(len: 0, bytes: [0; SEG_BYTES])
+    let at = if mss != None { tcp.HEADER_BYTES + 4 } else { tcp.HEADER_BYTES }
+    var i = 0
+    while i < data {
+        s.bytes[at + i] = peer_byte(i)
+        i = i + 1
+    }
+    let h = Header(src_port: from.port, dst_port: to.port, seq: seq, ack: ack,
+                   flags: flags, window: window, mss: mss)
+    s.len = tcp.write_segment(&var s.bytes, from.addr, to.addr, &h, data)
+    s
+}
+
+func ip_a() -> Ipv4Addr { Ipv4Addr(a: 10, b: 0, c: 0, d: 1) }
+func ip_b() -> Ipv4Addr { Ipv4Addr(a: 10, b: 0, c: 0, d: 2) }
+func ip_c() -> Ipv4Addr { Ipv4Addr(a: 10, b: 0, c: 0, d: 3) }
+func any() -> Ipv4Addr { Ipv4Addr.unspecified() }
+
+/// The peer's first sequence number.
+static PEER_ISS: UInt32 = 9000
+
+/// A table, what it sent, and the scripted peer that answers it.
+struct Bed {
+    table: Table,
+    wire: Wire,
+    isn: FixedIsn,
+}
+
+extension Bed: NoCopy {}
+
+extension Bed {
+    static func fresh() -> Bed {
+        Bed(table: Table.empty(), wire: Wire.fresh(), isn: FixedIsn(value: 1000))
+    }
+
+    /// The peer's segment to a connection of the table, as the table
+    /// receives it at `now`.
+    func feed(&var self, s: &Seg, from: SocketAddr, to: SocketAddr,
+              now: UInt64) -> Result<Void, TcpDrop> {
+        self.table.receive(from.addr, to.addr, &s.bytes[..s.len], now,
+                           &var self.isn, &var self.wire)
+    }
+
+    /// An active open from `local` to `remote` at `now`, whose SYN,ACK
+    /// offers `window`: carried to ESTABLISHED.
+    func open(&var self, local: SocketAddr, remote: SocketAddr, now: UInt64,
+              window: UInt16) -> ConnId {
+        self.wire.forget()
+        let id = try! self.table.connect(local, remote, now, &var self.isn,
+                                         &var self.wire)
+        let syn = self.wire.last()
+        let seg = segment(remote, local, PEER_ISS, syn.seq &+ 1, SYN | ACK,
+                          window, 0, 1460)
+        let _ = self.feed(&seg, remote, local, now)
+        check(self.table.state(id) == State.Established, "the handshake ends")
+        self.wire.forget()
+        id
+    }
+
+    /// The peer acknowledges all `id` has sent, offering `window`.
+    func ack_all(&var self, id: ConnId, now: UInt64, window: UInt16) {
+        let st = try! self.table.status(id)
+        let seg = segment(st.remote, st.local, st.rcv_nxt, st.snd_nxt, ACK,
+                          window)
+        let _ = self.feed(&seg, st.remote, st.local, now)
+    }
+
+    /// The peer sends `data` bytes of `peer_byte`, from the start of its
+    /// stream, to `id`, which has received nothing yet.
+    func send_data(&var self, id: ConnId, data: Int, now: UInt64) {
+        let st = try! self.table.status(id)
+        let seg = segment(st.remote, st.local, st.rcv_nxt, st.snd_nxt,
+                          ACK | PSH, 8192, data)
+        let _ = self.feed(&seg, st.remote, st.local, now)
+    }
+
+    /// The peer's reset of `id`.
+    func reset(&var self, id: ConnId, now: UInt64) {
+        let st = try! self.table.status(id)
+        let seg = segment(st.remote, st.local, st.rcv_nxt, st.snd_nxt, RST | ACK,
+                          0)
+        let _ = self.feed(&seg, st.remote, st.local, now)
+    }
+
+    /// `id` is closed at `now` and the peer acknowledges its FIN, never
+    /// sending its own: it waits in FIN-WAIT-2.
+    func close_and_ack(&var self, id: ConnId, now: UInt64) {
+        check(taken(self.table.close(id, now, &var self.wire)), "closed")
+        self.ack_all(id, now, 8192)
+        check(self.table.state(id) == State.FinWait2, "FIN-WAIT-2")
+        self.wire.forget()
+    }
+
+    func poll(&var self, now: UInt64) {
+        self.table.poll(now, &var self.wire)
+    }
+}
+
+func local(port: UInt16) -> SocketAddr { SocketAddr(addr: ip_a(), port: port) }
+func remote(port: UInt16) -> SocketAddr { SocketAddr(addr: ip_b(), port: port) }
+
+// -----------------------------------------------------------------------------
+// What a closed connection is owed and owes
+// -----------------------------------------------------------------------------
+
+/// A table with a listener and seven connections to a peer that never
+/// closes, each closed at once: more connects than slots go through.
+func closed_places() {
+    check(CLOSE_LIFETIME_MS == 60_000, "a closed connection has a minute")
+    var bed = Bed.fresh()
+    let _ = try! bed.table.listen_on(any(), 9000, 4)
+    var i = 0
+    while i < 40 {
+        let at = (i as UInt64) * 10
+        let id = bed.open(local(2000 + (i as UInt16)), remote(5000), at, 8192)
+        check(bed.table.state(id) == State.Established,
+              "connect {i} beside a table of closed connections")
+        bed.close_and_ack(id, at + 5)
+        i = i + 1
+    }
+    check(bed.table.closed_lost() == 0, "none of it lost anything")
+}
+
+/// Opens a connection whose peer's window is shut, writes `bytes` into it
+/// and closes it at `now`: the FIN waits behind them.
+func close_with_unsent(bed: &var Bed, local_port: UInt16, remote_port: UInt16,
+                       bytes: Int, now: UInt64) -> ConnId {
+    let id = bed.open(local(local_port), remote(remote_port), now, 0)
+    let data: [UInt8; 100] = [7; 100]
+    check(refused_call(bed.table.write(id, &data[..bytes], now, &var bed.wire),
+                       CallError.Closing) == false, "written")
+    check(taken(bed.table.close(id, now + 1, &var bed.wire)), "closed")
+    bed.wire.forget()
+    id
+}
+
+/// The places a new connection takes, in order: free ones, TIME-WAIT, closed
+/// connections whose every byte is acknowledged and, only for a connect of
+/// our own, closed ones with bytes unsent, each the longest closed first.
+func order_of_taking() {
+    var bed = Bed.fresh()
+    let _ = try! bed.table.listen_on(any(), 9000, 4)
+    // The oldest close has bytes unsent, the six after it have none.
+    let lossy = close_with_unsent(&var bed, 2000, 5000, 100, 100)
+    var clean = Vector<ConnId>()
+    var i = 1
+    while i < 7 {
+        let port = 2000 + (i as UInt16)
+        let id = bed.open(local(port), remote(port + 3000), 200, 8192)
+        bed.close_and_ack(id, 200 + (i as UInt64))
+        try! clean.push(id)
+        i = i + 1
+    }
+    check(bed.table.state(lossy) == State.FinWait1, "bytes are unsent")
+
+    var k = 0
+    while k < 6 {
+        bed.wire.forget()
+        let port = 3000 + (k as UInt16)
+        let fresh = bed.open(local(port), remote(6000), 1000, 8192)
+        check(bed.table.state(fresh) == State.Established, "a new connect")
+        check(bed.table.state(clean[k]) == State.Closed,
+              "takes the place of the one closed longest ago that lost nothing")
+        check(bed.table.state(lossy) == State.FinWait1 &&
+              bed.table.closed_lost() == 0,
+              "and leaves the one with bytes unsent")
+        k = k + 1
+    }
+    // Now only closed connections are left, and the oldest has bytes unsent.
+    bed.wire.forget()
+    let last = try! bed.table.connect(local(3100), remote(6000), 2000,
+                                      &var bed.isn, &var bed.wire)
+    check(bed.table.state(last) == State.SynSent, "a connect of our own")
+    check(bed.table.state(lossy) == State.Closed &&
+          bed.table.closed_lost() == 1, "takes the one with bytes unsent, counted")
+    check(bed.wire.to_port(5000, RST) == 1,
+          "whose peer is sent a reset")
+}
+
+/// A connection in TIME-WAIT is taken before one that was closed longer ago
+/// and loses nothing.
+func time_wait_first() {
+    var bed = Bed.fresh()
+    let _ = try! bed.table.listen_on(any(), 9000, 4)
+    var ids = Vector<ConnId>()
+    var i = 0
+    while i < 7 {
+        let id = bed.open(local(2000 + (i as UInt16)), remote(5000 + (i as UInt16)),
+                          100, 8192)
+        bed.close_and_ack(id, 110 + (i as UInt64))
+        try! ids.push(id)
+        i = i + 1
+    }
+    // The second closed ends in TIME-WAIT: the peer's FIN comes.
+    let st = try! bed.table.status(ids[1])
+    let fin = segment(st.remote, st.local, st.rcv_nxt, st.snd_nxt, FIN | ACK, 8192)
+    let _ = bed.feed(&fin, st.remote, st.local, 200)
+    check(bed.table.state(ids[1]) == State.TimeWait, "TIME-WAIT")
+    let fresh = bed.open(local(3000), remote(6000), 300, 8192)
+    check(bed.table.state(fresh) == State.Established &&
+          bed.table.state(ids[1]) == State.Closed &&
+          bed.table.state(ids[0]) == State.FinWait2,
+          "TIME-WAIT is taken first, not the one closed longest ago")
+}
+
+/// A SYN from outside never takes the place of a closed connection with bytes
+/// unsent.
+func outside_does_not_take() {
+    var bed = Bed.fresh()
+    let l = try! bed.table.listen_on(any(), 9000, 4)
+    var i = 0
+    while i < 7 {
+        let _ = close_with_unsent(&var bed, 2000 + (i as UInt16), 5000 + (i as UInt16),
+                                  100, 100 + (i as UInt64))
+        i = i + 1
+    }
+    let stranger = SocketAddr(addr: ip_c(), port: 6000)
+    let syn = segment(stranger, SocketAddr(addr: ip_a(), port: 9000), 500, 0, SYN,
+                      8192, 0, 1460)
+    let r = bed.feed(&syn, stranger, SocketAddr(addr: ip_a(), port: 9000), 5000)
+    check(match r { case Err(e) -> e == TcpDrop.TableFull, case Ok(_) -> false },
+          "a SYN from outside is dropped")
+    check(bed.table.closed_lost() == 0 &&
+          (try! bed.table.queued(l)).half_made == 0, "and takes nothing")
+    // One that lost nothing is there to take.
+    let spare = bed.open(local(2500), remote(5500), 6000, 0)
+    let _ = spare
+    // (the table was full: the connect above took the longest closed)
+    check(bed.table.closed_lost() == 1, "a connect of our own does")
+    bed.wire.forget()
+    let again = bed.feed(&syn, stranger, SocketAddr(addr: ip_a(), port: 9000), 7000)
+    check(match again { case Err(e) -> e == TcpDrop.TableFull, case Ok(_) -> false },
+          "still a SYN from outside is dropped while the places lose bytes")
+}
+
+/// Closed connections that lose nothing are taken by a SYN from outside.
+func outside_takes_clean() {
+    var bed = Bed.fresh()
+    let l = try! bed.table.listen_on(any(), 9000, 4)
+    var i = 0
+    while i < 7 {
+        let id = bed.open(local(2000 + (i as UInt16)), remote(5000 + (i as UInt16)),
+                          100, 8192)
+        bed.close_and_ack(id, 110 + (i as UInt64))
+        i = i + 1
+    }
+    let stranger = SocketAddr(addr: ip_c(), port: 6000)
+    let syn = segment(stranger, SocketAddr(addr: ip_a(), port: 9000), 500, 0, SYN,
+                      8192, 0, 1460)
+    let r = bed.feed(&syn, stranger, SocketAddr(addr: ip_a(), port: 9000), 5000)
+    check(match r { case Ok(_) -> true, case Err(_) -> false },
+          "a SYN from outside is answered")
+    check((try! bed.table.queued(l)).half_made == 1 &&
+          bed.table.closed_lost() == 0, "and takes a place that loses nothing")
+}
+
+// -----------------------------------------------------------------------------
+// The stack's scene
+// -----------------------------------------------------------------------------
+
+static FRAME_BYTES: Int = 1514
+
+struct Frame {
+    len: Int,
+    bytes: [UInt8; FRAME_BYTES],
+}
+
+extension Frame {
+    init(copying: &[UInt8]) -> Frame {
+        var f = Frame(len: copying.len(), bytes: [0; FRAME_BYTES])
+        put_bytes(&var f.bytes, 0, &copying)
+        f
+    }
+}
+
+struct Port {
+    frames: Vector<Frame>,
+}
+
+extension Port: NoCopy {}
+
+extension Port {
+    static func fresh() -> Port {
+        Port(frames: Vector<Frame>())
+    }
+}
+
+extension Port: Sink {
+    func transmit(&var self, frame: &[UInt8]) -> Result<Void, SinkError> {
+        try! self.frames.push(Frame(copying: &frame))
+        return
+    }
+
+    func deliver(&var self, delivery: Delivery,
+                 data: &[UInt8]) -> Result<Void, SinkError> {
+        return
+    }
+}
+
+static MAX_TURNS: Int = 64
+
+func pump(a: &var Stack, pa: &var Port, b: &var Stack, pb: &var Port,
+          now: UInt64) {
+    var turns = 0
+    while pa.frames.len() + pb.frames.len() != 0 {
+        turns = turns + 1
+        check(turns <= MAX_TURNS, "the conversation ends")
+        let to_b = pa.frames.len()
+        var i = 0
+        while i < to_b {
+            let f = pa.frames[i]
+            b.receive(&f.bytes[..f.len], now, &var pb)
+            i = i + 1
+        }
+        pa.frames.clear()
+        let to_a = pb.frames.len()
+        i = 0
+        while i < to_a {
+            let f = pb.frames[i]
+            a.receive(&f.bytes[..f.len], now, &var pa)
+            i = i + 1
+        }
+        pb.frames.clear()
+    }
+}
+
+func config(addr: Ipv4Addr) -> Config {
+    try! Config(addr: addr, netmask: Ipv4Addr(a: 255, b: 255, c: 255, d: 0),
+                gateway: Ipv4Addr.unspecified())
+}
+
+func key() -> [UInt8; 16] {
+    var k: [UInt8; 16] = [0; 16]
+    var i = 0
+    while i < 16 {
+        k[i] = (i * 3 + 1) as UInt8
+        i = i + 1
+    }
+    k
+}
+
+func port_key() -> [UInt8; 32] {
+    var k: [UInt8; 32] = [0; 32]
+    var i = 0
+    while i < 32 {
+        k[i] = (i * 7 + 5) as UInt8
+        i = i + 1
+    }
+    k
+}
+
+struct World {
+    a: Stack,
+    b: Stack,
+    pa: Port,
+    pb: Port,
+}
+
+extension World: NoCopy {}
+
+extension World {
+    static func up() -> World {
+        var a = Stack(mac: MacAddr(octets: [0x02, 0, 0, 0, 0, 0x0A]))
+        var b = Stack(mac: MacAddr(octets: [0x02, 0, 0, 0, 0, 0x0B]))
+        var pa = Port.fresh()
+        var pb = Port.fresh()
+        let k = key()
+        a.tcp_secret(&k)
+        b.tcp_secret(&k)
+        let pk = port_key()
+        a.port_secret(&pk)
+        b.port_secret(&pk)
+        a.configure(config(ip_a()), &var pa)
+        b.configure(config(ip_b()), &var pb)
+        let echo: [UInt8; 1] = [0]
+        try! a.ping(ip_b(), 1, 1, &echo, 0, &var pa)
+        pump(&var a, &var pa, &var b, &var pb, 0)
+        World(a: move a, b: move b, pa: move pa, pb: move pb)
+    }
+
+    func pump(&var self, now: UInt64) {
+        pump(&var self.a, &var self.pa, &var self.b, &var self.pb, now)
+    }
+
+    /// A connection from A to B's `port` at `now`, carried as far as the wire
+    /// takes it, and B's side of it (B must listen on `port`).
+    func connect(&var self, listener: ConnId, port: UInt16,
+                 now: UInt64) -> (ConnId, ConnId) {
+        let c = try! self.a.tcp_connect(SocketAddr(addr: ip_b(), port: port), now,
+                                        &var self.pa)
+        self.pump(now)
+        let s = try! self.b.tcp_accept(listener)
+        (c, s)
+    }
+}
+
+/// Bytes that come after the last close are answered with a reset, and so is
+/// a close that leaves bytes unread.
+func after_the_last_close() {
+    var w = World.up()
+    let l = try! w.b.tcp_listen_on(any(), 7, 4)
+    let (c, s) = w.connect(l, 7, 0)
+    check(w.a.tcp_state(c) == State.Established, "connected")
+
+    // B closes with nothing unread: its FIN goes, A's answer is an ACK.
+    try! w.b.tcp_close(s, 10, &var w.pb)
+    w.pump(10)
+    check(w.a.tcp_state(c) == State.CloseWait &&
+          w.b.tcp_state(s) == State.FinWait2, "an orderly close so far")
+    check(refused_call(w.b.tcp_close(s, 11, &var w.pb), CallError.NoConnection),
+          "a closed connection's id is of no further use")
+    check(refused_call(w.b.tcp_shutdown(s, 11, &var w.pb), CallError.NoConnection),
+          "not to shut down")
+    let mut: [UInt8; 4] = [1, 2, 3, 4]
+    check(refused_call(w.b.tcp_write(s, &mut, 11, &var w.pb),
+                       CallError.NoConnection), "nothing is written to it")
+    // A is in CLOSE-WAIT and may still send: nobody will read it.
+    let n = try! w.a.tcp_write(c, &mut, 20, &var w.pa)
+    check(n == 4, "A writes")
+    w.pump(20)
+    check(w.b.tcp_drops(TcpDrop.DataAfterClose) == 1 &&
+          w.b.tcp_state(s) == State.Closed, "B answers bytes after the close")
+    check(w.a.tcp_state(c) == State.Closed &&
+          refused_call(w.a.tcp_write(c, &mut, 21, &var w.pa), CallError.Reset),
+          "with a reset: the sender learns that nobody took them")
+
+    // A close that leaves bytes unread: the reset goes in place of the FIN.
+    let (c2, s2) = w.connect(l, 7, 100)
+    let _ = try! w.a.tcp_write(c2, &mut, 100, &var w.pa)
+    w.pump(100)
+    check((try! w.b.tcp_status(s2)).readable == 4, "B holds bytes it did not read")
+    try! w.b.tcp_close(s2, 110, &var w.pb)
+    w.pump(110)
+    check(w.b.tcp_state(s2) == State.Closed && w.a.tcp_state(c2) == State.Closed &&
+          refused_call(w.a.tcp_write(c2, &mut, 111, &var w.pa), CallError.Reset),
+          "a close with bytes unread resets the peer")
+
+    // Read first, and the close is orderly.
+    let (c3, s3) = w.connect(l, 7, 200)
+    let _ = try! w.a.tcp_write(c3, &mut, 200, &var w.pa)
+    w.pump(200)
+    var got: [UInt8; 8] = [0; 8]
+    check(try! w.b.tcp_read(s3, &var got, 201, &var w.pb) == 4, "B reads")
+    try! w.b.tcp_close(s3, 210, &var w.pb)
+    w.pump(210)
+    check(w.a.tcp_state(c3) == State.CloseWait, "and its close is a FIN")
+}
+
+/// A closed connection has `CLOSE_LIFETIME_MS` from its close to send what
+/// is left and have it acknowledged, whatever its peer does; a shutdown of
+/// one direction is no close.
+func sixty_seconds() {
+    var w = World.up()
+    let l = try! w.b.tcp_listen_on(any(), 7, 4)
+    let (c, s) = w.connect(l, 7, 0)
+
+    // A peer that never reads: its window shuts, and bytes stay unsent.
+    let bulk: [UInt8; 2048] = [9; 2048]
+    check(try! w.b.tcp_write(s, &bulk, 100, &var w.pb) == 2048, "first 2 KiB")
+    w.pump(100)
+    check(try! w.b.tcp_write(s, &bulk, 100, &var w.pb) == 2048, "second 2 KiB")
+    w.pump(100)
+    check(try! w.b.tcp_write(s, &bulk[..100], 100, &var w.pb) == 100,
+          "the 100 bytes past a closed window")
+    w.pump(100)
+    check((try! w.a.tcp_status(c)).rcv_wnd == 0 &&
+          (try! w.b.tcp_status(s)).queued == 100, "A's window is shut")
+    try! w.b.tcp_close(s, 1000, &var w.pb)
+    w.pump(1000)
+    var now: UInt64 = 1000
+    while now < 1000 + CLOSE_LIFETIME_MS - 1000 {
+        now = now + 1000
+        w.b.poll(now, &var w.pb)
+        w.pump(now)
+        check(w.b.tcp_state(s) == State.FinWait1,
+              "the connection waits at {now}")
+    }
+    w.b.poll(1000 + CLOSE_LIFETIME_MS - 1, &var w.pb)
+    w.pump(1000 + CLOSE_LIFETIME_MS - 1)
+    check(w.b.tcp_state(s) == State.FinWait1, "a millisecond before its time")
+    w.b.poll(1000 + CLOSE_LIFETIME_MS, &var w.pb)
+    w.pump(1000 + CLOSE_LIFETIME_MS)
+    let bs = w.b.tcp_state(s)
+    let as_ = w.a.tcp_state(c)
+    let oow = w.a.tcp_drops(TcpDrop.ResetOutOfWindow)
+    check(w.b.tcp_state(s) == State.Closed &&
+          w.a.tcp_state(c) == State.Closed, "reset at the end of it b={bs} a={as_} oow={oow}")
+    // What A had received before the reset can still be read.
+    var got: [UInt8; 4096] = [0; 4096]
+    check(try! w.a.tcp_read(c, &var got, now, &var w.pa) == 4096,
+          "A reads what it had")
+    check(refused_call(w.a.tcp_read(c, &var got, now, &var w.pa), CallError.Reset),
+          "and then is told of the reset")
+
+    // A shutdown is no close: the application is there, and the connection
+    // waits for the peer for as long as it does.
+    let (c2, s2) = w.connect(l, 7, 200_000)
+    try! w.b.tcp_shutdown(s2, 200_000, &var w.pb)
+    w.pump(200_000)
+    check(w.b.tcp_state(s2) == State.FinWait2, "shut down")
+    var t: UInt64 = 200_000
+    while t < 200_000 + 3 * CLOSE_LIFETIME_MS {
+        t = t + 5000
+        w.b.poll(t, &var w.pb)
+        w.pump(t)
+    }
+    check(w.b.tcp_state(s2) == State.FinWait2 &&
+          w.a.tcp_state(c2) == State.CloseWait,
+          "a shutdown outlives the time a close has")
+    let closed_at = t
+    try! w.b.tcp_close(s2, closed_at, &var w.pb)
+    w.pump(closed_at)
+    w.b.poll(closed_at + CLOSE_LIFETIME_MS - 1, &var w.pb)
+    check(w.b.tcp_state(s2) == State.FinWait2, "a close counts from the close")
+    w.b.poll(closed_at + CLOSE_LIFETIME_MS, &var w.pb)
+    w.pump(closed_at + CLOSE_LIFETIME_MS)
+    check(w.b.tcp_state(s2) == State.Closed && w.a.tcp_state(c2) == State.Closed,
+          "and ends at its time")
+}
+
+/// Closed connections with bytes unsent are counted when a connect takes
+/// them, by the stack.
+func lost_is_counted() {
+    var w = World.up()
+    let l = try! w.a.tcp_listen_on(any(), 7, 8)
+    var i = 0
+    while i < 7 {
+        let c = try! w.b.tcp_connect(SocketAddr(addr: ip_a(), port: 7), 0,
+                                     &var w.pb)
+        w.pump(0)
+        let bulk: [UInt8; 2048] = [9; 2048]
+        let _ = try! w.b.tcp_write(c, &bulk, 0, &var w.pb)
+        w.pump(0)
+        let _ = try! w.b.tcp_write(c, &bulk, 0, &var w.pb)
+        w.pump(0)
+        let _ = try! w.b.tcp_write(c, &bulk[..100], 0, &var w.pb)
+        w.pump(0)
+        try! w.b.tcp_close(c, 1 + (i as UInt64), &var w.pb)
+        w.pump(1 + (i as UInt64))
+        i = i + 1
+    }
+    let _ = l
+    check(w.b.count(Count.ClosedLost) == 0, "nothing lost yet")
+    // B's table holds seven closed connections and has one place free.
+    let free = try! w.b.tcp_connect(SocketAddr(addr: ip_a(), port: 7), 100,
+                                    &var w.pb)
+    let _ = free
+    check(w.b.count(Count.ClosedLost) == 0, "a free place is taken first")
+    let more = try! w.b.tcp_connect(SocketAddr(addr: ip_a(), port: 7), 101,
+                                    &var w.pb)
+    let _ = more
+    check(w.b.count(Count.ClosedLost) == 1, "then a closed one that loses bytes")
+}
+
+// -----------------------------------------------------------------------------
+// A reset or a timeout with bytes unread
+// -----------------------------------------------------------------------------
+
+/// Gives up every connection of `ids`, lets the time a closed one has pass, and
+/// answers how many places are not free then.
+func leaked(bed: &var Bed, ids: &Vector<ConnId>, now: UInt64) -> Int {
+    var k = 0
+    while k < ids.len() {
+        let _ = bed.table.abort(ids[k], &var bed.wire)
+        k = k + 1
+    }
+    var t = now
+    while t < now + 3 * CLOSE_LIFETIME_MS {
+        t = t + 1000
+        bed.poll(t)
+    }
+    var free = 0
+    var port: UInt16 = 40_000
+    while free < CONNECTIONS {
+        port = port + 1
+        if not opened(bed.table.connect(local(port), remote(port), t,
+                                        &var bed.isn, &var bed.wire)) {
+            break
+        }
+        free = free + 1
+    }
+    CONNECTIONS - free
+}
+
+/// What had arrived can be read after a reset, which is then told once the
+/// bytes are read; the connection's place stays until they are.
+func reset_keeps_bytes() {
+    var bed = Bed.fresh()
+    let keeper = bed.open(local(2000), remote(5000), 0, 8192)
+    bed.send_data(keeper, 100, 10)
+    var ids = Vector<ConnId>()
+    var i = 1
+    while i < CONNECTIONS {
+        try! ids.push(bed.open(local(2000 + (i as UInt16)), remote(5000 + (i as UInt16)),
+                               0, 8192))
+        i = i + 1
+    }
+    check(not opened(bed.table.connect(local(3000), remote(6000), 20,
+                                       &var bed.isn, &var bed.wire)),
+          "the table is full")
+    bed.reset(keeper, 30)
+    check(bed.table.state(keeper) == State.Closed, "reset")
+    check(refused_call(bed.table.status(keeper), CallError.Reset),
+          "its status says why")
+    var peek: [UInt8; 200] = [0; 200]
+    check(try! bed.table.peek(keeper, &var peek) == 100 &&
+          peek[0] == peer_byte(0) && peek[99] == peer_byte(99),
+          "its bytes can be looked at")
+    check(not opened(bed.table.connect(local(3000), remote(6000), 31,
+                                       &var bed.isn, &var bed.wire)),
+          "and its place is not taken while they wait")
+    var got: [UInt8; 60] = [0; 60]
+    check(try! bed.table.read(keeper, &var got, 32, &var bed.wire) == 60 &&
+          got[59] == peer_byte(59), "a part is read")
+    var rest: [UInt8; 60] = [0; 60]
+    check(try! bed.table.read(keeper, &var rest, 33, &var bed.wire) == 40 &&
+          rest[0] == peer_byte(60), "and the rest")
+    check(refused_call(bed.table.read(keeper, &var rest, 34, &var bed.wire),
+                       CallError.Reset), "then the reset is told")
+    let last = bed.table.connect(local(3000), remote(6000), 35, &var bed.isn,
+                                 &var bed.wire)
+    check(opened(last), "and the place is free")
+    try! ids.push(try! last)
+
+    // Given up by an abort, a connection that ended with bytes unread lets
+    // them go, and its place.
+    bed.send_data(ids[0], 10, 40)
+    bed.reset(ids[0], 41)
+    check(bed.table.kept() == 1 && bed.table.state(ids[0]) == State.Closed,
+          "a reset connection holds its bytes")
+    check(taken(bed.table.abort(ids[0], &var bed.wire)) &&
+          bed.table.kept() == 0, "an abort lets them go")
+    check(leaked(&var bed, &ids, 50) == 0, "no place is held when all are given up")
+}
+
+
+/// The peer's data and FIN, as one segment, to `id`.
+func peer_data_and_fin(bed: &var Bed, id: ConnId, data: Int, now: UInt64) {
+    let st = try! bed.table.status(id)
+    let seg = segment(st.remote, st.local, st.rcv_nxt, st.snd_nxt,
+                      FIN | ACK | PSH, 8192, data)
+    let _ = bed.feed(&seg, st.remote, st.local, now)
+}
+
+/// Reads all of `id` and says what the read after the last answers.
+func drained(bed: &var Bed, id: ConnId, want: Int, now: UInt64) -> Bool {
+    var got: [UInt8; 64] = [0; 64]
+    let n = try bed.table.read(id, &var got, now, &var bed.wire) catch { return false }
+    n == want && got[want - 1] == peer_byte(want - 1)
+}
+
+/// An end in order keeps what was received and not read, while the
+/// application is there, and a place not yet read from is not taken.
+func order_end_keeps_bytes() {
+    // LAST-ACK: the peer's data and FIN, the application shuts down, and our
+    // FIN is acknowledged.
+    var bed = Bed.fresh()
+    let id = bed.open(local(2000), remote(5000), 0, 8192)
+    peer_data_and_fin(&var bed, id, 10, 10)
+    check(bed.table.state(id) == State.CloseWait &&
+          (try! bed.table.status(id)).readable == 10, "bytes wait beside a FIN")
+    check(taken(bed.table.shutdown(id, 20, &var bed.wire)) &&
+          bed.table.state(id) == State.LastAck, "the application shuts down")
+    bed.ack_all(id, 30, 8192)
+    check(bed.table.state(id) == State.Closed, "both FINs are done")
+    var tiny: [UInt8; 1] = [0; 1]
+    check(taken(bed.table.peek(id, &var tiny)), "its bytes can be looked at")
+    check(drained(&var bed, id, 10, 40), "and read")
+    var got: [UInt8; 4] = [0; 4]
+    check(refused_call(bed.table.read(id, &var got, 41, &var bed.wire),
+                       CallError.NoConnection),
+          "the read after the last is the end of the stream")
+
+    // TIME-WAIT's end.
+    var tw = Bed.fresh()
+    let t = tw.open(local(2000), remote(5000), 0, 8192)
+    check(taken(tw.table.shutdown(t, 10, &var tw.wire)), "shut down")
+    tw.ack_all(t, 20, 8192)
+    peer_data_and_fin(&var tw, t, 10, 100)
+    check(tw.table.state(t) == State.TimeWait, "TIME-WAIT")
+    tw.poll(100 + TIME_WAIT_MS)
+    check(tw.table.state(t) == State.Closed, "TIME-WAIT ends")
+    check(taken(tw.table.peek(t, &var tiny)) && drained(&var tw, t, 10, 100 + TIME_WAIT_MS),
+          "with its bytes still to read")
+    check(refused_call(tw.table.read(t, &var got, 5, &var tw.wire),
+                       CallError.NoConnection), "and then the end of the stream")
+    // A closed connection's end keeps nothing, and nothing is sent for it.
+    var cl = Bed.fresh()
+    let c = cl.open(local(2000), remote(5000), 0, 8192)
+    let st = try! cl.table.status(c)
+    let fin = segment(st.remote, st.local, st.rcv_nxt, st.snd_nxt, FIN | ACK, 8192)
+    let _ = cl.feed(&fin, st.remote, st.local, 5)
+    check(taken(cl.table.close(c, 10, &var cl.wire)) &&
+          cl.table.state(c) == State.LastAck, "closed in CLOSE-WAIT")
+    cl.ack_all(c, 20, 8192)
+    check(cl.table.state(c) == State.Closed, "ended in order")
+    cl.wire.forget()
+    cl.poll(20 + 3 * CLOSE_LIFETIME_MS)
+    check(cl.wire.count == 0, "and not reset a second time")
+}
+
+/// A TIME-WAIT place whose application can still read is not taken; one
+/// with nothing unread is, and its id then answers the end of the stream.
+func time_wait_with_bytes() {
+    var bed = Bed.fresh()
+    let _ = try! bed.table.listen_on(any(), 9000, 4)
+    let t = bed.open(local(2000), remote(5000), 0, 8192)
+    check(taken(bed.table.shutdown(t, 10, &var bed.wire)), "shut down")
+    bed.ack_all(t, 20, 8192)
+    peer_data_and_fin(&var bed, t, 10, 100)
+    check(bed.table.state(t) == State.TimeWait, "TIME-WAIT with bytes unread")
+    var i = 1
+    while i < CONNECTIONS - 1 {
+        let _ = bed.open(local(2000 + (i as UInt16)), remote(5000 + (i as UInt16)),
+                         200, 8192)
+        i = i + 1
+    }
+    check(not opened(bed.table.connect(local(3000), remote(6000), 300,
+                                       &var bed.isn, &var bed.wire)),
+          "the table is full, and the place that can be read is not taken")
+    check(bed.table.state(t) == State.TimeWait, "it is there")
+    check(drained(&var bed, t, 10, 310), "and read")
+    check(opened(bed.table.connect(local(3000), remote(6000), 320,
+                                   &var bed.isn, &var bed.wire)),
+          "read, it is taken")
+    var got: [UInt8; 4] = [0; 4]
+    check(refused_call(bed.table.read(t, &var got, 330, &var bed.wire),
+                       CallError.NoConnection), "and its id is the end of the stream")
+}
+
+/// A connection given up for want of an answer keeps what it had received
+/// the same way.
+func timeout_keeps_bytes() {
+    var bed = Bed.fresh()
+    let id = bed.open(local(2000), remote(5000), 0, 8192)
+    bed.send_data(id, 50, 10)
+    check(taken(bed.table.set_keepalive_times(id, 1000, 1000, 2)), "times set")
+    check(taken(bed.table.set_keepalive(id, true, 100)), "keepalives on")
+    var now: UInt64 = 100
+    while bed.table.state(id) != State.Closed && now < 100_000 {
+        now = now + 1000
+        bed.poll(now)
+    }
+    check(bed.table.state(id) == State.Closed &&
+          refused_call(bed.table.status(id), CallError.TimedOut),
+          "the connection is given up")
+    var got: [UInt8; 100] = [0; 100]
+    check(try! bed.table.read(id, &var got, now, &var bed.wire) == 50 &&
+          got[49] == peer_byte(49), "its bytes are read")
+    check(refused_call(bed.table.read(id, &var got, now, &var bed.wire),
+                       CallError.TimedOut), "and then the timeout is told")
+    // A connection nobody has read from is let go when it is closed.
+    let other = bed.open(local(2001), remote(5001), now, 8192)
+    bed.send_data(other, 10, now)
+    bed.reset(other, now)
+    check(taken(bed.table.close(other, now, &var bed.wire)),
+          "a kept connection is closed")
+    check(refused_call(bed.table.read(other, &var got, now, &var bed.wire),
+                       CallError.Reset), "and its bytes are gone, its end told")
+    var held = Vector<ConnId>()
+    try! held.push(id)
+    try! held.push(other)
+    check(leaked(&var bed, &held, now) == 0, "no place is held when all are given up")
+}
+
+/// A look at the received bytes takes none of them; `discard` takes what a
+/// look has shown.
+func looking() {
+    var bed = Bed.fresh()
+    let id = bed.open(local(2000), remote(5000), 0, 8192)
+    bed.send_data(id, 10, 5)
+    var a: [UInt8; 16] = [0; 16]
+    var b: [UInt8; 16] = [0; 16]
+    check(try! bed.table.peek(id, &var a) == 10 &&
+          try! bed.table.peek(id, &var b) == 10 && a[9] == b[9] &&
+          a[0] == peer_byte(0), "a look is repeated")
+    check((try! bed.table.status(id)).readable == 10, "and takes nothing")
+    check(taken(bed.table.discard(id, 4, 6, &var bed.wire)), "four are taken")
+    var c: [UInt8; 16] = [0; 16]
+    check(try! bed.table.peek(id, &var c) == 6 && c[0] == peer_byte(4),
+          "the rest is what comes after")
+    check(refused_call(bed.table.discard(id, 7, 7, &var bed.wire),
+                       CallError.BadValue), "more than is there is refused")
+    check(refused_call(bed.table.discard(id, -1, 7, &var bed.wire),
+                       CallError.BadValue), "so is a count below none")
+    check((try! bed.table.status(id)).readable == 6, "and takes nothing")
+    var none: [UInt8; 0] = []
+    check(refused_call(bed.table.peek(id, &var none), CallError.NoRoom),
+          "a look into no bytes is refused")
+    check(try! bed.table.read(id, &var c, 8, &var bed.wire) == 6 &&
+          c[0] == peer_byte(4), "a read takes the rest")
+    check(refused_call(bed.table.peek(id, &var c), CallError.WouldBlock),
+          "and a look finds none")
+}
+
+/// A short segment waits while another is in flight, unless the delay is off.
+func no_delay() {
+    var bed = Bed.fresh()
+    let id = bed.open(local(2000), remote(5000), 0, 8192)
+    let ten: [UInt8; 10] = [3; 10]
+    check(try! bed.table.write(id, &ten, 1, &var bed.wire) == 10 &&
+          bed.wire.data_bytes() == 10, "the first short segment goes")
+    bed.wire.forget()
+    check(try! bed.table.write(id, &ten, 2, &var bed.wire) == 10 &&
+          bed.wire.data_bytes() == 0, "the next waits for its acknowledgment")
+    check(taken(bed.table.set_nodelay(id, true, 3, &var bed.wire)) &&
+          bed.wire.data_bytes() == 10, "turning the delay off sends it")
+    bed.wire.forget()
+    check(try! bed.table.write(id, &ten, 4, &var bed.wire) == 10 &&
+          bed.wire.data_bytes() == 10, "and a short segment goes at once")
+    bed.wire.forget()
+    check(taken(bed.table.set_nodelay(id, false, 5, &var bed.wire)),
+          "the delay is turned on again")
+    check(try! bed.table.write(id, &ten, 6, &var bed.wire) == 10 &&
+          bed.wire.data_bytes() == 0, "and is back")
+    let l = try! bed.table.listen_on(any(), 9000, 4)
+    check(refused_call(bed.table.set_nodelay(l, true, 7, &var bed.wire),
+                       CallError.Listening), "a listener has none")
+}
+
+/// The keepalive's idle time, interval and count are the connection's own.
+func keepalive_times() {
+    var bed = Bed.fresh()
+    let id = bed.open(local(2000), remote(5000), 0, 8192)
+    check(taken(bed.table.set_keepalive_times(id, 30_000, 10_000, 3)) &&
+          taken(bed.table.set_keepalive(id, true, 0)), "30 s, then three at 10 s")
+    bed.poll(29_999)
+    check(bed.wire.count == 0, "nothing before the idle time")
+    bed.poll(30_000)
+    check(bed.wire.count == 1 && bed.table.state(id) == State.Established,
+          "the first")
+    bed.wire.forget()
+    bed.poll(39_999)
+    check(bed.wire.count == 0, "nothing before the interval")
+    bed.poll(40_000)
+    bed.poll(50_000)
+    check(bed.wire.count == 2 && bed.table.state(id) == State.Established,
+          "the second and the third")
+    bed.wire.forget()
+    bed.poll(59_999)
+    check(bed.table.state(id) == State.Established, "one interval more")
+    bed.poll(60_000)
+    check(bed.wire.count == 0 && bed.table.state(id) == State.Closed &&
+          refused_call(bed.table.status(id), CallError.TimedOut),
+          "and the connection is given up, a minute in all")
+
+    // What is out of range is refused, and changes nothing.
+    let id2 = bed.open(local(2001), remote(5001), 70_000, 8192)
+    check(refused_call(bed.table.set_keepalive_times(id2, 999, 10_000, 3),
+                       CallError.BadValue) &&
+          refused_call(bed.table.set_keepalive_times(id2, 30_000, 0, 3),
+                       CallError.BadValue) &&
+          refused_call(bed.table.set_keepalive_times(id2, 30_000, 10_000, 0),
+                       CallError.BadValue) &&
+          refused_call(bed.table.set_keepalive_times(id2, 30_000, 10_000, 128),
+                       CallError.BadValue) &&
+          refused_call(bed.table.set_keepalive_times(id2, 32_768_000, 10_000, 3),
+                       CallError.BadValue) &&
+          refused_call(bed.table.set_keepalive_times(id2, 30_000, 32_768_000, 3),
+                       CallError.BadValue), "a value out of range")
+    check(taken(bed.table.set_keepalive_times(id2, 1000, 32_767_000, 127)) &&
+          taken(bed.table.set_keepalive_times(id2, 32_767_000, 1000, 1)),
+          "the limits themselves are taken")
+    let l = try! bed.table.listen_on(any(), 9000, 4)
+    check(refused_call(bed.table.set_keepalive_times(l, 30_000, 10_000, 3),
+                       CallError.Listening), "a listener has none")
+    // A connection that was not given times keeps the defaults.
+    let id3 = bed.open(local(2002), remote(5002), 100_000, 8192)
+    let _ = bed.table.set_keepalive(id3, true, 100_000)
+    bed.wire.forget()
+    bed.poll(100_000 + 60_000)
+    check(bed.wire.count == 0 && bed.table.state(id3) == State.Established,
+          "the default idle time is longer than a minute")
+    bed.poll(100_000 + KEEPALIVE_IDLE_MS)
+    check(bed.wire.count == 1, "and is there")
+}
+
+/// An address taken away ends the connections made from it, and nothing else.
+func lost_address_table() {
+    var bed = Bed.fresh()
+    let l = try! bed.table.listen_on(any(), 9000, 4)
+    let bound = try! bed.table.listen_on(ip_a(), 9100, 4)
+    let lost = bed.open(local(2000), remote(5000), 0, 8192)
+    let closed = bed.open(local(2001), remote(5001), 0, 8192)
+    bed.close_and_ack(closed, 5)
+    let lo = SocketAddr(addr: Ipv4Addr.loopback(), port: 2002)
+    let lo_peer = SocketAddr(addr: Ipv4Addr.loopback(), port: 5002)
+    let kept = bed.open(lo, lo_peer, 0, 8192)
+    // A connection a stranger made to the listener, not accepted yet.
+    let stranger = SocketAddr(addr: ip_c(), port: 6000)
+    let own = SocketAddr(addr: ip_a(), port: 9000)
+    let syn = segment(stranger, own, 500, 0, SYN, 8192, 0, 1460)
+    let _ = bed.feed(&syn, stranger, own, 10)
+    let queued = bed.table.find(own, stranger)!
+    let ack = segment(stranger, own, 501, bed.wire.last().seq &+ 1, ACK, 8192)
+    let _ = bed.feed(&ack, stranger, own, 11)
+    check(bed.table.state(queued) == State.Established &&
+          (try! bed.table.queued(l)).ready == 1, "a connection waits to be accepted")
+    bed.send_data(lost, 10, 8)
+    bed.table.addr_lost(ip_a())
+    check(bed.table.state(lost) == State.Closed &&
+          refused_call(bed.table.status(lost), CallError.NetworkDown),
+          "a connection from the address ends, as the network being down")
+    check(drained(&var bed, lost, 10, 12), "what it had received is read")
+    var more: [UInt8; 4] = [0; 4]
+    check(refused_call(bed.table.read(lost, &var more, 13, &var bed.wire),
+                       CallError.NetworkDown), "and then the loss is told")
+    check(bed.table.state(closed) == State.Closed, "so does a closed one")
+    check(bed.table.state(queued) == State.Closed &&
+          (try! bed.table.queued(l)).ready == 0,
+          "and one nobody accepted yet")
+    check(bed.table.state(l) == State.Listen &&
+          refused_call(bed.table.accept(l), CallError.WouldBlock),
+          "the listener stays, and its accept waits")
+    check(bed.table.state(bound) == State.Listen,
+          "so does one that was bound to the lost address")
+    check(bed.table.state(kept) == State.Established,
+          "what runs on 127.0.0.1 is not touched")
+}
+
+/// The stack ends them when its address goes, or changes, and a listener
+/// serves the next address.
+func lost_address_stack() {
+    var w = World.up()
+    let l = try! w.b.tcp_listen_on(any(), 7, 4)
+    let (c1, s1) = w.connect(l, 7, 0)
+    let c2 = try! w.a.tcp_connect(SocketAddr(addr: ip_b(), port: 7), 0, &var w.pa)
+    w.pump(0)
+    check(w.a.tcp_state(c1) == State.Established &&
+          w.a.tcp_state(c2) == State.Established &&
+          (try! w.b.tcp_queued(l)).ready == 1, "one accepted, one waiting")
+    w.b.deconfigure()
+    var buf: [UInt8; 4] = [0; 4]
+    check(w.b.tcp_state(s1) == State.Closed &&
+          refused_call(w.b.tcp_read(s1, &var buf, 1, &var w.pb),
+                       CallError.NetworkDown),
+          "the connection from the lost address ends")
+    check(w.b.tcp_state(l) == State.Listen &&
+          (try! w.b.tcp_queued(l)).ready == 0 &&
+          refused_call(w.b.tcp_accept(l), CallError.WouldBlock),
+          "the listener stays and what it had made is gone")
+    check(w.pb.frames.len() == 0, "no reset is sent from an address not held")
+
+    // The listener serves the address that comes next, and a change of
+    // address ends what was made from the old one too.
+    w.b.configure(config(ip_c()), &var w.pb)
+    w.pump(2)
+    let c3 = try! w.a.tcp_connect(SocketAddr(addr: ip_c(), port: 7), 3, &var w.pa)
+    w.pump(3)
+    let s3 = try! w.b.tcp_accept(l)
+    check(w.a.tcp_state(c3) == State.Established &&
+          w.b.tcp_state(s3) == State.Established, "a connection to the new address")
+    w.b.configure(config(ip_c()), &var w.pb)
+    check(w.b.tcp_state(s3) == State.Established, "the same address changes nothing")
+    w.b.configure(config(Ipv4Addr(a: 10, b: 0, c: 0, d: 4)), &var w.pb)
+    check(w.b.tcp_state(s3) == State.Closed &&
+          refused_call(w.b.tcp_read(s3, &var buf, 4, &var w.pb),
+                       CallError.NetworkDown) && w.b.tcp_state(l) == State.Listen,
+          "another address ends it, and the listener stays")
+}
+
+// -----------------------------------------------------------------------------
+// Random steps
+// -----------------------------------------------------------------------------
+
+struct Rng {
+    state: UInt64,
+}
+
+extension Rng {
+    func next(&var self) -> UInt64 {
+        var x = self.state
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        self.state = x
+        x
+    }
+
+    func below(&var self, n: Int) -> Int {
+        ((self.next() >> 8) % (n as UInt64)) as Int
+    }
+}
+
+/// How many connections the model follows: more than the table holds, so
+/// that some entry is always one that has ended.
+static TRACKED: Int = 24
+
+/// An entry of `ids` that names nothing, or the end of the list while it
+/// has room: where the next connection is kept.
+func dead_entry(table: &Table, ids: &Vector<ConnId>) -> Int {
+    var tiny: [UInt8; 1] = [0; 1]
+    var i = 0
+    while i < ids.len() {
+        let kept = match table.peek(ids[i], &var tiny) {
+            case Ok(_) -> true,
+            case Err(_) -> false,
+        }
+        if table.state(ids[i]) == State.Closed && not kept {
+            return i
+        }
+        i = i + 1
+    }
+    check(ids.len() < TRACKED, "the model has room for what the table holds")
+    ids.len()
+}
+
+/// The sequence number the peer sends next on the connection from `to` to
+/// `from`: the table's RCV.NXT, or the first after its SYN.
+func peer_seq(table: &Table, to: SocketAddr, from: SocketAddr) -> UInt32 {
+    if let id = table.find(to, from) {
+        if let st = try? table.status(id) {
+            return st.rcv_nxt
+        }
+    }
+    PEER_ISS &+ 1
+}
+
+/// The peer answers what the table sent since the last look: a SYN with its
+/// SYN,ACK, data with an acknowledgment, and a FIN with an acknowledgment,
+/// and by its mood (the remote port less 5000) a window that stays shut or
+/// a FIN of its own.
+func react(bed: &var Bed, now: UInt64) {
+    let n = if bed.wire.count < WIRE_KEPT { bed.wire.count } else { WIRE_KEPT }
+    let headers = bed.wire.header
+    let datas = bed.wire.data
+    bed.wire.forget()
+    var i = 0
+    while i < n {
+        let h = headers[i]
+        i = i + 1
+        if h.has(RST) {
+            continue
+        }
+        let from = SocketAddr(addr: ip_b(), port: h.dst_port)
+        let to = SocketAddr(addr: ip_a(), port: h.src_port)
+        let mood = (h.dst_port - 5000) as Int
+        let window: UInt16 = if mood == 1 { 0 } else { 8192 }
+        if h.has(SYN) && not h.has(ACK) {
+            let seg = segment(from, to, PEER_ISS, h.seq &+ 1, SYN | ACK, window, 0,
+                              1460)
+            let _ = bed.feed(&seg, from, to, now)
+        } else if h.has(FIN) {
+            let flags = if mood == 2 { FIN | ACK } else { ACK }
+            let extra = if mood == 2 { 5 } else { 0 }
+            let seg = segment(from, to, peer_seq(&bed.table, to, from),
+                              h.seq &+ (datas[i - 1] as UInt32) &+ 1, flags,
+                              window, extra)
+            let _ = bed.feed(&seg, from, to, now)
+        } else if datas[i - 1] > 0 {
+            let taken_bytes = if mood == 1 { 0 } else { datas[i - 1] }
+            let seg = segment(from, to, peer_seq(&bed.table, to, from),
+                              h.seq &+ (taken_bytes as UInt32), ACK, window)
+            let _ = bed.feed(&seg, from, to, now)
+        }
+    }
+    bed.wire.forget()
+}
+
+/// Connections the model counts as holding a place: not CLOSED, or CLOSED
+/// with bytes kept to read.
+func occupied(table: &Table, ids: &Vector<ConnId>) -> Int {
+    var n = 0
+    var tiny: [UInt8; 1] = [0; 1]
+    var i = 0
+    while i < ids.len() {
+        if table.state(ids[i]) != State.Closed {
+            n = n + 1
+        } else if match table.peek(ids[i], &var tiny) {
+            case Ok(_) -> true,
+            case Err(_) -> false,
+        } {
+            n = n + 1
+        }
+        i = i + 1
+    }
+    n
+}
+
+/// Whether connection `id` of the model is in TIME-WAIT with nothing its
+/// application can still read.
+func free_time_wait(table: &Table, id: ConnId, closed: Bool) -> Bool {
+    if table.state(id) != State.TimeWait {
+        return false
+    }
+    let st = try! table.status(id)
+    closed || st.readable == 0
+}
+
+/// Whether a closed connection of the model is in TIME-WAIT, or in
+/// FIN-WAIT-2 with its application gone: taking its place loses nothing.
+func clean_closed(table: &Table, ids: &Vector<ConnId>,
+                  closed: &Vector<Bool>) -> Bool {
+    var i = 0
+    while i < ids.len() {
+        let st = table.state(ids[i])
+        if free_time_wait(&table, ids[i], closed[i]) ||
+           (closed[i] && st == State.FinWait2) {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+/// Whether a connection of the model is closed by its application and not
+/// ended.
+func any_closed(table: &Table, ids: &Vector<ConnId>,
+                closed: &Vector<Bool>) -> Bool {
+    var i = 0
+    while i < ids.len() {
+        if closed[i] && table.state(ids[i]) != State.Closed {
+            return true
+        }
+        if free_time_wait(&table, ids[i], closed[i]) {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+/// Takes note of the bytes received in order by each connection of the model
+/// that is not ended.
+func observe(table: &Table, ids: &Vector<ConnId>, known: &var Vector<UInt64>) {
+    var i = 0
+    while i < ids.len() {
+        if table.state(ids[i]) != State.Closed {
+            if let st = try? table.status(ids[i]) {
+                known[i] = st.received
+            }
+        }
+        i = i + 1
+    }
+}
+
+/// The bytes the peer sent and the table acknowledged are read, unless the
+/// application closed or aborted: an ended connection of the model still
+/// holds exactly what is left, and none when nothing is.
+func nothing_lost(table: &Table, ids: &Vector<ConnId>, closed: &Vector<Bool>,
+                  known: &Vector<UInt64>, taken_bytes: &Vector<UInt64>) {
+    var tiny: [UInt8; 1] = [0; 1]
+    var i = 0
+    while i < ids.len() {
+        if not closed[i] && table.state(ids[i]) == State.Closed {
+            let left = known[i] - taken_bytes[i]
+            let has = match table.peek(ids[i], &var tiny) {
+                case Ok(_) -> true,
+                case Err(_) -> false,
+            }
+            check(has == (left > 0), "bytes acknowledged are read: {left} left")
+        }
+        i = i + 1
+    }
+}
+
+/// `steps` random calls on a table, each followed by the peer's answers: its
+/// places taken as the rules say. A connect is refused only when every place
+/// is held by an application or by bytes to read, and takes a closed
+/// connection with bytes unsent only when no place is free and none loses
+/// nothing; every place in play is accounted for.
+func random_steps(steps: Int, seed: UInt64) {
+    var bed = Bed.fresh()
+    var rng = Rng(state: seed)
+    var ids = Vector<ConnId>()
+    var closed = Vector<Bool>()
+    var known = Vector<UInt64>()
+    var taken_bytes = Vector<UInt64>()
+    var next_port: UInt16 = 2000
+    var now: UInt64 = 0
+    var buf: [UInt8; 3000] = [5; 3000]
+    var step = 0
+    var connects = 0
+    var took_lost = 0
+    var refusals = 0
+    while step < steps {
+        step = step + 1
+        nothing_lost(&bed.table, &ids, &closed, &known, &taken_bytes)
+        let op = rng.below(13)
+        if op < 3 {
+            let slot = dead_entry(&bed.table, &ids)
+            let occ = occupied(&bed.table, &ids)
+            let clean = clean_closed(&bed.table, &ids, &closed)
+            let reclaimable = any_closed(&bed.table, &ids, &closed)
+            let lost_before = bed.table.closed_lost()
+            let to = SocketAddr(addr: ip_b(), port: 5000 + (rng.below(3) as UInt16))
+            let from = SocketAddr(addr: ip_a(), port: next_port)
+            next_port = if next_port == 60_000 { 2000 } else { next_port + 1 }
+            bed.wire.forget()
+            match bed.table.connect(from, to, now, &var bed.isn, &var bed.wire) {
+                case Ok(id) -> {
+                    connects = connects + 1
+                    let delta = bed.table.closed_lost() - lost_before
+                    check(delta <= 1, "one connect takes one place")
+                    if delta == 1 {
+                        took_lost = took_lost + 1
+                        check(occ == CONNECTIONS && not clean,
+                              "a connection that loses bytes is taken only when none else is")
+                    }
+                    if occ == CONNECTIONS && delta == 0 {
+                        check(clean || reclaimable, "a full table gave a place")
+                    }
+                    if slot < ids.len() {
+                        ids[slot] = id
+                        closed[slot] = false
+                        known[slot] = 0
+                        taken_bytes[slot] = 0
+                    } else {
+                        try! ids.push(id)
+                        try! closed.push(false)
+                        try! known.push(0)
+                        try! taken_bytes.push(0)
+                    }
+                },
+                case Err(e) -> {
+                    refusals = refusals + 1
+                    check(e == OpenError.Full, "a connect is refused only for want of a place")
+                    check(occ == CONNECTIONS && not reclaimable,
+                          "a place held by nobody was taken")
+                },
+            }
+            react(&var bed, now)
+            observe(&bed.table, &ids, &var known)
+        } else if ids.len() > 0 {
+            let k = rng.below(ids.len())
+            let id = ids[k]
+            if op == 3 {
+                let n = 1 + rng.below(3000)
+                let _ = bed.table.write(id, &buf[..n], now, &var bed.wire)
+            } else if op == 4 {
+                if taken(bed.table.close(id, now, &var bed.wire)) {
+                    closed[k] = true
+                }
+            } else if op == 5 {
+                let _ = bed.table.shutdown(id, now, &var bed.wire)
+            } else if op == 6 {
+                if taken(bed.table.abort(id, &var bed.wire)) {
+                    closed[k] = true
+                }
+            } else if op == 7 {
+                let n = 1 + rng.below(3000)
+                if let got = try? bed.table.read(id, &var buf[..n], now,
+                                                 &var bed.wire) {
+                    taken_bytes[k] = taken_bytes[k] + (got as UInt64)
+                }
+            } else if op == 8 {
+                now = now + (rng.below(70_000) as UInt64)
+                bed.poll(now)
+            } else if op == 9 {
+                if bed.table.state(id) != State.Closed && not closed[k] {
+                    if rng.below(2) == 0 {
+                        bed.send_data(id, 1 + rng.below(100), now)
+                    } else {
+                        bed.reset(id, now)
+                    }
+                }
+            } else if op == 10 {
+                let n = 1 + rng.below(3000)
+                if let _ = try? bed.table.peek(id, &var buf[..n]) {
+                    let d = rng.below(n)
+                    if taken(bed.table.discard(id, d, now, &var bed.wire)) {
+                        taken_bytes[k] = taken_bytes[k] + (d as UInt64)
+                    }
+                }
+            } else if op == 11 {
+                let _ = bed.table.set_nodelay(id, rng.below(2) == 0, now,
+                                              &var bed.wire)
+            } else {
+                let _ = bed.table.set_keepalive_times(
+                    id, 1000 + (rng.below(5000) as UInt64),
+                    1000 + (rng.below(5000) as UInt64), 1 + (rng.below(4) as UInt32))
+                let _ = bed.table.set_keepalive(id, rng.below(2) == 0, now)
+            }
+            react(&var bed, now)
+            observe(&bed.table, &ids, &var known)
+        }
+    }
+    nothing_lost(&bed.table, &ids, &closed, &known, &taken_bytes)
+    check(connects > steps / 20, "connects were made")
+    check(took_lost > 0 && refusals > 0, "the table was full of closed ones")
+}
+
+/// Random lives of connections, by us and from outside, every one closed or
+/// aborted at the end: all the places are free again after the minute a closed
+/// one has, whether the connections ended by a reset, a timeout, a lost address
+/// or in order, and with or without bytes unread. Answers the places left held.
+struct Dice { s: UInt64 }
+extension Dice {
+    func below(&var self, n: Int) -> Int {
+        self.s = self.s &* 6364136223846793005 &+ 1442695040888963407
+        (((self.s >> 29) ^ (self.s >> 3)) % (n as UInt64)) as Int
+    }
+}
+
+func life(seed: Int, aborts: Bool) -> Int {
+    var d = Dice(s: (seed as UInt64) &* 2654435761 &+ 99)
+    var bed = Bed.fresh()
+    let listener = try! bed.table.listen_on(any(), 9000, 4)
+    var ids = Vector<ConnId>()
+    var gone = Vector<Bool>()
+    var now: UInt64 = 0
+    var port: UInt16 = 2000
+    var step = 0
+    while step < 400 {
+        let pace: UInt64 = if d.below(12) == 0 { 2000 } else { 1 }
+        now = now + (d.below(40) as UInt64) * pace
+        let what = d.below(16)
+        if what <= 1 {
+            port = port + 1
+            if let id = try? bed.table.connect(local(port), remote(port), now, &var bed.isn, &var bed.wire) {
+                try! ids.push(id)
+                try! gone.push(false)
+                if d.below(5) != 0 {
+                    let syn = bed.wire.last()
+                    let seg = segment(remote(port), local(port), PEER_ISS, syn.seq &+ 1, SYN | ACK, if d.below(4) == 0 { 0 } else { 8192 }, 0, 1460)
+                    let _ = bed.feed(&seg, remote(port), local(port), now)
+                }
+            }
+        } else if what == 2 {
+            port = port + 1
+            let syn = segment(remote(port), local(9000), PEER_ISS, 0, SYN, 8192, 0, 1460)
+            let _ = bed.feed(&syn, remote(port), local(9000), now)
+            if d.below(4) != 0 {
+                let ack = segment(remote(port), local(9000), PEER_ISS &+ 1, bed.isn.value &+ 1, ACK, 8192)
+                let _ = bed.feed(&ack, remote(port), local(9000), now)
+            }
+        } else if what == 3 {
+            if let id = try? bed.table.accept(listener) {
+                try! ids.push(id)
+                try! gone.push(false)
+            }
+        } else if ids.len() > 0 {
+            let k = d.below(ids.len())
+            let id = ids[k]
+            if what == 4 || what == 5 {
+                if let st = try? bed.table.status(id) {
+                    let seg = segment(st.remote, st.local, st.rcv_nxt, st.snd_nxt, ACK | PSH, if d.below(5) == 0 { 0 } else { 8192 }, 1 + d.below(300))
+                    let _ = bed.feed(&seg, st.remote, st.local, now)
+                }
+            } else if what == 6 {
+                if let st = try? bed.table.status(id) {
+                    let seg = segment(st.remote, st.local, st.rcv_nxt, st.snd_nxt, ACK | FIN, 8192, d.below(2) * 50)
+                    let _ = bed.feed(&seg, st.remote, st.local, now)
+                }
+            } else if what == 7 { if bed.table.state(id) != State.Closed && d.below(2) == 0 { bed.reset(id, now) }
+            } else if what == 8 || what == 9 { if bed.table.state(id) != State.Closed { bed.ack_all(id, now, if d.below(6) == 0 { 0 } else { 8192 }) }
+            } else if gone[k] {
+            } else if what == 10 {
+                var into: [UInt8; 200] = [0; 200]
+                let _ = bed.table.read(id, &var into, now, &var bed.wire)
+            } else if what == 11 {
+                let data: [UInt8; 200] = [7; 200]
+                let _ = bed.table.write(id, &data[..1 + d.below(200)], now, &var bed.wire)
+            } else if what == 12 { let _ = bed.table.shutdown(id, now, &var bed.wire)
+            } else if what == 13 { let _ = bed.table.close(id, now, &var bed.wire)
+                gone[k] = true
+            } else if what == 14 && aborts { let _ = bed.table.abort(id, &var bed.wire)
+                gone[k] = true
+            } else if what == 15 && d.below(12) == 0 { bed.table.addr_lost(ip_a()) }
+        }
+        bed.wire.forget()
+        if d.below(3) == 0 { bed.poll(now) }
+        step = step + 1
+    }
+    var k = 0
+    while k < ids.len() {
+        if not gone[k] { if aborts && d.below(2) == 0 { let _ = bed.table.abort(ids[k], &var bed.wire) } else { let _ = bed.table.close(ids[k], now, &var bed.wire) } }
+        k = k + 1
+    }
+    let _ = bed.table.close(listener, now, &var bed.wire)
+    var t = 0
+    while t < 800 {
+        now = now + 1000
+        bed.wire.forget()
+        bed.poll(now)
+        t = t + 1
+    }
+    var free = 0
+    while free < CONNECTIONS {
+        port = port + 1
+        if not opened(bed.table.connect(local(port), remote(port), now, &var bed.isn, &var bed.wire)) { break }
+        free = free + 1
+    }
+    CONNECTIONS - free
+}
+
+
+func lives() {
+    var seed = 0
+    while seed < 400 {
+        let kept = life(seed, true)
+        check(kept == 0, "seed {seed}, with aborts: {kept} places held")
+        let held = life(seed, false)
+        check(held == 0, "seed {seed}, closes alone: {held} places held")
+        seed = seed + 1
+    }
+}
+
+func main() {
+    closed_places()
+    order_of_taking()
+    time_wait_first()
+    order_end_keeps_bytes()
+    time_wait_with_bytes()
+    outside_does_not_take()
+    outside_takes_clean()
+    after_the_last_close()
+    sixty_seconds()
+    lost_is_counted()
+    reset_keeps_bytes()
+    timeout_keeps_bytes()
+    looking()
+    no_delay()
+    keepalive_times()
+    lost_address_table()
+    lost_address_stack()
+    lives()
+    random_steps(30_000, 0x9E37_79B9_7F4A_7C15)
+    random_steps(30_000, 0x1234_5678_9ABC_DEF1)
+}

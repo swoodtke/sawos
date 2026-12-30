@@ -45,21 +45,55 @@
 //! (`Table.unaccept`). A listener that closes, aborts or is turned into a
 //! connection aborts those it has not handed out.
 //!
-//! A connection that ends keeps its slot's id answering why until the slot
-//! is taken again: `CallError.Reset` after a reset, `CallError.TimedOut`
-//! after its retransmissions, and `CallError.NoConnection` after an orderly
-//! close or `abort`. An active open that an ICMP port unreachable refuses ends
-//! with `CallError.Refused`, and one that ARP finds no station for, or an ICMP
-//! host or network unreachable names, with `CallError.HostUnreachable`
-//! (`Table.fail_open`): only a connection still being made is ended so, since
-//! anyone can send an ICMP message.
+//! A connection that ends keeps its slot's id answering why until the slot is
+//! taken again: `CallError.Reset` after a reset, `CallError.TimedOut` after its
+//! retransmissions or its keepalives, `CallError.NetworkDown` when the
+//! interface lost the address it was made from (`Table.addr_lost`), and
+//! `CallError.NoConnection` after an orderly close or `abort`. What the peer
+//! sent and the application has not read can still be read after any end but
+//! its own `close` or `abort`, a reset, a timeout, the loss of the address and
+//! the two FINs done alike, for as long as the application is there: the slot
+//! stays, and is not taken, until `read` has taken the last, which is when the
+//! id answers why. An end in order answers `NoConnection`, as one without bytes
+//! does, which a caller takes as the end of the stream; the others are errors,
+//! so that a caller can tell the peer finished from a reset. An active open
+//! that an ICMP port unreachable refuses ends with `CallError.Refused`, and one
+//! that ARP finds no station for, or an ICMP host or network unreachable names,
+//! with `CallError.HostUnreachable` (`Table.fail_open`): only a connection
+//! still being made is ended so, since anyone can send an ICMP message.
 //!
-//! A new connection takes a CLOSED slot. With none, it takes the slot of the
-//! connection longest in TIME-WAIT, which ends there, as common stacks do:
-//! TIME-WAIT guards only against a late duplicate of the old connection's
-//! segments, and holding the slot for `TIME_WAIT_MS` would let a few short
-//! exchanges deny every new connection for minutes. Its id then answers
-//! `CallError.NoConnection`.
+//! # Closing
+//!
+//! `shutdown` closes the sending direction alone: the FIN follows the data,
+//! what the peer sends is read still, and the connection lives as long as
+//! the application does. `close` is the application's last word, as its last
+//! descriptor goes. Its id is then of no further use (`NoConnection`), bytes
+//! that come after are answered with a reset (`TcpDrop.DataAfterClose`), and
+//! so is a close that leaves bytes unread, in place of the FIN. A closed
+//! connection has `CLOSE_LIFETIME_MS` from the close in all to send what is
+//! left, have it acknowledged and hear the peer's FIN, whatever the peer
+//! does, and is reset after it.
+//!
+//! A closed connection counts against nobody, and is in the way of none. A
+//! new connection takes a CLOSED slot, and with none the slot of the one
+//! closed longest ago: first of those in TIME-WAIT, which ends there as
+//! common stacks do (TIME-WAIT guards only against a late duplicate of the old
+//! connection's segments, and holding the slot for `TIME_WAIT_MS` would let a
+//! few short exchanges deny every new connection for minutes), then of those
+//! whose every byte, the FIN's too, is acknowledged, for which nothing is
+//! lost, and last of those with bytes unsent or unacknowledged, which lose
+//! them: only a connection of ours, an active open, takes one of those, and
+//! `Table.closed_lost` counts them. A SYN from outside is dropped
+//! (`TcpDrop.TableFull`) when no other place is left, so that a stranger
+//! cannot cut short what is still to be sent. The peer of a connection whose
+//! slot is taken is sent a reset, TIME-WAIT's excepted. The id of the old
+//! connection then answers `CallError.NoConnection`, which a caller that
+//! still holds it, the application of a connection in TIME-WAIT that has
+//! nothing unread, takes as the end of the stream. A TIME-WAIT connection
+//! with bytes its application can still read is not taken. A listener opened
+//! in the place of a closed connection sends its peer no reset, since `listen`
+//! has no sink: the peer learns of it with its next segment, which meets no
+//! connection.
 //!
 //! # Sending
 //!
@@ -73,7 +107,9 @@
 //! shorter than the maximum goes only when nothing is in flight and either it
 //! empties the buffer or it is half the largest window the peer has offered,
 //! and data held back that way with nothing in flight goes after
-//! `SWS_OVERRIDE_MS`. `close` queues a FIN behind the data. Data written
+//! `SWS_OVERRIDE_MS`; `Table.set_nodelay` turns the rule off, and a short
+//! segment then goes as soon as the windows allow. `shutdown` and `close`
+//! queue a FIN behind the data. Data written
 //! before the handshake ends waits for the SYN's acknowledgment, and a FIN
 //! behind it waits too; a close in SYN-RECEIVED with nothing queued sends its
 //! FIN at once (RFC 9293 §3.10.4). What is in flight is limited by the peer's
@@ -123,7 +159,9 @@
 //! 9293 §3.8.6.2.2), and the move is announced with an acknowledgment. A
 //! segment's data past the window is trimmed off, and with the window closed
 //! only a segment at RCV.NXT is taken, for its acknowledgment and its
-//! controls.
+//! controls. `peek` copies the bytes waiting without taking them, and
+//! `discard` takes what a look has shown, so that a caller can answer before
+//! it takes; `read` is the two.
 //!
 //! In-window data or a FIN past the next sequence number expected is kept for
 //! when the bytes before it arrive: its bytes go to the receive ring where
@@ -182,18 +220,20 @@
 //! Off for every connection until `Table.set_keepalive` turns them on (RFC
 //! 9293 §3.8.4). A connection that is established, or waiting in CLOSE-WAIT,
 //! with nothing in flight, sends an acknowledgment with no data one sequence
-//! number before SND.UNA after `KEEPALIVE_IDLE_MS` of hearing nothing, so a
-//! live peer answers it, and another each `KEEPALIVE_INTERVAL_MS`. A segment
-//! from the peer ends the run. After
-//! `KEEPALIVE_PROBES` keepalives and one more interval with no answer the
-//! connection is CLOSED, and calls on its id answer `CallError.TimedOut`,
-//! as after retransmissions; no reset is sent.
+//! number before SND.UNA after its idle time of hearing nothing, so a live
+//! peer answers it, and another each interval. A segment from the peer ends
+//! the run. After its count of keepalives and one more interval with no
+//! answer the connection is CLOSED, and calls on its id answer
+//! `CallError.TimedOut`, as after retransmissions; no reset is sent. The idle
+//! time, the interval and the count are `KEEPALIVE_IDLE_MS`,
+//! `KEEPALIVE_INTERVAL_MS` and `KEEPALIVE_PROBES` until
+//! `Table.set_keepalive_times` gives the connection its own.
 //!
 //! # FIN-WAIT-2 and TIME-WAIT
 //!
-//! A connection that closed and whose FIN is acknowledged waits in FIN-WAIT-2
-//! for the peer's. Its application is gone, so it waits `FIN_WAIT_2_MS` and is
-//! freed, its id answering `CallError.NoConnection`. TIME-WAIT lasts
+//! A connection that shut its sending side and whose FIN is acknowledged
+//! waits in FIN-WAIT-2 for the peer's as long as its application does; a
+//! closed one, for what is left of its `CLOSE_LIFETIME_MS`. TIME-WAIT lasts
 //! `TIME_WAIT_MS`, or until a new connection needs the slot.
 //!
 //! # Output
@@ -296,9 +336,11 @@ public static SWS_OVERRIDE_MS: UInt64 = 200
 /// that would make one more is not kept, and the peer sends it again.
 public static OOO_RANGES: Int = 4
 
-/// How long a connection in FIN-WAIT-2, whose application has closed it,
-/// waits for the peer's FIN before it is freed: Linux's `tcp_fin_timeout`.
-public static FIN_WAIT_2_MS: UInt64 = 60_000
+/// How long a connection its application has closed has, in all, to send what
+/// is left and have it acknowledged, and to hear the peer's FIN: after it the
+/// connection is reset. It is counted from the close, not from a shutdown of
+/// one direction.
+public static CLOSE_LIFETIME_MS: UInt64 = 60_000
 
 /// How long a connection with keepalives on hears nothing before the first
 /// keepalive goes (RFC 9293 §3.8.4 asks for no less than two hours).
@@ -310,6 +352,15 @@ public static KEEPALIVE_INTERVAL_MS: UInt64 = 75_000
 /// The keepalives sent, unanswered, before the connection is given up: it is
 /// given up an interval after the last.
 public static KEEPALIVE_PROBES: UInt32 = 9
+
+/// The least time a keepalive's idle time or interval is set to.
+public static KEEPALIVE_MIN_MS: UInt64 = 1000
+
+/// The most a keepalive's idle time or interval is set to.
+public static KEEPALIVE_MAX_MS: UInt64 = 32_767_000
+
+/// The most keepalives a connection may be set to send unanswered.
+public static KEEPALIVE_MAX_PROBES: UInt32 = 127
 
 /// The largest congestion window, and the slow start threshold's start (RFC
 /// 5681 §3.1's "arbitrarily high"): the largest window a peer can offer, so
@@ -460,6 +511,10 @@ public enum CallError {
     /// its address did not answer ARP, or an ICMP host or network unreachable
     /// named it.
     case HostUnreachable,
+    /// The interface lost the address the connection was made from.
+    case NetworkDown,
+    /// A count or a time out of its range.
+    case BadValue,
 }
 
 @synthesize
@@ -479,6 +534,8 @@ extension CallError {
             case NoRoom -> "no room to read into",
             case Refused -> "refused",
             case HostUnreachable -> "host unreachable",
+            case NetworkDown -> "network down",
+            case BadValue -> "value out of range",
         }
     }
 }
@@ -722,8 +779,10 @@ struct Connection {
     syn_owed: Bool,
     /// The peer has acknowledged the SYN.
     syn_acked: Bool,
-    /// The connection was aborted and its reset has not gone yet.
+    /// The connection was aborted and its reset has not gone yet, and the
+    /// sequence number it carries.
     reset_owed: Bool,
+    reset_at: UInt32,
     /// When a segment that takes sequence space last went.
     sent_at: UInt64,
 
@@ -785,8 +844,25 @@ struct Connection {
     keepalives: UInt32,
     keepalive_at: UInt64,
 
-    /// When FIN-WAIT-2 began.
-    fin_wait_2_at: UInt64,
+    /// The application has closed the connection, as its last descriptor
+    /// goes: nothing will read or write it again, and `closed_at` is when. A
+    /// shutdown of one direction is no close.
+    app_gone: Bool,
+    closed_at: UInt64,
+    /// The connection ended, with a reset, a timeout, the loss of its address
+    /// or in order, while bytes it had received were still unread and its
+    /// application was there: its slot stays, to be read from, until nothing
+    /// is left. Then the id answers why it ended, and `NoConnection` for an
+    /// end in order, which a caller takes as the end of the stream.
+    kept: Bool,
+    /// The send rule that holds a short segment back while another is in
+    /// flight is off.
+    nodelay: Bool,
+    /// The keepalive's idle time and interval, and how many unanswered it
+    /// sends before the connection is given up.
+    keep_idle: UInt64,
+    keep_interval: UInt64,
+    keep_probes: UInt32,
 
     /// For a connection a listener spawned, the listener's slot, and whether
     /// `accept` has handed it out. A listener that ends aborts what it
@@ -823,7 +899,8 @@ extension Connection {
                    timed_at: 0, held: false, held_at: 0,
                    handshake_resent: false, handshake_lost: false,
                    syn_owed: false,
-                   syn_acked: false, reset_owed: false, sent_at: 0, cwnd: 0,
+                   syn_acked: false, reset_owed: false, reset_at: 0,
+                   sent_at: 0, cwnd: 0,
                    ssthresh: MAX_CWND, avoid_acked: 0, dupacks: 0,
                    recovering: false, recover: 0, recover_held: false,
                    after_timeout: false,
@@ -833,7 +910,11 @@ extension Connection {
                    ahead_len: [0; OOO_RANGES], ahead_runs: 0,
                    ahead_fin: false, ahead_fin_seq: 0, keepalive: false,
                    heard_at: 0, keepalives: 0, keepalive_at: 0,
-                   fin_wait_2_at: 0, listener: -1, accepted: false,
+                   app_gone: false, closed_at: 0, kept: false, nodelay: false,
+                   keep_idle: KEEPALIVE_IDLE_MS,
+                   keep_interval: KEEPALIVE_INTERVAL_MS,
+                   keep_probes: KEEPALIVE_PROBES, listener: -1,
+                   accepted: false,
                    listener_gen: 0, ready: 0, backlog: 0)
     }
 
@@ -1233,7 +1314,6 @@ extension Connection {
             case FinWait1 -> {
                 if self.fin_acked() {
                     self.state = State.FinWait2
-                    self.fin_wait_2_at = now
                 }
             },
             case Closing -> {
@@ -1249,11 +1329,19 @@ extension Connection {
             },
             case LastAck -> {
                 if self.fin_acked() {
-                    self.end(CallError.NoConnection)
+                    self.end_in_order()
                     return
                 }
             },
             case _ -> {},
+        }
+
+        // Bytes for a connection nobody will read are answered with a reset:
+        // the sender learns that no one took them.
+        if self.app_gone && bytes != 0 && self.state != State.TimeWait {
+            reset_reply(self.local, self.remote, &header, bytes, &var sink)
+            self.end(CallError.NoConnection)
+            return TcpDrop.DataAfterClose
         }
 
         // Seventh and eighth, the text and the FIN. What lies past the next
@@ -1279,12 +1367,33 @@ extension Connection {
         return
     }
 
-    /// Ends the connection for `why`, which calls on its id answer.
+    /// Ends the connection for `why`, which calls on its id answer. What had
+    /// arrived and is not read can still be read after a reset, a timeout or
+    /// the loss of the address (`kept`).
     func end(&var self, why: CallError) {
         self.state = State.Closed
         self.ended = why
         self.timer_on = false
         self.persist_on = false
+        self.kept = (why == CallError.Reset || why == CallError.TimedOut ||
+                     why == CallError.NetworkDown) && self.has_reader()
+    }
+
+    /// Ends the connection once both FINs are done, as `NoConnection`. What
+    /// the peer sent and is not read can still be read, for as long as the
+    /// application is there: the last read answers `NoConnection` as well, the
+    /// end of the stream, where a reset's answers `Reset`.
+    func end_in_order(&var self) {
+        self.end(CallError.NoConnection)
+        self.kept = self.has_reader()
+    }
+
+    /// Whether bytes received and not read have an application to read them:
+    /// it has not closed the connection, and is not a connection a listener
+    /// made and nobody accepted.
+    func has_reader(&self) -> Bool {
+        self.recv_len > 0 && not self.app_gone &&
+            not (self.passive && not self.accepted)
     }
 
     /// Takes in an acknowledgment of `ack`, past SND.UNA and at most
@@ -1365,6 +1474,25 @@ extension Connection {
     func fin_acked(&self) -> Bool {
         self.fin_queued && self.send_len == 0 &&
             self.snd_una == (self.data_seq &+ 1)
+    }
+
+    /// The sequence number a reset of the peer's carries: SND.MAX, where the
+    /// peer's RCV.NXT is. While zero-window probes are sent SND.MAX is a byte
+    /// past it, since the peer does not take the probe, and its window is shut:
+    /// SND.UNA is then the number a reset is accepted at.
+    func reset_seq(&self) -> UInt32 {
+        if self.persist_on && self.probes != 0 {
+            self.snd_una
+        } else {
+            self.snd_max
+        }
+    }
+
+    /// Whether every byte sent is acknowledged, the FIN's too, and none is
+    /// left to send: a reset then loses nothing the peer has not got.
+    func everything_acked(&self) -> Bool {
+        self.snd_una == self.snd_max && self.send_len == 0 &&
+            (not self.fin_queued || self.fin_acked())
     }
 
     /// Whether the state takes data and a FIN: the peer has not sent its FIN.
@@ -1688,7 +1816,7 @@ extension Connection {
                                 push: Push) -> Result<Void, SegmentError> {
         if self.state == State.Closed {
             if self.reset_owed {
-                try self.send(self.snd_max, 0, RST, &var sink)
+                try self.send(self.reset_at, 0, RST, &var sink)
                 self.reset_owed = false
             }
             return
@@ -1732,7 +1860,7 @@ extension Connection {
                 let n = unsent.min(mss).min(room)
                 let idle = self.snd_nxt == self.snd_una
                 let fits = n == mss || (idle && unsent <= room) ||
-                    (idle && 2 * n >= (self.max_wnd as Int))
+                    (idle && 2 * n >= (self.max_wnd as Int)) || self.nodelay
                 if n > 0 && (fits || push != Push.Normal) {
                     let last = off + n == self.send_len
                     var flags = ACK
@@ -1821,10 +1949,11 @@ extension Connection {
         self.timing = false
     }
 
-    /// Sends a keepalive when the connection has heard nothing for
-    /// `KEEPALIVE_IDLE_MS`, and again each `KEEPALIVE_INTERVAL_MS` that the
-    /// peer does not answer; the `KEEPALIVE_PROBES`th unanswered one, and
-    /// the interval after it, gives the connection up. A keepalive is an
+    /// Sends a keepalive when the connection has heard nothing for its idle
+    /// time (`KEEPALIVE_IDLE_MS` unless set), and again each interval
+    /// (`KEEPALIVE_INTERVAL_MS`) that the peer does not answer; the last
+    /// unanswered one allowed (`KEEPALIVE_PROBES`), and the interval after it,
+    /// gives the connection up. A keepalive is an
     /// acknowledgment with no data, one sequence number before SND.UNA, so
     /// a live peer answers it with an acknowledgment (RFC 9293 §3.8.4). Only
     /// a connection with nothing in flight, or with data held back by a
@@ -1843,12 +1972,12 @@ extension Connection {
             return
         }
         if self.keepalives == 0 {
-            if elapsed(now, self.heard_at) < KEEPALIVE_IDLE_MS {
+            if elapsed(now, self.heard_at) < self.keep_idle {
                 return
             }
-        } else if elapsed(now, self.keepalive_at) < KEEPALIVE_INTERVAL_MS {
+        } else if elapsed(now, self.keepalive_at) < self.keep_interval {
             return
-        } else if self.keepalives >= KEEPALIVE_PROBES {
+        } else if self.keepalives >= self.keep_probes {
             self.end(CallError.TimedOut)
             return
         }
@@ -1857,19 +1986,20 @@ extension Connection {
         let _ = self.send(self.snd_una &- 1, self.rcv_nxt, ACK, &var sink)
     }
 
-    /// Ages the connection at `now`: TIME-WAIT's end, FIN-WAIT-2's, the
-    /// persist timer's probes or else the retransmission timer, data the
-    /// silly window rule has held back too long, and the keepalives.
+    /// Ages the connection at `now`: TIME-WAIT's end, the end of the time a
+    /// closed connection has, the persist timer's probes or else the
+    /// retransmission timer, data the silly window rule has held back too
+    /// long, and the keepalives.
     func tick<S: SegmentSink>(&var self, now: UInt64, sink: &var S) {
         if self.state == State.TimeWait {
             if elapsed(now, self.time_wait_at) >= TIME_WAIT_MS {
-                self.end(CallError.NoConnection)
+                self.end_in_order()
             }
             return
         }
-        if self.state == State.FinWait2 &&
-           elapsed(now, self.fin_wait_2_at) >= FIN_WAIT_2_MS {
-            self.end(CallError.NoConnection)
+        if self.app_gone && self.state != State.Closed &&
+           elapsed(now, self.closed_at) >= CLOSE_LIFETIME_MS {
+            self.give_up(now, &var sink)
             return
         }
         if self.persist_on {
@@ -1901,6 +2031,42 @@ extension Connection {
         }
         self.keepalive = on
         self.keepalives = 0
+        return
+    }
+
+    /// Sets the keepalive's idle time and interval, in milliseconds, and the
+    /// unanswered keepalives it sends before the connection is given up. A
+    /// time must lie between `KEEPALIVE_MIN_MS` and `KEEPALIVE_MAX_MS`, and
+    /// the count between one and `KEEPALIVE_MAX_PROBES`; otherwise nothing
+    /// changes (`BadValue`). A run of keepalives under way goes on under the
+    /// new times.
+    func set_keepalive_times(&var self, idle_ms: UInt64, interval_ms: UInt64,
+                             probes: UInt32) -> Result<Void, CallError> {
+        if self.state == State.Listen {
+            return CallError.Listening
+        }
+        if idle_ms < KEEPALIVE_MIN_MS || idle_ms > KEEPALIVE_MAX_MS ||
+           interval_ms < KEEPALIVE_MIN_MS || interval_ms > KEEPALIVE_MAX_MS ||
+           probes == 0 || probes > KEEPALIVE_MAX_PROBES {
+            return CallError.BadValue
+        }
+        self.keep_idle = idle_ms
+        self.keep_interval = interval_ms
+        self.keep_probes = probes
+        return
+    }
+
+    /// Turns the delay of short segments off or on. Off, a short segment goes
+    /// as soon as the windows allow, and what the rule had held back goes now.
+    func set_nodelay<S: SegmentSink>(&var self, on: Bool, now: UInt64,
+                                     sink: &var S) -> Result<Void, CallError> {
+        if self.state == State.Listen {
+            return CallError.Listening
+        }
+        self.nodelay = on
+        if on {
+            let _ = self.output(now, &var sink, Push.Normal)
+        }
         return
     }
 
@@ -1984,10 +2150,8 @@ extension Connection {
     /// RFC 9293 §3.10.3: RECEIVE. Copies the data waiting into `into`, as
     /// much as fits, and answers how much: 0 once the peer's FIN is taken and
     /// nothing is left, which is why an `into` of no bytes is refused
-    /// (`NoRoom`). Opening the window this way is announced when it moves the
-    /// right edge (RFC 9293 §3.8.6.2.2).
-    func read<S: SegmentSink>(&var self, into: &var [UInt8], now: UInt64,
-                              sink: &var S) -> Result<Int, CallError> {
+    /// (`NoRoom`). Nothing is taken: `discard` takes what a look has seen.
+    func peek(&self, into: &var [UInt8]) -> Result<Int, CallError> {
         if self.state == State.Listen {
             return CallError.Listening
         }
@@ -2006,8 +2170,27 @@ extension Connection {
             into[i] = self.recv_buf[(self.recv_head + i) % RECEIVE_BUFFER]
             i = i + 1
         }
+        return n
+    }
+
+    /// Takes `n` bytes of what `peek` showed: they are read. Opening the
+    /// window this way is announced when it moves the right edge (RFC 9293
+    /// §3.8.6.2.2). A connection that ended and was kept for its bytes is
+    /// given up once the last is taken. `BadValue` when `n` is more than is
+    /// waiting.
+    func discard<S: SegmentSink>(&var self, n: Int, now: UInt64,
+                                 sink: &var S) -> Result<Void, CallError> {
+        if n < 0 || n > self.recv_len {
+            return CallError.BadValue
+        }
+        if n == 0 {
+            return
+        }
         self.recv_head = (self.recv_head + n) % RECEIVE_BUFFER
         self.recv_len = self.recv_len - n
+        if self.state == State.Closed && self.recv_len == 0 {
+            self.kept = false
+        }
         if self.takes_text() {
             let room = RECEIVE_BUFFER - self.recv_len
             let offered = (self.rcv_adv &- self.rcv_nxt) as Int
@@ -2018,33 +2201,90 @@ extension Connection {
                 let _ = self.output(now, &var sink, Push.Normal)
             }
         }
+        return
+    }
+
+    /// RFC 9293 §3.10.3: RECEIVE. Takes the data waiting into `into`, as
+    /// much as fits, and answers how much.
+    func read<S: SegmentSink>(&var self, into: &var [UInt8], now: UInt64,
+                              sink: &var S) -> Result<Int, CallError> {
+        let n = try self.peek(&var into)
+        try self.discard(n, now, &var sink)
         return n
     }
 
-    /// RFC 9293 §3.10.4: CLOSE. A synchronized connection queues its FIN
-    /// behind its data.
+    /// RFC 9293 §3.10.4: CLOSE, as the application's last word on the
+    /// connection ends: a synchronized connection queues its FIN behind its
+    /// data, and the direction it receives in is shut for good. Bytes
+    /// received and not read, which nobody will now read, are answered with a
+    /// reset in place of the FIN. What is left to send has `CLOSE_LIFETIME_MS`
+    /// from now to be sent and acknowledged, and the peer's FIN to come, or
+    /// the connection is reset.
     func close<S: SegmentSink>(&var self, now: UInt64,
                                sink: &var S) -> Result<Void, CallError> {
+        if self.app_gone {
+            return CallError.NoConnection
+        }
+        if self.state == State.Closed {
+            // What a reset or a timeout kept to be read is let go.
+            self.kept = false
+            self.recv_len = 0
+            return
+        }
+        if self.recv_len > 0 && self.state != State.TimeWait &&
+           self.state != State.SynSent && self.state != State.Listen {
+            self.give_up(now, &var sink)
+            return
+        }
+        match self.state {
+            case SynReceived -> self.queue_fin(State.FinWait1),
+            case Established -> self.queue_fin(State.FinWait1),
+            case CloseWait -> self.queue_fin(State.LastAck),
+            case _ -> {},
+        }
+        if self.state == State.Listen || self.state == State.SynSent {
+            self.end(CallError.NoConnection)
+            return
+        }
+        self.app_gone = true
+        self.closed_at = now
+        let _ = self.output(now, &var sink, Push.Normal)
+        return
+    }
+
+    /// Queues the FIN behind the data and moves to `next`.
+    func queue_fin(&var self, next: State) {
+        self.fin_queued = true
+        self.state = next
+    }
+
+    /// RFC 9293 §3.10.4: CLOSE of the sending direction alone: a synchronized
+    /// connection queues its FIN behind its data, and goes on receiving until
+    /// the peer's. The application is still there, so nothing bounds the time
+    /// it takes.
+    func shutdown<S: SegmentSink>(&var self, now: UInt64,
+                                  sink: &var S) -> Result<Void, CallError> {
         match self.state {
             case Closed -> return CallError.NoConnection,
             case Listen -> self.end(CallError.NoConnection),
             case SynSent -> self.end(CallError.NoConnection),
-            case SynReceived -> {
-                self.fin_queued = true
-                self.state = State.FinWait1
-            },
-            case Established -> {
-                self.fin_queued = true
-                self.state = State.FinWait1
-            },
-            case CloseWait -> {
-                self.fin_queued = true
-                self.state = State.LastAck
-            },
+            case SynReceived -> self.queue_fin(State.FinWait1),
+            case Established -> self.queue_fin(State.FinWait1),
+            case CloseWait -> self.queue_fin(State.LastAck),
             case _ -> return CallError.Closing,
         }
         let _ = self.output(now, &var sink, Push.Normal)
         return
+    }
+
+    /// Ends the connection and resets its peer, which knows of it: the reset
+    /// goes now if the sink takes it and with the next `output` if not, and
+    /// the slot is not taken again until it has gone.
+    func give_up<S: SegmentSink>(&var self, now: UInt64, sink: &var S) {
+        self.reset_at = self.reset_seq()
+        self.end(CallError.NoConnection)
+        self.reset_owed = true
+        let _ = self.output(now, &var sink, Push.Normal)
     }
 
     /// RFC 9293 §3.10.5: ABORT. A connection the peer knows of owes it a
@@ -2053,6 +2293,13 @@ extension Connection {
     /// has gone.
     func abort<S: SegmentSink>(&var self,
                                sink: &var S) -> Result<Void, CallError> {
+        if self.state == State.Closed && self.kept {
+            // What a reset, a timeout or an end in order kept to be read is
+            // let go: nobody will read it now.
+            self.kept = false
+            self.recv_len = 0
+            return
+        }
         let known = match self.state {
             case Closed -> { return CallError.NoConnection },
             case SynReceived -> true,
@@ -2062,6 +2309,7 @@ extension Connection {
             case CloseWait -> true,
             case _ -> false,
         }
+        self.reset_at = self.reset_seq()
         self.end(CallError.NoConnection)
         self.reset_owed = known
         let _ = self.output(0, &var sink, Push.Normal)
@@ -2132,6 +2380,9 @@ public struct Table {
     /// middle of the range so that neither runs out.
     private queue_tail: UInt64,
     private queue_head: UInt64,
+    /// How many closed connections with bytes unsent or unacknowledged a
+    /// connection of our own took the place of.
+    private lost: UInt32,
 }
 
 extension Table {
@@ -2142,7 +2393,7 @@ extension Table {
               generations: [0; CONNECTIONS], min_rto: min_rto_ms,
               port_f0: 0, port_f1: 0, port_g0: 0, port_g1: 0,
               ports_keyed: false, buckets: [0; PORT_BUCKETS],
-              queue_tail: QUEUE_START + 1, queue_head: QUEUE_START)
+              queue_tail: QUEUE_START + 1, queue_head: QUEUE_START, lost: 0)
     }
 
     /// Gives the table the keys its ephemeral ports are drawn under (RFC
@@ -2204,7 +2455,7 @@ extension Table {
         if port == 0 && not self.ports_keyed {
             return OpenError.NoSecret
         }
-        guard let i = self.free_slot() else { return OpenError.Full }
+        guard let i = self.free_slot(false) else { return OpenError.Full }
         let chosen = if port == 0 {
             self.ephemeral_port(addr, SocketAddr(addr: Ipv4Addr.unspecified(),
                                                  port: 0))
@@ -2318,7 +2569,8 @@ extension Table {
             &var self, local: SocketAddr, remote: SocketAddr, now: UInt64,
             isn: &var I, sink: &var S) -> Result<ConnId, OpenError> {
         try self.check_open(local, remote)
-        guard let i = self.free_slot() else { return OpenError.Full }
+        guard let i = self.free_slot(true) else { return OpenError.Full }
+        self.retire(i, &var sink)
         let iss = isn.isn(local, remote)
         let id = self.occupy(i, Connection.begin(State.SynSent, local, remote,
                                                  iss, self.min_rto))
@@ -2353,7 +2605,7 @@ extension Table {
     public func write<S: SegmentSink>(&var self, id: ConnId, data: &[UInt8],
                                       now: UInt64,
                                       sink: &var S) -> Result<Int, CallError> {
-        let i = try self.used(id)
+        let i = try self.live(id)
         self.slots[i].write(&data, now, &var sink)
     }
 
@@ -2364,15 +2616,54 @@ extension Table {
     public func read<S: SegmentSink>(&var self, id: ConnId,
                                      into: &var [UInt8], now: UInt64,
                                      sink: &var S) -> Result<Int, CallError> {
-        let i = try self.used(id)
+        let i = try self.readable(id)
         self.slots[i].read(&var into, now, &var sink)
     }
 
-    /// RFC 9293 §3.10.4's CLOSE of connection or listener `id` at `now`. A
-    /// listener's connections not yet accepted are aborted with it.
+    /// What `read` would answer, with nothing taken: copies the data waiting
+    /// into `into`, as much as fits, and answers how much. `discard` takes it.
+    public func peek(&self, id: ConnId,
+                     into: &var [UInt8]) -> Result<Int, CallError> {
+        let i = try self.readable(id)
+        self.slots[i].peek(&var into)
+    }
+
+    /// Takes `n` bytes of those `peek` showed, as `read` does: a `BadValue`
+    /// when fewer than `n` are waiting.
+    public func discard<S: SegmentSink>(&var self, id: ConnId, n: Int,
+                                        now: UInt64,
+                                        sink: &var S) -> Result<Void, CallError> {
+        let i = try self.readable(id)
+        self.slots[i].discard(n, now, &var sink)
+    }
+
+    /// RFC 9293 §3.10.4's CLOSE of the sending direction of connection or
+    /// listener `id` at `now`: a connection's FIN follows its data, and what
+    /// the peer sends goes on being read. A listener's connections not yet
+    /// accepted are aborted with it. The application is still there, so the
+    /// connection lives as long as it does.
+    public func shutdown<S: SegmentSink>(
+            &var self, id: ConnId, now: UInt64,
+            sink: &var S) -> Result<Void, CallError> {
+        let i = try self.live(id)
+        if self.slots[i].state == State.Listen {
+            self.abort_spawned(i, &var sink)
+        }
+        self.slots[i].shutdown(now, &var sink)
+    }
+
+    /// CLOSE of connection or listener `id` at `now`, as the application's
+    /// last word: the connection's FIN follows its data, and `id` is of no
+    /// further use. What the peer sends from now on is answered with a reset,
+    /// as is a close that leaves received bytes unread, and the connection has
+    /// `CLOSE_LIFETIME_MS` to send what is left, have it acknowledged and
+    /// hear the peer's FIN. Its slot counts as free: a new connection takes it
+    /// when there is no other (`free_slot`). A listener's connections not yet
+    /// accepted are aborted with it. The bytes of a connection that a reset
+    /// kept are let go.
     public func close<S: SegmentSink>(&var self, id: ConnId, now: UInt64,
                                       sink: &var S) -> Result<Void, CallError> {
-        let i = try self.used(id)
+        let i = try self.readable(id)
         if self.slots[i].state == State.Listen {
             self.abort_spawned(i, &var sink)
         }
@@ -2387,17 +2678,79 @@ extension Table {
     /// listener has none: `Listening`.
     public func set_keepalive(&var self, id: ConnId, on: Bool,
                               now: UInt64) -> Result<Void, CallError> {
-        let i = try self.used(id)
+        let i = try self.live(id)
         self.slots[i].set_keepalive(on, now)
+    }
+
+    /// Sets connection `id`'s keepalive idle time, interval and count of
+    /// keepalives unanswered before it is given up (`Connection.
+    /// set_keepalive_times`); `BadValue` for one out of range, `Listening` for
+    /// a listener.
+    public func set_keepalive_times(&var self, id: ConnId, idle_ms: UInt64,
+                                    interval_ms: UInt64,
+                                    probes: UInt32) -> Result<Void, CallError> {
+        let i = try self.live(id)
+        self.slots[i].set_keepalive_times(idle_ms, interval_ms, probes)
+    }
+
+    /// Turns the delay of short segments off or on for connection `id`; what
+    /// it held back goes at once when it is turned off.
+    public func set_nodelay<S: SegmentSink>(
+            &var self, id: ConnId, on: Bool, now: UInt64,
+            sink: &var S) -> Result<Void, CallError> {
+        let i = try self.live(id)
+        self.slots[i].set_nodelay(on, now, &var sink)
+    }
+
+    /// Ends every connection made from `addr`, which the interface has lost,
+    /// with `CallError.NetworkDown`: nothing could be sent from it, so no
+    /// reset goes. Listeners stay, the connections they made and did not
+    /// hand out among those that end, and so does every connection from
+    /// another address, 127.0.0.1's among them.
+    public func addr_lost(&var self, addr: Ipv4Addr) {
+        var i = 0
+        while i < CONNECTIONS {
+            if self.slots[i].state != State.Closed &&
+               self.slots[i].state != State.Listen &&
+               self.slots[i].local.addr == addr {
+                self.slots[i].end(CallError.NetworkDown)
+            } else if self.slots[i].state == State.Closed &&
+                      self.slots[i].reset_owed &&
+                      self.slots[i].local.addr == addr {
+                self.slots[i].reset_owed = false
+            }
+            i = i + 1
+        }
+    }
+
+    /// How many connections have ended and wait, in their places, for their
+    /// application to read what they received: `read`, `close` and `abort`
+    /// give each place back.
+    public func kept(&self) -> Int {
+        var n = 0
+        var i = 0
+        while i < CONNECTIONS {
+            if self.slots[i].state == State.Closed && self.slots[i].kept {
+                n = n + 1
+            }
+            i = i + 1
+        }
+        n
+    }
+
+    /// How many closed connections that still had bytes unsent or
+    /// unacknowledged a connection of our own has taken the place of.
+    public func closed_lost(&self) -> UInt32 {
+        self.lost
     }
 
     /// RFC 9293 §3.10.5's ABORT of connection or listener `id`: it is
     /// CLOSED at once, and the peer, if it knows of the connection, is sent
     /// a reset. A listener's connections not yet accepted are aborted with
-    /// it.
+    /// it, and the bytes a connection that ended was kept for are let go.
     public func abort<S: SegmentSink>(&var self, id: ConnId,
                                       sink: &var S) -> Result<Void, CallError> {
-        let i = try self.used(id)
+        let i = try self.readable(id)
         if self.slots[i].state == State.Listen {
             self.abort_spawned(i, &var sink)
         }
@@ -2522,7 +2875,7 @@ extension Table {
     /// `WouldBlock`.
     public func skip_sequence(&var self, id: ConnId,
                               by: UInt32) -> Result<Void, CallError> {
-        let i = try self.used(id)
+        let i = try self.live(id)
         self.slots[i].skip_sequence(by)
     }
 
@@ -2559,7 +2912,8 @@ extension Table {
         if self.unaccepted(l) >= self.slots[l].backlog {
             return TcpDrop.BacklogFull
         }
-        guard let i = self.free_slot() else { return TcpDrop.TableFull }
+        guard let i = self.free_slot(false) else { return TcpDrop.TableFull }
+        self.retire(i, &var sink)
         let iss = isn.isn(local, remote)
         var c = Connection.begin(State.SynReceived, local, remote, iss,
                                  self.min_rto)
@@ -2621,6 +2975,28 @@ extension Table {
             return self.slots[i].ended
         }
         return i
+    }
+
+    /// The slot of `id` while it names a connection its application has not
+    /// closed, which is what a call on it needs: a closed one is of no use.
+    func live(&self, id: ConnId) -> Result<Int, CallError> {
+        let i = try self.used(id)
+        if self.slots[i].app_gone {
+            return CallError.NoConnection
+        }
+        return i
+    }
+
+    /// The slot of `id` for a call only the application may make, which
+    /// includes reading what a reset or a timeout kept: the slot of a
+    /// connection that ended with bytes unread, which answers its ending
+    /// only to the call that finds none.
+    func readable(&self, id: ConnId) -> Result<Int, CallError> {
+        let i = id.slot as Int
+        if self.generations[i] == id.generation && self.slots[i].kept {
+            return i
+        }
+        return try self.live(id)
     }
 
     /// The slot of the connection between `local` and `remote`. A listener
@@ -2695,13 +3071,19 @@ extension Table {
         }
     }
 
-    /// A CLOSED slot with no reset owed, or else the slot of the connection
-    /// longest in TIME-WAIT, or `None`.
-    func free_slot(&self) -> Int? {
+    /// The slot a new connection takes, or `None`. A CLOSED slot with no
+    /// reset owed and no bytes kept for reading is first. Without one, the
+    /// slot of the connection in TIME-WAIT that has no bytes its application
+    /// can still read, the longest there, which has nothing to lose; then the
+    /// slot of a connection that is closed (its application is gone) and the
+    /// longest closed, first of those whose every byte, the FIN's too, is
+    /// acknowledged, and last, only when `allow_loss`, of those with bytes
+    /// unsent or unacknowledged, whose data is then lost.
+    func free_slot(&self, allow_loss: Bool) -> Int? {
         var i = 0
         while i < CONNECTIONS {
             if self.slots[i].state == State.Closed &&
-               not self.slots[i].reset_owed {
+               not self.slots[i].reset_owed && not self.slots[i].kept {
                 return i
             }
             i = i + 1
@@ -2709,7 +3091,8 @@ extension Table {
         var oldest: Int? = None
         i = 0
         while i < CONNECTIONS {
-            if self.slots[i].state == State.TimeWait {
+            if self.slots[i].state == State.TimeWait &&
+               not self.slots[i].has_reader() {
                 let older = if let o = oldest {
                     self.slots[i].time_wait_at < self.slots[o].time_wait_at
                 } else {
@@ -2719,6 +3102,52 @@ extension Table {
             }
             i = i + 1
         }
+        if oldest != None {
+            return oldest
+        }
+        i = 0
+        while i < CONNECTIONS {
+            if self.slots[i].app_gone && self.slots[i].state != State.Closed &&
+               self.slots[i].everything_acked() {
+                let older = if let o = oldest {
+                    self.slots[i].closed_at < self.slots[o].closed_at
+                } else {
+                    true
+                }
+                if older { oldest = i }
+            }
+            i = i + 1
+        }
+        if oldest != None || not allow_loss {
+            return oldest
+        }
+        i = 0
+        while i < CONNECTIONS {
+            if self.slots[i].app_gone && self.slots[i].state != State.Closed {
+                let older = if let o = oldest {
+                    self.slots[i].closed_at < self.slots[o].closed_at
+                } else {
+                    true
+                }
+                if older { oldest = i }
+            }
+            i = i + 1
+        }
         oldest
+    }
+
+    /// Makes slot `i`, which `free_slot` gave, ready for its new occupant: a
+    /// connection that is still there is reset, since its peer knows of it
+    /// (TIME-WAIT's is not), and one with bytes unsent or unacknowledged is
+    /// counted lost.
+    func retire<S: SegmentSink>(&var self, i: Int, sink: &var S) {
+        if self.slots[i].state == State.Closed ||
+           self.slots[i].state == State.TimeWait {
+            return
+        }
+        if not self.slots[i].everything_acked() {
+            self.lost = count_up(self.lost)
+        }
+        let _ = self.slots[i].send(self.slots[i].reset_seq(), 0, RST, &var sink)
     }
 }

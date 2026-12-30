@@ -5,7 +5,7 @@
 // client gone holding a connection, which is aborted and its peer reset; an
 // abandoned TcpConnect, whose id is free again; and when the server is idle.
 
-import netserve.bench.{Bench, ECHO_PORT, Got, peer_ip}
+import netserve.bench.{Bench, ECHO_PORT, Got, peer_ip, static_setup}
 import sockproto.{SockBody, SockOp, SockStatus, accepted_reply, listening_reply, opened_reply,
                   received_reply}
 import netstack.{CallError, Ipv4Addr, SocketAddr}
@@ -374,11 +374,11 @@ func close_undrained() {
         t = t + 1
     }
     check(b.peer_bytes == 6 * 2048, "every slot reached the peer before the FIN")
-    // The peer's own FIN waits behind the echo, which the application never
-    // reads: its reading the end of the stream is the orderly close.
-    let st = b.peer_state(0)
-    check((st == State.CloseWait || st == State.LastAck || st == State.Closed) &&
-          b.peer_refusal(0) != CallError.Reset, "and the close was orderly")
+    // The peer echoes what it read, to a connection nobody will read now:
+    // each echo is answered with a reset, which is how the peer learns that
+    // no one took it.
+    check(b.peer_refusal(0) == CallError.Reset,
+          "and what the peer echoes after the close is reset")
 }
 
 /// The client gone with slots undrained: its connection is reset.
@@ -389,7 +389,51 @@ func gone_undrained() {
     check(b.peer_refusal(0) == CallError.Reset, "a gone client's connection is reset")
 }
 
+/// A client that connects, sends a line, is reset by the peer and goes
+/// without reading leaves no place held: twelve in turn each get a
+/// connection.
+func twelve_clients() {
+    var b = Bench(clients: 12, setup: static_setup())
+    var k = 0
+    while k < 12 {
+        let _ = b.attach(k)
+        let c = connect_to(&var b, k, peer_ip(), ECHO_PORT)
+        b.pump()
+        check(b.answered(c) && b.status(c) == SockStatus.Ok as UInt8,
+              "client {k} is given a connection")
+        let id = connected_id(&b, c)
+        let s = b.send_text(k, id, None, "a line")
+        b.pump()
+        check(refused(&b, s, SockStatus.Ok), "the line is sent")
+        b.peer_abort(k)
+        check(b.server.value().tcp_kept() == 1, "the echo waits unread in a reset connection")
+        b.gone(k)
+        check(b.server.value().tcp_kept() == 0, "and goes with the client")
+        k = k + 1
+    }
+}
+
+/// The address lost while connections hold bytes their clients have not
+/// read.
+func lost_lease() {
+    var b = Bench(clients: 3, setup: static_setup())
+    var k = 0
+    while k < 3 {
+        let _ = b.attach(k)
+        let c = connect_to(&var b, k, peer_ip(), ECHO_PORT)
+        b.pump()
+        let id = connected_id(&b, c)
+        let _ = b.send_text(k, id, None, "a line")
+        b.pump()
+        k = k + 1
+    }
+    b.cut_link()
+    check(b.server.value().tcp_kept() == 0, "no place is held for a client that cannot read")
+}
+
 func main() {
+    twelve_clients()
+    lost_lease()
     undelivered_connect()
     undelivered_accept()
     abandoned_connects_abort()

@@ -19,7 +19,7 @@ import netstack.siphash.{siphash}
 import netstack.tcp
 import netstack.tcp.{ACK, FIN, Header, PSH, RST, SYN, TcpDrop}
 import netstack.tcpconn.{
-    CallError, ConnId, DATA_RETRIES, FIN_WAIT_2_MS, HANDSHAKE_RTO_MS,
+    CallError, ConnId, DATA_RETRIES, CLOSE_LIFETIME_MS, HANDSHAKE_RTO_MS,
     IsnSource, KEEPALIVE_IDLE_MS, KEEPALIVE_INTERVAL_MS, KEEPALIVE_PROBES,
     MAX_CWND, MAX_RTO_MS, MIN_RTO_MS, MIN_SEND_MSS, OOO_RANGES,
     SEND_BUFFER, SWS_OVERRIDE_MS, SYN_ACK_RETRIES, SYN_RETRIES, SegmentError,
@@ -314,7 +314,7 @@ extension Rig {
         var table = Table(min_rto_ms: min_rto)
         var out = Recorder.fresh()
         let gone = try! table.listen(1)
-        let _ = table.close(gone, 0, &var out)
+        let _ = table.shutdown(gone, 0, &var out)
         Rig(table: table, id: gone, out: out, isn: FixedIsn(value: 1000),
             written: 0, read_so_far: 0)
     }
@@ -828,7 +828,7 @@ func handshake_retransmitted() {
     // The FIN, sent again.
     var f = connected(1460, 8192, MIN_RTO_MS, 0)
     let fin: [Want; 1] = [w(1001, 9001, FIN | ACK, 4096, 0, 0, 0x50E7)]
-    check(taken(f.table.close(f.id, 0, &var f.out)) && f.out.got(&fin),
+    check(taken(f.table.shutdown(f.id, 0, &var f.out)) && f.out.got(&fin),
           "the FIN")
     f.poll(999)
     check(f.out.silent(), "not before the timeout")
@@ -847,7 +847,7 @@ func handshake_retransmitted() {
     early.id = early.table.find(end_a(), end_b())!
     early.out.forget()
     check(early.write(600) == 600 && early.out.silent(), "data in SYN-RECEIVED")
-    check(taken(early.table.close(early.id, 0, &var early.out)) &&
+    check(taken(early.table.shutdown(early.id, 0, &var early.out)) &&
           early.out.silent() && early.state() == State.FinWait1,
           "and a close behind it, a full segment's worth waiting too")
     let head536: [Want; 1] = [w(1001, 9001, ACK, 4096, 0, 536, 0x2350)]
@@ -861,7 +861,7 @@ func handshake_retransmitted() {
     var sf = listening()
     let _ = sf.feed(&from_b(9000, 0, SYN))
     sf.id = sf.table.find(end_a(), end_b())!
-    let _ = sf.table.close(sf.id, 0, &var sf.out)
+    let _ = sf.table.shutdown(sf.id, 0, &var sf.out)
     sf.out.forget()
     sf.poll(1000)
     check(sf.out.got_bytes(&A_SYN_ACK), "the SYN,ACK alone, not the FIN with it")
@@ -871,7 +871,7 @@ func handshake_retransmitted() {
     check(d.write(150) == 150, "data")
     let head: [Want; 1] = [w(1001, 9001, ACK, 4096, 0, 100, 0x09DF)]
     check(d.out.got(&head), "its first segment")
-    check(taken(d.table.close(d.id, 0, &var d.out)) && d.out.silent() &&
+    check(taken(d.table.shutdown(d.id, 0, &var d.out)) && d.out.silent() &&
           d.state() == State.FinWait1, "the FIN waits behind the data")
     let tail: [Want; 1] = [w(1101, 9001, ACK | PSH | FIN, 4096, 100, 50, 0x65AF)]
     check(taken(d.feed(&from_b(9001, 1101, ACK))) && d.out.got(&tail),
@@ -1003,7 +1003,7 @@ func calls() {
           l.state() == State.CloseWait && is_ok(l.read_at(10, 0), 0),
           "once the peer is done, a read answers the end")
     check(l.write(5) == 5, "CLOSE-WAIT still writes")
-    let _ = l.table.close(l.id, 0, &var l.out)
+    let _ = l.table.shutdown(l.id, 0, &var l.out)
     check(refused(l.write_at(5, 0), CallError.Closing), "a closed connection does not")
 
     // A write is taken as far as the buffer goes.
@@ -1034,7 +1034,7 @@ func calls() {
     let orphan = c.table.find(end_a(), end_b())!
     c.out.forget()
     let rst: [Want; 1] = [w(1001, 0, RST, 0, 0, 0, 0x841D)]
-    check(taken(c.table.close(c.id, 0, &var c.out)) && c.out.got(&rst) &&
+    check(taken(c.table.shutdown(c.id, 0, &var c.out)) && c.out.got(&rst) &&
           c.table.state(orphan) == State.Closed,
           "an unaccepted connection is reset with its listener")
     var turned = listening()
@@ -1073,7 +1073,7 @@ func calls() {
           "a port in use is skipped")
     var again = keyed_ports()
     let gone = try! again.listen(first)
-    let _ = again.close(gone, 0, &var po)
+    let _ = again.shutdown(gone, 0, &var po)
     check(again.ephemeral_port(ip_a(), end_b()) == first,
           "a closed one's port is free")
     var apart = keyed_ports()
@@ -1089,7 +1089,7 @@ func calls() {
     let _ = kept.feed(&from_b(9001, 1001, ACK))
     let mine = try! kept.table.accept(kept.id)
     kept.out.forget()
-    check(taken(kept.table.close(kept.id, 0, &var kept.out)) &&
+    check(taken(kept.table.shutdown(kept.id, 0, &var kept.out)) &&
           kept.out.silent() && kept.table.state(mine) == State.Established,
           "an accepted one outlives its listener")
 }
@@ -1104,7 +1104,7 @@ func closing_sends() {
     var r = connected(100, 8192, MIN_RTO_MS, 0)
     check(r.write(250) == 250, "the write")
     r.out.forget()
-    check(taken(r.table.close(r.id, 0, &var r.out)) && r.out.silent(),
+    check(taken(r.table.shutdown(r.id, 0, &var r.out)) && r.out.silent(),
           "the FIN waits behind the tail")
     let ack_fin: [Want; 1] = [w(1201, 9002, ACK, 4096, 0, 0, 0x501F)]
     check(taken(r.feed_at(&from_b(9001, 1001, FIN | ACK), 10)) &&
@@ -1470,7 +1470,7 @@ func fast_retransmit() {
     while k < 2 {
         var f = four_in_flight()
         let fin: [Want; 1] = [w(1401, 9001, FIN | ACK, 4096, 0, 0, 0x4F57)]
-        check(taken(f.table.close(f.id, 0, &var f.out)) && f.out.got(&fin),
+        check(taken(f.table.shutdown(f.id, 0, &var f.out)) && f.out.got(&fin),
               "the FIN behind the data")
         let una: UInt32 = if k == 0 { 1301 } else { 1401 }
         let at_una = from_b(9001, una, ACK)
@@ -1512,7 +1512,7 @@ func duplicates_defined() {
     var early = listening()
     let _ = early.feed(&from_b(9000, 0, SYN))
     early.id = early.table.find(end_a(), end_b())!
-    let _ = early.table.close(early.id, 0, &var early.out)
+    let _ = early.table.shutdown(early.id, 0, &var early.out)
     let _ = early.feed(&from_b(9001, 1000, ACK))
     check(early.status().dupacks == 0 && early.state() == State.FinWait1,
           "before the SYN is acknowledged")
@@ -1794,7 +1794,7 @@ func resend_sent_only() {
     // again without it, and the FIN after.
     var f = four_in_flight()
     f.out.room = 0
-    let _ = f.table.close(f.id, 0, &var f.out)
+    let _ = f.table.shutdown(f.id, 0, &var f.out)
     let _ = f.feed(&from_b(9001, 1301, ACK))
     let at = from_b(9001, 1301, ACK)
     let _ = f.feed(&at)
@@ -1830,7 +1830,7 @@ func inflation_rounds_up() {
 /// timeout had set, carries over.
 func recycled_slot() {
     var r = four_in_flight()
-    let _ = r.table.close(r.id, 0, &var r.out)
+    let _ = r.table.shutdown(r.id, 0, &var r.out)
     r.poll(1000)
     let _ = r.feed_at(&from_b(9001, 1402, FIN | ACK), 1100)
     check(r.status().ssthresh == 200 && r.status().cwnd == 200 &&
@@ -1842,7 +1842,7 @@ func recycled_slot() {
         let peer = SocketAddr(addr: ip_b(), port: port)
         let id = try! r.table.connect(end_a(), peer, now, &var r.isn, &var r.out)
         let _ = r.feed_at(&from_b(9000, 1001, SYN | ACK, 0, 8192, 0, port, 100), now)
-        let _ = r.table.close(id, now, &var r.out)
+        let _ = r.table.shutdown(id, now, &var r.out)
         let _ = r.feed_at(&from_b(9001, 1002, FIN | ACK, 0, 8192, 0, port), now)
         check(r.table.state(id) == State.TimeWait, "each of the others in TIME-WAIT")
         port = port + 1
@@ -2273,7 +2273,7 @@ func persist_after_handshake() {
     r.id = r.table.find(end_a(), end_b())!
     r.out.forget()
     check(is_ok(r.write_at(10, 0), 10) &&
-          taken(r.table.close(r.id, 0, &var r.out)) &&
+          taken(r.table.shutdown(r.id, 0, &var r.out)) &&
           r.state() == State.FinWait1, "data and a close in SYN-RECEIVED")
     r.out.forget()
     r.poll(999)
@@ -2296,7 +2296,7 @@ func persist_owed() {
     // A FIN is not held by the window.
     var f = connected(1460, 0, MIN_RTO_MS, 0)
     let fin: [Want; 1] = [w(1001, 9001, FIN | ACK, 4096, 0, 0, 0x50E7)]
-    check(taken(f.table.close(f.id, 0, &var f.out)) && f.out.got(&fin),
+    check(taken(f.table.shutdown(f.id, 0, &var f.out)) && f.out.got(&fin),
           "the FIN goes into a shut window")
     f.poll(999)
     check(f.out.silent() && f.status().probes == 0, "and is not probed")
@@ -2449,8 +2449,19 @@ func keepalive_persist() {
 // FIN-WAIT-2
 // -----------------------------------------------------------------------------
 
-/// A connection that closed at 50 and whose FIN was acknowledged at 500.
+/// A connection that shut its sending side at 50 and whose FIN was
+/// acknowledged at 500.
 func fin_wait_2() -> Rig {
+    var r = connected(1460, 8192, MIN_RTO_MS, 0)
+    check(taken(r.table.shutdown(r.id, 50, &var r.out)), "shut down")
+    check(taken(r.feed_at(&from_b(9001, 1002, ACK), 500)) &&
+          r.state() == State.FinWait2, "the FIN acknowledged")
+    r.out.forget()
+    r
+}
+
+/// The same, closed at 50: its application is gone.
+func closed_fin_wait_2() -> Rig {
     var r = connected(1460, 8192, MIN_RTO_MS, 0)
     check(taken(r.table.close(r.id, 50, &var r.out)), "closed")
     check(taken(r.feed_at(&from_b(9001, 1002, ACK), 500)) &&
@@ -2460,45 +2471,52 @@ func fin_wait_2() -> Rig {
 }
 
 func fin_wait_2_timeout() {
-    var r = fin_wait_2()
-    r.poll(500 + FIN_WAIT_2_MS - 1)
+    // Shutting down one direction is no close: the application is there, and
+    // the connection waits for the peer's FIN as long as it does.
+    var s = fin_wait_2()
+    s.poll(500 + 10 * CLOSE_LIFETIME_MS)
+    check(s.out.silent() && s.state() == State.FinWait2,
+          "FIN-WAIT-2 of a shutdown waits for the peer's FIN")
+
+    // A close has CLOSE_LIFETIME_MS from the close, not from the
+    // acknowledgment of the FIN.
+    var r = closed_fin_wait_2()
+    r.poll(50 + CLOSE_LIFETIME_MS - 1)
     check(r.out.silent() && r.state() == State.FinWait2,
-          "FIN-WAIT-2 waits for the peer's FIN")
-    r.poll(500 + FIN_WAIT_2_MS)
-    check(r.out.silent() && r.state() == State.Closed &&
-          refused(r.table.status(r.id), CallError.NoConnection),
-          "and gives up, freeing the connection")
+          "FIN-WAIT-2 of a close waits for the peer's FIN")
+    r.poll(50 + CLOSE_LIFETIME_MS)
     let rst: [Want; 1] = [w(1002, 0, RST, 0, 0, 0, 0x841C)]
-    let late = r.feed_at(&from_b(9001, 1002, FIN | ACK), 501 + FIN_WAIT_2_MS)
+    check(r.out.got(&rst) && r.state() == State.Closed &&
+          refused(r.table.status(r.id), CallError.NoConnection),
+          "and gives up with a reset, freeing the connection")
+    let late = r.feed_at(&from_b(9001, 1002, FIN | ACK),
+                         51 + CLOSE_LIFETIME_MS)
     check(failed_with(late, TcpDrop.NoConnection) && r.out.got(&rst),
           "a FIN after that is answered with a reset")
 
     // The peer's FIN in time goes on to TIME-WAIT, which lasts as long as
     // it ever did.
-    var t = fin_wait_2()
-    let fin_at = 500 + FIN_WAIT_2_MS - 1
+    var t = closed_fin_wait_2()
+    let fin_at = 50 + CLOSE_LIFETIME_MS - 1
     check(taken(t.feed_at(&from_b(9001, 1002, FIN | ACK), fin_at)) &&
           t.state() == State.TimeWait, "the peer's FIN in time")
-    t.poll(500 + FIN_WAIT_2_MS + 5)
-    check(t.state() == State.TimeWait, "TIME-WAIT is not cut short")
+    t.out.forget()
+    t.poll(50 + CLOSE_LIFETIME_MS + 5)
+    check(t.out.silent() && t.state() == State.TimeWait,
+          "TIME-WAIT is not cut short")
     t.poll(fin_at + TIME_WAIT_MS - 1)
     check(t.state() == State.TimeWait, "it lasts its time")
     t.poll(fin_at + TIME_WAIT_MS)
     check(t.state() == State.Closed, "and ends")
 
-    // Only FIN-WAIT-2 has the timeout.
+    // Only a closed connection has the limit.
     var open = connected(1460, 8192, MIN_RTO_MS, 0)
-    open.poll(10 * FIN_WAIT_2_MS)
+    open.poll(10 * CLOSE_LIFETIME_MS)
     check(open.state() == State.Established, "an open connection stays")
     var waiting = connected(1460, 8192, MIN_RTO_MS, 0)
     let _ = waiting.feed(&from_b(9001, 1001, FIN | ACK))
-    waiting.poll(10 * FIN_WAIT_2_MS)
+    waiting.poll(10 * CLOSE_LIFETIME_MS)
     check(waiting.state() == State.CloseWait, "so does one whose peer closed")
-    var closing = connected(1460, 8192, MIN_RTO_MS, 0)
-    let _ = closing.table.close(closing.id, 50, &var closing.out)
-    closing.poll(FIN_WAIT_2_MS)
-    check(closing.state() == State.FinWait1,
-          "and one whose FIN is not acknowledged")
 }
 
 func main() {

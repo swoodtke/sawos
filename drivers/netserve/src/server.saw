@@ -887,6 +887,8 @@ public func ended_status(error: CallError) -> SockStatus {
         case Listening -> SockStatus.Ended,
         case NotListening -> SockStatus.Ended,
         case NoRoom -> SockStatus.Ended,
+        case NetworkDown -> SockStatus.Down,
+        case BadValue -> SockStatus.BadArg,
     }
 }
 
@@ -991,6 +993,13 @@ extension Server<M: Shared, L: Link> {
         let note = self.dns_note
         self.dns_note = DnsNote.none()
         return note
+    }
+
+    /// How many connections that ended hold their places for a client to
+    /// read what they received. A client that is gone, or whose answer did not
+    /// land, leaves none.
+    public func tcp_kept(&self) -> Int {
+        self.stack.tcp_kept()
     }
 
     /// What the server counted.
@@ -1413,8 +1422,9 @@ extension Server<M: Shared, L: Link> {
                 case Free -> {},
                 case _ -> {
                     if let tcp = s.tcp {
-                        if self.stack.tcp_state(tcp) != State.Closed {
-                            let _ = self.stack.tcp_abort(tcp, now, &var self.io)
+                        // A connection that ended may hold bytes its client has
+                        // not read, which only an abort lets go.
+                        if let _ = try? self.stack.tcp_abort(tcp, now, &var self.io) {
                             self.io.counts.aborted = count_up(self.io.counts.aborted)
                         }
                     }
@@ -1940,8 +1950,8 @@ extension Server<M: Shared, L: Link> {
                 if s.kind == Kind.Udp { return self.answer_datagrams(conn, id, now, &var body) }
                 return self.answer_stream(conn, id, now, &var body)
             },
-            case Accept -> { return self.answer_accept(conn, id, &var body) },
-            case Connect -> { return self.answer_connect(conn, id, &var body) },
+            case Accept -> { return self.answer_accept(conn, id, now, &var body) },
+            case Connect -> { return self.answer_connect(conn, id, now, &var body) },
             case Nothing -> { return None },
         }
     }
@@ -2031,7 +2041,8 @@ extension Server<M: Shared, L: Link> {
 
     /// A listener's `Accept`: the next connection it took in, under an id of
     /// its own, while the connection has one free.
-    func answer_accept(&var self, conn: Int, id: Int, body: &var SockBody) -> UInt? {
+    func answer_accept(&var self, conn: Int, id: Int, now: UInt64,
+                       body: &var SockBody) -> UInt? {
         guard let listener = self.clients[conn].sockets[id].tcp else {
             self.clients[conn].sockets[id].hold = Hold.Nothing
             return body.refuse(SockStatus.Down)
@@ -2043,6 +2054,7 @@ extension Server<M: Shared, L: Link> {
             return body.refuse(SockStatus.Down)
         }
         let status = try self.stack.tcp_status(tcp) catch {
+            let _ = self.stack.tcp_abort(tcp, now, &var self.io)
             self.clients[conn].sockets[id].hold = Hold.Nothing
             return body.refuse(ended_status(error))
         }
@@ -2057,7 +2069,8 @@ extension Server<M: Shared, L: Link> {
 
     /// A `TcpConnect`: the connection's id and port once its handshake is
     /// done, or why it ended; an id whose connection ended is free again.
-    func answer_connect(&var self, conn: Int, id: Int, body: &var SockBody) -> UInt? {
+    func answer_connect(&var self, conn: Int, id: Int, now: UInt64,
+                        body: &var SockBody) -> UInt? {
         let s = self.clients[conn].sockets[id]
         guard let tcp = s.tcp else {
             self.clients[conn].sockets[id] = Socket.free()
@@ -2072,6 +2085,7 @@ extension Server<M: Shared, L: Link> {
                     if e == CallError.NoConnection { SockStatus.Unreachable } else { ended_status(e) }
                 },
             }
+            let _ = self.stack.tcp_abort(tcp, now, &var self.io)
             self.clients[conn].sockets[id] = Socket.free()
             return body.refuse(if self.is_up() { why } else { SockStatus.Down })
         }
