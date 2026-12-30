@@ -1,0 +1,196 @@
+// Two connections' windows both shut, each side holding bytes it cannot send:
+// the window probes cross, and the stacks go quiet. A pure acknowledgment
+// carries the sequence number the peer takes in, which with a shut window is
+// the one it expects, so that neither finds the other's out of the window; and
+// an acknowledgment that is out of the window and carries nothing is answered
+// no more than once an interval, so that two stacks that disagree cannot answer
+// one another for ever.
+
+import netstack.{CallError, Config, ConnId, Delivery, Ipv4Addr, MacAddr, Sink, SinkError,
+                 SocketAddr, Stack, TcpDrop}
+import netstack.bytes.{put_bytes}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+static FRAME_BYTES: Int = 1514
+
+struct Packet {
+    len: Int,
+    bytes: [UInt8; FRAME_BYTES],
+}
+
+struct Line {
+    frames: Vector<Packet>,
+}
+
+extension Line: NoCopy {}
+
+extension Line: Sink {
+    func transmit(&var self, frame: &[UInt8]) -> Result<Void, SinkError> {
+        var p = Packet(len: frame.len(), bytes: [0; FRAME_BYTES])
+        put_bytes(&var p.bytes, 0, &frame)
+        try! self.frames.push(p)
+        return
+    }
+
+    func deliver(&var self, delivery: Delivery, data: &[UInt8]) -> Result<Void, SinkError> {
+        return
+    }
+}
+
+func ip_a() -> Ipv4Addr { Ipv4Addr(a: 10, b: 0, c: 0, d: 1) }
+func ip_b() -> Ipv4Addr { Ipv4Addr(a: 10, b: 0, c: 0, d: 2) }
+
+func config(addr: Ipv4Addr) -> Config {
+    try! Config(addr: addr, netmask: Ipv4Addr(a: 255, b: 255, c: 255, d: 0),
+                gateway: Ipv4Addr.unspecified())
+}
+
+struct Wire {
+    a: Stack,
+    b: Stack,
+    pa: Line,
+    pb: Line,
+    now: UInt64,
+    /// The frames carried so far.
+    carried: Int,
+}
+
+extension Wire: NoCopy {}
+
+/// The most turns of frames to and fro that one instant may take.
+static MAX_TURNS: Int = 40
+
+extension Wire {
+    func pump(&var self) {
+        var turns = 0
+        while self.pa.frames.len() + self.pb.frames.len() != 0 {
+            turns = turns + 1
+            check(turns <= MAX_TURNS, "the two stacks go quiet")
+            let to_b = self.pa.frames.len()
+            var i = 0
+            while i < to_b {
+                let f = self.pa.frames[i]
+                self.b.receive(&f.bytes[..f.len], self.now, &var self.pb)
+                i = i + 1
+            }
+            self.pa.frames.clear()
+            let to_a = self.pb.frames.len()
+            i = 0
+            while i < to_a {
+                let f = self.pb.frames[i]
+                self.a.receive(&f.bytes[..f.len], self.now, &var self.pa)
+                i = i + 1
+            }
+            self.pb.frames.clear()
+            self.carried = self.carried + to_b + to_a
+        }
+    }
+
+    /// `ms` on, the timers of both run, and the wire carries what they send.
+    func tick(&var self, ms: UInt64) {
+        self.now = self.now + ms
+        self.a.poll(self.now, &var self.pa)
+        self.b.poll(self.now, &var self.pb)
+        self.pump()
+    }
+}
+
+func up() -> (Wire, ConnId, ConnId) {
+    var a = Stack(mac: MacAddr(octets: [0x02, 0, 0, 0, 0, 0x0A]))
+    var b = Stack(mac: MacAddr(octets: [0x02, 0, 0, 0, 0, 0x0B]))
+    var key: [UInt8; 16] = [0; 16]
+    for i in 0..16 { key[i] = (i * 3 + 1) as UInt8 }
+    var pk: [UInt8; 32] = [0; 32]
+    for i in 0..32 { pk[i] = (i * 7 + 5) as UInt8 }
+    a.tcp_secret(&key)
+    b.tcp_secret(&key)
+    a.port_secret(&pk)
+    b.port_secret(&pk)
+    var pa = Line(frames: Vector<Packet>())
+    var pb = Line(frames: Vector<Packet>())
+    a.configure(config(ip_a()), &var pa)
+    b.configure(config(ip_b()), &var pb)
+    var w = Wire(a: move a, b: move b, pa: move pa, pb: move pb, now: 0, carried: 0)
+    w.pump()
+    let l = try! w.b.tcp_listen_on(Ipv4Addr.unspecified(), 7, 4)
+    let ca = try! w.a.tcp_connect(SocketAddr(addr: ip_b(), port: 7), w.now, &var w.pa)
+    w.pump()
+    let cb = try! w.b.tcp_accept(l)
+    return (move w, ca, cb)
+}
+
+/// Writes counting bytes to `id` of `stack` until its send buffer takes no
+/// more.
+func fill(w: &var Wire, a_side: Bool, id: ConnId) {
+    var data: [UInt8; 1024] = [7; 1024]
+    var steps = 0
+    while steps < 40 {
+        steps = steps + 1
+        let took = if a_side {
+            try? w.a.tcp_write(id, &data, w.now, &var w.pa)
+        } else {
+            try? w.b.tcp_write(id, &data, w.now, &var w.pb)
+        }
+        w.pump()
+        if took == None { break }
+    }
+}
+
+func main() {
+    shut_both()
+    acks_while_data_is_out()
+}
+
+/// Data A has and B has refused, its window shut: the peer takes in nothing
+/// past what it acknowledged, which is SND.UNA, so an acknowledgment that
+/// carries SND.UNA is in its window and one that carries SND.MAX, which holds
+/// a probe's byte once one has gone, is not. (What A sent before the window
+/// shut was inside the window B had offered and acknowledged by B's segment
+/// that shut it: nothing sent is left between SND.UNA and B's RCV.NXT.)
+func acks_while_data_is_out() {
+    let (w0, ca, cb) = up()
+    var w = move w0
+    fill(&var w, true, ca)
+    let a = try! w.a.tcp_status(ca)
+    check(a.queued > 0 && a.snd_wnd == 0, "A has data to send, the window of B shut")
+    // B has something to say: A answers it with an acknowledgment of nothing.
+    var data: [UInt8; 10] = [1; 10]
+    let _ = try! w.b.tcp_write(cb, &data, w.now, &var w.pb)
+    w.pump()
+    w.tick(1000)
+    w.tick(1000)
+    check(w.b.tcp_drops(TcpDrop.OutOfWindow) == 0, "A's acknowledgments are in B's window")
+    check(w.a.tcp_drops(TcpDrop.OutOfWindow) == 0, "and B's in A's")
+}
+
+/// Each side has filled the other's receive buffer and has more to send; time
+/// passes through many window probes.
+func shut_both() {
+    let (w0, ca, cb) = up()
+    var w = move w0
+    fill(&var w, true, ca)
+    fill(&var w, false, cb)
+    var t = 0
+    var last = w.carried
+    while t < 120 {
+        w.tick(1000)
+        t = t + 1
+    }
+    // Quiet: a probe now and then, and nothing more between.
+    let before = w.carried
+    w.tick(1)
+    check(w.carried - before <= 4, "a tick that is no probe's is quiet")
+    let a = try! w.a.tcp_status(ca)
+    let b = try! w.b.tcp_status(cb)
+    check(a.readable == 4096 && b.readable == 4096, "both receive buffers are full")
+    // No acknowledgment was ever out of the other's window.
+    check(w.a.tcp_drops(TcpDrop.OutOfWindow) == 0 && w.b.tcp_drops(TcpDrop.OutOfWindow) == 0,
+          "an acknowledgment with a shut window is in the peer's window")
+    let _ = last
+}

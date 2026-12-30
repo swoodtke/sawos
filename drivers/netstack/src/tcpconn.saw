@@ -245,7 +245,14 @@
 //! slot is not taken again until it has gone. A reset answering a segment,
 //! and an acknowledgment answering one outside the window, are sent at once,
 //! and one the sink refuses is lost as the network may lose one. An
-//! acknowledgment with no data, and a reset, carry SND.MAX.
+//! acknowledgment with no data, and a reset, carry SND.MAX; an acknowledgment
+//! carries SND.UNA while the peer's window is shut, since the peer takes in
+//! only what is at its RCV.NXT then, and a window probe's byte is in SND.MAX
+//! and not in it. What a connection answers out of the window and carrying
+//! nothing it must answer (a pure acknowledgment) is answered once every
+//! `OUT_OF_WINDOW_ACK_MS`, so that two stacks that disagree about the sequence
+//! numbers do not answer one another for ever; a segment with data, a SYN or a
+//! FIN is answered whenever it comes.
 
 import netstack.addr.{Ipv4Addr, SocketAddr}
 import netstack.bytes.{count_up, elapsed}
@@ -361,6 +368,19 @@ public static KEEPALIVE_MAX_MS: UInt64 = 32_767_000
 
 /// The most keepalives a connection may be set to send unanswered.
 public static KEEPALIVE_MAX_PROBES: UInt32 = 127
+
+/// How long a connection leaves between its answers to segments that are out of
+/// the window and carry nothing a peer needs an answer to: an acknowledgment
+/// out of the window is answered with an acknowledgment, and two stacks that
+/// disagree about the sequence numbers would answer one another for ever. A
+/// keepalive, which is the same segment, comes no oftener than
+/// `KEEPALIVE_MIN_MS`, so each of a peer's is answered, and two that came
+/// closer together would need one answer between them. Every segment that
+/// carries data, a SYN or a FIN is answered whenever it comes.
+public static OUT_OF_WINDOW_ACK_MS: UInt64 = 500
+
+static_assert(OUT_OF_WINDOW_ACK_MS <= KEEPALIVE_MIN_MS,
+              "every keepalive of a peer is answered: they come no closer")
 
 /// The largest congestion window, and the slow start threshold's start (RFC
 /// 5681 §3.1's "arbitrarily high"): the largest window a peer can offer, so
@@ -841,6 +861,10 @@ struct Connection {
     /// keepalives sent since, and when the last went.
     keepalive: Bool,
     heard_at: UInt64,
+    /// When an out-of-window acknowledgment was last answered, and whether one
+    /// was.
+    oow_acked: Bool,
+    oow_at: UInt64,
     keepalives: UInt32,
     keepalive_at: UInt64,
 
@@ -909,7 +933,7 @@ extension Connection {
                    persist_rto: 0, probes: 0, ahead_seq: [0; OOO_RANGES],
                    ahead_len: [0; OOO_RANGES], ahead_runs: 0,
                    ahead_fin: false, ahead_fin_seq: 0, keepalive: false,
-                   heard_at: 0, keepalives: 0, keepalive_at: 0,
+                   oow_acked: false, oow_at: 0, heard_at: 0, keepalives: 0, keepalive_at: 0,
                    app_gone: false, closed_at: 0, kept: false, nodelay: false,
                    keep_idle: KEEPALIVE_IDLE_MS,
                    keep_interval: KEEPALIVE_INTERVAL_MS,
@@ -954,7 +978,21 @@ extension Connection {
     /// SND.MAX, where the peer's RCV.NXT is, even while a timeout has taken
     /// SND.NXT back.
     func send_ack<S: SegmentSink>(&self, sink: &var S) {
-        let _ = self.send(self.snd_max, self.rcv_nxt, ACK, &var sink)
+        let _ = self.send(self.ack_seq(), self.rcv_nxt, ACK, &var sink)
+    }
+
+    /// The sequence number of an acknowledgment that carries no data: SND.MAX,
+    /// so that the peer, which may have taken in all that was sent, finds it
+    /// in its window. With the peer's window shut it takes in only what is at
+    /// its RCV.NXT, which is what it last acknowledged, and a window probe's
+    /// byte, in SND.MAX and not in its RCV.NXT, would put an acknowledgment
+    /// out of the window (RFC 9293 §3.10.7.4).
+    func ack_seq(&self) -> UInt32 {
+        if self.snd_wnd == 0 && seq_lt(self.snd_una, self.snd_max) {
+            self.snd_una
+        } else {
+            self.snd_max
+        }
     }
 
     /// `<SEQ=ISS><ACK=RCV.NXT><CTL=SYN,ACK>`, at once: the answer to the
@@ -1245,7 +1283,17 @@ extension Connection {
                 return TcpDrop.ResetOutOfWindow
             }
         } else if not self.acceptable(seq, length) {
-            self.send_ack(&var sink)
+            // What carries nothing is answered once an interval: the answer
+            // to one that is itself an answer would be answered in turn.
+            let nothing = length == 0
+            if not nothing || not self.oow_acked ||
+               elapsed(now, self.oow_at) >= OUT_OF_WINDOW_ACK_MS {
+                self.send_ack(&var sink)
+                if nothing {
+                    self.oow_acked = true
+                    self.oow_at = now
+                }
+            }
             return TcpDrop.OutOfWindow
         }
         // The peer is there: an idle keepalive run starts over.
@@ -1893,7 +1941,7 @@ extension Connection {
         }
         self.check_persist(now)
         if self.ack_due {
-            try self.send(self.snd_max, self.rcv_nxt, ACK, &var sink)
+            try self.send(self.ack_seq(), self.rcv_nxt, ACK, &var sink)
             self.ack_due = false
         }
         return

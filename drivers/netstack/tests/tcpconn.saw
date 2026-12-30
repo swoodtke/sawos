@@ -13,7 +13,8 @@ import netstack.addr.{Ipv4Addr, SocketAddr}
 import netstack.tcp
 import netstack.tcp.{ACK, FIN, Header, RST, SYN, TcpDrop}
 import netstack.tcpconn.{
-    CONNECTIONS, CallError, ConnId, IsnSource, OpenError, RECEIVE_BUFFER, SegmentError,
+    CONNECTIONS, CallError, ConnId, IsnSource, KEEPALIVE_MIN_MS, OUT_OF_WINDOW_ACK_MS, OpenError, RECEIVE_BUFFER,
+    SegmentError,
     SegmentSink,
     State, TIME_WAIT_MS, Table, seq_le, seq_lt,
 }
@@ -834,7 +835,8 @@ func refused_segments() {
     check(dropped(w.feed(&from_b(beyond, 1001, ACK)), TcpDrop.OutOfWindow) &&
           w.out.sent_only(&A_ACK_1001_9001) && w.state() == State.Established,
           "a segment just past the window")
-    check(dropped(w.feed(&from_b(9000, 1001, ACK)), TcpDrop.OutOfWindow) &&
+    check(dropped(w.feed_at(&from_b(9000, 1001, ACK), OUT_OF_WINDOW_ACK_MS),
+                  TcpDrop.OutOfWindow) &&
           w.out.sent_only(&A_ACK_1001_9001), "a segment just before the window")
     check(taken(w.feed(&from_b(beyond - 1, 1001, ACK))) && w.out.silent(),
           "an empty segment at the window's last number is in it")
@@ -1239,7 +1241,62 @@ func time_wait_recycled() {
     check(b.table.state(ids[CONNECTIONS - 1]) == State.TimeWait, "the newest stays")
 }
 
+/// An acknowledgment out of the window that carries nothing is answered once an
+/// interval; one that carries data or a FIN is answered whenever it comes.
+func answers_to_nothing() {
+    var w = established()
+    check(dropped(w.feed_at(&from_b(9000, 1001, ACK), 0), TcpDrop.OutOfWindow) &&
+          w.out.sent_only(&A_ACK_1001_9001), "the first acknowledgment out of the window is answered")
+    check(dropped(w.feed_at(&from_b(9000, 1001, ACK), OUT_OF_WINDOW_ACK_MS - 1),
+                  TcpDrop.OutOfWindow) && w.out.silent(),
+          "the next, within the interval, is not")
+    check(dropped(w.feed_at(&from_b(9000, 1001, ACK), OUT_OF_WINDOW_ACK_MS),
+                  TcpDrop.OutOfWindow) && w.out.sent_only(&A_ACK_1001_9001),
+          "and one after it is")
+    check(dropped(w.feed_at(&from_b(8995, 1001, ACK, data: 3), OUT_OF_WINDOW_ACK_MS + 1),
+                  TcpDrop.OutOfWindow) && w.out.sent_only(&A_ACK_1001_9001),
+          "data out of the window is answered at once")
+    check(dropped(w.feed_at(&from_b(8990, 1001, ACK | FIN), OUT_OF_WINDOW_ACK_MS + 2),
+                  TcpDrop.OutOfWindow) && w.out.sent_only(&A_ACK_1001_9001),
+          "so is a FIN")
+}
+
+/// A peer's keepalives, one below the window and carrying nothing, a second
+/// apart as the least they come, are each answered; and each connection has
+/// its own interval: another's answer holds this one's back no more than a
+/// stack's other connections do.
+func answers_to_keepalives() {
+    var w = established()
+    var at: UInt64 = 0
+    var k = 0
+    while k < 5 {
+        check(dropped(w.feed_at(&from_b(9000, 1001, ACK), at), TcpDrop.OutOfWindow) &&
+              w.out.sent_only(&A_ACK_1001_9001), "a keepalive of the peer's is answered, each time")
+        at = at + KEEPALIVE_MIN_MS
+        k = k + 1
+    }
+    // A second connection, answered in the same instant as the first.
+    var e = established()
+    let other = SocketAddr(addr: ip_b(), port: 5001)
+    let _ = e.feed_between(other, end_a(), 7000, 0, SYN)
+    let _ = e.out.silent()
+    let second = e.table.find(end_a(), other)!
+    let _ = e.feed_between(other, end_a(), 7001, 1001, ACK)
+    check(e.table.state(second) == State.Established, "the second connection is made")
+    let _ = e.out.silent()
+    check(dropped(e.feed_at(&from_b(9000, 1001, ACK), 0), TcpDrop.OutOfWindow) && e.out.count == 1,
+          "the first connection answers its first")
+    e.out.count = 0
+    check(dropped(e.feed_between(other, end_a(), 7000, 1001, ACK), TcpDrop.OutOfWindow) && e.out.count == 1,
+          "and the second answers its own at once, whatever the first did")
+    e.out.count = 0
+    check(dropped(e.feed_at(&from_b(9000, 1001, ACK), 1), TcpDrop.OutOfWindow) && e.out.silent(),
+          "the first is held back by its own answer")
+}
+
 func main() {
+    answers_to_keepalives()
+    answers_to_nothing()
     time_wait_recycled()
     opening()
     closing_transitions()
