@@ -1,0 +1,76 @@
+//! The advisory locks of open file descriptions: `flock`'s, a shared lock any
+//! number of descriptions hold together or an exclusive one a description holds
+//! alone, on a whole file.
+//!
+//! A lock belongs to a description, which is the connection an `Open` made, so
+//! it goes with that description's last holder: descriptors made by `dup` and
+//! processes that inherited it share it, and the lock ends when the last of
+//! them is gone, whether by a close or by a kill. It has no say over the
+//! readers-writer lock of the transfers (`locks`) and none over any request:
+//! nothing but another `Lock` asks it.
+//!
+//! What a description holds is a field of it (`Desc.lock`), so what holds a
+//! file's lock is read off the table of descriptions and kept nowhere else. What
+//! waits is in the held table, one `HeldKind.Flock` for each request, each in
+//! the place its client's share allows, and answered in the order the requests
+//! came: a request is granted at once only when nothing waits for its file
+//! before it and no other description holds the lock against it, and otherwise
+//! it joins the file's queue. When a lock is let go the head of the queue is
+//! granted, and then the next, for as long as each can be: a run of shared
+//! requests together, and an exclusive one when it comes to it and none is held.
+//!
+//! A description that asks for the other kind of lock than it holds lets the
+//! first go before it asks, as Linux does, and holds nothing while it waits. So
+//! two descriptions that hold a shared lock and both ask for an exclusive one
+//! cannot wait on each other: the first lets its own go, the second then lets
+//! its own go, and the first is granted; the second waits behind it. A request
+//! flagged not to wait loses the lock it held in the same way.
+//!
+//! A request that waits is held with its claim, and leaves the queue when the
+//! claim is dropped (`NsCore.abandoned`) or the description closes. A grant whose
+//! answer does not land (the client dropped the claim as it was answered) is
+//! taken back, so that no lock is held for a request nobody will let go of.
+
+import nscore.descs.{Descs, LockHeld}
+import nscore.held.{Held, HeldKind}
+import nscore.tree.{FileId}
+
+extension Descs {
+    /// Whether a description other than `own` holds a lock on `file` that an
+    /// exclusive or a shared request of `own`'s would have to wait for.
+    public func lock_free(&self, file: FileId, exclusive: Bool, own: Int) -> Bool {
+        var i = 0
+        while i < self.end {
+            if i != own {
+                borrow let d = self.items[i] {
+                    if d.used && d.file == file {
+                        if d.lock == LockHeld.Exclusive { return false }
+                        if exclusive && d.lock == LockHeld.Shared { return false }
+                    }
+                }
+            }
+            i = i + 1
+        }
+        true
+    }
+}
+
+extension Held {
+    /// The earliest request waiting for `file`'s advisory lock, or -1.
+    public func lock_head(&self, file: FileId) -> Int {
+        var at = -1
+        var first: UInt64 = 0
+        var i = 0
+        while i < self.end {
+            borrow let h = self.items[i] {
+                if h.used && h.kind == HeldKind.Flock && h.file == file &&
+                   (at < 0 || h.seq < first) {
+                    at = i
+                    first = h.seq
+                }
+            }
+            i = i + 1
+        }
+        at
+    }
+}

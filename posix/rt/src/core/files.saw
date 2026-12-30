@@ -29,12 +29,14 @@
 //! allows.
 
 import nsproto.{AREA_BYTES, AREAS, DIRENT_HEAD, DIRENT_INO_AT, DIRENT_NEXT_AT, DirRead,
-                FileKind, Frame, NAME_MAX, NsErr, NsStat, PIECE_BYTES, Reply, Request}
+                FileKind, Frame, LOCK_EX, LOCK_SH, LOCK_UN, NAME_MAX, NsErr, NsStat, PIECE_BYTES,
+                Reply, Request}
 import procproto.{FdKind}
 import sosposix.cabi.views.{CBytes, CBytesMut, Fd, IoVecs, Path}
 import sosposix.core.errno.{Errno}
 import sosposix.core.io.{NAMESPACE, NO_ADOPT, begin_transfer, clear_lends, end_transfer,
-                         is_transfer, lend_read, lend_write, moved, partial, piece_req, transact, transact_in}
+                         is_transfer, lend_read, lend_write, moved, partial, piece_req, transact, transact_in,
+                         transact_status}
 import sosposix.core.ns.{Dir, NO_PATH, at_asked, built_at, exchange, is_parent, is_plain, lend_path,
                          path_op, plain_in, resolve, same_directory}
 import sosposix.core.ops.{finish}
@@ -547,6 +549,41 @@ func truncate_at_checked(path: Path, len: Int) unsafe -> Result<Void, Errno> {
     let done = truncate_entry(entry, len)
     drop_conn(entry.conn)
     return done
+}
+
+/// What a lock request asks of the file's advisory lock.
+public enum LockHow {
+    case Shared,
+    case Exclusive,
+    case Unlock,
+}
+
+/// `flock`: take, change or let go the advisory lock of the open file description
+/// `fd` names. The lock is the description's, so a duplicate of `fd` and a
+/// process that inherited it hold the same one, and it ends when the description
+/// does. A request that cannot have the lock waits for it unless `wait` is
+/// false, when it is `EAGAIN` and nothing is kept. The wait is cut short by a
+/// signal as a read's is: `EINTR`, or the wait again when every handler that ran
+/// was installed with `SA_RESTART`. A server that has no locks answers `ENOSYS`.
+public func flock(fd: Fd, how: LockHow, wait: Bool) -> Result<Void, Errno> {
+    finish(flock_checked(fd, how, wait))
+}
+
+func flock_checked(fd: Fd, how: LockHow, wait: Bool) unsafe -> Result<Void, Errno> {
+    let entry = try open_entry(fd)
+    var word = LOCK_UN
+    match how {
+        case Shared -> { word = LOCK_SH },
+        case Exclusive -> { word = LOCK_EX },
+        case Unlock -> {},
+    }
+    var req = Request.lock(word)
+    if not wait {
+        req = req.nowait()
+    }
+    clear_lends()
+    // Only a request that may be held is cut short by a signal.
+    return try transact_status(entry.conn, &req, wait && how != LockHow.Unlock)
 }
 
 /// The record of `fd`'s file.

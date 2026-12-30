@@ -1,0 +1,61 @@
+// The advisory lock of a description on a tmpfs file: it is the file's, so a
+// hard link names the same lock, another file is not held off, a file
+// unlinked while open keeps it until its last description is closed, and it
+// holds off no read or write.
+
+import nsproto.{LOCK_EX, LOCK_SH, LOCK_UN, NsErr}
+import nscore.harness.{check}
+import tmpfs.harness.{Rig}
+
+static RDWR: UInt32 = 2
+
+func main() {
+    links_and_files()
+    unlinked_while_open()
+    beside_reads_and_writes()
+}
+
+func links_and_files() {
+    var r = Rig.new(1 << 21)
+    let _ = r.make("/a")
+    let _ = r.make("/c")
+    check(r.link("/a", "/b") == NsErr.Ok, "a hard link")
+    let a = r.open("/a", RDWR)
+    let b = r.open("/b", RDWR)
+    let c = r.open("/c", RDWR)
+    check(r.lock(a, LOCK_EX) == NsErr.Ok, "a file is locked")
+    check(r.lock(b, LOCK_EX) == NsErr.EAGAIN, "its hard link is the same file")
+    check(r.lock(c, LOCK_EX) == NsErr.Ok, "another file is not held off")
+    check(r.lock(a, LOCK_UN) == NsErr.Ok && r.lock(b, LOCK_SH) == NsErr.Ok, "and it is let go")
+}
+
+/// A file with no name keeps its lock while a description of it is open, and
+/// the file's name made again is another file.
+func unlinked_while_open() {
+    var r = Rig.new(1 << 21)
+    let _ = r.make("/a")
+    let a = r.open("/a", RDWR)
+    let b = r.open("/a", RDWR)
+    check(r.lock(a, LOCK_EX) == NsErr.Ok, "the file is locked")
+    check(r.unlink("/a") == NsErr.Ok, "and unlinked")
+    check(r.lock(b, LOCK_EX) == NsErr.EAGAIN, "it is the same file still")
+    let _ = r.make("/a")
+    let fresh = r.open("/a", RDWR)
+    check(r.lock(fresh, LOCK_EX) == NsErr.Ok, "a file made under the name is another")
+    r.close(a)
+    check(r.lock(b, LOCK_EX) == NsErr.Ok, "the lock ends with the description that held it")
+}
+
+/// A lock holds off no read or write of the file.
+func beside_reads_and_writes() {
+    var r = Rig.new(1 << 21)
+    let _ = r.make("/a")
+    let a = r.open("/a", RDWR)
+    let b = r.open("/a", RDWR)
+    check(r.lock(a, LOCK_EX) == NsErr.Ok, "the file is locked")
+    check(r.write(b, 0, 16, 0x41) == 16, "another description writes it")
+    check(r.holds(b, 0, 16, 0x41), "and reads it")
+    check(r.holds(a, 0, 16, 0x41), "and so does the holder")
+    r.truncate(b, 4)
+    check(r.lock(b, LOCK_SH) == NsErr.EAGAIN, "the lock is the holder's still")
+}

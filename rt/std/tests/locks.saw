@@ -1,0 +1,136 @@
+// The advisory lock of an open file description (`Core.lock`): what the three
+// calls send, a lock another description holds answered `false` to a call that
+// does not wait and waited for by one that does, a lock that belongs to the
+// description and so to every descriptor of it, one that ends with the last of
+// them and the last call on it, and an error for a descriptor that is not open.
+
+import nscore.testfs.{TestFs}
+import nsproto.{FLAG_NOWAIT, LOCK_EX, LOCK_SH, LOCK_UN}
+import sosstd.core.{Core}
+import sosstd.errors.{IoError}
+import sosstd.fake.{FakeKernel}
+import sosstd.harness.{bytes, check, code_of, core_for, core_over}
+import sosstd.meta.{Access, OpenFlags}
+import std.task.{yield_now}
+
+func main() {
+    what_is_sent()
+    another_description()
+    a_description_is_one_holder()
+    ends_with_the_description()
+    a_waiter()
+    not_open()
+    a_server_that_is_gone()
+}
+
+func tree() -> TestFs {
+    var t = TestFs.new()
+    let _ = t.add_file("/a", "hello world")
+    t
+}
+
+func open_a(core: &Core<FakeKernel>) -> Int {
+    try! core.open(&bytes("/a")[..], OpenFlags.of(Access.ReadOnly), 0)
+}
+
+func what_is_sent() {
+    let core = core_for(tree())
+    let fd = open_a(&core)
+    check(try! core.lock(fd, LOCK_EX, true), "an exclusive lock is taken")
+    check(core.kernel.word(0) == LOCK_EX && (core.kernel.last_flags() & FLAG_NOWAIT) == 0,
+          "asked of a server that holds it until it is the description's")
+    check(try! core.lock(fd, LOCK_SH, false), "a shared one is taken")
+    check(core.kernel.word(0) == LOCK_SH && (core.kernel.last_flags() & FLAG_NOWAIT) != 0,
+          "asked of one that is to answer at once")
+    check(try! core.lock(fd, LOCK_UN, true), "a lock is let go")
+    check(core.kernel.word(0) == LOCK_UN, "by its word")
+    check(try! core.lock(fd, LOCK_UN, true), "and let go when it is not held")
+}
+
+func another_description() {
+    let core = core_for(tree())
+    let a = open_a(&core)
+    let b = open_a(&core)
+    check(try! core.lock(a, LOCK_EX, false), "the first description holds the lock")
+    check(not (try! core.lock(b, LOCK_EX, false)), "the second is told it is held")
+    check(not (try! core.lock(b, LOCK_SH, false)), "also for a shared lock")
+    try! core.lock(a, LOCK_UN, false)
+    check(try! core.lock(b, LOCK_SH, false), "and has it when the first lets go")
+    check(try! core.lock(a, LOCK_SH, false), "a shared lock is shared")
+    check(not (try! core.lock(a, LOCK_EX, false)), "and an exclusive one is not")
+}
+
+/// A descriptor of the description is a holder of the lock, and so is the
+/// descriptor `dup` made.
+func a_description_is_one_holder() {
+    let core = core_for(tree())
+    let a = open_a(&core)
+    let twin = try! core.dup(a)
+    let other = open_a(&core)
+    check(try! core.lock(a, LOCK_EX, false), "the lock is taken")
+    check(try! core.lock(twin, LOCK_EX, false), "a descriptor made by `dup` holds the same lock")
+    check(not (try! core.lock(other, LOCK_EX, false)), "which another description cannot take")
+    try! core.lock(twin, LOCK_UN, false)
+    check(try! core.lock(other, LOCK_EX, false), "and the twin's unlock is the description's")
+}
+
+func ends_with_the_description() {
+    let core = core_for(tree())
+    let a = open_a(&core)
+    let twin = try! core.dup(a)
+    let other = open_a(&core)
+    check(try! core.lock(a, LOCK_EX, false), "the lock is taken")
+    try! core.close(a)
+    check(core.kernel.released() == 0, "a descriptor closed leaves the description")
+    check(not (try! core.lock(other, LOCK_EX, false)), "and its lock")
+    try! core.close(twin)
+    check(core.kernel.released() == 1, "the last descriptor releases the connection")
+    check(try! core.lock(other, LOCK_EX, false), "and the lock goes with it")
+}
+
+/// A lock that waits: 1 once the description has it.
+func locker(core: Arc<Core<FakeKernel>>, fd: Int) -> Int {
+    borrow let c = core.value() {
+        if try! c.lock(fd, LOCK_EX, true) { 1 } else { 0 }
+    }
+}
+
+/// A call that waits is held by the server until the holder lets go, whatever
+/// else the process does meanwhile, and a second waiter is behind the first.
+func a_waiter() {
+    let shared = try! Arc(value: core_over(tree(), 8, 4096))
+    let group = try! TaskGroup(threads: 4)
+    borrow let core = shared.value() {
+        let holder = open_a(&core)
+        let waiting = open_a(&core)
+        check(try! core.lock(holder, LOCK_EX, false), "the holder takes the lock")
+        let task = group.spawn(locker(shared, waiting))
+        while core.kernel.waits() == 0 {
+            yield_now()
+        }
+        check(not (try! core.lock(waiting, LOCK_SH, false)), "the waiter has not got it")
+        try! core.lock(holder, LOCK_UN, false)
+        check(task.join() == 1, "the waiter has the lock when the holder lets go")
+        check(not (try! core.lock(holder, LOCK_EX, false)), "and the holder has not")
+    }
+}
+
+func not_open() {
+    let core = core_for(tree())
+    check(code_of(&core.lock(5, LOCK_EX, true)) == 9, "a descriptor that is not open is EBADF")
+    check(code_of(&core.lock(5, LOCK_UN, false)) == 9, "also to let go")
+    check(code_of(&core.lock(-1, LOCK_EX, false)) == 9, "and a negative one")
+    let fd = open_a(&core)
+    try! core.close(fd)
+    check(code_of(&core.lock(fd, LOCK_EX, false)) == 9, "and one that is closed")
+}
+
+/// A server that is gone has not given the lock, and a server that is not
+/// there has not either.
+func a_server_that_is_gone() {
+    let core = core_for(tree())
+    let fd = open_a(&core)
+    core.kernel.set_gone(true)
+    check(code_of(&core.lock(fd, LOCK_EX, true)) == IoError.Gone.code(), "a server that is gone is the error")
+    check(code_of(&core.lock(fd, LOCK_EX, false)) == IoError.Gone.code(), "also for a lock that does not wait")
+}

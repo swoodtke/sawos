@@ -961,3 +961,179 @@ test = "socket_ops"
 file = "src/serve.saw"
 old = "        if req.op.is_socket() {\n            self.refuse(&var port, inc.ob, NsErr.ENOSYS)\n            return\n        }\n"
 new = ""
+
+[[mutant]]
+name = "flock-arrival-passes-queue"
+why = "a lock request that arrives is granted when the holders allow it, past requests that wait for the file"
+test = "flock_order"
+file = "src/serve.saw"
+old = "let waits = self.held.lock_head(file) >= 0 || not self.descs.lock_free(file, exclusive, slot)"
+new = "let waits = not self.descs.lock_free(file, exclusive, slot)"
+
+[[mutant]]
+name = "flock-grant-one"
+why = "only the head of the queue is granted when a lock is let go, so shared requests are not granted together"
+test = "flock_order"
+file = "src/serve.saw"
+old = "            self.descs.items[slot].lock = if exclusive { LockHeld.Exclusive } else { LockHeld.Shared }\n            if not port.reply_landed(ob, &Reply.status(NsErr.Ok)) {\n                self.descs.items[slot].lock = before\n            }\n"
+new = "            self.descs.items[slot].lock = if exclusive { LockHeld.Exclusive } else { LockHeld.Shared }\n            if not port.reply_landed(ob, &Reply.status(NsErr.Ok)) {\n                self.descs.items[slot].lock = before\n            }\n            return\n"
+
+[[mutant]]
+name = "flock-grant-newest"
+why = "the request that came last is granted first"
+test = "flock_order"
+file = "src/flock.saw"
+old = "(at < 0 || h.seq < first) {\n                    at = i\n                    first = h.seq\n                }\n            }\n            i = i + 1\n        }\n        at\n    }\n}\n"
+new = "(at < 0 || h.seq > first) {\n                    at = i\n                    first = h.seq\n                }\n            }\n            i = i + 1\n        }\n        at\n    }\n}\n"
+
+[[mutant]]
+name = "flock-exclusive-ignores-shared"
+why = "an exclusive request is granted while shared locks are held"
+test = "flock_basic"
+file = "src/flock.saw"
+old = "                        if exclusive && d.lock == LockHeld.Shared { return false }"
+new = ""
+
+[[mutant]]
+name = "flock-closed-keeps-lock"
+why = "the lock of a description that closed still holds off others"
+test = "flock_ends"
+file = "src/flock.saw"
+old = "                    if d.used && d.file == file {"
+new = "                    if d.file == file {"
+
+[[mutant]]
+name = "flock-close-grants-nobody"
+why = "a description that closes does not grant what waited for its lock"
+test = "flock_ends"
+file = "src/serve.saw"
+old = "        // The lock the description held goes with it.\n        self.grant_locks(&var port, file)\n"
+new = ""
+
+[[mutant]]
+name = "flock-abandoned-stays"
+why = "a request whose client dropped its claim stays in the queue, and is granted a lock nobody gives back"
+test = "flock_abandoned"
+file = "src/serve.saw"
+old = "        let t = self.held.items[ob.id]\n        self.let_go(&var port, ob.id)\n"
+new = "        let t = self.held.items[ob.id]\n"
+
+[[mutant]]
+name = "flock-abandoned-grants-nobody"
+why = "a waiter that gave up leaves the queue and those behind it are not looked at"
+test = "flock_abandoned"
+file = "src/serve.saw"
+old = "        if t.kind == HeldKind.Flock {\n            self.grant_locks(&var port, t.file)\n        }\n"
+new = ""
+
+[[mutant]]
+name = "flock-queued-grant-kept"
+why = "a lock granted to a request whose answer did not land stays held"
+test = "flock_abandoned"
+file = "src/serve.saw"
+old = "            if not port.reply_landed(ob, &Reply.status(NsErr.Ok)) {\n                self.descs.items[slot].lock = before\n            }\n"
+new = "            port.reply(ob, &Reply.status(NsErr.Ok))\n"
+
+[[mutant]]
+name = "flock-arrival-grant-kept"
+why = "a lock granted at once to a request whose claim was dropped stays held"
+test = "flock_abandoned"
+file = "src/serve.saw"
+old = "            if not port.reply_landed(inc.ob, &Reply.status(NsErr.Ok)) {\n                self.descs.items[slot].lock = LockHeld.Free\n            }\n"
+new = "            port.reply(inc.ob, &Reply.status(NsErr.Ok))\n"
+
+[[mutant]]
+name = "flock-waiter-no-share"
+why = "a request that waits for a lock takes no place of its client's share, so one client can fill the table"
+test = "flock_share"
+file = "src/held.saw"
+old = "        if r.kind != HeldKind.Covers {\n            let asked"
+new = "        if r.kind != HeldKind.Covers && r.kind != HeldKind.Flock {\n            let asked"
+
+[[mutant]]
+name = "flock-upgrade-keeps-lock"
+why = "a description that asks for the other kind keeps what it holds while it waits, so two upgrades wait on each other"
+test = "flock_conversion"
+file = "src/serve.saw"
+old = "            // The other kind: the one held is let go first, whatever comes.\n            self.descs.items[slot].lock = LockHeld.Free\n            self.grant_locks(&var port, file)\n"
+new = ""
+
+[[mutant]]
+name = "flock-same-kind-converts"
+why = "the kind a description holds is let go and asked again, behind those that wait"
+test = "flock_conversion"
+file = "src/serve.saw"
+old = "        if had == want {\n            port.reply(inc.ob, &Reply.status(NsErr.Ok))\n            return\n        }\n"
+new = ""
+
+[[mutant]]
+name = "flock-unlock-unheld-refused"
+why = "a lock let go that the description never held is refused"
+test = "flock_basic"
+file = "src/serve.saw"
+old = "        if how == LOCK_UN {\n            self.descs.items[slot].lock = LockHeld.Free"
+new = "        if how == LOCK_UN && had == LockHeld.Free {\n            self.refuse(&var port, inc.ob, NsErr.EINVAL)\n            return\n        }\n        if how == LOCK_UN {\n            self.descs.items[slot].lock = LockHeld.Free"
+
+[[mutant]]
+name = "flock-any-word"
+why = "a word that is no lock takes the shared one"
+test = "flock_basic"
+file = "src/serve.saw"
+old = "        if how != LOCK_SH && how != LOCK_EX && how != LOCK_UN {"
+new = "        if false {"
+
+[[mutant]]
+name = "flock-nowait-waits"
+why = "a request flagged not to wait is held when the lock is not free"
+test = "flock_basic"
+file = "src/serve.saw"
+old = "        if req.is_nowait() {\n            self.refuse(&var port, inc.ob, NsErr.EAGAIN)\n            return\n        }\n        var h = HeldReq.of(HeldKind.Flock"
+new = "        var h = HeldReq.of(HeldKind.Flock"
+
+[[mutant]]
+name = "flock-own-waits-for-itself"
+why = "a request waits for the lock its own description took meanwhile"
+test = "flock_shared_description"
+file = "src/flock.saw"
+old = "            if i != own {"
+new = "            if true {"
+
+[[mutant]]
+name = "flock-holds-off-reads"
+why = "a read or write waits for an advisory lock another description holds"
+test = "flock_ends"
+file = "src/serve.saw"
+old = "        if d.kind == FileKind.Regular && not self.held.admit_arrival(d.file, exclusive) {"
+new = "        if d.kind == FileKind.Regular && (not self.held.admit_arrival(d.file, exclusive) ||\n                                          not self.descs.lock_free(d.file, exclusive, slot)) {"
+
+[[mutant]]
+name = "flock-waits-for-transfers"
+why = "a lock waits for a write transfer that runs on its file"
+test = "flock_ends"
+file = "src/serve.saw"
+old = "        let waits = self.held.lock_head(file) >= 0 || not self.descs.lock_free(file, exclusive, slot)"
+new = "        let waits = self.held.lock_head(file) >= 0 || self.held.writer_running(file) ||\n                    not self.descs.lock_free(file, exclusive, slot)"
+
+[[mutant]]
+name = "flock-shared-description-per-client"
+why = "an unlock lets go only the lock of the client that took it, not of the description"
+test = "flock_shared_description"
+file = "src/serve.saw"
+old = "        if how == LOCK_UN {\n            self.descs.items[slot].lock = LockHeld.Free"
+new = "        if how == LOCK_UN && inc.pid != 1 {\n            port.reply(inc.ob, &Reply.status(NsErr.Ok))\n            return\n        }\n        if how == LOCK_UN {\n            self.descs.items[slot].lock = LockHeld.Free"
+
+[[mutant]]
+name = "flock-queue-of-every-file"
+why = "a request that waits for one file holds off the locks of every other"
+test = "flock_queue"
+file = "src/flock.saw"
+old = "h.kind == HeldKind.Flock && h.file == file &&"
+new = "h.kind == HeldKind.Flock &&"
+
+[[mutant]]
+name = "flock-lost-grant-frees"
+why = "a grant whose answer did not land leaves a description two processes share with no lock, where one of them held it"
+test = "flock_queue"
+file = "src/serve.saw"
+old = "                self.descs.items[slot].lock = before\n"
+new = "                self.descs.items[slot].lock = LockHeld.Free\n"

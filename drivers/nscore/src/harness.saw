@@ -4,9 +4,10 @@
 
 import nscore.areas.{Source}
 import nscore.fake.{Lent, Net}
-import nscore.port.{AreaAccess, AreaMeta, Conn}
+import nscore.port.{AreaAccess, AreaMeta, Conn, Ob}
 import nscore.serve.{NsCore}
 import nscore.share.{Limits}
+import nscore.testfs.{TestFs}
 import nscore.tree.{NsTree}
 import nsproto.{AREAS, AREA_BYTES, DeviceNumber, NsErr, NsOp, OpClass, Request}
 
@@ -88,6 +89,90 @@ public func send_read_piece(net: &var Net, server: Int, slot: Int, pid: UInt32, 
              Lent.sink(first), second)
 }
 
+/// A `Lock` of `how` posted as client `pid` on description `slot`, flagged not to
+/// wait when `nowait`: its claim is the answer's number, held by the test.
+public func send_lock(net: &var Net, server: Int, slot: Int, pid: UInt32, how: UInt64,
+                      nowait: Bool) -> Int {
+    var req = Request.lock(how)
+    if nowait { req = req.nowait() }
+    net.call(server, Source.Desc(slot), &req, pid, Lent.absent(), Lent.absent())
+}
+
+/// A core, its fake transport and the test tree, for the tests of the advisory
+/// locks, whose every step is a call that needs all three.
+public struct Rig {
+    net: Net,
+    fs: TestFs,
+    core: NsCore,
+}
+
+extension Rig: NoCopy {}
+
+extension Rig {
+    public static func new() -> Rig { Rig(net: Net.new(), fs: TestFs.new(), core: test_core(false)) }
+
+    /// A rig whose core's tables are as long as `limits` says.
+    public static func limited(limits: &Limits) -> Rig {
+        Rig(net: Net.new(), fs: TestFs.new(),
+            core: try! NsCore.new(true, false, try! DeviceNumber(TEST_DEV), &limits))
+    }
+
+    /// Opens `path` for reading as client `pid`: the description's slot.
+    public func open(&var self, pid: UInt32, path: String) -> Int { self.open_with(pid, path, 0) }
+
+    /// Opens `path` with `flags`.
+    /// The exchange of the `Open` is let go, so that the numbers of the
+    /// obligations the core is given stay within its table.
+    public func open_with(&var self, pid: UInt32, path: String, flags: UInt32) -> Int {
+        let e = self.net.call(0, Source.Ns, &Request.open(flags, 0x1A4), pid, Lent.text(path),
+                              Lent.absent())
+        self.serve()
+        check(self.net.answered(e) && self.net.status(e) == NsErr.Ok,
+              "the Open of {path} succeeded")
+        let slot = self.core.descs.slot_of(Conn(id: self.net.carried(e)))
+        self.net.release(e)
+        slot
+    }
+
+    /// Serves what the server has.
+    public func serve(&var self) -> Int {
+        serve(&var self.net, 0, &var self.core, &var self.fs)
+    }
+
+    /// A `Lock` of `how` posted as `pid` on `slot`, served: its claim's number,
+    /// answered or held.
+    public func post(&var self, slot: Int, pid: UInt32, how: UInt64, nowait: Bool) -> Int {
+        let e = send_lock(&var self.net, 0, slot, pid, how, nowait)
+        self.serve()
+        e
+    }
+
+    /// A `Lock` flagged not to wait, served: the status it answered.
+    public func now(&var self, slot: Int, pid: UInt32, how: UInt64) -> NsErr {
+        let e = self.post(slot, pid, how, true)
+        assert(self.net.answered(e), "a request flagged not to wait is answered at once")
+        let got = self.net.status(e)
+        self.net.release(e)
+        got
+    }
+
+    /// Whether request `e` has been answered, and answered `Ok`.
+    public func granted(&self, e: Int) -> Bool {
+        self.net.answered(e) && self.net.status(e) == NsErr.Ok
+    }
+
+    /// Request `e`'s client drops its claim, and the core is told.
+    public func abandon(&var self, e: Int) {
+        self.net.drop_claim(e)
+        self.core.abandoned(&var self.net, &var self.fs, Ob(id: e))
+    }
+
+    /// The last inlet of the description in `slot` is gone.
+    public func close(&var self, slot: Int) {
+        self.core.desc_closed(&var self.net, &var self.fs, slot)
+    }
+}
+
 /// Whether the first `len` bytes a read answered into its areas are all `b`.
 public func sink_is(net: &Net, e: Int, len: Int, b: UInt8) -> Bool {
     var i = 0
@@ -125,13 +210,13 @@ public func open_at<T: NsTree>(net: &var Net, server: Int, core: &var NsCore, tr
 }
 
 /// Every op of the protocol.
-public static OPS: Int = 39
+public static OPS: Int = 40
 
 public func every_op() -> [NsOp; OPS] {
     [NsOp.Open, NsOp.Stat, NsOp.Mkdir, NsOp.Unlink, NsOp.Access, NsOp.Chmod, NsOp.Utimens,
      NsOp.Rename, NsOp.Link, NsOp.Statfs, NsOp.Lookup, NsOp.Read, NsOp.Write, NsOp.Begin,
      NsOp.Seek, NsOp.Fstat, NsOp.Readdir, NsOp.Truncate, NsOp.SetFlags, NsOp.Ioctl, NsOp.Poll,
-     NsOp.Image, NsOp.DirRef, NsOp.Mount, NsOp.Covers, NsOp.Unmount, NsOp.MakePipe,
+     NsOp.Image, NsOp.DirRef, NsOp.Lock, NsOp.Mount, NsOp.Covers, NsOp.Unmount, NsOp.MakePipe,
      NsOp.Serve, NsOp.MakePair, NsOp.Bind, NsOp.Listen, NsOp.Accept, NsOp.Connect,
      NsOp.Shutdown, NsOp.SockName, NsOp.SockOpt, NsOp.Send, NsOp.Recv, NsOp.Resolve]
 }

@@ -1,0 +1,119 @@
+# The advisory locks of open files on the real servers: the image of `std_spawn`
+# with the programs `tests/std-locks`, a Saw program over the standard library's
+# runtime that takes the lock of a file from tasks and from the children it
+# starts (built for the host too and run in a directory with an empty `tmp/`,
+# whose output is the same), and `posix/tests/locks`, a C program through musl
+# that holds, waits and is killed, and starts the Saw program as its children.
+#
+# arm64 alone: an archive's packages are linked once, for a board that
+# translates.
+format = 1
+
+[image]
+name = "std_locks"
+board = "arm64-virt"
+tick = true
+spawner = "procd"
+arena = 0x20000
+
+# The kernel's slab holds as many connections as the quotas add up to: the
+# processes of the image, the driver and the program, and the descriptions
+# the program holds open.
+[limits]
+processes = 32
+threads = 96
+pipes = 288
+memories = 512
+mappings = 512
+attachments = 1344
+handle-blocks = 512
+waiters = 96
+
+[root]
+package = "stock"
+
+# The pool the archive's file server's images are allocated from, tmpfs's, and
+# the pool the processes `procd` makes are.
+[[pool]]
+name = "images"
+len = 0x100000
+
+[[pool]]
+name = "tmpimages"
+len = 0x40000
+
+[[pool]]
+name = "users"
+len = 0x6000000
+
+# The pool tmpfs's files lie in: 128 of them, 256 names and 1.8 MiB of bytes.
+[[pool]]
+name = "tmpfiles"
+len = 0x200000
+
+# The pool the pipes' rings lie in: 64 KiB for each of the 64 that `piped`'s row
+# of connections allows.
+[[pool]]
+name = "rings"
+len = 0x400000
+
+[[process]]
+name = "namespaced"
+package = "sawos:drivers/svc-namespace"
+on-exit = "shutdown"
+
+[[process]]
+name = "imagefs"
+package = "sawos:drivers/svc-imagefs"
+on-exit = "shutdown"
+pools = { images = "images" }
+
+[[process]]
+name = "tmpfs"
+package = "sawos:drivers/svc-tmpfs"
+clients = { proc = "procd.proc" }
+on-exit = "shutdown"
+pools = { images = "tmpimages", files = "tmpfiles" }
+
+[[process]]
+name = "piped"
+package = "sawos:drivers/svc-pipe"
+on-exit = "shutdown"
+pools = { rings = "rings" }
+arena = 0x20000
+quota = { pipes = 128, attachments = 449, handles = 256 }
+
+[[process]]
+name = "procd"
+package = "sawos:drivers/svc-proc"
+on-exit = "shutdown"
+clients = { pipes = "piped.pipes", ns = "namespaced.ns" }
+pools = { users = "users" }
+quota = { pipes = 48 }
+inputs = { childpipes = "tests/images/childpipes/many.saw" }
+
+[[process]]
+name = "client"
+package = "sawos:tests/posix-run"
+clients = { ns = "namespaced.ns", proc = "procd.proc" }
+inputs = { posixruns = "tests/images/posixrun/std_locks.saw" }
+on-exit = "shutdown"
+
+[[mount]]
+host = "namespaced"
+at = "/"
+server = "imagefs"
+
+[[mount]]
+host = "namespaced"
+at = "/tmp"
+server = "tmpfs"
+
+[archive]
+files = [
+  { path = "/bin/posixdriver", package = "sawos:tests/std-driver" },
+  { path = "/bin/std-locks", package = "sawos:tests/std-locks", std = true },
+  { path = "/bin/locks", package = "sawos:posix/tests/locks" },
+  { path = "/etc/motd", file = "sawos:tests/archive-list/motd.txt" },
+  { path = "/tmp", dir = true },
+]

@@ -144,16 +144,18 @@
 
 import nscore.aliases.{Aliases, MAX_ALIASES}
 import nscore.areas.{Fail, Incoming, Source, gather, lent_bytes, path_lent, read_path, scatter}
-import nscore.descs.{Desc, Descs, O_ACCMODE, O_APPEND, O_CREAT, O_NONBLOCK, O_TRUNC}
+import nscore.descs.{Desc, Descs, LockHeld, O_ACCMODE, O_APPEND, O_CREAT, O_NONBLOCK, O_TRUNC}
 import nscore.held.{Held, HeldKind, HeldReq}
+import nscore.flock
 import nscore.locks
 import nscore.mounts.{Covered, MAX_MOUNTS, MountMatch, MountState, Mounts, POINT_MAX, Point}
 import nscore.path.{Path}
 import nscore.port.{AreaAccess, AreaDir, Chunk, Conn, Ob, Passed, Port}
 import nscore.share.{Limits}
 import nscore.tree.{Buf, FileId, Found, NsTree, Opening}
-import nsproto.{AREA_BYTES, DeviceNumber, DirRead, FileKind, Frame, MAX_INLINE_DATA, MAX_REPLY_INLINE,
-                NAME_MAX, NsErr, NsOp, OpClass, OpenedFile, PATH_MAX, PIECE_BYTES, Reply, Request}
+import nsproto.{AREA_BYTES, DeviceNumber, DirRead, FileKind, Frame, LOCK_EX, LOCK_SH, LOCK_UN,
+                MAX_INLINE_DATA, MAX_REPLY_INLINE, NAME_MAX, NsErr, NsOp, OpClass, OpenedFile,
+                PATH_MAX, PIECE_BYTES, Reply, Request}
 
 public struct NsCore {
     /// Whether nobody but this server's host can send on its namespace
@@ -909,6 +911,7 @@ extension NsCore {
             case Truncate -> self.single(&var port, &var tree, &inc, &req, slot, true),
             case Readdir -> self.do_readdir(&var port, &var tree, &inc, &req, slot),
             case Image -> self.do_image(&var port, &var tree, &inc, slot),
+            case Lock -> self.do_lock(&var port, &inc, &req, slot),
             case SetFlags -> {
                 let flags = req.a as UInt32
                 self.descs.items[slot].append = (flags & O_APPEND) != 0
@@ -1689,6 +1692,73 @@ extension NsCore {
         }
     }
 
+    // Advisory locks (`flock`).
+    /// `Lock` on the description in `slot`.
+    func do_lock<P: Port>(&var self, port: &var P, inc: &Incoming, req: &Request, slot: Int) {
+        let how = req.a
+        if how != LOCK_SH && how != LOCK_EX && how != LOCK_UN {
+            self.refuse(&var port, inc.ob, NsErr.EINVAL)
+            return
+        }
+        let file = self.descs.items[slot].file
+        let had = self.descs.items[slot].lock
+        if how == LOCK_UN {
+            self.descs.items[slot].lock = LockHeld.Free
+            port.reply(inc.ob, &Reply.status(NsErr.Ok))
+            self.grant_locks(&var port, file)
+            return
+        }
+        let exclusive = how == LOCK_EX
+        let want = if exclusive { LockHeld.Exclusive } else { LockHeld.Shared }
+        if had == want {
+            port.reply(inc.ob, &Reply.status(NsErr.Ok))
+            return
+        }
+        if had != LockHeld.Free {
+            // The other kind: the one held is let go first, whatever comes.
+            self.descs.items[slot].lock = LockHeld.Free
+            self.grant_locks(&var port, file)
+        }
+        let waits = self.held.lock_head(file) >= 0 || not self.descs.lock_free(file, exclusive, slot)
+        if not waits {
+            self.descs.items[slot].lock = want
+            if not port.reply_landed(inc.ob, &Reply.status(NsErr.Ok)) {
+                self.descs.items[slot].lock = LockHeld.Free
+            }
+            return
+        }
+        if req.is_nowait() {
+            self.refuse(&var port, inc.ob, NsErr.EAGAIN)
+            return
+        }
+        var h = HeldReq.of(HeldKind.Flock, inc.pid, &inc)
+        h.desc = slot
+        h.file = file
+        h.exclusive = exclusive
+        try self.held.hold(&h) catch {
+            self.refuse(&var port, inc.ob, error)
+        }
+    }
+
+    /// Grants `file`'s lock from the head of its queue for as long as the head
+    /// can have it.
+    public func grant_locks<P: Port>(&var self, port: &var P, file: FileId) {
+        while {
+            let h = self.held.lock_head(file)
+            if h < 0 { return }
+            let slot = self.held.items[h].desc
+            let exclusive = self.held.items[h].exclusive
+            if not self.descs.lock_free(file, exclusive, slot) { return }
+            let ob = self.held.items[h].inc.ob
+            self.held.free(h)
+            let before = self.descs.items[slot].lock
+            self.descs.items[slot].lock = if exclusive { LockHeld.Exclusive } else { LockHeld.Shared }
+            if not port.reply_landed(ob, &Reply.status(NsErr.Ok)) {
+                self.descs.items[slot].lock = before
+            }
+        }
+    }
+
     // Events the driver reports.
 
     /// The claim of request `ob` was dropped: a client that died or let go.
@@ -1701,6 +1771,9 @@ extension NsCore {
         // What was queued behind it may be admitted now.
         if t.kind == HeldKind.Single || t.kind == HeldKind.Begin {
             self.drain(&var port, &var tree, t.file)
+        }
+        if t.kind == HeldKind.Flock {
+            self.grant_locks(&var port, t.file)
         }
     }
 
@@ -1744,6 +1817,8 @@ extension NsCore {
         }
         let file = self.descs.items[slot].file
         self.descs.free(slot)
+        // The lock the description held goes with it.
+        self.grant_locks(&var port, file)
         port.close_conn(Conn(id: slot))
         self.release_file(&var port, &var tree, file)
     }

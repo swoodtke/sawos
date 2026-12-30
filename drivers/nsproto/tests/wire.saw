@@ -8,7 +8,8 @@ import nsproto.{AREAS, AREA_BYTES, BODY_BYTES, CLIENT_AT, DIRENT_HEAD, DIRENT_IN
                 INLINE_DATA_AT, INLINE_PATH_AT, MAX_INLINE_DATA, MAX_REPLY_INLINE, NsErr, NsOp, NsStat, NsStatfs,
                 OpClass, OpenedFile, Reply, Request, WireError, device_id,
                 ADDR_BYTES, AF_INET, IP4_BYTES, MSG_PEEK, MSG_WAITALL, RECV_CUT, RESOLVE_MAX, Received,
-                Resolved, SHUT_RDWR, SOCK_PEER, SO_ERROR, SOL_SOCKET, SockAddr}
+                Resolved, SHUT_RDWR, SOCK_PEER, SO_ERROR, SOL_SOCKET, SockAddr,
+                LOCK_EX, LOCK_SH, LOCK_UN}
 
 /// Holds `ok`, naming what failed when it does not.
 func check(ok: Bool, what: String) {
@@ -76,8 +77,46 @@ func nowait_flag() {
           "a piece is held by its transfer")
 }
 
+/// The op of a file's lock: its byte, its one word, what rides with it and the
+/// flag that is `LOCK_NB`.
+func lock_op() {
+    check(NsOp.Lock as UInt8 == 29 && NsOp.Lock.class() == OpClass.Desc &&
+          NsOp.Lock.words() == 1 && not NsOp.Lock.is_socket(), "the lock's op")
+    check(LOCK_SH == 1 && LOCK_EX == 2 && LOCK_UN == 8, "flock's numbers")
+    let sh = Request.lock(LOCK_SH).encode()
+    check(sh.len == 16 && sh.bytes[0] == 29 && sh.bytes[1] == 0 && sh.bytes[8] == 1 &&
+          sh.bytes[3] == 0, "a Lock is its word and nothing else")
+    check(Request.lock(LOCK_EX).encode().bytes[8] == 2 &&
+          Request.lock(LOCK_UN).encode().bytes[8] == 8, "its words")
+    check(roundtrip(Request.lock(LOCK_SH)) && roundtrip(Request.lock(LOCK_EX)) &&
+          roundtrip(Request.lock(LOCK_UN)), "a Lock round-trips")
+    check(nowait_roundtrip(Request.lock(LOCK_EX).nowait(), true) &&
+          nowait_roundtrip(Request.lock(LOCK_SH).nowait(), true) &&
+          nowait_roundtrip(Request.lock(LOCK_UN).nowait(), true) &&
+          nowait_roundtrip(Request.lock(LOCK_EX), false),
+          "a Lock may be answered at once")
+    check(Request.lock(LOCK_EX).nowait().encode().bytes[1] == FLAG_NOWAIT, "by the head's bit 5")
+    var tok = Request.lock(LOCK_EX).nowait()
+    tok.flags = tok.flags | FLAG_TOKEN
+    check(refused(tok.encode(), WireError.Flags(FLAG_NOWAIT | FLAG_TOKEN)),
+          "a token does not make a Lock a piece")
+    // No inline bytes, whatever they hold.
+    var inl = Request.lock(LOCK_EX).encode()
+    inl.bytes[1] = FLAG_INLINE
+    inl.bytes[3] = 1
+    inl.bytes[24] = 7
+    inl.len = 25
+    check(refused(inl, WireError.Flags(FLAG_INLINE)), "a Lock with inline bytes")
+    var cut = Request.lock(LOCK_EX).encode()
+    cut.len = 15
+    check(refused(cut, WireError.Length(15)), "a Lock cut short of its word")
+    // Any word is decoded: the server answers EINVAL for a word that is no lock.
+    check(roundtrip(Request.lock(0xFFFF_FFFF_FFFF_FFFF)), "a word the server refuses is decoded")
+}
+
 func main() {
     nowait_flag()
+    lock_op()
     socket_ops()
     socket_replies()
     socket_errors()
@@ -100,7 +139,7 @@ func main() {
     check(NsOp.Serve as UInt8 == 41 && NsOp.Serve.class() == OpClass.Service &&
           NsOp.Serve.words() == 0, "the op that hands a service a connection")
     check(NsOp.from(raw: 0).is_none() && NsOp.from(raw: 11).is_none() &&
-          NsOp.from(raw: 29).is_none() && NsOp.from(raw: 35).is_none() &&
+          NsOp.from(raw: 30).is_none() && NsOp.from(raw: 35).is_none() &&
           NsOp.from(raw: 39).is_none() && NsOp.from(raw: 43).is_none() &&
           NsOp.from(raw: 47).is_none() && NsOp.from(raw: 58).is_none() &&
           NsOp.from(raw: 255).is_none(), "no other op")

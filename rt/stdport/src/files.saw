@@ -21,21 +21,30 @@
 //! name (`dirent_name` answers it as it is): it stays valid until the next
 //! `readdir` of the stream, which is when the batch is replaced.
 //!
+//! # Locks
+//!
+//! `fs_lock`, `fs_try_lock` and `fs_unlock` are `flock`'s exclusive lock on the
+//! description a descriptor names (`Core.lock`). `fs_lock` is the seam std
+//! declares `blocking`, so std runs it on a worker thread of the program's
+//! (`offload`) and parks the task: the call itself holds its thread until the
+//! server grants the lock, and a task that is cancelled leaves its worker to
+//! the end of the wait, as any offloaded call does. A server that has no locks
+//! answers `ENOSYS`, which is `Unsupported`.
+//!
 //! # What is not served
 //!
-//! A lock on an open file (`fs_lock`, `fs_try_lock`, `fs_unlock`) is
-//! `Unsupported`, since `nsproto` has none. `fs_readable` asks the server
+//! `fs_readable` asks the server
 //! whether a read of a pipe, a terminal or a device would be answered now, and
 //! `fs_write_now` is one write that does not wait (`rt/stdport/src/reactor.saw`
 //! says what a task that must wait does).
 
-import nsproto.{FileKind, NsErr}
+import nsproto.{FileKind, LOCK_EX, LOCK_UN, NsErr}
 import sosstd.core.{Core}
 import sosstd.errors.{IoError}
 import sosstd.meta.{Access, OpenFlags, Whence}
 import sosstd.seams.{DESCRIPTOR_MAX, kind_word, open_flags_of}
 import sosstdport.kernel.{PortKernel}
-import sosstdstart.tags.{TAG_EXHAUSTED, TAG_INVALID, TAG_NOT_DIRECTORY, TAG_UNSUPPORTED, tag_of}
+import sosstdstart.tags.{TAG_EXHAUSTED, TAG_INVALID, TAG_NOT_DIRECTORY, tag_of}
 import sosstdport.text.{c_len, hand_out}
 import sosstdport.words.{answer, answer_out, raw_code, reset, stamp, tick}
 import sosstdport.kept.{end_signaled, kept_at}
@@ -227,20 +236,43 @@ func rt_fs_readable(fd: Int, wait: Int) unsafe -> Int {
     }
 }
 
-/// The locks of an open file are not served.
+/// The exclusive lock of the open file `fd` names, once the description has it:
+/// 0, or `-tag`, `Invalid` for the descriptor of a file that is closed. It holds
+/// the thread, which std makes a worker's.
 @export("__saw_rt_fs_lock")
-func rt_fs_lock(fd: Int) -> Int {
-    answer(TAG_UNSUPPORTED, 0)
+func rt_fs_lock(fd: Int) unsafe -> Int {
+    if fd < 0 {
+        return answer(TAG_INVALID, 0)
+    }
+    match core()[0].lock(fd, LOCK_EX, true) {
+        case Ok(_) -> return 0,
+        case Err(e) -> return failed(&e),
+    }
 }
 
+/// 1 when the description took the exclusive lock, 0 when another holds it, or
+/// `-tag`. It never waits.
 @export("__saw_rt_fs_try_lock")
-func rt_fs_try_lock(fd: Int) -> Int {
-    answer(TAG_UNSUPPORTED, 0)
+func rt_fs_try_lock(fd: Int) unsafe -> Int {
+    if fd < 0 {
+        return answer(TAG_INVALID, 0)
+    }
+    match core()[0].lock(fd, LOCK_EX, false) {
+        case Ok(took) -> return if took { 1 } else { 0 },
+        case Err(e) -> return failed(&e),
+    }
 }
 
+/// The lock let go, which succeeds when none is held: 0, or `-tag`.
 @export("__saw_rt_fs_unlock")
-func rt_fs_unlock(fd: Int) -> Int {
-    answer(TAG_UNSUPPORTED, 0)
+func rt_fs_unlock(fd: Int) unsafe -> Int {
+    if fd < 0 {
+        return answer(TAG_INVALID, 0)
+    }
+    match core()[0].lock(fd, LOCK_UN, true) {
+        case Ok(_) -> return 0,
+        case Err(e) -> return failed(&e),
+    }
 }
 
 /// Spend one operation of the calling thread's budget of operations that never

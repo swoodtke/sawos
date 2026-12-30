@@ -1,0 +1,108 @@
+// The advisory lock of a description: one exclusive holder or any number of
+// shared ones, a second request of the kind held, a conversion, a lock let go
+// that was never held, a word that is no lock, and a lock on each kind of file.
+// A request flagged not to wait is answered at once and kept for nothing.
+
+import nscore.harness.{Rig, check}
+import nsproto.{FileKind, LOCK_EX, LOCK_SH, LOCK_UN, NsErr}
+
+func main() {
+    exclusive_alone()
+    shared_crowd()
+    same_kind_and_unlock()
+    no_lock_word()
+    every_kind()
+    two_clients()
+}
+
+func exclusive_alone() {
+    var r = Rig.new()
+    r.fs.add_file("/f", "x")
+    let a = r.open(1, "/f")
+    let b = r.open(2, "/f")
+    check(r.now(a, 1, LOCK_EX) == NsErr.Ok, "an exclusive lock is taken")
+    check(r.now(b, 2, LOCK_EX) == NsErr.EAGAIN, "another description's exclusive lock is refused")
+    check(r.now(b, 2, LOCK_SH) == NsErr.EAGAIN, "and its shared one")
+    check(r.core.held.count == 0 && r.net.owed(0) == 0, "and nothing is kept of either")
+    check(r.now(a, 1, LOCK_UN) == NsErr.Ok, "the lock is let go")
+    check(r.now(b, 2, LOCK_EX) == NsErr.Ok, "and another takes it")
+    check(r.net.violations == 0, "no area op outside what was lent")
+}
+
+func shared_crowd() {
+    var r = Rig.new()
+    r.fs.add_file("/f", "x")
+    let a = r.open(1, "/f")
+    let b = r.open(2, "/f")
+    let c = r.open(3, "/f")
+    let d = r.open(4, "/f")
+    check(r.now(a, 1, LOCK_SH) == NsErr.Ok && r.now(b, 2, LOCK_SH) == NsErr.Ok &&
+          r.now(c, 3, LOCK_SH) == NsErr.Ok, "shared locks are held together")
+    check(r.now(d, 4, LOCK_EX) == NsErr.EAGAIN, "an exclusive one is refused while any is held")
+    let _ = r.now(a, 1, LOCK_UN)
+    let _ = r.now(b, 2, LOCK_UN)
+    check(r.now(d, 4, LOCK_EX) == NsErr.EAGAIN, "also while one is")
+    let _ = r.now(c, 3, LOCK_UN)
+    check(r.now(d, 4, LOCK_EX) == NsErr.Ok, "and granted when the last is let go")
+}
+
+func same_kind_and_unlock() {
+    var r = Rig.new()
+    r.fs.add_file("/f", "x")
+    r.fs.add_file("/g", "y")
+    let a = r.open(1, "/f")
+    let b = r.open(2, "/f")
+    let g = r.open(2, "/g")
+    check(r.now(a, 1, LOCK_UN) == NsErr.Ok, "a lock let go that was never held is Ok")
+    let _ = r.now(a, 1, LOCK_EX)
+    check(r.now(a, 1, LOCK_EX) == NsErr.Ok, "the kind a description holds, asked again, is Ok")
+    check(r.now(b, 2, LOCK_UN) == NsErr.Ok, "another description's unlock is Ok")
+    check(r.now(b, 2, LOCK_EX) == NsErr.EAGAIN, "and lets nothing go of the first's")
+    check(r.now(g, 2, LOCK_EX) == NsErr.Ok, "a lock is of a file: another file's is free")
+    check(r.now(a, 1, LOCK_SH) == NsErr.Ok, "an exclusive lock becomes a shared one")
+    check(r.now(b, 2, LOCK_SH) == NsErr.Ok, "which another description may share")
+    let _ = r.now(b, 2, LOCK_UN)
+    check(r.now(a, 1, LOCK_EX) == NsErr.Ok, "and a shared one, alone, becomes an exclusive one")
+}
+
+func no_lock_word() {
+    var r = Rig.new()
+    r.fs.add_file("/f", "x")
+    let a = r.open(1, "/f")
+    let b = r.open(2, "/f")
+    check(r.now(a, 1, 0) == NsErr.EINVAL, "0 is no lock")
+    check(r.now(a, 1, LOCK_SH | LOCK_EX) == NsErr.EINVAL, "nor is both")
+    check(r.now(a, 1, 4) == NsErr.EINVAL, "nor 4")
+    check(r.now(a, 1, 0x1_0000_0001) == NsErr.EINVAL, "nor a word whose low bits are one")
+    check(r.now(b, 2, LOCK_EX) == NsErr.Ok, "and none of them took a lock")
+}
+
+/// A lock is of a description of any kind a file server keeps.
+func every_kind() {
+    var r = Rig.new()
+    r.fs.add_dir("/d")
+    r.fs.add_node("/tty", FileKind.Terminal)
+    r.fs.add_node("/null", FileKind.CharDevice)
+    let paths = ["/d", "/tty", "/null"]
+    for i in 0..paths.len() {
+        let path = paths[i]
+        let a = r.open(1, path)
+        let b = r.open(2, path)
+        check(r.now(a, 1, LOCK_EX) == NsErr.Ok, "a lock on {path}")
+        check(r.now(b, 2, LOCK_EX) == NsErr.EAGAIN, "keeps another's out of {path}")
+    }
+}
+
+/// A lock is of a description, not of a client: two clients that hold one
+/// description (it was inherited) share its lock.
+func two_clients() {
+    var r = Rig.new()
+    r.fs.add_file("/f", "x")
+    let a = r.open(1, "/f")
+    let other = r.open(3, "/f")
+    let _ = r.now(a, 1, LOCK_EX)
+    check(r.now(a, 2, LOCK_EX) == NsErr.Ok, "the second client of one description holds what it holds")
+    check(r.now(other, 3, LOCK_EX) == NsErr.EAGAIN, "against another description")
+    check(r.now(a, 2, LOCK_UN) == NsErr.Ok, "and lets it go")
+    check(r.now(other, 3, LOCK_EX) == NsErr.Ok, "for the first as well")
+}

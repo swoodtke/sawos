@@ -1,0 +1,75 @@
+// The advisory lock of a description on a file of the archive: the archive's
+// files are read by many, so shared locks are held together by any number of
+// descriptions and an exclusive one is held off by them, a hard link is the
+// same file, another file is not held off, and a lock holds off no read.
+
+import imagefs.harness.{check, sample, tree_of}
+import nscore.{NsCore, NsTree, Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{open_at, send_lock, serve, test_core}
+import nsproto.{LOCK_EX, LOCK_SH, LOCK_UN, NsErr, Request}
+
+func main() {
+    shared_and_exclusive()
+    links_and_files()
+    beside_reads()
+}
+
+/// `how` on `slot` as `pid`, flagged not to wait: the status it answered.
+func lock<T: NsTree>(net: &var Net, core: &var NsCore, fs: &var T, slot: Int,
+                            pid: UInt32, how: UInt64) -> NsErr {
+    let e = send_lock(&var net, 0, slot, pid, how, true)
+    serve(&var net, 0, &var core, &var fs)
+    check(net.answered(e), "a lock flagged not to wait is answered at once")
+    let st = net.status(e)
+    net.release(e)
+    st
+}
+
+func shared_and_exclusive() {
+    var net = Net.new()
+    var fs = tree_of(sample())
+    var core = test_core(false)
+    let a = open_at(&var net, 0, &var core, &var fs, 1, "/etc/motd", 0)
+    let b = open_at(&var net, 0, &var core, &var fs, 2, "/etc/motd", 0)
+    let c = open_at(&var net, 0, &var core, &var fs, 3, "/etc/motd", 0)
+    let first = lock(&var net, &var core, &var fs, a, 1, LOCK_SH)
+    let second = lock(&var net, &var core, &var fs, b, 2, LOCK_SH)
+    check(first == NsErr.Ok && second == NsErr.Ok,
+          "two descriptions hold a shared lock of an archive's file")
+    check(lock(&var net, &var core, &var fs, c, 3, LOCK_EX) == NsErr.EAGAIN,
+          "an exclusive one waits for them")
+    let _ = lock(&var net, &var core, &var fs, a, 1, LOCK_UN)
+    let _ = lock(&var net, &var core, &var fs, b, 2, LOCK_UN)
+    check(lock(&var net, &var core, &var fs, c, 3, LOCK_EX) == NsErr.Ok, "and has it when they are gone")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// `bin/a`, `bin/b` and `bin/box` are one file; `etc/plain` is another.
+func links_and_files() {
+    var net = Net.new()
+    var fs = tree_of(sample())
+    var core = test_core(false)
+    let a = open_at(&var net, 0, &var core, &var fs, 1, "/bin/a", 0)
+    let b = open_at(&var net, 0, &var core, &var fs, 2, "/bin/b", 0)
+    let other = open_at(&var net, 0, &var core, &var fs, 3, "/etc/plain", 0)
+    check(lock(&var net, &var core, &var fs, a, 1, LOCK_EX) == NsErr.Ok, "a file is locked")
+    check(lock(&var net, &var core, &var fs, b, 2, LOCK_EX) == NsErr.EAGAIN,
+          "so is every name it has")
+    check(lock(&var net, &var core, &var fs, other, 3, LOCK_EX) == NsErr.Ok,
+          "and no other file")
+}
+
+/// A lock on a file holds off no read of it.
+func beside_reads() {
+    var net = Net.new()
+    var fs = tree_of(sample())
+    var core = test_core(false)
+    let a = open_at(&var net, 0, &var core, &var fs, 1, "/etc/motd", 0)
+    let b = open_at(&var net, 0, &var core, &var fs, 2, "/etc/motd", 0)
+    check(lock(&var net, &var core, &var fs, a, 1, LOCK_EX) == NsErr.Ok, "the file is locked")
+    let e = net.call(0, Source.Desc(b), &Request.read_at(5, 0), 2, Lent.sink(5), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(net.answered(e) && net.status(e) == NsErr.Ok && net.byte(e, 0, 0) == 0x68,
+          "another description reads it")
+}

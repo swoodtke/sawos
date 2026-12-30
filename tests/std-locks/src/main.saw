@@ -1,0 +1,275 @@
+// The advisory lock of an open file through Saw's standard library, and nothing
+// of this system: the program prints what it finds, line by line, and the same
+// lines are the output on a Mac and on sawos. It runs in a directory with an
+// empty `tmp/`, and writes only there.
+//
+// With no argument it is the parent; its children are itself, and the first
+// argument names what a child does:
+//   hold LOCK TAG HOW   takes the lock, says `TAG.ready`, and goes on as HOW
+//                       says: `unlock` lets it go when `TAG.go` is there, `exit`
+//                       ends when `TAG.go` is there, and `hang` waits to be
+//                       killed;
+//   wait LOCK TAG       says `TAG.waiting`, takes the lock, says `TAG.got` and
+//                       ends.
+// What the parent does, in this order:
+//   files      the lock of two files opened on one path, one taken twice, one
+//              let go that was not held, and a file closed;
+//   sibling    a task that waits for a lock while a sibling goes on;
+//   process    a child that holds the lock and lets it go, ends or is killed,
+//              and the parent finds it busy until then;
+//   waiting    a child that waits for the lock the parent holds, and has it
+//              when the parent lets go.
+
+import std.env.{Env}
+import std.file.{File}
+import std.path.{Path}
+import std.process.{Child, Command}
+import std.time.{Instant}
+
+static TICKS: Int = 10
+static TICK_MS: UInt64 = 20
+static POLL_MS: UInt64 = 5
+static PATIENCE_MS: UInt64 = 60000
+
+func lock_path() -> String {
+    "tmp/std-locks.lock"
+}
+
+func main() {
+    let mode = try Env.argument(1) catch { "parent" }
+    if mode == "hold" {
+        hold(try! Env.argument(2), try! Env.argument(3), try! Env.argument(4))
+        return
+    }
+    if mode == "wait" {
+        wait_for(try! Env.argument(2), try! Env.argument(3))
+        return
+    }
+    files()
+    sibling()
+    process()
+    waiting()
+    print("-- done")
+}
+
+/// Polls until `name` exists, or panics once the wait is hopeless.
+func await_file(name: String) {
+    let start = Instant.now()
+    while not File.exists(Path(s: name)) {
+        if start.elapsed().as_millis() > PATIENCE_MS {
+            panic("timed out waiting for {}", name)
+        }
+        sleep(Duration.ms(POLL_MS))
+    }
+}
+
+func touch(name: String) {
+    var f = try! File.create(Path(s: name))
+    try! f.close()
+}
+
+func scrub(name: String) {
+    let _ = File.remove(Path(s: name))
+}
+
+func scrub_markers(tag: String) {
+    scrub("{tag}.ready")
+    scrub("{tag}.go")
+    scrub("{tag}.unlocked")
+    scrub("{tag}.done")
+    scrub("{tag}.waiting")
+    scrub("{tag}.got")
+}
+
+func hold(path: String, tag: String, how: String) {
+    var file = try! File.open_append(Path(s: path))
+    try! file.lock()
+    touch("{tag}.ready")
+    if how == "unlock" {
+        await_file("{tag}.go")
+        try! file.unlock()
+        touch("{tag}.unlocked")
+        await_file("{tag}.done")
+    } else if how == "exit" {
+        await_file("{tag}.go")
+    } else if how == "hang" {
+        while true {
+            sleep(Duration.ms(POLL_MS))
+        }
+    }
+}
+
+func wait_for(path: String, tag: String) {
+    var file = try! File.open_append(Path(s: path))
+    touch("{tag}.waiting")
+    try! file.lock()
+    touch("{tag}.got")
+}
+
+func open(path: String) -> File {
+    try! File.open_append(Path(s: path))
+}
+
+func files() {
+    scrub(lock_path())
+    var a = open(lock_path())
+    var b = open(lock_path())
+    let first = try! a.try_lock()
+    print("files: a takes it: {first}")
+    let again = try! a.try_lock()
+    print("files: a again: {again}")
+    let other = try! b.try_lock()
+    print("files: b is refused: {other}")
+    try! a.lock()
+    print("files: a waits for a lock it holds, and does not wait")
+    try! b.unlock()
+    print("files: b lets go of what it never held")
+    let still = try! b.try_lock()
+    print("files: b is still refused: {still}")
+    try! a.unlock()
+    try! a.unlock()
+    print("files: a lets go, twice")
+    let now = try! b.try_lock()
+    print("files: b takes it: {now}")
+    let refused = try! a.try_lock()
+    print("files: a is refused: {refused}")
+    try! b.close()
+    let freed = try! a.try_lock()
+    print("files: a takes it when b is closed: {freed}")
+    try! a.close()
+    match a.unlock() {
+        case Ok(_) -> print("files: a closed file lets go"),
+        case Err(e) -> print("files: a closed file: {e}"),
+    }
+    match a.try_lock() {
+        case Ok(_) -> print("files: a closed file takes it"),
+        case Err(e) -> print("files: a closed file: {e}"),
+    }
+    scrub(lock_path())
+}
+
+func wait_for_lock() -> Int {
+    var file = open(lock_path())
+    try! file.lock()
+    1
+}
+
+func tick_then_release(holder: File) -> Int {
+    var ticks = 0
+    while ticks < TICKS {
+        sleep(Duration.ms(TICK_MS))
+        ticks = ticks + 1
+    }
+    try! holder.unlock()
+    ticks
+}
+
+/// A task that waits for the lock does not hold the sibling that releases it.
+func sibling() {
+    scrub(lock_path())
+    var holder = open(lock_path())
+    if not (try! holder.try_lock()) {
+        print("sibling: the first holder was refused")
+        return
+    }
+    var group = TaskGroup()
+    let waiter = group.spawn(wait_for_lock())
+    let ticker = group.spawn(tick_then_release(move holder))
+    let ticks = ticker.join()
+    let took = waiter.join()
+    if took == 1 {
+        print("sibling: the waiter took the lock")
+    }
+    print("sibling: ticks while waiting: {ticks}")
+    scrub(lock_path())
+}
+
+func start(mode: String, path: String, tag: String, how: String) -> Child {
+    var c = Command(program: try! Env.argument(0))
+    try! c.arg(mode)
+    try! c.arg(path)
+    try! c.arg(tag)
+    if how != "" {
+        try! c.arg(how)
+    }
+    return try! c.spawn()
+}
+
+func try_take(path: String) -> Bool {
+    var file = open(path)
+    return try! file.try_lock()
+}
+
+func scenario(how: String) {
+    let tag = "tmp/std-locks-{how}"
+    let path = "{tag}.lock"
+    scrub_markers(tag)
+    var child = start("hold", path, tag, how)
+    await_file("{tag}.ready")
+    if try_take(path) {
+        print("{how}: TOOK THE LOCK WHILE HELD")
+    } else {
+        print("{how}: busy while held")
+    }
+    if how == "unlock" {
+        touch("{tag}.go")
+        await_file("{tag}.unlocked")
+        if try_take(path) {
+            print("{how}: free after unlock")
+        } else {
+            print("{how}: STILL BUSY AFTER UNLOCK")
+        }
+        touch("{tag}.done")
+        let _ = try! child.wait()
+    } else if how == "hang" {
+        let _ = try! child.kill()
+        if try_take(path) {
+            print("{how}: free after kill")
+        } else {
+            print("{how}: STILL BUSY AFTER THE HOLDER WAS KILLED")
+        }
+    } else {
+        touch("{tag}.go")
+        let _ = try! child.wait()
+        if try_take(path) {
+            print("{how}: free after exit")
+        } else {
+            print("{how}: STILL BUSY AFTER THE HOLDER ENDED")
+        }
+    }
+    scrub_markers(tag)
+    scrub(path)
+}
+
+func process() {
+    scenario("unlock")
+    scenario("exit")
+    scenario("hang")
+}
+
+/// A child waits for a lock this process holds, and has it when it is let go.
+func waiting() {
+    let tag = "tmp/std-locks-wait"
+    let path = "{tag}.lock"
+    scrub_markers(tag)
+    var holder = open(path)
+    try! holder.lock()
+    var child = start("wait", path, tag, "")
+    await_file("{tag}.waiting")
+    if File.exists(Path(s: "{tag}.got")) {
+        print("wait: THE CHILD HAS THE LOCK WHILE IT IS HELD")
+    } else {
+        print("wait: the child does not have it while it is held")
+    }
+    try! holder.unlock()
+    await_file("{tag}.got")
+    print("wait: the child has it when it is let go")
+    let _ = try! child.wait()
+    if try_take(path) {
+        print("wait: free when the child ended")
+    } else {
+        print("wait: STILL BUSY AFTER THE CHILD ENDED")
+    }
+    scrub_markers(tag)
+    scrub(path)
+}

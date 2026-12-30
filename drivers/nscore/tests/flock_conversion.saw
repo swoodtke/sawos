@@ -1,0 +1,117 @@
+// A description that asks for the other kind of lock than it holds lets the
+// first go before it asks, as Linux does: it holds nothing while it waits, and
+// nothing if the request is refused. So two holders of a shared lock that both
+// ask for an exclusive one do not wait on each other: the one that asked first
+// is granted when the other has let its own go, and the other waits behind it.
+
+import nscore.harness.{Rig, check}
+import nsproto.{LOCK_EX, LOCK_SH, LOCK_UN, NsErr}
+
+func main() {
+    refused_upgrade_loses_the_lock()
+    two_upgrades()
+    a_downgrade_admits_the_shared()
+    a_downgrade_behind_an_exclusive_waiter()
+    an_upgrade_waits_behind_the_queue()
+    the_kind_held_changes_nothing()
+}
+
+/// An upgrade flagged not to wait, refused because another holds a shared lock,
+/// has let its own go.
+func refused_upgrade_loses_the_lock() {
+    var r = Rig.new()
+    r.fs.add_file("/f", "x")
+    let a = r.open(1, "/f")
+    let b = r.open(2, "/f")
+    let c = r.open(3, "/f")
+    let _ = r.now(a, 1, LOCK_SH)
+    let _ = r.now(b, 2, LOCK_SH)
+    check(r.now(a, 1, LOCK_EX) == NsErr.EAGAIN, "an upgrade is refused while another shares")
+    check(r.now(c, 3, LOCK_EX) == NsErr.EAGAIN, "the other still holds its lock")
+    let _ = r.now(b, 2, LOCK_UN)
+    check(r.now(c, 3, LOCK_EX) == NsErr.Ok, "and the one refused holds none")
+}
+
+/// Both of two holders ask for an exclusive lock, and wait.
+func two_upgrades() {
+    var r = Rig.new()
+    r.fs.add_file("/f", "x")
+    let a = r.open(1, "/f")
+    let b = r.open(2, "/f")
+    let _ = r.now(a, 1, LOCK_SH)
+    let _ = r.now(b, 2, LOCK_SH)
+    let ea = r.post(a, 1, LOCK_EX, false)
+    check(not r.net.answered(ea), "the first waits for the other's shared lock")
+    let eb = r.post(b, 2, LOCK_EX, false)
+    check(r.granted(ea), "the other's request lets its own go, and the first is granted")
+    check(not r.net.answered(eb), "the other waits behind it")
+    check(r.core.held.count == 1, "one request is held")
+    let _ = r.now(a, 1, LOCK_UN)
+    check(r.granted(eb), "and has the lock when the first lets go")
+    check(r.now(a, 1, LOCK_SH) == NsErr.EAGAIN, "which is exclusive")
+}
+
+/// A holder that goes from exclusive to shared lets the shared requests that
+/// wait in.
+func a_downgrade_admits_the_shared() {
+    var r = Rig.new()
+    r.fs.add_file("/f", "x")
+    let a = r.open(1, "/f")
+    let b = r.open(2, "/f")
+    let _ = r.now(a, 1, LOCK_EX)
+    let eb = r.post(b, 2, LOCK_SH, false)
+    check(r.now(a, 1, LOCK_SH) == NsErr.Ok, "an exclusive lock becomes shared")
+    check(r.granted(eb), "the shared request waiting is granted")
+    check(r.now(a, 1, LOCK_EX) == NsErr.EAGAIN, "and the two share")
+}
+
+/// With an exclusive request waiting behind the shared one, the downgrade is
+/// one more request that comes after it, and waits its turn holding nothing.
+func a_downgrade_behind_an_exclusive_waiter() {
+    var r = Rig.new()
+    r.fs.add_file("/f", "x")
+    let a = r.open(1, "/f")
+    let b = r.open(2, "/f")
+    let c = r.open(3, "/f")
+    let _ = r.now(a, 1, LOCK_EX)
+    let eb = r.post(b, 2, LOCK_SH, false)
+    let ec = r.post(c, 3, LOCK_EX, false)
+    let ea = r.post(a, 1, LOCK_SH, false)
+    check(r.granted(eb) && not r.net.answered(ec) && not r.net.answered(ea),
+          "the shared waiter is granted, the exclusive one and the downgrade wait")
+    let _ = r.now(b, 2, LOCK_UN)
+    check(r.granted(ec) && not r.net.answered(ea), "in the order they came")
+    let _ = r.now(c, 3, LOCK_UN)
+    check(r.granted(ea), "and the downgrade has its shared lock")
+}
+
+/// An upgrade of a holder that others wait behind joins the end of the queue.
+func an_upgrade_waits_behind_the_queue() {
+    var r = Rig.new()
+    r.fs.add_file("/f", "x")
+    let a = r.open(1, "/f")
+    let b = r.open(2, "/f")
+    let c = r.open(3, "/f")
+    let _ = r.now(a, 1, LOCK_SH)
+    let eb = r.post(b, 2, LOCK_EX, false)
+    let ea = r.post(a, 1, LOCK_EX, false)
+    check(r.granted(eb), "the exclusive request that waited is granted when a's shared lock is let go")
+    check(not r.net.answered(ea), "and a's upgrade waits for it")
+    let ec = r.post(c, 3, LOCK_SH, false)
+    check(not r.net.answered(ec), "a request that comes after waits behind both")
+    let _ = r.now(b, 2, LOCK_UN)
+    check(r.granted(ea) && not r.net.answered(ec), "in the order they came")
+}
+
+/// The kind a description holds, asked again while others wait, is answered at
+/// once: nothing is let go, and nobody behind it is granted.
+func the_kind_held_changes_nothing() {
+    var r = Rig.new()
+    r.fs.add_file("/f", "x")
+    let a = r.open(1, "/f")
+    let b = r.open(2, "/f")
+    let _ = r.now(a, 1, LOCK_EX)
+    let eb = r.post(b, 2, LOCK_EX, false)
+    check(r.now(a, 1, LOCK_EX) == NsErr.Ok, "the same lock is Ok")
+    check(not r.net.answered(eb), "and the one that waits still does")
+}

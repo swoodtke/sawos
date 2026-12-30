@@ -1,0 +1,69 @@
+// A description that more than one process holds (it was inherited, or made by
+// `dup`) has one lock. What the processes ask on it they ask of the same
+// holder: one's lock is the other's, so it is no wait, one's unlock lets go
+// what the other holds, and the lock lasts until the description's last holder
+// goes. A request that waits is its client's, and is let go with its claim.
+
+import nscore.harness.{Rig, check}
+import nsproto.{LOCK_EX, LOCK_SH, LOCK_UN, NsErr}
+
+func main() {
+    one_lock_for_two_processes()
+    waiters_are_their_clients()
+    own_requests_do_not_wait_for_it()
+}
+
+func one_lock_for_two_processes() {
+    var r = Rig.new()
+    r.fs.add_file("/f", "x")
+    let shared = r.open(1, "/f")
+    let other = r.open(5, "/f")
+    check(r.now(shared, 1, LOCK_EX) == NsErr.Ok, "the first process takes the lock")
+    check(r.now(shared, 2, LOCK_EX) == NsErr.Ok, "the second takes it too: it is the same holder")
+    check(r.now(other, 5, LOCK_SH) == NsErr.EAGAIN, "and another description cannot")
+    // The second process converts: that is the description's change, whoever asks.
+    check(r.now(shared, 2, LOCK_SH) == NsErr.Ok, "one converts the lock")
+    check(r.now(other, 5, LOCK_SH) == NsErr.Ok, "for the other as well")
+    let _ = r.now(other, 5, LOCK_UN)
+    check(r.now(shared, 1, LOCK_SH) == NsErr.Ok, "the first asks again")
+    check(r.now(shared, 2, LOCK_UN) == NsErr.Ok, "the second lets go what the first took")
+    check(r.now(other, 5, LOCK_EX) == NsErr.Ok, "and it is let go for both")
+}
+
+/// Two processes wait on one description for another's lock: each one's request
+/// is held in its own name, and the one that dies takes its request, not the
+/// other's.
+func waiters_are_their_clients() {
+    var r = Rig.new()
+    r.fs.add_file("/f", "x")
+    let holder = r.open(1, "/f")
+    let shared = r.open(2, "/f")
+    let _ = r.now(holder, 1, LOCK_EX)
+    let e1 = r.post(shared, 2, LOCK_EX, false)
+    let e2 = r.post(shared, 3, LOCK_EX, false)
+    check(r.core.held.of_client(2) == 1 && r.core.held.of_client(3) == 1,
+          "each request is held in its client's name")
+    r.abandon(e1)
+    check(r.core.held.of_client(2) == 0 && r.core.held.of_client(3) == 1, "one leaves, one stays")
+    let _ = r.now(holder, 1, LOCK_UN)
+    check(r.granted(e2), "and the other has the lock")
+    check(r.now(holder, 1, LOCK_SH) == NsErr.EAGAIN, "which the description holds")
+    r.close(shared)
+    check(r.now(holder, 1, LOCK_SH) == NsErr.Ok, "until it closes")
+}
+
+/// Two requests of one description wait, and the first is granted: the second,
+/// asked of the same holder, is not held off by the lock the first took.
+func own_requests_do_not_wait_for_it() {
+    var r = Rig.new()
+    r.fs.add_file("/f", "x")
+    let holder = r.open(1, "/f")
+    let shared = r.open(2, "/f")
+    let _ = r.now(holder, 1, LOCK_EX)
+    let e1 = r.post(shared, 2, LOCK_EX, false)
+    let e2 = r.post(shared, 3, LOCK_SH, false)
+    let _ = r.now(holder, 1, LOCK_UN)
+    check(r.granted(e1), "the first request is granted")
+    check(r.granted(e2), "and the second is the same description's: it is no wait")
+    check(r.core.held.count == 0, "nothing is held")
+}

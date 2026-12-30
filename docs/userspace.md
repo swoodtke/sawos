@@ -155,8 +155,45 @@ when there is nothing it could have. So a poll that says there is something to
 read is followed by a read that has it, unless another process has taken it in
 between. A regular file whose lock another's transfer holds answers a flagged
 read or write `EAGAIN`; the devices and a directory answer as without the flag.
-A request with the flag on any other op, or on a piece of a transfer, is
-`EINVAL`.
+A `Lock` carries it as `LOCK_NB`. A request with the flag on any other op, or
+on a piece of a transfer, is `EINVAL`.
+
+**File locks.** `flock` is a `Lock` request on an open file description: shared,
+exclusive or let go, by Linux's numbers. The lock is the description's and
+covers the whole file, so every descriptor of the description (`dup`, one a
+child inherited) holds it together, a second request of the kind held changes
+nothing, and the lock ends with the description's last holder, whether the
+holders close it or are killed. It is advisory: it stops another description's
+`Lock` and no read, write, truncate or transfer, which keep their own readers-
+writer lock of the file (above) and neither wait for it nor hold it off. The
+file servers on `nscore` serve it on every kind of file they keep: `tmpfs` and
+the archive's `imagefs`, whose files any number of descriptions lock shared,
+`devfs`'s nodes and `ttyd`'s terminals, a directory included, by the file's
+number, so hard links and a file unlinked while open are the one lock. The pipe
+service has none: a pipe's end answers `Lock` `ENOSYS`, so `flock` of a pipe is
+`ENOSYS`, which Linux's is not.
+
+A request that must wait is held with its claim, in the held table beside the
+reads, each in the place its client's share allows (`ENOMEM` past it, and the
+lock untouched), and is granted in the order the requests came: one that
+arrives is granted at once only when nothing waits for its file before it and no
+other description holds the lock against it, so a stream of shared requests
+cannot hold an exclusive one off (Linux grants a shared request past a waiting
+exclusive one; this does not). When a lock is let go the head of the queue is
+granted, and each request after it that can be, so shared requests that wait
+together are granted together. A request whose claim is dropped (a signal ends
+the call, a task is cancelled, the client is killed) leaves the queue and is
+granted nothing, and a grant whose answer does not land (the claim was dropped
+as it was answered) is taken back, so no lock is held for a request nobody can
+let go of. A description that asks for the other kind of lock lets the one it
+holds go first, as Linux does, and holds nothing while it waits or when the
+request is refused. So two descriptions that hold a shared lock and both ask
+for an exclusive one do not wait on each other: the one that asked first is
+granted when the other's request has let its shared lock go, and the other waits
+behind it; no table of the server can fill by it, since a waiter takes one place
+of its client's share and a holder none. `fcntl`'s record locks (`F_SETLK`,
+`F_SETLKW`, `F_GETLK`, and the open file description locks beside them) are
+`EINVAL`: there are none.
 
 **Which file is which.** A stat of a file (`NsStat`) has the number of the
 server that answers, `dev`, and the file's number in that server, `ino`: two
@@ -404,8 +441,11 @@ component `.`, has to name a directory, as on a Mac: a file there is
 `ENOTDIR`, and an open that would make the name is `EISDIR`; a final `..` is
 resolved with the name before it, which is not looked at. `/dev/stdin`,
 `/dev/stdout` and `/dev/stderr` are copies of descriptors 0, 1 and 2, which no
-server serves. There are no locks on an open file (`File.lock` is
-`Unsupported`), no symbolic links, and no owner. `tests/std-files` is a program
+server serves. `File.lock`, `try_lock` and `unlock` are `flock`'s exclusive
+lock on the file's description (std has no shared one), served by the servers
+that serve locks (`Lock` above): `lock` waits on a thread of the offloaded calls
+while its task parks, and a file closed is `InvalidArgument` as on a Mac. There
+are no symbolic links, and no owner. `tests/std-files` is a program
 that works on files, built for the host and for arm64, and the case that runs
 both holds the two outputs equal.
 
@@ -540,10 +580,10 @@ for under `/dev/term`, so in an image that mounts `ttyd` elsewhere there is no r
 mode; there are no sessions, so whoever has a terminal's descriptor may set its
 foreground group; and a group that nobody has is taken.
 
-**What it does not have.** A lock on an open file is `Unsupported`, and there are
-no symbolic links. Sockets are not served: a program that names one does not
-link. A file's change descriptor and the memory of a group are `Unsupported`,
-each in the form the ABI gives it (a negative tag).
+**What it does not have.** There are no symbolic links. A lock on the file of a
+server that keeps no locks (a pipe) is `Unsupported`. Sockets are not served: a
+program that names one does not link. A file's change descriptor and the memory
+of a group are `Unsupported`, each in the form the ABI gives it (a negative tag).
 `tools/stdseams.py` holds the list of seams that nothing here answers
 (`rt/stdport/src/unsupported.saw`) to what every module of the toolchain's std but
 the sockets' asks for, so a release that asks for one more is found by its name.
@@ -608,8 +648,10 @@ seven of its own beside every worker that may run. A worker that has left
 keeps its stack until the next start of a call or the next spawn of the
 program's own joins it, so a program that made four calls at once and none
 after keeps four stacks. Today a blocking extern is what makes an offloaded
-call: `File.lock` is `Unsupported` here and a name lookup has no sockets behind
-it.
+call: `File.lock` is one, which holds its worker until the server grants the
+lock (a task that is cancelled leaves its worker to the end of the wait, and the
+lock, once granted, belongs to the file it was asked of), and a name lookup has
+no sockets behind it.
 `__saw_rt_offload_pipe_fd` answers 0x7FFF_FFFF, the largest number a descriptor
 can have, which no descriptor is: the reactor's registration of it arms nothing,
 and `close` and the rest refuse it as not open.

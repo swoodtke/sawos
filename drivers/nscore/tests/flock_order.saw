@@ -1,0 +1,117 @@
+// A request that waits for a lock is granted in the order it came, and shared
+// ones that come together are granted together: when an exclusive holder lets
+// go, the shared requests ahead of the next exclusive one are granted at once
+// and that one waits for them. A request that arrives behind one that waits
+// does not pass it, whatever its kind. Ordered by what each side does, never
+// by time.
+
+import nscore.harness.{Rig, check}
+import nsproto.{LOCK_EX, LOCK_SH, LOCK_UN, NsErr}
+
+func main() {
+    exclusive_then_shared_crowd()
+    nobody_passes()
+    an_exclusive_waits_for_the_crowd()
+    a_long_queue()
+}
+
+func exclusive_then_shared_crowd() {
+    var r = Rig.new()
+    r.fs.add_file("/f", "x")
+    let a = r.open(1, "/f")
+    let b = r.open(2, "/f")
+    let c = r.open(3, "/f")
+    let d = r.open(4, "/f")
+    let e = r.open(5, "/f")
+    check(r.now(a, 1, LOCK_EX) == NsErr.Ok, "the first holds the lock")
+    let wb = r.post(b, 2, LOCK_SH, false)
+    let wc = r.post(c, 3, LOCK_SH, false)
+    let wd = r.post(d, 4, LOCK_EX, false)
+    let we = r.post(e, 5, LOCK_SH, false)
+    check(not r.net.answered(wb) && not r.net.answered(wc) && not r.net.answered(wd) &&
+          not r.net.answered(we), "four requests wait")
+    let _ = r.now(a, 1, LOCK_UN)
+    check(r.granted(wb) && r.granted(wc), "the shared requests at the head are granted together")
+    check(not r.net.answered(wd) && not r.net.answered(we),
+          "the exclusive one waits for them, and the shared one behind it waits behind it")
+    let _ = r.now(b, 2, LOCK_UN)
+    check(not r.net.answered(wd), "one of the crowd is not all of it")
+    let _ = r.now(c, 3, LOCK_UN)
+    check(r.granted(wd) && not r.net.answered(we), "the exclusive request is granted alone")
+    let _ = r.now(d, 4, LOCK_UN)
+    check(r.granted(we), "and the last one after it")
+    check(r.core.held.count == 0 && r.net.violations == 0, "nothing is left held")
+}
+
+/// A shared request while shared locks are held waits when an exclusive request
+/// is ahead of it, and a try-lock behind a waiting request is refused though
+/// its kind is free.
+func nobody_passes() {
+    var r = Rig.new()
+    r.fs.add_file("/f", "x")
+    let a = r.open(1, "/f")
+    let b = r.open(2, "/f")
+    let c = r.open(3, "/f")
+    let d = r.open(4, "/f")
+    let _ = r.now(a, 1, LOCK_SH)
+    let wb = r.post(b, 2, LOCK_EX, false)
+    check(r.now(c, 3, LOCK_SH) == NsErr.EAGAIN,
+          "a shared lock is not granted past an exclusive request that waits")
+    let wc = r.post(c, 3, LOCK_SH, false)
+    check(not r.net.answered(wb) && not r.net.answered(wc), "it waits behind it")
+    let _ = r.now(d, 4, LOCK_UN)
+    let _ = r.now(a, 1, LOCK_UN)
+    check(r.granted(wb) && not r.net.answered(wc), "the exclusive request is first")
+    let _ = r.now(b, 2, LOCK_UN)
+    check(r.granted(wc), "and the shared one after it")
+}
+
+/// An exclusive request is not starved by shared ones that come after it.
+func an_exclusive_waits_for_the_crowd() {
+    var r = Rig.new()
+    r.fs.add_file("/f", "x")
+    let a = r.open(1, "/f")
+    let b = r.open(2, "/f")
+    let _ = r.now(a, 1, LOCK_SH)
+    let _ = r.now(b, 2, LOCK_SH)
+    let c = r.open(3, "/f")
+    let wc = r.post(c, 3, LOCK_EX, false)
+    var late: [Int; 4] = [0; 4]
+    for i in 0..4 {
+        let l = r.open(10 + (i as UInt32), "/f")
+        late[i] = r.post(l, 10 + (i as UInt32), LOCK_SH, false)
+    }
+    let _ = r.now(a, 1, LOCK_UN)
+    let _ = r.now(b, 2, LOCK_UN)
+    check(r.granted(wc), "the exclusive request is granted before every later shared one")
+    var held = false
+    for i in 0..4 { if r.net.answered(late[i]) { held = true } }
+    check(not held, "and they wait for it")
+    let _ = r.now(c, 3, LOCK_UN)
+    var all = true
+    for i in 0..4 { if not r.granted(late[i]) { all = false } }
+    check(all, "and are then granted together")
+}
+
+/// Requests of one kind in turn, each granted when the one before lets go.
+func a_long_queue() {
+    var r = Rig.new()
+    r.fs.add_file("/f", "x")
+    let first = r.open(1, "/f")
+    let _ = r.now(first, 1, LOCK_EX)
+    var slots: [Int; 12] = [0; 12]
+    var waits: [Int; 12] = [0; 12]
+    for i in 0..12 {
+        let pid = 20 + (i as UInt32)
+        slots[i] = r.open(pid, "/f")
+        waits[i] = r.post(slots[i], pid, LOCK_EX, false)
+    }
+    let _ = r.now(first, 1, LOCK_UN)
+    for i in 0..12 {
+        check(r.granted(waits[i]), "request {i} is granted when the one before it lets go")
+        for k in (i + 1)..12 {
+            check(not r.net.answered(waits[k]), "and the ones after it wait")
+        }
+        let _ = r.now(slots[i], 20 + (i as UInt32), LOCK_UN)
+    }
+}

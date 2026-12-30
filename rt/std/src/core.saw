@@ -1368,6 +1368,43 @@ extension Core<K> {
         return
     }
 
+    // Advisory locks.
+
+    /// Take, change or let go the advisory lock of the open file description
+    /// `fd` names, as `flock` does: `how` is `LOCK_SH`, `LOCK_EX` or `LOCK_UN`.
+    /// The lock is the description's, so it is every descriptor's of the
+    /// description (`dup`, an inherited one) and it ends when the description
+    /// does, which is when the last of them and the last call on it are done.
+    ///
+    /// With `wait` the call holds the calling thread for as long as the server
+    /// holds the request, until the lock is the description's: it answers
+    /// `true`. Without it the request is flagged to be answered now, and a lock
+    /// another description holds is `false`, nothing kept. Any other refusal is
+    /// the error, whole.
+    public func lock(&self, fd: Int, how: UInt64, wait: Bool) -> Result<Bool, IoError> {
+        let lease = try self.hold(fd)
+        var req = Request.lock(how)
+        if not wait {
+            req = req.nowait()
+        }
+        let nothing = Vector<UInt8>()
+        let asked = self.kernel.exchange(Target.Description(lease.conn), &req, &nothing[..])
+        self.unhold(&lease)
+        let reply = try asked catch {
+            return IoError.failed(&error)
+        }
+        let status = try reply.status() catch {
+            return IoError.Failed
+        }
+        if status == NsErr.EAGAIN && not wait {
+            return false
+        }
+        if status != NsErr.Ok {
+            return IoError.Errno(status)
+        }
+        return true
+    }
+
     // Records.
 
     /// The record of the file `fd` holds.

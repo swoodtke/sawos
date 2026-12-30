@@ -1,0 +1,98 @@
+// A lock ends with its description, however that comes about: the connection's
+// last inlet goes, by a close or by the death of every process that holds it.
+// What waited for the lock is granted, and what the description itself waited
+// for is let go and takes no lock. A lock is not a lock of a read, a write or
+// a transfer of the same file, which it neither holds off nor waits for.
+
+import nscore.{Source}
+import nscore.locks
+import nscore.fake.{Lent}
+import nscore.harness.{Rig, check, send_begin, send_write_piece}
+import nsproto.{LOCK_EX, LOCK_SH, LOCK_UN, NsErr, Request}
+
+func main() {
+    closed_description_gives_the_lock_back()
+    waiter_of_a_closed_description()
+    no_lock_after_the_slot_is_given_again()
+    beside_the_transfers()
+}
+
+func closed_description_gives_the_lock_back() {
+    var r = Rig.new()
+    r.fs.add_file("/f", "x")
+    let a = r.open(1, "/f")
+    let b = r.open(2, "/f")
+    let c = r.open(3, "/f")
+    let _ = r.now(a, 1, LOCK_EX)
+    let eb = r.post(b, 2, LOCK_SH, false)
+    let ec = r.post(c, 3, LOCK_SH, false)
+    check(not r.net.answered(eb), "the waiters wait")
+    r.close(a)
+    check(r.granted(eb) && r.granted(ec), "the lock is the waiters' when its description closes")
+    check(r.core.held.count == 0, "nothing is held")
+}
+
+func waiter_of_a_closed_description() {
+    var r = Rig.new()
+    r.fs.add_file("/f", "x")
+    let a = r.open(1, "/f")
+    let b = r.open(2, "/f")
+    let c = r.open(3, "/f")
+    let _ = r.now(a, 1, LOCK_EX)
+    let eb = r.post(b, 2, LOCK_EX, false)
+    let ec = r.post(c, 3, LOCK_EX, false)
+    r.close(b)
+    check(r.net.answered(eb) && r.net.status(eb) == NsErr.EIO,
+          "a request of a description that closes is let go")
+    check(not r.net.answered(ec), "and the one behind it still waits")
+    r.close(a)
+    check(r.granted(ec), "and is granted when the holder's description closes")
+    check(r.core.held.count == 0 && r.net.violations == 0, "the table is empty")
+    // The closed description took no lock: it is a new one in its slot.
+    let d = r.open(4, "/f")
+    check(r.now(d, 4, LOCK_EX) == NsErr.EAGAIN, "and only the third holds it")
+    let _ = r.now(c, 3, LOCK_UN)
+    check(r.now(d, 4, LOCK_EX) == NsErr.Ok, "which the third lets go")
+}
+
+/// The slot a closed description had is given to another that holds nothing.
+func no_lock_after_the_slot_is_given_again() {
+    var r = Rig.new()
+    r.fs.add_file("/f", "x")
+    let a = r.open(1, "/f")
+    let _ = r.now(a, 1, LOCK_EX)
+    r.close(a)
+    let again = r.open(2, "/f")
+    check(again == a, "the slot is given again")
+    let other = r.open(3, "/f")
+    check(r.now(other, 3, LOCK_EX) == NsErr.Ok, "and the lock is gone")
+    check(r.now(again, 2, LOCK_SH) == NsErr.EAGAIN, "as the new description holds none")
+}
+
+/// A lock holds off no read, write or transfer, and a transfer holds off no
+/// lock.
+func beside_the_transfers() {
+    var r = Rig.new()
+    r.fs.add_filled("/f", 16_384, 0x52)
+    let a = r.open(1, "/f")
+    let rd = r.open(2, "/f")
+    let wr = r.open_with(3, "/f", 1)
+    let _ = r.now(a, 1, LOCK_EX)
+    let er = r.net.call(0, Source.Desc(rd), &Request.read_at(4, 0), 2, Lent.sink(4), Lent.absent())
+    let ew = r.net.call(0, Source.Desc(wr), &Request.write_at(2, 8), 3, Lent.filled(2, 0x41),
+                        Lent.absent())
+    let eb = send_begin(&var r.net, 0, wr, 3, 0, true, 16_384)
+    let _ = r.serve()
+    check(r.net.answered(er) && r.net.status(er) == NsErr.Ok && r.net.byte(er, 0, 0) == 0x52,
+          "a read of a file another description has locked is served")
+    check(r.net.answered(ew) && r.net.status(ew) == NsErr.Ok, "and a write")
+    check(not r.net.answered(eb) && r.core.held.writer_running(r.core.descs.items[wr].file),
+          "and a write transfer runs")
+    let c = r.open(4, "/f")
+    check(r.now(c, 4, LOCK_SH) == NsErr.EAGAIN, "the lock is still the first's")
+    let _ = r.now(a, 1, LOCK_UN)
+    check(r.now(c, 4, LOCK_EX) == NsErr.Ok, "a lock is taken while a write transfer runs")
+    let _ = send_write_piece(&var r.net, 0, wr, 3, 0, 8192, 0x41)
+    let _ = r.serve()
+    check(r.net.violations == 0, "no area op outside what was lent")
+}

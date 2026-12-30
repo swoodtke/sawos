@@ -1,0 +1,96 @@
+// A request that waits for a lock leaves the queue when its claim is dropped,
+// and gets no lock: a signal, a cancelled task or a kill that ends the wait must
+// not leave a lock nobody will give back. What waited behind it is granted if
+// it can be. And a grant whose answer does not land (the claim was dropped as
+// it was answered) is given back.
+
+import nscore.harness.{Rig, check, send_lock}
+import nsproto.{LOCK_EX, LOCK_SH, LOCK_UN, NsErr}
+
+func main() {
+    waiter_gives_up()
+    shared_behind_an_abandoned_exclusive()
+    a_grant_that_did_not_land()
+    a_grant_that_did_not_land_in_a_queue()
+    a_claim_dropped_before_it_was_served()
+}
+
+func waiter_gives_up() {
+    var r = Rig.new()
+    r.fs.add_file("/f", "x")
+    let a = r.open(1, "/f")
+    let b = r.open(2, "/f")
+    let c = r.open(3, "/f")
+    let _ = r.now(a, 1, LOCK_EX)
+    let eb = r.post(b, 2, LOCK_EX, false)
+    r.abandon(eb)
+    check(r.core.held.count == 0, "the request leaves the table")
+    let _ = r.now(a, 1, LOCK_UN)
+    check(r.now(c, 3, LOCK_EX) == NsErr.Ok, "the lock is nobody's: no lock was granted to it")
+    check(r.now(b, 2, LOCK_EX) == NsErr.EAGAIN, "and the one that gave up holds none")
+    check(r.net.violations == 0, "no obligation is answered twice")
+}
+
+/// A shared request that waits behind an exclusive one, whose client gives up
+/// while shared locks are held, is granted at once.
+func shared_behind_an_abandoned_exclusive() {
+    var r = Rig.new()
+    r.fs.add_file("/f", "x")
+    let a = r.open(1, "/f")
+    let b = r.open(2, "/f")
+    let c = r.open(3, "/f")
+    let _ = r.now(a, 1, LOCK_SH)
+    let eb = r.post(b, 2, LOCK_EX, false)
+    let ec = r.post(c, 3, LOCK_SH, false)
+    check(not r.net.answered(ec), "the shared request waits behind the exclusive one")
+    r.abandon(eb)
+    check(r.granted(ec), "and is granted when the exclusive one gives up")
+}
+
+/// The holder lets go, and the answer to the waiter that is granted does not
+/// land.
+func a_grant_that_did_not_land() {
+    var r = Rig.new()
+    r.fs.add_file("/f", "x")
+    let a = r.open(1, "/f")
+    let b = r.open(2, "/f")
+    let c = r.open(3, "/f")
+    let _ = r.now(a, 1, LOCK_EX)
+    let eb = r.post(b, 2, LOCK_EX, false)
+    r.net.drop_claim_at_reply(eb)
+    let _ = r.now(a, 1, LOCK_UN)
+    check(r.net.answered(eb), "the request was answered")
+    check(r.now(c, 3, LOCK_EX) == NsErr.Ok, "and the lock was given back")
+}
+
+/// Granted ones, in a queue: the first answer does not land, so the one behind
+/// it is granted.
+func a_grant_that_did_not_land_in_a_queue() {
+    var r = Rig.new()
+    r.fs.add_file("/f", "x")
+    let a = r.open(1, "/f")
+    let b = r.open(2, "/f")
+    let c = r.open(3, "/f")
+    let _ = r.now(a, 1, LOCK_EX)
+    let eb = r.post(b, 2, LOCK_EX, false)
+    let ec = r.post(c, 3, LOCK_EX, false)
+    r.net.drop_claim_at_reply(eb)
+    let _ = r.now(a, 1, LOCK_UN)
+    check(r.net.answered(eb), "the first request was answered")
+    check(r.granted(ec), "and the one behind it holds the lock")
+    check(r.now(b, 2, LOCK_SH) == NsErr.EAGAIN, "the first holds none")
+}
+
+/// A request whose claim is dropped before it is served: the answer does not
+/// land, and no lock stays.
+func a_claim_dropped_before_it_was_served() {
+    var r = Rig.new()
+    r.fs.add_file("/f", "x")
+    let a = r.open(1, "/f")
+    let b = r.open(2, "/f")
+    let e = send_lock(&var r.net, 0, a, 1, LOCK_EX, false)
+    r.net.drop_claim_at_reply(e)
+    let _ = r.serve()
+    check(r.net.answered(e), "the request is answered")
+    check(r.now(b, 2, LOCK_EX) == NsErr.Ok, "and the lock is not held for it")
+}

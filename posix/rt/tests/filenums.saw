@@ -272,6 +272,7 @@ func main() {
     stray_flags()
     words_of_the_calls()
     open_flag_words()
+    flocking()
 }
 
 /// A file of `n` bytes counting up, in the tree at `path`.
@@ -639,4 +640,72 @@ func fake_drop() sync {}
 /// No test of this file polls.
 func fake_poll(_call: UInt) sync -> Int {
     panic("a poll was made")
+}
+
+static EAGAIN: Int = -11
+static NOWAIT: UInt8 = 32
+static LOCK_SH: Int = 1
+static LOCK_EX: Int = 2
+static LOCK_NB: Int = 4
+static LOCK_UN: Int = 8
+
+/// What `flock` sent: a lock, the word it carries, whether it may be held.
+func sent_lock(how: Int, held: Bool) unsafe -> Bool {
+    LAST.op == NsOp.Lock && LAST.a == (how as UInt64) && ((LAST.flags & NOWAIT) == 0) == held
+}
+
+/// `flock` by its number: the operation's words, the lock a description holds
+/// as every descriptor of it does, one that ends with its last descriptor, and
+/// the record locks of `fcntl`, which are not served.
+func flocking() unsafe {
+    var net = Net.new()
+    var core = test_core(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = make_file(&var fs, "/f", 10)
+    let _ = fs.add_dir("/d")
+    let path = addr(cstr(0, "/f"))
+    let a = call(LinuxSyscall.Openat, AT_FDCWD, path, 0, 0, 0)
+    let b = call(LinuxSyscall.Openat, AT_FDCWD, path, 0, 0, 0)
+    check(a == 0 && b == 1, "two descriptions of one file")
+    check(call(LinuxSyscall.Flock, a, LOCK_EX, 0, 0, 0) == 0, "an exclusive lock, a read-only open's too")
+    check(sent_lock(2, true), "is a Lock of the word 2 that the server may hold")
+    check(call(LinuxSyscall.Flock, b, LOCK_EX | LOCK_NB, 0, 0, 0) == EAGAIN, "another description's is EAGAIN")
+    check(sent_lock(2, false), "and was sent to be answered at once")
+    check(call(LinuxSyscall.Flock, b, LOCK_SH | LOCK_NB, 0, 0, 0) == EAGAIN, "also a shared one")
+    let twin = call(LinuxSyscall.Dup, a, 0, 0, 0, 0)
+    check(call(LinuxSyscall.Flock, twin, LOCK_EX | LOCK_NB, 0, 0, 0) == 0,
+          "a duplicate descriptor is the same holder")
+    check(call(LinuxSyscall.Close, a, 0, 0, 0, 0) == 0 && CLOSED_N == 0, "one descriptor closed")
+    check(call(LinuxSyscall.Flock, b, LOCK_EX | LOCK_NB, 0, 0, 0) == EAGAIN, "keeps the lock")
+    check(call(LinuxSyscall.Close, twin, 0, 0, 0, 0) == 0 && CLOSED_N == 1, "and the last releases it")
+    check(call(LinuxSyscall.Flock, b, LOCK_EX | LOCK_NB, 0, 0, 0) == 0, "with the description")
+    check(call(LinuxSyscall.Flock, b, LOCK_UN, 0, 0, 0) == 0 && sent_lock(8, true), "a lock let go")
+    check(call(LinuxSyscall.Flock, b, LOCK_UN | LOCK_NB, 0, 0, 0) == 0 && sent_lock(8, false),
+          "also with the flag, and when none is held")
+    check(call(LinuxSyscall.Flock, b, LOCK_SH, 0, 0, 0) == 0 && sent_lock(1, true), "a shared lock")
+    check(call(LinuxSyscall.Flock, b, 0x1_0000_0000 | LOCK_EX, 0, 0, 0) == 0 && sent_lock(2, true),
+          "the operation is an int")
+
+    // What names no lock, and the order of the refusals.
+    let sent = SEEN_N
+    check(call(LinuxSyscall.Flock, b, 0, 0, 0, 0) == EINVAL, "no operation is EINVAL")
+    check(call(LinuxSyscall.Flock, b, LOCK_NB, 0, 0, 0) == EINVAL, "no lock beside the flag is")
+    check(call(LinuxSyscall.Flock, b, LOCK_SH | LOCK_EX, 0, 0, 0) == EINVAL, "two locks are")
+    check(call(LinuxSyscall.Flock, b, LOCK_EX | LOCK_UN, 0, 0, 0) == EINVAL, "an unlock beside one")
+    check(call(LinuxSyscall.Flock, b, 16, 0, 0, 0) == EINVAL, "a bit there is none of")
+    check(SEEN_N == sent, "and none is sent")
+    check(call(LinuxSyscall.Flock, 9, LOCK_EX, 0, 0, 0) == EBADF, "a closed descriptor is EBADF")
+    check(call(LinuxSyscall.Flock, 9, 0, 0, 0, 0) == EBADF, "before the operation is looked at")
+    check(call(LinuxSyscall.Flock, a, LOCK_EX, 0, 0, 0) == EBADF, "and so is one closed")
+
+    // Every kind the server keeps a lock of.
+    let dir = call(LinuxSyscall.Openat, AT_FDCWD, addr(cstr(1, "/d")), 0x4000, 0, 0)
+    check(call(LinuxSyscall.Flock, dir, LOCK_EX, 0, 0, 0) == 0, "a directory's")
+
+    // The record locks of `fcntl` are not served.
+    check(call(LinuxSyscall.Fcntl, b, 5, data_addr(), 0, 0) == EINVAL, "F_GETLK is EINVAL")
+    check(call(LinuxSyscall.Fcntl, b, 6, data_addr(), 0, 0) == EINVAL, "F_SETLK is EINVAL")
+    check(call(LinuxSyscall.Fcntl, b, 7, data_addr(), 0, 0) == EINVAL, "F_SETLKW is EINVAL")
+    check(call(LinuxSyscall.Fcntl, b, 36, data_addr(), 0, 0) == EINVAL, "and the open file description locks")
 }

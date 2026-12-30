@@ -78,6 +78,8 @@
 //!                                              else held until one is ready
 //! Image     -                                  the file's length; a memory
 //!                                              holding it, carried
+//! Lock      a how: LOCK_SH, LOCK_EX, LOCK_UN   status; a shared or exclusive
+//!                                              lock is held until the answer
 //! ```
 //!
 //! FLAG_NOWAIT, on a `Read` or a `Write` that carries no token, says that this
@@ -91,8 +93,23 @@
 //! off is answered it too. The socket ops `Accept`, `Connect`, `Send` and
 //! `Recv` take the flag as a read does: `EAGAIN` for an `Accept`, `Send` or
 //! `Recv` that would wait, and `EINPROGRESS` for a `Connect` that has begun and
-//! has not ended. A flag on any other op, or on a piece of a transfer, is
-//! malformed.
+//! has not ended. A `Lock` takes it too, as `LOCK_NB`. A flag on any other op,
+//! or on a piece of a transfer, is malformed.
+//!
+//! `Lock` takes, changes or lets go the advisory lock of the open file
+//! description it is sent on, as `flock` does, by Linux's numbers: `LOCK_SH`,
+//! `LOCK_EX` and `LOCK_UN` in `a`, any other word `EINVAL`. FLAG_NOWAIT is
+//! `LOCK_NB`: a lock that another description holds, or that others wait for
+//! before it, is answered `EAGAIN` and nothing of it is kept; without the flag
+//! the request is held until the lock is the description's. A lock of the kind
+//! the description holds is answered at once and changes nothing, and one of the
+//! other kind lets the first go before it asks for the second, so that the
+//! description holds nothing while it waits and, when the request is refused or
+//! flagged, afterwards. `LOCK_UN` of a description that holds none is `Ok`.
+//! Locks belong to descriptions and cover a whole file: they stop another
+//! description's `Lock` and nothing else, no read, write or other op, and they
+//! end when the description does, whoever holds it. A server that keeps no
+//! files answers it as an op it does not know, `ENOSYS`.
 //!
 //! # Socket ops
 //!
@@ -276,6 +293,12 @@ public static PIECE_BYTES: Int = 8192
 /// `O_EXEC` as `O_PATH`. `Image` answers only on a description that has it.
 public static O_EXEC: UInt32 = 0x20_0000
 
+/// `Lock`'s `how`, by `flock`'s numbers: a shared lock, an exclusive one, or
+/// the lock let go. `LOCK_NB` is FLAG_NOWAIT.
+public static LOCK_SH: UInt64 = 1
+public static LOCK_EX: UInt64 = 2
+public static LOCK_UN: UInt64 = 8
+
 // # Sockets
 //
 // Every number is Linux's, so that a client takes its C library's own.
@@ -426,6 +449,7 @@ public enum NsOp: UInt8 {
     case Poll = 26,
     case Image = 27,
     case DirRef = 28,
+    case Lock = 29,
     case Mount = 32,
     case Covers = 33,
     case Unmount = 34,
@@ -504,6 +528,7 @@ extension NsOp {
             case Poll -> OpClass.Desc,
             case Image -> OpClass.Desc,
             case DirRef -> OpClass.Desc,
+            case Lock -> OpClass.Desc,
             case Mount -> OpClass.Mount,
             case Covers -> OpClass.Mount,
             case Unmount -> OpClass.Mount,
@@ -549,6 +574,7 @@ extension NsOp {
             case Poll -> 2,
             case Image -> 0,
             case DirRef -> 0,
+            case Lock -> 1,
             case Mount -> 0,
             case Covers -> 0,
             case Unmount -> 0,
@@ -601,10 +627,12 @@ extension NsOp {
         }
     }
 
-    /// Whether a socket op may carry FLAG_NOWAIT: the ones a peer's doing can
-    /// hold.
+    /// Whether an op other than a read or a write may carry FLAG_NOWAIT: the
+    /// socket ops a peer's doing can hold, and a lock another description
+    /// holds.
     public func may_nowait(&self) -> Bool {
         match self {
+            case Lock -> true,
             case Accept -> true,
             case Connect -> true,
             case Send -> true,
@@ -626,6 +654,7 @@ extension NsOp {
             case SockName -> InlineShape.Refused,
             case SockOpt -> InlineShape.Refused,
             case Recv -> InlineShape.Refused,
+            case Lock -> InlineShape.Refused,
             case MakePair -> InlineShape.Refused,
             case _ -> InlineShape.Any,
         }
@@ -1029,6 +1058,14 @@ extension Request {
 
     public static func image() -> Request { Request(op: NsOp.Image) }
 
+    /// A `Lock` of `how`: `LOCK_SH`, `LOCK_EX` or `LOCK_UN`. Held until the
+    /// lock is the description's, unless it is `nowait`.
+    public static func lock(how: UInt64) -> Request {
+        var r = Request(op: NsOp.Lock)
+        r.a = how
+        r
+    }
+
     public static func mount() -> Request { Request(op: NsOp.Mount) }
 
     public static func covers() -> Request { Request(op: NsOp.Covers) }
@@ -1212,8 +1249,8 @@ extension Request {
     }
 
     /// The request with `FLAG_NOWAIT` set: a `Read` or a `Write`, which no
-    /// token names a transfer's piece of, or an `Accept`, `Connect`, `Send` or
-    /// `Recv`.
+    /// token names a transfer's piece of, an `Accept`, `Connect`, `Send` or
+    /// `Recv`, or a `Lock`.
     public func nowait(&self) -> Request {
         var r = self.skipping(self.skip)
         r.flags = r.flags | FLAG_NOWAIT
@@ -1274,9 +1311,9 @@ extension Request {
         if w > 2 { r.c = f.word(24) }
         if w > 3 { r.d = f.word(32) }
         if (flags & FLAG_NOWAIT) != 0 {
-            // Only a plain read or write, or a socket op that a peer's doing
-            // holds, may be answered at once, and a piece is held by its
-            // transfer.
+            // Only a plain read or write, a socket op that a peer's doing
+            // holds, or a lock another description holds, may be answered at
+            // once, and a piece is held by its transfer.
             let plain = (op == NsOp.Read || op == NsOp.Write) && (flags & FLAG_TOKEN) == 0
             let socket = op.may_nowait() && (flags & FLAG_TOKEN) == 0
             if not (plain || socket) { return WireError.Flags(flags) }

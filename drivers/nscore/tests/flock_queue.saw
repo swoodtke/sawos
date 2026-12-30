@@ -1,0 +1,47 @@
+// Two rules of the queue. A request waits only behind those of its own file: a
+// file whose lock is held and asked for holds off no lock of another. And a grant
+// whose answer does not land gives back what the description held before it,
+// which another process that shares the description may have been granted
+// meanwhile.
+
+import nscore.harness.{Rig, check}
+import nsproto.{LOCK_EX, LOCK_SH, LOCK_UN, NsErr}
+
+func main() {
+    a_queue_is_its_files_alone()
+    a_lost_grant_gives_back_the_lock_before_it()
+}
+
+func a_queue_is_its_files_alone() {
+    var r = Rig.new()
+    r.fs.add_file("/f", "x")
+    r.fs.add_file("/g", "x")
+    let a = r.open(1, "/f")
+    let b = r.open(2, "/f")
+    let c = r.open(3, "/g")
+    let d = r.open(4, "/g")
+    let _ = r.now(a, 1, LOCK_EX)
+    let wb = r.post(b, 2, LOCK_EX, false)
+    check(not r.net.answered(wb), "a request waits for the first file")
+    check(r.now(c, 3, LOCK_EX) == NsErr.Ok, "and the lock of the second is free")
+    let wd = r.post(d, 4, LOCK_SH, false)
+    check(not r.net.answered(wd), "one waits for that too")
+    let _ = r.now(c, 3, LOCK_UN)
+    check(r.granted(wd) && not r.net.answered(wb), "each is granted when its own file is let go")
+}
+
+func a_lost_grant_gives_back_the_lock_before_it() {
+    var r = Rig.new()
+    r.fs.add_file("/f", "x")
+    let holder = r.open(1, "/f")
+    let shared = r.open(2, "/f")
+    let other = r.open(4, "/f")
+    let _ = r.now(holder, 1, LOCK_EX)
+    let first = r.post(shared, 2, LOCK_EX, false)
+    let second = r.post(shared, 3, LOCK_SH, false)
+    r.net.drop_claim_at_reply(second)
+    let _ = r.now(holder, 1, LOCK_UN)
+    check(r.granted(first), "the first process that shares the description has the lock")
+    check(r.now(other, 4, LOCK_SH) == NsErr.EAGAIN,
+          "and still has it exclusively after the second one's answer did not land")
+}

@@ -1,0 +1,66 @@
+// A client cannot take every place of the table of held requests with locks
+// that wait. A table of sixteen places gives one client what the share rule
+// allows, and the request past it is answered `ENOMEM` and keeps nothing; a
+// client that holds nothing still gets its place, and the lock is not touched
+// by the refusal. What a client has waiting is counted over the table, so a
+// waiter that is granted or gives up gives its place back.
+
+import nscore.{Limits}
+import nscore.harness.{Rig, check}
+import nsproto.{LOCK_EX, NsErr}
+
+func main() {
+    one_client_cannot_fill_the_table()
+    places_come_back()
+}
+
+func hog_slots(r: &var Rig, n: Int) -> [Int; 24] {
+    var slots: [Int; 24] = [0; 24]
+    for i in 0..n {
+        slots[i] = r.open(30 + (i as UInt32), "/f")
+    }
+    slots
+}
+
+func one_client_cannot_fill_the_table() {
+    var r = Rig.limited(&Limits(descs: 64, held: 16, mounts: 1))
+    r.fs.add_file("/f", "x")
+    let holder = r.open(1, "/f")
+    let _ = r.now(holder, 1, LOCK_EX)
+    let slots = hog_slots(&var r, 12)
+    var waiting = 0
+    var refused = 0
+    for i in 0..12 {
+        let e = r.post(slots[i], 7, LOCK_EX, false)
+        if r.net.answered(e) {
+            check(r.net.status(e) == NsErr.ENOMEM, "a request refused is answered ENOMEM")
+            refused = refused + 1
+            r.net.release(e)
+        } else {
+            waiting = waiting + 1
+        }
+    }
+    check(waiting == 4 && refused == 8, "a client alone waits at a quarter of the table: {waiting}")
+    check(r.core.held.of_client(7) == waiting, "and the refused took no place")
+    // Another client that holds nothing still waits, and so does one more.
+    let other = r.open(40, "/f")
+    let e = r.post(other, 8, LOCK_EX, false)
+    check(not r.net.answered(e), "a client that holds nothing has its place")
+    check(r.net.violations == 0, "no area op outside what was lent")
+}
+
+func places_come_back() {
+    var r = Rig.limited(&Limits(descs: 64, held: 16, mounts: 1))
+    r.fs.add_file("/f", "x")
+    let holder = r.open(1, "/f")
+    let _ = r.now(holder, 1, LOCK_EX)
+    let slots = hog_slots(&var r, 6)
+    var first: [Int; 6] = [0; 6]
+    for i in 0..4 { first[i] = r.post(slots[i], 7, LOCK_EX, false) }
+    let full = r.post(slots[4], 7, LOCK_EX, false)
+    check(r.net.answered(full) && r.net.status(full) == NsErr.ENOMEM, "the fifth is refused")
+    r.net.release(full)
+    r.abandon(first[0])
+    let again = r.post(slots[4], 7, LOCK_EX, false)
+    check(not r.net.answered(again), "a place a waiter that gave up held is taken again")
+}
