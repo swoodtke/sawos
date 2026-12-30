@@ -1764,6 +1764,11 @@ An edit of one file. `old` must match the file once.
   last step's.
 - `type` -- string, required. What is typed then.
 
+A run that ends before a step's text was printed fails by that step alone. One
+whose guest is gone before a step was typed whole fails too, and what its
+transcript lacks is in the reason beside the step, since how much was typed is
+the host's speed: a mutant's `red-by` may name either.
+
 ### `[case.net]`
 
 - `script` -- string, required. The peer's script (`tools/netpeer`).

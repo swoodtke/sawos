@@ -304,8 +304,15 @@ def git_env():
 
 
 # What a fetch takes of a person's own git settings is how it reaches a
-# server, and neither how a checkout's bytes are changed nor their hooks.
-GIT_PLAIN = ("-c", "core.autocrlf=false", "-c", "core.hooksPath=/dev/null")
+# server, and neither how a checkout's bytes are changed (line ends, their own
+# attributes file, links written as files) nor their hooks. A template of theirs
+# (by a setting or by `GIT_TEMPLATE_DIR`) would put an attributes file into the
+# new repository, and another default of the object format would find no commit:
+# `init` is given both, which goes before the settings and the variable.
+GIT_PLAIN = ("-c", "core.autocrlf=false", "-c", "core.eol=lf",
+             "-c", "core.attributesFile=/dev/null", "-c", "core.symlinks=true",
+             "-c", "core.hooksPath=/dev/null")
+GIT_INIT = ("init", "--quiet", "--template=", "--object-format=sha1")
 
 
 def fetch_product(name, url, sha, env):
@@ -335,7 +342,7 @@ def fetch_product(name, url, sha, env):
                           f"{r.stdout}{r.stderr}")
 
     print(f"fetching the product {name} {sha} into {dest}", file=sys.stderr)
-    git("init", "--quiet")
+    git(*GIT_INIT)
     git("remote", "add", "origin", url)
     git("fetch", "--quiet", "--depth", "1", "origin", sha)
     git("checkout", "--quiet", "FETCH_HEAD")

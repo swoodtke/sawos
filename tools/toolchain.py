@@ -309,6 +309,38 @@ def _cache_root(env):
     return os.path.expanduser(DEFAULT_CACHE)
 
 
+# The variables `git rev-parse --local-env-vars` lists: they name the
+# repository, index or objects git works on, which a process that git started
+# (a hook) hands down, and which then point git at that repository instead of
+# the directory a call names. `GIT_CONFIG_PARAMETERS` and `GIT_CONFIG_COUNT`
+# stay: they carry settings (credentials, a mirror), not a repository.
+_GIT_LOCAL_ENV = (
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE", "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX", "GIT_SHALLOW_FILE", "GIT_COMMON_DIR",
+)
+
+
+def _git_environment():
+    """The caller's environment without the variables that name a repository."""
+    return {k: v for k, v in os.environ.items() if k not in _GIT_LOCAL_ENV}
+
+
+def _git_argv(args):
+    """`git ARGS` with line-ending conversion and hooks off.
+
+    The one place a git command line is made: the checkout of a pinned commit
+    must be the bytes of the commit, whatever the user's `core.autocrlf` says,
+    and runs no hook the user's templates or configuration name. (SL-1511)
+
+    ENTRY POINTS:
+        _fetch
+    """
+    return ["git", "-c", "core.autocrlf=false", "-c", "core.hooksPath=/dev/null",
+            *args[1:]]
+
+
 def _fetch(sha, env, verbose=False):
     """Step 3: `swoodtke/sawlang` at `sha`, cached.
 
@@ -335,7 +367,8 @@ def _fetch(sha, env, verbose=False):
     os.makedirs(os.path.dirname(dest), exist_ok=True)
 
     def run(argv, cwd=None):
-        r = subprocess.run(argv, cwd=cwd, capture_output=True, text=True)
+        r = subprocess.run(_git_argv(argv), cwd=cwd, env=_git_environment(),
+                           capture_output=True, text=True)
         if r.returncode != 0:
             shutil.rmtree(tmp, ignore_errors=True)
             raise ToolchainError(

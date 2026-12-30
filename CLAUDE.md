@@ -1249,7 +1249,9 @@ holds the typing until the console has printed that text. A case's
 of `stdin`, never with it) types each `T` once the console has printed its
 `A`, matched past the previous step's, control bytes included; a run that ends
 before a step's text appeared, or a step typed to a guest that has gone, fails
-naming the step (`dialogue_unmet`) and not by the harness's timeout.
+naming the step (`dialogue_unmet`) and not by the harness's timeout; a step
+typed to a guest that has gone leaves the transcript judged as well, so a
+mutant is red by its own line however fast the host types.
 
 `make sos-smoke-esp32` is the plain ESP32's smoke, `_xtensa_smoke` with
 `--board esp32` (the S3's machinery with the ESP32's profile and its own

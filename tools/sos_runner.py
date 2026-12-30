@@ -9586,7 +9586,14 @@ def _console_exit(arch, status, out, timed_out):
 # guest printed, and a run that ends before it appeared is the case's failure,
 # named by the step, not the harness's timeout. A case holds a `dialogue` or a
 # `stdin`, not both.
+#
+# A step is unmet in two ways. Its text was never printed (`NEVER_PRINTED`): the
+# console decided that, and it is the whole reason. Or its text came and the
+# guest was gone before all of it was typed: whether the last bytes still go in
+# is the host's speed, so the transcript is judged as any other and what is
+# wrong with it is in the reason too (`_judge_boots`).
 DIALOGUE_UNMET = "\n\0dialogue step "
+NEVER_PRINTED = "was never printed"
 
 
 class _Dialogue:
@@ -9645,7 +9652,7 @@ class _Dialogue:
                     if at < 0:
                         self.unmet = (f"{DIALOGUE_UNMET}{n} of "
                                       f"{len(self.steps)}: {step['after']!r} "
-                                      f"was never printed\n")
+                                      f"{NEVER_PRINTED}\n")
                         return
                     pos = at + len(want)
                 if lost is not None:
@@ -9682,6 +9689,54 @@ def _check_dialogue_gone(typist=None):
     if want not in said:
         raise ToolError("the dialogue: a step typed to a closed console "
                         f"said {said!r}, not {want!r}")
+
+
+def _check_dialogue_judged(judge=None):
+    """What a boot's unmet step does to its reason (`_judge_boots`), over boots
+    made up here: a text never printed is the whole reason; a guest that was
+    gone before a step was typed is judged by its transcript too, so that a
+    mutant is red by the line it lacks however fast the host types; and a
+    transcript with nothing wrong is refused all the same, by the step."""
+    judge = judge or _judge_boots
+    case = {"name": "made_up", "expect_out": ["ready", "the line"],
+            "expect_clean_exit": True}
+    arch = ARCHES[0]
+    never = "dialogue step 1 of 1: 'ready' " + NEVER_PRINTED
+    gone = "dialogue step 1 of 1: the guest ended before 'x' was typed"
+    lacks = "missing expected output"
+    rows = (
+        ("a text never printed", "boot\n", never, [never], [lacks]),
+        ("a guest gone, a line missing", "ready\n", gone, [gone, lacks], []),
+        ("a guest gone, nothing missing", "ready\nthe line\n", gone, [gone],
+         [lacks]),
+    )
+    for what, out, step, has, lacks_it in rows:
+        said = out + DIALOGUE_UNMET + step[len("dialogue step "):] + "\n"
+        ok, reason, _ = judge(case, arch, lambda: (0, said, False, None))
+        if ok or not all(t in reason for t in has) \
+                or any(t in reason for t in lacks_it):
+            raise ToolError(f"the dialogue's judge, {what}: {ok}, {reason!r}")
+
+
+def _check_dialogue_judged_red():
+    """`_check_dialogue_judged` refuses a judge that takes every unmet step for
+    the whole reason, and one that forgets the step."""
+    def step_alone(case, arch, boot):
+        out = boot()[1]
+        return False, out[out.index(DIALOGUE_UNMET):].strip("\n\0"), out
+
+    def forgets(case, arch, boot):
+        status, out, late, peer = boot()
+        plain = out[:out.index(DIALOGUE_UNMET)]
+        return _judge_boots(case, arch, lambda: (status, plain, late, peer))
+
+    for judge in (step_alone, forgets):
+        try:
+            _check_dialogue_judged(judge=judge)
+        except ToolError:
+            continue
+        raise ToolError(f"the check of the dialogue's judge passed "
+                        f"{judge.__name__}")
 
 
 def _check_dialogue_gone_red():
@@ -11675,11 +11730,12 @@ def _judge_boots(case, arch, boot):
     first = None
     for n in range(case.get("boots", 1)):
         status, out, timed_out, peer = boot()
+        unmet = ""
         if isinstance(out, str) and DIALOGUE_UNMET in out:
-            # The run ended before a step's text was printed: the step is
-            # the failure, whatever else the console shows.
-            step = out[out.index(DIALOGUE_UNMET):].strip("\n\0")
-            return False, step, first if first is not None else out
+            at = out.index(DIALOGUE_UNMET)
+            out, unmet = out[:at], out[at:].strip("\n\0")
+            if unmet.endswith(NEVER_PRINTED):
+                return False, unmet, first if first is not None else out
         status, out = _console_exit(arch, status, out, timed_out)
         if first is None:
             first = out
@@ -11699,6 +11755,8 @@ def _judge_boots(case, arch, boot):
             ok, reason = _check_peer(case, peer)
         elif not ok and peer is not None:
             reason += f"; the peer logged {peer[1]!r}"
+        if unmet:
+            ok, reason = False, unmet if ok else f"{unmet}; {reason}"
         if not ok:
             return False, (f"boot {n + 1}: {reason}"
                            if case.get("boots", 1) > 1 else reason), first
@@ -17390,14 +17448,15 @@ def _product_rows(scratch, builder_before):
                                   {"SAWOS_CACHE": cache, "PATH": empty}), 1,
                         "is in the sawos cache and is not a sawos tree")
 
-    def fetch_of(name, settings, hook=False, index=False):
+    def fetch_of(name, settings, hook=False, index=False, variables=None):
         """Run a copy of `tools/sawos.py` that fetches a commit of a repository
         of the row's own, named by the person's global configuration in place
         of the real upstream, with `settings` in that configuration, a
-        `post-checkout` hook that fails when `hook`, and the index of another
-        repository named by `GIT_INDEX_FILE` when `index`. Answer why the
-        fetch failed, or the caller's index or the fetched bytes were not as
-        they must be."""
+        `post-checkout` hook that fails when `hook`, the index of another
+        repository named by `GIT_INDEX_FILE` when `index`, and `variables` in
+        its environment. The commit has a file its own attributes mark as text
+        and a link beside the tree's entry. Answer why the fetch failed, or
+        the caller's index or the fetched bytes were not as they must be."""
         local = subprocess.run(["git", "rev-parse", "--local-env-vars"],
                                check=True, capture_output=True,
                                text=True).stdout.split()
@@ -17412,7 +17471,7 @@ def _product_rows(scratch, builder_before):
                  "-c", "commit.gpgsign=false", *args], cwd=repo, check=True,
                 env=env, capture_output=True, text=True).stdout.strip()
 
-        def repo_of(rel, files):
+        def repo_of(rel, files, link=None):
             repo = os.path.join(scratch, f"{name}-{rel}")
             os.makedirs(repo)
             for file, text in files.items():
@@ -17420,13 +17479,18 @@ def _product_rows(scratch, builder_before):
                             exist_ok=True)
                 with open(os.path.join(repo, file), "w") as f:
                     f.write(text)
+            if link is not None:
+                os.symlink(link[1], os.path.join(repo, link[0]))
             git(repo, "init", "-q")
             git(repo, "add", "-A")
             git(repo, "commit", "-q", "-m", "one")
             return repo, git(repo, "rev-parse", "HEAD")
 
         text = "import sys\nsys.exit(0)\n"
-        upstream, sha = repo_of("up", {"tools/product.py": text})
+        upstream, sha = repo_of("up", {"tools/product.py": text,
+                                       ".gitattributes": "marked.txt text\n",
+                                       "marked.txt": "one\ntwo\n"},
+                                link=("link", "marked.txt"))
         theirs, _ = repo_of("theirs", {"mine.txt": "mine\n"})
         their_index = os.path.join(theirs, ".git", "index")
         with open(their_index, "rb") as f:
@@ -17448,12 +17512,18 @@ def _product_rows(scratch, builder_before):
         more = {"SAWOS_CACHE": cache, "GIT_CONFIG_GLOBAL": config}
         if index:
             more["GIT_INDEX_FILE"] = their_index
+        more.update(variables or {})
         r = _sawos_py(path, ["frobnicate"], more)
         if r.returncode != 0:
             return f"the fetch did not reach the tree: {r.stderr}"
         with open(os.path.join(cache, sha, "tools", "product.py"), "rb") as f:
             if f.read() != text.encode():
                 return "the cached commit's bytes are not the commit's"
+        with open(os.path.join(cache, sha, "marked.txt"), "rb") as f:
+            if f.read() != b"one\ntwo\n":
+                return "the bytes of a file marked as text are not the commit's"
+        if not os.path.islink(os.path.join(cache, sha, "link")):
+            return "the commit's link is no link"
         with open(their_index, "rb") as f:
             if f.read() != whole:
                 return "the caller's index was written"
@@ -17463,7 +17533,35 @@ def _product_rows(scratch, builder_before):
         return fetch_of("fetch-index", [], index=True)
 
     def fetch_keeps_bytes():
-        return fetch_of("fetch-crlf", ["[core]\n\tautocrlf = true\n"])
+        # Each of a person's ways to other bytes, by itself: the settings of
+        # line ends, an attributes file of theirs and one their template puts
+        # into every repository they make, by its setting and by its variable,
+        # links written as files, and a default object format that has none of
+        # the commits of ours.
+        crlf = "* text eol=crlf\n"
+        mine = os.path.join(scratch, "their-attributes")
+        with open(mine, "w") as f:
+            f.write(crlf)
+        template = os.path.join(scratch, "their-template")
+        os.makedirs(os.path.join(template, "info"))
+        with open(os.path.join(template, "info", "attributes"), "w") as f:
+            f.write(crlf)
+        for name, setting, variables in (
+                ("fetch-crlf", "[core]\n\tautocrlf = true\n", None),
+                ("fetch-eol", "[core]\n\teol = crlf\n", None),
+                ("fetch-attributes", f"[core]\n\tattributesFile = {mine}\n",
+                 None),
+                ("fetch-template", f"[init]\n\ttemplateDir = {template}\n",
+                 None),
+                ("fetch-template-variable", "",
+                 {"GIT_TEMPLATE_DIR": template}),
+                ("fetch-links", "[core]\n\tsymlinks = false\n", None),
+                ("fetch-format", "[init]\n\tdefaultObjectFormat = sha256\n",
+                 None)):
+            why = fetch_of(name, [setting], variables=variables)
+            if why is not None:
+                return f"{name}: {why}"
+        return None
 
     def fetch_runs_no_hook():
         return fetch_of("fetch-hook", [], hook=True)
@@ -18288,7 +18386,10 @@ held = tool.make_products(
         os.chmod(os.path.join(hooks, "post-checkout"), 0o755)
         config = os.path.join(scratch, "their-config")
         with open(config, "w") as f:
-            f.write(f"[core]\n\tautocrlf = true\n\thooksPath = {hooks}\n")
+            f.write(f"[core]\n\tautocrlf = true\n\thooksPath = {hooks}\n"
+                    f"\tattributesFile = {config}-attributes\n")
+        with open(f"{config}-attributes", "w") as f:
+            f.write("* text eol=crlf\n")
         app = uses_product("app-git", app_image(run_first))
         r = subprocess.run(
             maker_command(app, first), capture_output=True, text=True,
@@ -19166,6 +19267,8 @@ def _wipe_and_seed_checks(blade_bin, jobs):
     _check_stage_compiler_red()
     _check_dialogue_gone()
     _check_dialogue_gone_red()
+    _check_dialogue_judged()
+    _check_dialogue_judged_red()
     _check_case_timeout()
     _check_timing_unwritable()
     _check_blade_dir()
