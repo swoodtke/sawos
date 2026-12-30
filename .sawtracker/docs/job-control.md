@@ -51,7 +51,7 @@ four small calls are asked of sawlang (Section 6).
   no server is added (Section 7).
 - **A program stopped in the middle of writing a file** does not keep the
   shell from that file: whoever asks for it next is let through, and the
-  stopped program writes its piece again when it goes on (Section 2.4).
+  stopped program writes the rest when it goes on (Section 2.4).
 - **Seven patches and a document** on our side, in a chain (Section 8), then
   sawlang's four calls and sawbox's shell.
 
@@ -279,9 +279,10 @@ parked one. The servers can:
   to whoever asks next**: a server that would hold a request behind a transfer
   asks the kernel, by the obligation of the transfer's `Begin`, which it has,
   whether that client is suspended (`ReplyOp.CallerSuspended`). If it is, the
-  transfer is given up as at a death, its `Begin` is answered `Restart` (5.4),
-  and the client's runtime does the whole read or write again when it goes on.
-  What a write had put in the file is there meanwhile, as after a kill. A
+  transfer ends there: its `Begin` is answered with the count moved so far, as
+  a short one, and the client's runtime goes on with the rest in a new transfer
+  when it runs again, an append at the end the file has by then. Nothing is
+  written twice, and what is lost is that the whole was one piece to others. A
   request that waited already when the stop came waits on: it is no shell's,
   since the shell had a job in front, and `fg` or a kill ends it.
 - **A held request at a server** (a pipe read, a poll, a `Wait` at `procd`):
@@ -917,10 +918,9 @@ three signals, a warning when it exits with stopped jobs.
   console from a `setsid`. Nothing in the tree does.
 - **A blocked stop signal still stops** (4.4). A program that relies on
   holding one back is the case, and I know of none.
-- **A write given up and made again** (2.4) that appends would put its first
-  pieces in the file twice. The unit has to say what an append does: it starts
-  again from where its first try began, which the client knows from no answer
-  today.
+- **A large write that was stopped is no longer whole** to other programs when
+  one of them asked for the file meanwhile (2.4). Linux promises no more for a
+  write that a signal cut short.
 - **A suspended server** keeps its clients waiting for as long as it holds
   their requests. A `top` that shows a state `T` would help.
 - **`procd` serves one request at a time**, so a check made while `procd` is
