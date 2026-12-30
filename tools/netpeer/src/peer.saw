@@ -36,7 +36,9 @@
 //!              connection of its own to the guest's port N, from
 //!              `DIAL_PORT`: once the handshake is done it sends the guest's
 //!              sender the datagram `dialed`, and a reset from the guest ends
-//!              it (`tcp dial reset`)
+//!              it (`tcp dial reset`). So does data `dial N` on the echo
+//!              connection, with no datagram sent: the guest has its
+//!              connection to tell it by
 //!     svc_ids  `svc`, and a line `peer: ids: ...` for each DHCP transaction
 //!              id and each DNS query's id and source port the guest drew,
 //!              the first time it is seen
@@ -316,7 +318,11 @@ enum DialState {
     /// The handshake done.
     case Established,
     /// The guest reset it.
-    case Reset
+    case Reset,
+    /// The guest closed it, and the peer's FIN is sent.
+    case LastAck,
+    /// Both closed.
+    case Closed
 }
 
 /// The peer's own connection to the guest: the guest's port, the sequence
@@ -1220,6 +1226,14 @@ extension Peer {
                         out.reply(ipv4_frame(smac, PROTO_TCP, src, &segment))
                         out.line("tcp {data} bytes, echoed")
                     }
+                    // Data that says `dial N` on the echo connection has the
+                    // peer open its own, as the datagram does, with no
+                    // datagram to tell the guest.
+                    if self.script.serves_sockets() {
+                        if let n = dial_port(&frame, at + offset, data) {
+                            self.start_dial(src, 0, n, smac, &var out)
+                        }
+                    }
                 }
                 if fin {
                     self.echo.rcv_nxt = (self.echo.rcv_nxt + 1) & 0xFFFF_FFFF
@@ -1484,9 +1498,11 @@ extension Peer {
                 self.dial.rcv_nxt = (seq + 1) & 0xFFFF_FFFF
                 self.dial.state = DialState.Established
                 self.dial_ack(src, smac, &var out)
-                var payload = Data()
-                put_from_text(&var payload, "dialed")
-                out.reply(udp_frame(smac, src, self.dial.notify_port, &payload))
+                if self.dial.notify_port != 0 {
+                    var payload = Data()
+                    put_from_text(&var payload, "dialed")
+                    out.reply(udp_frame(smac, src, self.dial.notify_port, &payload))
+                }
                 out.line("tcp dial established")
             },
             case Established -> {
@@ -1495,9 +1511,29 @@ extension Peer {
                     self.repeated(&var out)
                     return
                 }
+                if flags == (TCP_FIN | TCP_ACK) && seq == self.dial.rcv_nxt {
+                    // The guest closed: its FIN is answered with the peer's.
+                    self.dial.rcv_nxt = (seq + 1) & 0xFFFF_FFFF
+                    self.dial.state = DialState.LastAck
+                    let none = Data()
+                    let segment = tcp_segment_from(DIAL_PORT, src, self.dial.port,
+                                                   DIAL_ISS + 1, self.dial.rcv_nxt,
+                                                   TCP_FIN | TCP_ACK, false, &none, 0, 0)
+                    out.reply(ipv4_frame(smac, PROTO_TCP, src, &segment))
+                    out.line("tcp dial fin, answered with fin")
+                    return
+                }
                 if (flags & (TCP_SYN | TCP_FIN)) != 0 {
                     out.unexpected("TCP flags {flags} on the dial")
                 }
+            },
+            case LastAck -> {
+                if flags == TCP_ACK && ack == DIAL_ISS + 2 {
+                    self.dial.state = DialState.Closed
+                    out.line("tcp dial closed")
+                    return
+                }
+                out.unexpected("TCP flags {flags} on the dial's close")
             },
             case _ -> out.unexpected("a TCP segment to port {DIAL_PORT}"),
         }

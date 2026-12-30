@@ -4,6 +4,7 @@
 // room; and places that users the core does not serve hold are counted as
 // taken by the share rule.
 
+import nscore.port.{Ob}
 import nsproto.{NsErr, Request}
 import netstack.{SocketAddr}
 import sockserve.harness.{World, addr, any, check, ip_a}
@@ -13,7 +14,39 @@ static PEER: UInt16 = 7000
 
 func main() {
     accept_at_the_limit()
+    accept_waits_with_nothing_queued()
+    limit_is_the_accepters()
     places_of_others()
+}
+
+/// A client at its limit that accepts with nothing queued waits, as it would
+/// for a client: nothing is refused until there is a connection to give.
+func accept_waits_with_nothing_queued() {
+    var w = World.up(8)
+    let l = w.listener(1, 80, 4)
+    for _i in 0..CLIENT_SOCKETS - 1 { let _ = w.socket(1) }
+    check(w.core.sockets_of(1) == CLIENT_SOCKETS, "the client owns its limit")
+    let e = w.ask(l, &Request.accept(), 1)
+    check(not w.net.answered(e) && w.core.is_held(Ob(id: e)), "an accept with nothing queued waits")
+}
+
+/// The limit is the accepting client's, not the one the listener's owner has:
+/// a listener whose owner is at its limit gives a client with room its
+/// connection, and refuses one that is at its own.
+func limit_is_the_accepters() {
+    var w = World.up(8)
+    let l = w.listener(1, 80, 4)
+    for _i in 0..CLIENT_SOCKETS - 1 { let _ = w.socket(1) }
+    for _i in 0..CLIENT_SOCKETS { let _ = w.socket(2) }
+    let _ = try! w.b.tcp_connect(SocketAddr(addr: ip_a(), port: 80), w.now, &var w.pb)
+    w.pump()
+    let full = w.ask(l, &Request.accept(), 2)
+    check(w.says(full, NsErr.EMFILE), "a client at its limit is refused whoever's the listener")
+    w.net.release(full)
+    let room = w.ask(l, &Request.accept(), 3)
+    check(w.says(room, NsErr.Ok) && w.core.sockets_of(3) == 1,
+          "a client with room is given it, whatever the listener's owner has")
+    w.net.release(room)
 }
 
 func accept_at_the_limit() {

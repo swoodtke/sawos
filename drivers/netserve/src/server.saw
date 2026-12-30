@@ -823,7 +823,9 @@ func word_at(inbox: &Inbox, at: Int) -> UInt16 {
 /// One interface's stack, served to `clients` connections.
 public struct Server<M: Shared, L: Link> {
     private dns_note: DnsNote,
-    private stack: Stack,
+    /// On the heap: a stack is the largest part of the server, and a frame that
+    /// held one by value held it several times over while the server was made.
+    private stack: Box<Stack>,
     private io: Io<M, L>,
     private clients: Vector<Client<M>>,
     private setup: Setup,
@@ -844,6 +846,14 @@ public struct Server<M: Shared, L: Link> {
 }
 
 extension Server<M: Shared, L: Link>: NoCopy {}
+
+/// A stack on the heap, made in a frame of its own: the table of connections
+/// is built there and moved into its box, and the frame is gone before anything
+/// else is made.
+@inline(never)
+func new_stack(mac: MacAddr) -> Box<Stack> {
+    try! Box<Stack>.make(Stack(mac: mac))
+}
 
 /// The eight bytes of `key` from `at`, least significant first.
 func le64(key: &[UInt8; SECRET_BYTES], at: Int) -> UInt64 {
@@ -913,21 +923,21 @@ extension Server<M: Shared, L: Link> {
         if (dev.layout().slot_bytes() as Int) > SLOT {
             panic("Server: the driver's slots are larger than {}", SLOT)
         }
-        var stack = Stack(mac: mac)
+        var stack = new_stack(mac)
         var isn_key: [UInt8; KEY_BYTES] = [0; KEY_BYTES]
         var k = 0
         while k < KEY_BYTES {
             isn_key[k] = secret[k]
             k = k + 1
         }
-        stack.tcp_secret(&isn_key)
+        stack.value().tcp_secret(&isn_key)
         var port_key: [UInt8; PORT_KEY_BYTES] = [0; PORT_KEY_BYTES]
         k = 0
         while k < PORT_KEY_BYTES {
             port_key[k] = secret[PORT_KEY_AT + k]
             k = k + 1
         }
-        stack.port_secret(&port_key)
+        stack.value().port_secret(&port_key)
         var list = Vector<Client<M>>()
         var incoming = Vector<Incoming>()
         var i = 0
@@ -946,7 +956,7 @@ extension Server<M: Shared, L: Link> {
             case Dhcp(_) -> Ipv4Addr.unspecified(),
             case DhcpDns(_, dns) -> dns,
         }
-        Server(dns_note: DnsNote.none(), stack: stack, io: move io, clients: move list, setup: setup, mtu: mtu, dhcp: None,
+        Server(dns_note: DnsNote.none(), stack: move stack, io: move io, clients: move list, setup: setup, mtu: mtu, dhcp: None,
                dns_server: dns_server, k0: le64(&secret, KEY_BYTES), k1: le64(&secret, KEY_BYTES + 8), draws: 0,
                closing: [None; TCP_CONNECTIONS], dns_tries: DNS_TRIES)
     }
@@ -954,7 +964,7 @@ extension Server<M: Shared, L: Link> {
     /// Sets the limits the server gives up at, in place of
     /// `Timing.standard()`'s.
     public func set_timing(&var self, timing: Timing) {
-        self.stack.set_arp_pending_timeout(timing.arp_pending_ms)
+        self.stack.value().set_arp_pending_timeout(timing.arp_pending_ms)
         self.dns_tries = timing.dns_tries
     }
 
@@ -965,12 +975,12 @@ extension Server<M: Shared, L: Link> {
     /// Whether the interface is up: it has an address, its link is up and
     /// the driver's end is there.
     public func is_up(&self) -> Bool {
-        self.stack.config().is_some() && self.io.link_up && not self.io.lost
+        self.stack.value().config().is_some() && self.io.link_up && not self.io.lost
     }
 
     /// The interface's configuration, or `None` while it has none.
     public func config(&self) -> Config? {
-        self.stack.config()
+        self.stack.value().config()
     }
 
     /// The DNS server `Resolve` asks, 0.0.0.0 while there is none.
@@ -1002,7 +1012,7 @@ extension Server<M: Shared, L: Link> {
     /// read what they received. A client that is gone, or whose answer did not
     /// land, leaves none.
     public func tcp_kept(&self) -> Int {
-        self.stack.tcp_kept()
+        self.stack.value().tcp_kept()
     }
 
     /// What the server counted.
@@ -1039,7 +1049,7 @@ extension Server<M: Shared, L: Link> {
         var i = 0
         while i < TCP_CONNECTIONS {
             if let id = self.closing[i] {
-                let state = self.stack.tcp_state(id)
+                let state = self.stack.value().tcp_state(id)
                 if state != State.Closed && state != State.TimeWait { return false }
             }
             i = i + 1
@@ -1074,7 +1084,7 @@ extension Server<M: Shared, L: Link> {
         self.io.link_up = true
         let setup = self.setup
         match setup {
-            case Static(config, _) -> self.stack.configure(config, &var self.io),
+            case Static(config, _) -> self.stack.value().configure(config, &var self.io),
             case Dhcp(first) -> self.start_dhcp(first, now),
             case DhcpDns(first, _) -> self.start_dhcp(first, now),
         }
@@ -1083,12 +1093,12 @@ extension Server<M: Shared, L: Link> {
 
     /// The DHCP client, begun.
     func start_dhcp(&var self, first: UInt64, now: UInt64) {
-        let opened = try self.stack.udp_open(dhcp.CLIENT_PORT) catch {
+        let opened = try self.stack.value().udp_open(dhcp.CLIENT_PORT) catch {
             panic("Server.start: the DHCP client's port is taken")
         }
         self.io.owners[opened.id as Int] = Owner(conn: OWNER_DHCP, socket: opened.id as Int)
         let xid = self.draw()
-        self.dhcp = dhcp.Client(self.stack.mac(), xid, first)
+        self.dhcp = dhcp.Client(self.stack.value().mac(), xid, first)
         self.dhcp_step(now)
     }
 
@@ -1144,7 +1154,7 @@ extension Server<M: Shared, L: Link> {
     public func tick(&var self, now: UInt64) {
         self.receive(now)
         self.retry_resolves(now)
-        self.stack.poll(now, &var self.io)
+        self.stack.value().poll(now, &var self.io)
         self.after(now)
     }
 
@@ -1176,7 +1186,7 @@ extension Server<M: Shared, L: Link> {
             if error.is_fatal() { self.io.dev_failed(error) }
             return false
         }
-        self.stack.receive(&frame[..(n as Int)], now, &var self.io)
+        self.stack.value().receive(&frame[..(n as Int)], now, &var self.io)
         true
     }
 
@@ -1211,16 +1221,49 @@ extension Server<M: Shared, L: Link> {
     // same way. Publishing early would not make room, since the driver takes
     // slots on its own turn and not in this one.
 
+    /// How many of the stack's TCP places this server's own tables hold: its
+    /// `sockproto` connections and listeners, and the connections a client
+    /// closed that have not ended. The connections a listener has made and not
+    /// handed out are not counted.
+    public func tcp_places(&self) -> Int {
+        var n = 0
+        var c = 0
+        while c < self.clients.len() {
+            var id = 0
+            while id < SOCKETS {
+                let s = self.clients[c].sockets[id]
+                if (s.kind == Kind.Tcp || s.kind == Kind.Listener) && s.tcp.is_some() { n = n + 1 }
+                id = id + 1
+            }
+            c = c + 1
+        }
+        var i = 0
+        while i < TCP_CONNECTIONS {
+            if let id = self.closing[i] {
+                if self.stack.value().tcp_state(id) != State.Closed { n = n + 1 }
+            }
+            i = i + 1
+        }
+        n
+    }
+
+    /// `idle`, and every connection a socket of `core` closed ended or
+    /// waiting in TIME-WAIT.
+    public func idle_with(&var self, core: &var SockCore) -> Bool {
+        core.closing_over(&self.stack.value()) && self.idle()
+    }
+
     /// Settles `core`, and flushes what it sent.
     public func settle_sockets<P: Port>(&var self, core: &var SockCore, port: &var P,
                                         now: UInt64) {
-        core.settle(&var port, &var self.stack, &var self.io, now)
+        core.set_others(self.tcp_places())
+        core.settle(&var port, &var self.stack.value(), &var self.io, now)
         self.io.flush()
     }
 
     /// The same without the flush, between the frames of a run.
     func settle_between<P: Port>(&var self, core: &var SockCore, port: &var P, now: UInt64) {
-        core.settle(&var port, &var self.stack, &var self.io, now)
+        core.settle(&var port, &var self.stack.value(), &var self.io, now)
     }
 
     /// `frames`, with `core` settled after each frame and after what follows.
@@ -1237,7 +1280,7 @@ extension Server<M: Shared, L: Link> {
                                       now: UInt64) {
         self.receive_settled(&var core, &var port, now)
         self.retry_resolves(now)
-        self.stack.poll(now, &var self.io)
+        self.stack.value().poll(now, &var self.io)
         self.after(now)
         self.settle_sockets(&var core, &var port, now)
     }
@@ -1270,14 +1313,15 @@ extension Server<M: Shared, L: Link> {
     /// A request on a socket's description, served by `core`.
     public func socket_request<P: Port>(&var self, core: &var SockCore, port: &var P,
                                         now: UInt64, inc: &Delivered) {
-        core.request(&var port, &var self.stack, &var self.io, now, &inc)
+        core.set_others(self.tcp_places())
+        core.request(&var port, &var self.stack.value(), &var self.io, now, &inc)
         self.io.flush()
     }
 
     /// The last inlet of socket `slot` is gone.
     public func socket_closed<P: Port>(&var self, core: &var SockCore, port: &var P, now: UInt64,
                                        slot: Int) {
-        core.closed(&var port, &var self.stack, &var self.io, now, slot)
+        core.closed(&var port, &var self.stack.value(), &var self.io, now, slot)
         self.io.flush()
     }
 
@@ -1285,7 +1329,7 @@ extension Server<M: Shared, L: Link> {
     /// answered now, and a read that is opens the window, which the peer is told.
     public func socket_abandoned<P: Port>(&var self, core: &var SockCore, port: &var P,
                                           now: UInt64, ob: Ob) {
-        core.abandoned(&var port, &var self.stack, &var self.io, now, ob)
+        core.abandoned(&var port, &var self.stack.value(), &var self.io, now, ob)
         self.io.flush()
     }
 
@@ -1293,7 +1337,7 @@ extension Server<M: Shared, L: Link> {
     /// `socket_abandoned`, and the request itself is answered.
     public func socket_unwatched<P: Port>(&var self, core: &var SockCore, port: &var P,
                                           now: UInt64, ob: Ob) {
-        core.unwatched(&var port, &var self.stack, &var self.io, now, ob)
+        core.unwatched(&var port, &var self.stack.value(), &var self.io, now, ob)
         self.io.flush()
     }
 
@@ -1322,8 +1366,8 @@ extension Server<M: Shared, L: Link> {
             self.io.counts.faults.record(&error)
             self.io.fault = None
         }
-        if self.stack.config().is_none() && self.dhcp.is_none() { return }
-        self.stack.deconfigure()
+        if self.stack.value().config().is_none() && self.dhcp.is_none() { return }
+        self.stack.value().deconfigure()
         self.dhcp = None
         self.abort_all(now)
     }
@@ -1338,7 +1382,7 @@ extension Server<M: Shared, L: Link> {
                 let s = self.clients[c].sockets[id]
                 if s.kind == Kind.Tcp || s.kind == Kind.Listener {
                     if let tcp = s.tcp {
-                        let _ = self.stack.tcp_abort(tcp, now, &var self.io)
+                        let _ = self.stack.value().tcp_abort(tcp, now, &var self.io)
                         self.io.counts.aborted = count_up(self.io.counts.aborted)
                     }
                     self.clients[c].sockets[id].tcp = None
@@ -1350,8 +1394,8 @@ extension Server<M: Shared, L: Link> {
         var i = 0
         while i < TCP_CONNECTIONS {
             if let tcp = self.closing[i] {
-                if self.stack.tcp_state(tcp) != State.Closed {
-                    let _ = self.stack.tcp_abort(tcp, now, &var self.io)
+                if self.stack.value().tcp_state(tcp) != State.Closed {
+                    let _ = self.stack.value().tcp_abort(tcp, now, &var self.io)
                     self.io.counts.aborted = count_up(self.io.counts.aborted)
                 }
             }
@@ -1397,7 +1441,7 @@ extension Server<M: Shared, L: Link> {
                 case Send(len, to) -> {
                     let dest = SocketAddr(addr: to, port: dhcp.SERVER_PORT)
                     let socket = self.dhcp_socket()
-                    let _ = self.stack.udp_send(socket, dest, &out[..len], now, &var self.io)
+                    let _ = self.stack.value().udp_send(socket, dest, &out[..len], now, &var self.io)
                     break
                 },
                 case _ -> self.dhcp_took(step, now),
@@ -1421,11 +1465,11 @@ extension Server<M: Shared, L: Link> {
     func dhcp_took(&var self, step: dhcp.Step, now: UInt64) {
         match step {
             case Leased(lease) -> {
-                self.stack.configure(lease.config, &var self.io)
+                self.stack.value().configure(lease.config, &var self.io)
                 self.dns_server = self.lease_dns(lease.dns)
             },
             case Lost -> {
-                self.stack.deconfigure()
+                self.stack.value().deconfigure()
                 self.dns_server = self.lease_dns(Ipv4Addr.unspecified())
                 self.abort_all(now)
             },
@@ -1434,15 +1478,15 @@ extension Server<M: Shared, L: Link> {
     }
 
     /// The interface's state, as `IfStatus` answers it.
-    func if_status(&self) -> InterfaceStatus {
+    public func if_status(&self) -> InterfaceStatus {
         let none = Ipv4Addr.unspecified()
-        let cfg = self.stack.config()
+        let cfg = self.stack.value().config()
         let addr = if let c = cfg { c.addr() } else { none }
         let netmask = if let c = cfg { c.netmask() } else { none }
         let gateway = if let c = cfg { c.gateway() } else { none }
         InterfaceStatus(up: self.is_up(), addr: addr_bytes(addr), netmask: addr_bytes(netmask),
                         gateway: addr_bytes(gateway), dns: addr_bytes(self.dns_server),
-                        mtu: self.mtu, mac: self.stack.mac().octets)
+                        mtu: self.mtu, mac: self.stack.value().mac().octets)
     }
 
     // -------------------------------------------------------------------------
@@ -1490,7 +1534,7 @@ extension Server<M: Shared, L: Link> {
         } else if slot >= 0 && slot < SOCKETS {
             let s = self.clients[conn].sockets[slot]
             if s.hold == Hold.Connect {
-                if let tcp = s.tcp { let _ = self.stack.tcp_abort(tcp, now, &var self.io) }
+                if let tcp = s.tcp { let _ = self.stack.value().tcp_abort(tcp, now, &var self.io) }
                 self.clients[conn].sockets[slot] = Socket.free()
             } else {
                 self.clients[conn].sockets[slot].hold = Hold.Nothing
@@ -1507,7 +1551,7 @@ extension Server<M: Shared, L: Link> {
     public func undelivered(&var self, conn: Int, opened: Int, now: UInt64) {
         if opened >= 0 && opened < SOCKETS {
             if let tcp = self.clients[conn].sockets[opened].tcp {
-                let _ = self.stack.tcp_abort(tcp, now, &var self.io)
+                let _ = self.stack.value().tcp_abort(tcp, now, &var self.io)
                 self.io.counts.aborted = count_up(self.io.counts.aborted)
             }
             self.clients[conn].sockets[opened] = Socket.free()
@@ -1545,7 +1589,7 @@ extension Server<M: Shared, L: Link> {
                     if let tcp = s.tcp {
                         // A connection that ended may hold bytes its client has
                         // not read, which only an abort lets go.
-                        if let _ = try? self.stack.tcp_abort(tcp, now, &var self.io) {
+                        if let _ = try? self.stack.value().tcp_abort(tcp, now, &var self.io) {
                             self.io.counts.aborted = count_up(self.io.counts.aborted)
                         }
                     }
@@ -1565,7 +1609,7 @@ extension Server<M: Shared, L: Link> {
     // file imports; nothing in its scope names the module.
     @lint(allow=shadowed-qualifier)
     func free_udp(&var self, udp: UInt8) {
-        let _ = self.stack.udp_close(udp)
+        let _ = self.stack.value().udp_close(udp)
         self.io.owners[udp as Int] = Owner.none()
     }
 
@@ -1631,7 +1675,7 @@ extension Server<M: Shared, L: Link> {
     }
 
     func udp_open(&var self, conn: Int, port: UInt16, body: &var SockBody) -> Served {
-        let opened = try self.stack.udp_open(port) catch {
+        let opened = try self.stack.value().udp_open(port) catch {
             return match error {
                 case InUse(_) -> refuse(&var body, SockStatus.InUse),
                 case Full -> refuse(&var body, SockStatus.NoRoom),
@@ -1639,7 +1683,7 @@ extension Server<M: Shared, L: Link> {
             }
         }
         guard let id = self.clients[conn].free_id() else {
-            let _ = self.stack.udp_close(opened.id)
+            let _ = self.stack.value().udp_close(opened.id)
             return refuse(&var body, SockStatus.NoRoom)
         }
         self.clients[conn].sockets[id as Int] = Socket(kind: Kind.Udp, udp: opened.id, tcp: None,
@@ -1658,10 +1702,10 @@ extension Server<M: Shared, L: Link> {
         if self.clients[conn].held() >= MAX_HELD { return refuse(&var body, SockStatus.NoRoom) }
         if not self.is_up() { return refuse(&var body, SockStatus.Down) }
         let to = SocketAddr(addr: Ipv4Addr(bytes: &addr, at: 0), port: port)
-        let tcp = try self.stack.tcp_connect(to, now, &var self.io) catch {
+        let tcp = try self.stack.value().tcp_connect(to, now, &var self.io) catch {
             return refuse(&var body, open_status(error))
         }
-        let local = try self.stack.tcp_status(tcp) catch {
+        let local = try self.stack.value().tcp_status(tcp) catch {
             return refuse(&var body, ended_status(error))
         }
         self.clients[conn].sockets[id as Int] = Socket(kind: Kind.Tcp, udp: 0, tcp: tcp,
@@ -1672,11 +1716,11 @@ extension Server<M: Shared, L: Link> {
 
     func tcp_listen(&var self, conn: Int, port: UInt16, now: UInt64,
                     body: &var SockBody) -> Served {
-        let tcp = try self.stack.tcp_listen(port) catch {
+        let tcp = try self.stack.value().tcp_listen(port) catch {
             return refuse(&var body, open_status(error))
         }
         guard let id = self.clients[conn].free_id() else {
-            let _ = self.stack.tcp_abort(tcp, now, &var self.io)
+            let _ = self.stack.value().tcp_abort(tcp, now, &var self.io)
             return refuse(&var body, SockStatus.NoRoom)
         }
         self.clients[conn].sockets[id as Int] = Socket(kind: Kind.Listener, udp: 0, tcp: tcp,
@@ -1748,7 +1792,7 @@ extension Server<M: Shared, L: Link> {
         if not s.open() { return refuse(&var body, SockStatus.NoSocket) }
         if s.kind != Kind.Tcp { return refuse(&var body, SockStatus.WrongKind) }
         guard let tcp = s.tcp else { return refuse(&var body, SockStatus.NoSocket) }
-        try self.stack.tcp_keepalive(tcp, on, now) catch {
+        try self.stack.value().tcp_keepalive(tcp, on, now) catch {
             return refuse(&var body, ended_status(error))
         }
         Served.Now(body.ok())
@@ -1770,7 +1814,7 @@ extension Server<M: Shared, L: Link> {
         let udp = try self.query_socket() catch { return refuse(&var body, SockStatus.NoRoom) }
         let server = self.dns_server
         if not self.is_up() || server.is_unspecified() {
-            let _ = self.stack.udp_close(udp)
+            let _ = self.stack.value().udp_close(udp)
             return refuse(&var body, SockStatus.Down)
         }
         query.id = UInt16.from(truncating: self.draw())
@@ -1793,14 +1837,14 @@ extension Server<M: Shared, L: Link> {
         var tries = 0
         while tries < PORT_DRAWS {
             let port = EPHEMERAL_FIRST + UInt16.from(truncating: self.draw() % span)
-            let opened = try self.stack.udp_open(port) catch {
+            let opened = try self.stack.value().udp_open(port) catch {
                 if error == BindError.Full { return error }
                 tries = tries + 1
                 continue
             }
             return opened.id
         }
-        let opened = try self.stack.udp_open(0)
+        let opened = try self.stack.value().udp_open(0)
         return opened.id
     }
 
@@ -1811,7 +1855,7 @@ extension Server<M: Shared, L: Link> {
         var out: [UInt8; dns.MAX_QUERY_BYTES] = [0; dns.MAX_QUERY_BYTES]
         let n = r.query.write(&var out)
         let to = SocketAddr(addr: r.query.server, port: dns.PORT)
-        let _ = self.stack.udp_send(r.udp, to, &out[..n], now, &var self.io)
+        let _ = self.stack.value().udp_send(r.udp, to, &out[..n], now, &var self.io)
         r.tries = r.tries + 1
         r.sent_at = now
         self.clients[conn].resolving = r
@@ -1945,7 +1989,7 @@ extension Server<M: Shared, L: Link> {
         let to = SocketAddr(addr: Ipv4Addr(bytes: &d.addr, at: 0), port: d.port)
         let at = d.payload_at as Int
         let end = at + (d.payload_len as Int)
-        try self.stack.udp_send(udp, to, &self.clients[conn].carry[at..end], now,
+        try self.stack.value().udp_send(udp, to, &self.clients[conn].carry[at..end], now,
                                 &var self.io) catch {
             self.io.counts.datagrams_unsent = count_up(self.io.counts.datagrams_unsent)
         }
@@ -1967,7 +2011,7 @@ extension Server<M: Shared, L: Link> {
             self.clients[conn].carry_for = NO_SOCKET
             return true
         }
-        let n = try self.stack.tcp_write(tcp, &self.clients[conn].carry[at..len], now,
+        let n = try self.stack.value().tcp_write(tcp, &self.clients[conn].carry[at..len], now,
                                          &var self.io) catch {
             if error == CallError.WouldBlock { return false }
             self.clients[conn].carry_for = NO_SOCKET
@@ -1997,7 +2041,7 @@ extension Server<M: Shared, L: Link> {
                     },
                     case _ -> {
                         if let tcp = s.tcp {
-                            let _ = self.stack.tcp_close(tcp, now, &var self.io)
+                            let _ = self.stack.value().tcp_close(tcp, now, &var self.io)
                             self.linger(tcp)
                         }
                     },
@@ -2013,7 +2057,7 @@ extension Server<M: Shared, L: Link> {
         var i = 0
         while i < TCP_CONNECTIONS {
             let free = if let held = self.closing[i] {
-                self.stack.tcp_state(held) == State.Closed
+                self.stack.value().tcp_state(held) == State.Closed
             } else {
                 true
             }
@@ -2132,7 +2176,7 @@ extension Server<M: Shared, L: Link> {
         var wrote = 0
         var status = SockStatus.Ok
         while room > 0 {
-            let got = try self.stack.tcp_read(tcp, &var slot[0..SLOT], now, &var self.io) catch {
+            let got = try self.stack.value().tcp_read(tcp, &var slot[0..SLOT], now, &var self.io) catch {
                 if error != CallError.WouldBlock { status = ended_status(error) }
                 break
             }
@@ -2169,13 +2213,13 @@ extension Server<M: Shared, L: Link> {
             return body.refuse(SockStatus.Down)
         }
         guard let fresh = self.clients[conn].free_id() else { return None }
-        let tcp = try self.stack.tcp_accept(listener) catch {
+        let tcp = try self.stack.value().tcp_accept(listener) catch {
             if error == CallError.WouldBlock { return None }
             self.clients[conn].sockets[id].hold = Hold.Nothing
             return body.refuse(SockStatus.Down)
         }
-        let status = try self.stack.tcp_status(tcp) catch {
-            let _ = self.stack.tcp_abort(tcp, now, &var self.io)
+        let status = try self.stack.value().tcp_status(tcp) catch {
+            let _ = self.stack.value().tcp_abort(tcp, now, &var self.io)
             self.clients[conn].sockets[id].hold = Hold.Nothing
             return body.refuse(ended_status(error))
         }
@@ -2197,16 +2241,16 @@ extension Server<M: Shared, L: Link> {
             self.clients[conn].sockets[id] = Socket.free()
             return body.refuse(SockStatus.Down)
         }
-        let state = self.stack.tcp_state(tcp)
+        let state = self.stack.value().tcp_state(tcp)
         if state == State.SynSent || state == State.SynReceived { return None }
         if state == State.Closed {
-            let why = match self.stack.tcp_status(tcp) {
+            let why = match self.stack.value().tcp_status(tcp) {
                 case Ok(_) -> SockStatus.Unreachable,
                 case Err(e) -> {
                     if e == CallError.NoConnection { SockStatus.Unreachable } else { ended_status(e) }
                 },
             }
-            let _ = self.stack.tcp_abort(tcp, now, &var self.io)
+            let _ = self.stack.value().tcp_abort(tcp, now, &var self.io)
             self.clients[conn].sockets[id] = Socket.free()
             return body.refuse(if self.is_up() { why } else { SockStatus.Down })
         }

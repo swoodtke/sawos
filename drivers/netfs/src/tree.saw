@@ -1,0 +1,451 @@
+//! The tree of `/net`: `tcp`, `status` and `resolv.conf` in a root directory,
+//! and the sockets the opens of `tcp` hand over.
+//!
+//! A node is a number: 0 is the root, 1 `tcp`, 2 `status` and 3 `resolv.conf`.
+//! Nothing can be made, removed, renamed or linked: those answer `EROFS`, or
+//! `EEXIST` for a name that is there. A path that goes through a file answers
+//! `ENOTDIR`.
+//!
+//! # Sockets
+//!
+//! An open of `tcp` makes a connection and no description (`hands_over`): the
+//! core of `nscore` answers with it as a socket, and the tree, which owns the
+//! `SockCore`, takes it over (`handed`) when the answer landed. A client that
+//! owns `CLIENT_SOCKETS` sockets is refused `EMFILE` before a connection is
+//! made. A connection that cannot be taken over is kept in `stranded` for the
+//! process to give back to the port.
+//!
+//! # Text
+//!
+//! `status` and `resolv.conf` are read-only files whose bytes are made at the
+//! open from the interface the process last gave (`set_interface`) and the
+//! sockets of the core, and kept in a snapshot for as long as the description
+//! is open: a snapshot is a file of its own, numbered from `SNAP_BASE`. Past
+//! `SNAPS` open at once an open answers `ENFILE`, and nothing changes.
+
+import nscore.path.{Path}
+import nscore.tree.{Buf, DirChunk, FileId, Found, NsTree, Opening}
+import netfs.text.{Text}
+import nsproto.{DIRENT_HEAD, FileKind, Frame, NsErr, NsStat, NsStatfs, Reply, Request}
+import sockproto.{InterfaceStatus}
+import sockserve.{CLIENT_SOCKETS, Phase, SockCore}
+
+/// How many snapshots of `status` and `resolv.conf` are open at once.
+public static SNAPS: Int = 8
+
+static N_ROOT: Int = 0
+static N_TCP: Int = 1
+static N_STATUS: Int = 2
+static N_RESOLV: Int = 3
+
+/// The number of the first snapshot.
+static SNAP_BASE: Int = 16
+
+static O_ACCMODE: UInt32 = 3
+static O_CREAT: UInt32 = 0x40
+static O_EXCL: UInt32 = 0x80
+static O_NONBLOCK: UInt32 = 0x800
+static O_TRUNC: UInt32 = 0x200
+
+/// What an `Access` asks of a node: the mode bits `access(2)` gives.
+static ACCESS_X: UInt32 = 1
+static ACCESS_W: UInt32 = 2
+
+static S_IFDIR: UInt32 = 0x4000
+static S_IFCHR: UInt32 = 0x2000
+static S_IFREG: UInt32 = 0x8000
+
+func tcp_name() -> String { "tcp" }
+func status_name() -> String { "status" }
+func resolv_name() -> String { "resolv.conf" }
+
+/// A snapshot's text, while a description holds it.
+public struct Snap {
+    used: Bool,
+    /// The node it is the text of: `status` or `resolv.conf`.
+    node: Int,
+    text: Text,
+}
+
+public struct NetTree {
+    /// The sockets: the tree owns them, since it is the tree that is handed
+    /// their connections.
+    socks: SockCore,
+    iface: InterfaceStatus,
+    snaps: Vector<Snap>,
+    /// Connections handed over whose socket could not be made.
+    stranded: Vector<Int>,
+}
+
+extension NetTree: NoCopy {}
+
+extension NetTree {
+    /// A tree over `socks`, the interface down.
+    public static func new(socks: SockCore) -> Result<NetTree, AllocError> {
+        var snaps = try Vector<Snap>(capacity: SNAPS)
+        for _i in 0..SNAPS { try snaps.push(Snap(used: false, node: N_STATUS, text: Text.empty())) }
+        let slots = socks.slot_count()
+        let none: [UInt8; 4] = [0; 4]
+        let iface = InterfaceStatus(up: false, addr: none, netmask: none, gateway: none, dns: none,
+                                    mtu: 0, mac: [0; 6])
+        return NetTree(socks: move socks, iface: iface, snaps: move snaps,
+                       stranded: try Vector<Int>(capacity: slots))
+    }
+
+    /// The interface as the next open of `status` and `resolv.conf` shows it.
+    public func set_interface(&var self, iface: InterfaceStatus) { self.iface = iface }
+
+    /// The next connection handed over that no socket could be made of, or -1.
+    public func take_stranded(&var self) -> Int {
+        if let c = self.stranded.pop() { return c }
+        -1
+    }
+
+    /// How many snapshots are open.
+    public func snaps_open(&self) -> Int {
+        var n = 0
+        var i = 0
+        while i < SNAPS {
+            if self.snaps[i].used { n = n + 1 }
+            i = i + 1
+        }
+        n
+    }
+
+    func free_snap(&self) -> Int {
+        var i = 0
+        while i < SNAPS {
+            if not self.snaps[i].used { return i }
+            i = i + 1
+        }
+        -1
+    }
+
+    /// The text of `status`, from the interface and the sockets.
+    func status_text(&self) -> Text {
+        var t = Text.empty()
+        t.put(if self.iface.up { "interface up\n" } else { "interface down\n" })
+        t.put("address ")
+        t.put_octets(&self.iface.addr)
+        t.put("\nnetmask ")
+        t.put_octets(&self.iface.netmask)
+        t.put("\ngateway ")
+        t.put_octets(&self.iface.gateway)
+        t.put("\ndns ")
+        t.put_octets(&self.iface.dns)
+        t.put("\nmac ")
+        t.put_mac(&self.iface.mac)
+        t.put("\nmtu ")
+        t.put_number(self.iface.mtu as UInt64)
+        t.put("\n")
+        var n = 0
+        var i = 0
+        while i < self.socks.slot_count() {
+            if self.socks.owns(i) && self.socks.phase_of(i) != Phase.Reserved { n = n + 1 }
+            i = i + 1
+        }
+        t.put("sockets ")
+        t.put_number(n as UInt64)
+        t.put("\n")
+        i = 0
+        while i < self.socks.slot_count() {
+            if self.socks.owns(i) && self.socks.phase_of(i) != Phase.Reserved {
+                var line = Text.empty()
+                let sk = self.socks.sock_of(i)
+                line.put("socket ")
+                line.put_number(i as UInt64)
+                line.put(" pid ")
+                line.put_number(sk.client as UInt64)
+                line.put(" ")
+                line.put(phase_name(sk.phase))
+                line.put(" ")
+                line.put_addr(sk.own.addr)
+                line.put(":")
+                line.put_number(sk.own.port as UInt64)
+                line.put(" ")
+                line.put_addr(sk.remote.addr)
+                line.put(":")
+                line.put_number(sk.remote.port as UInt64)
+                line.put("\n")
+                if not t.put_line(&line) { break }
+            }
+            i = i + 1
+        }
+        t
+    }
+
+    /// The text of `resolv.conf`: the name server in use, or nothing.
+    func resolv_text(&self) -> Text {
+        var t = Text.empty()
+        let d = self.iface.dns
+        if d[0] != 0 || d[1] != 0 || d[2] != 0 || d[3] != 0 {
+            t.put("nameserver ")
+            t.put_octets(&d)
+            t.put("\n")
+        }
+        t
+    }
+}
+
+func phase_name(p: Phase) -> String {
+    match p {
+        case Free -> "free",
+        case Reserved -> "reserved",
+        case Fresh -> "fresh",
+        case Listening -> "listening",
+        case Connecting -> "connecting",
+        case Connected -> "connected",
+    }
+}
+
+func node_kind(id: Int) -> FileKind {
+    if id == N_ROOT { return FileKind.Directory }
+    if id == N_TCP { return FileKind.CharDevice }
+    FileKind.Regular
+}
+
+/// What a path names: a node (0 for the root), or none. A path below a file
+/// is `through`.
+struct Walk {
+    id: Int,
+    through: Bool,
+    /// Whether the directory that the last name is in is there.
+    placed: Bool,
+}
+
+func walk(path: &Path) -> Walk {
+    if path.is_root() { return Walk(id: N_ROOT, through: false, placed: true) }
+    let first = path.component(0)
+    var id = -1
+    if path.component_is(first, tcp_name()) { id = N_TCP }
+    if path.component_is(first, status_name()) { id = N_STATUS }
+    if path.component_is(first, resolv_name()) { id = N_RESOLV }
+    if path.count() == 1 { return Walk(id: id, through: false, placed: true) }
+    if id >= 1 { return Walk(id: -1, through: true, placed: false) }
+    Walk(id: -1, through: false, placed: false)
+}
+
+func missing(w: &Walk) -> NsErr {
+    if w.through { NsErr.ENOTDIR } else { NsErr.ENOENT }
+}
+
+func found(id: Int, size: UInt64) -> Found {
+    Found(file: FileId(id: id as UInt64), kind: node_kind(id), size: size)
+}
+
+func stat_of(id: Int, size: UInt64) -> NsStat {
+    var mode = S_IFREG | 0x124
+    if id == N_ROOT { mode = S_IFDIR | 0x16D }
+    if id == N_TCP { mode = S_IFCHR | 0x1B6 }
+    NsStat(dev: 0, rdev: 0, kind: node_kind(id), mode: mode, nlink: 1, ino: (id as UInt64) + 1,
+           size: size, blocks: 0, atime_sec: 0, atime_nsec: 0, mtime_sec: 0, mtime_nsec: 0,
+           ctime_sec: 0, ctime_nsec: 0)
+}
+
+/// The name of node `id` as a directory entry.
+func name_of(id: Int) -> String {
+    if id == N_TCP { return tcp_name() }
+    if id == N_STATUS { return status_name() }
+    resolv_name()
+}
+
+extension NetTree {
+    func refuse_change(&self, path: &Path, create: Bool) -> NsErr {
+        let w = walk(&path)
+        if w.id < 0 {
+            if w.through { return NsErr.ENOTDIR }
+            if create && w.placed { return NsErr.EROFS }
+            return NsErr.ENOENT
+        }
+        if create { return NsErr.EEXIST }
+        NsErr.EROFS
+    }
+
+    /// The size of node or snapshot `id`.
+    func size_of(&self, id: Int) -> UInt64 {
+        if id >= SNAP_BASE && id < SNAP_BASE + SNAPS { return self.snaps[id - SNAP_BASE].text.len as UInt64 }
+        0
+    }
+}
+
+extension NetTree: NsTree {
+    func dir_exists(&self, path: &Path) -> Bool { walk(&path).id == N_ROOT }
+
+    func file_at(&self, path: &Path) -> Found? {
+        let w = walk(&path)
+        if w.id < 0 { return None }
+        found(w.id, 0)
+    }
+
+    func find_open(&self, path: &Path, flags: UInt32) -> Result<Opening, NsErr> {
+        let w = walk(&path)
+        if w.id < 0 {
+            if w.through { return NsErr.ENOTDIR }
+            if (flags & O_CREAT) != 0 && w.placed { return NsErr.EROFS }
+            return NsErr.ENOENT
+        }
+        if (flags & O_CREAT) != 0 && (flags & O_EXCL) != 0 { return NsErr.EEXIST }
+        if w.id == N_ROOT && (flags & O_ACCMODE) != 0 { return NsErr.EISDIR }
+        if w.id >= N_STATUS {
+            if (flags & O_ACCMODE) != 0 || (flags & O_TRUNC) != 0 { return NsErr.EACCES }
+            if self.free_snap() < 0 { return NsErr.ENFILE }
+        }
+        return Opening.of(found(w.id, 0))
+    }
+
+    func find_lookup(&self, dir: FileId, name: &Path, flags: UInt32) -> Result<Opening, NsErr> {
+        if dir.id != 0 { return NsErr.ENOTDIR }
+        return self.find_open(&name, flags)
+    }
+
+    /// An open of `status` or `resolv.conf` takes a snapshot, which is the
+    /// file the description names.
+    func open(&var self, o: &Opening, path: &Path, flags: UInt32, mode: UInt32) -> Found {
+        let id = o.found.file.id as Int
+        if id != N_STATUS && id != N_RESOLV { return o.found }
+        let k = self.free_snap()
+        assert(k >= 0, "find_open saw a free snapshot, and nothing has changed since")
+        self.snaps[k].used = true
+        self.snaps[k].node = id
+        self.snaps[k].text = if id == N_STATUS { self.status_text() } else { self.resolv_text() }
+        let n = SNAP_BASE + k
+        found(n, self.snaps[k].text.len as UInt64)
+    }
+
+    func hands_over(&self, file: FileId) -> FileKind? {
+        if (file.id as Int) == N_TCP { return FileKind.Socket }
+        None
+    }
+
+    func admit_handed(&self, file: FileId, client: UInt32) -> Result<Void, NsErr> {
+        if self.socks.sockets_of(client) >= CLIENT_SOCKETS { return NsErr.EMFILE }
+        return
+    }
+
+    func handed(&var self, conn: Int, client: UInt32, flags: UInt32, landed: Bool) {
+        if not landed { return }
+        try self.socks.attach_tcp(conn, client, (flags & O_NONBLOCK) != 0) catch {
+            try! self.stranded.push(conn)
+        }
+    }
+
+    func path_op(&var self, req: &Request, a: &Path, b: &Path) -> Result<Frame, NsErr> {
+        match req.op {
+            case Stat -> {
+                let w = walk(&a)
+                if w.id < 0 { return missing(&w) }
+                return Reply.stat(&stat_of(w.id, 0))
+            },
+            case Access -> {
+                let w = walk(&a)
+                if w.id < 0 { return missing(&w) }
+                let want = req.a as UInt32
+                // Only `tcp` is written; only the root is searched.
+                if (want & ACCESS_W) != 0 && w.id != N_TCP { return NsErr.EACCES }
+                if (want & ACCESS_X) != 0 && w.id != N_ROOT { return NsErr.EACCES }
+                return Reply.status(NsErr.Ok)
+            },
+            case Utimens -> {
+                let w = walk(&a)
+                if w.id < 0 { return missing(&w) }
+                return NsErr.EROFS
+            },
+            case Statfs -> {
+                return Reply.statfs(&NsStatfs(block_size: 4096, blocks: 0, blocks_free: 0,
+                                              files: 4, files_free: 0))
+            },
+            case Mkdir -> {
+                return self.refuse_change(&a, true)
+            },
+            case Link -> {
+                let w = walk(&a)
+                if w.id < 0 { return missing(&w) }
+                return self.refuse_change(&b, true)
+            },
+            case Rename -> {
+                let w = walk(&a)
+                if w.id < 0 { return missing(&w) }
+                let to = walk(&b)
+                if to.id < 0 && not to.placed { return missing(&to) }
+                return NsErr.EROFS
+            },
+            case _ -> {
+                return self.refuse_change(&a, false)
+            },
+        }
+    }
+
+    func size(&self, file: FileId) -> UInt64 { self.size_of(file.id as Int) }
+
+    func read(&self, file: FileId, offset: UInt64, len: Int, into: &var Buf) -> Int {
+        let id = file.id as Int
+        if id < SNAP_BASE || id >= SNAP_BASE + SNAPS { return 0 }
+        let k = id - SNAP_BASE
+        if offset >= (self.snaps[k].text.len as UInt64) { return 0 }
+        let from = offset as Int
+        var n = self.snaps[k].text.len - from
+        if n > len { n = len }
+        var i = 0
+        while i < n {
+            into.bytes[i] = self.snaps[k].text.bytes[from + i]
+            i = i + 1
+        }
+        n
+    }
+
+    func write(&var self, file: FileId, offset: UInt64, len: Int,
+               from: &Buf) -> Result<Int, NsErr> {
+        return NsErr.EBADF
+    }
+
+    func truncate(&var self, file: FileId, len: UInt64) -> Result<Void, NsErr> {
+        return NsErr.EINVAL
+    }
+
+    func fstat(&self, file: FileId) -> Result<NsStat, NsErr> {
+        let id = file.id as Int
+        if id >= SNAP_BASE && id < SNAP_BASE + SNAPS {
+            return stat_of(self.snaps[id - SNAP_BASE].node, self.size_of(id))
+        }
+        stat_of(id, 0)
+    }
+
+    func readdir(&self, file: FileId, cookie: UInt64, len: Int,
+                 into: &var Buf) -> Result<DirChunk, NsErr> {
+        // The core lists the descriptions of directories alone, and the root is
+        // the one directory here.
+        // The entries are at places 0 to 2, and the place after the last is 3.
+        var at = 0
+        var place = cookie
+        while place < 3 {
+            let id = (place as Int) + 1
+            let name = name_of(id)
+            if at + DIRENT_HEAD + name.len() > len {
+                if at == 0 { return NsErr.EINVAL }
+                break
+            }
+            into.put_entry(at, node_kind(id), name.len(), stat_of(id, 0).ino, place + 1)
+            var j = 0
+            while j < name.len() {
+                into.bytes[at + Buf.name_at(0) + j] = name.byte_at(j)
+                j = j + 1
+            }
+            at = at + DIRENT_HEAD + name.len()
+            place = place + 1
+        }
+        return DirChunk(len: at, next: place)
+    }
+
+    func other(&var self, req: &Request, file: FileId,
+               write_running: Bool) -> Result<Frame, NsErr> {
+        match req.op {
+            case Ioctl -> NsErr.ENOTTY,
+            case _ -> NsErr.ENOSYS,
+        }
+    }
+
+    func released(&var self, file: FileId) {
+        let id = file.id as Int
+        if id >= SNAP_BASE && id < SNAP_BASE + SNAPS { self.snaps[id - SNAP_BASE].used = false }
+    }
+}

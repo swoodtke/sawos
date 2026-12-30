@@ -1,0 +1,356 @@
+// What `/net` refuses and how it answers at its edges: the ninth text open at
+// once, a read shorter than the text and the continuation of it, a text that
+// outgrows its buffer and leaves a line out whole, a listing that does not fit,
+// the flags of an open that the socket takes, the set-aside socket that status
+// does not show, the names of every refusal of an open, a name made and an
+// access asked, and a held request that could not be watched.
+
+import netfs.rig.{Rig, check}
+import netfs.{SNAPS}
+import netstack.{Ipv4Addr, SocketAddr}
+import nscore.areas.{Source}
+import nscore.fake.{Lent}
+import nscore.port.{Ob}
+import nsproto
+import nsproto.{NsErr, Request, SockAddr}
+
+static O_WRONLY: UInt32 = 1
+static O_TRUNC: UInt32 = 0x200
+static O_CREAT_EXCL: UInt32 = 0xC0
+static O_NONBLOCK: UInt32 = 0x800
+static W_OK: UInt32 = 2
+static X_OK: UInt32 = 1
+static R_OK: UInt32 = 4
+
+func main() {
+    ninth_open()
+    short_reads()
+    long_status()
+    small_listing()
+    nonblocking_socket()
+    set_aside_hidden()
+    refusals_of_opens()
+    names_and_access()
+    unwatched_held()
+    status_text_whole()
+    status_lines()
+    resolv_each_octet()
+    stranded_socket()
+}
+
+
+/// Both tables empty, and every connection the port made given back.
+func ends_empty(r: &Rig) {
+    check(r.fs.ns.descs.count() == 0, "no description is open")
+    check(r.fs.tree.socks.sockets_open() == 0, "no socket is open")
+    check(r.fs.tree.socks.held_count() == 0, "nothing is held")
+    check(r.fs.tree.snaps_open() == 0, "no snapshot is open")
+    check(r.net.conns_made == r.net.conns_closed, "every connection of the port was given back")
+    check(r.net.violations == 0, "the fake saw no violation")
+}
+
+func open_ok(r: &var Rig, path: String, pid: UInt32, flags: UInt32) -> Int {
+    let e = r.open(path, pid, flags)
+    check(r.says(e, NsErr.Ok), "the open of {path} succeeds")
+    let c = r.net.carried(e)
+    r.net.release(e)
+    c
+}
+
+/// What opening `path` with `flags` answers.
+func open_says(r: &var Rig, path: String, flags: UInt32, status: NsErr, what: String) {
+    let e = r.open(path, 1, flags)
+    check(r.says(e, status), what)
+    r.net.release(e)
+}
+
+/// A read of `len` bytes of the description in `slot` into a buffer of 512,
+/// served: its call.
+func read_len(r: &var Rig, slot: Int, len: UInt32) -> Int {
+    let e = r.net.call(0, Source.Desc(slot), &Request.read(len), 1, Lent.sink(512), Lent.absent())
+    r.serve()
+    check(r.says(e, NsErr.Ok), "the read succeeds")
+    e
+}
+
+func starts(r: &Rig, e: Int, at: Int, text: String) -> Bool {
+    var i = 0
+    while i < text.len() {
+        if r.net.byte(e, 0, at + i) != text.byte_at(i) { return false }
+        i = i + 1
+    }
+    true
+}
+
+func has(r: &Rig, e: Int, text: String) -> Bool {
+    var at = 0
+    while at + text.len() <= 512 {
+        if starts(&r, e, at, text) { return true }
+        at = at + 1
+    }
+    false
+}
+
+/// More texts open at once than there are snapshots: the one past them is
+/// refused, and a place that is given back is taken again.
+func ninth_open() {
+    var r = Rig.up()
+    var open = Vector<Int>()
+    for _i in 0..SNAPS { try! open.push(open_ok(&var r, "/status", 1, 0)) }
+    open_says(&var r, "/status", 0, NsErr.ENFILE, "the open past the snapshots is ENFILE")
+    open_says(&var r, "/resolv.conf", 0, NsErr.ENFILE, "and so is resolv.conf's")
+    r.close(open[0])
+    let again = open_ok(&var r, "/status", 1, 0)
+    r.close(again)
+    var i = 1
+    while i < open.len() {
+        r.close(open[i])
+        i = i + 1
+    }
+    ends_empty(&r)
+}
+
+/// A read shorter than the text gives what it asked for, and the next read
+/// goes on from there.
+func short_reads() {
+    var r = Rig.up()
+    let s = open_ok(&var r, "/status", 1, 0)
+    let first = read_len(&var r, s, 5)
+    check(r.net.reply(first).word(8) == 5 && starts(&r, first, 0, "inter"),
+          "a read of 5 bytes gives 5 bytes of the text")
+    let second = read_len(&var r, s, 5)
+    check(r.net.reply(second).word(8) == 5 && starts(&r, second, 0, "face "),
+          "and the next goes on from them")
+    let past = r.net.call(0, Source.Desc(s), &Request.read_at(16, 100_000), 1, Lent.sink(16), Lent.absent())
+    r.serve()
+    check(r.says(past, NsErr.Ok) && r.net.reply(past).word(8) == 0, "a read past the end gives none")
+    r.close(s)
+    ends_empty(&r)
+}
+
+/// More sockets than the text holds: it ends on a whole line, and its count
+/// still says how many there are.
+func long_status() {
+    var r = Rig.up()
+    var socks = Vector<Int>()
+    var pid: UInt32 = 1
+    while pid <= 3 {
+        for _i in 0..21 { try! socks.push(open_ok(&var r, "/tcp", pid, 0)) }
+        pid = pid + 1
+    }
+    let s = open_ok(&var r, "/status", 9, 0)
+    let st = r.ask(s, &Request.fstat(), 9)
+    let size = (try! nsproto.Reply.stat_of(&r.net.reply(st))).size
+    check(size <= 2048 && size > 2048 - 100, "the text fills its buffer and not more, not {size}")
+    let tail = r.net.call(0, Source.Desc(s), &Request.read_at(64, size - 64), 9, Lent.sink(64), Lent.absent())
+    r.serve()
+    check(r.says(tail, NsErr.Ok) && r.net.byte(tail, 0, 63) == 0x0A, "it ends on a whole line")
+    let head = read_len(&var r, s, 200)
+    check(has(&r, head, "sockets 63\n"), "and the count says every socket")
+    r.net.release(st)
+    r.net.release(tail)
+    r.close(s)
+    for i in 0..socks.len() { r.close(socks[i]) }
+    ends_empty(&r)
+}
+
+/// A listing into a buffer that holds one entry gives that one, and into one
+/// that holds none says so.
+func small_listing() {
+    var r = Rig.up()
+    let d = open_ok(&var r, "/", 1, 0)
+    let none = r.net.call(0, Source.Desc(d), &Request.readdir(0, 10), 1, Lent.sink(10), Lent.absent())
+    r.serve()
+    check(r.says(none, NsErr.EINVAL), "a buffer too small for one entry is EINVAL")
+    let one = r.net.call(0, Source.Desc(d), &Request.readdir(0, 21), 1, Lent.sink(21), Lent.absent())
+    r.serve()
+    check(r.says(one, NsErr.Ok) && r.net.reply(one).word(8) == 21, "one that holds one has it")
+    let next = r.net.call(0, Source.Desc(d), &Request.readdir(1, 24), 1, Lent.sink(24), Lent.absent())
+    r.serve()
+    check(r.says(next, NsErr.Ok) && starts(&r, next, 18, "status"), "and the cookie goes on to the next")
+    r.net.release(none)
+    r.net.release(one)
+    r.net.release(next)
+    r.close(d)
+    ends_empty(&r)
+}
+
+/// An open with `O_NONBLOCK` is a socket that does not wait.
+func nonblocking_socket() {
+    var r = Rig.up()
+    let l = open_ok(&var r, "/tcp", 1, O_NONBLOCK)
+    let b = r.ask(l, &Request.bind(&SockAddr.inet([0, 0, 0, 0], 80)), 1)
+    check(r.says(b, NsErr.Ok), "the bind succeeds")
+    let n = r.ask(l, &Request.listen(1), 1)
+    check(r.says(n, NsErr.Ok), "the listen succeeds")
+    let a = r.ask(l, &Request.accept(), 1)
+    check(r.says(a, NsErr.EAGAIN), "an accept of a non-blocking socket with nothing queued is EAGAIN")
+    r.net.release(b)
+    r.net.release(n)
+    r.net.release(a)
+    r.close(l)
+    ends_empty(&r)
+}
+
+/// A listener has a socket set aside, which is no one's and status does not show.
+func set_aside_hidden() {
+    var r = Rig.up()
+    let l = open_ok(&var r, "/tcp", 1, 0)
+    let b = r.ask(l, &Request.bind(&SockAddr.inet([0, 0, 0, 0], 80)), 1)
+    let n = r.ask(l, &Request.listen(1), 1)
+    check(r.says(b, NsErr.Ok) && r.says(n, NsErr.Ok), "the listener listens")
+    let s = open_ok(&var r, "/status", 1, 0)
+    let e = read_len(&var r, s, 512)
+    check(has(&r, e, "sockets 1\n") && has(&r, e, " listening "), "status shows the listener")
+    check(not has(&r, e, "reserved"), "and not the socket set aside")
+    r.net.release(b)
+    r.net.release(n)
+    r.close(s)
+    r.close(l)
+    ends_empty(&r)
+}
+
+/// Each way an open is refused.
+func refusals_of_opens() {
+    var r = Rig.up()
+    open_says(&var r, "/tcp", O_CREAT_EXCL, NsErr.EEXIST, "an exclusive create of a name that is there is EEXIST")
+    open_says(&var r, "/new", 0x40, NsErr.EROFS, "a create of a new name is EROFS")
+    open_says(&var r, "/", O_WRONLY, NsErr.EISDIR, "the root opened to write is EISDIR")
+    open_says(&var r, "/status", O_WRONLY, NsErr.EACCES, "status opened to write is EACCES")
+    open_says(&var r, "/resolv.conf", O_TRUNC, NsErr.EACCES, "resolv.conf opened to truncate is EACCES")
+    open_says(&var r, "/status", O_TRUNC, NsErr.EACCES, "and so is status")
+    let d = open_ok(&var r, "/status", 1, 0)
+    let l = r.net.call(0, Source.Desc(d), &Request.readdir(0, 64), 1, Lent.sink(64), Lent.absent())
+    r.serve()
+    check(r.says(l, NsErr.ENOTDIR) || r.says(l, NsErr.EBADF) || r.says(l, NsErr.EINVAL),
+          "a listing of a file is refused")
+    r.net.release(l)
+    r.close(d)
+    ends_empty(&r)
+}
+
+/// A path op: what is made is refused by what is there, and an access is held to
+/// the modes of the nodes.
+func names_and_access() {
+    var r = Rig.up()
+    let m = r.net.call(0, Source.Ns, &Request.mkdir(0x1ED), 1, Lent.text("/tcp"), Lent.absent())
+    r.serve()
+    check(r.says(m, NsErr.EEXIST), "a mkdir of a name that is there is EEXIST")
+    let n = r.net.call(0, Source.Ns, &Request.mkdir(0x1ED), 1, Lent.text("/fresh"), Lent.absent())
+    r.serve()
+    check(r.says(n, NsErr.EROFS), "and of one that is not, EROFS")
+    r.net.release(m)
+    r.net.release(n)
+    check(access_says(&var r, "/status", R_OK, NsErr.Ok), "status is readable")
+    check(access_says(&var r, "/status", W_OK, NsErr.EACCES), "status is not writable")
+    check(access_says(&var r, "/status", X_OK, NsErr.EACCES), "status is not executable")
+    check(access_says(&var r, "/resolv.conf", W_OK, NsErr.EACCES), "resolv.conf is not writable")
+    check(access_says(&var r, "/tcp", W_OK, NsErr.Ok), "tcp is writable")
+    check(access_says(&var r, "/tcp", X_OK, NsErr.EACCES), "tcp is not executable")
+    check(access_says(&var r, "/", X_OK, NsErr.Ok), "the root is searched")
+    check(access_says(&var r, "/", W_OK, NsErr.EACCES), "the root is not written")
+    check(access_says(&var r, "/nothing", R_OK, NsErr.ENOENT), "a name that is not there is ENOENT")
+    let u = r.net.call(0, Source.Ns, &Request.utimens(0, 0, 0, 0), 1, Lent.text("/status"), Lent.absent())
+    r.serve()
+    check(r.says(u, NsErr.EROFS), "the times of a node are not set")
+    r.net.release(u)
+    ends_empty(&r)
+}
+
+func access_says(r: &var Rig, path: String, mode: UInt32, status: NsErr) -> Bool {
+    let e = r.net.call(0, Source.Ns, &Request.access(mode), 1, Lent.text(path), Lent.absent())
+    r.serve()
+    let ok = r.says(e, status)
+    r.net.release(e)
+    ok
+}
+
+/// A held request that cannot be watched for its claim is answered `ENOMEM`
+/// and no longer held, whichever table holds it.
+func unwatched_held() {
+    var r = Rig.up()
+    let l = open_ok(&var r, "/tcp", 1, 0)
+    let b = r.ask(l, &Request.bind(&SockAddr.inet([0, 0, 0, 0], 80)), 1)
+    let n = r.ask(l, &Request.listen(1), 1)
+    check(r.says(b, NsErr.Ok) && r.says(n, NsErr.Ok), "the listener listens")
+    let held = r.ask(l, &Request.accept(), 1)
+    check(not r.net.answered(held) && r.fs.is_held(Ob(id: held)), "the accept is held")
+    r.fs.unwatched(&var r.server.value(), &var r.net, r.now, Ob(id: held))
+    check(r.says(held, NsErr.ENOMEM) && not r.fs.is_held(Ob(id: held)), "it is answered ENOMEM and let go")
+    // And one whose claim was dropped is let go.
+    let dropped = r.ask(l, &Request.accept(), 1)
+    check(not r.net.answered(dropped) && r.fs.is_held(Ob(id: dropped)), "a second accept is held")
+    r.fs.abandoned(&var r.server.value(), &var r.net, r.now, Ob(id: dropped))
+    check(not r.fs.is_held(Ob(id: dropped)), "and is let go when its claim is dropped")
+    r.net.release(b)
+    r.net.release(n)
+    r.net.release(held)
+    r.net.release(dropped)
+    r.close(l)
+    ends_empty(&r)
+}
+
+/// The whole of what status says of an interface and no socket.
+func status_text_whole() {
+    var r = Rig.up()
+    let s = open_ok(&var r, "/status", 1, 0)
+    let e = read_len(&var r, s, 512)
+    let want = "interface up\naddress 10.0.2.15\nnetmask 255.255.255.0\ngateway 10.0.2.2\ndns 10.0.2.2\nmac 52:54:00:12:34:56\nmtu 1500\nsockets 0\n"
+    check(r.net.reply(e).word(8) == (want.len() as UInt64) && starts(&r, e, 0, want),
+          "status says the interface and its sockets, a line each")
+    r.close(s)
+    ends_empty(&r)
+}
+
+/// The line of a socket: its client, its state and its two ends.
+func status_lines() {
+    var r = Rig.up()
+    let l = try! r.peer.tcp_listen(9)
+    let fresh = open_ok(&var r, "/tcp", 5, 0)
+    let c = open_ok(&var r, "/tcp", 4, 0)
+    let k = r.ask(c, &Request.connect(&SockAddr.inet([10, 0, 2, 2], 9)), 4)
+    check(r.says(k, NsErr.Ok), "the connect is made")
+    r.net.release(k)
+    let _ = try! r.peer.tcp_accept(l)
+    let s = open_ok(&var r, "/status", 1, 0)
+    let e = read_len(&var r, s, 512)
+    check(has(&r, e, "sockets 2\n"), "status counts the sockets")
+    check(has(&r, e, " pid 5 fresh 0.0.0.0:0 0.0.0.0:0\n"), "a socket made and not used is fresh, with no ends")
+    check(has(&r, e, " pid 4 connected 10.0.2.15:") && has(&r, e, " 10.0.2.2:9\n"),
+          "and a connection names its own end and the peer's")
+    r.close(s)
+    r.close(fresh)
+    r.close(c)
+    ends_empty(&r)
+}
+
+func resolv_says(dns: Ipv4Addr, text: String) {
+    var r = Rig.up_with_dns(dns)
+    let s = open_ok(&var r, "/resolv.conf", 1, 0)
+    let e = read_len(&var r, s, 512)
+    check(r.net.reply(e).word(8) == (text.len() as UInt64) && starts(&r, e, 0, text),
+          "resolv.conf names {text}")
+    r.close(s)
+    ends_empty(&r)
+}
+
+/// A name server whose address has one octet that is not zero is one.
+func resolv_each_octet() {
+    resolv_says(Ipv4Addr(a: 7, b: 0, c: 0, d: 0), "nameserver 7.0.0.0\n")
+    resolv_says(Ipv4Addr(a: 0, b: 7, c: 0, d: 0), "nameserver 0.7.0.0\n")
+    resolv_says(Ipv4Addr(a: 0, b: 0, c: 7, d: 0), "nameserver 0.0.7.0\n")
+    resolv_says(Ipv4Addr(a: 0, b: 0, c: 0, d: 7), "nameserver 0.0.0.7\n")
+    resolv_says(Ipv4Addr(a: 0, b: 0, c: 0, d: 0), "")
+}
+
+/// A connection handed over that no socket can be made of is given back to the
+/// port.
+func stranded_socket() {
+    var r = Rig.few_sockets(1)
+    let a = open_ok(&var r, "/tcp", 1, 0)
+    let e = r.open("/tcp", 1, 0)
+    r.net.release(e)
+    check(r.net.conns_made - r.net.conns_closed == 1, "the connection no socket was made of is given back")
+    r.close(a)
+    ends_empty(&r)
+}

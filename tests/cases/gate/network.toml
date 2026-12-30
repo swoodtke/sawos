@@ -1187,6 +1187,148 @@ riscv32-flat = "net_svc_tcp_flat.toml"
 arm64 = "net_svc_tcp_arm64.toml"
 
 [[case]]
+name = "net_ns_listen"
+# A native client of `/net` on the connection the image binds to `svc-net`,
+# with no `namespaced` in the image: `tcp` opens a socket, one listens on 8080,
+# another connects to the peer's echo port and asks it, in the data, to dial
+# 8080, and the accept brings the peer's connection, which it names. The peer's
+# FIN of the end is answered by the peer's own. The first lines of the client
+# come before or after the interface's own `up` line, since the server serves
+# `/net` before it has an address, so that line is not among those expected.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+net = { script = "svc" }
+expect-out = [
+  "{banner}",
+  { list = "driver_up" },
+  "SOS svcnet: driver attached, mac 52:54:00:12:34:56, mtu 1500",
+  "SOS nsclient: net: tcp opens a socket",
+  "SOS nsclient: net: status is read, before the connect",
+  "SOS nsclient: net: the bind of port 8080 succeeds",
+  "SOS nsclient: net: the listen succeeds",
+  "SOS nsclient: net: another socket opens",
+  "SOS nsclient: net: the connect to the peer's echo port is made",
+  "SOS nsclient: net: status says the interface is up with its address",
+  "SOS nsclient: net: resolv.conf names the name server",
+  "SOS nsclient: net: the request to dial is written",
+  "SOS nsclient: net: the accept is answered",
+  "SOS nsclient: net: it brings a socket",
+  "SOS nsclient: net: from the peer, 10.0.2.2",
+  "SOS nsclient: net: the echo is read back",
+  "SOS nsclient: net: done",
+]
+expect-peer = [
+  "peer: arp announce 10.0.2.15 at 52:54:00:12:34:56",
+  "peer: arp request for 10.0.2.2 from 10.0.2.15 at 52:54:00:12:34:56, answered",
+  "peer: tcp syn from 10.0.2.15:ephemeral to port 7, answered",
+  "peer: tcp established",
+  "peer: tcp 9 bytes, echoed",
+  "peer: tcp dial to 10.0.2.15:8080",
+  "peer: tcp dial established",
+  "peer: tcp dial fin, answered with fin",
+  "peer: tcp fin, answered with fin",
+  "peer: tcp dial closed",
+  "peer: tcp closed",
+  "peer: closed after 11 frames",
+]
+
+[case.image-file]
+riscv32 = "net_ns_listen.toml"
+riscv32-flat = "net_ns_listen_flat.toml"
+arm64 = "net_ns_listen_arm64.toml"
+
+[[case]]
+name = "net_ns_listen_mutant_interface"
+# The interface is not given to the tree, so `status` says it is down and
+# `resolv.conf` is empty for ever: the client, which reads both once the
+# connect has been made, does not find the address.
+like = "net_ns_listen"
+red-by = ["net: status says the interface is up with its address"]
+
+[[case.mutate]]
+package = "drivers/netfs"
+file = "src/fs.saw"
+old = "        self.tree.set_interface(server.if_status())\n"
+new = ""
+
+[[case]]
+name = "net_ns_listen_mutant_ends_with_clients"
+# The process ends once `sockproto`'s connections have, though the namespace
+# has a client: its clients are answered `PeerClosed` in the middle of the
+# scenario.
+like = "net_ns_listen"
+red-by = ["net: tcp opens a socket"]
+
+[[case.mutate]]
+package = "drivers/svc-net"
+file = "src/main.saw"
+old = "        if self.mount_live || self.ns_live || self.fs.open_count() != 0 { return false }\n"
+new = ""
+
+[[case]]
+name = "net_ns_mount"
+# `svc-net` mounted at `/net` of `namespaced`, and a client that reaches it by
+# path: the directory, `status` and `resolv.conf` once the interface is up,
+# and a socket opened at `/net/tcp` that connects to the peer's echo port. The
+# way a program reaches the network.
+arches = ["arm64"]
+net = { script = "svc" }
+expect-out = [
+  "{banner}",
+  { list = "driver_up" },
+  "SOS nsclient: net: /net opens as a directory",
+  "SOS nsclient: net: it lists tcp, status and resolv.conf",
+  "SOS nsclient: net: status says the interface is up with its address",
+  "SOS nsclient: net: resolv.conf names the name server",
+  "SOS nsclient: net: /net/tcp opens a socket",
+  "SOS nsclient: net: the connect to the peer's echo port is made",
+  "SOS nsclient: net: status shows the connected socket",
+  "SOS nsclient: net: the sending side is shut down",
+  "SOS nsclient: net: the peer's end comes as the end of the stream",
+  "SOS nsclient: net: done",
+]
+expect-peer = [
+  "peer: arp announce 10.0.2.15 at 52:54:00:12:34:56",
+  "peer: arp request for 10.0.2.2 from 10.0.2.15 at 52:54:00:12:34:56, answered",
+  "peer: tcp syn from 10.0.2.15:ephemeral to port 7, answered",
+  "peer: tcp established",
+  "peer: tcp fin, answered with fin",
+  "peer: tcp closed",
+  "peer: closed after 6 frames",
+]
+
+[case.image-file]
+arm64 = "net_ns_mount_arm64.toml"
+
+[[case]]
+name = "net_ns_mount_mutant_forwarded_refused"
+# What `namespaced` forwards to the mounted server is refused as it would be
+# on a connection a client was bound to, so the mount serves nothing: the
+# client's first open under `/net` fails.
+like = "net_ns_mount"
+red-by = ["net: /net opens as a directory"]
+
+[[case.mutate]]
+package = "drivers/svc-net"
+file = "src/main.saw"
+old = "        if direct && adm.inc.forwarded {"
+new = "        if adm.inc.forwarded {"
+
+[[case]]
+name = "net_svc_tcp_mutant_stack"
+# `svc-net`'s worker counts the words of its stack that a run touched and ends
+# with a line that says so when they are past a bound of three quarters of it,
+# so that a stack too small is found by a case and not by a fault. With the bound
+# at a quarter, a run over it is red.
+like = "net_svc_tcp"
+red-by = ["SOS svcnet: the stack peaked at"]
+
+[[case.mutate]]
+package = "drivers/svc-net"
+file = "src/main.saw"
+old = "static STACK_LIMIT_WORDS: Int = (WORK_STACK_WORDS / 4) * 3"
+new = "static STACK_LIMIT_WORDS: Int = (WORK_STACK_WORDS / 4) * 1"
+
+[[case]]
 name = "net_svc_client_dies"
 # The application ends holding a TCP connection to the peer's echo.
 # Its end is its connection's peer-closed, which closes every socket

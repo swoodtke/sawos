@@ -95,6 +95,14 @@ import netserve.{Counts, DnsNote, Keys, Link, LinkError, Server, MAX_HELD, SECRE
 import netconfig.{setup}
 import nettiming.{timing}
 import seeddraw.{draw_seeded}
+import nsport
+import nsport.{Own, SosPort}
+import nscore.areas.{Source}
+import nscore.port.{Ob}
+import nscore.share.{Limits}
+import nsproto.{DeviceNumber, NsErr, Reply}
+import netfs.{NetFs}
+import netstack.tcpconn.{CONNECTIONS}
 import sosmain
 
 static_assert(netdevproto.BODY_BYTES == PIPE_BODY_BYTES, "the driver's wire's body is the kernel's")
@@ -105,6 +113,11 @@ static_assert(sockproto.BODY_BYTES == PIPE_BODY_BYTES, "the sockets wire's body 
 // =============================================================================
 
 static TAG_NETDEV: UInt = 2
+
+/// The mount handle, which an image that mounts the server has, and the
+/// connection of the clients an image binds to it directly.
+static TAG_MOUNT: UInt = 5
+static TAG_NS: UInt = 6
 
 /// The connections' server ends, each under its own tag from this one.
 static TAG_SOCKETS: UInt = 3
@@ -119,12 +132,25 @@ static RING_RIGHTS: UInt32 = MemoryRight.Map | MemoryRight.MapWrite
 
 static KEY_EVENT: UInt = 1
 static KEY_TIMER: UInt = 2
+/// The server's own namespace connection, mounted at its host, and the one an
+/// image binds clients to.
+static KEY_MOUNT: UInt = 3
+static KEY_NS: UInt = 4
 /// Connection `c`'s server end is attached under `KEY_OUTLET + c`.
 static KEY_OUTLET: UInt = 16
 /// Each held obligation under a key of its own, from this one, of
 /// `HELD_KEYS` (`netserve.Keys`).
 static KEY_HELD: UInt = 1024
 static HELD_KEYS: UInt = 1 << 20
+/// The port's own keys, the last of the process's: its description
+/// connections', and past them one for each held request it watches.
+static KEY_CONN: UInt = 1 << 22
+
+/// What of its rows the process itself takes, at its most, as `process.toml`
+/// lists it: the connection of its mount, the driver's claim and the Timer, the
+/// applications' outlets and the two of the namespace, and each held
+/// obligation of the applications.
+static OWN: Own = Own(pipes: 1, attachments: 2 + CLIENTS + 2 + HELD_MOST, handles: 30, mounts: 0)
 
 /// The most obligations held at once: `MAX_HELD` for each connection.
 static HELD_MOST: Int = 8
@@ -349,6 +375,17 @@ struct Shell {
     /// The keys obligations are attached under, past any still held.
     keys: Keys,
     next_seq: UInt64,
+    /// The namespace: `/net`'s tables and the kernel's port for them. The port
+    /// holds a sibling of `waiter`.
+    port: SosPort,
+    fs: NetFs,
+    /// The mount handle, kept for as long as the server serves: its host
+    /// learns the server is gone from the handle's far end.
+    mount: PipeInlet?,
+    /// Whether the mounted connection and the directly bound one have a
+    /// client end.
+    mount_live: Bool,
+    ns_live: Bool,
     serving: Bool,
     started: Bool,
     /// A `WaitEvent` is owed: the last was answered and the next not yet
@@ -432,9 +469,11 @@ extension Shell {
     /// Every held call that can be answered, answered; every connection the
     /// server ended, ended; the interface's serving begun once it is up; and
     /// the next `WaitEvent` asked for.
-    func settle(&var self, now: UInt64) -> Result<Void, SosStatus> {
+    func settle(&var self, now: UInt64) -> Result<Bool, SosStatus> {
         var body = SockBody.empty()
+        var answered = false
         while let a = self.server.value().next_answer(now, &var body) {
+            answered = true
             guard let h = self.take_held(a.conn, a.slot) else {
                 panic("svc-net: an answer for connection {} slot {}, which holds nothing", a.conn,
                       a.slot)
@@ -455,13 +494,14 @@ extension Shell {
             report_driver_lost()
         }
         if self.event_owed {
-            try self.server.value().ask_event(now) catch {
+            try self.server.value().ask_event_settled(&var self.fs.tree.socks, &var self.port,
+                                                      now) catch {
                 if error == LinkError.Gone { self.event_owed = false }
-                return
+                return answered
             }
             self.event_owed = false
         }
-        return
+        return answered
     }
 
     /// The server is ready: says the interface is up when it is, and gives
@@ -521,7 +561,10 @@ extension Shell {
             if not self.over[c] { return false }
             c = c + 1
         }
-        self.server.value().idle()
+        // The namespace stands while its host or a client bound to it has an
+        // end, and while a socket is open.
+        if self.mount_live || self.ns_live || self.fs.open_count() != 0 { return false }
+        self.server.value().idle_with(&var self.fs.tree.socks)
     }
 
     /// The driver answered the held `WaitEvent`, or never will.
@@ -531,7 +574,8 @@ extension Shell {
         match what {
             case Reply(outcome) -> {
                 if not outcome.arrived() {
-                    self.server.value().driver_gone(now)
+                    self.server.value().driver_gone_settled(&var self.fs.tree.socks, &var self.port,
+                                                            now)
                     return
                 }
                 var bytes: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
@@ -541,11 +585,13 @@ extension Shell {
                     i = i + 1
                 }
                 let frame = try netdevproto.Frame(len: outcome.len(), body: bytes) catch {
-                    self.server.value().driver_gone(now)
+                    self.server.value().driver_gone_settled(&var self.fs.tree.socks, &var self.port,
+                                                            now)
                     return
                 }
                 let ev = try event_reply(&frame) catch {
-                    self.server.value().driver_gone(now)
+                    self.server.value().driver_gone_settled(&var self.fs.tree.socks, &var self.port,
+                                                            now)
                     return
                 }
                 self.event_owed = true
@@ -559,7 +605,8 @@ extension Shell {
                         }
                     },
                     case LinkDown -> self.server.value().link(false),
-                    case RxReady(_) -> self.server.value().frames(now),
+                    case RxReady(_) -> self.server.value().frames_settled(&var self.fs.tree.socks,
+                                                                          &var self.port, now),
                     case TxDone(_) -> {},
                 }
             },
@@ -652,6 +699,87 @@ extension Shell {
         let _ = answer(move request, &body, n)
     }
 
+    // ------------------------------------------------------------------
+    // `/net`
+    // ------------------------------------------------------------------
+
+    /// A delivery on one of the namespace's keys: the mounted connection's, the
+    /// directly bound one's, a connection of a description or a socket, or a
+    /// held request's watch.
+    func namespace(&var self, key: UInt, wake: WaitResult, now: UInt64) {
+        if key == KEY_MOUNT || key == KEY_NS {
+            let direct = key == KEY_NS
+            if kind_of(&wake) == KIND_GONE {
+                let _ = self.port.waiter.remove(key)
+                if direct { self.ns_live = false } else { self.mount_live = false }
+                return
+            }
+            self.ns_message(move wake, direct, now)
+        } else if self.port.is_watch(key) {
+            let at = self.port.by_key(key)
+            if at < 0 { return }
+            let ob = Ob(id: at)
+            self.port.release(ob)
+            self.fs.abandoned(&var self.server.value(), &var self.port, now, ob)
+        } else {
+            let c = self.port.conn_of(key)
+            if c < 0 { return }
+            if kind_of(&wake) == KIND_GONE {
+                self.fs.closed(&var self.server.value(), &var self.port, now, c)
+                self.fs.give_back(&var self.port)
+                return
+            }
+            let w = move wake
+            let (_, what) = (move w).open()
+            match what {
+                case Message(m, r) -> self.serve_message(Source.Desc(c), move m, move r, false, now),
+                case _ -> {},
+            }
+        }
+    }
+
+    /// A request on the namespace connection `direct` or mounted.
+    func ns_message(&var self, wake: WaitResult, direct: Bool, now: UInt64) {
+        let w = move wake
+        let (_, what) = (move w).open()
+        match what {
+            case Message(m, r) -> self.serve_message(Source.Ns, move m, move r, direct, now),
+            case _ -> {},
+        }
+    }
+
+    /// One request, taken in and served, and watched when a table holds it.
+    /// What reaches the server on a connection a client was bound to cannot be
+    /// a forwarded one: that is its host's alone to send.
+    func serve_message(&var self, source: Source, m: PipeMsg, r: PipeRequest, direct: Bool,
+                       now: UInt64) {
+        guard let adm = self.port.admit(source, move m, move r) else { return }
+        if direct && adm.inc.forwarded {
+            self.port.reply(adm.inc.ob, &Reply.status(NsErr.EINVAL))
+            return
+        }
+        self.fs.request(&var self.server.value(), &var self.port, now, &adm.inc)
+        self.fs.give_back(&var self.port)
+        let ob = adm.inc.ob
+        if self.fs.is_held(ob) {
+            // A held request that cannot be watched for its claim's drop would
+            // stay held after its client is gone.
+            try self.port.watch(ob) catch {
+                self.fs.unwatched(&var self.server.value(), &var self.port, now, ob)
+            }
+        }
+    }
+
+    /// Settles the socket core after a delivery of `sockproto`'s. The events of
+    /// the stack (a frame, a timer, the driver) settle it themselves, between
+    /// the frames of a run and after it (`Server.frames_settled`), and a
+    /// request of `sockproto` or a client's end is none of them: it can take
+    /// or free a place, and abort a connection, that a call the core holds
+    /// waits on, which the next event would find a tick late.
+    func settle_core(&var self, now: UInt64) {
+        self.server.value().settle_sockets(&var self.fs.tree.socks, &var self.port, now)
+    }
+
     /// The claim behind the obligation attached under `key` was dropped.
     func abandoned(&var self, key: UInt, now: UInt64) {
         guard let h = self.take_key(key) else { return }
@@ -692,6 +820,47 @@ func kind_of(r: &WaitResult) -> Int {
 static WORK_STACK_WORDS: Int = 65_536
 unsafe static var WORK_STACK: [UInt; WORK_STACK_WORDS] = [0; WORK_STACK_WORDS]
 
+/// The word the worker's stack is painted with before it runs: what a run
+/// touched is what no longer holds it.
+static STACK_PAINT: UInt = 0xA5A5_A5A5
+
+/// The words below the frame that paints, left as they are.
+static STACK_SPARE_WORDS: Int = 256
+
+/// How many words of the stack a run may touch: three quarters of it. A run that
+/// touches more is over its bound and ends with a line that says so, so that a
+/// stack that is too small is found by a case and not by a fault.
+static STACK_LIMIT_WORDS: Int = (WORK_STACK_WORDS / 4) * 3
+
+func stack_base() unsafe -> UInt {
+    ((&var WORK_STACK) as UnsafePointer<UInt>) as UInt
+}
+
+/// Paints the stack from its end up to the frame this runs in.
+func paint_stack() unsafe {
+    var probe: UInt = 0
+    let here = ((&var probe) as UnsafePointer<UInt>) as UInt
+    let words = ((here - stack_base()) / (sizeof<UInt>() as UInt)) as Int - STACK_SPARE_WORDS
+    var i = 0
+    while i < words {
+        WORK_STACK[i] = STACK_PAINT
+        i = i + 1
+    }
+}
+
+/// How many words from the top of the stack a run touched: the stack less what
+/// still holds the paint, counted from its end.
+func stack_used_words() unsafe -> Int {
+    var i = 0
+    while i < WORK_STACK_WORDS && WORK_STACK[i] == STACK_PAINT { i = i + 1 }
+    WORK_STACK_WORDS - i
+}
+
+func report_stack_over(used: Int) {
+    print("SOS svcnet: the stack peaked at {} words, over its bound of {} of {}", used,
+          STACK_LIMIT_WORDS, WORK_STACK_WORDS)
+}
+
 func work_stack_top() unsafe -> UInt {
     let base = ((&var WORK_STACK) as UnsafePointer<UInt>) as UInt
     base + (WORK_STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
@@ -711,7 +880,13 @@ func main() -> Int {
 /// driver hears of its end at the teardown, after the kernel's line for the
 /// exit.
 func work(_arg: UInt) sync -> UInt {
-    let code = run()
+    paint_stack()
+    var code = run()
+    let used = stack_used_words()
+    if used > STACK_LIMIT_WORDS {
+        report_stack_over(used)
+        code = EXIT_FAILED
+    }
     try sosmain.context().process().exit(code) catch { return failed("exit", &error) }
     code
 }
@@ -729,7 +904,14 @@ func run() -> UInt {
         try! outlets.push(move outlet)
         c = c + 1
     }
-    var shell = try start(move inlet, move outlets) catch { return error }
+    // The namespace's two connections are the image's to give: a server it
+    // does not mount and to which it binds no client has none, and serves
+    // sockproto alone.
+    var mount: PipeInlet? = None
+    if var record = set.take(TAG_MOUNT) { mount = record.take_inlet() }
+    var direct: PipeOutlet? = None
+    if var record = set.take(TAG_NS) { direct = record.take_outlet() }
+    var shell = try start(move inlet, move outlets, move mount, move direct) catch { return error }
     serve(&var shell)
 }
 
@@ -796,8 +978,20 @@ func attach_driver(inlet: &PipeInlet) -> Result<DevRing, UInt> {
 }
 
 /// The server, on the heap: it holds the stack.
-func boxed(server: Server<SharedWindow, PipeLink>) -> Result<Box<Server<SharedWindow, PipeLink>>, AllocError> {
-    Box<Server<SharedWindow, PipeLink>>.make(move server)
+/// The server, built and boxed in a frame of its own: what it is made of is
+/// held there once more than once, and the frame is gone before anything else
+/// is made on the worker's stack.
+@inline(never)
+func make_server(mac: MacAddr, mtu: UInt16, end: Endpoint<SharedWindow>, link: PipeLink,
+                 secret: &[UInt8; SECRET_BYTES]) -> Result<Box<Server<SharedWindow, PipeLink>>, AllocError> {
+    Box<Server<SharedWindow, PipeLink>>.make(Server(mac, mtu, move end, move link, setup(),
+                                                    &secret, CLIENTS))
+}
+
+/// The namespace's tables, made in a frame of their own as the server is.
+@inline(never)
+func make_fs(mounted: Bool, dev: DeviceNumber, limits: &Limits) -> Result<NetFs, AllocError> {
+    NetFs.new(mounted, dev, &limits, CONNECTIONS)
 }
 
 /// The server's secret, drawn from the kernel's generator. While it has no
@@ -815,7 +1009,8 @@ func draw_secret(waiter: &Waiter, timer: &Timer) -> Result<[UInt8; SECRET_BYTES]
 
 /// Makes the Waiter and the Timer, draws the secret, attaches to the driver,
 /// makes the server, and asks the driver for its first event.
-func start(inlet: PipeInlet, outlets: Vector<PipeOutlet?>) -> Result<Shell, UInt> {
+func start(inlet: PipeInlet, outlets: Vector<PipeOutlet?>, mount: PipeInlet?,
+           direct: PipeOutlet?) -> Result<Shell, UInt> {
     let waiter = try sosmain.context().process().waiter_create() catch {
         return failed("the Waiter", &error)
     }
@@ -829,8 +1024,8 @@ func start(inlet: PipeInlet, outlets: Vector<PipeOutlet?>) -> Result<Shell, UInt
     let (info, dev_view, end) = (move dev).open()
     let link_waiter = try waiter.mint() catch { return failed("the Waiter's sibling", &error) }
     let link = PipeLink(inlet: move inlet, waiter: move link_waiter)
-    var server = try boxed(Server(MacAddr(octets: info.mac), info.mtu, end,
-                                  move link, setup(), &secret, CLIENTS)) catch {
+    var server = try make_server(MacAddr(octets: info.mac), info.mtu, move end, move link,
+                                 &secret) catch {
         return failed_plainly("no room for the server")
     }
     server.value().set_timing(timing())
@@ -845,13 +1040,48 @@ func start(inlet: PipeInlet, outlets: Vector<PipeOutlet?>) -> Result<Shell, UInt
         try! over.push(false)
         c = c + 1
     }
+    let limits = try nsport.limits(&OWN) catch { return failed("its rows", &error) }
+    let port_waiter = try waiter.mint() catch { return failed("the Waiter's sibling", &error) }
+    let port = try SosPort.new(move port_waiter, KEY_CONN, &limits) catch {
+        return failed_plainly("no room for the port's tables")
+    }
+    let dev_number = try nsport.own_device() catch { return failed("its device number", &error) }
+    let fs = try make_fs(mount.is_some(), dev_number, &limits) catch {
+        return failed_plainly("no room for the namespace's tables")
+    }
     var shell = Shell(server: move server, waiter: move waiter, clock: move clock,
                       timer: move timer, dev_view: move dev_view, outlets: move outlets,
                       views: move views, over: move over, held: Vector<Held>(),
-                      keys: Keys(KEY_HELD, HELD_KEYS), next_seq: 0,
+                      keys: Keys(KEY_HELD, HELD_KEYS), next_seq: 0, port: move port, fs: move fs,
+                      mount: None, mount_live: false, ns_live: false,
                       serving: false, started: false, event_owed: true, driver_reported: false)
-    let now = try shell.now() catch { return failed("the clock", &error) }
-    try shell.settle(now) catch { return failed("the start", &error) }
+    // The namespace is served from here on, address or not.
+    var given = move direct
+    if let outlet = given.take() {
+        try shell.port.waiter.give(outlet: move outlet, key: KEY_NS,
+                                   mode: AttachMode.Persistent) catch {
+            let (why, back) = move error
+            let _ = move back
+            return failed("the namespace's attach", &why)
+        }
+        shell.ns_live = true
+    }
+    var handle = move mount
+    if let h = handle.take() {
+        let (ns_inlet, ns_outlet) = try sosmain.context().process().pipe_create() catch {
+            return failed("the namespace connection", &error)
+        }
+        try shell.port.waiter.give(outlet: move ns_outlet, key: KEY_MOUNT,
+                                   mode: AttachMode.Persistent) catch {
+            let (why, back) = move error
+            let _ = move back
+            return failed("the namespace connection's attach", &why)
+        }
+        let mounted = nsport.mount(&h, move ns_inlet)
+        if mounted != NsErr.Ok { return failed("Mount", &(mounted as UInt8)) }
+        shell.mount = move h
+        shell.mount_live = true
+    }
     return move shell
 }
 
@@ -864,22 +1094,39 @@ func poll_dns(s: &var Shell) {
 
 /// Every delivery, until every connection has ended and the server is idle.
 func serve(s: &var Shell) -> UInt {
+    // The first settle is made here and not in `start`, whose frame holds what
+    // the server and the namespace were made of.
+    let first = try s.now() catch { return failed("the clock", &error) }
+    let _ = try s.settle(first) catch { return failed("the start", &error) }
     while {
         let wake = try s.waiter.wait() catch { return failed("wait", &error) }
         let now = try s.now() catch { return failed("the clock", &error) }
         let key = wake.key
         if key == KEY_TIMER {
-            s.server.value().tick(now)
+            s.server.value().tick_settled(&var s.fs.tree.socks, &var s.port, now)
         } else if key == KEY_EVENT {
             s.event(move wake, now)
         } else if key >= KEY_OUTLET && key < KEY_OUTLET + (CLIENTS as UInt) {
             try s.outlet((key - KEY_OUTLET) as Int, move wake, now) catch {
                 return failed("a connection", &error)
             }
+        } else if key == KEY_MOUNT || key >= KEY_CONN || key == KEY_NS {
+            s.namespace(key, move wake, now)
         } else if key >= KEY_HELD {
             s.abandoned(key, now)
         }
-        try s.settle(now) catch { return failed("serving", &error) }
+        // The socket core and `sockproto`'s held calls are settled in turn
+        // until neither moves: a held call answered takes bytes out of a buffer
+        // of the stack, which can open the window of a socket of `/net` that is
+        // blocked in a write to it (loopback), and what the core then sends can
+        // answer a held call in its turn. The stack's own events settle the
+        // core themselves, between the frames of a run; this is for a request
+        // of `sockproto` or a client's end, and for the answers that follow.
+        var moved = true
+        while moved {
+            s.settle_core(now)
+            moved = try s.settle(now) catch { return failed("serving", &error) }
+        }
         poll_dns(&var s)
         if s.done() { break }
     }

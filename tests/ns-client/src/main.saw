@@ -18,6 +18,16 @@
 //!   - `devfs`: devfs mounted at `/dev`, with a server of the test's mounted on
 //!     it at `/term`: its devices, the aliases that forward to the server at
 //!     `/term`, and what a path through a device answers;
+//!   - `net_listen`: `svc-net`'s `/net` on this connection, directly or through
+//!     a mount: `tcp` opens a socket, one that listens on 8080, another that
+//!     connects to the peer's echo port and asks it, in the data, to dial
+//!     8080; the accept brings the peer's connection, whose address it names;
+//!     every socket closed at the end. It takes no other connection;
+//!   - `net_mount`: `svc-net` mounted at `/net` of `namespaced`: the directory
+//!     lists `tcp`, `status` and `resolv.conf`, `status` says when the
+//!     interface is up and `resolv.conf` names its name server, and `/net/tcp`
+//!     opens a socket that connects to the peer's echo port and shows in
+//!     `status`;
 //!   - `launch`: the terminal opened and read while `procd`'s launch of its
 //!     first program waits, which this program then lets go on.
 //!
@@ -28,7 +38,7 @@
 import sos.{AttachMode, PipeAreas, PipeHandles, PipeInlet, PipeMsg, PipeReply, SosStatus,
             PIPE_BODY_BYTES}
 import nsproto
-import nsproto.{FileKind, Frame, Request}
+import nsproto.{FileKind, Frame, Request, SockAddr}
 import sosmain
 import nscase.{name}
 
@@ -520,6 +530,7 @@ func dead(ns: &PipeInlet) {
 static CHAR_DEVICE: Int = 3
 static DIRECTORY: Int = 2
 static TERMINAL: Int = 5
+static SOCKET: Int = 6
 
 /// A `Write` of `n` bytes of `OUT` on `conn`: the count, or -1.
 func write(conn: &PipeInlet, n: Int) unsafe -> Int {
@@ -695,6 +706,166 @@ func launch(ns: &PipeInlet, go: &PipeInlet) unsafe {
 // start
 // =============================================================================
 
+
+// =============================================================================
+// net_listen
+// =============================================================================
+
+static SOCKET_KIND: Int = 6
+static LISTEN_PORT: UInt16 = 8080
+static ECHO_PORT: UInt16 = 7
+
+/// The status of a call with no area on `conn`, or `NO_ANSWER`.
+func plain(conn: &PipeInlet, req: &Request) -> Int {
+    let f = req.encode()
+    let r = conn.send(&f.bytes, f.len)
+    status_of(&r)
+}
+
+/// A socket opened at `/tcp`, or none, said.
+func tcp_socket(ns: &PipeInlet, what: String) unsafe -> PipeInlet? {
+    var o = open_flags(&ns, "/tcp", 0)
+    say(o.status == OK && o.kind == SOCKET_KIND, what)
+    o.conn.take()
+}
+
+/// The first bytes of the file at `path`, read into `IN`: how many, or -1.
+func head_of(ns: &PipeInlet, path: String) unsafe -> Int {
+    var o = open(&ns, path)
+    guard let conn = o.conn.take() else { return -1 }
+    let f = Request.read(190).encode()
+    let msg = try conn.send_writing(&f.bytes, f.len, &var IN[0..190]) catch { return -1 }
+    if msg.bytes[0] != 0 { return -1 }
+    Frame(len: msg.len, bytes: msg.bytes).word(8) as Int
+}
+
+/// Whether `IN` starts with `text`.
+func in_starts(text: String) unsafe -> Bool {
+    var i = 0
+    while i < text.len() {
+        if IN[i] != text.byte_at(i) { return false }
+        i = i + 1
+    }
+    true
+}
+
+/// `status` is one of its two texts as the interface stands: down with no
+/// address, or up with the one the image gives, the same on both lines.
+func status_is_whole(ns: &PipeInlet) unsafe -> Bool {
+    let n = head_of(&ns, "/status")
+    if n < 30 { return false }
+    in_starts("interface down\naddress 0.0.0.0\n") || in_starts("interface up\naddress 10.0.2.15\n")
+}
+
+/// Whether `IN`'s first `n` bytes hold `text` somewhere.
+func in_has(n: Int, text: String) unsafe -> Bool {
+    var at = 0
+    while at + text.len() <= n {
+        var k = 0
+        while k < text.len() && IN[at + k] == text.byte_at(k) { k = k + 1 }
+        if k == text.len() { return true }
+        at = at + 1
+    }
+    false
+}
+
+func net_mount(ns: &PipeInlet) unsafe {
+    var d = open(&ns, "/net")
+    say(d.status == OK && d.kind == DIRECTORY, "net: /net opens as a directory")
+    if let c = d.conn.take() {
+        let n = readdir(&c)
+        say(n == 74 && entry_is(0, CHAR_DEVICE, "tcp") && entry_is(21, 1, "status") &&
+            entry_is(45, 1, "resolv.conf"), "net: it lists tcp, status and resolv.conf")
+    } else {
+        say(false, "net: /net lists")
+    }
+    // The server serves before it has an address: wait, by what it says, for
+    // it to come. How many turns that takes is the host's, so none is counted;
+    // a file that cannot be read ends the wait.
+    var up = false
+    while not up {
+        let n = head_of(&ns, "/net/status")
+        if n < 0 { break }
+        up = n >= 30 && in_starts("interface up\naddress 10.0.2.15\n")
+        if not up { yield_now() }
+    }
+    say(up, "net: status says the interface is up with its address")
+    say(in_is(head_of(&ns, "/net/resolv.conf"), "nameserver 10.0.2.2\n"),
+        "net: resolv.conf names the name server")
+    var o = open_flags(&ns, "/net/tcp", 0)
+    say(o.status == OK && o.kind == SOCKET_KIND, "net: /net/tcp opens a socket")
+    guard let sock = o.conn.take() else { return }
+    say(plain(&sock, &Request.connect(&SockAddr.inet([10, 0, 2, 2], ECHO_PORT))) == OK,
+        "net: the connect to the peer's echo port is made")
+    let n = head_of(&ns, "/net/status")
+    say(in_has(n, "sockets 1\n") && in_has(n, " connected "), "net: status shows the connected socket")
+    // The sending side is shut down, and the peer answers with its own end,
+    // which reads as the end of the stream: the peer has seen it all when the
+    // program ends.
+    say(plain(&sock, &Request.shutdown(1)) == OK, "net: the sending side is shut down")
+    say(read(&sock) == 0, "net: the peer's end comes as the end of the stream")
+    print("SOS nsclient: net: done")
+}
+
+@inline(never)
+func net_mount_exit(ns: &PipeInlet) unsafe -> Int {
+    net_mount(&ns)
+    if FAILS == 0 { EXIT_OK } else { EXIT_FAILED }
+}
+
+@inline(never)
+func net_listen_exit(ns: &PipeInlet) unsafe -> Int {
+    net_listen(&ns)
+    if FAILS == 0 { EXIT_OK } else { EXIT_FAILED }
+}
+
+func net_listen(ns: &PipeInlet) unsafe {
+    guard let listener = tcp_socket(&ns, "net: tcp opens a socket") else { return }
+    // The texts are served with or without an address, and are whole.
+    say(status_is_whole(&ns), "net: status is read, before the connect")
+    say(plain(&listener, &Request.bind(&SockAddr.inet([0, 0, 0, 0], LISTEN_PORT))) == OK,
+        "net: the bind of port 8080 succeeds")
+    say(plain(&listener, &Request.listen(2)) == OK, "net: the listen succeeds")
+    guard let dialer = tcp_socket(&ns, "net: another socket opens") else { return }
+    say(plain(&dialer, &Request.connect(&SockAddr.inet([10, 0, 2, 2], ECHO_PORT))) == OK,
+        "net: the connect to the peer's echo port is made")
+    // The connect was made, so the interface has its address: status and
+    // resolv.conf say so.
+    say(head_of(&ns, "/status") >= 30 && in_starts("interface up\naddress 10.0.2.15\n"),
+        "net: status says the interface is up with its address")
+    say(in_is(head_of(&ns, "/resolv.conf"), "nameserver 10.0.2.2\n"),
+        "net: resolv.conf names the name server")
+    // The peer is asked, in the data, to connect to the listener.
+    let ask = "dial 8080"
+    var i = 0
+    while i < ask.len() {
+        OUT[i] = ask.byte_at(i)
+        i = i + 1
+    }
+    say(write(&dialer, ask.len()) == ask.len(), "net: the request to dial is written")
+    // The accept waits until the peer's connection is made.
+    let f = Request.accept().encode()
+    var msg = try listener.send(&f.bytes, f.len) catch {
+        say(false, "net: the accept is answered")
+        return
+    }
+    say(msg.bytes[0] == 0, "net: the accept is answered")
+    var accepted: PipeInlet? = None
+    if let h = msg.handles[0].take() {
+        match h {
+            case Inlet(c) -> { accepted = move c },
+            case _ -> {},
+        }
+    }
+    say(accepted.is_some(), "net: it brings a socket")
+    let peer = Frame(len: msg.len, bytes: msg.bytes)
+    say(peer.bytes[8 + 8] == 10 && peer.bytes[8 + 11] == 2, "net: from the peer, 10.0.2.2")
+    // What the peer echoed waits at the dialing socket.
+    let n = read_fresh(&dialer)
+    say(n == ask.len(), "net: the echo is read back")
+    print("SOS nsclient: net: done")
+}
+
 func main() -> Int {
     var set = sosmain.take_boot_set()
     guard var ns_rec = set.take(TAG_NS) else {
@@ -704,6 +875,14 @@ func main() -> Int {
     guard let ns = ns_rec.take_inlet() else {
         print("SOS nsclient: no PipeInlet under tag {}", TAG_NS)
         return EXIT_FAILED
+    }
+    // Each of the scenarios is a call of its own (`@inline(never)`), so that the
+    // stack holds the one that runs and not the frames of all.
+    if name().equals("net_mount") {
+        return net_mount_exit(&ns)
+    }
+    if name().equals("net_listen") {
+        return net_listen_exit(&ns)
     }
     guard var go_rec = set.take(TAG_GO) else {
         print("SOS nsclient: no PipeInlet under tag {}", TAG_GO)
@@ -724,6 +903,7 @@ func main() -> Int {
     return run(&ns, &go, &go2)
 }
 
+@inline(never)
 func run(ns: &PipeInlet, go: &PipeInlet, go2: &PipeInlet) unsafe -> Int {
     let which = name()
     if which.equals("mounts") {

@@ -1,0 +1,207 @@
+//! What the hosted tests share: a server on a fake driver ring with a peer's
+//! stack on the other side, a `NetFs` and the fake transport it answers
+//! through.
+
+import netfs.fs.{NetFs}
+import netserve.fake.{FakeLink, FakeMemory}
+import netserve.link.{Setup}
+import netserve.server.{Server, SECRET_BYTES, SLOT}
+import netstack.bytes.{put_bytes}
+import netstack.{Config, Delivery, Ipv4Addr, MacAddr, Sink, SinkError, Stack}
+import nscore.areas.{Source}
+import nscore.fake.{Lent, Net}
+import nscore.share.{Limits}
+import nsproto.{DeviceNumber, NsErr, Request}
+import pktring.{Endpoint, Layout, SlotRange}
+
+static FRAME_BYTES: Int = 1514
+
+/// Holds `ok`, naming what failed when it does not.
+public func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+public struct Packet {
+    len: Int,
+    bytes: [UInt8; FRAME_BYTES],
+}
+
+/// The frames the peer's stack sent and the ring has not been given.
+public struct Line {
+    frames: Vector<Packet>,
+}
+
+extension Line: NoCopy {}
+
+extension Line: Sink {
+    func transmit(&var self, frame: &[UInt8]) -> Result<Void, SinkError> {
+        var p = Packet(len: frame.len(), bytes: [0; FRAME_BYTES])
+        put_bytes(&var p.bytes, 0, &frame)
+        try! self.frames.push(p)
+        return
+    }
+
+    func deliver(&var self, delivery: Delivery, data: &[UInt8]) -> Result<Void, SinkError> {
+        return
+    }
+}
+
+public func guest_mac() -> MacAddr { MacAddr(octets: [0x52, 0x54, 0, 0x12, 0x34, 0x56]) }
+public func peer_mac() -> MacAddr { MacAddr(octets: [0x52, 0x55, 0x0A, 0, 2, 2]) }
+public func guest_ip() -> Ipv4Addr { Ipv4Addr(a: 10, b: 0, c: 2, d: 15) }
+public func peer_ip() -> Ipv4Addr { Ipv4Addr(a: 10, b: 0, c: 2, d: 2) }
+public func netmask() -> Ipv4Addr { Ipv4Addr(a: 255, b: 255, c: 255, d: 0) }
+
+public struct Rig {
+    server: Box<Server<FakeMemory, FakeLink>>,
+    driver: Endpoint<FakeMemory>,
+    peer: Stack,
+    line: Line,
+    fs: NetFs,
+    net: Net,
+    now: UInt64,
+}
+
+extension Rig: NoCopy {}
+
+func boxed(server: Server<FakeMemory, FakeLink>) -> Box<Server<FakeMemory, FakeLink>> {
+    try! Box<Server<FakeMemory, FakeLink>>.make(move server)
+}
+
+extension Rig {
+    /// A rig whose server's interface is `setup`'s; `started` says the link
+    /// has come up.
+    public static func with(setup: Setup, started: Bool) -> Rig {
+        let dev_mem = FakeMemory.fresh()
+        let dev_store = dev_mem.store()
+        let shape = try! Layout(slot_bytes: 2048, to_server: 8, to_client: 8)
+        let driver = Endpoint.server_laid_out(FakeMemory.at(dev_store), shape)
+        let secret: [UInt8; SECRET_BYTES] = [0x5A; SECRET_BYTES]
+        let server = boxed(Server(guest_mac(), 1500, Endpoint.client_given(dev_mem, shape),
+                                  FakeLink.fresh(), setup, &secret, 0))
+        var peer = Stack(mac: peer_mac())
+        let key: [UInt8; 16] = [0xA5; 16]
+        peer.tcp_secret(&key)
+        let ports: [UInt8; 32] = [0xC3; 32]
+        peer.port_secret(&ports)
+        var line = Line(frames: Vector<Packet>())
+        peer.configure(try! Config(addr: peer_ip(), netmask: netmask(), gateway: guest_ip()),
+                       &var line)
+        line.frames.clear()
+        let fs = try! NetFs.new(true, try! DeviceNumber(0x50C7),
+                                &Limits(descs: 64, held: 32, mounts: 0), 8)
+        var r = Rig(server: move server, driver: driver, peer: move peer, line: move line,
+                    fs: move fs, net: Net.new(), now: 0)
+        if started {
+            r.server.value().start(0)
+            r.settle_wire()
+        }
+        move r
+    }
+
+    /// A rig with a static address, started.
+    public static func up() -> Rig {
+        Rig.up_with_dns(peer_ip())
+    }
+
+    /// The same whose name server is `dns`.
+    public static func up_with_dns(dns: Ipv4Addr) -> Rig {
+        let cfg = try! Config(addr: guest_ip(), netmask: netmask(), gateway: peer_ip())
+        Rig.with(Setup.Static(cfg, dns), true)
+    }
+
+    /// The same whose core of sockets has `slots` connections where the port has
+    /// more: a socket past them cannot be taken over.
+    public static func few_sockets(slots: Int) -> Rig {
+        var r = Rig.up()
+        let fs = try! NetFs.sized(true, try! DeviceNumber(0x50C7),
+                                  &Limits(descs: 64, held: 32, mounts: 0), 8, slots)
+        r.fs = move fs
+        move r
+    }
+
+    /// What the server sent goes to the peer.
+    public func to_peer(&var self) -> Bool {
+        var moved = false
+        var slot: [UInt8; SLOT] = [0; SLOT]
+        let _ = try self.driver.poll() catch { SlotRange(first: 0, count: 0) }
+        while {
+            let n = try self.driver.receive(&var slot) catch { break }
+            self.peer.receive(&slot[..(n as Int)], self.now, &var self.line)
+            moved = true
+        }
+        if moved { let _ = try self.driver.release() catch { SlotRange(first: 0, count: 0) } }
+        moved
+    }
+
+    /// Puts what the peer sent in the driver's ring, without telling the
+    /// server: how many frames.
+    public func queue(&var self) -> Int {
+        var slot: [UInt8; SLOT] = [0; SLOT]
+        var put = 0
+        var i = 0
+        while i < self.line.frames.len() {
+            let f = self.line.frames[i]
+            put_bytes(&var slot, 0, &f.bytes[..f.len])
+            let _ = try self.driver.send(&slot, f.len as UInt) catch { break }
+            put = put + 1
+            i = i + 1
+        }
+        self.line.frames.clear()
+        if put > 0 { let _ = try self.driver.publish() catch { SlotRange(first: 0, count: 0) } }
+        put
+    }
+
+    /// Carries frames both ways until nothing moves.
+    public func settle_wire(&var self) {
+        var turns = 0
+        while {
+            let a = self.to_peer()
+            let n = self.queue()
+            if n > 0 {
+                self.server.value().frames_settled(&var self.fs.tree.socks, &var self.net, self.now)
+            }
+            if not a && n == 0 { break }
+            turns = turns + 1
+            check(turns < 64, "the wire settles")
+        }
+    }
+
+    /// Serves every request of the fake's inbox.
+    public func serve(&var self) {
+        while let inc = self.net.take(0) {
+            self.fs.request(&var self.server.value(), &var self.net, self.now, &inc)
+            self.fs.give_back(&var self.net)
+        }
+        self.settle_wire()
+    }
+
+    /// An open of `path` by `pid`, served: its call.
+    public func open(&var self, path: String, pid: UInt32, flags: UInt32) -> Int {
+        let e = self.net.call(0, Source.Ns, &Request.open(flags, 0x1A4), pid, Lent.text(path),
+                              Lent.absent())
+        self.serve()
+        e
+    }
+
+    /// A call that lends nothing, on connection `slot`, served.
+    public func ask(&var self, slot: Int, req: &Request, pid: UInt32) -> Int {
+        let e = self.net.call(0, Source.Desc(slot), &req, pid, Lent.absent(), Lent.absent())
+        self.serve()
+        e
+    }
+
+    /// Whether call `e` was answered with `status`.
+    public func says(&self, e: Int, status: NsErr) -> Bool {
+        self.net.answered(e) && self.net.status(e) == status
+    }
+
+    /// The end of connection `slot`'s last client.
+    public func close(&var self, slot: Int) {
+        self.fs.closed(&var self.server.value(), &var self.net, self.now, slot)
+        self.settle_wire()
+    }
+}

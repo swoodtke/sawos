@@ -1,0 +1,297 @@
+// `/net` as a client sees it: the names, `tcp` that opens a socket, a listener
+// that accepts a peer's connection, the texts of `status` and `resolv.conf`, a
+// client that owns its limit of sockets, an open whose answer does not land,
+// and a server that has no address yet. Every test ends with both tables
+// counted: no description, no socket, nothing held, every connection of the
+// port given back.
+
+import netfs.rig.{Rig, check, guest_ip, peer_ip}
+import netserve.link.{Setup}
+import netstack.{SocketAddr}
+import nscore.areas.{Source}
+import nscore.fake.{Lent}
+import nscore.port.{Ob}
+import nsproto
+import nsproto.{FileKind, NsErr, Request, SockAddr}
+import sockserve.{CLIENT_SOCKETS, Phase}
+
+static OURS: UInt16 = 80
+static PEER: UInt16 = 9
+
+func main() {
+    names()
+    listens_and_accepts()
+    texts()
+    limit_and_unlanded()
+    no_address_yet()
+    many_closes()
+}
+
+/// Both tables empty, and every connection the port made given back.
+func ends_empty(r: &Rig) {
+    check(r.fs.ns.descs.count() == 0, "no description is open")
+    check(r.fs.tree.socks.sockets_open() == 0, "no socket is open")
+    check(r.fs.tree.socks.held_count() == 0 && not r.fs.ns.is_held(Ob(id: 0)), "nothing is held")
+    check(r.fs.tree.snaps_open() == 0, "no snapshot is open")
+    check(r.net.conns_made == r.net.conns_closed, "every connection of the port was given back")
+    check(r.net.violations == 0, "the fake saw no violation")
+}
+
+func open_ok(r: &var Rig, path: String, pid: UInt32, flags: UInt32) -> Int {
+    let e = r.open(path, pid, flags)
+    check(r.says(e, NsErr.Ok), "the open of {path} succeeds")
+    let c = r.net.carried(e)
+    r.net.release(e)
+    c
+}
+
+/// Whether the first area of call `e` holds `text` somewhere.
+func area_has(r: &Rig, e: Int, text: String) -> Bool {
+    var at = 0
+    while at + text.len() <= 512 {
+        var k = 0
+        while k < text.len() && r.net.byte(e, 0, at + k) == text.byte_at(k) { k = k + 1 }
+        if k == text.len() { return true }
+        at = at + 1
+    }
+    false
+}
+
+/// The root lists the three names.
+func names() {
+    var r = Rig.up()
+    let d = open_ok(&var r, "/", 1, 0)
+    let e = r.net.call(0, Source.Desc(d), &Request.readdir(0, 512), 1, Lent.sink(512), Lent.absent())
+    r.serve()
+    check(r.says(e, NsErr.Ok), "the root can be listed")
+    check(area_has(&r, e, "tcp") && area_has(&r, e, "status") && area_has(&r, e, "resolv.conf"),
+          "and shows the three names")
+    r.net.release(e)
+    let a = r.open("/nothing", 1, 0)
+    check(r.says(a, NsErr.ENOENT), "another name is not there")
+    r.net.release(a)
+    let w = r.open("/status", 1, 1)
+    check(r.says(w, NsErr.EACCES), "status is not opened for writing")
+    r.net.release(w)
+    let t = r.open("/tcp/x", 1, 0)
+    check(r.says(t, NsErr.ENOTDIR), "a path through a file is not a directory")
+    r.net.release(t)
+    r.close(d)
+    ends_empty(&r)
+}
+
+/// A listener on `OURS`, a peer that connects, an accept that brings a
+/// socket of the core's and not a description.
+func listens_and_accepts() {
+    var r = Rig.up()
+    let s = open_ok(&var r, "/tcp", 7, 0)
+    check(r.fs.is_socket(s), "an open of tcp is a socket of the core")
+    check(r.fs.ns.descs.count() == 0, "and no description holds it")
+    check(r.fs.tree.socks.sockets_of(7) == 1, "it is its client's")
+    let b = r.ask(s, &Request.bind(&SockAddr.inet([0, 0, 0, 0], OURS)), 7)
+    check(r.says(b, NsErr.Ok), "the bind succeeds")
+    r.net.release(b)
+    let l = r.ask(s, &Request.listen(2), 7)
+    check(r.says(l, NsErr.Ok), "the listen succeeds")
+    r.net.release(l)
+    // The accept waits for a client.
+    let held = r.ask(s, &Request.accept(), 7)
+    check(not r.net.answered(held) && r.fs.is_held(Ob(id: held)), "the accept is held")
+    let from = try! r.peer.tcp_connect(SocketAddr(addr: guest_ip(), port: OURS), r.now, &var r.line)
+    r.settle_wire()
+    check(r.says(held, NsErr.Ok), "the peer's connection answers it")
+    let c = r.net.carried(held)
+    check(c >= 0 && r.fs.is_socket(c) && r.fs.ns.descs.count() == 0,
+          "with a socket of the core's, in no description's slot")
+    check(r.fs.tree.socks.phase_of(c) == Phase.Connected, "a connection")
+    check(r.fs.tree.socks.sockets_of(7) == 2, "the client has the listener and it")
+    r.net.release(held)
+    let _ = from
+    r.close(c)
+    r.close(s)
+    check(not r.server.value().idle_with(&var r.fs.tree.socks),
+          "a closed socket's connection, not yet over, is waited for")
+    // Time runs on for the peer's connection and ours to end.
+    var t = 0
+    while t < 130 {
+        r.now = r.now + 1000
+        r.peer.poll(r.now, &var r.line)
+        r.server.value().tick_settled(&var r.fs.tree.socks, &var r.net, r.now)
+        r.settle_wire()
+        t = t + 1
+    }
+    check(r.server.value().idle_with(&var r.fs.tree.socks), "and nothing is waited for once they are")
+    ends_empty(&r)
+}
+
+/// The first bytes of what a read of `slot` answers: the text.
+func read_text(r: &var Rig, slot: Int) -> Int {
+    let e = r.net.call(0, Source.Desc(slot), &Request.read(512), 3, Lent.sink(512),
+                       Lent.absent())
+    r.serve()
+    check(r.says(e, NsErr.Ok), "the read succeeds")
+    let n = r.net.reply(e).word(8) as Int
+    r.net.release(e)
+    n
+}
+
+/// Whether the first bytes call `e` read are `text`.
+func read_starts(r: &Rig, e: Int, text: String) -> Bool {
+    var i = 0
+    while i < text.len() {
+        if r.net.byte(e, 0, i) != text.byte_at(i) { return false }
+        i = i + 1
+    }
+    true
+}
+
+/// A read of up to 512 bytes of the description in `slot`, served: its call.
+func read_call(r: &var Rig, slot: Int) -> Int {
+    let e = r.net.call(0, Source.Desc(slot), &Request.read(512), 3, Lent.sink(512), Lent.absent())
+    r.serve()
+    check(r.says(e, NsErr.Ok), "the read succeeds")
+    e
+}
+
+/// `status` and `resolv.conf` are read from the interface as it is.
+func texts() {
+    var r = Rig.up()
+    let s = open_ok(&var r, "/status", 3, 0)
+    let e = r.net.call(0, Source.Desc(s), &Request.read(512), 3, Lent.sink(512), Lent.absent())
+    r.serve()
+    check(r.says(e, NsErr.Ok), "status is read")
+    let n = r.net.reply(e).word(8) as Int
+    check(n > 20, "and says something")
+    let want = "interface up\naddress 10.0.2.15\n"
+    var ok = true
+    var i = 0
+    while i < want.len() {
+        if r.net.byte(e, 0, i) != want.byte_at(i) { ok = false }
+        i = i + 1
+    }
+    check(ok, "its first lines are the interface's")
+    r.net.release(e)
+    // A second open has a snapshot of its own.
+    let s2 = open_ok(&var r, "/status", 3, 0)
+    check(r.fs.tree.snaps_open() == 2, "each open has a snapshot")
+    r.close(s2)
+    r.close(s)
+    let c = open_ok(&var r, "/resolv.conf", 3, 0)
+    let fs_e = r.ask(c, &Request.fstat(), 3)
+    check(r.says(fs_e, NsErr.Ok), "an open resolv.conf is stat-ed")
+    let by_fd = nsproto.Reply.stat_of(&r.net.reply(fs_e))
+    let by_path_e = r.net.call(0, Source.Ns, &Request.stat(0), 3, Lent.text("/resolv.conf"), Lent.absent())
+    r.serve()
+    let by_path = nsproto.Reply.stat_of(&r.net.reply(by_path_e))
+    check((try! by_fd).ino == (try! by_path).ino, "and has the inode the path's stat gives")
+    let again = open_ok(&var r, "/status", 3, 0)
+    let status_ino = (try! nsproto.Reply.stat_of(&r.net.reply(r.ask(again, &Request.fstat(), 3)))).ino
+    r.close(again)
+    check(status_ino != (try! by_fd).ino, "which is not status's")
+    r.net.release(fs_e)
+    r.net.release(by_path_e)
+    let m = read_text(&var r, c)
+    check(m == "nameserver 10.0.2.2\n".len(), "resolv.conf is the name server in use")
+    r.close(c)
+    ends_empty(&r)
+}
+
+/// A client that owns its limit is refused `EMFILE`, and no connection is
+/// made for it; an open whose answer does not land leaves nothing.
+func limit_and_unlanded() {
+    var r = Rig.up()
+    var socks = Vector<Int>()
+    for _i in 0..CLIENT_SOCKETS { try! socks.push(open_ok(&var r, "/tcp", 5, 0)) }
+    let made = r.net.conns_made
+    let e = r.open("/tcp", 5, 0)
+    check(r.says(e, NsErr.EMFILE), "a client at its limit is refused")
+    check(r.net.conns_made == made, "and no connection is made")
+    r.net.release(e)
+    let other = open_ok(&var r, "/tcp", 6, 0)
+    check(r.fs.tree.socks.sockets_of(6) == 1, "another client is served")
+    r.close(other)
+    // The claim is dropped as the answer is made.
+    r.close(socks[0])
+    let d = r.net.call(0, Source.Ns, &Request.open(0, 0x1A4), 5, Lent.text("/tcp"),
+                       Lent.absent())
+    r.net.drop_claim_at_reply(d)
+    r.serve()
+    check(r.fs.tree.socks.sockets_of(5) == CLIENT_SOCKETS - 1, "an answer that did not land makes no socket")
+    r.net.release(d)
+    var i = 1
+    while i < socks.len() {
+        r.close(socks[i])
+        i = i + 1
+    }
+    ends_empty(&r)
+}
+
+/// Before there is an address: `tcp` opens, a listener listens, a connect is
+/// refused as unreachable.
+func no_address_yet() {
+    var r = Rig.with(Setup.Dhcp(1000), false)
+    let s = open_ok(&var r, "/tcp", 2, 0)
+    let b = r.ask(s, &Request.bind(&SockAddr.inet([0, 0, 0, 0], OURS)), 2)
+    check(r.says(b, NsErr.Ok), "a bind works with no address")
+    r.net.release(b)
+    let l = r.ask(s, &Request.listen(2), 2)
+    check(r.says(l, NsErr.Ok), "and a listen")
+    r.net.release(l)
+    let st = open_ok(&var r, "/status", 2, 0)
+    let t = read_call(&var r, st)
+    check(read_starts(&r, t, "interface down\naddress 0.0.0.0\n"), "status says the interface is down")
+    r.net.release(t)
+    r.close(st)
+    let rc = open_ok(&var r, "/resolv.conf", 2, 0)
+    let u = r.net.call(0, Source.Desc(rc), &Request.read(512), 2, Lent.sink(512), Lent.absent())
+    r.serve()
+    check(r.says(u, NsErr.Ok) && r.net.reply(u).word(8) == 0, "and resolv.conf is empty")
+    r.net.release(u)
+    r.close(rc)
+    let c = open_ok(&var r, "/tcp", 2, 0)
+    let e = r.ask(c, &Request.connect(&SockAddr.inet([10, 0, 2, 2], PEER)), 2)
+    check(r.says(e, NsErr.ENETUNREACH), "a connect is unreachable")
+    r.net.release(e)
+    r.close(c)
+    r.close(s)
+    ends_empty(&r)
+}
+
+/// More closes than the core has slots, and the last connection still sending
+/// what it could not: the server is not idle while it does.
+func many_closes() {
+    var r = Rig.up()
+    let l = try! r.peer.tcp_listen(PEER)
+    var n = 0
+    while n < 70 {
+        let s = open_ok(&var r, "/tcp", 4, 0)
+        let c = r.ask(s, &Request.connect(&SockAddr.inet([10, 0, 2, 2], PEER)), 4)
+        check(r.says(c, NsErr.Ok), "the connect is made")
+        r.net.release(c)
+        let p = try! r.peer.tcp_accept(l)
+        r.close(s)
+        let _ = r.peer.tcp_close(p, r.now, &var r.line)
+        r.settle_wire()
+        n = n + 1
+    }
+    let s = open_ok(&var r, "/tcp", 4, 0)
+    let c = r.ask(s, &Request.connect(&SockAddr.inet([10, 0, 2, 2], PEER)), 4)
+    check(r.says(c, NsErr.Ok), "the last connect is made")
+    r.net.release(c)
+    let _ = try! r.peer.tcp_accept(l)
+    // The peer reads nothing: the writes fill the buffers and the window.
+    var full = false
+    var k = 0
+    while not full && k < 16 {
+        let w = r.net.call(0, Source.Desc(s), &Request.write(2048).nowait(), 4, Lent.counting(2048, 7),
+                           Lent.absent())
+        r.serve()
+        if not r.says(w, NsErr.Ok) { full = true }
+        r.net.release(w)
+        k = k + 1
+    }
+    check(full, "the peer's window fills")
+    r.close(s)
+    check(not r.server.value().idle_with(&var r.fs.tree.socks),
+          "a connection that still sends is waited for after more closes than slots")
+}

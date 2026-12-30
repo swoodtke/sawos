@@ -1,0 +1,155 @@
+//! The server's two tables and the routing between them.
+//!
+//! A connection of the port is one table's alone. `sockserve`'s `SockCore`
+//! has the connections of the sockets, and a listener's set-aside ones
+//! (`SockCore.owns`); `nscore`'s `NsCore` has the descriptions of every other
+//! file. The port numbers connections, so a slot is the key of both, and
+//! which table has it decides everything about it:
+//!
+//!   - a request on the connection of a socket goes to the server's
+//!     `socket_request`, and its end to `socket_closed`, which gives the
+//!     connection back to the port. `NsCore.desc_closed` is never run for it;
+//!   - every other request and end goes to `NsCore`, whose `descs` never holds
+//!     a socket, also when `tcp` opened it: the open answers with the
+//!     connection and hands it to the core in one step (`NetTree.handed`),
+//!     and gives it back when the answer does not land;
+//!   - a held request belongs to the table that holds it, found by `Ob`: the
+//!     port numbers them for both tables, which each hold only their own.
+//!
+//! Each table asserts it does not take a slot the other has, where a slot is
+//! taken (`NsCore.hand_over`, `Descs.add`, `SockCore.attach_tcp`), and
+//! `NetFs.check` holds the two disjoint after every request. A test counts both
+//! tables when it ends: `descs`, `sockets_open`, `held_count` and the port's
+//! connections.
+//!
+//! # Places
+//!
+//! `sockproto`'s clients and the sockets draw from one table of the stack's
+//! connections. `NetFs.places_held_by_others` tells the core how many places the
+//! server's own tables hold (its sockets and the connections it closes), so the
+//! share rule counts them as taken. The connections a listener of `sockproto`
+//! has made and not handed out are not counted.
+
+import nscore.areas.{Incoming, Source}
+import nscore.port.{Conn, Ob, Port}
+import nscore.serve.{NsCore}
+import nscore.share.{Limits}
+import netfs.tree.{NetTree}
+import netserve.{Link, Server}
+import netstack.{Sink}
+import nsproto.{DeviceNumber, NsErr, Reply}
+import pktring.{Shared}
+import sockserve.{SockCore}
+
+public struct NetFs {
+    ns: NsCore,
+    tree: NetTree,
+}
+
+extension NetFs: NoCopy {}
+
+extension NetFs {
+    /// A server of `limits.descs` connections over a stack of `places`
+    /// connections. The port numbers requests below `limits.held` and the
+    /// mounts and one more, for both tables.
+    public static func new(hosted: Bool, dev: DeviceNumber, limits: &Limits,
+                           places: Int) -> Result<NetFs, AllocError> {
+        try NetFs.sized(hosted, dev, &limits, places, limits.descs)
+    }
+
+    /// A server whose core of sockets has `slots` connections, which are as many
+    /// as the port's unless a test says fewer.
+    public static func sized(hosted: Bool, dev: DeviceNumber, limits: &Limits, places: Int,
+                             slots: Int) -> Result<NetFs, AllocError> {
+        let socks = try SockCore.new(slots, places, limits.held, dev)
+        let tree = try NetTree.new(move socks)
+        let ns = try NsCore.new(hosted, false, dev, &limits)
+        return NetFs(ns: move ns, tree: move tree)
+    }
+
+    /// Whether the core of sockets has connection `slot`.
+    public func is_socket(&self, slot: Int) -> Bool { self.tree.socks.owns(slot) }
+
+    /// Whether either table holds request `ob`.
+    public func is_held(&self, ob: Ob) -> Bool {
+        self.ns.is_held(ob) || self.tree.socks.is_held(ob)
+    }
+
+    /// Serves one request. A slot of the sockets goes to the server, every
+    /// other to `nscore`.
+    public func request<M: Shared, L: Link, P: Port>(&var self, server: &var Server<M, L>,
+                                                    port: &var P, now: UInt64,
+                                                    inc: &Incoming) {
+        // The texts of `status` and `resolv.conf` are made from the interface
+        // as it is when the open is served, which every request is asked
+        // through here.
+        self.tree.set_interface(server.if_status())
+        let slot = match inc.source {
+            case Desc(s) -> s,
+            case _ -> -1,
+        }
+        if slot >= 0 && self.tree.socks.owns(slot) {
+            server.socket_request(&var self.tree.socks, &var port, now, &inc)
+        } else {
+            self.ns.request(&var port, &var self.tree, &inc)
+        }
+        self.check()
+    }
+
+    /// The last inlet of connection `slot` is gone.
+    public func closed<M: Shared, L: Link, P: Port>(&var self, server: &var Server<M, L>,
+                                                    port: &var P, now: UInt64, slot: Int) {
+        if self.tree.socks.owns(slot) {
+            server.socket_closed(&var self.tree.socks, &var port, now, slot)
+        } else {
+            self.ns.desc_closed(&var port, &var self.tree, slot)
+        }
+        self.check()
+    }
+
+    /// The claim of held request `ob` was dropped.
+    public func abandoned<M: Shared, L: Link, P: Port>(&var self, server: &var Server<M, L>,
+                                                       port: &var P, now: UInt64, ob: Ob) {
+        if self.tree.socks.is_held(ob) {
+            server.socket_abandoned(&var self.tree.socks, &var port, now, ob)
+        } else {
+            self.ns.abandoned(&var port, &var self.tree, ob)
+        }
+    }
+
+    /// Held request `ob` could not be watched for its claim's drop.
+    public func unwatched<M: Shared, L: Link, P: Port>(&var self, server: &var Server<M, L>,
+                                                       port: &var P, now: UInt64, ob: Ob) {
+        if self.tree.socks.is_held(ob) {
+            server.socket_unwatched(&var self.tree.socks, &var port, now, ob)
+        } else {
+            self.ns.abandoned(&var port, &var self.tree, ob)
+            port.reply(ob, &Reply.status(NsErr.ENOMEM))
+        }
+    }
+
+    /// Gives back the connections the tree could not make sockets of.
+    public func give_back<P: Port>(&var self, port: &var P) {
+        while {
+            let c = self.tree.take_stranded()
+            if c < 0 { break }
+            port.close_conn(Conn(id: c))
+        }
+    }
+
+    /// Holds the two tables disjoint.
+    public func check(&self) {
+        var i = 0
+        while i < self.tree.socks.slot_count() {
+            assert(not (self.tree.socks.owns(i) && self.ns.descs.live(i)),
+                   "a connection is a socket's or a description's, not both")
+            i = i + 1
+        }
+    }
+
+    /// How many connections the two tables hold between them: the count a
+    /// test holds to zero when it ends.
+    public func open_count(&self) -> Int {
+        self.ns.descs.count() + self.tree.socks.sockets_open()
+    }
+}

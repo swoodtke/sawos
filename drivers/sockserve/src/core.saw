@@ -190,6 +190,9 @@ public struct SockCore {
     /// with a status.
     dropped: Int,
     refused: Int,
+    /// The connections of sockets that closed and were not over: they hold
+    /// their places while they send what is left and wait for the peer.
+    lingering: Vector<ConnId>,
     /// How many of the stack's places others hold (`sockproto`'s clients): the
     /// share rule counts them as taken.
     others: Int,
@@ -212,7 +215,7 @@ extension SockCore {
         for _i in 0..3 * slots { try firsts.push(-1) }
         return SockCore(socks: move socks, held: try Held.new(held, 0), places: places,
                         next_port: EPHEMERAL_FIRST, dev: dev, dropped: 0, refused: 0,
-                        others: 0, firsts: move firsts)
+                        others: 0, lingering: try Vector<ConnId>(capacity: places), firsts: move firsts)
     }
 
     // What a test or the driver may ask.
@@ -250,6 +253,40 @@ extension SockCore {
             case Listening -> { true },
             case Connecting -> { true },
             case Connected -> { true },
+        }
+    }
+
+    /// How many slots there are: the port's connections.
+    public func slot_count(&self) -> Int { self.socks.len() }
+
+    /// Whether the core has connection `slot`: a socket, or a listener's set
+    /// aside one. Every request on it and its end are the core's.
+    public func owns(&self, slot: Int) -> Bool {
+        slot >= 0 && slot < self.socks.len() && self.socks[slot].phase != Phase.Free
+    }
+
+    /// A copy of socket `slot`'s record.
+    public func sock_of(&self, slot: Int) -> Sock { self.socks[slot] }
+
+    /// Whether every connection a closed socket left has ended or waits in
+    /// TIME-WAIT: what the process is given time for before it ends.
+    public func closing_over(&var self, stack: &Stack) -> Bool {
+        self.prune_lingering(&stack)
+        self.lingering.len() == 0
+    }
+
+    /// Lets go of the closed connections that have ended or wait in
+    /// TIME-WAIT.
+    func prune_lingering(&var self, stack: &Stack) {
+        var i = 0
+        while i < self.lingering.len() {
+            let state = stack.tcp_state(self.lingering[i])
+            if state == State.Closed || state == State.TimeWait {
+                self.lingering.swap(i, self.lingering.len() - 1)
+                let _ = self.lingering.pop()
+            } else {
+                i = i + 1
+            }
         }
     }
 
@@ -1869,6 +1906,11 @@ extension SockCore {
         }
         let sk = self.socks[slot]
         if let id = sk.id {
+            // Each entry holds a place of the stack while it is not over, and
+            // those over are out, so there is room for this one.
+            self.prune_lingering(&stack)
+            assert(self.lingering.len() < self.places, "a closing connection holds a place")
+            try! self.lingering.push(id)
             // An id the stack no longer knows has nothing to give back.
             let _ = stack.tcp_close(id, now, &var sink)
         }

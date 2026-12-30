@@ -1,0 +1,69 @@
+// The places the server's own connections hold are told to the socket core at
+// each request, so that its share rule counts them: with six of the stack's
+// eight held by `sockproto`'s listeners, a first socket of the core's connects
+// and a second is refused, where a core told of none would let it try.
+
+import netserve.bench.{Bench, peer_ip}
+import nscore.areas.{Source}
+import nscore.fake.{Lent, Net}
+import nsproto.{DeviceNumber, NsErr, Request, SockAddr}
+import sockproto.{SockBody}
+import sockserve.{SockCore}
+
+/// Holds `ok`, naming what failed when it does not.
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+/// Serves what the fake holds for the core: each request a socket made.
+func serve(b: &var Bench, core: &var SockCore, net: &var Net) {
+    while let inc = net.take(0) {
+        b.server.value().socket_request(&var core, &var net, b.now, &inc)
+    }
+    b.pump()
+}
+
+func connect(b: &var Bench, core: &var SockCore, net: &var Net, slot: Int) -> Int {
+    let e = net.call(0, Source.Desc(slot), &Request.connect(&SockAddr.inet([10, 0, 2, 2], 7)), 1,
+                     Lent.absent(), Lent.absent())
+    serve(&var b, &var core, &var net)
+    e
+}
+
+func main() {
+    var b = Bench.standard()
+    let _ = b.attach(0)
+    b.pump()
+    var core = try! SockCore.new(16, 8, 16, try! DeviceNumber(0x50C7))
+    var net = Net.new()
+    // Six of the eight places are the server's own: a listener each.
+    var port: UInt16 = 1000
+    while port < 1006 {
+        var body = SockBody.empty()
+        let n = body.tcp_listen(port)
+        let _ = b.post(0, body, n)
+        port = port + 1
+    }
+    b.pump()
+    check(b.server.value().tcp_places() == 6, "six places are the server's own")
+
+    let first = try! net.open_conn()
+    try! core.attach_tcp(first.id, 1, false)
+    let second = try! net.open_conn()
+    try! core.attach_tcp(second.id, 1, false)
+    let a = connect(&var b, &var core, &var net, first.id)
+    check(not net.answered(a) || net.status(a) != NsErr.ENOBUFS, "a first connect is given its place")
+    let c = connect(&var b, &var core, &var net, second.id)
+    check(net.answered(c) && net.status(c) == NsErr.ENOBUFS, "and a second, with the server's own places counted, is refused")
+    // A connection of its own counts as well as a listener.
+    var conn = SockBody.empty()
+    var addr: [UInt8; 4] = [0; 4]
+    peer_ip().write(&var addr, 0)
+    let m = conn.tcp_connect(&addr, 7)
+    let _ = b.post(0, conn, m)
+    b.pump()
+    check(b.server.value().tcp_places() == 7, "a connection of the server's own is a place too")
+}
