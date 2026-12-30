@@ -615,12 +615,14 @@ mode; there are no sessions, so whoever has a terminal's descriptor may set its
 foreground group; and a group that nobody has is taken.
 
 **What it does not have.** There are no symbolic links. A lock on the file of a
-server that keeps no locks (a pipe) is `Unsupported`. Sockets are not served: a
-program that names one does not link. A file's change descriptor and the memory
-of a group are `Unsupported`, each in the form the ABI gives it (a negative tag).
-`tools/stdseams.py` holds the list of seams that nothing here answers
-(`rt/stdport/src/unsupported.saw`) to what every module of the toolchain's std but
-the sockets' asks for, so a release that asks for one more is found by its name.
+server that keeps no locks (a pipe) is `Unsupported`. Sockets are not served: the
+runtime's `Saw.toml` names every group of the ABI's it serves and leaves
+`network` out, so a program that names a socket is refused by the build at its
+own line, with the group's name. A file's change descriptor and the memory of a
+group are `Unsupported`, each in the form the ABI gives it (a negative tag;
+`rt/stdport/src/unsupported.saw`). What a Saw program cannot do here is that
+file's two answers and the `network` group, and `tools/seamtags.py` holds each
+export of the runtime to answering a failure with the raw code stamped.
 
 **Its threads** (`Thread.spawn`, `join` and `detach`, a `Mutex` and a `Channel`
 between them) are kernel threads of the process, each on a stack of 512 KiB from

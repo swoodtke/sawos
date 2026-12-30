@@ -122,7 +122,7 @@ import libctest
 import posixsuite
 import sawtests
 import radiolink
-import stdseams
+import seamtags
 import toolchain
 import verdicts
 
@@ -8014,20 +8014,14 @@ SEAM_ZONE_TEXT = os.path.join(POSIX_DIR, "tests", "seam", "zone", "test.zone")
 SEAM_ZONE_FILE = os.path.join(POSIX_DIR, "tests", "seam", "zone", "test")
 
 
-def _check_std_seams():
-    """`tools/stdseams.py`: the seams `std.signal` and `std.process` ask of the
-    runtime are the ones `rt/stdport/src/unsupported.saw` lists or the runtime
-    serves, none of the list is a seam they do not ask for, and each comparison
-    refuses what it is for. The std is the toolchain's."""
-    root = tc().root
-    if not root:
-        raise ToolError("the seams std asks for are read from the toolchain's "
-                        "std, and this run has no sawlang checkout")
+def _check_seam_tags():
+    """`tools/seamtags.py`: no export of the runtime answers a failure by a
+    bare tag, and the reading refuses each form of one."""
     try:
-        stdseams.check_red()
-        stdseams.check(REPO_ROOT, os.path.join(root, "std"))
-    except stdseams.SeamsError as e:
-        raise ToolError(f"std's seams: {e}")
+        seamtags.check_red()
+        seamtags.check(REPO_ROOT)
+    except seamtags.SeamsError as e:
+        raise ToolError(f"the runtime's seams: {e}")
 
 
 def _check_zone_file(blade_bin):
@@ -19143,7 +19137,7 @@ def _wipe_and_seed_checks(blade_bin, jobs):
     _check_vendored_compilerrt(blade_bin)
     _check_vendored_toybox(blade_bin)
     _check_zone_file(blade_bin)
-    _check_std_seams()
+    _check_seam_tags()
     _check_vendored_libctest(blade_bin)
     _check_libctest(jobs)
     _check_binary128_vectors()
@@ -19363,8 +19357,8 @@ def main():
                              "checks of the vendored packages and their "
                              "refusals, `libctest` the check of libc-test's "
                              "lists and header tests, `zone_file` that of "
-                             "the seam suite's time zone, `std_seams` that of "
-                             "the seams std's signals and processes ask for, "
+                             "the seam suite's time zone, `seam_tags` that of "
+                             "the runtime's exports answering failures with a raw code, "
                              "`build_store` "
                              "the build store's checks, `suite_lock` "
                              "those of `tools/suite_lock.sh`, "
@@ -20117,7 +20111,7 @@ def main():
                                "regcomp_alloc_mutant", "vendored_musl",
                                "vendored_compilerrt", "vendored_toybox",
                                "vendored_libctest", "libctest", "zone_file",
-                               "std_seams", "suite_parser", "suite_parser_red",
+                               "seam_tags", "suite_parser", "suite_parser_red",
                                "build_store", "suite_lock", "case_files",
                                "gate_choice", "documents", "verdicts",
                                "command_tree", "command_tree_red",
@@ -20132,7 +20126,7 @@ def main():
                           "regcomp_alloc_mutant", "vendored_musl",
                           "vendored_compilerrt", "vendored_toybox",
                           "vendored_libctest", "libctest", "zone_file",
-                          "std_seams", "suite_parser", "suite_parser_red", "build_store",
+                          "seam_tags", "suite_parser", "suite_parser_red", "build_store",
                           "suite_lock", "case_files", "gate_choice",
                           "verdicts", "command_tree", "command_tree_red",
                           "memory_bound", "memory_bound_red", "bounds_given",
@@ -20191,8 +20185,8 @@ def main():
                 _check_vendored_toybox(blade_bin)
             if "zone_file" in checks:
                 _check_zone_file(blade_bin)
-            if "std_seams" in checks:
-                _check_std_seams()
+            if "seam_tags" in checks:
+                _check_seam_tags()
             if "vendored_libctest" in checks:
                 _check_vendored_libctest(blade_bin)
             if "libctest" in checks:
