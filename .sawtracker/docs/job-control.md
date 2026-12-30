@@ -49,8 +49,9 @@ four small calls are asked of sawlang (Section 6).
 - **On a small board without `procd`, the same 18 instructions and nothing
   else**: the operations are two more entries in a table the kernel has, and
   no server is added (Section 7).
-- **A stopped program can hold a file** that it was transferring, as a
-  stalled client can today (Section 2.4); `kill -9` frees it.
+- **A program stopped in the middle of writing a file** does not keep the
+  shell from that file: whoever asks for it next is let through, and the
+  stopped program writes its piece again when it goes on (Section 2.4).
 - **Seven patches and a document** on our side, in a chain (Section 8), then
   sawlang's four calls and sawbox's shell.
 
@@ -79,8 +80,9 @@ four small calls are asked of sawlang (Section 6).
    ignores that or its group has lost its shell, it gets an error and
    nothing is held.* A background poll is answered at once as ready, so it
    holds nothing either, and the read that follows is the one that stops.
-   This is Linux's rule, with those two simplifications, and it is the part
-   that protects the ring.
+   Taking the terminal: only as Linux has it, so that a background program
+   cannot take it from the shell. This is Linux's rule, with those two
+   simplifications, and it is the part that protects the ring.
 5. **May a program in another session read the terminal?** *No: it gets
    `EIO`.* Today any process that opens the console can. A program started by
    `setsid` is out of reach of `^C` and `^Z` (they go to the front group
@@ -270,11 +272,18 @@ parked one. The servers can:
   mid-transfer releases the file at its death", and that the core "takes
   signals in `finish`, after the transfer (and M6 has no stop signals)". With
   job control a program can be suspended between two pieces of a transfer.
-  The file then stays held (a stalled read holds off the file's writers, a
-  stalled write everything on it) until `Resume` or the death. That is the
-  stall §3.3 accepted for a client that stops of its own, and its bound is
-  the same: it ends with `kill -9`, and now with `fg` or `bg`. It touches
-  only the file the program holds.
+  The file would then stay held until `Resume` or the death: `cat big >
+  /tmp/x`, `^Z`, and `echo a > /tmp/x` at the prompt has the shell itself wait
+  behind the stopped program, where `^C` ends no call of a std program and
+  `kill -9 %1` cannot be typed. So **a transfer of a suspended client gives way
+  to whoever asks next**: a server that would hold a request behind a transfer
+  asks the kernel, by the obligation of the transfer's `Begin`, which it has,
+  whether that client is suspended (`ReplyOp.CallerSuspended`). If it is, the
+  transfer is given up as at a death, its `Begin` is answered `Restart` (5.4),
+  and the client's runtime does the whole read or write again when it goes on.
+  What a write had put in the file is there meanwhile, as after a kill. A
+  request that waited already when the stop came waits on: it is no shell's,
+  since the shell had a job in front, and `fg` or a kill ends it.
 - **A held request at a server** (a pipe read, a poll, a `Wait` at `procd`):
   it stays held and its answer lands in the suspended program. For the
   terminal this is a real hazard, handled in Section 5.4: the line typed after
@@ -361,6 +370,12 @@ today accepts and ignores them. The new table:
 | `SIGTSTP`, `SIGTTIN`, `SIGTTOU` | suspends it when its disposition is the default; posts it to the signal pipe when it is caught or watched; drops it when ignored (4.2) |
 | a signal of another kind sent to a **suspended** process | held as pending until `Resume`, as Linux holds it, except `SIGKILL`, which ends it at once. `act_default` for a suspended process records the signal in the process's backlog set |
 
+**A stop during an exec.** Between `SpawnBegin` and `SpawnGo` a process's
+signals are held for the new image (`holding`), and a stop is held with them:
+acted on earlier it would suspend the old image, which `SpawnGo` ends, and the
+new one would run under a row that says stopped. It is made once the new image
+has started. `KillGroup` counts such a process as one that still runs.
+
 A suspended process's row (`Proc`) gets `stopped`, the signal that stopped
 it, and two bits, **stop unreported** and **continue unreported**.
 
@@ -415,8 +430,14 @@ changes nothing it can see. Written down, and a case holds it.
 
 ### 4.6 Orphaned groups
 
-A group is orphaned when no member's parent is in another group of the same
-session. When the last such parent ends and a member of the group is stopped,
+A group is orphaned when no member's parent counts. A parent counts when it is
+in another group of the same session and **started the member itself**.
+`end_process` gives the children of a process that ended to pid 1, and on the
+stock image pid 1 is a shell, in another group of the same session: without the
+second half, the stopped job of a nested shell that ended would never be
+orphaned. Linux leaves init out as a parent altogether, which would orphan
+every job of a shell that is pid 1. So a row has a bit, set where a process is
+given to pid 1. When the last such parent ends and a member of the group is stopped,
 `procd` sends the group `SIGHUP` and then `SIGCONT` (POSIX, and Linux does).
 Without it a shell that exits with a stopped job leaves a process nobody can
 bring back. `procd` already ends a process through `end_process`, which has
@@ -434,7 +455,8 @@ another session than the terminal's), and with it the front group that
 applies: `front` itself, or **home** (group 1, the terminal's first front)
 when `front` has no live member. `procd` knows all of this: the pid of a
 `kpid` (`find_kpid`), its group and session, `GroupRuns`, and its `stops`
-set. It answers at once from its tables, and suspends before it does when the
+set. A process that `procd` does not know (root started it: `find_kpid` has none)
+is `Allowed`, as today. It answers at once from its tables, and suspends before it does when the
 answer is `Stopped`.
 
 ## 5. The terminal
@@ -556,11 +578,19 @@ front with `TOSTOP` on is checked as a read is, with `SIGTTOU`; with it off
 there is no check and no cost on the path that every `print` takes (the
 check would double it). A program that ignores or watches `SIGTTOU` writes
 anyway, as Linux has it. Changes of the terminal's settings (`TCSETS*`,
-`TIOCSPGRP`, `TIOCSWINSZ`) are **not** checked: std's
-`terminal_set_group` has to work from the background without a signal to
-block (`SL:posix-std`, unit 11), and a shell's `tcsetattr` after a job
-likewise. This leaves a background program able to put the terminal in raw
+`TIOCSWINSZ`) are **not** checked: a shell's `tcsetattr` after a job would be.
+This leaves a background program able to put the terminal in raw
 mode, which the terminal's own rule undoes when the front changes (5.5).
+
+**Taking the terminal** (`TIOCSPGRP`) is checked, by Linux's rule: the caller's
+session is the terminal's and the new group is one of that session that has a
+member; a caller that is not in front is stopped by `SIGTTOU`, unless it
+ignores the signal, which a job-control shell does before its first prompt
+(6.2). Unchecked, any background program could name its own group and hold
+sixteen reads in front, and the shell's own read, whose `SIGTTIN` is ignored,
+would be `EIO` at its prompt: the end of its input, and with a shell as pid 1
+the end of the machine. A program that ignores the signal on purpose can still
+do it, as on Linux. It is a `TtyCheck` of its own kind.
 
 **The orphaned group.** `procd` answers `Refused` for a read from a group that
 is orphaned (4.6), so a job whose shell has gone gets `EIO` and not a stop
@@ -573,17 +603,19 @@ today answers `Ok` and does nothing. `setsid -c` is that call. Today any
 process that opens `/dev/console` reads; with this change one in another
 session gets `EIO`.
 
-**The line typed after `^Z` must not go to the program just stopped.** A
-program waiting in `read` when `^Z` is typed has its read held at `ttyd`, the
-oldest in the table. The next line is given to the oldest read that has
-come. Without a rule it would go to the stopped program's read (its reply
-lands in a suspended thread) and the shell's prompt would find nothing. So a
-read held when `^Z` (or `^C`) is typed is **checked again before it is given
-a line**: `ttyd` posts a `TtyCheck` for it, and while that is out the line
-waits. `procd` handled the `KillGroup` before it handles the check (one
-connection, in order), so the stopped program is `Stopped` and its read is
-answered `Restart`; the line goes on to the shell's read. This is the case a
-dialogue case holds (Section 8, unit 7).
+**A held read or poll is asked about again when the front moves.** A program
+waiting in `read` when `^Z` is typed has its read held at `ttyd`, the oldest in
+the table, and the next line goes to the oldest. So would the reads of a helper
+that a job in front left behind (`sh -c 'cat </dev/console & exit'`): they were
+`Allowed` when they were made, are older than the shell's, and sixteen of them
+leave the shell no place, with no key pressed. So every held read and every
+held poll is marked **at each change of the front** (`TIOCSPGRP`, the fall to
+home) and when `^Z` or `^C` is typed, and a marked one is checked again before
+it is given anything: `ttyd` posts a `TtyCheck` for it, and while that is out
+the line waits. `procd` handled the `KillGroup` before it handles the check
+(one connection, in order), so a stopped program is `Stopped`, its read is
+answered `Restart`, and the line goes on to the shell's read. The dialogue
+cases hold both (Section 8, unit 7).
 
 ### 5.5 A stopped program's raw mode
 
@@ -675,8 +707,8 @@ What the shell may rely on from sawos, in short: a child in a group of its
 own that reads the terminal in the background is stopped before it holds a
 place, `wait_first_change` says so, `signal_group(CONT)` lets it go on,
 `kill -9` ends it whatever its state, and a group whose shell ends while
-stopped is sent `SIGHUP` and `SIGCONT`. `tcsetpgrp` from the background never
-stops the caller. What it must do itself: ignore the three signals, take the
+stopped is sent `SIGHUP` and `SIGCONT`. `tcsetpgrp` from the background does not
+stop a caller that ignores `SIGTTOU`. What it must do itself: ignore the three signals, take the
 terminal back after each job in front (the second comment of the issue), save
 its own terminal settings if it wants them exact (5.5 gives it the held mode
 back for `Terminal.raw`; it gives it no more).
@@ -750,6 +782,13 @@ works on it). A new case family
   S3's `pipe_pingpong_hot` and `iram_check_clean`, `iram_full` on the ESP32,
   the stack-peak cases, `core_unmap` and the cases beside `Kill`.
 
+U1 also has `ReplyOp.CallerSuspended`, on an obligation the caller holds, with
+its cases (a client that runs, is suspended, goes on, is gone), and its user in
+`nscore`: a request that would wait behind a transfer whose client is suspended
+ends the transfer. Hosted, over the fake `Port`; red without the question, and
+red when a running client's transfer is given up. If U1 grows too large for one
+sitting, this is a patch of its own after it.
+
 **U2. `procproto` and `procserve`** (hosted, over the fake `Host`, which
 gains `suspend` and `resume`): `SIGSTOP`, `SIGCONT`, `SIGTSTP`, `SIGTTIN` and
 `SIGTTOU` as in 4.1; `Default`'s `stops` word; the status words `0x7F`
@@ -757,7 +796,12 @@ and `0xFFFF` and the wait options; the unreported bits; `SIGCHLD` at a
 stop and a continue; pending signals of a suspended process; the orphan
 rule's `SIGHUP` and `SIGCONT`; `TtyCheck` with every answer (front, background,
 ignored, orphaned, another session, an ended front falling to home); pid 1
-immune; a spawn half built when the signal arrives.
+immune; a spawn half built when the signal arrives; a stop during an exec,
+made once the new image has started; a reader that `procd` does not know; a
+nested shell under pid 1 that ends with a stopped job, whose group is orphaned,
+and a stopped job of pid 1 itself, which is not; `TIOCSPGRP`'s check from the
+front, from the background with `SIGTTOU` ignored and not, from another
+session, and for a group nobody is in.
 
 - *Tests:* a hosted test for each row, in the existing `model.saw` style and
   the interleaving tests for the wait (a stop that comes between two waits).
@@ -817,7 +861,10 @@ changes nothing): **`^Z` of `spin`, the prompt, `kill -9`, the prompt**;
 (both stopped, both resumed, the count in memory moves after the resume);
 **a background `ttyread`**, stopped at its first read, the shell's own prompt
 still read; **the line typed after `^Z`** reaches the shell and not the
-stopped reader; **`setsid -c true`, then `sleep 5` and `^C`**; **an orphaned
+stopped reader; **`setsid -c true`, then `sleep 5` and `^C`**; **a program stopped in
+the middle of a large write, and the same file written and read from the
+prompt**; **a helper left behind with sixteen reads, and the shell's prompt**;
+**a background program that takes the terminal**, which is stopped; **an orphaned
 stopped job** ends on `SIGHUP`; **a background program that posts many
 reads** while a neighbour is served; the same with `ISIG` off (it records
 that `^Z` is a byte, and that a kill from a second process ends the program).
@@ -870,8 +917,12 @@ three signals, a warning when it exits with stopped jobs.
   console from a `setsid`. Nothing in the tree does.
 - **A blocked stop signal still stops** (4.4). A program that relies on
   holding one back is the case, and I know of none.
-- **A stopped program can hold a file** (2.4), and a server for the whole
-  time it holds an obligation. A `top` that shows a state `T` would help.
+- **A write given up and made again** (2.4) that appends would put its first
+  pieces in the file twice. The unit has to say what an append does: it starts
+  again from where its first try began, which the client knows from no answer
+  today.
+- **A suspended server** keeps its clients waiting for as long as it holds
+  their requests. A `top` that shows a state `T` would help.
 - **`procd` serves one request at a time**, so a check made while `procd` is
   in the long step of a spawn waits for it: a typed line is delayed that much
   (as a `KillGroup` is today).
