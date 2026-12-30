@@ -129,7 +129,9 @@ drivers/           # userspace device drivers and the protocol packages their
                    # netstack on a driver's ring, served to applications as
                    # sockproto, over a `Link` trait, with fake rings and a
                    # model of the process's loop (a second stack the peer)
-                   # for its hosted tests, and svc-net/ the process around
+                   # for its hosted tests, whose `_settled` events settle a
+                   # `sockserve` core after every frame, timer and change of
+                   # the address, and svc-net/ the process around
                    # it, whose interface setup is its build input
                    # `netconfig`, whose give-up limits are its build input
                    # `nettiming`, and which draws its key through seeddraw/,

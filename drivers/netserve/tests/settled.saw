@@ -1,0 +1,408 @@
+// Each event of a server that serves sockets settles them (a reset and a SYN
+// met by a frame event and by a tick, a connection a timer gave up, a driver
+// that goes while a read is held, a link that is cut, a loss that the next event
+// acts on), a run of frames rings the driver once, and a close and a held call
+// that goes flush what they sent.
+//
+// A server that serves sockets settles them after every single frame: a
+// connection ended by one frame has been taken over by its socket before the
+// next frame, which makes a connection in the place the first left, reaches
+// the stack. A reset and then a SYN, both in the ring at one event, leave the
+// first socket's reset to be told as `ECONNRESET`; handled together the
+// reset reads as the end of the stream.
+
+import netserve.fake.{FakeLink, FakeMemory, cut, tx_rung}
+import netserve.link.{Setup}
+import netserve.server.{Server, SECRET_BYTES, SLOT}
+import netstack.bytes.{put_bytes}
+import netstack.{Config, ConnId, Delivery, Ipv4Addr, MacAddr, Sink, SinkError, SocketAddr, Stack}
+import nscore.fake.{Lent, Net}
+import nscore.areas.{Source}
+import nscore.port.{Ob}
+import nsproto.{DeviceNumber, NsErr, Request, SockAddr}
+import pktring.{Endpoint, Layout, SlotRange}
+import sockserve.{SockCore}
+
+static FRAME_BYTES: Int = 1514
+static PORT_PEER: UInt16 = 9
+static PORT_OURS: UInt16 = 80
+static MSG_WAITALL: UInt64 = 0x100
+
+/// Holds `ok`, naming what failed when it does not.
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+struct Packet {
+    len: Int,
+    bytes: [UInt8; FRAME_BYTES],
+}
+
+/// The frames the peer's stack sent and the ring has not been given.
+struct Line {
+    frames: Vector<Packet>,
+}
+
+extension Line: NoCopy {}
+
+extension Line: Sink {
+    func transmit(&var self, frame: &[UInt8]) -> Result<Void, SinkError> {
+        var p = Packet(len: frame.len(), bytes: [0; FRAME_BYTES])
+        put_bytes(&var p.bytes, 0, &frame)
+        try! self.frames.push(p)
+        return
+    }
+
+    func deliver(&var self, delivery: Delivery, data: &[UInt8]) -> Result<Void, SinkError> {
+        return
+    }
+}
+
+func guest_mac() -> MacAddr { MacAddr(octets: [0x52, 0x54, 0, 0x12, 0x34, 0x56]) }
+func peer_mac() -> MacAddr { MacAddr(octets: [0x52, 0x55, 0x0A, 0, 2, 2]) }
+func guest_ip() -> Ipv4Addr { Ipv4Addr(a: 10, b: 0, c: 2, d: 15) }
+func peer_ip() -> Ipv4Addr { Ipv4Addr(a: 10, b: 0, c: 2, d: 2) }
+func netmask() -> Ipv4Addr { Ipv4Addr(a: 255, b: 255, c: 255, d: 0) }
+
+/// The server, the driver's end of its ring, the peer's stack, a socket core
+/// and the fake transport it answers through.
+struct Rig {
+    server: Box<Server<FakeMemory, FakeLink>>,
+    driver: Endpoint<FakeMemory>,
+    peer: Stack,
+    line: Line,
+    core: SockCore,
+    net: Net,
+    now: UInt64,
+    link: Int,
+}
+
+extension Rig: NoCopy {}
+
+func boxed(server: Server<FakeMemory, FakeLink>) -> Box<Server<FakeMemory, FakeLink>> {
+    try! Box<Server<FakeMemory, FakeLink>>.make(move server)
+}
+
+extension Rig {
+    static func up() -> Rig {
+        let dev_mem = FakeMemory.fresh()
+        let dev_store = dev_mem.store()
+        let shape = try! Layout(slot_bytes: 2048, to_server: 8, to_client: 8)
+        let driver = Endpoint.server_laid_out(FakeMemory.at(dev_store), shape)
+        let secret: [UInt8; SECRET_BYTES] = [0x5A; SECRET_BYTES]
+        let setup = Setup.Static(try! Config(addr: guest_ip(), netmask: netmask(),
+                                             gateway: peer_ip()), peer_ip())
+        let fake = FakeLink.fresh()
+        let link = fake.index()
+        let server = boxed(Server(guest_mac(), 1500, Endpoint.client_given(dev_mem, shape),
+                                  fake, setup, &secret, 0))
+        var peer = Stack(mac: peer_mac())
+        let key: [UInt8; 16] = [0xA5; 16]
+        peer.tcp_secret(&key)
+        let ports: [UInt8; 32] = [0xC3; 32]
+        peer.port_secret(&ports)
+        var line = Line(frames: Vector<Packet>())
+        peer.configure(try! Config(addr: peer_ip(), netmask: netmask(), gateway: guest_ip()),
+                       &var line)
+        line.frames.clear()
+        var r = Rig(server: move server, driver: driver, peer: move peer, line: move line,
+                    core: try! SockCore.new(16, 8, 16, try! DeviceNumber(0x50C7)),
+                    net: Net.new(), now: 0, link: link)
+        r.server.value().start(0)
+        r.settle_wire()
+        move r
+    }
+
+    /// What the server sent goes to the peer.
+    func to_peer(&var self) -> Bool {
+        var moved = false
+        var slot: [UInt8; SLOT] = [0; SLOT]
+        let _ = try self.driver.poll() catch { SlotRange(first: 0, count: 0) }
+        while {
+            let n = try self.driver.receive(&var slot) catch { break }
+            self.peer.receive(&slot[..(n as Int)], self.now, &var self.line)
+            moved = true
+        }
+        if moved { let _ = try self.driver.release() catch { SlotRange(first: 0, count: 0) } }
+        moved
+    }
+
+    /// Puts what the peer sent in the driver's ring, without telling the
+    /// server: how many frames.
+    func queue(&var self) -> Int {
+        var slot: [UInt8; SLOT] = [0; SLOT]
+        var put = 0
+        var i = 0
+        while i < self.line.frames.len() {
+            let f = self.line.frames[i]
+            put_bytes(&var slot, 0, &f.bytes[..f.len])
+            let _ = try self.driver.send(&slot, f.len as UInt) catch { break }
+            put = put + 1
+            i = i + 1
+        }
+        self.line.frames.clear()
+        if put > 0 { let _ = try self.driver.publish() catch { SlotRange(first: 0, count: 0) } }
+        put
+    }
+
+    /// Carries frames both ways until nothing moves.
+    func settle_wire(&var self) {
+        var turns = 0
+        while {
+            let a = self.to_peer()
+            let n = self.queue()
+            if n > 0 {
+                self.server.value().frames_settled(&var self.core, &var self.net, self.now)
+            }
+            if not a && n == 0 { break }
+            turns = turns + 1
+            check(turns < 64, "the wire settles")
+        }
+    }
+
+    /// Serves every request of the fake's inbox.
+    func serve(&var self) {
+        while let inc = self.net.take(0) {
+            self.server.value().socket_request(&var self.core, &var self.net, self.now, &inc)
+        }
+        self.settle_wire()
+    }
+
+    func socket(&var self, pid: UInt32) -> Int {
+        let c = try! self.net.open_conn()
+        try! self.core.attach_tcp(c.id, pid, false)
+        c.id
+    }
+
+    /// A call that lends nothing, served.
+    func ask(&var self, slot: Int, req: &Request, pid: UInt32) -> Int {
+        let e = self.net.call(0, Source.Desc(slot), &req, pid, Lent.absent(), Lent.absent())
+        self.serve()
+        e
+    }
+}
+
+
+/// How many doorbells the server rang for the driver's frames.
+func rung(r: &Rig) unsafe -> UInt32 { tx_rung(r.link) }
+
+/// A connection of the peer's listener and the socket of the core that made
+/// it, the peer having accepted.
+struct Pair {
+    sock: Int,
+    peer: ConnId,
+}
+
+extension Rig {
+    /// Client 1 connects a new socket to the peer's `listener`.
+    func connected(&var self, listener: ConnId) -> Pair {
+        let s = self.socket(1)
+        let c = self.ask(s, &Request.connect(&SockAddr.inet([10, 0, 2, 2], PORT_PEER)), 1)
+        check(self.net.answered(c) && self.net.status(c) == NsErr.Ok, "the connect is made")
+        self.net.release(c)
+        Pair(sock: s, peer: try! self.peer.tcp_accept(listener))
+    }
+
+    /// A read of 16 bytes that waits: its call.
+    func held_read(&var self, slot: Int) -> Int {
+        let e = self.net.call(0, Source.Desc(slot), &Request.read(16), 1, Lent.sink(16),
+                              Lent.absent())
+        self.serve()
+        check(not self.net.answered(e), "the read is held")
+        e
+    }
+}
+
+func main() unsafe {
+    resets_then_syn(false)
+    resets_then_syn(true)
+    timer_gave_up()
+    driver_goes_with_a_read_held()
+    link_cut_before_a_read_is_asked()
+    loss_acted_on_by_the_next_event()
+    doorbells_of_a_run()
+    close_flushes()
+    a_reader_behind_one_that_goes(false)
+    a_reader_behind_one_that_goes(true)
+    an_empty_event_leaves_the_driver()
+}
+
+/// The reset and the SYN in the ring together, met by a frame event or by a
+/// tick: the reset is told as such.
+func resets_then_syn(by_tick: Bool) {
+    var r = Rig.up()
+    let peer_listener = try! r.peer.tcp_listen(PORT_PEER)
+    // A listener of the server's, and a socket connected to the peer.
+    let l = r.socket(1)
+    let bound = r.ask(l, &Request.bind(&SockAddr.inet([0, 0, 0, 0], PORT_OURS)), 1)
+    check(r.net.status(bound) == NsErr.Ok, "the bind succeeds")
+    let listen = r.ask(l, &Request.listen(2), 1)
+    check(r.net.status(listen) == NsErr.Ok, "the listen succeeds")
+    let s = r.socket(1)
+    let connect = r.ask(s, &Request.connect(&SockAddr.inet([10, 0, 2, 2], PORT_PEER)), 1)
+    check(r.net.answered(connect) && r.net.status(connect) == NsErr.Ok, "the connect is made")
+    let peer_end = try! r.peer.tcp_accept(peer_listener)
+
+    // The peer resets its end, and a client of its connects to the listener:
+    // two frames in the ring at one event.
+    let _ = r.peer.tcp_abort(peer_end, r.now, &var r.line)
+    let _ = try! r.peer.tcp_connect(SocketAddr(addr: guest_ip(), port: PORT_OURS), r.now,
+                                    &var r.line)
+    let queued = r.queue()
+    check(queued >= 2, "the reset and the SYN wait in the ring together, not {queued}")
+    if by_tick {
+        r.server.value().tick_settled(&var r.core, &var r.net, r.now)
+    } else {
+        r.server.value().frames_settled(&var r.core, &var r.net, r.now)
+    }
+
+    // The reset is told as such: the connection that took its place is not the
+    // socket's.
+    let e = r.net.call(0, Source.Desc(s), &Request.read(16), 1, Lent.absent(), Lent.sink(16))
+    r.serve()
+    check(r.net.answered(e) && r.net.status(e) == NsErr.ECONNRESET,
+          "the reset is told once, as ECONNRESET")
+}
+
+
+
+/// A connect to a station nobody answers for is given up by the timers, and
+/// the call that waits is answered.
+func timer_gave_up() {
+    var r = Rig.up()
+    let s = r.socket(1)
+    let c = r.net.call(0, Source.Desc(s), &Request.connect(&SockAddr.inet([10, 0, 2, 99], PORT_PEER)),
+                       1, Lent.absent(), Lent.absent())
+    r.serve()
+    check(not r.net.answered(c), "the connect waits for an address nobody gives")
+    r.now = r.now + 20_000
+    r.server.value().tick_settled(&var r.core, &var r.net, r.now)
+    check(r.net.answered(c) && r.net.status(c) == NsErr.EHOSTUNREACH,
+          "the timers gave it up, and the call is answered")
+}
+
+/// The driver goes while a read is held: the address is taken away and the
+/// read is told so.
+func driver_goes_with_a_read_held() {
+    var r = Rig.up()
+    let l = try! r.peer.tcp_listen(PORT_PEER)
+    let p = r.connected(l)
+    let e = r.held_read(p.sock)
+    r.server.value().driver_gone_settled(&var r.core, &var r.net, r.now)
+    check(r.net.answered(e) && r.net.status(e) == NsErr.ENETDOWN,
+          "the read is told the network is down")
+}
+
+/// The link is cut: the next ask for an event finds the driver gone.
+func link_cut_before_a_read_is_asked() unsafe {
+    var r = Rig.up()
+    let l = try! r.peer.tcp_listen(PORT_PEER)
+    let p = r.connected(l)
+    let e = r.held_read(p.sock)
+    cut(r.link)
+    let asked = r.server.value().ask_event_settled(&var r.core, &var r.net, r.now)
+    check(asked.is_err(), "the link is gone")
+    check(r.net.answered(e) && r.net.status(e) == NsErr.ENETDOWN,
+          "the read is told the network is down")
+}
+
+/// A doorbell the link refuses ends the driver: the event after it takes the
+/// address away, and the read held is told at once.
+func loss_acted_on_by_the_next_event() unsafe {
+    var r = Rig.up()
+    let l = try! r.peer.tcp_listen(PORT_PEER)
+    let p = r.connected(l)
+    let e = r.held_read(p.sock)
+    cut(r.link)
+    // A ping is answered, and the doorbell for the answer is refused.
+    let echo: [UInt8; 1] = [0]
+    try! r.peer.ping(guest_ip(), 1, 1, &echo, 0, &var r.line)
+    let _ = r.queue()
+    r.server.value().frames_settled(&var r.core, &var r.net, r.now)
+    check(not r.net.answered(e), "the loss is not acted on yet")
+    r.server.value().frames_settled(&var r.core, &var r.net, r.now)
+    check(r.net.answered(e) && r.net.status(e) == NsErr.ENETDOWN,
+          "the next event takes the address away and the read is told")
+}
+
+/// A run of frames of data for one socket rings the driver once.
+func doorbells_of_a_run() unsafe {
+    var r = Rig.up()
+    let l = try! r.peer.tcp_listen(PORT_PEER)
+    let p = r.connected(l)
+    try! r.peer.tcp_nodelay(p.peer, true, r.now, &var r.line)
+    r.line.frames.clear()
+    var k: UInt8 = 0
+    while k < 7 {
+        let data: [UInt8; 4] = [k, k, k, k]
+        let _ = try! r.peer.tcp_write(p.peer, &data, r.now, &var r.line)
+        k = k + 1
+    }
+    let queued = r.queue()
+    check(queued == 7, "seven frames of data wait in the ring, not {queued}")
+    let before = rung(&r)
+    r.server.value().frames_settled(&var r.core, &var r.net, r.now)
+    let after = rung(&r)
+    check(after - before == 1, "a run of frames rings the driver once, not {after - before}")
+}
+
+/// The close of a socket flushes the FIN it sends.
+func close_flushes() unsafe {
+    var r = Rig.up()
+    let l = try! r.peer.tcp_listen(PORT_PEER)
+    let p = r.connected(l)
+    let before = rung(&r)
+    r.server.value().socket_closed(&var r.core, &var r.net, r.now, p.sock)
+    let after = rung(&r)
+    check(after - before == 1, "the close rings the driver for its FIN")
+}
+
+/// A reader that waits for all of 4,000 bytes goes, by its claim or because the
+/// driver could not watch it, with 3,000 there: the reader behind it is
+/// answered, and the peer hears at once that the window is open again.
+func a_reader_behind_one_that_goes(unwatched: Bool) unsafe {
+    var r = Rig.up()
+    let l = try! r.peer.tcp_listen(PORT_PEER)
+    let p = r.connected(l)
+    let data: [UInt8; 3000] = [7; 3000]
+    var sent = 0
+    while sent < 3000 {
+        sent = sent + ((try? r.peer.tcp_write(p.peer, &data[sent..3000], r.now, &var r.line)) ?? 0)
+        r.settle_wire()
+    }
+    let all = r.net.call(0, Source.Desc(p.sock), &Request.recv(4000, MSG_WAITALL), 1,
+                         Lent.absent(), Lent.sink(4000))
+    r.serve()
+    check(r.core.held_count() == 1, "the reader of 4,000 bytes is held")
+    var ob = Ob(id: 0)
+    while not r.core.is_held(ob) { ob = Ob(id: ob.id + 1) }
+    let some = r.net.call(0, Source.Desc(p.sock), &Request.read(3000), 2, Lent.absent(),
+                          Lent.sink(3000))
+    r.serve()
+    check(not r.net.answered(all) && not r.net.answered(some), "both readers are held")
+    let shut = (try! r.peer.tcp_status(p.peer)).snd_wnd
+    let before = rung(&r)
+    if unwatched {
+        r.server.value().socket_unwatched(&var r.core, &var r.net, r.now, ob)
+        check(r.net.status(all) == NsErr.ENOMEM, "the reader nobody can watch is refused")
+    } else {
+        r.net.drop_claim(all)
+        r.server.value().socket_abandoned(&var r.core, &var r.net, r.now, ob)
+    }
+    check(r.net.answered(some) && r.net.status(some) == NsErr.Ok, "the reader behind it is answered")
+    check(rung(&r) - before == 1, "and the driver is rung for the window")
+    let _ = r.to_peer()
+    let open = (try! r.peer.tcp_status(p.peer)).snd_wnd
+    check(open >= shut + 3000, "which the peer has now, {open} and not {shut}")
+}
+
+/// An event with no frame leaves the driver as it is.
+func an_empty_event_leaves_the_driver() {
+    var r = Rig.up()
+    r.server.value().frames_settled(&var r.core, &var r.net, r.now)
+    r.server.value().frames_settled(&var r.core, &var r.net, r.now)
+    check(not r.server.value().driver_lost(), "the driver is not lost for want of a frame")
+}

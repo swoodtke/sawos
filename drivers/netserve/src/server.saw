@@ -100,6 +100,9 @@ import netstack.tcpconn.{State}
 import netstack.udp
 import netstack.udp.{BindError, EPHEMERAL_FIRST, EPHEMERAL_LAST}
 import netserve.link.{Link, LinkError, Setup}
+import nscore.areas.{Incoming as Delivered}
+import nscore.port.{Ob, Port}
+import sockserve.{SockCore}
 
 // =============================================================================
 // Sizes
@@ -1146,34 +1149,152 @@ extension Server<M: Shared, L: Link> {
     }
 
     func receive(&var self, now: UInt64) {
-        if self.io.lost { return }
+        if not self.rx_begin() { return }
+        var frame: [UInt8; SLOT] = [0; SLOT]
+        while self.rx_one(&var frame, now) {}
+        self.rx_end()
+    }
+
+    /// Begins taking the frames the driver published: false when there are
+    /// none to take, the driver being lost.
+    func rx_begin(&var self) -> Bool {
+        if self.io.lost { return false }
         let _ = try self.io.dev.poll() catch {
             if error.is_fatal() {
                 self.io.dev_failed(error)
-                return
+                return false
             }
             SlotRange(first: 0, count: 0)
         }
-        var frame: [UInt8; SLOT] = [0; SLOT]
-        var got = 0
-        while {
-            let n = try self.io.dev.receive(&var frame) catch {
-                if error.is_fatal() {
-                    self.io.dev_failed(error)
-                    return
-                }
-                break
-            }
-            self.stack.receive(&frame[..(n as Int)], now, &var self.io)
-            got = got + 1
+        true
+    }
+
+    /// Gives the stack the next frame the driver published, and says whether
+    /// there was one.
+    func rx_one(&var self, frame: &var [UInt8; SLOT], now: UInt64) -> Bool {
+        let n = try self.io.dev.receive(&var frame) catch {
+            if error.is_fatal() { self.io.dev_failed(error) }
+            return false
         }
-        if got == 0 { return }
+        self.stack.receive(&frame[..(n as Int)], now, &var self.io)
+        true
+    }
+
+    /// Gives the slots of the frames taken back to the driver.
+    func rx_end(&var self) {
         let range = try self.io.dev.release() catch {
             if error.is_fatal() { self.io.dev_failed(error) }
             return
         }
         let slots = self.io.dev.layout().slots(self.io.dev.in_ring())
         self.io.rx_owed = merge(self.io.rx_owed, range, slots)
+    }
+
+    // -------------------------------------------------------------------------
+    // The stack's other users: the socket server
+    // -------------------------------------------------------------------------
+    //
+    // `core` serves sockets of this server's stack, which it shares with
+    // `sockproto`'s clients, and shares its sink. The stack gives the place of
+    // a connection that ended to the next one that is made, so the core must
+    // take an ending over (`SockCore.settle`) after every single frame, every
+    // timer and every change of the address, before the next one reaches the
+    // stack. The `_settled` events are the ones above with that done, and a
+    // process that has a core uses them and no others; each leaves the
+    // driver's ring flushed.
+    //
+    // A run of frames settles after each without publishing: what the stack
+    // and the core send waits in the driver's ring and is published, with one
+    // doorbell, when the run ends. The ring has only so many slots for what
+    // goes out, and a frame it has no slot for is the stack's drop, which TCP
+    // sends again: the stack's own acknowledgments of a run pile up in it the
+    // same way. Publishing early would not make room, since the driver takes
+    // slots on its own turn and not in this one.
+
+    /// Settles `core`, and flushes what it sent.
+    public func settle_sockets<P: Port>(&var self, core: &var SockCore, port: &var P,
+                                        now: UInt64) {
+        core.settle(&var port, &var self.stack, &var self.io, now)
+        self.io.flush()
+    }
+
+    /// The same without the flush, between the frames of a run.
+    func settle_between<P: Port>(&var self, core: &var SockCore, port: &var P, now: UInt64) {
+        core.settle(&var port, &var self.stack, &var self.io, now)
+    }
+
+    /// `frames`, with `core` settled after each frame and after what follows.
+    public func frames_settled<P: Port>(&var self, core: &var SockCore, port: &var P,
+                                        now: UInt64) {
+        self.receive_settled(&var core, &var port, now)
+        self.after(now)
+        self.settle_sockets(&var core, &var port, now)
+    }
+
+    /// `tick`, with `core` settled after each frame, and after the timers and
+    /// what follows them, which end connections and take no place.
+    public func tick_settled<P: Port>(&var self, core: &var SockCore, port: &var P,
+                                      now: UInt64) {
+        self.receive_settled(&var core, &var port, now)
+        self.retry_resolves(now)
+        self.stack.poll(now, &var self.io)
+        self.after(now)
+        self.settle_sockets(&var core, &var port, now)
+    }
+
+    /// `driver_gone`, with `core` settled after it.
+    public func driver_gone_settled<P: Port>(&var self, core: &var SockCore, port: &var P,
+                                             now: UInt64) {
+        self.driver_gone(now)
+        self.settle_sockets(&var core, &var port, now)
+    }
+
+    /// `ask_event`, with `core` settled after it: a driver gone takes the
+    /// address away.
+    public func ask_event_settled<P: Port>(&var self, core: &var SockCore, port: &var P,
+                                           now: UInt64) -> Result<Void, LinkError> {
+        let asked = self.ask_event(now)
+        self.settle_sockets(&var core, &var port, now)
+        return asked
+    }
+
+    func receive_settled<P: Port>(&var self, core: &var SockCore, port: &var P, now: UInt64) {
+        if not self.rx_begin() { return }
+        var frame: [UInt8; SLOT] = [0; SLOT]
+        while self.rx_one(&var frame, now) {
+            self.settle_between(&var core, &var port, now)
+        }
+        self.rx_end()
+    }
+
+    /// A request on a socket's description, served by `core`.
+    public func socket_request<P: Port>(&var self, core: &var SockCore, port: &var P,
+                                        now: UInt64, inc: &Delivered) {
+        core.request(&var port, &var self.stack, &var self.io, now, &inc)
+        self.io.flush()
+    }
+
+    /// The last inlet of socket `slot` is gone.
+    public func socket_closed<P: Port>(&var self, core: &var SockCore, port: &var P, now: UInt64,
+                                       slot: Int) {
+        core.closed(&var port, &var self.stack, &var self.io, now, slot)
+        self.io.flush()
+    }
+
+    /// The claim of held request `ob` was dropped. What was held behind it may be
+    /// answered now, and a read that is opens the window, which the peer is told.
+    public func socket_abandoned<P: Port>(&var self, core: &var SockCore, port: &var P,
+                                          now: UInt64, ob: Ob) {
+        core.abandoned(&var port, &var self.stack, &var self.io, now, ob)
+        self.io.flush()
+    }
+
+    /// Held request `ob` could not be watched for its claim's drop: as
+    /// `socket_abandoned`, and the request itself is answered.
+    public func socket_unwatched<P: Port>(&var self, core: &var SockCore, port: &var P,
+                                          now: UInt64, ob: Ob) {
+        core.unwatched(&var port, &var self.stack, &var self.io, now, ob)
+        self.io.flush()
     }
 
     /// What every event ends with: the driver's loss acted on, the DHCP
