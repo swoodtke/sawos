@@ -11,8 +11,13 @@
 //! through is in the archive whether it is stated or not, so a stated one only
 //! sets its mode and makes an empty one, as a mount point is.
 //!
-//! The bytes are the archive's: every file's ids, times and device numbers are
-//! 0, a directory has two links and a file as many as there are names for it.
+//! The bytes are the archive's: every file's ids and device numbers are 0, a
+//! directory has two links and a file as many as there are names for it. The
+//! time of each is its entry's `time`, else the archive's (`[archive] time`),
+//! else 0, so an image that states none comes out as it always has. A time is
+//! a string in UTC, `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SSZ`, and the header's
+//! field is 32 bits (`parse_time`); a directory the paths run through has the
+//! archive's. A hard link is its file's name and has the file's time.
 //! Each name is its path without the leading `/`, and each entry's header and
 //! name, and each file's data, are padded to four bytes, as the format says.
 //! The names of one hard-linked file follow each other, share an inode number
@@ -34,7 +39,9 @@
 //! path two entries give; an entry that is not exactly one of `package`,
 //! `link`, `dir` and `file`, a `dir` that is not `true`, a `mode` past 0o7777
 //! or on a link; a link whose target is no entry, is a directory or is a link
-//! itself; a file or package with an entry under its path.
+//! itself; a file or package with an entry under its path; a `time` that is
+//! none of the two forms, names a day or a second that does not exist, or is
+//! before 1970 or past what 32 bits hold; a `time` on a link.
 
 import std.data.{Data}
 import toml.{TomlKind, TomlPosition, TomlTable}
@@ -74,6 +81,9 @@ public struct ArchiveEntry {
     /// states one, and 0 for an entry that is not a std package.
     std: Bool
     stack: UInt64
+    /// The entry's own `time` in seconds, when it states one (`timed`).
+    time: UInt32
+    timed: Bool
     at: TomlPosition
     /// The file `at` is a place in, as a refusal names it, when that is not
     /// the file the entry is checked with: the part that states the entry
@@ -90,6 +100,8 @@ public struct ArchiveNode {
     dir: Bool
     ino: Int
     nlink: Int
+    /// The modification time in seconds.
+    time: UInt32
     /// What the name carries: nothing for a directory, and for all but the
     /// last name of a hard-linked file.
     data: Data
@@ -126,12 +138,12 @@ static TYPE_FILE: UInt64 = 0x8000
 
 /// The keys of `[archive]`.
 public func archive_table_keys() -> Vector<String> {
-    ["files", "include"]
+    ["files", "include", "time"]
 }
 
 /// The keys of one `[archive] files` entry.
 public func archive_entry_keys() -> Vector<String> {
-    ["path", "package", "link", "dir", "file", "mode", "std", "stack"]
+    ["path", "package", "link", "dir", "file", "mode", "std", "stack", "time"]
 }
 
 /// Reads `[archive]`: its `files`, in file order, each held to the rules above.
@@ -234,8 +246,18 @@ func read_entry(e: &TomlTable, file: String) -> Result<ArchiveEntry, BuildError>
         mode = word as UInt32
     }
     let (std, stack) = try read_std(&e, file, "`{path}`", kind == ArchiveKind.Package)
-    return ArchiveEntry(path: path, kind: kind, source: source, mode: mode, std: std, stack: stack, at: at,
-                        file: "")
+    var time: UInt32 = 0
+    var timed = false
+    if kind == ArchiveKind.Link && e.contains("time") {
+        return refused(file, where_is(&e, "time"),
+                       "the link `{path}` states a `time`: a hard link is its file, and has the file's")
+    }
+    if e.contains("time") {
+        time = try read_time(&e, file, "an [archive] entry")
+        timed = true
+    }
+    return ArchiveEntry(path: path, kind: kind, source: source, mode: mode, std: std, stack: stack,
+                        time: time, timed: timed, at: at, file: "")
 }
 
 /// The `std` and `stack` of the table `e`, which describes `what`: whether it
@@ -267,6 +289,104 @@ public func read_std(e: &TomlTable, file: String, what: String,
         stack = DEFAULT_STACK
     }
     return (std, stack)
+}
+
+/// The most seconds a newc header's time holds.
+static TIME_MAX: Int = 0xFFFF_FFFF
+
+/// The days from 1970-01-01 to the day `year`-`month`-`day`, in the proleptic
+/// Gregorian calendar.
+func days_since_epoch(year: Int, month: Int, day: Int) -> Int {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = y / 400
+    let yoe = y - era * 400
+    let shifted = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * shifted + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+/// The number the `len` digits of `s` from `at` are, or -1 when one is not a
+/// digit.
+func digits_at(s: String, at: Int, len: Int) -> Int {
+    var n = 0
+    var i = 0
+    while i < len {
+        let b = s.byte_at(at + i) as Int
+        if b < 48 || b > 57 {
+            return -1
+        }
+        n = n * 10 + (b - 48)
+        i = i + 1
+    }
+    n
+}
+
+/// How many days `month` of `year` has.
+func month_days(year: Int, month: Int) -> Int {
+    if month == 2 {
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+        return if leap { 29 } else { 28 }
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 {
+        return 30
+    }
+    31
+}
+
+/// The seconds from 1970-01-01T00:00:00Z that `text` names, which is
+/// `YYYY-MM-DD` (midnight) or `YYYY-MM-DDTHH:MM:SSZ`, and what is wrong with it
+/// when it is none: the second is empty when nothing is. A day or a second
+/// that does not exist, a time before 1970 and one past what the archive's
+/// 32-bit field holds are wrong.
+public func parse_time(text: String) -> (UInt32, String) {
+    let form = "is not `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SSZ`, a time in UTC"
+    if text.len() != 10 && text.len() != 20 {
+        return (0, form)
+    }
+    let year = digits_at(text, 0, 4)
+    let month = digits_at(text, 5, 2)
+    let day = digits_at(text, 8, 2)
+    if year < 0 || month < 0 || day < 0 || text.byte_at(4) != 45 || text.byte_at(7) != 45 {
+        return (0, form)
+    }
+    var hour = 0
+    var minute = 0
+    var second = 0
+    if text.len() == 20 {
+        hour = digits_at(text, 11, 2)
+        minute = digits_at(text, 14, 2)
+        second = digits_at(text, 17, 2)
+        if hour < 0 || minute < 0 || second < 0 || text.byte_at(10) != 84 ||
+           text.byte_at(13) != 58 || text.byte_at(16) != 58 || text.byte_at(19) != 90 {
+            return (0, form)
+        }
+    }
+    if month < 1 || month > 12 || day < 1 || day > month_days(year, month) {
+        return (0, "names a day that does not exist")
+    }
+    if hour > 23 || minute > 59 || second > 59 {
+        return (0, "names a second that does not exist")
+    }
+    if year < 1970 {
+        return (0, "is before 1970, the first second a time can be")
+    }
+    let seconds = days_since_epoch(year, month, day) * 86400 + hour * 3600 + minute * 60 + second
+    if seconds > TIME_MAX {
+        return (0, "is past 2106-02-07T06:28:15Z, the last second the archive's 32-bit time holds")
+    }
+    (seconds as UInt32, "")
+}
+
+/// The `time` of the table `t`, which is `what`, held to `parse_time`.
+public func read_time(t: &TomlTable, file: String, what: String) -> Result<UInt32, BuildError> {
+    let value = try text(&t, "time", file)
+    let (seconds, fault) = parse_time(value)
+    if not fault.is_empty() {
+        return refused(file, where_is(&t, "time"),
+                       "`time` of {what} is `{value}`, which {fault}")
+    }
+    return seconds
 }
 
 /// A path an include's `skip` left out, and where the include says so.
@@ -468,13 +588,24 @@ func dir_mode(entries: &Vector<ArchiveEntry>, path: String) -> UInt32 {
     DIR_MODE
 }
 
+/// The time a directory at `path` is written with: the one an entry states,
+/// else `time`, the archive's.
+func dir_time(entries: &Vector<ArchiveEntry>, path: String, time: UInt32) -> UInt32 {
+    if let entry = find_entry(&entries, path) {
+        if entry.kind == ArchiveKind.Dir && entry.timed {
+            return entry.time
+        }
+    }
+    time
+}
+
 /// The names `entries` come to, in the order they are written: for each
 /// entry, the directories above it that are not written yet, then the entry,
 /// a file or package followed by its links. `contents` holds each entry's
 /// bytes in the order of `entries` (what a link and a directory carry in it is
-/// not read).
-public func archive_nodes(entries: &Vector<ArchiveEntry>,
-                          contents: &Vector<Data>) -> Vector<ArchiveNode> {
+/// not read). `time` is the archive's, which an entry that states none takes.
+public func archive_nodes(entries: &Vector<ArchiveEntry>, contents: &Vector<Data>,
+                          time: UInt32) -> Vector<ArchiveNode> {
     var out = Vector<ArchiveNode>()
     var written = Vector<String>()
     var inode = 1
@@ -487,8 +618,8 @@ public func archive_nodes(entries: &Vector<ArchiveEntry>,
             continue
         }
         if entry.kind == ArchiveKind.Dir {
-            put_dirs(&var out, &var written, &var inode, &entries, entry.path)
-            put_dir(&var out, &var written, &var inode, &entries, entry.path)
+            put_dirs(&var out, &var written, &var inode, &entries, entry.path, time)
+            put_dir(&var out, &var written, &var inode, &entries, entry.path, time)
             continue
         }
         var names = Vector<String>()
@@ -505,7 +636,7 @@ public func archive_nodes(entries: &Vector<ArchiveEntry>,
         // follow each other.
         var d = 0
         while d < names.len() {
-            put_dirs(&var out, &var written, &var inode, &entries, names.get(d) ?? "")
+            put_dirs(&var out, &var written, &var inode, &entries, names.get(d) ?? "", time)
             d = d + 1
         }
         let number = inode
@@ -516,6 +647,7 @@ public func archive_nodes(entries: &Vector<ArchiveEntry>,
             let last = n + 1 == names.len()
             try! out.push(ArchiveNode(name: name.substring(1, name.len()), mode: entry.mode,
                                       dir: false, ino: number, nlink: names.len(),
+                                      time: if entry.timed { entry.time } else { time },
                                       data: if last { data } else { empty() }))
             n = n + 1
         }
@@ -525,24 +657,25 @@ public func archive_nodes(entries: &Vector<ArchiveEntry>,
 
 /// Writes the directories above `path` that are not written yet.
 func put_dirs(out: &var Vector<ArchiveNode>, written: &var Vector<String>, inode: &var Int,
-              entries: &Vector<ArchiveEntry>, path: String) {
+              entries: &Vector<ArchiveEntry>, path: String, time: UInt32) {
     let above = ancestors(path)
     var a = 0
     while a < above.len() {
-        put_dir(&var out, &var written, &var inode, &entries, above.get(a) ?? "")
+        put_dir(&var out, &var written, &var inode, &entries, above.get(a) ?? "", time)
         a = a + 1
     }
 }
 
 /// Writes the directory `path` unless it is written already.
 func put_dir(out: &var Vector<ArchiveNode>, written: &var Vector<String>, inode: &var Int,
-             entries: &Vector<ArchiveEntry>, path: String) {
+             entries: &Vector<ArchiveEntry>, path: String, time: UInt32) {
     if holds(&written, path) {
         return
     }
     try! written.push(path)
     try! out.push(ArchiveNode(name: path.substring(1, path.len()), mode: dir_mode(&entries, path),
-                              dir: true, ino: inode, nlink: 2, data: empty()))
+                              dir: true, ino: inode, nlink: 2, time: dir_time(&entries, path, time),
+                              data: empty()))
     inode = inode + 1
 }
 
@@ -565,7 +698,8 @@ func pad_to_four(out: &var Data) {
 }
 
 /// One entry: its header, its name and NUL, padded, then `data`, padded.
-func put_entry(out: &var Data, name: String, mode: UInt64, ino: Int, nlink: Int, data: &Data) {
+func put_entry(out: &var Data, name: String, mode: UInt64, ino: Int, nlink: Int, time: UInt32,
+               data: &Data) {
     var h = 0
     while h < 6 {
         try! out.push("070701".byte_at(h))
@@ -576,7 +710,7 @@ func put_entry(out: &var Data, name: String, mode: UInt64, ino: Int, nlink: Int,
     put_word(&var out, 0)
     put_word(&var out, 0)
     put_word(&var out, nlink as UInt64)
-    put_word(&var out, 0)
+    put_word(&var out, time as UInt64)
     put_word(&var out, data.len() as UInt64)
     put_word(&var out, 0)
     put_word(&var out, 0)
@@ -612,9 +746,9 @@ public func newc(nodes: &Vector<ArchiveNode>) -> Result<Data, BuildError> {
         }
         let type_bits = if node.dir { TYPE_DIR } else { TYPE_FILE }
         put_entry(&var out, node.name, type_bits | (node.mode as UInt64), node.ino, node.nlink,
-                  &node.data)
+                  node.time, &node.data)
     }
     let nothing = empty()
-    put_entry(&var out, "TRAILER!!!", 0, 0, 1, &nothing)
+    put_entry(&var out, "TRAILER!!!", 0, 0, 1, 0, &nothing)
     return move out
 }

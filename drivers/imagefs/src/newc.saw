@@ -72,6 +72,8 @@ public struct Entry {
     kind: FileKind,
     mode: UInt32,
     nlink: UInt32,
+    /// The header's modification time, in seconds.
+    time: UInt32,
     size: Int,
     data_at: Int,
     /// The entry that carries the file's data: this one, unless the name is a
@@ -82,6 +84,8 @@ public struct Entry {
 public struct Index {
     entries: Vector<Entry>,
     count: Int,
+    /// The root has no header: its time is the newest of its names'.
+    root_time: UInt32,
 }
 
 extension Index: NoCopy {}
@@ -99,7 +103,7 @@ extension Index {
     /// The index of the archive in `b`.
     public static func build<B: Bytes>(b: &B) -> Result<Index, IndexError> {
         let room = try Vector<Entry>(capacity: MAX_ENTRIES) catch { return IndexError.NoMemory }
-        var ix = Index(entries: move room, count: 0)
+        var ix = Index(entries: move room, count: 0, root_time: 0)
         let total = b.len()
         var at = 0
         var done = false
@@ -136,19 +140,27 @@ extension Index {
                 done = true
             } else {
                 if ix.count == MAX_ENTRIES { return IndexError.TooMany }
-                try ix.add(&b, name_at, name_len, f[1] as UInt32, f[4] as UInt32, size,
-                           data_at)
+                try ix.add(&b, name_at, name_len, f[1] as UInt32, f[4] as UInt32, f[5] as UInt32,
+                           size, data_at)
                 ix.count = ix.count + 1
                 at = align4(data_at + size)
             }
         }
         try ix.link_groups()
         try ix.find_parents(&b)
+        var i = 0
+        while i < ix.count {
+            if ix.entries[i].parent < 0 && ix.entries[i].time > ix.root_time {
+                ix.root_time = ix.entries[i].time
+            }
+            i = i + 1
+        }
         return move ix
     }
 
     func add<B: Bytes>(&var self, b: &B, name_at: Int, name_len: Int, mode: UInt32,
-                       nlink: UInt32, size: Int, data_at: Int) -> Result<Void, IndexError> {
+                       nlink: UInt32, time: UInt32, size: Int,
+                       data_at: Int) -> Result<Void, IndexError> {
         // The name is a canonical relative path, short enough for a mount
         // point's and a description's directory.
         if name_len == 0 || name_len + 1 > POINT_MAX { return IndexError.BadField }
@@ -171,7 +183,8 @@ extension Index {
             return IndexError.BadField
         }
         let e = Entry(name_at: name_at, name_len: name_len, base_at: base, parent: -1, kind: kind,
-                      mode: mode, nlink: nlink, size: size, data_at: data_at, id: -1)
+                      mode: mode, nlink: nlink, time: time, size: size, data_at: data_at,
+                      id: -1)
         try self.entries.push(e) catch { return IndexError.NoMemory }
         return
     }

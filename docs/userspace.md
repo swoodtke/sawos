@@ -101,7 +101,11 @@ What each file server holds:
 - **imagefs** has the archive, a read-only region of memory the builder filled
   with the description's `[archive]` entries, and a pool. An executable is
   answered as a `Memory` holding its image, which is what a process is made
-  from.
+  from. A file, a directory and a link are dated what the archive says: the
+  `time` of its entry, else the archive's `time` (`docs/formats.md`), else 0
+  (1970 in a listing, as an image that states none has always been). It is the
+  modification, change and access time alike, with 0 nanoseconds. The root has
+  no entry: it is dated the newest time of the names in it.
 - **tmpfs** has a pool for the same purpose, one for its files, and a clock for
   its timestamps. The length of the files' pool is what `/tmp` holds: a file or
   directory for each 16 KiB, two names for each of those, and the bytes in what
@@ -129,6 +133,20 @@ What each file server holds:
   given.
 - **devfs** has the right to draw random numbers, for `urandom`. `console` and
   `tty` are names for the first terminal, which it forwards to `ttyd`.
+
+  Its names (`null`, `zero`, `urandom`, the directory `term` and `/dev`
+  itself) are dated its own start, as Linux dates a device from the boot, by
+  the same offset tmpfs's times are: the clock's reading at its start plus the
+  offset `procd` holds, as the modification, change and access time with 0
+  nanoseconds. An image that binds devfs's optional `proc` client to `procd`
+  has devfs post `ClockOffset` once its mount is made, and the answer is one
+  more delivery of its loop. It does not wait for it, since `procd` answers
+  after it has launched its first programs, each of which opens the console
+  through devfs: the names are dated 0 until the answer lands, and stay 0 when
+  the image binds no `proc` and when the answer is an error. A board with
+  no RTC has offset 0, and its names count from the boot, as tmpfs's times do.
+  A program that stats a device before then sees 1970. `console` and `tty` are `ttyd`'s to answer (they are `/dev/term/0`),
+  and `ttyd` dates `/dev/term/0` 0 still.
 
 **What one process may have of a server.** An open file takes a place in its
 server's table of descriptions, and a request the server cannot answer yet (a

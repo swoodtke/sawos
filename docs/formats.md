@@ -713,9 +713,14 @@ read-only `Memory` row, to the process whose declaration has a `blob` record.
 The archive is built for a board that translates, whose every process links at
 one address, so a package in it runs in whatever region it is given. Each
 directory the entries' paths run through is in the archive, whether it is
-listed or not. Every id, time and device number in it is 0, a directory has
-two links and a file as many as it has names; a file's names follow each
-other and only the last carries the data, as `cpio` writes hard links.
+listed or not. Every id and device number in it is 0, a directory has two
+links and a file as many as it has names; a file's names follow each other and
+only the last carries the data, as `cpio` writes hard links. The time of every
+file, directory and link is the `time` its entry states, else the archive's
+`time`, else 0 (1970-01-01): an image that states none comes out as it always
+has, and an image comes out the same from the same tree, since no file takes
+the time it was built at. The file server answers it as the modification,
+change and access time, with 0 nanoseconds.
 
 - `files` -- list of entries, required without `include`. Each is an inline
   table (see `[archive] files`), in the order the archive lists them.
@@ -725,6 +730,16 @@ other and only the last carries the data, as `cpio` writes hard links.
   order: the base's, those of the parts in the order they are first reached
   (what a part includes comes before its own), the image's own. A base states
   no `include`.
+- `time` -- string, optional. The time of every entry that states none of its
+  own, in UTC: `YYYY-MM-DD` (midnight) or `YYYY-MM-DDTHH:MM:SSZ`. A day or a
+  second that does not exist, any other spelling, a time before 1970 and one
+  past 2106-02-07T06:28:15Z, which the archive's 32-bit field cannot hold, are
+  refused naming the key and the value. A part states times on its entries
+  only: `time` in a part's `[archive]` is refused. An image that extends a base
+  takes the base's `time` unless it states its own, which replaces it. A
+  product dates the archive of an image over the stock base for programs
+  (`images/std-arm64.toml`), which states none, with `time` in its own
+  `[archive]`, beside the `files` or `include` that table has.
 
 ### `[archive] files`
 
@@ -734,6 +749,9 @@ One entry of `files`. Exactly one of `package`, `link`, `dir` and `file`.
   archive (no `.`, `..`, empty component or trailing `/`, each component at
   most 255 bytes, the whole at most 4096). A path appears once, and nothing
   lies under a file.
+- `time` -- string, optional. The entry's time, written as `[archive]`'s `time`
+  is: a file, a package or a directory. A directory the paths run through has
+  the archive's time. Not on a `link`, which is its file and has the file's.
 - `package` -- path, optional. A package, in the form of a process's
   `package`, which the builder builds and whose image is the entry's bytes.
   Mode 0o755.

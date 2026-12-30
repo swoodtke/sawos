@@ -5,7 +5,7 @@
 
 import std.data.{Data}
 import sosimage.archive.{ArchiveEntry, ArchiveKind, archive_dirs, archive_nodes,
-                         archive_packages, newc, read_archive}
+                         archive_packages, newc, parse_time, read_archive}
 import sosimage.failure.{BuildError}
 import sosimage.rules.{parse_description}
 
@@ -194,7 +194,7 @@ func golden_bytes() {
     try! contents.push(text_data("hi"))
     try! contents.push(nothing())
     try! contents.push(nothing())
-    let nodes = archive_nodes(&es, &contents)
+    let nodes = archive_nodes(&es, &contents, 0)
     let bytes = try! newc(&nodes)
     let expected = "{header("00000001", "000081a4", "00000002", "00000000", "00000002")}a.{header("00000001", "000081a4", "00000002", "00000002", "00000002")}b.hi..{header("00000002", "000041c0", "00000002", "00000000", "00000002")}x.{header("00000000", "00000000", "00000001", "00000000", "0000000b")}TRAILER!!!...."
     let got = shown(&bytes)
@@ -214,7 +214,7 @@ func directories_and_order() {
     try! files.push(nothing())
     try! files.push(text_data("0123456"))
     let contents = contents_of(&es, &files)
-    let bytes = try! newc(&archive_nodes(&es, &contents))
+    let bytes = try! newc(&archive_nodes(&es, &contents, 0))
     let names = listing(&bytes)
     // A directory a path runs through is written before the path, with the
     // mode a later entry states for it, and once.
@@ -236,7 +236,7 @@ func hard_links() {
         i = i + 1
     }
     let contents = contents_of(&es, &files)
-    let bytes = try! newc(&archive_nodes(&es, &contents))
+    let bytes = try! newc(&archive_nodes(&es, &contents, 0))
     let names = listing(&bytes)
     let want = "bin:{0x41ed}:2:1:0 bin/toybox:{0x81ed}:4:2:0 bin/ls:{0x81ed}:4:2:0 bin/sh:{0x81ed}:4:2:0 bin/cat:{0x81ed}:4:2:4 etc:{0x41ed}:2:3:0 etc/x:{0x81a4}:1:4:1"
     assert(names.join(" ").equals(want), "a file's names together, the data with the last: {names.join(" ")}")
@@ -249,10 +249,96 @@ func links_into_new_directories() {
     try! files.push(text_data("ELF"))
     try! files.push(nothing())
     let contents = contents_of(&es, &files)
-    let bytes = try! newc(&archive_nodes(&es, &contents))
+    let bytes = try! newc(&archive_nodes(&es, &contents, 0))
     let names = listing(&bytes)
     let want = "bin:16877:2:1:0 usr:16877:2:2:0 usr/bin:16877:2:3:0 bin/toybox:33188:2:4:0 usr/bin/env:33188:2:4:3"
     assert(names.join(" ").equals(want), "a file's names together: {names.join(" ")}")
+}
+
+// The names of `d` with their times, as `name:seconds`.
+func times_of(d: &Data) -> Vector<String> {
+    var out = Vector<String>()
+    var at = 0
+    while {
+        let h = header_at(&d, at)
+        if h.name.equals("TRAILER!!!") {
+            assert(field(&d, at, 5) == 0, "the trailer has no time")
+            break
+        }
+        try! out.push("{h.name}:{field(&d, at, 5)}")
+        at = h.next
+    }
+    move out
+}
+
+func parsed(text: String) -> String {
+    let (seconds, fault) = parse_time(text)
+    if fault.is_empty() { "{seconds}" } else { fault }
+}
+
+func time_text() {
+    assert(parsed("1970-01-01").equals("0"), "the epoch")
+    assert(parsed("1970-01-02").equals("86400"), "a day")
+    assert(parsed("2026-12-25").equals("1798156800"), "a day is its midnight: {parsed("2026-12-25")}")
+    assert(parsed("2026-12-25T00:00:00Z").equals("1798156800"), "the same with its time")
+    assert(parsed("2000-02-29T12:34:56Z").equals("951827696"), "a leap day: {parsed("2000-02-29T12:34:56Z")}")
+    assert(parsed("2106-02-07T06:28:15Z").equals("4294967295"), "the last second the field holds")
+    assert(parsed("2024-02-29").equals("1709164800"), "a leap day of a year of four")
+    assert(parsed("2100-03-01").equals("4107542400"), "2100 is no leap year: {parsed("2100-03-01")}")
+    let form = "is not `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SSZ`"
+    assert(parsed("").contains(form), "empty")
+    assert(parsed("2026-12-25T10:00:00").contains(form), "no zone")
+    assert(parsed("2026-12-25 10:00:00Z").contains(form), "a space for the T")
+    assert(parsed("26-12-25").contains(form), "a short year")
+    assert(parsed("2026/12/25").contains(form), "slashes")
+    assert(parsed("2026-1a-25").contains(form), "a letter")
+    assert(parsed("2026-12-2/").contains(form), "a character just below the digits")
+    assert(parsed("2026/12-25").contains(form), "a slash for the first dash")
+    assert(parsed("2026-12/25").contains(form), "a slash for the second dash")
+    assert(parsed("2026-12-25T10-00:00Z").contains(form), "a dash for the first colon")
+    assert(parsed("2026-12-25T10:00-00Z").contains(form), "a dash for the second colon")
+    assert(parsed("2026-12-25T10:00:00z").contains(form), "a lower-case zone")
+    assert(parsed("2026-12-25T10:00:00+0100").contains(form), "an offset")
+    assert(parsed("2026-02-30").contains("a day that does not exist"), "a day that is none")
+    assert(parsed("2025-02-29").contains("a day that does not exist"), "no leap day")
+    assert(parsed("2100-02-29").contains("a day that does not exist"), "no leap day in 2100")
+    assert(parsed("2026-13-01").contains("a day that does not exist"), "a month that is none")
+    assert(parsed("2026-00-10").contains("a day that does not exist"), "month 0")
+    assert(parsed("2026-12-00").contains("a day that does not exist"), "day 0")
+    assert(parsed("2026-12-25T24:00:00Z").contains("a second that does not exist"), "hour 24")
+    assert(parsed("2026-12-25T10:60:00Z").contains("a second that does not exist"), "minute 60")
+    assert(parsed("2026-12-25T10:00:60Z").contains("a second that does not exist"), "second 60")
+    assert(parsed("1969-12-31T23:59:59Z").contains("is before 1970"), "before the epoch")
+    assert(parsed("2106-02-07T06:28:16Z").contains("past 2106-02-07T06:28:15Z"), "past the field")
+    assert(parsed("9999-12-31").contains("past 2106-02-07T06:28:15Z"), "far past the field")
+}
+
+func times_in_bytes() {
+    // The archive's time is each name's, a stated time is its entry's, a link
+    // is its file's, and a directory a path runs through is the archive's.
+    let es = entries("\{ path = \"/bin/a\", file = \"f\", time = \"2000-02-29T12:34:56Z\" \}, \{ path = \"/bin/b\", link = \"/bin/a\" \}, \{ path = \"/etc/c\", file = \"g\" \}, \{ path = \"/tmp\", dir = true, time = \"1970-01-02\" \}")
+    var files = Vector<Data>()
+    try! files.push(text_data("a"))
+    try! files.push(nothing())
+    try! files.push(text_data("c"))
+    try! files.push(nothing())
+    let contents = contents_of(&es, &files)
+    let stamped = try! newc(&archive_nodes(&es, &contents, 1798156800))
+    let got = times_of(&stamped).join(" ")
+    let want = "bin:1798156800 bin/a:951827696 bin/b:951827696 etc:1798156800 etc/c:1798156800 tmp:86400"
+    assert(got.equals(want), "each name's time: {got}")
+    let plain = try! newc(&archive_nodes(&es, &contents, 0))
+    let none = times_of(&plain).join(" ")
+    assert(none.equals("bin:0 bin/a:951827696 bin/b:951827696 etc:0 etc/c:0 tmp:86400"),
+           "a time stated on an entry is its own whatever the archive's: {none}")
+}
+
+func time_refusals() {
+    let ok = "\{ path = \"/a\", file = \"f\" \}"
+    expect_refusal("\{ path = \"/a\", file = \"f\", time = \"2026-02-30\" \}", "`time` of an [archive] entry is `2026-02-30`, which names a day that does not exist")
+    expect_refusal("\{ path = \"/a\", file = \"f\", time = \"yesterday\" \}", "`time` of an [archive] entry is `yesterday`, which is not `YYYY-MM-DD`")
+    expect_refusal("\{ path = \"/a\", file = \"f\", time = 5 \}", "string")
+    expect_refusal("{ok}, \{ path = \"/l\", link = \"/a\", time = \"2026-12-25\" \}", "the link `/l` states a `time`")
 }
 
 func refusals() {
@@ -305,5 +391,8 @@ func main() {
     directories_and_order()
     hard_links()
     links_into_new_directories()
+    time_text()
+    times_in_bytes()
+    time_refusals()
     refusals()
 }

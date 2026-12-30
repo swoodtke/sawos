@@ -3,7 +3,7 @@
 // would change a name or a byte answering `EROFS`.
 
 import imagefs.harness.{check, sample, tree_of}
-import imagefs.testar.{Mem}
+import imagefs.testar.{EXEC, FILE, Mem}
 import imagefs.tree.{ImageTree}
 import nscore.{NsCore, Source}
 import nscore.fake.{Lent, Net}
@@ -13,6 +13,7 @@ import nsproto.{FileKind, NsErr, Reply, Request}
 func main() {
     open_and_read()
     stat_and_statfs()
+    times()
     listing()
     links()
     read_only()
@@ -99,6 +100,40 @@ func stat_and_statfs() {
     check(sf.blocks_free == 0 && sf.files_free == 0, "and nothing free")
     check(status_of(&var net, &var core, &var fs, &Request.statfs(), "/nope") == NsErr.ENOENT,
           "statfs of a missing path")
+}
+
+/// The times the archive's headers say are the stat's modification, change and
+/// access times, with 0 nanoseconds, for a file, a name of a hard link, a
+/// directory and the root.
+func times() {
+    var m = Mem.new()
+    m.stamp(1_767_225_600)
+    m.add_dir("d")
+    // A name of a hard link that is not its last is dated as its file is.
+    m.stamp(7)
+    m.add_hard("d/a", EXEC, 2)
+    m.stamp(1_767_315_723)
+    m.add_file("d/b", EXEC, 2, 10, 1)
+    m.stamp(4_294_967_295)
+    m.add_text("top", FILE, "t")
+    m.stamp(5)
+    m.add_dir("old")
+    m.finish()
+    var net = Net.new()
+    var fs = tree_of(m)
+    var core = test_core(false)
+    let paths = ["/d/b", "/d/a", "/d", "/top", "/old", "/"]
+    let wants: [UInt64; 6] = [1_767_315_723, 1_767_315_723, 1_767_225_600, 4_294_967_295, 5,
+                              4_294_967_295]
+    for k in 0..6 {
+        let e = net.call(0, Source.Ns, &Request.stat(0), 1, Lent.text(paths[k]), Lent.absent())
+        serve(&var net, 0, &var core, &var fs)
+        let st = try! Reply.stat_of(&net.reply(e))
+        check(st.mtime_sec == wants[k] && st.ctime_sec == wants[k] && st.atime_sec == wants[k],
+              "the time of {paths[k]} is its header's: {st.mtime_sec} {st.ctime_sec} {st.atime_sec}")
+        check(st.mtime_nsec == 0 && st.ctime_nsec == 0 && st.atime_nsec == 0,
+              "its nanoseconds are 0")
+    }
 }
 
 func listing() {

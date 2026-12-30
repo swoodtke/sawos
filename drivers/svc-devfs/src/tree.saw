@@ -16,6 +16,10 @@
 //! `urandom` reads the kernel's generator. While the generator has no seed the
 //! read retries on a timer of its own and answers once it has one, so a read
 //! never answers bytes the kernel did not draw.
+//!
+//! Every node is dated the one `start` the tree is given (`set_start`), as the
+//! modification, change and access time with 0 nanoseconds: 0 until it is.
+//! `NsCore` never changes a node, so the time is the server's start.
 
 import nscore.path.{Path}
 import nscore.tree.{Buf, DirChunk, FileId, Found, NsTree, Opening}
@@ -107,12 +111,12 @@ func rdev_of(id: Int) -> UInt64 {
     0
 }
 
-func stat_of(id: Int) -> NsStat {
+func stat_of(id: Int, time: UInt64) -> NsStat {
     var mode = S_IFCHR | 0x1B6
     if node_kind(id) == FileKind.Directory { mode = S_IFDIR | 0x1ED }
     NsStat(dev: 0, rdev: rdev_of(id),
            kind: node_kind(id), mode: mode, nlink: 1, ino: id as UInt64, size: 0, blocks: 0,
-           atime_sec: 0, atime_nsec: 0, mtime_sec: 0, mtime_nsec: 0, ctime_sec: 0,
+           atime_sec: time, atime_nsec: 0, mtime_sec: time, mtime_nsec: 0, ctime_sec: time,
            ctime_nsec: 0)
 }
 
@@ -121,13 +125,21 @@ public struct DevTree {
     /// waits for the generator's seed on.
     waiter: Waiter,
     timer: Timer,
+    /// The seconds every node is dated: the server's start by the realtime
+    /// clock, 0 until that is known.
+    start: UInt64,
 }
 
 extension DevTree: NoCopy {}
 
 extension DevTree {
     public static func new(waiter: Waiter, timer: Timer) -> DevTree {
-        DevTree(waiter: move waiter, timer: move timer)
+        DevTree(waiter: move waiter, timer: move timer, start: 0)
+    }
+
+    /// Dates every node `seconds` from now on.
+    public func set_start(&var self, seconds: UInt64) {
+        self.start = seconds
     }
 
     /// What a creating or removing op on `path` answers: the name's absence,
@@ -186,7 +198,7 @@ extension DevTree: NsTree {
             case Stat -> {
                 let w = walk(&a)
                 if w.id < 0 { return missing(&w) }
-                return Reply.stat(&stat_of(w.id))
+                return Reply.stat(&stat_of(w.id, self.start))
             },
             case Access -> {
                 let w = walk(&a)
@@ -265,7 +277,9 @@ extension DevTree: NsTree {
         return NsErr.EINVAL
     }
 
-    func fstat(&self, file: FileId) -> Result<NsStat, NsErr> { stat_of(file.id as Int) }
+    func fstat(&self, file: FileId) -> Result<NsStat, NsErr> {
+        stat_of(file.id as Int, self.start)
+    }
 
     func readdir(&self, file: FileId, cookie: UInt64, len: Int,
                  into: &var Buf) -> Result<DirChunk, NsErr> {
@@ -283,7 +297,7 @@ extension DevTree: NsTree {
                     if at == 0 { return NsErr.EINVAL }
                     return DirChunk(len: at, next: id as UInt64)
                 }
-                into.put_entry(at, node_kind(id), name.len(), stat_of(id).ino, (id + 1) as UInt64)
+                into.put_entry(at, node_kind(id), name.len(), stat_of(id, 0).ino, (id + 1) as UInt64)
                 var j = 0
                 while j < name.len() {
                     into.bytes[Buf.name_at(at) + j] = name.byte_at(j)
