@@ -1,7 +1,10 @@
 # Job control: ^Z, fg, bg, and a terminal that only the front reads
 
-A design for the owner's decision (SO-366). Nothing in the tree is built or
-changed. Written against sawos main at `3e2876c1f`, the toolchain pinned by
+The design of job control (SO-366). **Approved by the owner on Dec 30, 2026, with
+its recommendations**; of question 2 they said: no special handling for a
+program that takes `^Z` as a byte, a second terminal is fine. Section 8's units
+are the work. When it was written nothing in the tree was built or changed:
+it was written against sawos main at `3e2876c1f`, the toolchain pinned by
 `sawlang.pin` (0.40.0, checkout `48744f2`), and sawbox as checked out on
 Dec 29.
 
@@ -55,7 +58,7 @@ four small calls are asked of sawlang (Section 6).
 - **Seven patches and a document** on our side, in a chain (Section 8), then
   sawlang's four calls and sawbox's shell.
 
-**Yours to decide**
+**Decided, as recommended**
 
 1. **What does `^Z` send?** *`SIGTSTP`, and a second `^Z` while a member of
    the group has not stopped sends `SIGSTOP`.* The first is what every
