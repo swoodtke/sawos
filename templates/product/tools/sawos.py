@@ -105,6 +105,23 @@ def publish(tmp, dest):
     return dest
 
 
+def git_env(env):
+    """`env` without the variables that name a repository of the caller's (a
+    git hook sets several, the index among them), which each `git` here would
+    read and write in place of its own."""
+    r = subprocess.run(["git", "rev-parse", "--local-env-vars"],
+                       capture_output=True, text=True, env=env)
+    if r.returncode != 0:
+        raise Refusal(f"`git rev-parse --local-env-vars` failed:\n{r.stderr}")
+    local = r.stdout.split()
+    return {k: v for k, v in env.items() if k not in local}
+
+
+# What a fetch takes of a person's own git settings is how it reaches a
+# server, and neither how a checkout's bytes are changed nor their hooks.
+GIT_PLAIN = ("-c", "core.autocrlf=false", "-c", "core.hooksPath=/dev/null")
+
+
 def fetch(sha, env):
     """The sawos tree at `sha`, from the cache or fetched into it.
 
@@ -124,11 +141,12 @@ def fetch(sha, env):
         raise Refusal(f"fetching sawos {sha} needs `git`, and there is none "
                       "on your PATH; install it, or name a sawos tree with "
                       "SAWOS_ROOT")
+    outside = git_env(env)
     tmp = partial(cache, sha)
 
     def git(*args):
-        r = subprocess.run(["git", *args], cwd=tmp, capture_output=True,
-                           text=True)
+        r = subprocess.run(["git", *GIT_PLAIN, *args], cwd=tmp,
+                           capture_output=True, text=True, env=outside)
         if r.returncode != 0:
             shutil.rmtree(tmp, ignore_errors=True)
             raise Refusal(f"fetching sawos {sha} failed:\n  $ git "

@@ -17396,6 +17396,84 @@ def _product_rows(scratch, builder_before):
                                   {"SAWOS_CACHE": cache, "PATH": empty}), 1,
                         "is in the sawos cache and is not a sawos tree")
 
+    def fetch_of(name, settings, hook=False, index=False):
+        """Run a copy of `tools/sawos.py` that fetches a commit of a repository
+        of the row's own, named by the person's global configuration in place
+        of the real upstream, with `settings` in that configuration, a
+        `post-checkout` hook that fails when `hook`, and the index of another
+        repository named by `GIT_INDEX_FILE` when `index`. Answer why the
+        fetch failed, or the caller's index or the fetched bytes were not as
+        they must be."""
+        local = subprocess.run(["git", "rev-parse", "--local-env-vars"],
+                               check=True, capture_output=True,
+                               text=True).stdout.split()
+        env = {k: v for k, v in os.environ.items() if k not in local}
+        with open(os.path.join(product, "tools", "sawos.py")) as f:
+            url = re.search(r'^UPSTREAM_URL = "([^"]*)"', f.read(),
+                            re.M).group(1)
+
+        def git(repo, *args):
+            return subprocess.run(
+                ["git", "-c", "user.name=sawos", "-c", "user.email=s@localhost",
+                 "-c", "commit.gpgsign=false", *args], cwd=repo, check=True,
+                env=env, capture_output=True, text=True).stdout.strip()
+
+        def repo_of(rel, files):
+            repo = os.path.join(scratch, f"{name}-{rel}")
+            os.makedirs(repo)
+            for file, text in files.items():
+                os.makedirs(os.path.dirname(os.path.join(repo, file)),
+                            exist_ok=True)
+                with open(os.path.join(repo, file), "w") as f:
+                    f.write(text)
+            git(repo, "init", "-q")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-q", "-m", "one")
+            return repo, git(repo, "rev-parse", "HEAD")
+
+        text = "import sys\nsys.exit(0)\n"
+        upstream, sha = repo_of("up", {"tools/product.py": text})
+        theirs, _ = repo_of("theirs", {"mine.txt": "mine\n"})
+        their_index = os.path.join(theirs, ".git", "index")
+        with open(their_index, "rb") as f:
+            whole = f.read()
+        config = os.path.join(scratch, f"{name}-config")
+        lines = [f'[url "file://{upstream}"]\n\tinsteadOf = {url}\n',
+                 *settings]
+        if hook:
+            hooks = os.path.join(scratch, f"{name}-hooks")
+            os.makedirs(hooks)
+            with open(os.path.join(hooks, "post-checkout"), "w") as f:
+                f.write("#!/bin/sh\nexit 1\n")
+            os.chmod(os.path.join(hooks, "post-checkout"), 0o755)
+            lines.append(f"[core]\n\thooksPath = {hooks}\n")
+        with open(config, "w") as f:
+            f.writelines(lines)
+        path = bare(name, f'sha = "{sha}"\n')
+        cache = os.path.join(scratch, f"{name}-cache")
+        more = {"SAWOS_CACHE": cache, "GIT_CONFIG_GLOBAL": config}
+        if index:
+            more["GIT_INDEX_FILE"] = their_index
+        r = _sawos_py(path, ["frobnicate"], more)
+        if r.returncode != 0:
+            return f"the fetch did not reach the tree: {r.stderr}"
+        with open(os.path.join(cache, sha, "tools", "product.py"), "rb") as f:
+            if f.read() != text.encode():
+                return "the cached commit's bytes are not the commit's"
+        with open(their_index, "rb") as f:
+            if f.read() != whole:
+                return "the caller's index was written"
+        return None
+
+    def fetch_leaves_index():
+        return fetch_of("fetch-index", [], index=True)
+
+    def fetch_keeps_bytes():
+        return fetch_of("fetch-crlf", ["[core]\n\tautocrlf = true\n"])
+
+    def fetch_runs_no_hook():
+        return fetch_of("fetch-hook", [], hook=True)
+
     def fetch_needs_git():
         path = bare("no-git", f'sha = "{head}"\n')
         return _refused(_sawos_py(path, ["build"], offline("no-git")), 1,
@@ -18382,6 +18460,9 @@ held = tool.make_products(
         ("sawos_pinned_from_cache", pinned_from_cache),
         ("sawos_cache_not_sawos", cache_not_sawos),
         ("sawos_fetch_needs_git", fetch_needs_git),
+        ("sawos_fetch_leaves_index", fetch_leaves_index),
+        ("sawos_fetch_keeps_bytes", fetch_keeps_bytes),
+        ("sawos_fetch_runs_no_hook", fetch_runs_no_hook),
         ("sawos_fetch_publishes", fetch_publishes),
         ("product_unknown_image", product_refused(
             ["test", "nosuch"], "there is no image `nosuch`")),

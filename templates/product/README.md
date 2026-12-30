@@ -244,6 +244,10 @@ fetched once into `~/.cache/sawos/<sha>/` (`SAWOS_CACHE` moves it). The
 sawlang toolchain is the one the sawos tree pins; `SAWLANG_ROOT` overrides
 it, as it does in sawos itself.
 
+`tools/sawos.py` is a copy and knows no command, so a newer one is taken from
+sawos's `templates/product/tools/sawos.py` at the commit you pin; `python3
+tools/product.py new` of that tree writes the same file.
+
 ## Writing a process
 
 A process is written with an ordinary `main`, as `hello/src/main.saw` and
