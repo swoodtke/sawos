@@ -903,6 +903,9 @@ struct Connection {
     ready: UInt64,
     /// For a listener, the most connections it has made and not handed out.
     backlog: Int,
+    /// The connection ended since the table last released the places of those
+    /// that did (`Table.release_ended`).
+    ended_now: Bool,
 }
 
 extension Connection {
@@ -939,7 +942,7 @@ extension Connection {
                    keep_interval: KEEPALIVE_INTERVAL_MS,
                    keep_probes: KEEPALIVE_PROBES, listener: -1,
                    accepted: false,
-                   listener_gen: 0, ready: 0, backlog: 0)
+                   listener_gen: 0, ready: 0, backlog: 0, ended_now: false)
     }
 
     /// A connection in `state` from `local` to `remote` whose SYN is at
@@ -1421,6 +1424,7 @@ extension Connection {
     func end(&var self, why: CallError) {
         self.state = State.Closed
         self.ended = why
+        self.ended_now = true
         self.timer_on = false
         self.persist_on = false
         self.kept = (why == CallError.Reset || why == CallError.TimedOut ||
@@ -2431,6 +2435,9 @@ public struct Table {
     /// How many closed connections with bytes unsent or unacknowledged a
     /// connection of our own took the place of.
     private lost: UInt32,
+    /// The places of connections that end are held back from new ones
+    /// (`hold_ended`).
+    private holding: Bool,
 }
 
 extension Table {
@@ -2441,7 +2448,8 @@ extension Table {
               generations: [0; CONNECTIONS], min_rto: min_rto_ms,
               port_f0: 0, port_f1: 0, port_g0: 0, port_g1: 0,
               ports_keyed: false, buckets: [0; PORT_BUCKETS],
-              queue_tail: QUEUE_START + 1, queue_head: QUEUE_START, lost: 0)
+              queue_tail: QUEUE_START + 1, queue_head: QUEUE_START, lost: 0,
+              holding: false)
     }
 
     /// Gives the table the keys its ephemeral ports are drawn under (RFC
@@ -2767,6 +2775,35 @@ extension Table {
                       self.slots[i].local.addr == addr {
                 self.slots[i].reset_owed = false
             }
+            i = i + 1
+        }
+    }
+
+    /// Keeps the place of every connection that ended since the marks were
+    /// last cleared (`release_ended`) from being taken by a new one, until
+    /// they are. A connection that ends keeps its place's id answering why only
+    /// until the place is taken, and whoever holds the id learns of the end
+    /// between the stack's calls. A call that makes connections inside itself
+    /// after ending others, as a segment looped to the stack does, would
+    /// take a place before its holder knew: it holds the places meanwhile,
+    /// and a connection that finds none is refused as one finds a full table.
+    public func hold_ended(&var self) {
+        self.holding = true
+    }
+
+    /// Gives back the places `hold_ended` kept, and clears the marks of every
+    /// connection that ended: whoever holds an id has heard of it by now. An
+    /// end on a path that does not flush keeps its mark into the next call,
+    /// which only holds its place longer.
+    public func release_ended(&var self) {
+        self.holding = false
+        self.clear_ended()
+    }
+
+    func clear_ended(&var self) {
+        var i = 0
+        while i < CONNECTIONS {
+            self.slots[i].ended_now = false
             i = i + 1
         }
     }
@@ -3120,7 +3157,9 @@ extension Table {
     }
 
     /// The slot a new connection takes, or `None`. A CLOSED slot with no
-    /// reset owed and no bytes kept for reading is first. Without one, the
+    /// reset owed, no bytes kept for reading and, while the places of ended
+    /// connections are held (`hold_ended`), none that ended in the meantime,
+    /// is first. Without one, the
     /// slot of the connection in TIME-WAIT that has no bytes its application
     /// can still read, the longest there, which has nothing to lose; then the
     /// slot of a connection that is closed (its application is gone) and the
@@ -3131,7 +3170,8 @@ extension Table {
         var i = 0
         while i < CONNECTIONS {
             if self.slots[i].state == State.Closed &&
-               not self.slots[i].reset_owed && not self.slots[i].kept {
+               not self.slots[i].reset_owed && not self.slots[i].kept &&
+               not (self.holding && self.slots[i].ended_now) {
                 return i
             }
             i = i + 1

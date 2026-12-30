@@ -1,0 +1,333 @@
+// Random lives of a stack that talks to itself, with an interface and without
+// one: connections to 127.0.0.1, to another address of 127.0.0.0/8 and to the
+// interface's own address are made, written, read, shut down, closed and
+// aborted at random, time passes, and the address goes and comes back. A model
+// keeps what each end wrote, and after every call it takes over the ending of
+// each end the way a server of sockets does. What it holds:
+//
+//   - every byte read is the byte the peer wrote at that place;
+//   - nothing reaches the wire, and the loopback queue never holds more than
+//     its size;
+//   - an end whose connection ended with no FIN from the peer or from itself
+//     is told as an error, never as an orderly end, whatever the same call
+//     did with the place it left;
+//   - when every end has been closed and the time has passed, every place of
+//     the table is free again.
+
+import netstack.{CallError, Config, ConnId, Delivery, Ipv4Addr, MacAddr,
+                 Sink, SinkError, SocketAddr, Stack}
+import netstack.tcpconn.{CONNECTIONS, INITIAL_RTO_MS, State, TIME_WAIT_MS}
+import netstack.tcpout.{LOOP_SEGMENTS}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func ip_a() -> Ipv4Addr { Ipv4Addr(a: 10, b: 0, c: 0, d: 1) }
+
+func config(addr: Ipv4Addr) -> Config {
+    try! Config(addr: addr, netmask: Ipv4Addr(a: 255, b: 255, c: 255, d: 0),
+                gateway: Ipv4Addr(a: 10, b: 0, c: 0, d: 254))
+}
+
+struct Wire {
+    frames: Int,
+}
+
+extension Wire: Sink {
+    func transmit(&var self, frame: &[UInt8]) -> Result<Void, SinkError> {
+        self.frames = self.frames + 1
+        return
+    }
+
+    func deliver(&var self, delivery: Delivery,
+                 data: &[UInt8]) -> Result<Void, SinkError> {
+        return
+    }
+}
+
+func port_key() -> [UInt8; 32] {
+    var k: [UInt8; 32] = [0; 32]
+    var i = 0
+    while i < 32 {
+        k[i] = (i * 7 + 5) as UInt8
+        i = i + 1
+    }
+    k
+}
+
+func key() -> [UInt8; 16] {
+    var k: [UInt8; 16] = [0; 16]
+    var i = 0
+    while i < 16 {
+        k[i] = (i * 3 + 1) as UInt8
+        i = i + 1
+    }
+    k
+}
+
+struct Dice { s: UInt64 }
+
+extension Dice {
+    func below(&var self, n: Int) -> Int {
+        self.s = self.s &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+        (((self.s >> 29) ^ (self.s >> 3)) % (n as UInt64)) as Int
+    }
+}
+
+func pat(k: Int, salt: Int) -> UInt8 { ((k * 7 + salt) % 251) as UInt8 }
+
+/// One end of a connection, as the model knows it.
+struct End {
+    id: ConnId,
+    /// The end of the same connection, or -1 while the handshake is not done.
+    peer: Int,
+    /// Another number for each end's bytes.
+    salt: Int,
+    wrote: Int,
+    read: Int,
+    /// Its own close, abort or shutdown of the sending side, which sends a
+    /// FIN (a close that leaves bytes unread sends a reset instead, which a
+    /// peer's end is told as one).
+    fin: Bool,
+    /// The application let it go: nothing more is asked of it.
+    closed: Bool,
+    /// The ending was taken over, and the id let go.
+    absorbed: Bool,
+}
+
+struct Model {
+    ends: Vector<End>,
+    salts: Int,
+}
+
+extension Model: NoCopy {}
+
+/// The ends of the connections the stack has handed to the model's listener
+/// and clients, matched by their addresses.
+func match_up(s: &var Stack, l: ConnId, m: &var Model) {
+    while {
+        let child = try s.tcp_accept(l) catch { return }
+        let st = try! s.tcp_status(child)
+        let salt = m.salts
+        m.salts = m.salts + 1
+        var peer = -1
+        var i = 0
+        while i < m.ends.len() {
+            if m.ends[i].peer == -1 && not m.ends[i].absorbed {
+                if let c = try? s.tcp_status(m.ends[i].id) {
+                    if c.local == st.remote && c.remote == st.local {
+                        peer = i
+                    }
+                }
+            }
+            i = i + 1
+        }
+        try! m.ends.push(End(id: child, peer: peer, salt: salt, wrote: 0,
+                             read: 0, fin: false, closed: false,
+                             absorbed: false))
+        if peer >= 0 {
+            m.ends[peer].peer = m.ends.len() - 1
+        }
+    }
+}
+
+/// Takes over the ending of every end whose connection is CLOSED and holds no
+/// bytes unread, as a server of sockets does after each call, and holds what
+/// it was told to the model.
+func absorb(s: &Stack, m: &var Model) {
+    var i = 0
+    while i < m.ends.len() {
+        if not m.ends[i].absorbed && not m.ends[i].closed &&
+           s.tcp_state(m.ends[i].id) == State.Closed {
+            var probe: [UInt8; 1] = [0]
+            let unread = match s.tcp_peek(m.ends[i].id, &var probe) {
+                case Ok(n) -> n > 0,
+                case Err(_) -> false,
+            }
+            if not unread {
+                m.ends[i].absorbed = true
+                let why = match s.tcp_status(m.ends[i].id) {
+                    case Err(e) -> e,
+                    case Ok(_) -> CallError.NoConnection,
+                }
+                if why == CallError.NoConnection {
+                    let p = m.ends[i].peer
+                    // A connection never made has no peer to finish it.
+                    check(m.ends[i].fin && (p < 0 || m.ends[p].fin),
+                          "an end that nobody finished is not told as an orderly end")
+                }
+            }
+        }
+        i = i + 1
+    }
+}
+
+func pick_target(d: &var Dice, up: Bool) -> SocketAddr {
+    let k = d.below(if up { 3 } else { 2 })
+    let addr = if k == 0 {
+        Ipv4Addr.loopback()
+    } else if k == 1 {
+        Ipv4Addr(a: 127, b: (d.below(200) + 1) as UInt8, c: 0, d: 5)
+    } else {
+        ip_a()
+    }
+    SocketAddr(addr: addr, port: 7)
+}
+
+/// What the lives did, so that a run that did nothing is not a pass.
+struct Tally {
+    pairs: Int,
+    bytes: Int,
+    ended: Int,
+}
+
+func life(seed: Int, up: Bool, t: &var Tally) {
+    var d = Dice(s: (seed as UInt64) &* 2_654_435_761 &+ 11)
+    var w = Wire(frames: 0)
+    var s = Stack(mac: MacAddr(octets: [0x02, 0, 0, 0, 0, 0x0A]))
+    let k = key()
+    s.tcp_secret(&k)
+    let pk = port_key()
+    s.port_secret(&pk)
+    var leased = up
+    if up {
+        s.configure(config(ip_a()), &var w)
+    }
+    w.frames = 0
+    let l = try! s.tcp_listen(7)
+    var m = Model(ends: Vector<End>(), salts: 0)
+    var now: UInt64 = 0
+    var buf: [UInt8; 1500] = [0; 1500]
+    var step = 0
+    while step < 160 {
+        step = step + 1
+        let op = d.below(100)
+        let n = m.ends.len()
+        let i = if n == 0 { 0 } else { d.below(n) }
+        if op < 15 || n == 0 {
+            let to = pick_target(&var d, leased)
+            if let id = try? s.tcp_connect(to, now, &var w) {
+                try! m.ends.push(End(id: id, peer: -1, salt: m.salts, wrote: 0,
+                                     read: 0, fin: false, closed: false,
+                                     absorbed: false))
+                m.salts = m.salts + 1
+            }
+        } else if op < 45 {
+            let e = m.ends[i]
+            if e.peer >= 0 && not e.closed && not e.absorbed {
+                let len = 1 + d.below(1400)
+                var j = 0
+                while j < len {
+                    buf[j] = pat(e.wrote + j, e.salt)
+                    j = j + 1
+                }
+                if let took = try? s.tcp_write(e.id, &buf[..len], now, &var w) {
+                    m.ends[i].wrote = e.wrote + took
+                }
+            }
+        } else if op < 75 {
+            let e = m.ends[i]
+            if e.peer >= 0 && not e.closed {
+                let len = 1 + d.below(1500)
+                if let got = try? s.tcp_read(e.id, &var buf[..len], now,
+                                             &var w) {
+                    let p = m.ends[e.peer]
+                    var j = 0
+                    while j < got {
+                        check(buf[j] == pat(e.read + j, p.salt),
+                              "seed {seed}: byte {e.read + j} of the peer's stream")
+                        j = j + 1
+                    }
+                    check(e.read + got <= p.wrote,
+                          "seed {seed}: no more is read than was written")
+                    m.ends[i].read = e.read + got
+                    t.bytes = t.bytes + got
+                }
+            }
+        } else if op < 82 {
+            if not m.ends[i].closed {
+                let _ = s.tcp_close(m.ends[i].id, now, &var w)
+                m.ends[i].closed = true
+                m.ends[i].fin = true
+            }
+        } else if op < 86 {
+            if not m.ends[i].closed {
+                let _ = s.tcp_abort(m.ends[i].id, now, &var w)
+                m.ends[i].closed = true
+            }
+        } else if op < 90 {
+            if not m.ends[i].closed {
+                if let _ = try? s.tcp_shutdown(m.ends[i].id, now, &var w) {
+                    m.ends[i].fin = true
+                }
+            }
+        } else if op < 96 {
+            now = now + (d.below(3) as UInt64) * INITIAL_RTO_MS
+            s.poll(now, &var w)
+        } else if up {
+            if leased {
+                s.deconfigure()
+                leased = false
+            } else {
+                s.configure(config(ip_a()), &var w)
+                w.frames = 0
+                leased = true
+            }
+        }
+        match_up(&var s, l, &var m)
+        absorb(&s, &var m)
+        check(w.frames == 0, "seed {seed}: nothing reached the wire")
+        check(s.loop_peak() <= LOOP_SEGMENTS,
+              "seed {seed}: the queue kept to its size")
+    }
+    var made = 0
+    var j = 0
+    while j < m.ends.len() {
+        if m.ends[j].peer >= 0 { made = made + 1 }
+        if m.ends[j].absorbed { t.ended = t.ended + 1 }
+        j = j + 1
+    }
+    t.pairs = t.pairs + made / 2
+    // Everything ends: each end closed, the time passed, every place free.
+    var i = 0
+    while i < m.ends.len() {
+        if not m.ends[i].closed {
+            let _ = s.tcp_close(m.ends[i].id, now, &var w)
+            m.ends[i].closed = true
+        }
+        i = i + 1
+    }
+    let _ = s.tcp_close(l, now, &var w)
+    now = now + 2 * TIME_WAIT_MS
+    s.poll(now, &var w)
+    s.poll(now + 1, &var w)
+    check(s.tcp_kept() == 0, "seed {seed}: no place is kept")
+    var free = 0
+    var port: UInt16 = 100
+    while free < CONNECTIONS {
+        if let _ = try? s.tcp_listen_on(Ipv4Addr.loopback(), port, 1) {
+            free = free + 1
+        } else {
+            break
+        }
+        port = port + 1
+    }
+    check(free == CONNECTIONS, "seed {seed}: {free} places are free of {CONNECTIONS}")
+    check(w.frames == 0, "seed {seed}: and still nothing on the wire")
+}
+
+func main() {
+    var seed = 1
+    var t = Tally(pairs: 0, bytes: 0, ended: 0)
+    while seed <= 300 {
+        life(seed, false, &var t)
+        life(seed, true, &var t)
+        seed = seed + 1
+    }
+    check(t.pairs > 1000 && t.bytes > 1_000_000 && t.ended > 500,
+          "the lives did something: {t.pairs} connections, {t.bytes} bytes, {t.ended} ends")
+}

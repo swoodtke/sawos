@@ -720,6 +720,34 @@ func ipv4_refusals() {
                            SocketAddr(addr: ip_a(), port: 9), &data)
     check(refused(&from_us, Drop.IpBadSource), "a datagram from our own address")
 
+    // A loopback address is on no wire: not as a source, nor as a destination,
+    // to any protocol, whether or not the stack has an address.
+    let lo = Ipv4Addr.loopback()
+    let from_lo = udp_from(SocketAddr(addr: lo, port: 5000), mac_a(),
+                           SocketAddr(addr: ip_a(), port: 7), &data)
+    check(refused(&from_lo, Drop.IpLoopback), "a datagram from 127.0.0.1")
+    let from_lo_net = udp_from(SocketAddr(addr: Ipv4Addr(a: 127, b: 9, c: 9, d: 9),
+                                          port: 5000), mac_a(),
+                               SocketAddr(addr: ip_a(), port: 7), &data)
+    check(refused(&from_lo_net, Drop.IpLoopback), "from another of 127.0.0.0/8")
+    let to_lo = udp_from(SocketAddr(addr: ip_b(), port: 5000), mac_a(),
+                         SocketAddr(addr: lo, port: 7), &data)
+    check(refused(&to_lo, Drop.IpLoopback), "a datagram to 127.0.0.1")
+    let syn_from_lo = ip_frame(mac_a(), lo, ip_a(), 6, &data)
+    check(refused(&syn_from_lo, Drop.IpLoopback), "a TCP segment from 127.0.0.1")
+    let echo_from_lo = echo_from(lo, mac_a(), ip_a())
+    check(refused(&echo_from_lo, Drop.IpLoopback), "an echo from 127.0.0.1")
+    var bare = Stack(mac: mac_a())
+    let bare_from_lo = udp_from(SocketAddr(addr: lo, port: 5000),
+                                MacAddr.broadcast(),
+                                SocketAddr(addr: Ipv4Addr.broadcast(), port: 68),
+                                &data)
+    feed(&var bare, &from_lo, 0, &var r)
+    feed(&var bare, &to_lo, 0, &var r)
+    feed(&var bare, &bare_from_lo, 0, &var r)
+    check(dropped(&bare, Drop.IpLoopback, 3) && r.sent_only(0),
+          "with no address, the same, and a broadcast from 127.0.0.1 too")
+
     let gre = ip_frame(mac_a(), ip_b(), ip_a(), 47, &data)
     check(refused(&gre, Drop.IpProtocol), "GRE")
     let zero = ip_frame(mac_a(), ip_b(), ip_a(), 0, &data)
@@ -1029,8 +1057,12 @@ func sends() {
     let group = SocketAddr(addr: Ipv4Addr(a: 224, b: 0, c: 0, d: 1), port: 9)
     check(fails(s.udp_send(socket.id, group, &data, 0, &var r),
                 SendError.BadAddress), "a multicast group")
-    check(fails(s.udp_send(socket.id, SocketAddr(addr: ip_a(), port: 9), &data, 0,
-                           &var r), SendError.BadAddress), "our own address")
+    r.clear()
+    check(match s.udp_send(socket.id, SocketAddr(addr: ip_a(),
+                                                 port: socket.port), &data, 0,
+                           &var r) { case Ok(_) -> true, case Err(_) -> false },
+          "our own address is the stack's, carried back in it")
+    check(r.frames.len() == 0 && r.got.len() == 1, "and not sent")
 
     // Broadcasts go to every station, with nothing to resolve.
     r.clear()
@@ -1132,8 +1164,11 @@ func sends() {
                 SendError.BadAddress), "a ping to no address")
     check(fails(s4.ping(Ipv4Addr(a: 239, b: 1, c: 1, d: 1), 1, 1, &payload, 0,
                         &var r4), SendError.BadAddress), "a ping to a group")
-    check(fails(s4.ping(ip_a(), 1, 1, &payload, 0, &var r4), SendError.BadAddress),
-          "a ping to ourselves")
+    r4.clear()
+    check(match s4.ping(ip_a(), 1, 1, &payload, 0, &var r4) {
+              case Ok(_) -> true, case Err(_) -> false },
+          "a ping to ourselves is answered by us")
+    check(r4.frames.len() == 0 && r4.got.len() == 1, "and sends nothing")
 }
 
 // -----------------------------------------------------------------------------

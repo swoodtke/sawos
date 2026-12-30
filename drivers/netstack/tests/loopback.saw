@@ -1,0 +1,620 @@
+// A stack talks to itself: 127.0.0.0/8 and the interface's own address, with
+// an interface and without one. A TCP connection to either takes two places
+// of the table and is whole before the call that made it returns; UDP
+// datagrams and echoes are handed straight to the sockets; nothing reaches the
+// wire, and nothing is queued without bound.
+//
+// 10.0.0.1 is the stack, 02:00:00:00:00:0a, on 10.0.0.0/24 with its gateway at
+// 10.0.0.254: a datagram that wrongly left for 127.0.0.1 would go to the
+// gateway, where the wire would show it.
+
+import netstack.{CallError, Config, ConnId, Count, Delivery, Drop, Ipv4Addr,
+                 MacAddr, OpenError, SendError, Sink, SinkError, SocketAddr,
+                 Stack, TcpDrop}
+import netstack.tcpconn.{CONNECTIONS, INITIAL_RTO_MS, SegmentError, State}
+import netstack.tcpout.{LOOP_SEGMENTS, Outbox}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func mac_a() -> MacAddr { MacAddr(octets: [0x02, 0, 0, 0, 0, 0x0A]) }
+func ip_a() -> Ipv4Addr { Ipv4Addr(a: 10, b: 0, c: 0, d: 1) }
+func ip_b() -> Ipv4Addr { Ipv4Addr(a: 10, b: 0, c: 0, d: 2) }
+func lo() -> Ipv4Addr { Ipv4Addr.loopback() }
+func lo5() -> Ipv4Addr { Ipv4Addr(a: 127, b: 1, c: 2, d: 3) }
+
+func config(addr: Ipv4Addr) -> Config {
+    try! Config(addr: addr, netmask: Ipv4Addr(a: 255, b: 255, c: 255, d: 0),
+                gateway: Ipv4Addr(a: 10, b: 0, c: 0, d: 254))
+}
+
+/// What a datagram handed up held.
+struct Got {
+    delivery: Delivery,
+    data: [UInt8; 32],
+    len: Int,
+}
+
+/// The device and the sockets: it counts the frames it is given, which is
+/// none of these tests' business, and keeps what is handed up.
+struct Wire {
+    frames: Int,
+    got: Vector<Got>,
+    deliver_full: Bool,
+}
+
+extension Wire: NoCopy {}
+
+extension Wire {
+    static func fresh() -> Wire {
+        Wire(frames: 0, got: Vector<Got>(), deliver_full: false)
+    }
+}
+
+extension Wire: Sink {
+    func transmit(&var self, frame: &[UInt8]) -> Result<Void, SinkError> {
+        self.frames = self.frames + 1
+        return
+    }
+
+    func deliver(&var self, delivery: Delivery,
+                 data: &[UInt8]) -> Result<Void, SinkError> {
+        if self.deliver_full {
+            return SinkError.Full
+        }
+        var g = Got(delivery: delivery, data: [0; 32], len: data.len())
+        var i = 0
+        while i < data.len() && i < 32 {
+            g.data[i] = data[i]
+            i = i + 1
+        }
+        try! self.got.push(g)
+        return
+    }
+}
+
+func port_key() -> [UInt8; 32] {
+    var k: [UInt8; 32] = [0; 32]
+    var i = 0
+    while i < 32 {
+        k[i] = (i * 7 + 5) as UInt8
+        i = i + 1
+    }
+    k
+}
+
+func key() -> [UInt8; 16] {
+    var k: [UInt8; 16] = [0; 16]
+    var i = 0
+    while i < 16 {
+        k[i] = (i * 3 + 1) as UInt8
+        i = i + 1
+    }
+    k
+}
+
+/// A keyed stack: with the interface's address when `up`, and without any
+/// otherwise. The wire's count is cleared, so that it counts what comes after.
+func stack(up: Bool, w: &var Wire) -> Stack {
+    var s = Stack(mac: mac_a())
+    let k = key()
+    s.tcp_secret(&k)
+    let pk = port_key()
+    s.port_secret(&pk)
+    if up {
+        s.configure(config(ip_a()), &var w)
+    }
+    w.frames = 0
+    s
+}
+
+func pat(k: Int, salt: Int) -> UInt8 { ((k * 7 + salt) % 251) as UInt8 }
+
+func refused_call<T>(r: Result<T, CallError>, reason: CallError) -> Bool {
+    match r {
+        case Err(e) -> e == reason,
+        case Ok(_) -> false,
+    }
+}
+
+func refused_open(r: Result<ConnId, OpenError>, reason: OpenError) -> Bool {
+    match r {
+        case Err(e) -> e == reason,
+        case Ok(_) -> false,
+    }
+}
+
+func sent(r: Result<Void, SendError>) -> Bool {
+    match r {
+        case Ok(_) -> true,
+        case Err(_) -> false,
+    }
+}
+
+/// The ends of a connection to the stack itself: the client's, and the one
+/// the listener took.
+struct Ends {
+    client: ConnId,
+    server: ConnId,
+}
+
+/// A connection from the stack to `to`, which `listener` listens on, made at
+/// `now`: both ends are there, and the handshake is done, when `connect`
+/// returns.
+func join(s: &var Stack, listener: ConnId, to: SocketAddr, now: UInt64,
+          w: &var Wire) -> Ends {
+    let client = try! s.tcp_connect(to, now, &var w)
+    check(s.tcp_state(client) == State.Established,
+          "the handshake is done when connect returns")
+    let server = try! s.tcp_accept(listener)
+    check(s.tcp_state(server) == State.Established, "and the other end too")
+    Ends(client: client, server: server)
+}
+
+/// Moves `total` bytes from `a` to `b` and as many from `b` to `a` at once, in
+/// small writes, and holds every byte to its place.
+func exchange(s: &var Stack, a: ConnId, b: ConnId, total: Int, now: UInt64,
+              w: &var Wire) {
+    var wrote_a = 0
+    var wrote_b = 0
+    var read_a = 0
+    var read_b = 0
+    var chunk: [UInt8; 700] = [0; 700]
+    var back: [UInt8; 1000] = [0; 1000]
+    var quiet = 0
+    while read_a < total || read_b < total {
+        var moved = false
+        if wrote_a < total {
+            let n = if total - wrote_a < 700 { total - wrote_a } else { 700 }
+            var k = 0
+            while k < n {
+                chunk[k] = pat(wrote_a + k, 1)
+                k = k + 1
+            }
+            let m = try s.tcp_write(a, &chunk[..n], now, &var w) catch {
+                check(error == CallError.WouldBlock, "a write: {error}")
+                0
+            }
+            wrote_a = wrote_a + m
+            if m > 0 { moved = true }
+        }
+        if wrote_b < total {
+            let n = if total - wrote_b < 700 { total - wrote_b } else { 700 }
+            var k = 0
+            while k < n {
+                chunk[k] = pat(wrote_b + k, 2)
+                k = k + 1
+            }
+            let m = try s.tcp_write(b, &chunk[..n], now, &var w) catch {
+                check(error == CallError.WouldBlock, "a write: {error}")
+                0
+            }
+            wrote_b = wrote_b + m
+            if m > 0 { moved = true }
+        }
+        let at_b = try s.tcp_read(b, &var back, now, &var w) catch {
+            check(error == CallError.WouldBlock, "a read: {error}")
+            0
+        }
+        var k = 0
+        while k < at_b {
+            check(back[k] == pat(read_a + k, 1), "a's byte {read_a + k} is b's")
+            k = k + 1
+        }
+        read_a = read_a + at_b
+        let at_a = try s.tcp_read(a, &var back, now, &var w) catch {
+            check(error == CallError.WouldBlock, "a read: {error}")
+            0
+        }
+        k = 0
+        while k < at_a {
+            check(back[k] == pat(read_b + k, 2), "b's byte {read_b + k} is a's")
+            k = k + 1
+        }
+        read_b = read_b + at_a
+        if at_a > 0 || at_b > 0 { moved = true }
+        if moved {
+            quiet = 0
+        } else {
+            quiet = quiet + 1
+            check(quiet < 4, "bytes keep moving: {read_a} of {total} one way, {read_b} the other")
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// TCP
+// -----------------------------------------------------------------------------
+
+/// A connection to 127.0.0.1 with no interface at all: two places, from and to
+/// 127.0.0.1, whole before `connect` returns, and a stream each way.
+func tcp_no_interface() {
+    var w = Wire.fresh()
+    var s = stack(false, &var w)
+    let l = try! s.tcp_listen(7)
+    let to = SocketAddr(addr: lo(), port: 7)
+    let e = join(&var s, l, to, 0, &var w)
+    let c = try! s.tcp_status(e.client)
+    let p = try! s.tcp_status(e.server)
+    check(c.local.addr == lo() && c.remote == to && p.local == to &&
+          p.remote == c.local && c.local.port != 7,
+          "each end is the other's peer, both over 127.0.0.1")
+    check(e.client != e.server, "in two places of one table")
+    let other = try! s.tcp_connect(SocketAddr(addr: lo5(), port: 7), 0, &var w)
+    check(s.tcp_state(other) == State.Established &&
+          (try! s.tcp_status(other)).local.addr == lo(),
+          "any address of 127.0.0.0/8 is the stack's, from 127.0.0.1")
+    let served = try! s.tcp_accept(l)
+    check((try! s.tcp_status(served)).local.addr == lo5(),
+          "and the end it reached is at the address named")
+    exchange(&var s, e.client, e.server, 9000, 0, &var w)
+    check(w.frames == 0, "nothing reached the wire")
+    check(s.loop_peak() >= 1 && s.loop_peak() <= LOOP_SEGMENTS,
+          "the queue was used and kept to its size")
+    let buf: [UInt8; 8] = [0; 8]
+    try! s.tcp_close(e.client, 1, &var w)
+    check(refused_call(s.tcp_write(e.client, &buf, 1, &var w),
+                       CallError.NoConnection), "a closed end writes no more")
+    check(s.tcp_state(e.server) == State.CloseWait,
+          "and its peer saw the end of the stream")
+    try! s.tcp_close(e.server, 1, &var w)
+    check(s.tcp_state(e.server) == State.Closed &&
+          s.tcp_state(e.client) == State.TimeWait,
+          "and when it closes too, one end is done and the other waits")
+    check(w.frames == 0, "closing reached no wire either")
+}
+
+/// A connection to the interface's own address, from it: both ends over it,
+/// and a listener on 127.0.0.1 is not reached.
+func tcp_own_address() {
+    var w = Wire.fresh()
+    var s = stack(true, &var w)
+    let l = try! s.tcp_listen(7)
+    let to = SocketAddr(addr: ip_a(), port: 7)
+    let e = join(&var s, l, to, 0, &var w)
+    let c = try! s.tcp_status(e.client)
+    check(c.local.addr == ip_a() && c.remote == to,
+          "from the interface's address to itself")
+    exchange(&var s, e.client, e.server, 6000, 0, &var w)
+    check(w.frames == 0, "no frame, and no request to resolve ourselves")
+    check(s.resolved(ip_a(), 0) == None && s.pending_frames() == 0,
+          "nothing waits on an address")
+
+    let private = try! s.tcp_listen_on(lo(), 9, 4)
+    let refused = try! s.tcp_connect(SocketAddr(addr: ip_a(), port: 9), 0,
+                                     &var w)
+    var one: [UInt8; 1] = [0; 1]
+    check(refused_call(s.tcp_read(refused, &var one, 0, &var w),
+                       CallError.Reset),
+          "a listener on 127.0.0.1 is not reached by the interface's address")
+    check(refused_call(s.tcp_accept(private), CallError.WouldBlock),
+          "and took nobody")
+    check(w.frames == 0, "still no frame")
+}
+
+/// A table with no room: the client takes a place, the listener's side finds
+/// none and the SYN is dropped as a stranger's would be, to be sent again.
+/// Every connection takes two places.
+func tcp_full_table() {
+    var w = Wire.fresh()
+    var s = stack(false, &var w)
+    let l = try! s.tcp_listen(7)
+    var places = 1
+    var pairs = Vector<Ends>()
+    var now: UInt64 = 0
+    while places + 2 <= CONNECTIONS {
+        try! pairs.push(join(&var s, l, SocketAddr(addr: lo(), port: 7), now,
+                             &var w))
+        places = places + 2
+    }
+    check(places == CONNECTIONS || places == CONNECTIONS - 1,
+          "each connection took two places")
+    let before = s.tcp_drops(TcpDrop.TableFull)
+    if places == CONNECTIONS - 1 {
+        // One place is left: the client's, the server's end has none.
+        let lone = try! s.tcp_connect(SocketAddr(addr: lo(), port: 7), now,
+                                      &var w)
+        check(s.tcp_state(lone) == State.SynSent &&
+              s.tcp_drops(TcpDrop.TableFull) == before + 1,
+              "a connection whose other end has no place waits, as for a peer")
+        check(refused_open(s.tcp_connect(SocketAddr(addr: lo(), port: 7), now,
+                                         &var w), OpenError.Full),
+              "and with none left a connection is refused")
+        // A place is freed: the SYN, sent again, finds it.
+        try! s.tcp_abort(pairs[0].client, now, &var w)
+        now = now + INITIAL_RTO_MS
+        s.poll(now, &var w)
+        check(s.tcp_state(lone) == State.Established,
+              "sent again, it finds a place and is made")
+    }
+    check(w.frames == 0, "no frame went out of a full table")
+}
+
+/// A listener closed with connections made and not accepted: every one is
+/// reset, though the queue holds fewer resets than there are, and each peer
+/// learns of it.
+func tcp_owed_resets() {
+    var w = Wire.fresh()
+    var s = stack(false, &var w)
+    let l = try! s.tcp_listen_on(lo(), 7, 4)
+    var clients = Vector<ConnId>()
+    var k = 0
+    while k < 3 {
+        try! clients.push(try! s.tcp_connect(SocketAddr(addr: lo(), port: 7),
+                                             0, &var w))
+        k = k + 1
+    }
+    check(s.loop_refusals() == 0, "nothing was refused so far")
+    try! s.tcp_close(l, 0, &var w)
+    check(s.loop_peak() == LOOP_SEGMENTS && s.loop_refusals() >= 1,
+          "more resets than the queue holds were owed")
+    k = 0
+    while k < 3 {
+        check(s.tcp_state(clients[k]) == State.Closed &&
+              refused_call(s.tcp_status(clients[k]), CallError.Reset),
+              "every client was reset: {k}")
+        k = k + 1
+    }
+    check(w.frames == 0, "no frame")
+}
+
+/// A connection that ends while the stack takes its segments in keeps its
+/// place until the call returns: the connection the same call makes does not
+/// take it, and the end is told as it was.
+func ended_place_held() {
+    var w = Wire.fresh()
+    var s = stack(false, &var w)
+    let l = try! s.tcp_listen_on(lo(), 80, 4)
+    let to = SocketAddr(addr: lo(), port: 80)
+    let e = join(&var s, l, to, 0, &var w)
+    // The client's close leaves it with every byte acknowledged and nobody
+    // to read: its place is the table's to take, and its peer, which has not
+    // closed, would be reset.
+    try! s.tcp_close(e.client, 0, &var w)
+    check(s.tcp_state(e.server) == State.CloseWait, "the server saw the FIN")
+    var fill = 0
+    while fill < CONNECTIONS - 3 {
+        let _ = try! s.tcp_listen_on(lo(), (81 + fill) as UInt16, 1)
+        fill = fill + 1
+    }
+    let before = s.tcp_drops(TcpDrop.TableFull)
+    // The new connection takes the closed client's place and resets its
+    // peer; the reset ends the server's end inside the call, and the SYN that
+    // follows must not take that place.
+    let second = try! s.tcp_connect(to, 5, &var w)
+    check(refused_call(s.tcp_status(e.server), CallError.Reset),
+          "the end is told as a reset, not as no connection")
+    check(s.tcp_drops(TcpDrop.TableFull) == before + 1 &&
+          s.tcp_state(second) == State.SynSent,
+          "and the SYN found no place, as it would on a full table")
+    // The next call finds the place free, and the SYN sent again is taken.
+    s.poll(5 + INITIAL_RTO_MS, &var w)
+    check(s.tcp_state(second) == State.Established, "and is made once it is")
+    check(w.frames == 0, "no frame")
+}
+
+/// The address of the looped segment `k` comes from.
+func from(k: Int) -> Ipv4Addr {
+    Ipv4Addr(a: 127, b: 0, c: 0, d: ((k % 200) + 1) as UInt8)
+}
+
+/// Puts looped segment `k` in the queue.
+func put(o: &var Outbox, k: Int) -> Bool {
+    var seg: [UInt8; 40] = [0; 40]
+    seg[0] = k as UInt8
+    seg[39] = (k + 1) as UInt8
+    sent2(o.send(from(k), lo(), &seg))
+}
+
+func sent2(r: Result<Void, SegmentError>) -> Bool {
+    match r {
+        case Ok(_) -> true,
+        case Err(_) -> false,
+    }
+}
+
+/// Takes the oldest looped segment out and holds it to segment `k`.
+func take(o: &var Outbox, k: Int) {
+    var buf: [UInt8; 1480] = [0; 1480]
+    let src = o.loop_src()
+    let dst = o.loop_dst()
+    let n = o.loop_pop(&var buf)
+    check(n == 40 && buf[0] == k as UInt8 && buf[39] == (k + 1) as UInt8,
+          "segment {k} comes out whole")
+    check(src == from(k) && dst == lo(), "from where it came, to where it went")
+}
+
+/// A connection that ends earlier in the call than the first looped segment
+/// keeps its place too: in one `poll` a connection to a host that never
+/// answers ARP ends, and a looped SYN that found no place sends itself again.
+func ended_earlier_in_the_call() {
+    var w = Wire.fresh()
+    var s = stack(true, &var w)
+    s.set_arp_pending_timeout(1500)
+    let l = try! s.tcp_listen_on(lo(), 80, 4)
+    var fill = 0
+    while fill < CONNECTIONS - 3 {
+        let _ = try! s.tcp_listen_on(lo(), (81 + fill) as UInt16, 1)
+        fill = fill + 1
+    }
+    let far = try! s.tcp_connect(SocketAddr(addr: ip_b(), port: 7), 0, &var w)
+    let before = s.tcp_drops(TcpDrop.TableFull)
+    let local = try! s.tcp_connect(SocketAddr(addr: lo(), port: 80), 0, &var w)
+    check(s.tcp_drops(TcpDrop.TableFull) == before + 1 &&
+          s.tcp_state(local) == State.SynSent, "the SYN found no place")
+    s.poll(1500, &var w)
+    check(refused_call(s.tcp_status(far), CallError.HostUnreachable),
+          "the end that came first in the call is told as it was")
+    check(s.tcp_state(l) == State.Listen, "the listener stays")
+    s.poll(5000, &var w)
+    check(s.tcp_state(local) == State.Established, "and the SYN finds its place later")
+}
+
+/// The queue is a ring of `LOOP_SEGMENTS`: first in, first out, with each
+/// segment's addresses and bytes, a refusal that sets the refused flag and is
+/// counted, and the ring turning past its end.
+func outbox_queue() {
+    var o = Outbox.empty()
+    var next = 0
+    var taken = 0
+    var round = 0
+    while round < 3 * LOOP_SEGMENTS + 1 {
+        while o.loop_len() < LOOP_SEGMENTS {
+            check(put(&var o, next), "a looped segment is kept")
+            next = next + 1
+        }
+        check(o.len() == 0 && o.loop_len() == LOOP_SEGMENTS,
+              "it is not the wire's")
+        check(not put(&var o, 250), "a full queue refuses")
+        check(o.empty_out() && o.loop_refused() == (round as UInt32) + 1,
+              "and says so, counted")
+        take(&var o, taken)
+        taken = taken + 1
+        check(put(&var o, next), "the place it left is the next one's")
+        next = next + 1
+        while o.loop_len() > 0 {
+            take(&var o, taken)
+            taken = taken + 1
+        }
+        round = round + 1
+    }
+    check(taken == next && o.loop_peak() == LOOP_SEGMENTS, "none is lost")
+    let wire: [UInt8; 20] = [0; 20]
+    check(sent2(o.send(ip_a(), ip_b(), &wire)) && o.len() == 1 &&
+          o.loop_len() == 0, "a segment for the wire is the outbox's")
+    check(sent2(o.send(ip_a(), ip_a(), &wire)) && o.len() == 1 &&
+          o.loop_len() == 1, "one from an address to itself is looped")
+}
+
+// -----------------------------------------------------------------------------
+// UDP and echo
+// -----------------------------------------------------------------------------
+
+/// A datagram to another socket of the same stack, to 127.0.0.1 or to the
+/// interface's own address, and an echo: handed up before the call returns,
+/// from the address it names, with nothing sent.
+func udp_and_echo(up: Bool) {
+    var w = Wire.fresh()
+    var s = stack(up, &var w)
+    let a = try! s.udp_open(0)
+    let b = try! s.udp_open(5000)
+    let data: [UInt8; 5] = [1, 2, 3, 4, 5]
+    check(sent(s.udp_send(a.id, SocketAddr(addr: lo(), port: 5000), &data, 0,
+                          &var w)), "to 127.0.0.1")
+    check(w.frames == 0 && s.pending_frames() == 0,
+          "it reached no wire, and waits for no gateway")
+    check(w.got.len() == 1 && w.got[0].len == 5 && w.got[0].data[4] == 5 &&
+          w.got[0].delivery == Delivery.Datagram(
+              id: b.id, from: SocketAddr(addr: lo(), port: a.port)),
+          "it is b's, from 127.0.0.1 and a's port")
+    check(sent(s.udp_send(b.id, SocketAddr(addr: lo5(), port: a.port), &data, 0,
+                          &var w)) && w.got.len() == 2 &&
+          w.got[1].delivery == Delivery.Datagram(
+              id: a.id, from: SocketAddr(addr: lo(), port: 5000)),
+          "to another address of the network, and back")
+    if up {
+        check(sent(s.udp_send(a.id, SocketAddr(addr: ip_a(), port: 5000), &data,
+                              0, &var w)) && w.got.len() == 3 &&
+              w.got[2].delivery == Delivery.Datagram(
+                  id: b.id, from: SocketAddr(addr: ip_a(), port: a.port)),
+              "to the interface's own address, from it")
+    } else {
+        check(not sent(s.udp_send(a.id, SocketAddr(addr: ip_a(), port: 5000),
+                                  &data, 0, &var w)) && w.got.len() == 2,
+              "with no address there is no address of our own")
+    }
+    let delivered = w.got.len()
+    check(sent(s.udp_send(a.id, SocketAddr(addr: lo(), port: 6000), &data, 0,
+                          &var w)) && w.got.len() == delivered &&
+          s.drops(Drop.UdpNoPort) == 1, "to a port nothing has: dropped, counted")
+    w.deliver_full = true
+    check(sent(s.udp_send(a.id, SocketAddr(addr: lo(), port: 5000), &data, 0,
+                          &var w)) && s.drops(Drop.DeliverFull) == 1,
+          "a socket with no room loses it, counted")
+    w.deliver_full = false
+    check(not sent(s.udp_send(a.id, SocketAddr(addr: lo(), port: 0), &data, 0,
+                              &var w)), "port 0 is no port")
+    let big: [UInt8; 1473] = [0; 1473]
+    check(not sent(s.udp_send(a.id, SocketAddr(addr: lo(), port: 5000), &big, 0,
+                              &var w)), "a datagram too long for the MTU")
+    check(w.frames == 0, "no frame: not even a request to resolve the gateway")
+    check(s.pending_frames() == 0, "and none waits")
+
+    let before = w.got.len()
+    check(sent(s.ping(lo(), 0x1234, 7, &data, 0, &var w)) &&
+          w.got.len() == before + 1 &&
+          w.got[before].delivery == Delivery.EchoReply(from: lo(),
+                                                       ident: 0x1234,
+                                                       sequence: 7) &&
+          w.got[before].len == 5, "an echo to 127.0.0.1 is answered at once")
+    check(s.count(Count.EchoRequestsSent) == 1 &&
+          s.count(Count.EchoRepliesReceived) == 1, "and counted")
+    if up {
+        check(sent(s.ping(ip_a(), 1, 1, &data, 0, &var w)) &&
+              w.got.len() == before + 2, "and so is one to our own address")
+    }
+    check(w.frames == 0, "no frame for either")
+}
+
+// -----------------------------------------------------------------------------
+// The interface's address goes
+// -----------------------------------------------------------------------------
+
+/// A lease lost under local connections: those over 127.0.0.1 go on and the
+/// listener serves; both ends of one to the leased address end as the network
+/// being down, what had arrived read first; the next address works.
+func lease_lost() {
+    var w = Wire.fresh()
+    var s = stack(true, &var w)
+    let l = try! s.tcp_listen(7)
+    let own = join(&var s, l, SocketAddr(addr: ip_a(), port: 7), 0, &var w)
+    let local = join(&var s, l, SocketAddr(addr: lo(), port: 7), 0, &var w)
+    let hello: [UInt8; 5] = [1, 2, 3, 4, 5]
+    check((try! s.tcp_write(own.client, &hello, 0, &var w)) == 5,
+          "bytes in flight to the leased address")
+    s.deconfigure()
+    check(s.tcp_state(own.client) == State.Closed &&
+          s.tcp_state(own.server) == State.Closed,
+          "both ends of a connection to the leased address end")
+    var buf: [UInt8; 16] = [0; 16]
+    check((try! s.tcp_read(own.server, &var buf, 1, &var w)) == 5,
+          "what had arrived is read")
+    check(refused_call(s.tcp_read(own.server, &var buf, 1, &var w),
+                       CallError.NetworkDown), "then the network is down")
+    check(refused_call(s.tcp_write(own.client, &hello, 1, &var w),
+                       CallError.NetworkDown), "for the client too")
+    check(s.tcp_state(local.client) == State.Established &&
+          s.tcp_state(local.server) == State.Established,
+          "a connection over 127.0.0.1 is not touched")
+    exchange(&var s, local.client, local.server, 3000, 2, &var w)
+    check(s.tcp_state(l) == State.Listen, "the listener stays")
+    let again = join(&var s, l, SocketAddr(addr: lo(), port: 7), 3, &var w)
+    exchange(&var s, again.client, again.server, 1000, 3, &var w)
+    check(refused_open(s.tcp_connect(SocketAddr(addr: ip_a(), port: 7), 3,
+                                     &var w), OpenError.NotConfigured),
+          "the old address is nobody's")
+    s.configure(config(ip_b()), &var w)
+    w.frames = 0
+    let next = join(&var s, l, SocketAddr(addr: ip_b(), port: 7), 4, &var w)
+    check((try! s.tcp_status(next.client)).local.addr == ip_b(),
+          "the next address is served by the same listener")
+    exchange(&var s, next.client, next.server, 1000, 4, &var w)
+    check(w.frames == 0, "and none of it went out")
+}
+
+func main() {
+    tcp_no_interface()
+    tcp_own_address()
+    tcp_full_table()
+    tcp_owed_resets()
+    ended_place_held()
+    ended_earlier_in_the_call()
+    outbox_queue()
+    udp_and_echo(true)
+    udp_and_echo(false)
+    lease_lost()
+}

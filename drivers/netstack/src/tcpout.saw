@@ -6,6 +6,19 @@
 //! outbox has no room for is refused, and the table keeps it owed
 //! (`tcpconn.Table.output`): the stack empties the outbox and asks again until
 //! nothing is refused.
+//!
+//! # Loopback
+//!
+//! A segment that never leaves the stack, one to a loopback address
+//! (127.0.0.0/8) or from an address to itself, is kept apart from the wire's:
+//! in a queue of `LOOP_SEGMENTS`, which the stack empties by taking each
+//! segment back in (`loop_pop`) before its call returns. The queue is the
+//! only place such a segment waits, and a full one refuses like a full outbox
+//! does: the connection keeps what it sent owed and sends it again once the
+//! queue has been emptied, so a transfer to oneself needs no more room than
+//! `LOOP_SEGMENTS` segments and loses nothing to the bound. The cost is
+//! `LOOP_SEGMENTS` segments of `SEGMENT_BYTES` and their addresses, set where
+//! `LOOP_SEGMENTS` is.
 
 import netstack.addr.{Ipv4Addr}
 import netstack.bytes.{put_bytes}
@@ -17,9 +30,17 @@ import netstack.tcpconn.{SegmentError, SegmentSink}
 /// How many segments the outbox holds between two emptyings.
 public static OUTBOX_SEGMENTS: Int = 2
 
+/// How many segments to loopback addresses the queue holds, which is also
+/// what the outbox costs besides its own: each takes `SEGMENT_BYTES` and
+/// two addresses. One at least: a segment is delivered before the next is
+/// taken from a connection that owes it.
+public static LOOP_SEGMENTS: Int = 2
+
+static_assert(LOOP_SEGMENTS >= 1, "a looped segment needs a place to wait")
+
 /// The largest segment the table sends: an IPv4 datagram's payload at the
 /// MTU.
-static SEGMENT_BYTES: Int = ether.MTU - ipv4.HEADER_BYTES
+public static SEGMENT_BYTES: Int = ether.MTU - ipv4.HEADER_BYTES
 
 /// The segments the table sent since the stack last emptied the outbox.
 public struct Outbox {
@@ -29,6 +50,16 @@ public struct Outbox {
     private count: Int,
     /// A segment was refused since the last emptying.
     private refused: Bool,
+    /// The queue of looped segments: a ring of `loop_count` from `loop_head`.
+    private loop_bytes: [[UInt8; SEGMENT_BYTES]; LOOP_SEGMENTS],
+    private loop_lens: [Int; LOOP_SEGMENTS],
+    private loop_srcs: [Ipv4Addr; LOOP_SEGMENTS],
+    private loop_dsts: [Ipv4Addr; LOOP_SEGMENTS],
+    private loop_head: Int,
+    private loop_count: Int,
+    /// The most the queue has held at once, and how many segments it refused.
+    private loop_most: Int,
+    private loop_refusals: UInt32,
 }
 
 extension Outbox {
@@ -37,7 +68,76 @@ extension Outbox {
         Outbox(bytes: [[0; SEGMENT_BYTES]; OUTBOX_SEGMENTS],
                lens: [0; OUTBOX_SEGMENTS],
                dsts: [Ipv4Addr.unspecified(); OUTBOX_SEGMENTS], count: 0,
-               refused: false)
+               refused: false,
+               loop_bytes: [[0; SEGMENT_BYTES]; LOOP_SEGMENTS],
+               loop_lens: [0; LOOP_SEGMENTS],
+               loop_srcs: [Ipv4Addr.unspecified(); LOOP_SEGMENTS],
+               loop_dsts: [Ipv4Addr.unspecified(); LOOP_SEGMENTS],
+               loop_head: 0, loop_count: 0, loop_most: 0, loop_refusals: 0)
+    }
+
+    /// How many looped segments wait.
+    public func loop_len(&self) -> Int {
+        self.loop_count
+    }
+
+    /// The most looped segments the queue has held at once.
+    public func loop_peak(&self) -> Int {
+        self.loop_most
+    }
+
+    /// How many looped segments the queue has refused for want of room: each
+    /// stays owed by its connection.
+    public func loop_refused(&self) -> UInt32 {
+        self.loop_refusals
+    }
+
+    /// The source of the oldest looped segment. The queue must not be empty.
+    public func loop_src(&self) -> Ipv4Addr {
+        self.loop_srcs[self.loop_head]
+    }
+
+    /// The destination of the oldest looped segment. The queue must not be
+    /// empty.
+    public func loop_dst(&self) -> Ipv4Addr {
+        self.loop_dsts[self.loop_head]
+    }
+
+    /// Takes the oldest looped segment out of the queue, copies it into
+    /// `into` from 0, and answers its length. The queue must not be empty.
+    public func loop_pop(&var self, into: &var [UInt8]) -> Int {
+        let i = self.loop_head
+        let n = self.loop_lens[i]
+        put_bytes(&var into, 0, &self.loop_bytes[i][..n])
+        self.loop_head = (i + 1) % LOOP_SEGMENTS
+        self.loop_count = self.loop_count - 1
+        n
+    }
+
+    /// Whether a segment from `src` to `dst` stays in the stack: it is for a
+    /// loopback address or for the address it comes from, which no station
+    /// sends to itself over a wire.
+    public static func is_looped(src: Ipv4Addr, dst: Ipv4Addr) -> Bool {
+        dst.is_loopback() || src.is_loopback() || dst == src
+    }
+
+    func queue_looped(&var self, src: Ipv4Addr, dst: Ipv4Addr,
+                      segment: &[UInt8]) -> Result<Void, SegmentError> {
+        if self.loop_count == LOOP_SEGMENTS || segment.len() > SEGMENT_BYTES {
+            self.refused = true
+            self.loop_refusals = self.loop_refusals &+ 1
+            return SegmentError.Full
+        }
+        let i = (self.loop_head + self.loop_count) % LOOP_SEGMENTS
+        put_bytes(&var self.loop_bytes[i], 0, &segment)
+        self.loop_lens[i] = segment.len()
+        self.loop_srcs[i] = src
+        self.loop_dsts[i] = dst
+        self.loop_count = self.loop_count + 1
+        if self.loop_count > self.loop_most {
+            self.loop_most = self.loop_count
+        }
+        return
     }
 
     /// How many segments wait.
@@ -76,11 +176,15 @@ extension Outbox {
 }
 
 extension Outbox: SegmentSink {
-    /// Keeps `segment`, from this stack's address to `dst`, or refuses it
-    /// when the outbox is full. The source is the interface's, which the
-    /// stack writes in the IPv4 header.
+    /// Keeps `segment`, from `src` to `dst`, or refuses it when the outbox is
+    /// full. A looped one (`is_looped`) goes to the loopback queue, and one
+    /// for the wire is sent from the interface's address, which the stack
+    /// writes in the IPv4 header.
     public func send(&var self, src: Ipv4Addr, dst: Ipv4Addr,
                      segment: &[UInt8]) -> Result<Void, SegmentError> {
+        if Outbox.is_looped(src, dst) {
+            return self.queue_looped(src, dst, &segment)
+        }
         if self.count == OUTBOX_SEGMENTS || segment.len() > SEGMENT_BYTES {
             self.refused = true
             return SegmentError.Full

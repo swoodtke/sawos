@@ -45,6 +45,52 @@
 //! and TIME-WAIT. A time earlier than one the stack has seen counts as no
 //! time passing.
 //!
+//! # Loopback
+//!
+//! A datagram to 127.0.0.0/8, or to the interface's own address, never
+//! reaches the device: the stack carries it back in itself, with or without an
+//! interface address, before the sending call returns, and nothing from the
+//! wire may claim a loopback address (`Drop.IpLoopback`) or the interface's
+//! own as its source (`Drop.IpBadSource`).
+//!
+//! UDP datagrams and echoes are handed straight to `Sink.deliver`, from
+//! 127.0.0.1 when the destination is a loopback address and from the
+//! interface's address when it is that one. They are built with no header and
+//! so carry no checksum; one to a port nothing has is a counted drop
+//! (`Drop.UdpNoPort`) and answers no ICMP.
+//!
+//! A TCP connection to either is an ordinary one between two places of the
+//! table, one for each end, so a table with a place left takes the client and
+//! drops the SYN, as it does for a peer on the wire. Its segments are built
+//! with their checksums and parsed with them. Their MTU is the Ethernet's, so
+//! the segments are no larger than the wire's. A segment goes through a queue
+//! of `tcpout.LOOP_SEGMENTS` in place of the outbox, which `flush_tcp` empties
+//! before the call that sent it returns: one call carries a whole exchange, a
+//! write's segments and their acknowledgments, as far as the buffers and
+//! windows let it go, and waits on no timer, since no time passes in the call.
+//! A segment the queue has no room for stays owed by its connection and goes
+//! once the queue has been emptied, so the queue is bounded and nothing is
+//! lost to its bound; the segments of a reply that is not owed, a reset or an
+//! acknowledgment out of the window, are lost as on a wire. The caller needs
+//! no call besides the ones it makes. `loop_peak` and `loop_refusals` say how
+//! full the queue has been, and the queue costs `tcpout.LOOP_SEGMENTS` segments
+//! of memory in the stack, which is where that constant is set. An exchange
+//! with no clock that moves measures round trips of no time, which the
+//! retransmission timeout's least value (`tcpconn.MIN_RTO_MS`) holds up.
+//!
+//! A connection needs no interface to be made to 127.0.0.1, or from it, and
+//! none to listen. When the interface loses its address (`deconfigure`, or
+//! `configure` with another) the connections made from that address end with
+//! `CallError.NetworkDown`: those over 127.0.0.1 do not, and neither end of
+//! one made to the interface's own address survives, since both ends lie in
+//! the lost address. A connection that ends while the stack takes its
+//! segments in keeps its place, answering why, until the call returns
+//! (`Table.hold_ended`): a connection the same call makes cannot take the
+//! place before whoever holds the id has learnt of the end, and finds a full
+//! table instead. This holds for an end earlier in the same call (a timer
+//! that gave a connection up, then a looped SYN sent again), and every call
+//! that flushes ends by letting the places go.
+//!
 //! # A received frame is input
 //!
 //! A frame may sit in memory its sender can still write. So `receive` reads
@@ -198,7 +244,7 @@ public enum SendError {
     /// More data than one datagram carries.
     case TooLong,
     /// A destination this interface cannot send to: no address, a multicast
-    /// address, its own address, or port 0.
+    /// address, or port 0.
     case BadAddress,
     /// A destination off the subnet, and no gateway.
     case NoRoute,
@@ -235,9 +281,9 @@ extension SendError: Printable {
 extension SendError: Error {}
 
 extension Config {
-    /// Whether this interface can send to `dst`: not 0.0.0.0, not a multicast
-    /// group (there is no multicast), and not its own address (there is no
-    /// loopback). A broadcast is a destination.
+    /// Whether this interface can send to `dst` over the wire: not 0.0.0.0,
+    /// not a multicast group (there is no multicast), and not its own address,
+    /// which the stack carries back in itself. A broadcast is a destination.
     func sends_to(&self, dst: Ipv4Addr) -> Bool {
         not dst.is_unspecified() && not dst.is_multicast() && dst != self.addr()
     }
@@ -446,14 +492,17 @@ extension Stack {
         if data.len() > MAX_UDP_DATA {
             return SendError.TooLong
         }
+        if to.port == 0 {
+            return SendError.BadAddress
+        }
+        if self.is_local(to.addr) {
+            self.loop_udp(port, to, &data, &var sink)
+            return
+        }
+        // With no address a datagram can only be broadcast, from 0.0.0.0
+        // (`send_ipv4` refuses any other).
         if let cfg = self.settings {
-            if to.port == 0 || not cfg.sends_to(to.addr) {
-                return SendError.BadAddress
-            }
-        } else {
-            // With no address a datagram can only be broadcast, from 0.0.0.0
-            // (`send_ipv4` refuses any other).
-            if to.port == 0 {
+            if not cfg.sends_to(to.addr) {
                 return SendError.BadAddress
             }
         }
@@ -468,10 +517,18 @@ extension Stack {
     }
 
     /// Sends an echo request carrying `data` to `to`. Its reply is handed up
-    /// as `Delivery.EchoReply`.
+    /// as `Delivery.EchoReply`; one to a loopback address or to the
+    /// interface's own is answered before this returns.
     public func ping<S: Sink>(&var self, to: Ipv4Addr, ident: UInt16,
                               sequence: UInt16, data: &[UInt8], now: UInt64,
                               sink: &var S) -> Result<Void, SendError> {
+        if self.is_local(to) {
+            if data.len() > MAX_ECHO_DATA {
+                return SendError.TooLong
+            }
+            self.loop_echo(to, ident, sequence, &data, &var sink)
+            return
+        }
         guard let cfg = self.settings else { return SendError.NotConfigured }
         if data.len() > MAX_ECHO_DATA {
             return SendError.TooLong
@@ -578,10 +635,16 @@ extension Stack {
             self.tally.add_drop(error)
             return
         }
+        // A loopback address is never on a wire (RFC 1122 §3.2.1.3): what
+        // names one came from a station that is not ours to answer.
+        if header.src.is_loopback() || header.dst.is_loopback() {
+            self.tally.add_drop(Drop.IpLoopback)
+            return
+        }
         // RFC 1122 §3.2.1.3: a broadcast or multicast source is discarded. So
-        // is our own address: there is no loopback, so a datagram that names
-        // it came off the link from a station claiming to be us, and nothing
-        // is answered to it.
+        // is our own address: what the stack sends to itself does not come
+        // through the device, so a datagram that names it came off the link
+        // from a station claiming to be us, and nothing is answered to it.
         var broadcast = header.dst.is_broadcast()
         if let cfg = self.settings {
             broadcast = cfg.is_broadcast(header.dst)
@@ -783,6 +846,11 @@ extension Stack {
                             protocol: ipv4.Protocol, payload_bytes: Int,
                             reply: Bool, now: UInt64,
                             sink: &var S) -> Result<Void, SendError> {
+        // What is for the stack itself is carried back in it, never sent.
+        if self.is_local(dst) {
+            self.tally.add_drop(Drop.IpLoopback)
+            return SendError.BadAddress
+        }
         var broadcast = dst.is_broadcast()
         if let cfg = self.settings {
             broadcast = cfg.is_broadcast(dst)
@@ -894,6 +962,59 @@ extension Stack {
         return
     }
 
+    /// Whether `dst` is the stack itself: a loopback address, or the
+    /// interface's own.
+    func is_local(&self, dst: Ipv4Addr) -> Bool {
+        if dst.is_loopback() {
+            return true
+        }
+        if let cfg = self.settings {
+            return dst == cfg.addr()
+        }
+        false
+    }
+
+    /// The address a datagram to the stack's own `dst` comes from: 127.0.0.1
+    /// for a loopback address, and the interface's own for itself.
+    func local_source(&self, dst: Ipv4Addr) -> Ipv4Addr {
+        if dst.is_loopback() {
+            Ipv4Addr.loopback()
+        } else {
+            dst
+        }
+    }
+
+    /// Hands a datagram of `data` from the socket on `port` to the socket
+    /// bound to `to.port`, as a datagram that came in.
+    func loop_udp<S: Sink>(&var self, port: UInt16, to: SocketAddr,
+                           data: &[UInt8], sink: &var S) {
+        self.tally.add(Count.DatagramsSent)
+        guard let id = self.ports.lookup(to.port) else {
+            self.tally.add_drop(Drop.UdpNoPort)
+            return
+        }
+        let from = SocketAddr(addr: self.local_source(to.addr), port: port)
+        try sink.deliver(Delivery.Datagram(id: id, from: from), &data) catch {
+            self.tally.add_drop(Drop.DeliverFull)
+            return
+        }
+        self.tally.add(Count.DatagramsDelivered)
+    }
+
+    /// Answers an echo request to the stack itself.
+    func loop_echo<S: Sink>(&var self, to: Ipv4Addr, ident: UInt16,
+                            sequence: UInt16, data: &[UInt8], sink: &var S) {
+        self.tally.add(Count.EchoRequestsSent)
+        self.tally.add(Count.EchoRepliesSent)
+        let delivery = Delivery.EchoReply(from: to, ident: ident,
+                                          sequence: sequence)
+        try sink.deliver(delivery, &data) catch {
+            self.tally.add_drop(Drop.DeliverFull)
+            return
+        }
+        self.tally.add(Count.EchoRepliesReceived)
+    }
+
     /// The interface's address, or 0.0.0.0 before it has one.
     func address(&self) -> Ipv4Addr {
         if let cfg = self.settings {
@@ -991,7 +1112,10 @@ extension Stack {
     }
 
     /// A TCP connection at `now` from an ephemeral port of this interface's
-    /// address to `to`, whose SYN goes out before this returns.
+    /// address to `to`, whose SYN goes out before this returns. One to a
+    /// loopback address is from 127.0.0.1, and one to the interface's own
+    /// address from it: both ends are connections of the table, and the
+    /// handshake is done before this returns.
     public func tcp_connect<S: Sink>(
             &var self, to: SocketAddr, now: UInt64,
             sink: &var S) -> Result<ConnId, OpenError> {
@@ -1021,16 +1145,25 @@ extension Stack {
         if not self.tcp_isn.is_keyed() {
             return OpenError.NoSecret
         }
-        guard let cfg = self.settings else { return OpenError.NotConfigured }
-        if not cfg.sends_to(to.addr) || cfg.is_broadcast(to.addr) {
-            return OpenError.BadAddress
+        // A connection to the stack itself is from 127.0.0.1 or from the
+        // interface's own address, and needs no more address than it names.
+        var from = Ipv4Addr.loopback()
+        if not to.addr.is_loopback() {
+            guard let cfg = self.settings else {
+                return OpenError.NotConfigured
+            }
+            if to.addr != cfg.addr() &&
+               (not cfg.sends_to(to.addr) || cfg.is_broadcast(to.addr)) {
+                return OpenError.BadAddress
+            }
+            from = cfg.addr()
         }
         let chosen = if port == 0 {
-            self.tcp.ephemeral_port(cfg.addr(), to)
+            self.tcp.ephemeral_port(from, to)
         } else {
             port
         }
-        let local = SocketAddr(addr: cfg.addr(), port: chosen)
+        let local = SocketAddr(addr: from, port: chosen)
         self.tcp_isn.at(now)
         let lost = self.tcp.closed_lost()
         let id = try self.tcp.connect(local, to, now, &var self.tcp_isn,
@@ -1182,12 +1315,59 @@ extension Stack {
         self.flush_tcp(now, &var sink)
     }
 
-    /// Carries what the table sent down through IPv4, and asks it for what
-    /// the outbox refused, until nothing is refused.
+    /// Carries what the table sent down through IPv4, takes the segments it
+    /// sent to itself back in, and asks it for what the outbox or the loopback
+    /// queue refused, until nothing is left.
+    ///
+    /// Each pass empties the outbox, takes in the oldest looped segment if
+    /// there is one, and asks for what was refused only when no looped segment
+    /// waits, so the queue holds at most `tcpout.LOOP_SEGMENTS` and a segment
+    /// it cannot hold stays owed. A segment taken in sends at most the
+    /// outbox's and the queue's room, and one consumed sends nothing that is
+    /// not bounded by the connections' buffers and windows, which no time
+    /// passing here changes, so the loop ends.
     func flush_tcp<S: Sink>(&var self, now: UInt64, sink: &var S) {
-        while self.send_tcp(now, &var sink) {
+        var owed = false
+        while {
+            if self.send_tcp(now, &var sink) {
+                owed = true
+            }
+            if self.tcp_out.loop_len() != 0 {
+                self.tcp.hold_ended()
+                self.take_looped(now)
+                continue
+            }
+            if not owed {
+                break
+            }
+            owed = false
             let _ = self.tcp.output(now, &var self.tcp_out)
         }
+        self.tcp.release_ended()
+    }
+
+    /// Takes the oldest looped segment into the table, which answers into the
+    /// outbox and the queue.
+    func take_looped(&var self, now: UInt64) {
+        var segment: [UInt8; tcpout.SEGMENT_BYTES] = [0; tcpout.SEGMENT_BYTES]
+        let src = self.tcp_out.loop_src()
+        let dst = self.tcp_out.loop_dst()
+        let n = self.tcp_out.loop_pop(&var segment)
+        self.tcp_isn.at(now)
+        try self.tcp.receive(src, dst, &segment[..n], now, &var self.tcp_isn,
+                             &var self.tcp_out) catch {
+            self.tcp_tally.add(error)
+        }
+    }
+
+    /// The most segments the loopback queue has held at once.
+    public func loop_peak(&self) -> Int {
+        self.tcp_out.loop_peak()
+    }
+
+    /// How many segments the loopback queue has refused for want of room.
+    public func loop_refusals(&self) -> UInt32 {
+        self.tcp_out.loop_refused()
     }
 
     /// Sends each segment in the outbox as an IPv4 datagram and empties it.

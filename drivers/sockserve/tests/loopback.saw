@@ -1,0 +1,113 @@
+// The server's sockets over the stack's own loopback: a socket that connects
+// to 127.0.0.1 and the listener it reaches are two places of one stack, made
+// and served with no frame on the wire and with no call of the stack beyond
+// the ones the core makes; and a connection that the stack ends in a call that
+// makes another, a loopback segment taking the place of one that a reset
+// freed, is told as the reset it was.
+
+import netstack.{Ipv4Addr}
+import nsproto.{NsErr, Request}
+import sockserve.harness.{World, addr, check}
+import sockserve.{Phase}
+
+static PORT: UInt16 = 9000
+
+/// A socket of the server, a listener's child, reached over 127.0.0.1 by
+/// another socket of the server: bytes both ways, in order, 8 KiB each, in
+/// writes the send buffer takes in several turns.
+func pair_in_one_stack() {
+    var w = World.up(8)
+    w.pa.frames.clear()
+    let l = w.listener(1, PORT, 4)
+    let c = w.socket(2)
+    let made = w.ask(c, &Request.connect(&addr(127, 0, 0, 1, PORT)), 2)
+    check(w.says(made, NsErr.Ok), "a connect to 127.0.0.1 is made")
+    w.net.release(made)
+    check(w.core.phase_of(c) == Phase.Connected, "the socket is a connection")
+    let acc = w.ask(l, &Request.accept(), 1)
+    check(w.says(acc, NsErr.Ok), "the listener's accept has it")
+    let s = w.net.carried(acc)
+    w.net.release(acc)
+    check(s >= 0 && w.core.phase_of(s) == Phase.Connected, "as a socket of its own")
+    var sent_c = 0
+    var sent_s = 0
+    var got_c = 0
+    var got_s = 0
+    var turns = 0
+    while got_c < 8192 || got_s < 8192 {
+        turns = turns + 1
+        check(turns < 400, "the transfer ends")
+        if sent_c < 8192 {
+            let n = if 8192 - sent_c < 1500 { 8192 - sent_c } else { 1500 }
+            let e = w.write_now(c, 2, n, (sent_c % 251) as UInt8)
+            if w.net.answered(e) && w.net.status(e) == NsErr.Ok { sent_c = sent_c + w.count(e) }
+            w.net.release(e)
+        }
+        if sent_s < 8192 {
+            let n = if 8192 - sent_s < 1500 { 8192 - sent_s } else { 1500 }
+            let e = w.write_now(s, 1, n, ((sent_s + 5) % 251) as UInt8)
+            if w.net.answered(e) && w.net.status(e) == NsErr.Ok { sent_s = sent_s + w.count(e) }
+            w.net.release(e)
+        }
+        let r = w.read_now(s, 1, 1000)
+        if w.count(r) > 0 {
+            check(w.counting_is(r, w.count(r), (got_s % 251) as UInt8), "the listener's child reads the client's bytes in order")
+            got_s = got_s + w.count(r)
+        }
+        w.net.release(r)
+        let q = w.read_now(c, 2, 1000)
+        if w.count(q) > 0 {
+            check(w.counting_is(q, w.count(q), ((got_c + 5) % 251) as UInt8), "the client reads the child's bytes in order")
+            got_c = got_c + w.count(q)
+        }
+        w.net.release(q)
+    }
+    check(w.pa.frames.len() == 0 && w.pb.frames.len() == 0, "no frame on the wire")
+    w.close(c)
+    w.close(s)
+    w.close(l)
+    w.ends_empty()
+}
+
+/// The place a reset frees is not the next connection's before the socket has
+/// the ending: a closed client's place is taken by a new connection in a full
+/// table, which resets the closed one's peer, and the peer's socket is told
+/// it was reset, not that it ended in order, though the new connection's SYN
+/// found no place at the time.
+func ending_before_the_place_goes() {
+    var w = World.up(8)
+    let l = w.listener(1, PORT, 4)
+    let c1 = w.socket(2)
+    let made = w.ask(c1, &Request.connect(&addr(127, 0, 0, 1, PORT)), 2)
+    check(w.says(made, NsErr.Ok), "a connect to 127.0.0.1 is made")
+    w.net.release(made)
+    let acc = w.ask(l, &Request.accept(), 1)
+    let s1 = w.net.carried(acc)
+    check(w.says(acc, NsErr.Ok) && s1 >= 0, "and accepted")
+    w.net.release(acc)
+    // The client closes: its FIN is acknowledged and nobody is left to read
+    // its end, so the stack may give its place away.
+    w.close(c1)
+    // The rest of the table is taken by others, as `sockproto`'s clients do.
+    var fill = 0
+    while fill < 8 - 3 {
+        let _ = try! w.a.tcp_listen_on(Ipv4Addr.loopback(), (81 + fill) as UInt16, 1)
+        fill = fill + 1
+    }
+    let c2 = w.socket(3)
+    let again = w.ask(c2, &Request.connect(&addr(127, 0, 0, 1, PORT)), 3)
+    check(not w.net.answered(again), "the connect waits for its SYN to be taken")
+    let told = w.read_now(s1, 1, 100)
+    check(w.says(told, NsErr.ECONNRESET), "the first connection's server end was reset, and is told so")
+    w.net.release(told)
+    w.tick(1000)
+    check(w.says(again, NsErr.Ok), "and is answered once it is made")
+    w.net.release(again)
+    check(w.core.phase_of(c2) == Phase.Connected, "the second is made once the SYN is sent again")
+    check(w.pa.frames.len() == 0, "no frame on the wire")
+}
+
+func main() {
+    pair_in_one_stack()
+    ending_before_the_place_goes()
+}
