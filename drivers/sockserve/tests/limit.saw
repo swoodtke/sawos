@@ -1,0 +1,55 @@
+// How many sockets a client owns, and the places others hold: an `Accept` by
+// a client that owns `CLIENT_SOCKETS` answers `EMFILE` and leaves the
+// connection at the head of the queue, to be accepted once the client has
+// room; and places that users the core does not serve hold are counted as
+// taken by the share rule.
+
+import nsproto.{NsErr, Request}
+import netstack.{SocketAddr}
+import sockserve.harness.{World, addr, any, check, ip_a}
+import sockserve.{CLIENT_SOCKETS, POLLIN}
+
+static PEER: UInt16 = 7000
+
+func main() {
+    accept_at_the_limit()
+    places_of_others()
+}
+
+func accept_at_the_limit() {
+    var w = World.up(8)
+    let l = w.listener(1, 80, 4)
+    var more = Vector<Int>()
+    for _i in 0..CLIENT_SOCKETS - 1 { try! more.push(w.socket(1)) }
+    check(w.core.sockets_of(1) == CLIENT_SOCKETS, "the client owns its limit")
+    check(w.core.sockets_of(2) == 0, "another owns none")
+    let _ = try! w.b.tcp_connect(SocketAddr(addr: ip_a(), port: 80), w.now, &var w.pb)
+    w.pump()
+    let e = w.ask(l, &Request.accept(), 1)
+    check(w.says(e, NsErr.EMFILE), "an accept at the limit is EMFILE")
+    w.net.release(e)
+    check(w.core.sockets_of(1) == CLIENT_SOCKETS, "and takes no socket")
+    let p = w.ask(l, &Request.poll(1, 0), 1)
+    check(w.events(p) == POLLIN, "the connection waits at the head of the queue")
+    w.net.release(p)
+    w.close(more[0])
+    check(w.core.sockets_of(1) == CLIENT_SOCKETS - 1, "a close gives a socket back")
+    let e2 = w.ask(l, &Request.accept(), 1)
+    check(w.says(e2, NsErr.Ok) && w.net.carried(e2) >= 0, "the accept now brings the connection")
+    check(w.core.sockets_of(1) == CLIENT_SOCKETS, "and it is the client's")
+    w.net.release(e2)
+}
+
+func places_of_others() {
+    var w = World.up(8)
+    let _ = try! w.b.tcp_listen_on(any(), PEER, 4)
+    w.core.set_others(8)
+    let s = w.socket(2)
+    let e = w.ask(s, &Request.connect(&addr(10, 0, 0, 2, PEER)), 2)
+    check(w.says(e, NsErr.ENOBUFS), "no place is left when others hold them all")
+    w.net.release(e)
+    w.core.set_others(0)
+    let e2 = w.ask(s, &Request.connect(&addr(10, 0, 0, 2, PEER)), 2)
+    check(w.says(e2, NsErr.Ok), "and one is when they hold none")
+    w.net.release(e2)
+}

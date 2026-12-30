@@ -1,0 +1,56 @@
+// An open of a file the tree hands over makes a connection and no
+// description: the answer carries the connection as a file of the kind the
+// tree names, and the tree is told whose it is. An answer that does not land
+// gives the connection back and tells the tree so; a tree that refuses the
+// client makes no connection at all.
+
+import nscore.{NsCore, Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{check, serve, test_core}
+import nscore.testfs.{TestFs}
+import nsproto.{FileKind, NsErr, Request}
+
+func open(net: &var Net, core: &var NsCore, fs: &var TestFs, pid: UInt32) -> Int {
+    let e = net.call(0, Source.Ns, &Request.open(0, 0x1A4), pid, Lent.text("/sock"), Lent.absent())
+    let _ = serve(&var net, 0, &var core, &var fs)
+    e
+}
+
+func main() {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = test_core(false)
+    let _ = fs.add_node("/sock", FileKind.CharDevice)
+    fs.hands = true
+
+    let e = open(&var net, &var core, &var fs, 7)
+    check(net.answered(e) && net.status(e) == NsErr.Ok, "the open is answered")
+    check(net.carried(e) >= 0, "with a connection")
+    check(core.descs.count() == 0, "which no description holds")
+    check(fs.handed == 1 && fs.last_handed == net.carried(e) && fs.last_client == 7,
+          "and the tree is told whose it is")
+    check(net.conns_made - net.conns_closed == 1, "the connection stands")
+
+    // The client's claim is dropped as the answer is made.
+    let d = net.call(0, Source.Ns, &Request.open(0, 0x1A4), 8, Lent.text("/sock"), Lent.absent())
+    net.drop_claim_at_reply(d)
+    let _ = serve(&var net, 0, &var core, &var fs)
+    check(fs.unlanded == 1 && fs.handed == 1, "an answer that did not land is told as such")
+    check(net.conns_made - net.conns_closed == 1, "and its connection is given back")
+    check(core.descs.count() == 0, "and no description holds it either")
+
+    // A client the tree refuses is given no connection.
+    fs.hands_refused = true
+    let made = net.conns_made
+    let r = open(&var net, &var core, &var fs, 9)
+    check(net.status(r) == NsErr.EMFILE, "a refused client is told why")
+    check(net.conns_made == made, "and no connection was made")
+
+    // A file that is no hand-over is a description as ever.
+    fs.hands = false
+    let _ = fs.add_file("/f", "x")
+    let f = net.call(0, Source.Ns, &Request.open(0, 0x1A4), 7, Lent.text("/f"), Lent.absent())
+    let _ = serve(&var net, 0, &var core, &var fs)
+    check(net.status(f) == NsErr.Ok && core.descs.count() == 1, "an ordinary file is a description")
+    check(net.violations == 0, "and nothing the fake counts was wrong")
+}

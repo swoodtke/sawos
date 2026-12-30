@@ -76,9 +76,15 @@
 //! not keep a place for a third client's listener when two clients' queues can
 //! take all of it, which they can of a small table.
 //!
-//! How many sockets one client may have is the tree's to hold, where a socket
-//! is made (`EMFILE`); the sockets here are the port's connections, and a
-//! listener's next socket is one of them.
+//! How many sockets one client may have is the tree's to hold where a socket
+//! is made (`EMFILE`, `CLIENT_SOCKETS`, counted by `sockets_of`); an `Accept`
+//! makes one too, and by a client that has that many it answers `EMFILE` and
+//! leaves the connection at the head of the queue. The sockets here are the
+//! port's connections, and a listener's next socket is one of them.
+//!
+//! Others may draw from the stack's table too (`sockproto`'s clients): the
+//! process tells the core how many places they hold (`set_others`) and the
+//! share rule counts them as taken.
 //!
 //! # Held calls
 //!
@@ -114,6 +120,11 @@ public static LISTEN_PROMISE: Int = 4
 
 /// How many a client that does not listen is promised.
 public static FIRST_PLACE: Int = 1
+
+/// How many sockets one client may own: the ones it opened and accepted. An
+/// `Accept` by a client that has this many answers `EMFILE` and leaves the
+/// connection at the head of the listener's queue.
+public static CLIENT_SOCKETS: Int = 32
 
 /// A stream socket's `SO_TYPE`.
 static SOCK_STREAM: UInt64 = 1
@@ -179,6 +190,9 @@ public struct SockCore {
     /// with a status.
     dropped: Int,
     refused: Int,
+    /// How many of the stack's places others hold (`sockproto`'s clients): the
+    /// share rule counts them as taken.
+    others: Int,
     /// The oldest held read, write and accept of each socket (3 for each slot),
     /// as the held table's entry, or -1: one walk of the table finds them all.
     firsts: Vector<Int>,
@@ -198,7 +212,7 @@ extension SockCore {
         for _i in 0..3 * slots { try firsts.push(-1) }
         return SockCore(socks: move socks, held: try Held.new(held, 0), places: places,
                         next_port: EPHEMERAL_FIRST, dev: dev, dropped: 0, refused: 0,
-                        firsts: move firsts)
+                        others: 0, firsts: move firsts)
     }
 
     // What a test or the driver may ask.
@@ -213,6 +227,35 @@ extension SockCore {
         }
         n
     }
+
+    /// How many sockets `client` owns: opened by it or accepted for it, a
+    /// listener's set-aside one not among them.
+    public func sockets_of(&self, client: UInt32) -> Int {
+        var n = 0
+        var i = 0
+        while i < self.socks.len() {
+            let sk = self.socks[i]
+            if sk.client == client && self.owned(i) { n = n + 1 }
+            i = i + 1
+        }
+        n
+    }
+
+    /// Whether socket `slot` is one a client owns.
+    func owned(&self, slot: Int) -> Bool {
+        match self.socks[slot].phase {
+            case Free -> { false },
+            case Reserved -> { false },
+            case Fresh -> { true },
+            case Listening -> { true },
+            case Connecting -> { true },
+            case Connected -> { true },
+        }
+    }
+
+    /// Tells the core how many of the stack's places are held by users it does
+    /// not serve: the share rule counts them as taken.
+    public func set_others(&var self, held: Int) { self.others = held }
 
     /// How many requests are held.
     public func held_count(&self) -> Int { self.held.count }
@@ -407,7 +450,7 @@ extension SockCore {
         let mine = self.taken(&stack, client, false)
         var k = 0
         while k < more {
-            match share(self.places, self.places - all - k, mine + k, promise) {
+            match share(self.places, self.places - all - self.others - k, mine + k, promise) {
                 case Granted -> {},
                 case ClientFull -> { return false },
                 case TableFull -> { return false },
@@ -1078,6 +1121,14 @@ extension SockCore {
         let sk = self.socks[slot]
         guard let listener = sk.id else { return Step.Blocked }
         while {
+            // A client at its limit is refused with the connection still at
+            // the head of the queue.
+            if let q = try? stack.tcp_queued(listener) {
+                if q.ready > 0 && self.sockets_of(inc.pid) >= CLIENT_SOCKETS {
+                    self.refuse(&var port, inc.ob, NsErr.EMFILE)
+                    return Step.Done
+                }
+            }
             let child = match stack.tcp_accept(listener) {
                 case Ok(child) -> child,
                 case Err(why) -> {
