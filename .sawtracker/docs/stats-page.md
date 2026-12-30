@@ -1,7 +1,9 @@
 # The stats page: what a `ps` and a `top` need
 
-A design for the owner's decision (SO-380). Nothing in the tree is built or
-changed. Written against sawos main at `244940478`, the toolchain pinned by
+The design of the stats page (SO-380). **Approved by the owner on Dec 30, 2026,
+with the changes of the section "Decided on Dec 30"**, which stand in place of what
+is said of the same things after it. When it was written nothing in the tree was
+built or changed. Written against sawos main at `244940478`, the toolchain pinned by
 `sawlang.pin` (checkout `48744f2`), and sawbox as checked out on Dec 29.
 
 ## For the owner
@@ -60,7 +62,7 @@ reads both.
 (`STATS_STORAGE`, measured), and a board can leave the whole thing out. Seven
 patches on our side, then `ps` and `top` in sawbox.
 
-**Yours to decide**
+**Decided, as recommended but for 1 and 4 (below)**
 
 1. **How exact is run time?** *Sampled at the tick.* Exact charging at every
    switch costs 0.8 to 0.9 % of an IPC round trip on arm64 and riscv32 and about
@@ -86,6 +88,74 @@ and exact run time (a later level, the format has room for it).
 tried it on the Mac's weak memory, not on a riscv32 or Xtensa core), and what
 the thread rows cost in the wake path, which I counted and did not boot
 (Section 2).
+
+## Decided on Dec 30, 2026
+
+The owner approved this design with the changes of this section, which stand in
+place of what the later sections say of the same things (question 1 and 2 of
+Section 3, the levels of question 9, the thread and core rows of Section 4, units
+P4 and P5 of Section 6). The other recommendations stand as written.
+
+**Run time is exact, and nothing is sampled.** Each thread's row says what state
+it is in and since when, and what it had run when it last stopped. A reader makes
+the rest: a running thread has run `run + (now - since)`, and a blocked one has
+waited `now - since`. No tick is charged, so an image with no tick has run times
+too, and a thread that runs in short bursts is counted whole.
+
+**The unit is the board's raw counter.** The kernel stores what the counter reads
+and converts nothing; the header has the counter's rate, and the reader converts.
+On arm64 the counter is one register (`CNTVCT_EL0`), and what made the prototype
+of Section 2 dear is `units_to_ns`: the rate's register, a remainder, the
+divisions and their checks. On riscv32 the three loads of `mtime` stay and a
+multiply goes. It is the counter and not the processor's cycles: those change
+their rate and stop with the core. **The 128 and 186 instructions of Section 2
+have the conversion in them; P4 measures again, and stops to ask if a round trip
+costs more than 1 % with everything of P4 in it.**
+
+A process may not read arm64's counter itself (`CNTKCTL_EL0_OFF`), so a reader
+takes `now` from its Clock and converts it by the header's rate. A rounding that
+gives less than `since` counts as 0.
+
+**The thread row** (kind 3), 40 bytes, indexed by slot:
+
+| off | size | field |
+|---|---|---|
+| 0 | 8 | `id` |
+| 8 | 8 | `pid` (0 when the process has gone) |
+| 16 | 8 | `run`: counter units it had run when it last stopped |
+| 24 | 8 | `stint`: the counter when its state began, shifted left by 3, and the state in the low three bits (0 free, 1 runnable, 2 running, 3 blocked, 4 ended, 5 suspended, 7 being changed) |
+| 32 | 4 | `seq`, for `id` and `pid` |
+| 36 | 1 | `level` |
+| 37 | 1 | `core` |
+| 38 | 2 | `flags` (0) |
+
+State and time are one word, so a reader never pairs a new state with an old
+start. `run` changes only when a thread stops running, and then the writer stores
+`stint` with state 7, `run`, and `stint` with the new state and time, the last by
+release. A reader takes `stint`, `run` and `stint` again, and has a true pair when
+both looks agree and are not 7: a value of `stint` does not come back, since time
+goes on. Every other change of state is one store. On a 32-bit board `stint` is
+two words: the low one is stored first with state 7 and last with the new state,
+and the reader compares both words.
+
+**The core row** (kind 1), 16 bytes, has the same two words for the core: `idle`,
+the units it had been idle, and `stint` with state 3 for idle and 2 for busy.
+
+**The process row** has `run_ended` in the place of `run`: what its ended threads
+had run, added under the row's `seq` with the thread's end. A process's time is
+that and its threads'. A reader that finds the process's `seq` changed after it
+went through the threads goes through them again.
+
+**The kernel keeps its own thread state.** The scheduler needs it in an image
+that has no page, and the page is written where that state is.
+
+**The levels** are three: `off`, `rows` (the process and core tables without
+times) and `threads` (everything). The boards with memory to spare, arm64 and
+riscv32, have `threads`; **the ESP32 boards have `off`, and an image made to
+measure asks for a level by its key.** `off` leaves no byte and no instruction.
+On the ESP32-S3 the raw counter at level `threads` is the system timer's; `CCOUNT`
+is one instruction, but 32 bits (18 s at 240 MHz) and each core's own, so it would
+serve for a stint between ticks alone. That is for the day somebody needs it.
 
 ## 1. What I ran, read and supposed
 
@@ -635,7 +705,8 @@ accrues with time: a run time test waits for an observable (a count of ticks the
 core row shows) and asserts an order, never a number.
 
 **P1. The key, and the page sized by the image.** `stats` in the board files
-with the level `rows` as the default; the builder writes `kstats` (levels, the
+with the level `rows` as the default (`off` on the ESP32 boards; `threads` where P4
+makes it); the builder writes `kstats` (levels, the
 number of processes and threads from the image's limits, the core count);
 `STATS_ROWS` and the storage follow it, with `REGION_ALIGN` taken from the
 grain; `off` folds away every write and the two ops answer `NoResource`.
@@ -669,24 +740,26 @@ a row read after it; a label read; mapped rises by a map and falls by an unmap
 underflow check stops the kernel, naming the row); a death that does not write
 `status`. *Rests on:* P2.
 
-**P4. Run time at the tick.** The core table, `run` in the process row, the tick
-charge, `tick_ns`. *Tests:* two processes, one that computes and one that
-sleeps; the case waits until the core row's `ticks` has risen by some count
-(the kernel's own count) and asserts the computing process's `run` is above the
-sleeper's; the sleeper's idle core shows idle ticks. No number. *Red:* a charge
-to the wrong row (the order is wrong); a tick found idle charged to a thread;
-an image with no tick (the header says `tick_ns = 0`). *Rests on:* P2.
-
-**P5. The thread rows.** The table, `id`, `state` at the four writers, `core`,
-`level`, the exit, the unseen count. *Tests:* a thread that is started and
-ends (its row ends, its `id` does not come back under the same row until the
-slot is reused, and then it is another); a blocked thread reads blocked; a
-runnable thread behind a higher level reads runnable (a case on the priority
-levels); a donation past the limit counts in `threads_unseen`. *Red:* the wake
-site that does not store (a runnable thread reads blocked); an exit that keeps
-the state live. *Before it merges:* the IPC round trip's instruction count
-(`armprof_ipc`) with and without it, the S3's `pipe_pingpong_hot`, IRAM and
-`iram_full`: the three stores go into the hot lists. *Rests on:* P2, P4.
+**P4. The threads, and exact run time.** The thread and core tables as "Decided on
+Dec 30" has them, `run_ended` in the process row, the counter's rate in the
+header, the level `threads`. *First:* the cost on a throwaway kernel, as in
+Section 2: the instructions of an IPC round trip on arm64 and riscv32 with
+everything of this unit in it, and what of that is the counter's read. Over 1 %
+it stops there and the owner is asked. *Tests:* hosted, in P2's package: a
+writer that runs, stops and wakes threads and a reader that adds up, on weak
+memory: the time of a thread never goes back, and the sum of all threads and of
+a core's idle time is never more than the cores had. On the boards: a thread that
+computes and one that waits, where the case waits for a count the program itself
+keeps and asserts an order, never a number; a blocked thread reads blocked and
+since before the reader began; a runnable one behind a higher level reads
+runnable; a thread that ends (its time is in `run_ended`, and its `id` does not
+come back under its row until the slot is reused); an image with no tick has run
+times; a donation past the limit counts in `threads_unseen`. *Red:* `run` stored
+after the new `stint` without the 7 (time goes back); a wake that does not store
+(a runnable thread reads blocked); an exit that leaves `run_ended`; the state and
+the time in two stores. *Before it merges:* the S3 at `off` is as before by its
+symbols, `pipe_pingpong_hot` and `iram_check_clean`; the S3 at `threads` builds and
+runs one case. *Rests on:* P2, P3.
 
 **P6. `procd`: observers and `Info`.** The image's `observers` list, the
 widened System handle and ceiling for a listed path, `Info(pid)` and
@@ -701,8 +774,7 @@ resolution; a list that gives the right to a child of the listed program.
 defines the two seams). *Tests:* hosted: snapshots, deltas, a row that ended,
 a row reused, over a fake page; on the board, a `std = true` program prints
 what it reads of itself and of `procd`. *Red:* the percent of a core with no
-ticks (a refusal, not a zero or a crash). *Rests on:* P3, P4, P6; the thread
-part on P5.
+ticks (a refusal, not a zero or a crash). *Rests on:* P3, P4, P6.
 
 **P8. `ps` and `top` in sawbox.** Not ours; they are written in ordinary Saw
 over `sosprocs`, and the Mac adapter is theirs. *Rests on:* P7.
