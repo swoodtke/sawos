@@ -4647,7 +4647,9 @@ static void nommu_reentry(void)
   unsigned long ll;
   char *s = 0;
 
-  // Sanity check: the environment names the shell that spawned this one
+  // Sanity check: a pipe at SUBSHELL_FD, and the environment names a shell.
+  // The parent is not asked for: it may have ended by now (`(cmd) &` in
+  // `sh -c`), and then its children are pid 1's.
   if (!fstat(SUBSHELL_FD, &st) && S_ISFIFO(st.st_mode)) {
     for (ii = len = 0; (s = environ[ii]); ii++) {
       if (*s!='@') continue;
@@ -4655,7 +4657,7 @@ static void nommu_reentry(void)
       break;
     }
   }
-  if (!s || s[len] || ppid!=getppid()) error_exit(0);
+  if (!s || s[len]) error_exit(0);
 
   // NOMMU subshell commands come from pipe from parent
   TT.ff->source = fdopen(SUBSHELL_FD, "r");

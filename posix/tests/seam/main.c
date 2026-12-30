@@ -196,6 +196,7 @@ static const struct {
 	{ "session_exec", session_exec },
 	{ "session_group_held", session_group_held },
 	{ "session_program", session_program },
+	{ "session_parent", session_parent },
 	{ "signal_info", signal_info },
 	{ "signal_restart", signal_restart },
 	{ "signal_nesting", signal_nesting },
@@ -238,6 +239,7 @@ static const struct {
 	{ "child-leaver", child_leaver },
 	{ "child-session-exec", child_session_exec },
 	{ "child-session-seen", child_session_seen },
+	{ "child-orphan-parent", child_orphan_parent },
 };
 
 int main(int argc, char **argv)
@@ -265,6 +267,10 @@ int main(int argc, char **argv)
 	}
 	if (strcmp(mode, "child-descriptors") == 0) {
 		child_descriptors(argc, argv);
+		return failure_count ? 1 : 0;
+	}
+	if (strcmp(mode, "child-orphan") == 0) {
+		child_orphan(argc, argv);
 		return failure_count ? 1 : 0;
 	}
 	if (strcmp(mode, "child-names") == 0) {

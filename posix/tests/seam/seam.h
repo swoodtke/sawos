@@ -111,6 +111,7 @@ void session_place(void);
 void session_exec(void);
 void session_group_held(void);
 void session_program(void);
+void session_parent(void);
 void signal_info(void);
 void signal_restart(void);
 void signal_nesting(void);
@@ -158,6 +159,8 @@ void child_exec(void);
 void child_leaver(void);
 void child_session_exec(void);
 void child_session_seen(void);
+void child_orphan_parent(void);
+void child_orphan(int argc, char **argv);
 void child_script(int argc, char **argv);
 void child_script_exec(int argc, char **argv);
 

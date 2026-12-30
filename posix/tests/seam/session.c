@@ -7,6 +7,8 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include "seam.h"
@@ -267,4 +269,54 @@ void session_group_held(void)
 void session_program(void)
 {
 	CHECK(exited(run("child-session-exec", 0, 0), 0), "the program's own checks");
+}
+
+/* The parent of `session_parent`'s grandchild: it starts the grandchild, waits
+ * until that has said, on a pipe that is its descriptor 3, that this process is
+ * its parent, and ends. The grandchild inherits the test's own two pipes. */
+void child_orphan_parent(void)
+{
+	posix_spawn_file_actions_t fa;
+	char me[16];
+	int q[2];
+
+	snprintf(me, sizeof me, "%d", (int)getpid());
+	make_pipe(q);
+	posix_spawn_file_actions_init(&fa);
+	posix_spawn_file_actions_adddup2(&fa, q[1], 3);
+	start("child-orphan", me, 0, &fa, 0);
+	posix_spawn_file_actions_destroy(&fa);
+	close(q[1]);
+	take_byte(q[0], 'p');
+}
+
+/* Says its parent is the process `argv[2]` names, waits to be told that parent
+ * has ended and been waited for, and then says it is told the number of pid 1,
+ * where the record it was started with still names the parent that is gone. */
+void child_orphan(int argc, char **argv)
+{
+	pid_t parent = argc > 2 ? atoi(argv[2]) : 0;
+	pid_t now;
+
+	NEED(parent > 0 && getppid() == parent, "its parent is %d, not %d", (int)getppid(), (int)parent);
+	give_byte(3, 'p');
+	take_byte(0, 'g');
+	now = getppid();
+	give_byte(1, now == 1 ? 'b' : 'x');
+}
+
+/* A process whose parent has ended is pid 1's, as `getppid` says: the
+ * grandchild is told so only once `procd` has answered the wait for its
+ * parent, which is after the table moved it, so no pause orders anything. */
+void session_parent(void)
+{
+	int up[2], down[2];
+	pid_t parent;
+
+	parent = launch("child-orphan-parent", up, down);
+	CHECK(exited(finish(parent), 0), "the parent's own checks");
+	give_byte(down[1], 'g');
+	take_byte(up[0], 'b');
+	close(up[0]);
+	close(down[1]);
 }
