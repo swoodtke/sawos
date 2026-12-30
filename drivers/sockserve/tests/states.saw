@@ -1,0 +1,260 @@
+// Each op of a stream socket in each state of a connection: what it answers.
+// A state is made by a scene of the peer's; the op is sent alone on a world of
+// its own, so that no op sees what another did. A call that would wait is sent
+// flagged not to, and answers `EAGAIN`, `EINPROGRESS` or `EALREADY`.
+
+import nscore.fake.{Lent}
+import nscore.port.{Ob}
+import nsproto.{NsErr, Request}
+import sockserve.harness.{Pair, World, addr, check}
+import sockserve.{POLLERR, POLLHUP, POLLIN, POLLOUT}
+
+static STATES: Int = 11
+static OPS: Int = 13
+
+static FRESH: Int = 0
+static BOUND: Int = 1
+static LISTENING: Int = 2
+static CONNECTING: Int = 3
+static CONNECTED: Int = 4
+static WRITE_SHUT: Int = 5
+static READ_SHUT: Int = 6
+static PEER_FINISHED: Int = 7
+static RESET: Int = 8
+static RESET_TOLD: Int = 9
+static CONNECT_FAILED: Int = 10
+
+/// The ops, in the order of a row of the table below.
+static READ: Int = 0
+static WRITE: Int = 1
+static RECV: Int = 2
+static SEND: Int = 3
+static BIND: Int = 4
+static LISTEN: Int = 5
+static ACCEPT: Int = 6
+static CONNECT: Int = 7
+static SHUTDOWN: Int = 8
+static NAME_LOCAL: Int = 9
+static NAME_PEER: Int = 10
+static SO_ERROR: Int = 11
+static POLL: Int = 12
+
+static OK: NsErr = NsErr.Ok
+
+/// What each op answers in a state: the status of every op.
+func expected(state: Int) -> [NsErr; OPS] {
+    if state == FRESH {
+        return [NsErr.ENOTCONN, NsErr.ENOTCONN, NsErr.ENOTCONN, NsErr.ENOTCONN, OK, OK,
+                NsErr.EINVAL, NsErr.EINPROGRESS, NsErr.ENOTCONN, OK, NsErr.ENOTCONN, OK, OK]
+    }
+    if state == BOUND {
+        return [NsErr.ENOTCONN, NsErr.ENOTCONN, NsErr.ENOTCONN, NsErr.ENOTCONN, NsErr.EINVAL, OK,
+                NsErr.EINVAL, NsErr.EINPROGRESS, NsErr.ENOTCONN, OK, NsErr.ENOTCONN, OK, OK]
+    }
+    if state == LISTENING {
+        return [NsErr.EINVAL, NsErr.EINVAL, NsErr.EINVAL, NsErr.EINVAL, NsErr.EINVAL, OK,
+                NsErr.EAGAIN, NsErr.EISCONN, NsErr.ENOTCONN, OK, NsErr.ENOTCONN, OK, OK]
+    }
+    if state == CONNECTING {
+        return [NsErr.EAGAIN, NsErr.EAGAIN, NsErr.EAGAIN, NsErr.EAGAIN, NsErr.EINVAL,
+                NsErr.EINVAL, NsErr.EINVAL, NsErr.EALREADY, NsErr.ENOTCONN, OK, OK, OK, OK]
+    }
+    if state == CONNECTED {
+        return [NsErr.EAGAIN, OK, NsErr.EAGAIN, OK, NsErr.EINVAL, NsErr.EINVAL, NsErr.EINVAL,
+                NsErr.EISCONN, OK, OK, OK, OK, OK]
+    }
+    if state == WRITE_SHUT {
+        return [NsErr.EAGAIN, NsErr.EPIPE, NsErr.EAGAIN, NsErr.EPIPE, NsErr.EINVAL, NsErr.EINVAL,
+                NsErr.EINVAL, NsErr.EISCONN, OK, OK, OK, OK, OK]
+    }
+    if state == READ_SHUT {
+        return [OK, OK, OK, OK, NsErr.EINVAL, NsErr.EINVAL, NsErr.EINVAL, NsErr.EISCONN, OK, OK,
+                OK, OK, OK]
+    }
+    if state == PEER_FINISHED {
+        return [OK, OK, OK, OK, NsErr.EINVAL, NsErr.EINVAL, NsErr.EINVAL, NsErr.EISCONN, OK, OK,
+                OK, OK, OK]
+    }
+    if state == RESET {
+        return [NsErr.ECONNRESET, NsErr.ECONNRESET, NsErr.ECONNRESET, NsErr.ECONNRESET,
+                NsErr.EINVAL, NsErr.EINVAL, NsErr.EINVAL, NsErr.EISCONN, NsErr.ENOTCONN, OK, OK,
+                OK, OK]
+    }
+    if state == RESET_TOLD {
+        return [OK, NsErr.EPIPE, OK, NsErr.EPIPE, NsErr.EINVAL, NsErr.EINVAL, NsErr.EINVAL,
+                NsErr.EISCONN, NsErr.ENOTCONN, OK, OK, OK, OK]
+    }
+    // A connect that was refused and not waited for.
+    [NsErr.ECONNREFUSED, NsErr.ECONNREFUSED, NsErr.ECONNREFUSED, NsErr.ECONNREFUSED,
+     NsErr.EINVAL, NsErr.EINVAL, NsErr.EINVAL, NsErr.ECONNREFUSED, NsErr.ENOTCONN, OK, OK, OK,
+     OK]
+}
+
+/// The count an answer that is a count has, where the state says: the bytes of
+/// a read, 0 for the end, the value of `SO_ERROR`; -1 where it is not told.
+func expected_count(state: Int, op: Int) -> Int {
+    if op == SO_ERROR {
+        if state == RESET { return 104 }
+        if state == CONNECT_FAILED { return 111 }
+        return 0
+    }
+    if op == WRITE || op == SEND {
+        if state == CONNECTED || state == READ_SHUT || state == PEER_FINISHED { return 10 }
+        return -1
+    }
+    if op == READ || op == RECV {
+        if state == READ_SHUT || state == PEER_FINISHED || state == RESET_TOLD { return 0 }
+        return -1
+    }
+    -1
+}
+
+/// What a poll for readable and writable says in a state.
+func expected_events(state: Int) -> UInt64 {
+    if state == FRESH || state == BOUND { return POLLOUT | POLLHUP }
+    if state == LISTENING || state == CONNECTING { return 0 }
+    if state == CONNECTED || state == WRITE_SHUT { return POLLOUT }
+    if state == READ_SHUT || state == PEER_FINISHED { return POLLIN | POLLOUT }
+    if state == RESET { return POLLIN | POLLOUT | POLLERR | POLLHUP }
+    if state == RESET_TOLD { return POLLIN | POLLOUT | POLLHUP }
+    POLLOUT | POLLERR | POLLHUP
+}
+
+/// A world with a socket in `state`: it is the socket's slot, and `peer` the
+/// peer's end where there is one.
+struct Scene {
+    w: World,
+    slot: Int,
+    peer: Pair,
+}
+
+extension Scene: NoCopy {}
+
+func scene(state: Int) -> Scene {
+    var w = World.up(8)
+    let pid: UInt32 = 1
+    let none = w.pair(2, 7999)
+    if state == FRESH || state == BOUND || state == LISTENING {
+        // The pair is not this state's.
+        w.close(none.sock)
+        let _ = w.b.tcp_close(none.peer, w.now, &var w.pb)
+        w.pump()
+        let s = w.socket(pid)
+        if state == BOUND {
+            let e = w.ask(s, &Request.bind(&addr(0, 0, 0, 0, 5000)), pid)
+            check(w.says(e, OK), "the bind succeeded")
+            w.net.release(e)
+        }
+        if state == LISTENING {
+            let e = w.ask(s, &Request.listen(4), pid)
+            check(w.says(e, OK), "the listen succeeded")
+            w.net.release(e)
+        }
+        return Scene(w: move w, slot: s, peer: none)
+    }
+    if state == CONNECTING || state == CONNECT_FAILED {
+        w.close(none.sock)
+        let _ = w.b.tcp_close(none.peer, w.now, &var w.pb)
+        w.pump()
+        let s = w.socket(pid)
+        let e = w.call(s, &Request.connect(&addr(10, 0, 0, 2, 9)), pid, Lent.absent(), Lent.absent())
+        let _ = w.serve()
+        check(not w.net.answered(e), "the connect waits")
+        if state == CONNECT_FAILED {
+            // The peer has nothing on the port: it refuses, and nobody was
+            // waiting.
+            w.net.drop_claim(e)
+            w.core.abandoned(&var w.net, &var w.a, &var w.pa, w.now, Ob(id: e))
+            w.pump()
+        }
+        w.net.release(e)
+        return Scene(w: move w, slot: s, peer: none)
+    }
+    // A connection, of the pair.
+    let s = none.sock
+    if state == WRITE_SHUT {
+        let e = w.ask(s, &Request.shutdown(1), pid)
+        w.net.release(e)
+    }
+    if state == READ_SHUT {
+        let e = w.ask(s, &Request.shutdown(0), pid)
+        w.net.release(e)
+    }
+    if state == PEER_FINISHED {
+        let _ = w.b.tcp_shutdown(none.peer, w.now, &var w.pb)
+        w.pump()
+    }
+    if state == RESET || state == RESET_TOLD {
+        let _ = w.b.tcp_abort(none.peer, w.now, &var w.pb)
+        w.pump()
+        if state == RESET_TOLD {
+            let e = w.ask(s, &Request.get_opt(1, 4), pid)
+            check(w.count(e) == 104, "the reset is told")
+            w.net.release(e)
+        }
+    }
+    Scene(w: move w, slot: s, peer: none)
+}
+
+/// Sends op `op` on the socket, flagged not to wait, and answers its exchange.
+func send_op(w: &var World, slot: Int, op: Int) -> Int {
+    let pid: UInt32 = 1
+    let none = Lent.absent()
+    var e = 0
+    if op == READ {
+        e = w.call(slot, &Request.read(100).nowait(), pid, Lent.sink(100), none)
+    } else if op == WRITE {
+        e = w.call(slot, &Request.write(10).nowait(), pid, Lent.counting(10, 0), none)
+    } else if op == RECV {
+        e = w.call(slot, &Request.recv(100, 0).nowait(), pid, Lent.sink(100), none)
+    } else if op == SEND {
+        e = w.call(slot, &Request.send(10, 0).nowait(), pid, Lent.counting(10, 0), none)
+    } else if op == BIND {
+        e = w.call(slot, &Request.bind(&addr(0, 0, 0, 0, 5001)), pid, none, none)
+    } else if op == LISTEN {
+        e = w.call(slot, &Request.listen(4), pid, none, none)
+    } else if op == ACCEPT {
+        e = w.call(slot, &Request.accept().nowait(), pid, none, none)
+    } else if op == CONNECT {
+        e = w.call(slot, &Request.connect(&addr(10, 0, 0, 2, 9)).nowait(), pid, none, none)
+    } else if op == SHUTDOWN {
+        e = w.call(slot, &Request.shutdown(1), pid, none, none)
+    } else if op == NAME_LOCAL {
+        e = w.call(slot, &Request.sock_name(0), pid, none, none)
+    } else if op == NAME_PEER {
+        e = w.call(slot, &Request.sock_name(1), pid, none, none)
+    } else if op == SO_ERROR {
+        e = w.call(slot, &Request.get_opt(1, 4), pid, none, none)
+    } else {
+        e = w.call(slot, &Request.poll((POLLIN | POLLOUT) as UInt32, 0), pid, none, none)
+    }
+    e
+}
+
+func main() {
+    var state = 0
+    while state < STATES {
+        let want = expected(state)
+        var op = 0
+        while op < OPS {
+            var s = scene(state)
+            let e = send_op(&var s.w, s.slot, op)
+            let _ = s.w.serve()
+            check(s.w.net.answered(e), "state {state} op {op}: answered")
+            let got = s.w.net.status(e)
+            check(got == want[op], "state {state} op {op}: answered {got as UInt8}, not {want[op] as UInt8}")
+            let n = expected_count(state, op)
+            if n >= 0 && got == NsErr.Ok {
+                check(s.w.count(e) == n, "state {state} op {op}: count {s.w.count(e)}, not {n}")
+            }
+            if op == POLL {
+                check(s.w.events(e) == expected_events(state),
+                      "state {state}: a poll says {s.w.events(e)}, not {expected_events(state)}")
+            }
+            check(s.w.net.violations == 0, "state {state} op {op}: no area op outside what was lent")
+            s.w.net.release(e)
+            op = op + 1
+        }
+        state = state + 1
+    }
+}

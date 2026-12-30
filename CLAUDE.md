@@ -133,7 +133,15 @@ drivers/           # userspace device drivers and the protocol packages their
                    # it, whose interface setup is its build input
                    # `netconfig`, whose give-up limits are its build input
                    # `nettiming`, and which draws its key through seeddraw/,
-                   # the draw that waits for the kernel's seed. uartcore/ is
+                   # the draw that waits for the kernel's seed. sockserve/ is
+                   # the socket server's hosted core, for TCP: a stream socket
+                   # as a description's connection, over `nscore`'s `Port` and
+                   # one `netstack` stack (the ops, the calls held until the
+                   # stack can answer them, the share of the stack's places and
+                   # a listener's promise of four, and bytes or an accepted
+                   # connection given out only once the answer has landed),
+                   # with a second stack as the peer in its hosted tests.
+                   # uartcore/ is
                    # the UART drivers' hosted core: the receive and transmit
                    # rings, gap marks, held reads and writes, sync marks and the
                    # serve state machine, over a `UartDevice` trait, with a fake

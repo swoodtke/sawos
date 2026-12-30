@@ -1,0 +1,213 @@
+// Calls that share a socket and calls that choose how to wait: several clients
+// that read or write one socket are served in the order they came, a socket or
+// a call that must not wait answers `EAGAIN`, a look at the bytes takes none,
+// `MSG_WAITALL` waits for them, a shutdown of the receiving side is the end of
+// the stream, and a client whose lend is gone loses nothing but its call.
+
+import nscore.fake.{Lent}
+import nscore.port.{Ob}
+import nsproto.{NsErr, Request}
+import sockserve.harness.{World, check}
+
+static PEER: UInt16 = 7000
+
+func main() {
+    readers_in_order()
+    writers_in_order()
+    nonblocking()
+    peek_and_waitall()
+    shutdown_read()
+    broken_lend()
+    inline_reads_and_writes()
+}
+
+/// Three clients read one socket: each has the bytes that came when it was
+/// next, and a client that gives up leaves the others their places.
+func readers_in_order() {
+    var w = World.up(8)
+    let p = w.pair(1, PEER)
+    // The second read has a lower number than the first: the order is the
+    // order the calls came in, not their numbers'.
+    let low = w.ask(p.sock, &Request.fstat(), 1)
+    let r1 = w.read_call(p.sock, 2, 4)
+    w.net.release(low)
+    let r2 = w.read_call(p.sock, 3, 4)
+    check(r2 < r1, "the second call has the lower number")
+    let r3 = w.read_call(p.sock, 4, 4)
+    let _ = w.serve()
+    check(w.core.held_count() == 3, "three reads are held")
+    // The third client is killed while it waits.
+    w.net.drop_claim(r3)
+    w.core.abandoned(&var w.net, &var w.a, &var w.pa, w.now, Ob(id: r3))
+    w.peer_send(p.peer, 6, 0)
+    check(w.count(r1) == 4 && w.counting_is(r1, 4, 0), "the first has the first four")
+    check(w.count(r2) == 2 && w.net.byte(r2, 0, 0) == 4 && w.net.byte(r2, 0, 1) == 5,
+          "the second has the rest, in order")
+    check(not w.net.answered(r3) && w.core.held_count() == 0, "nothing is held")
+    w.net.release(r1)
+    w.net.release(r2)
+    w.net.release(r3)
+    w.close(p.sock)
+    w.ends_empty()
+}
+
+/// A write waits behind the write that came before it, though room has come
+/// and the older one has not been answered yet: the peer has their bytes in the
+/// order they came.
+func writers_in_order() {
+    var w = World.up(8)
+    let p = w.pair(1, PEER)
+    let filled = w.fill(p.sock, 1)
+    let first = w.write_call(p.sock, 2, 100, (filled % 251) as UInt8)
+    let _ = w.serve()
+    check(w.core.held_count() == 1, "the first write waits for room")
+    // The peer reads, and the room it makes reaches the server's stack. The
+    // server has not looked at what it holds when the second write comes.
+    var buf: [UInt8; 1024] = [0; 1024]
+    var seen = 0
+    while {
+        let n = try w.b.tcp_read(p.peer, &var buf, w.now, &var w.pb) catch { break }
+        if n == 0 { break }
+        seen = seen + n
+    }
+    w.carry()
+    check(not w.net.answered(first), "the first write is not answered yet")
+    let second = w.call(p.sock, &Request.write(100), 3,
+                        Lent.counting(100, ((filled + 100) % 251) as UInt8), Lent.absent())
+    let _ = w.serve()
+    w.pump()
+    check(w.count(first) == 100 && w.count(second) == 100, "both were answered")
+    check(w.drain(p.peer, seen) == filled - seen + 200, "the peer has them in the order they came")
+    w.net.release(first)
+    w.net.release(second)
+    w.close(p.sock)
+    w.ends_empty()
+}
+
+/// A description that is non-blocking, and a call flagged not to wait, answer
+/// `EAGAIN`; a read that finds bytes does not.
+func nonblocking() {
+    var w = World.up(8)
+    let p = w.pair(1, PEER)
+    let set = w.ask(p.sock, &Request.set_flags(0x800), 1)
+    check(w.says(set, NsErr.Ok), "the flag is set")
+    w.net.release(set)
+    let r = w.read_now(p.sock, 1, 10)
+    check(w.says(r, NsErr.EAGAIN) && w.core.held_count() == 0, "a read on a non-blocking socket is EAGAIN")
+    w.net.release(r)
+    w.peer_send(p.peer, 3, 0)
+    let r2 = w.read_now(p.sock, 1, 10)
+    check(w.count(r2) == 3, "and has the bytes there are")
+    w.net.release(r2)
+    let clear = w.ask(p.sock, &Request.set_flags(0), 1)
+    w.net.release(clear)
+    let held = w.read_call(p.sock, 1, 10)
+    let _ = w.serve()
+    check(w.core.held_count() == 1, "a blocking read waits again")
+    w.net.release(held)
+    w.close(p.sock)
+    w.ends_empty()
+}
+
+/// `MSG_PEEK` leaves the bytes, `MSG_WAITALL` waits for the length asked, and
+/// a flag the server does not act on is refused.
+func peek_and_waitall() {
+    var w = World.up(8)
+    let p = w.pair(1, PEER)
+    w.peer_send(p.peer, 5, 0)
+    let look = w.call(p.sock, &Request.recv(10, 2), 1, Lent.sink(10), Lent.absent())
+    let _ = w.serve()
+    check(w.net.answered(look) && w.net.reply(look).word(8) == 5 && w.net.reply(look).len == 24,
+          "a peek answers the bytes")
+    let again = w.call(p.sock, &Request.recv(10, 0), 1, Lent.sink(10), Lent.absent())
+    let _ = w.serve()
+    check(w.net.reply(again).word(8) == 5, "and took none: a receive has them")
+    let all = w.call(p.sock, &Request.recv(8, 0x100), 1, Lent.sink(8), Lent.absent())
+    let _ = w.serve()
+    check(not w.net.answered(all) && w.core.held_count() == 1, "WAITALL waits for eight bytes")
+    w.peer_send(p.peer, 2, 5)
+    check(not w.net.answered(all), "not for two")
+    w.peer_send(p.peer, 6, 7)
+    check(w.net.answered(all) && w.net.reply(all).word(8) == 8, "and has them all when they are there")
+    let bad = w.call(p.sock, &Request.recv(8, 0x20), 1, Lent.sink(8), Lent.absent())
+    let _ = w.serve()
+    check(w.says(bad, NsErr.EOPNOTSUPP), "MSG_TRUNC means nothing to a stream")
+    let worse = w.call(p.sock, &Request.send(8, 0x4000), 1, Lent.counting(8, 0), Lent.absent())
+    let _ = w.serve()
+    check(w.says(worse, NsErr.EOPNOTSUPP), "and a flag unknown is refused")
+    w.net.release(look)
+    w.net.release(again)
+    w.net.release(all)
+    w.net.release(bad)
+    w.net.release(worse)
+    w.close(p.sock)
+    w.ends_empty()
+}
+
+/// A shutdown of the receiving side ends a held read, with the end.
+func shutdown_read() {
+    var w = World.up(8)
+    let p = w.pair(1, PEER)
+    let held = w.read_call(p.sock, 1, 10)
+    let _ = w.serve()
+    let sd = w.ask(p.sock, &Request.shutdown(0), 1)
+    check(w.says(sd, NsErr.Ok), "the shutdown was answered")
+    w.net.release(sd)
+    check(w.count(held) == 0 && w.core.held_count() == 0, "a read that waited has the end")
+    w.net.release(held)
+    w.peer_send(p.peer, 4, 0)
+    let r = w.read_now(p.sock, 1, 10)
+    check(w.count(r) == 0, "and so has every read after it")
+    w.net.release(r)
+    w.close(p.sock)
+    w.ends_empty()
+}
+
+/// A client whose memory is gone is dropped, and takes nothing with it.
+func broken_lend() {
+    var w = World.up(8)
+    let p = w.pair(1, PEER)
+    w.peer_send(p.peer, 10, 0)
+    let r = w.read_call(p.sock, 1, 10)
+    w.net.break_area(r, 0)
+    let _ = w.serve()
+    check(w.says(r, NsErr.EIO), "the read was dropped")
+    let wr = w.write_call(p.sock, 1, 10, 0)
+    w.net.break_area(wr, 0)
+    let _ = w.serve()
+    check(w.says(wr, NsErr.EIO), "and the write")
+    w.net.release(r)
+    w.net.release(wr)
+    let again = w.read_now(p.sock, 2, 10)
+    check(w.count(again) == 10 && w.counting_is(again, 10, 0), "the bytes were left")
+    w.net.release(again)
+    check(w.drain(p.peer, 0) == 0, "and the write sent nothing")
+    w.close(p.sock)
+    w.ends_empty()
+}
+
+/// Bytes that ride the request and the reply, with no area lent.
+func inline_reads_and_writes() {
+    var w = World.up(8)
+    let p = w.pair(1, PEER)
+    var req = Request.write(4)
+    req.flags = 4
+    req.inline_len = 4
+    req.inline[0] = 0
+    req.inline[1] = 1
+    req.inline[2] = 2
+    req.inline[3] = 3
+    let wr = w.call(p.sock, &req, 1, Lent.absent(), Lent.absent())
+    let _ = w.serve()
+    w.pump()
+    check(w.count(wr) == 4 && w.drain(p.peer, 0) == 4, "an inline write is sent")
+    w.net.release(wr)
+    w.peer_send(p.peer, 4, 0)
+    let rd = w.call(p.sock, &Request.read(4), 1, Lent.absent(), Lent.absent())
+    let _ = w.serve()
+    check(w.net.answered(rd) && w.net.reply(rd).len == 12 && w.net.reply(rd).bytes[11] == 3,
+          "an inline read has them in the reply")
+    w.net.release(rd)
+    w.close(p.sock)
+    w.ends_empty()
+}

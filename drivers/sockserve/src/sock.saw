@@ -1,0 +1,130 @@
+//! A socket's record, the numbers of its ops, and what the stack's refusals
+//! mean to a caller.
+
+import netstack.{CallError, ConnId, Ipv4Addr, OpenError, SocketAddr}
+import nsproto.{NsErr}
+
+/// The events of `Poll`, as Linux numbers them.
+public static POLLIN: UInt64 = 1
+public static POLLOUT: UInt64 = 4
+public static POLLERR: UInt64 = 8
+public static POLLHUP: UInt64 = 16
+
+/// What a socket is.
+public enum Phase {
+    /// A slot with no socket.
+    case Free,
+    /// A connection made for a listener's next client: no description holds it
+    /// until an `Accept` answers with it.
+    case Reserved,
+    /// Made, and perhaps bound.
+    case Fresh,
+    /// Has a listener in the stack.
+    case Listening,
+    /// Has a connection in the stack whose handshake has not been seen to end.
+    case Connecting,
+    /// Has a connection in the stack that was made: it may have ended since.
+    case Connected,
+}
+
+@synthesize
+extension Phase: Equatable {}
+
+/// One socket, by the number of its description's connection.
+public struct Sock {
+    phase: Phase,
+    /// The process that opened it: the one its places count against.
+    client: UInt32,
+    nonblock: Bool,
+    /// Whether an address was bound, and the address.
+    bound: Bool,
+    local: SocketAddr,
+    /// The connection's own address and its peer's, once there is a connection.
+    own: SocketAddr,
+    remote: SocketAddr,
+    /// The stack's id for the listener or the connection.
+    id: ConnId?,
+    /// A listener's next socket: the number of a `Reserved` slot, or -1.
+    spare: Int,
+    backlog: Int,
+    /// The handshake was seen to end: an error before it is a refusal.
+    up: Bool,
+    /// The connection ended and the stack has its place back: how, and the
+    /// socket has no id. The record is what every answer after that comes from.
+    over: Bool,
+    why: CallError,
+    /// The error the stack's id ended with has been told to a caller.
+    told: Bool,
+    /// `SHUT_RD` was asked: a read answers the end of the stream.
+    read_shut: Bool,
+    /// `SHUT_WR` was asked: a write answers `EPIPE`.
+    write_shut: Bool,
+    reuse: Bool,
+    nodelay: Bool,
+    keepalive: Bool,
+    /// The keep-alive times, in seconds, and the count of probes.
+    idle: UInt32,
+    interval: UInt32,
+    probes: UInt32,
+}
+
+extension Sock {
+    /// A slot with nothing in it.
+    public static func free() -> Sock {
+        let none = SocketAddr(addr: Ipv4Addr.unspecified(), port: 0)
+        Sock(phase: Phase.Free, client: 0, nonblock: false, bound: false, local: none,
+             own: none, remote: none, id: None, spare: -1, backlog: 0, up: false, over: false, why: CallError.NoConnection, told: false, read_shut: false,
+             write_shut: false, reuse: false, nodelay: false, keepalive: false, idle: 0,
+             interval: 0, probes: 0)
+    }
+
+    /// Whether the socket has a stack id the caller holds a place for.
+    public func has_id(&self) -> Bool { self.id.is_some() }
+}
+
+/// What a refusal of a call on a connection comes to.
+public enum Outcome {
+    /// Nothing can be done yet.
+    case Wait,
+    /// The stream is over in order: the end of the stream for a read, `EPIPE`
+    /// for a write.
+    case Over,
+    /// An error, which is told once.
+    case Fail(e: NsErr),
+    /// A call the state of the socket does not allow.
+    case Bad,
+}
+
+@synthesize
+extension Outcome: Equatable {}
+
+/// What the stack's refusal `why` of a call on a connection comes to.
+public func classify(why: CallError) -> Outcome {
+    match why {
+        case NoConnection -> Outcome.Over,
+        case Closing -> Outcome.Over,
+        case WouldBlock -> Outcome.Wait,
+        case Listening -> Outcome.Bad,
+        case NotListening -> Outcome.Bad,
+        case Reset -> Outcome.Fail(NsErr.ECONNRESET),
+        case TimedOut -> Outcome.Fail(NsErr.ETIMEDOUT),
+        case NoRoom -> Outcome.Bad,
+        case Refused -> Outcome.Fail(NsErr.ECONNREFUSED),
+        case HostUnreachable -> Outcome.Fail(NsErr.EHOSTUNREACH),
+        case NetworkDown -> Outcome.Fail(NsErr.ENETDOWN),
+        case BadValue -> Outcome.Bad,
+    }
+}
+
+/// What the stack's refusal to open a listener or a connection is as an
+/// error.
+public func open_error(why: OpenError) -> NsErr {
+    match why {
+        case BadAddress -> NsErr.EADDRNOTAVAIL,
+        case InUse -> NsErr.EADDRINUSE,
+        case Full -> NsErr.ENOBUFS,
+        case NotListening -> NsErr.EINVAL,
+        case NotConfigured -> NsErr.ENETUNREACH,
+        case NoSecret -> NsErr.ENOBUFS,
+    }
+}

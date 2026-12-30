@@ -1,0 +1,458 @@
+//! Helpers the hosted tests share: a server's stack and a peer's joined by a
+//! wire, the fake transport, and the calls a client makes on its sockets.
+
+import nscore.areas.{Source}
+import nscore.fake.{Lent, Net}
+import netstack.bytes.{put_bytes}
+import netstack.{Config, ConnId, Delivery, Ipv4Addr, MacAddr, Sink,
+                 SinkError, SocketAddr, Stack}
+import netstack.tcpconn.{CONNECTIONS}
+import nsproto.{DeviceNumber, NsErr, Request, SockAddr}
+import sockserve.core.{SockCore}
+
+static FRAME_BYTES: Int = 1514
+
+/// How many held requests the core of a test has room for.
+public static TEST_HELD: Int = 48
+
+/// The device number the test cores have.
+public static TEST_DEV: UInt64 = 0x50C7
+
+/// The most turns a conversation may take before the wire calls it a loop.
+static MAX_TURNS: Int = 64
+
+public struct Packet {
+    len: Int,
+    bytes: [UInt8; FRAME_BYTES],
+}
+
+extension Packet {
+    init(copying: &[UInt8]) -> Packet {
+        var f = Packet(len: copying.len(), bytes: [0; FRAME_BYTES])
+        put_bytes(&var f.bytes, 0, &copying)
+        f
+    }
+}
+
+/// One station's side of the wire: the frames it sent and not yet carried.
+public struct Line {
+    frames: Vector<Packet>,
+    /// How many frames it was given and how many it may hold: a line with a
+    /// limit refuses the frames past it, as a driver with no slot does.
+    limit: Int,
+    refused: Int,
+}
+
+extension Line: NoCopy {}
+
+extension Line {
+    public static func fresh() -> Line {
+        Line(frames: Vector<Packet>(), limit: -1, refused: 0)
+    }
+}
+
+extension Line: Sink {
+    func transmit(&var self, frame: &[UInt8]) -> Result<Void, SinkError> {
+        if self.limit >= 0 && self.frames.len() >= self.limit {
+            self.refused = self.refused + 1
+            return SinkError.Full
+        }
+        try! self.frames.push(Packet(copying: &frame))
+        return
+    }
+
+    func deliver(&var self, delivery: Delivery, data: &[UInt8]) -> Result<Void, SinkError> {
+        return
+    }
+}
+
+/// Holds `ok`, naming what failed when it does not.
+public func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+public func ip_a() -> Ipv4Addr { Ipv4Addr(a: 10, b: 0, c: 0, d: 1) }
+public func ip_b() -> Ipv4Addr { Ipv4Addr(a: 10, b: 0, c: 0, d: 2) }
+public func any() -> Ipv4Addr { Ipv4Addr.unspecified() }
+
+/// The address record of `a.b.c.d` and `port`.
+public func addr(a: UInt8, b: UInt8, c: UInt8, d: UInt8, port: UInt16) -> SockAddr {
+    SockAddr.inet([a, b, c, d], port)
+}
+
+func config(addr: Ipv4Addr) -> Config {
+    try! Config(addr: addr, netmask: Ipv4Addr(a: 255, b: 255, c: 255, d: 0),
+                gateway: Ipv4Addr.unspecified())
+}
+
+func key() -> [UInt8; 16] {
+    var k: [UInt8; 16] = [0; 16]
+    var i = 0
+    while i < 16 {
+        k[i] = (i * 3 + 1) as UInt8
+        i = i + 1
+    }
+    k
+}
+
+func port_key() -> [UInt8; 32] {
+    var k: [UInt8; 32] = [0; 32]
+    var i = 0
+    while i < 32 {
+        k[i] = (i * 7 + 5) as UInt8
+        i = i + 1
+    }
+    k
+}
+
+/// A connection of the server's socket and the peer's end of it.
+public struct Pair {
+    sock: Int,
+    peer: ConnId,
+    listener: ConnId,
+}
+
+/// The server and what it is joined to: its core on the fake transport, its
+/// stack `a` at 10.0.0.1, a peer's stack `b` at 10.0.0.2, and the wire between.
+public struct World {
+    net: Net,
+    core: SockCore,
+    a: Stack,
+    b: Stack,
+    pa: Line,
+    pb: Line,
+    now: UInt64,
+}
+
+extension World: NoCopy {}
+
+extension World {
+    /// A world whose stacks have found each other.
+    public static func up(places: Int) -> World {
+        var a = Stack(mac: MacAddr(octets: [0x02, 0, 0, 0, 0, 0x0A]))
+        var b = Stack(mac: MacAddr(octets: [0x02, 0, 0, 0, 0, 0x0B]))
+        var pa = Line.fresh()
+        var pb = Line.fresh()
+        let k = key()
+        a.tcp_secret(&k)
+        b.tcp_secret(&k)
+        let pk = port_key()
+        a.port_secret(&pk)
+        b.port_secret(&pk)
+        a.configure(config(ip_a()), &var pa)
+        b.configure(config(ip_b()), &var pb)
+        let echo: [UInt8; 1] = [0]
+        try! a.ping(ip_b(), 1, 1, &echo, 0, &var pa)
+        var w = World(net: Net.new(),
+                      core: try! SockCore.new(64, places, TEST_HELD, try! DeviceNumber(TEST_DEV)),
+                      a: move a, b: move b, pa: move pa, pb: move pb, now: 0)
+        w.carry()
+        move w
+    }
+
+    /// Carries frames both ways until neither side sends.
+    public func carry(&var self) {
+        var turns = 0
+        while self.pa.frames.len() + self.pb.frames.len() != 0 {
+            turns = turns + 1
+            check(turns <= MAX_TURNS, "the conversation ends")
+            let to_b = self.pa.frames.len()
+            var i = 0
+            while i < to_b {
+                let f = self.pa.frames[i]
+                self.b.receive(&f.bytes[..f.len], self.now, &var self.pb)
+                i = i + 1
+            }
+            self.pa.frames.clear()
+            let to_a = self.pb.frames.len()
+            i = 0
+            while i < to_a {
+                let f = self.pb.frames[i]
+                self.a.receive(&f.bytes[..f.len], self.now, &var self.pa)
+                i = i + 1
+            }
+            self.pb.frames.clear()
+        }
+    }
+
+    /// The wire and the server, until nothing is left to say: what the server
+    /// holds is answered when the stack has made it ready.
+    public func pump(&var self) {
+        var turns = 0
+        while {
+            self.carry()
+            self.core.settle(&var self.net, &var self.a, &var self.pa, self.now)
+            turns = turns + 1
+            check(turns <= MAX_TURNS, "the server and the wire settle")
+            if self.pa.frames.len() + self.pb.frames.len() == 0 { break }
+        }
+    }
+
+    /// `ms` milliseconds on: both stacks' timers run, and the wire is pumped.
+    public func tick(&var self, ms: UInt64) {
+        self.now = self.now + ms
+        self.a.poll(self.now, &var self.pa)
+        self.b.poll(self.now, &var self.pb)
+        self.pump()
+    }
+
+    /// The server's interface has its address again, after `deconfigure`.
+    public func restore(&var self) {
+        self.a.configure(config(ip_a()), &var self.pa)
+        self.pump()
+    }
+
+    /// Serves every request in the server's inbox, and answers how many.
+    public func serve(&var self) -> Int {
+        var n = 0
+        while let inc = self.net.take(0) {
+            self.core.request(&var self.net, &var self.a, &var self.pa, self.now, &inc)
+            n = n + 1
+        }
+        n
+    }
+
+    /// A socket opened by client `pid`: its slot.
+    public func socket(&var self, pid: UInt32) -> Int {
+        let c = try! self.net.open_conn()
+        try! self.core.attach_tcp(c.id, pid, false)
+        c.id
+    }
+
+    /// A call of client `pid` on socket `slot`, lending `a0` and `a1`. It is
+    /// not served.
+    public func call(&var self, slot: Int, req: &Request, pid: UInt32, a0: Lent, a1: Lent) -> Int {
+        self.net.call(0, Source.Desc(slot), &req, pid, a0, a1)
+    }
+
+    /// A call that lends nothing, served, with the wire pumped after it.
+    public func ask(&var self, slot: Int, req: &Request, pid: UInt32) -> Int {
+        let e = self.call(slot, &req, pid, Lent.absent(), Lent.absent())
+        let _ = self.serve()
+        self.pump()
+        e
+    }
+
+    /// Whether call `e` was answered with `status`.
+    public func says(&self, e: Int, status: NsErr) -> Bool {
+        self.net.answered(e) && self.net.status(e) == status
+    }
+
+    /// The count a reply carries, or -1 when it is not an answered count.
+    public func count(&self, e: Int) -> Int {
+        if not self.net.answered(e) { return -1 }
+        if self.net.status(e) != NsErr.Ok { return -1 }
+        self.net.reply(e).word(8) as Int
+    }
+
+    /// A `Write` of `len` counting bytes from `first`, as client `pid`, not
+    /// served.
+    public func write_call(&var self, slot: Int, pid: UInt32, len: Int, first: UInt8) -> Int {
+        var a = len
+        if a > 4096 { a = 4096 }
+        var second = Lent.absent()
+        if len > 4096 { second = Lent.counting(len - 4096, (((first as Int) + 4096) % 251) as UInt8) }
+        self.call(slot, &Request.write(len as UInt32), pid, Lent.counting(a, first), second)
+    }
+
+    /// A `Read` of up to `len` bytes, as client `pid`, not served.
+    public func read_call(&var self, slot: Int, pid: UInt32, len: Int) -> Int {
+        var a = len
+        if a > 4096 { a = 4096 }
+        var second = Lent.absent()
+        if len > 4096 { second = Lent.sink(len - 4096) }
+        self.call(slot, &Request.read(len as UInt32), pid, Lent.sink(a), second)
+    }
+
+    /// A read of up to `len` bytes, served, with the wire pumped after it.
+    public func read_now(&var self, slot: Int, pid: UInt32, len: Int) -> Int {
+        let e = self.read_call(slot, pid, len)
+        let _ = self.serve()
+        self.pump()
+        e
+    }
+
+    /// A write of `len` counting bytes from `first`, served, and pumped.
+    public func write_now(&var self, slot: Int, pid: UInt32, len: Int, first: UInt8) -> Int {
+        let e = self.write_call(slot, pid, len, first)
+        let _ = self.serve()
+        self.pump()
+        e
+    }
+
+    /// A `Poll` for `events`, as client `pid`, with the wait given.
+    public func poll_call(&var self, slot: Int, pid: UInt32, events: UInt32, wait: UInt64) -> Int {
+        self.call(slot, &Request.poll(events, wait), pid, Lent.absent(), Lent.absent())
+    }
+
+    /// The events a `Poll` answered, or 0.
+    public func events(&self, e: Int) -> UInt64 {
+        if not self.net.answered(e) || self.net.status(e) != NsErr.Ok { return 0 }
+        self.net.reply(e).word(8)
+    }
+
+    /// Whether the first `len` bytes a read answered into its areas count up
+    /// from `first`, as `write_call` wrote them.
+    public func counting_is(&self, e: Int, len: Int, first: UInt8) -> Bool {
+        var i = 0
+        while i < len {
+            var a = 0
+            var at = i
+            if i >= 4096 {
+                a = 1
+                at = i - 4096
+            }
+            if self.net.byte(e, a, at) != ((((first as Int) + i) % 251) as UInt8) { return false }
+            i = i + 1
+        }
+        true
+    }
+
+    /// Client `pid` makes a listener on `port` of every address and answers its
+    /// slot, which the test holds the listen to have succeeded for.
+    public func listener(&var self, pid: UInt32, port: UInt16, backlog: UInt32) -> Int {
+        let s = self.socket(pid)
+        let e1 = self.ask(s, &Request.bind(&addr(0, 0, 0, 0, port)), pid)
+        check(self.says(e1, NsErr.Ok), "the bind succeeded")
+        self.net.release(e1)
+        let e2 = self.ask(s, &Request.listen(backlog), pid)
+        check(self.says(e2, NsErr.Ok), "the listen succeeded")
+        self.net.release(e2)
+        s
+    }
+
+    /// Client `pid` connects a new socket to the peer's `port`, with the peer
+    /// listening, and answers its slot once it is made.
+    public func connected(&var self, pid: UInt32, port: UInt16) -> Int {
+        let s = self.socket(pid)
+        let e = self.ask(s, &Request.connect(&addr(10, 0, 0, 2, port)), pid)
+        check(self.says(e, NsErr.Ok), "the connect succeeded")
+        self.net.release(e)
+        s
+    }
+
+    /// A connection from the server to the peer's `port`, which the peer has
+    /// accepted: made by client `pid`, with the peer listening on `port` (a
+    /// port the world has not used before).
+    public func pair(&var self, pid: UInt32, port: UInt16) -> Pair {
+        let l = try! self.b.tcp_listen_on(any(), port, 4)
+        let s = self.connected(pid, port)
+        let peer = try! self.b.tcp_accept(l)
+        Pair(sock: s, peer: peer, listener: l)
+    }
+
+    /// Client `pid` closes socket `slot`: the core is told, as the driver tells
+    /// it when the last inlet is gone.
+    public func close(&var self, slot: Int) {
+        self.core.closed(&var self.net, &var self.a, &var self.pa, self.now, slot)
+        self.pump()
+    }
+
+    /// The peer sends `n` counting bytes from `first`, and the wire is pumped.
+    public func peer_send(&var self, id: ConnId, n: Int, first: UInt8) {
+        var data: [UInt8; 4096] = [0; 4096]
+        var i = 0
+        while i < n {
+            data[i] = (((first as Int) + i) % 251) as UInt8
+            i = i + 1
+        }
+        let sent = try! self.b.tcp_write(id, &data[..n], self.now, &var self.pb)
+        check(sent == n, "the peer's send buffer took the bytes")
+        self.pump()
+    }
+
+    /// What the peer reads of what arrived, which is held to count up from
+    /// `seen`: how many bytes.
+    public func drain(&var self, id: ConnId, seen: Int) -> Int {
+        var buf: [UInt8; 1024] = [0; 1024]
+        var total = 0
+        while {
+            let n = try self.b.tcp_read(id, &var buf, self.now, &var self.pb) catch { break }
+            var i = 0
+            while i < n {
+                check(buf[i] == (((seen + total + i) % 251) as UInt8), "the bytes arrive in order")
+                i = i + 1
+            }
+            total = total + n
+            if n == 0 { break }
+        }
+        self.pump()
+        total
+    }
+
+    /// What the peer reads of what arrived, whatever it is: how many bytes.
+    public func swallow(&var self, id: ConnId) -> Int {
+        var buf: [UInt8; 1024] = [0; 1024]
+        var total = 0
+        while {
+            let n = try self.b.tcp_read(id, &var buf, self.now, &var self.pb) catch { break }
+            total = total + n
+            if n == 0 { break }
+        }
+        self.pump()
+        total
+    }
+
+    /// Client `pid` writes to socket `slot` until the send buffer has no room
+    /// and nothing more is taken: how many bytes it took in all. The peer
+    /// reads nothing, so the number is the send buffer and the peer's window.
+    public func fill(&var self, slot: Int, pid: UInt32) -> Int {
+        var total = 0
+        while {
+            let e = self.call(slot, &Request.write(2048).nowait(), pid, Lent.counting(2048, (total % 251) as UInt8),
+                              Lent.absent())
+            let _ = self.serve()
+            self.pump()
+            if self.net.status(e) != NsErr.Ok {
+                check(self.net.status(e) == NsErr.EAGAIN, "a full buffer is EAGAIN")
+                self.net.release(e)
+                break
+            }
+            total = total + self.count(e)
+            self.net.release(e)
+        }
+        total
+    }
+
+    /// How many connections of the stack a new connection from it could still
+    /// take: each one made is aborted again at once.
+    public func places_left(&var self) -> Int {
+        var ids = Vector<ConnId>()
+        var n = 0
+        while n <= CONNECTIONS {
+            let to = SocketAddr(addr: ip_b(), port: 9)
+            match self.a.tcp_connect(to, self.now, &var self.pa) {
+                case Ok(id) -> { try! ids.push(id) },
+                case Err(_) -> { break },
+            }
+            n = n + 1
+        }
+        let taken = ids.len()
+        var i = 0
+        while i < ids.len() {
+            let _ = self.a.tcp_abort(ids[i], self.now, &var self.pa)
+            i = i + 1
+        }
+        self.pa.frames.clear()
+        taken
+    }
+
+    /// Time runs on long enough for every closed connection to end, then the
+    /// state of the world is held to be empty: no socket, no held call, no
+    /// connection of the port's left, and every place of the stack free.
+    public func ends_empty(&var self) {
+        var t = 0
+        while t < 130 {
+            self.tick(1000)
+            t = t + 1
+        }
+        check(self.core.sockets_open() == 0, "every socket is gone")
+        check(self.core.held_count() == 0, "no call is held")
+        check(self.net.conns_made == self.net.conns_closed, "every connection of the port was given back")
+        let left = self.places_left()
+        check(left == CONNECTIONS, "every place of the stack is free, not {left}")
+    }
+}

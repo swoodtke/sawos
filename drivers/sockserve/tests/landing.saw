@@ -1,0 +1,392 @@
+// Every call whose answer can fail to land, with the claim dropped before the
+// server looks (its area ops answer `Gone`), as the answer is made, and not at
+// all: nothing moves for an answer that did not land. A write sends nothing
+// TCP was not given, a read takes nothing from the connection, an accept goes
+// back to the head of the queue, an error is not spent, and a connect that
+// nobody waits for any more goes on.
+
+import nscore.fake.{Lent}
+import nscore.port.{Ob}
+import netstack.{SocketAddr}
+import netstack.tcpconn.{State}
+import nsproto.{NsErr, Request}
+import sockserve.harness.{Pair, World, addr, any, check, ip_a}
+import sockserve.{Phase, POLLOUT}
+
+/// Where a claim is dropped.
+static BEFORE: Int = 0
+static AT_REPLY: Int = 1
+static NEVER: Int = 2
+
+static PEER: UInt16 = 7000
+
+func main() {
+    var v = 0
+    while v < 3 {
+        write_found_room(v)
+        held_write(v)
+        read_has_bytes(v)
+        held_read(v)
+        accept_ready(v)
+        accept_held(v)
+        v = v + 1
+    }
+    connect_dropped(0)
+    connect_dropped(1)
+    connect_dropped(2)
+    error_by_read(false)
+    error_by_read(true)
+    error_by_write()
+    error_by_so_error()
+    error_unlanded_so_error()
+    connect_error_unlanded()
+}
+
+/// The call `e` with its claim dropped as `v` says; `before` is the one that
+/// is dropped before the server looks.
+func drop_as(w: &var World, e: Int, v: Int) {
+    if v == BEFORE { w.net.drop_claim(e) }
+    if v == AT_REPLY { w.net.drop_claim_at_reply(e) }
+}
+
+/// A write that finds room: its bytes reach TCP only if the answer landed.
+func write_found_room(v: Int) {
+    var w = World.up(8)
+    let p = w.pair(1, PEER)
+    let e = w.write_call(p.sock, 1, 100, 0)
+    drop_as(&var w, e, v)
+    let _ = w.serve()
+    w.pump()
+    let got = w.drain(p.peer, 0)
+    if v == NEVER {
+        check(w.count(e) == 100 && got == 100, "a write that landed was sent")
+    } else {
+        check(got == 0, "a write whose answer did not land sent nothing (claim dropped {v})")
+        // The client sends it again, as a signal's restart does: the peer has
+        // the bytes once.
+        let again = w.write_now(p.sock, 1, 100, 0)
+        check(w.count(again) == 100 && w.drain(p.peer, 0) == 100, "and the second write was sent once")
+        w.net.release(again)
+    }
+    w.net.release(e)
+    check(w.net.violations == 0, "no area op outside what was lent")
+}
+
+/// A write that waited for room: the same, once room comes.
+func held_write(v: Int) {
+    var w = World.up(8)
+    let p = w.pair(1, PEER)
+    let filled = w.fill(p.sock, 1)
+    check(filled > 4096, "the buffers were filled")
+    let e = w.write_call(p.sock, 1, 100, (filled % 251) as UInt8)
+    let _ = w.serve()
+    check(not w.net.answered(e) && w.core.held_count() == 1, "the write waits for room")
+    if v == BEFORE {
+        w.net.drop_claim(e)
+        w.core.abandoned(&var w.net, &var w.a, &var w.pa, w.now, Ob(id: e))
+        check(w.core.held_count() == 0, "a claim dropped lets the call go")
+    }
+    if v == AT_REPLY { w.net.drop_claim_at_reply(e) }
+    var all = 0
+    var quiet = 0
+    while quiet < 2 {
+        let n = w.drain(p.peer, all)
+        all = all + n
+        if n == 0 { quiet = quiet + 1 } else { quiet = 0 }
+        w.tick(10)
+    }
+    if v == NEVER {
+        check(w.count(e) == 100 && all == filled + 100, "a held write that landed was sent")
+    } else {
+        check(all == filled, "a held write whose answer did not land sent nothing")
+    }
+    w.net.release(e)
+    check(w.net.violations == 0, "no area op outside what was lent")
+}
+
+/// A read that finds bytes: they leave the connection only if it landed.
+func read_has_bytes(v: Int) {
+    var w = World.up(8)
+    let p = w.pair(1, PEER)
+    w.peer_send(p.peer, 100, 0)
+    let e = w.read_call(p.sock, 1, 100)
+    drop_as(&var w, e, v)
+    let _ = w.serve()
+    w.pump()
+    if v == NEVER {
+        check(w.count(e) == 100 && w.counting_is(e, 100, 0), "a read that landed has the bytes")
+    } else {
+        check(not w.net.answered(e) || w.net.status(e) != NsErr.Ok || not w.net.peer_closed(e), "the read ended")
+        let again = w.read_now(p.sock, 1, 100)
+        check(w.count(again) == 100 && w.counting_is(again, 100, 0),
+              "the bytes of a read that did not land are the next reader's (claim dropped {v})")
+        w.net.release(again)
+    }
+    w.net.release(e)
+    check(w.net.violations == 0, "no area op outside what was lent")
+}
+
+/// A read that waited for bytes: the same when they come.
+func held_read(v: Int) {
+    var w = World.up(8)
+    let p = w.pair(1, PEER)
+    let e = w.read_call(p.sock, 1, 100)
+    let _ = w.serve()
+    check(w.core.held_count() == 1, "the read waits")
+    if v == BEFORE {
+        w.net.drop_claim(e)
+        w.core.abandoned(&var w.net, &var w.a, &var w.pa, w.now, Ob(id: e))
+    }
+    if v == AT_REPLY { w.net.drop_claim_at_reply(e) }
+    w.peer_send(p.peer, 100, 0)
+    if v == NEVER {
+        check(w.count(e) == 100 && w.counting_is(e, 100, 0), "a held read that landed has the bytes")
+    } else {
+        let again = w.read_now(p.sock, 1, 100)
+        check(w.count(again) == 100 && w.counting_is(again, 100, 0),
+              "a held read that did not land took nothing (claim dropped {v})")
+        w.net.release(again)
+    }
+    w.net.release(e)
+    check(w.core.held_count() == 0, "nothing is held")
+    check(w.net.violations == 0, "no area op outside what was lent")
+}
+
+/// The port the peer connected from, as an accept's answer names it.
+func peer_port(w: &World, e: Int) -> Int {
+    (w.net.reply(e).bytes[8 + 2] as Int) | ((w.net.reply(e).bytes[8 + 3] as Int) << 8)
+}
+
+/// An accept that finds a connection: it is handed out only if the answer
+/// landed, and goes back to the head of the queue otherwise.
+func accept_ready(v: Int) {
+    var w = World.up(8)
+    let l = w.listener(1, 80, 4)
+    let first = try! w.b.tcp_connect(SocketAddr(addr: ip_a(), port: 80), w.now, &var w.pb)
+    w.pump()
+    let second = try! w.b.tcp_connect(SocketAddr(addr: ip_a(), port: 80), w.now, &var w.pb)
+    w.pump()
+    let e = w.call(l, &Request.accept(), 1, Lent.absent(), Lent.absent())
+    drop_as(&var w, e, v)
+    let _ = w.serve()
+    w.pump()
+    let a = peer_port(&w, e)
+    if v == NEVER {
+        check(w.says(e, NsErr.Ok) && w.net.carried(e) >= 0, "an accept that landed has its socket")
+        w.net.release(e)
+        w.close(w.net.carried(e))
+    } else {
+        check(w.core.sockets_open() == 2, "the socket set aside is the listener's still")
+        w.net.release(e)
+        let again = w.ask(l, &Request.accept(), 1)
+        check(w.says(again, NsErr.Ok), "the next accept was answered")
+        check(peer_port(&w, again) == a, "and it is the connection that went back")
+        let s = w.net.carried(again)
+        w.net.release(again)
+        w.close(s)
+    }
+    w.close(l)
+    check(w.net.violations == 0, "no area op outside what was lent")
+    // The peers' connections go.
+    let _ = w.b.tcp_close(first, w.now, &var w.pb)
+    let _ = w.b.tcp_close(second, w.now, &var w.pb)
+    w.pump()
+    w.ends_empty()
+}
+
+/// An accept that waited for a client: the same when one comes.
+func accept_held(v: Int) {
+    var w = World.up(8)
+    let l = w.listener(1, 80, 4)
+    let e = w.call(l, &Request.accept(), 1, Lent.absent(), Lent.absent())
+    let _ = w.serve()
+    check(w.core.held_count() == 1, "the accept waits")
+    if v == BEFORE {
+        w.net.drop_claim(e)
+        w.core.abandoned(&var w.net, &var w.a, &var w.pa, w.now, Ob(id: e))
+    }
+    if v == AT_REPLY { w.net.drop_claim_at_reply(e) }
+    let from = try! w.b.tcp_connect(SocketAddr(addr: ip_a(), port: 80), w.now, &var w.pb)
+    w.pump()
+    if v == NEVER {
+        check(w.says(e, NsErr.Ok), "a held accept that landed was answered")
+        let s = w.net.carried(e)
+        w.net.release(e)
+        w.close(s)
+    } else {
+        w.net.release(e)
+        let again = w.ask(l, &Request.accept(), 1)
+        check(w.says(again, NsErr.Ok), "the connection was not lost with its answer (claim dropped {v})")
+        let s = w.net.carried(again)
+        w.net.release(again)
+        w.close(s)
+    }
+    w.close(l)
+    let _ = w.b.tcp_close(from, w.now, &var w.pb)
+    w.pump()
+    w.ends_empty()
+}
+
+/// A connect whose client lets go of it: the connection is made all the same,
+/// and a second connect says so.
+func connect_dropped(v: Int) {
+    var w = World.up(8)
+    let l = try! w.b.tcp_listen_on(any(), PEER, 4)
+    let s = w.socket(1)
+    let e = w.call(s, &Request.connect(&addr(10, 0, 0, 2, PEER)), 1, Lent.absent(), Lent.absent())
+    drop_as(&var w, e, v)
+    // The peer does not answer until the wire is carried: the connect waits.
+    let _ = w.serve()
+    check(not w.net.answered(e) && w.core.held_count() == 1, "the connect waits for its handshake")
+    check(w.core.phase_of(s) == Phase.Connecting, "the socket is connecting")
+    if v == BEFORE {
+        w.net.drop_claim(e)
+        w.core.abandoned(&var w.net, &var w.a, &var w.pa, w.now, Ob(id: e))
+        check(w.core.held_count() == 0, "a claim dropped lets the call go")
+    }
+    w.pump()
+    check(w.core.phase_of(s) != Phase.Free, "the socket is there")
+    // The second connect is the first one's end: it says the connection was
+    // made.
+    let again = w.ask(s, &Request.connect(&addr(10, 0, 0, 2, PEER)), 1)
+    if v == NEVER {
+        check(w.says(e, NsErr.Ok) && w.says(again, NsErr.EISCONN), "a connect that was told is made")
+    } else {
+        check(w.says(again, NsErr.Ok), "the connection was made though nobody waited for it")
+    }
+    w.net.release(again)
+    let third = w.ask(s, &Request.connect(&addr(10, 0, 0, 2, PEER)), 1)
+    check(w.says(third, NsErr.EISCONN), "and a third finds it made")
+    w.net.release(third)
+    let poll = w.ask(s, &Request.poll(4, 0), 1)
+    check((w.events(poll) & POLLOUT) != 0, "and it is writable")
+    w.net.release(poll)
+    let peer = try! w.b.tcp_accept(l)
+    check(w.b.tcp_state(peer) == State.Established, "the peer has it")
+    w.net.release(e)
+    w.close(s)
+    let _ = w.b.tcp_close(peer, w.now, &var w.pb)
+    w.pump()
+    w.ends_empty()
+}
+
+/// The peer resets the connection, and bytes it had sent are still to be read.
+func reset_with_bytes(w: &var World, p: &Pair) {
+    w.peer_send(p.peer, 10, 0)
+    let _ = w.b.tcp_abort(p.peer, w.now, &var w.pb)
+    w.pump()
+}
+
+/// An error told by a read: by the first one that lands, and once.
+func error_by_read(unlanded_first: Bool) {
+    var w = World.up(8)
+    let p = w.pair(1, PEER)
+    reset_with_bytes(&var w, &p)
+    // What had arrived is read first, and the error follows it.
+    let data = w.read_now(p.sock, 1, 100)
+    check(w.count(data) == 10 && w.counting_is(data, 10, 0), "what had arrived is read after a reset")
+    w.net.release(data)
+    if unlanded_first {
+        let lost = w.call(p.sock, &Request.read(100), 1, Lent.sink(100), Lent.absent())
+        w.net.drop_claim_at_reply(lost)
+        let _ = w.serve()
+        w.net.release(lost)
+    }
+    let told = w.read_now(p.sock, 1, 100)
+    check(w.says(told, NsErr.ECONNRESET), "the reset is told, to the first read that lands")
+    w.net.release(told)
+    let after = w.read_now(p.sock, 1, 100)
+    check(w.count(after) == 0, "and then a read is the end of the stream")
+    w.net.release(after)
+    let wr = w.write_now(p.sock, 1, 4, 0)
+    check(w.says(wr, NsErr.EPIPE), "a write is EPIPE")
+    w.net.release(wr)
+    let so = w.ask(p.sock, &Request.get_opt(1, 4), 1)
+    check(w.count(so) == 0, "SO_ERROR is 0")
+    w.net.release(so)
+    w.close(p.sock)
+    w.ends_empty()
+}
+
+/// An error told by a write.
+func error_by_write() {
+    var w = World.up(8)
+    let p = w.pair(1, PEER)
+    reset_with_bytes(&var w, &p)
+    let wr = w.write_now(p.sock, 1, 4, 0)
+    check(w.says(wr, NsErr.ECONNRESET), "the reset is told to the write")
+    w.net.release(wr)
+    let again = w.write_now(p.sock, 1, 4, 0)
+    check(w.says(again, NsErr.EPIPE), "and not to the next")
+    w.net.release(again)
+    let data = w.read_now(p.sock, 1, 100)
+    check(w.count(data) == 10, "the bytes are still read")
+    w.net.release(data)
+    let end = w.read_now(p.sock, 1, 100)
+    check(w.count(end) == 0, "and then the end, with no error")
+    w.net.release(end)
+    w.close(p.sock)
+    w.ends_empty()
+}
+
+/// An error told by `SO_ERROR`: its value, once.
+func error_by_so_error() {
+    var w = World.up(8)
+    let p = w.pair(1, PEER)
+    reset_with_bytes(&var w, &p)
+    let so = w.ask(p.sock, &Request.get_opt(1, 4), 1)
+    check(w.count(so) == 104, "SO_ERROR is ECONNRESET")
+    w.net.release(so)
+    let again = w.ask(p.sock, &Request.get_opt(1, 4), 1)
+    check(w.count(again) == 0, "and then 0")
+    w.net.release(again)
+    let data = w.read_now(p.sock, 1, 100)
+    check(w.count(data) == 10, "the bytes are read")
+    w.net.release(data)
+    let end = w.read_now(p.sock, 1, 100)
+    check(w.count(end) == 0, "and the end, with no error: it was told")
+    w.net.release(end)
+    w.close(p.sock)
+    w.ends_empty()
+}
+
+/// An `SO_ERROR` that did not land has not spent the error.
+func error_unlanded_so_error() {
+    var w = World.up(8)
+    let p = w.pair(1, PEER)
+    let _ = w.b.tcp_abort(p.peer, w.now, &var w.pb)
+    w.pump()
+    let lost = w.call(p.sock, &Request.get_opt(1, 4), 1, Lent.absent(), Lent.absent())
+    w.net.drop_claim_at_reply(lost)
+    let _ = w.serve()
+    w.net.release(lost)
+    let so = w.ask(p.sock, &Request.get_opt(1, 4), 1)
+    check(w.count(so) == 104, "an SO_ERROR that did not land left the error to be told")
+    w.net.release(so)
+    let again = w.ask(p.sock, &Request.get_opt(1, 4), 1)
+    check(w.count(again) == 0, "and told once")
+    w.net.release(again)
+    w.close(p.sock)
+    w.ends_empty()
+}
+
+/// A connect that was refused, whose answer did not land: the refusal is not
+/// spent, and the next call that can tells it.
+func connect_error_unlanded() {
+    var w = World.up(8)
+    let s = w.socket(1)
+    let e = w.call(s, &Request.connect(&addr(10, 0, 0, 2, 9)), 1, Lent.absent(), Lent.absent())
+    w.net.drop_claim_at_reply(e)
+    let _ = w.serve()
+    w.pump()
+    check(w.net.answered(e) && w.net.status(e) == NsErr.ECONNREFUSED, "the connect was refused")
+    w.net.release(e)
+    let so = w.ask(s, &Request.get_opt(1, 4), 1)
+    check(w.count(so) == 111, "an answer that did not land left the refusal to be told")
+    w.net.release(so)
+    let again = w.ask(s, &Request.get_opt(1, 4), 1)
+    check(w.count(again) == 0, "and told once")
+    w.net.release(again)
+    w.close(s)
+    w.ends_empty()
+}

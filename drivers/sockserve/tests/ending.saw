@@ -1,0 +1,166 @@
+// How a connection ends under calls that wait: a reset, a connection given up
+// by its keep-alives and an address that went, each while a read, a write and a
+// poll are held. The error is told once, to the first call that lands; the
+// others find the end.
+
+import nsproto.{NsErr, Request}
+import sockserve.harness.{World, check}
+import sockserve.{POLLERR, POLLHUP, POLLIN, POLLOUT}
+
+static PEER: UInt16 = 7000
+
+func main() {
+    reset_while_read_held()
+    reset_while_write_held()
+    reset_while_poll_held()
+    reset_while_all_held()
+    timed_out_by_keepalive()
+    network_lost_while_held()
+}
+
+/// Sets option `name` of `level` of socket `slot` to `value`.
+func set_opt(w: &var World, slot: Int, level: UInt64, name: UInt64, value: UInt64) {
+    let e = w.ask(slot, &Request.set_opt(level, name, value), 1)
+    check(w.says(e, NsErr.Ok), "an option is set")
+    w.net.release(e)
+}
+
+/// A held read is answered the reset, then reads the end.
+func reset_while_read_held() {
+    var w = World.up(8)
+    let p = w.pair(1, PEER)
+    let rd = w.read_call(p.sock, 1, 10)
+    let _ = w.serve()
+    check(w.core.held_count() == 1, "the read waits")
+    let _ = w.b.tcp_abort(p.peer, w.now, &var w.pb)
+    w.pump()
+    check(w.says(rd, NsErr.ECONNRESET) && w.core.held_count() == 0, "the held read is told the reset")
+    w.net.release(rd)
+    let again = w.read_now(p.sock, 1, 10)
+    check(w.count(again) == 0, "and the next reads the end")
+    w.net.release(again)
+    w.close(p.sock)
+    w.ends_empty()
+}
+
+/// A held write is answered the reset.
+func reset_while_write_held() {
+    var w = World.up(8)
+    let p = w.pair(1, PEER)
+    let _ = w.fill(p.sock, 1)
+    let wr = w.write_call(p.sock, 1, 10, 0)
+    let _ = w.serve()
+    check(w.core.held_count() == 1, "the write waits for room")
+    let _ = w.b.tcp_abort(p.peer, w.now, &var w.pb)
+    w.pump()
+    check(w.says(wr, NsErr.ECONNRESET) && w.core.held_count() == 0, "the held write is told the reset")
+    w.net.release(wr)
+    let again = w.write_now(p.sock, 1, 10, 0)
+    check(w.says(again, NsErr.EPIPE), "and the next is EPIPE")
+    w.net.release(again)
+    w.close(p.sock)
+    w.ends_empty()
+}
+
+/// A held poll is answered with the error, which it does not spend.
+func reset_while_poll_held() {
+    var w = World.up(8)
+    let p = w.pair(1, PEER)
+    let pl = w.poll_call(p.sock, 1, POLLIN as UInt32, 1)
+    let _ = w.serve()
+    check(w.core.held_count() == 1, "the poll waits")
+    let _ = w.b.tcp_abort(p.peer, w.now, &var w.pb)
+    w.pump()
+    check(w.events(pl) == (POLLIN | POLLERR | POLLHUP), "the held poll says error, hang-up and readable")
+    w.net.release(pl)
+    let so = w.ask(p.sock, &Request.get_opt(1, 4), 1)
+    check(w.count(so) == 104, "the poll did not spend the error")
+    w.net.release(so)
+    let after = w.ask(p.sock, &Request.poll((POLLIN | POLLOUT) as UInt32, 0), 1)
+    check(w.events(after) == (POLLIN | POLLOUT | POLLHUP), "and now it says the end only")
+    w.net.release(after)
+    w.close(p.sock)
+    w.ends_empty()
+}
+
+/// A read, a write and a poll are held together: the error is told once.
+func reset_while_all_held() {
+    var w = World.up(8)
+    let p = w.pair(1, PEER)
+    let _ = w.fill(p.sock, 1)
+    let rd = w.read_call(p.sock, 1, 10)
+    let wr = w.write_call(p.sock, 2, 10, 0)
+    let pl = w.poll_call(p.sock, 3, (POLLIN | POLLOUT) as UInt32, 1)
+    let _ = w.serve()
+    check(w.core.held_count() == 3, "three calls are held")
+    let _ = w.b.tcp_abort(p.peer, w.now, &var w.pb)
+    w.pump()
+    check(w.core.held_count() == 0, "all were answered")
+    let told_read = w.says(rd, NsErr.ECONNRESET)
+    let told_write = w.says(wr, NsErr.ECONNRESET)
+    check(told_read != told_write, "the error was told to one of them")
+    if told_read {
+        check(w.says(wr, NsErr.EPIPE), "the other found the end")
+    } else {
+        check(w.count(rd) == 0, "the other found the end")
+    }
+    check((w.events(pl) & POLLHUP) != 0, "and the poll the hang-up")
+    w.net.release(rd)
+    w.net.release(wr)
+    w.net.release(pl)
+    w.close(p.sock)
+    w.ends_empty()
+}
+
+/// Keep-alives given up on: the connection ends `ETIMEDOUT`, the held read is
+/// told, and nothing is sent after.
+func timed_out_by_keepalive() {
+    var w = World.up(8)
+    let p = w.pair(1, PEER)
+    // Keep-alives on, the first probe after a second, one probe, a second
+    // apart.
+    set_opt(&var w, p.sock, 1, 9, 1)
+    set_opt(&var w, p.sock, 6, 4, 1)
+    set_opt(&var w, p.sock, 6, 5, 1)
+    set_opt(&var w, p.sock, 6, 6, 1)
+    let rd = w.read_call(p.sock, 1, 10)
+    let _ = w.serve()
+    // The peer says nothing and is not heard from: only the server's own timers
+    // run.
+    var t = 0
+    while t < 30 && not w.net.answered(rd) {
+        w.now = w.now + 1000
+        w.a.poll(w.now, &var w.pa)
+        w.pa.frames.clear()
+        w.core.settle(&var w.net, &var w.a, &var w.pa, w.now)
+        t = t + 1
+    }
+    check(w.says(rd, NsErr.ETIMEDOUT), "the connection was given up and the read told")
+    w.net.release(rd)
+    w.close(p.sock)
+    let _ = w.b.tcp_abort(p.peer, w.now, &var w.pb)
+    w.pa.frames.clear()
+    w.pump()
+    w.ends_empty()
+}
+
+/// The interface loses its address under a held write and a held poll.
+func network_lost_while_held() {
+    var w = World.up(8)
+    let p = w.pair(1, PEER)
+    let _ = w.fill(p.sock, 1)
+    let wr = w.write_call(p.sock, 1, 10, 0)
+    let pl = w.poll_call(p.sock, 2, POLLIN as UInt32, 1)
+    let _ = w.serve()
+    w.a.deconfigure()
+    w.pump()
+    check(w.says(wr, NsErr.ENETDOWN), "the held write is told the network went")
+    check(w.events(pl) == (POLLIN | POLLHUP), "and the poll finds the end, the error being told")
+    w.net.release(wr)
+    w.net.release(pl)
+    w.close(p.sock)
+    let _ = w.b.tcp_abort(p.peer, w.now, &var w.pb)
+    w.pump()
+    w.restore()
+    w.ends_empty()
+}

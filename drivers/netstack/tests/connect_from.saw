@@ -1,0 +1,113 @@
+// A connection from a port the caller names: it is that port, the connection
+// between the same four addresses is refused, another remote port is not, and
+// a port of 0 is no port.
+
+import netstack.{Config, Delivery, Ipv4Addr, MacAddr, OpenError, Sink, SinkError, SocketAddr,
+                 Stack}
+import netstack.bytes.{put_bytes}
+import netstack.tcpconn.{State}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+static FRAME_BYTES: Int = 1514
+
+struct Packet {
+    len: Int,
+    bytes: [UInt8; FRAME_BYTES],
+}
+
+struct Line {
+    frames: Vector<Packet>,
+}
+
+extension Line: NoCopy {}
+
+extension Line: Sink {
+    func transmit(&var self, frame: &[UInt8]) -> Result<Void, SinkError> {
+        var p = Packet(len: frame.len(), bytes: [0; FRAME_BYTES])
+        put_bytes(&var p.bytes, 0, &frame)
+        try! self.frames.push(p)
+        return
+    }
+
+    func deliver(&var self, delivery: Delivery, data: &[UInt8]) -> Result<Void, SinkError> {
+        return
+    }
+}
+
+func ip_a() -> Ipv4Addr { Ipv4Addr(a: 10, b: 0, c: 0, d: 1) }
+func ip_b() -> Ipv4Addr { Ipv4Addr(a: 10, b: 0, c: 0, d: 2) }
+
+func config(addr: Ipv4Addr) -> Config {
+    try! Config(addr: addr, netmask: Ipv4Addr(a: 255, b: 255, c: 255, d: 0),
+                gateway: Ipv4Addr.unspecified())
+}
+
+func pump(a: &var Stack, pa: &var Line, b: &var Stack, pb: &var Line) {
+    var turns = 0
+    while pa.frames.len() + pb.frames.len() != 0 {
+        turns = turns + 1
+        check(turns < 64, "the conversation ends")
+        let to_b = pa.frames.len()
+        var i = 0
+        while i < to_b {
+            let f = pa.frames[i]
+            b.receive(&f.bytes[..f.len], 0, &var pb)
+            i = i + 1
+        }
+        pa.frames.clear()
+        let to_a = pb.frames.len()
+        i = 0
+        while i < to_a {
+            let f = pb.frames[i]
+            a.receive(&f.bytes[..f.len], 0, &var pa)
+            i = i + 1
+        }
+        pb.frames.clear()
+    }
+}
+
+func main() {
+    var a = Stack(mac: MacAddr(octets: [0x02, 0, 0, 0, 0, 0x0A]))
+    var b = Stack(mac: MacAddr(octets: [0x02, 0, 0, 0, 0, 0x0B]))
+    var pa = Line(frames: Vector<Packet>())
+    var pb = Line(frames: Vector<Packet>())
+    let to = SocketAddr(addr: ip_b(), port: 7)
+    // Nothing is made before the interface has an address and a secret.
+    check(match a.tcp_connect_from(5000, to, 0, &var pa) {
+              case Err(e) -> e == OpenError.NoSecret, case Ok(_) -> false },
+          "no secret for the sequence numbers")
+    var key: [UInt8; 16] = [0; 16]
+    for i in 0..16 { key[i] = (i * 3 + 1) as UInt8 }
+    a.tcp_secret(&key)
+    b.tcp_secret(&key)
+    check(match a.tcp_connect_from(5000, to, 0, &var pa) {
+              case Err(e) -> e == OpenError.NotConfigured, case Ok(_) -> false },
+          "no address yet")
+    a.configure(config(ip_a()), &var pa)
+    b.configure(config(ip_b()), &var pb)
+    pump(&var a, &var pa, &var b, &var pb)
+    let l = try! b.tcp_listen_on(Ipv4Addr.unspecified(), 7, 4)
+    let id = try! a.tcp_connect_from(5000, to, 0, &var pa)
+    pump(&var a, &var pa, &var b, &var pb)
+    let st = try! a.tcp_status(id)
+    check(st.state == State.Established && st.local.port == 5000, "the connection is from the port named")
+    let child = try! b.tcp_accept(l)
+    check((try! b.tcp_status(child)).remote.port == 5000, "and the peer sees it")
+    check(match a.tcp_connect_from(5000, to, 0, &var pa) {
+              case Err(e) -> e == OpenError.InUse, case Ok(_) -> false },
+          "the same four addresses are in use")
+    let other = try! b.tcp_listen_on(Ipv4Addr.unspecified(), 8, 4)
+    let second = try! a.tcp_connect_from(5000, SocketAddr(addr: ip_b(), port: 8), 0, &var pa)
+    pump(&var a, &var pa, &var b, &var pb)
+    check((try! a.tcp_status(second)).local.port == 5000, "another remote port may share the local one")
+    check(match a.tcp_connect_from(0, to, 0, &var pa) {
+              case Err(e) -> e == OpenError.BadAddress, case Ok(_) -> false },
+          "port 0 is no port")
+    let _ = other
+}

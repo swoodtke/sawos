@@ -1,0 +1,1868 @@
+//! The socket server's request core, for TCP.
+//!
+//! `SockCore` decides everything the server decides about a stream socket's
+//! request and touches no kernel object: the driver hands it each request
+//! taken from its Waiter as an `Incoming`, with the stack, the stack's sink and
+//! the time, and the core answers through a `Port`. A socket is the
+//! description whose connection has the socket's slot as its number, as a
+//! pipe's end is; the stack's id for its listener or connection is the
+//! socket's own.
+//!
+//! # The driver's loop
+//!
+//! ```text
+//! a socket opened by the tree:  attach_tcp(slot, client, nonblock)
+//! a request taken:              request(port, stack, sink, now, inc)
+//! the stack ran:                settle(port, stack, sink, now)
+//! a held claim dropped:         abandoned(port, stack, sink, now, ob)
+//! a claim that is not watched:  unwatched(port, stack, sink, now, ob)
+//! a socket's last inlet gone:   closed(port, stack, sink, now, slot)
+//! ```
+//!
+//! `closed` gives the socket's connection back to the port, as the end of a
+//! pipe does, so the description that carried it is not closed twice.
+//!
+//! # Nothing moves until the answer has landed
+//!
+//! A `Write` or a `Send` copies its bytes into a buffer of the core's, decides
+//! from the connection's state and send buffer how many TCP will take, answers
+//! with that count and gives TCP the bytes only if the answer landed. A `Read`
+//! or a `Recv` looks at the bytes without taking them, copies them out,
+//! answers, and takes them only then. An `Accept` hands the stack's connection
+//! out and hands it back to the head of the listener's queue when the answer
+//! did not land. A client whose claim was dropped, or who ended, before, at or
+//! after the answer leaves the stack as if the call had never come. An error is
+//! told the same way: it is spent only by an answer that landed.
+//!
+//! # Errors
+//!
+//! A connection that ended in order is the end of the stream: a read answers 0
+//! once what had arrived is read, and a write answers `EPIPE`. One that ended
+//! with `Reset`, `TimedOut` or `NetworkDown` is an error, told once to
+//! whichever of a read, a write, a `Connect` or `SO_ERROR` comes first; what
+//! the peer had sent can still be read first. After that it is the end of the
+//! stream. A connect that failed is told the same way, and the socket is then
+//! as it was before it.
+//!
+//! The stack gives the place of a connection that has ended, with nothing left
+//! to read, to the next connection first of all, and its id then answers only
+//! that there is no connection. So the socket takes the ending over as soon as
+//! the stack has it (`absorb`, run by `settle` and before every request): it
+//! records how the connection ended and whether the handshake was made, and
+//! lets the id go. A connection with bytes to read keeps its id until the last
+//! is taken. Every answer after that comes from the record.
+//!
+//! # Places
+//!
+//! The stack's table has `places` connections, listeners among them, and the
+//! clients share it by `nscore`'s rule (`share`): a socket with a connection
+//! or a listener is one place of its client's, a connection that waits to be
+//! accepted is one of its listener's client's. A client that has a listener is
+//! promised `LISTEN_PROMISE` places: its listener, one set aside for the next
+//! connection and two connections, so that other clients cannot shut it out by
+//! taking all they are granted. `Listen` takes the listener's place and the
+//! one set aside, with a socket (a connection of the port's) for the next
+//! client, which an `Accept` answers with; it says `ENOBUFS` when it cannot. An
+//! `Accept` that finds a connection and no socket or place to put it in waits,
+//! as one waits for a client.
+//!
+//! The stack knows nothing of the place set aside and gives it to the next SYN,
+//! so the queue it is told to keep for a listener (the backlog) is bound by the
+//! rule as well: at most what a client alone is granted, the larger of its
+//! promise and a quarter of the table, less the listener's own place, and less
+//! what the client's other listeners may queue. A `Listen` that leaves none
+//! says `ENOBUFS`. A second `Listen` of a listener answers `Ok` and keeps the
+//! backlog it had. The bound keeps one client from taking the table; it does
+//! not keep a place for a third client's listener when two clients' queues can
+//! take all of it, which they can of a small table.
+//!
+//! How many sockets one client may have is the tree's to hold, where a socket
+//! is made (`EMFILE`); the sockets here are the port's connections, and a
+//! listener's next socket is one of them.
+//!
+//! # Held calls
+//!
+//! A call that cannot be answered yet is held, in the table of `nscore`'s
+//! `Held` shared out among the clients by `share`: a request past its client's
+//! share is answered `ENOMEM`. `settle` answers what can be, each socket's
+//! calls of a kind in the order they came. A held `Connect` is not tied to its
+//! claim: a client that gives it up leaves the connection going, and a second
+//! `Connect` waits for the same one.
+
+import nscore.areas.{Incoming, gather, lent_bytes, scatter}
+import nscore.descs.{O_NONBLOCK}
+import nscore.held.{Held, HeldKind, HeldReq}
+import nscore.port.{AreaAccess, Conn, Ob, Port}
+import nscore.share.{share}
+import nscore.tree.{Buf}
+import netstack.{CallError, ConnId, Ipv4Addr, Sink, SocketAddr, Stack}
+import netstack.tcpconn.{KEEPALIVE_IDLE_MS, KEEPALIVE_INTERVAL_MS, KEEPALIVE_MAX_MS,
+                         KEEPALIVE_MAX_PROBES, KEEPALIVE_MIN_MS, KEEPALIVE_PROBES, RECEIVE_BUFFER,
+                         SEND_BUFFER, State}
+import netstack.udp.{EPHEMERAL_FIRST, EPHEMERAL_LAST}
+import nsproto.{DeviceNumber, FileKind, IPPROTO_TCP, MAX_REPLY_INLINE, MSG_PEEK,
+                MSG_WAITALL, NsErr, NsOp, NsStat, PIECE_BYTES, Received, Reply, Request, SHUT_RD,
+                SHUT_RDWR, SHUT_WR, SOCK_LOCAL, SOCK_PEER, SOL_SOCKET, SO_ACCEPTCONN, SO_ERROR,
+                SO_KEEPALIVE, SO_RCVBUF, SO_RCVTIMEO, SO_REUSEADDR, SO_SNDBUF, SO_SNDTIMEO, SO_TYPE,
+                SockAddr, TCP_KEEPCNT, TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_NODELAY}
+import sockserve.sock.{Phase, POLLERR, POLLHUP, POLLIN, POLLOUT, Sock, classify,
+                       open_error}
+
+/// How many places a client that listens is promised: its listener, the one set
+/// aside for the next connection and two connections.
+public static LISTEN_PROMISE: Int = 4
+
+/// How many a client that does not listen is promised.
+public static FIRST_PLACE: Int = 1
+
+/// A stream socket's `SO_TYPE`.
+static SOCK_STREAM: UInt64 = 1
+
+/// What a stat of a socket says its mode is: the type bits of a socket and all
+/// the permissions.
+static SOCKET_MODE: UInt32 = 0xC1FF
+
+/// The bits of a word that fit 32.
+static WORD32: UInt64 = 0xFFFF_FFFF
+
+/// What a step of a call did.
+enum Step {
+    /// The call was answered, or dropped.
+    case Done,
+    /// Nothing can be done yet.
+    case Blocked,
+}
+
+@synthesize
+extension Step: Equatable {}
+
+/// How a connection that is being made stands.
+enum Look {
+    /// The handshake has not ended.
+    case Pending,
+    /// The connection was made.
+    case Up,
+    /// It ended before it was made, or since: why.
+    case Over(why: CallError),
+}
+
+/// A socket option the protocol names, or none of them.
+enum Opt {
+    case Error,
+    case Type,
+    case AcceptConn,
+    case Reuse,
+    case SendBuf,
+    case RecvBuf,
+    case KeepAlive,
+    case NoDelay,
+    case KeepIdle,
+    case KeepInterval,
+    case KeepCount,
+    /// An option the server does not hold, or a timeout it does not act on.
+    case Unknown,
+}
+
+public struct SockCore {
+    /// By the number of the socket's connection. The port numbers connections
+    /// from 0 and gives the lowest free, so a socket's is below this table's
+    /// length.
+    socks: Vector<Sock>,
+    held: Held,
+    /// The stack's table: how many connections, listeners among them.
+    places: Int,
+    /// Where `bind` looks for a free port of the dynamic range.
+    next_port: UInt16,
+    /// The server's own number, the device of every socket's stat.
+    dev: DeviceNumber,
+    /// Requests dropped because a client's lend was over, and requests refused
+    /// with a status.
+    dropped: Int,
+    refused: Int,
+    /// The oldest held read, write and accept of each socket (3 for each slot),
+    /// as the held table's entry, or -1: one walk of the table finds them all.
+    firsts: Vector<Int>,
+}
+
+extension SockCore: NoCopy {}
+
+extension SockCore {
+    /// A server of `slots` sockets, as many as the port makes connections
+    /// (a listener's spare ones among them), over a stack of `places`
+    /// connections, that holds `held` requests for its clients.
+    public static func new(slots: Int, places: Int, held: Int,
+                           dev: DeviceNumber) -> Result<SockCore, AllocError> {
+        var socks = try Vector<Sock>(capacity: slots)
+        for _i in 0..slots { try socks.push(Sock.free()) }
+        var firsts = try Vector<Int>(capacity: 3 * slots)
+        for _i in 0..3 * slots { try firsts.push(-1) }
+        return SockCore(socks: move socks, held: try Held.new(held, 0), places: places,
+                        next_port: EPHEMERAL_FIRST, dev: dev, dropped: 0, refused: 0,
+                        firsts: move firsts)
+    }
+
+    // What a test or the driver may ask.
+
+    /// How many sockets there are, listeners' spare ones included.
+    public func sockets_open(&self) -> Int {
+        var n = 0
+        var i = 0
+        while i < self.socks.len() {
+            if self.socks[i].phase != Phase.Free { n = n + 1 }
+            i = i + 1
+        }
+        n
+    }
+
+    /// How many requests are held.
+    public func held_count(&self) -> Int { self.held.count }
+
+    /// Whether the core holds request `ob`, which the driver watches for its
+    /// claim's drop.
+    public func is_held(&self, ob: Ob) -> Bool { self.held.has(ob) }
+
+    /// What socket `slot` is.
+    public func phase_of(&self, slot: Int) -> Phase { self.socks[slot].phase }
+
+    /// The slot of the connection that listener `slot` has set aside, or -1.
+    public func spare_of(&self, slot: Int) -> Int { self.socks[slot].spare }
+
+    /// How many of the stack's places `client`'s sockets hold: the number the
+    /// share rule counts.
+    public func places_of(&self, stack: &Stack, client: UInt32) -> Int {
+        self.taken(&stack, client, false)
+    }
+
+    // Answers.
+
+    func refuse<P: Port>(&var self, port: &var P, ob: Ob, e: NsErr) {
+        self.refused = self.refused + 1
+        port.reply(ob, &Reply.status(e))
+    }
+
+    /// Drops a request whose client's lend is over: nothing is committed.
+    func drop<P: Port>(&var self, port: &var P, ob: Ob) {
+        self.dropped = self.dropped + 1
+        port.reply(ob, &Reply.status(NsErr.EIO))
+    }
+
+    /// The slot of a socket that is made and not a listener's spare.
+    func live(&self, slot: Int) -> Bool {
+        if slot < 0 || slot >= self.socks.len() { return false }
+        match self.socks[slot].phase {
+            case Free -> false,
+            case Reserved -> false,
+            case Fresh -> true,
+            case Listening -> true,
+            case Connecting -> true,
+            case Connected -> true,
+        }
+    }
+
+    // The entry.
+
+    /// A socket opened on connection `slot` by `client`.
+    public func attach_tcp(&var self, slot: Int, client: UInt32,
+                           nonblock: Bool) -> Result<Void, NsErr> {
+        if slot < 0 || slot >= self.socks.len() { return NsErr.ENFILE }
+        assert(self.socks[slot].phase == Phase.Free, "a socket's connection is the port's, and new")
+        var s = Sock.free()
+        s.phase = Phase.Fresh
+        s.client = client
+        s.nonblock = nonblock
+        self.socks[slot] = s
+        return
+    }
+
+    /// Serves one request.
+    public func request<P: Port, S: Sink>(&var self, port: &var P, stack: &var Stack,
+                                          sink: &var S, now: UInt64, inc: &Incoming) {
+        let req = try Request.decode(&inc.frame) catch {
+            self.refuse(&var port, inc.ob, error.status())
+            return
+        }
+        if inc.forwarded {
+            // Nothing forwards to the socket server, and a forwarded request
+            // carries no meta to hold its areas to.
+            self.refuse(&var port, inc.ob, NsErr.EINVAL)
+            return
+        }
+        match inc.source {
+            case Ns -> self.refuse(&var port, inc.ob, NsErr.EINVAL),
+            case Mount(_) -> self.refuse(&var port, inc.ob, NsErr.EINVAL),
+            case Desc(slot) -> {
+                if not self.live(slot) {
+                    self.refuse(&var port, inc.ob, NsErr.EBADF)
+                    return
+                }
+                self.absorb(&stack)
+                self.set_asides(&var port, &stack)
+                self.desc_request(&var port, &var stack, &var sink, now, &inc, &req, slot)
+                self.settle(&var port, &var stack, &var sink, now)
+            },
+        }
+    }
+
+    func desc_request<P: Port, S: Sink>(&var self, port: &var P, stack: &var Stack, sink: &var S,
+                                        now: UInt64, inc: &Incoming, req: &Request, slot: Int) {
+        match req.op {
+            case Read -> self.io_request(&var port, &var stack, &var sink, now, &inc, &req, slot),
+            case Write -> self.io_request(&var port, &var stack, &var sink, now, &inc, &req, slot),
+            case Recv -> self.io_request(&var port, &var stack, &var sink, now, &inc, &req, slot),
+            case Send -> self.io_request(&var port, &var stack, &var sink, now, &inc, &req, slot),
+            case Bind -> self.bind_op(&var port, &stack, &inc, &req, slot),
+            case Listen -> self.listen_op(&var port, &var stack, &inc, &req, slot),
+            case Accept -> self.accept_request(&var port, &var stack, &var sink, now, &inc, &req, slot),
+            case Connect -> self.connect_op(&var port, &var stack, &var sink, now, &inc, &req, slot),
+            case Shutdown -> self.shutdown_op(&var port, &var stack, &var sink, now, &inc, &req, slot),
+            case SockName -> self.name_op(&var port, &inc, &req, slot),
+            case SockOpt -> self.opt_op(&var port, &var stack, &var sink, now, &inc, &req, slot),
+            case Poll -> self.poll_op(&var port, &stack, &inc, &req, slot),
+            case SetFlags -> {
+                if req.a > WORD32 {
+                    self.refuse(&var port, inc.ob, NsErr.EINVAL)
+                    return
+                }
+                self.socks[slot].nonblock = (req.a & (O_NONBLOCK as UInt64)) != 0
+                port.reply(inc.ob, &Reply.status(NsErr.Ok))
+            },
+            case Fstat -> {
+                let st = NsStat(dev: self.dev.value, rdev: 0, kind: FileKind.Socket,
+                                mode: SOCKET_MODE, nlink: 1, ino: (slot as UInt64) + 1, size: 0,
+                                blocks: 0, atime_sec: 0, atime_nsec: 0, mtime_sec: 0,
+                                mtime_nsec: 0, ctime_sec: 0, ctime_nsec: 0)
+                port.reply(inc.ob, &Reply.stat(&st))
+            },
+            case Seek -> self.refuse(&var port, inc.ob, NsErr.ESPIPE),
+            case Ioctl -> self.refuse(&var port, inc.ob, NsErr.ENOTTY),
+            case Lookup -> self.refuse(&var port, inc.ob, NsErr.ENOTDIR),
+            case Readdir -> self.refuse(&var port, inc.ob, NsErr.ENOTDIR),
+            case Image -> self.refuse(&var port, inc.ob, NsErr.EACCES),
+            case Begin -> self.refuse(&var port, inc.ob, NsErr.EINVAL),
+            case Truncate -> self.refuse(&var port, inc.ob, NsErr.EINVAL),
+            case DirRef -> self.refuse(&var port, inc.ob, NsErr.EINVAL),
+            case Resolve -> self.refuse(&var port, inc.ob, NsErr.ENOSYS),
+            case Lock -> self.refuse(&var port, inc.ob, NsErr.ENOSYS),
+            case Open -> self.refuse(&var port, inc.ob, NsErr.EINVAL),
+            case Stat -> self.refuse(&var port, inc.ob, NsErr.EINVAL),
+            case Mkdir -> self.refuse(&var port, inc.ob, NsErr.EINVAL),
+            case Unlink -> self.refuse(&var port, inc.ob, NsErr.EINVAL),
+            case Access -> self.refuse(&var port, inc.ob, NsErr.EINVAL),
+            case Chmod -> self.refuse(&var port, inc.ob, NsErr.EINVAL),
+            case Utimens -> self.refuse(&var port, inc.ob, NsErr.EINVAL),
+            case Rename -> self.refuse(&var port, inc.ob, NsErr.EINVAL),
+            case Link -> self.refuse(&var port, inc.ob, NsErr.EINVAL),
+            case Statfs -> self.refuse(&var port, inc.ob, NsErr.EINVAL),
+            case Mount -> self.refuse(&var port, inc.ob, NsErr.EINVAL),
+            case Covers -> self.refuse(&var port, inc.ob, NsErr.EINVAL),
+            case Unmount -> self.refuse(&var port, inc.ob, NsErr.EINVAL),
+            case MakePipe -> self.refuse(&var port, inc.ob, NsErr.EINVAL),
+            case Serve -> self.refuse(&var port, inc.ob, NsErr.EINVAL),
+            case MakePair -> self.refuse(&var port, inc.ob, NsErr.EINVAL),
+        }
+    }
+
+    // Places.
+
+    /// How many places the sockets hold: those of `client`, or of everyone. A
+    /// listener holds its own, and the connections it has made and not handed
+    /// out, of which one is the place it has set aside.
+    func taken(&self, stack: &Stack, client: UInt32, everyone: Bool) -> Int {
+        var n = 0
+        var i = 0
+        while i < self.socks.len() {
+            let sk = self.socks[i]
+            if sk.has_id() && (everyone || sk.client == client) {
+                n = n + 1
+                if sk.phase == Phase.Listening {
+                    var queued = 0
+                    if let id = sk.id {
+                        if let q = try? stack.tcp_queued(id) { queued = q.ready + q.half_made }
+                    }
+                    let aside = if sk.spare >= 0 { 1 } else { 0 }
+                    n = n + (if queued > aside { queued } else { aside })
+                }
+            }
+            i = i + 1
+        }
+        n
+    }
+
+    /// How many places `client` is promised.
+    func promised(&self, client: UInt32) -> Int {
+        var i = 0
+        while i < self.socks.len() {
+            if self.socks[i].phase == Phase.Listening && self.socks[i].client == client {
+                return LISTEN_PROMISE
+            }
+            i = i + 1
+        }
+        FIRST_PLACE
+    }
+
+    /// Whether `client`, promised `promise` places, may take `more` beyond
+    /// those it holds.
+    func may_take(&self, stack: &Stack, client: UInt32, more: Int, promise: Int) -> Bool {
+        let all = self.taken(&stack, 0, true)
+        let mine = self.taken(&stack, client, false)
+        var k = 0
+        while k < more {
+            match share(self.places, self.places - all - k, mine + k, promise) {
+                case Granted -> {},
+                case ClientFull -> { return false },
+                case TableFull -> { return false },
+            }
+            k = k + 1
+        }
+        true
+    }
+
+    /// Sets a listener's next socket aside, if it has none: a connection of
+    /// the port's, and a place unless a connection already waits to be
+    /// accepted, whose place it is. Says whether the listener has one.
+    func set_aside<P: Port>(&var self, port: &var P, stack: &Stack, slot: Int) -> Bool {
+        let sk = self.socks[slot]
+        if sk.spare >= 0 { return true }
+        guard let id = sk.id else { return false }
+        var waiting = 0
+        if let q = try? stack.tcp_queued(id) { waiting = q.ready + q.half_made }
+        if waiting == 0 && not self.may_take(&stack, sk.client, 1, LISTEN_PROMISE) { return false }
+        let conn = try port.open_conn() catch { return false }
+        self.socks[conn.id] = Sock.free()
+        self.socks[conn.id].phase = Phase.Reserved
+        self.socks[conn.id].client = sk.client
+        self.socks[slot].spare = conn.id
+        true
+    }
+
+    // Looking at a connection.
+
+    /// How the connection of `slot`, a connecting socket, stands. A socket is
+    /// `Connecting` until a connect has told that it was made, so that one that
+    /// was cut short is told by the next.
+    func look(&var self, stack: &Stack, slot: Int) -> Look {
+        if self.socks[slot].over { return Look.Over(self.socks[slot].why) }
+        guard let id = self.socks[slot].id else { return Look.Over(CallError.NoConnection) }
+        match stack.tcp_state(id) {
+            case Closed -> {
+                let why = match stack.tcp_status(id) {
+                    case Ok(_) -> CallError.NoConnection,
+                    case Err(e) -> e,
+                }
+                return Look.Over(why)
+            },
+            case SynSent -> return Look.Pending,
+            case SynReceived -> return Look.Pending,
+            case Listen -> return Look.Up,
+            case Established -> {},
+            case FinWait1 -> {},
+            case FinWait2 -> {},
+            case Closing -> {},
+            case TimeWait -> {},
+            case CloseWait -> {},
+            case LastAck -> {},
+        }
+        self.socks[slot].up = true
+        Look.Up
+    }
+
+    /// The error a connection of `slot` ended with, as its caller knows it: a
+    /// reset before the handshake ended is the peer's refusal.
+    func told_as(&self, slot: Int, e: NsErr) -> NsErr {
+        let sk = self.socks[slot]
+        if sk.phase == Phase.Connecting && not sk.up && e == NsErr.ECONNRESET {
+            return NsErr.ECONNREFUSED
+        }
+        e
+    }
+
+    /// Whether the peer may still send: its FIN has not come.
+    func peer_open(&self, state: State) -> Bool {
+        match state {
+            case Closed -> false,
+            case Listen -> false,
+            case SynSent -> true,
+            case SynReceived -> true,
+            case Established -> true,
+            case FinWait1 -> true,
+            case FinWait2 -> true,
+            case Closing -> false,
+            case TimeWait -> false,
+            case CloseWait -> false,
+            case LastAck -> false,
+        }
+    }
+
+    /// Whether a connection in `state` takes bytes to send.
+    func sends(&self, state: State) -> Bool {
+        match state {
+            case Closed -> false,
+            case Listen -> false,
+            case SynSent -> true,
+            case SynReceived -> true,
+            case Established -> true,
+            case FinWait1 -> false,
+            case FinWait2 -> false,
+            case Closing -> false,
+            case TimeWait -> false,
+            case CloseWait -> true,
+            case LastAck -> false,
+        }
+    }
+
+    /// The error an ended connection of `slot` has not told: `Ok` for none.
+    func pending_error(&var self, stack: &Stack, slot: Int) -> NsErr {
+        let sk = self.socks[slot]
+        if sk.told { return NsErr.Ok }
+        match sk.phase {
+            case Free -> return NsErr.Ok,
+            case Reserved -> return NsErr.Ok,
+            case Fresh -> return NsErr.Ok,
+            case Listening -> return NsErr.Ok,
+            case Connecting -> {
+                match self.look(&stack, slot) {
+                    case Pending -> return NsErr.Ok,
+                    case Up -> return NsErr.Ok,
+                    case Over(why) -> {
+                        match classify(why) {
+                            case Wait -> return NsErr.Ok,
+                            case Over -> return NsErr.ECONNABORTED,
+                            case Fail(e) -> return self.told_as(slot, e),
+                            case Bad -> return NsErr.Ok,
+                        }
+                    },
+                }
+            },
+            case Connected -> {
+                var why = sk.why
+                if not sk.over {
+                    guard let id = sk.id else { return NsErr.Ok }
+                    why = match stack.tcp_status(id) {
+                        case Ok(_) -> { return NsErr.Ok },
+                        case Err(e) -> e,
+                    }
+                }
+                match classify(why) {
+                    case Wait -> return NsErr.Ok,
+                    case Over -> return NsErr.Ok,
+                    case Fail(e) -> return e,
+                    case Bad -> return NsErr.Ok,
+                }
+            },
+        }
+    }
+
+    /// An error was told: it is not told again. A connect that failed before
+    /// the handshake ended leaves the socket as it was before it.
+    func spend<S: Sink>(&var self, stack: &var Stack, sink: &var S, now: UInt64, slot: Int) {
+        self.socks[slot].told = true
+        if self.socks[slot].phase == Phase.Connecting && self.socks[slot].up {
+            // A connection that was made and ended before a connect told so.
+            self.socks[slot].phase = Phase.Connected
+        } else if self.socks[slot].phase == Phase.Connecting {
+            if let id = self.socks[slot].id {
+                // The id ended with the connect, which holds nothing more.
+                let _ = stack.tcp_close(id, now, &var sink)
+            }
+            self.socks[slot].id = None
+            self.socks[slot].phase = Phase.Fresh
+            self.socks[slot].over = false
+            self.socks[slot].why = CallError.NoConnection
+            self.socks[slot].told = false
+        }
+    }
+
+    /// The end of a read or a write that is not an error: the end of the
+    /// stream, or `EPIPE`.
+    func end_answer<P: Port>(&var self, port: &var P, inc: &Incoming, req: &Request,
+                             writing: Bool) {
+        if writing {
+            self.refuse(&var port, inc.ob, NsErr.EPIPE)
+            return
+        }
+        let buf = Buf.empty()
+        let _ = self.answer_bytes(&var port, &inc, &req, &buf, 0)
+    }
+
+    /// What a refusal `why` of a read or a write on `slot` comes to: it waits,
+    /// is the end, or is an error told now if it has not been.
+    func fail<P: Port, S: Sink>(&var self, port: &var P, stack: &var Stack, sink: &var S,
+                                now: UInt64, inc: &Incoming, req: &Request, slot: Int,
+                                why: CallError, writing: Bool) -> Step {
+        match classify(why) {
+            case Wait -> return Step.Blocked,
+            case Over -> self.end_answer(&var port, &inc, &req, writing),
+            case Fail(f) -> {
+                let e = self.told_as(slot, f)
+                if self.socks[slot].told {
+                    self.end_answer(&var port, &inc, &req, writing)
+                } else if port.reply_landed(inc.ob, &Reply.status(e)) {
+                    self.spend(&var stack, &var sink, now, slot)
+                } else {
+                    self.dropped = self.dropped + 1
+                }
+            },
+            case Bad -> self.refuse(&var port, inc.ob, NsErr.EINVAL),
+        }
+        Step.Done
+    }
+
+    // Reads and writes.
+
+    /// A read, a receive, a write or a send.
+    func io_request<P: Port, S: Sink>(&var self, port: &var P, stack: &var Stack, sink: &var S,
+                                      now: UInt64, inc: &Incoming, req: &Request, slot: Int) {
+        let reading = req.op == NsOp.Read || req.op == NsOp.Recv
+        let message = req.op == NsOp.Recv || req.op == NsOp.Send
+        if req.explicit_offset() {
+            self.refuse(&var port, inc.ob, NsErr.ESPIPE)
+            return
+        }
+        if req.has_token() || req.a > (PIECE_BYTES as UInt64) {
+            self.refuse(&var port, inc.ob, NsErr.EINVAL)
+            return
+        }
+        let want = req.a as Int
+        if message {
+            // A stream has neither a datagram's truncation nor a flag the
+            // server does not act on.
+            var known: UInt64 = 0
+            if req.op == NsOp.Recv { known = MSG_PEEK | MSG_WAITALL }
+            if (req.b & ~known) != 0 {
+                self.refuse(&var port, inc.ob, NsErr.EOPNOTSUPP)
+                return
+            }
+            if req.op == NsOp.Send && req.is_inline() {
+                // A stream ignores the address a send names.
+                let _ = try req.address() catch {
+                    self.refuse(&var port, inc.ob, error.status())
+                    return
+                }
+            }
+        }
+        if reading {
+            let lent = lent_bytes(&inc.areas, AreaAccess.Write)
+            if lent == 0 && (req.op == NsOp.Recv || want > MAX_REPLY_INLINE) && want > 0 {
+                self.refuse(&var port, inc.ob, NsErr.EINVAL)
+                return
+            }
+            if lent > 0 && want > lent {
+                self.refuse(&var port, inc.ob, NsErr.EINVAL)
+                return
+            }
+        } else if req.op == NsOp.Write && req.is_inline() {
+            if req.inline_len != want {
+                self.refuse(&var port, inc.ob, NsErr.EINVAL)
+                return
+            }
+        } else if want > lent_bytes(&inc.areas, AreaAccess.Read) {
+            self.refuse(&var port, inc.ob, NsErr.EINVAL)
+            return
+        }
+        let kind = if reading { HeldKind.Read } else { HeldKind.Write }
+        // A call that arrives while an older one of its kind is held waits
+        // behind it, so that the calls of one socket are served in the order
+        // they came.
+        var step = Step.Blocked
+        if self.held.first_on(kind, slot) < 0 {
+            if reading {
+                step = self.read_step(&var port, &var stack, &var sink, now, &inc, &req, slot)
+            } else {
+                step = self.write_step(&var port, &var stack, &var sink, now, &inc, &req, slot)
+            }
+        }
+        match step {
+            case Done -> {},
+            case Blocked -> {
+                if self.socks[slot].nonblock || req.is_nowait() {
+                    self.refuse(&var port, inc.ob, NsErr.EAGAIN)
+                } else {
+                    self.hold(&var port, &inc, &req, slot, kind)
+                }
+            },
+        }
+    }
+
+    /// Holds `inc` until socket `slot` can answer it, or refuses it when its
+    /// client has its share of what is held.
+    func hold<P: Port>(&var self, port: &var P, inc: &Incoming, req: &Request, slot: Int,
+                       kind: HeldKind) {
+        var h = HeldReq.of(kind, inc.pid, &inc)
+        h.desc = slot
+        h.on = slot
+        h.amount = req.a
+        try self.held.hold(&h) catch { self.refuse(&var port, inc.ob, error) }
+    }
+
+    /// Answers a read or a receive with the first `n` bytes of `buf`, into the
+    /// areas or inline, and says whether the answer landed. A copy that finds
+    /// the client's lend over drops the request, and nothing landed.
+    func answer_bytes<P: Port>(&var self, port: &var P, inc: &Incoming, req: &Request,
+                               buf: &Buf, n: Int) -> Bool {
+        if req.op == NsOp.Recv {
+            try scatter(&var port, inc.ob, &inc.areas, n, &buf) catch {
+                self.drop(&var port, inc.ob)
+                return false
+            }
+            let r = Received(count: n as UInt64, total: n as UInt64, cut: false, from: None)
+            return port.reply_landed(inc.ob, &Reply.received(&r))
+        }
+        if lent_bytes(&inc.areas, AreaAccess.Write) == 0 {
+            // No area: the bytes ride the reply.
+            var data: [UInt8; MAX_REPLY_INLINE] = [0; MAX_REPLY_INLINE]
+            var i = 0
+            while i < n {
+                data[i] = buf.bytes[i]
+                i = i + 1
+            }
+            return port.reply_landed(inc.ob, &Reply.data(&data, n))
+        }
+        try scatter(&var port, inc.ob, &inc.areas, n, &buf) catch {
+            self.drop(&var port, inc.ob)
+            return false
+        }
+        port.reply_landed(inc.ob, &Reply.count(n as UInt64))
+    }
+
+    /// Answers a read or a receive if it can be: the bytes the connection
+    /// holds, up to the length, or the end. They are taken from the connection
+    /// only once the answer has landed, so one that does not leaves them for
+    /// the next reader.
+    func read_step<P: Port, S: Sink>(&var self, port: &var P, stack: &var Stack, sink: &var S,
+                                     now: UInt64, inc: &Incoming, req: &Request,
+                                     slot: Int) -> Step {
+        let sk = self.socks[slot]
+        match sk.phase {
+            case Free -> {
+                self.refuse(&var port, inc.ob, NsErr.EBADF)
+                return Step.Done
+            },
+            case Reserved -> {
+                self.refuse(&var port, inc.ob, NsErr.EBADF)
+                return Step.Done
+            },
+            case Fresh -> {
+                self.refuse(&var port, inc.ob, NsErr.ENOTCONN)
+                return Step.Done
+            },
+            case Listening -> {
+                self.refuse(&var port, inc.ob, NsErr.EINVAL)
+                return Step.Done
+            },
+            case Connecting -> {
+                match self.look(&stack, slot) {
+                    case Pending -> return Step.Blocked,
+                    case Up -> {},
+                    case Over(why) -> {
+                        return self.fail(&var port, &var stack, &var sink, now, &inc, &req, slot,
+                                         why, false)
+                    },
+                }
+            },
+            case Connected -> {},
+        }
+        let want = req.a as Int
+        var buf = Buf.empty()
+        if sk.read_shut || want == 0 {
+            let _ = self.answer_bytes(&var port, &inc, &req, &buf, 0)
+            return Step.Done
+        }
+        if sk.over {
+            return self.fail(&var port, &var stack, &var sink, now, &inc, &req, slot, sk.why,
+                             false)
+        }
+        guard let id = self.socks[slot].id else { return Step.Done }
+        let peeked = match stack.tcp_peek(id, &var buf.bytes[0..want]) {
+            case Ok(n) -> n,
+            case Err(why) -> {
+                return self.fail(&var port, &var stack, &var sink, now, &inc, &req, slot, why,
+                                 false)
+            },
+        }
+        if peeked == 0 {
+            let _ = self.answer_bytes(&var port, &inc, &req, &buf, 0)
+            return Step.Done
+        }
+        if req.op == NsOp.Recv && (req.b & MSG_WAITALL) != 0 && (req.b & MSG_PEEK) == 0 {
+            // The stack holds no more than its buffer, so that is all it can be
+            // asked to wait for.
+            var need = want
+            if need > receive_capacity() { need = receive_capacity() }
+            if peeked < need && self.peer_open(stack.tcp_state(id)) { return Step.Blocked }
+        }
+        if self.answer_bytes(&var port, &inc, &req, &buf, peeked) {
+            if req.op != NsOp.Recv || (req.b & MSG_PEEK) == 0 {
+                try! stack.tcp_discard(id, peeked, now, &var sink)
+            }
+        } else {
+            self.dropped = self.dropped + 1
+        }
+        Step.Done
+    }
+
+    /// Answers a write or a send if it can be, with what the send buffer has
+    /// room for. TCP is given the bytes only once the answer has landed.
+    func write_step<P: Port, S: Sink>(&var self, port: &var P, stack: &var Stack, sink: &var S,
+                                      now: UInt64, inc: &Incoming, req: &Request,
+                                      slot: Int) -> Step {
+        let sk = self.socks[slot]
+        match sk.phase {
+            case Free -> {
+                self.refuse(&var port, inc.ob, NsErr.EBADF)
+                return Step.Done
+            },
+            case Reserved -> {
+                self.refuse(&var port, inc.ob, NsErr.EBADF)
+                return Step.Done
+            },
+            case Fresh -> {
+                self.refuse(&var port, inc.ob, NsErr.ENOTCONN)
+                return Step.Done
+            },
+            case Listening -> {
+                self.refuse(&var port, inc.ob, NsErr.EINVAL)
+                return Step.Done
+            },
+            case Connecting -> {
+                match self.look(&stack, slot) {
+                    case Pending -> return Step.Blocked,
+                    case Up -> {},
+                    case Over(why) -> {
+                        return self.fail(&var port, &var stack, &var sink, now, &inc, &req, slot,
+                                         why, true)
+                    },
+                }
+            },
+            case Connected -> {},
+        }
+        if sk.write_shut {
+            self.refuse(&var port, inc.ob, NsErr.EPIPE)
+            return Step.Done
+        }
+        if sk.over {
+            return self.fail(&var port, &var stack, &var sink, now, &inc, &req, slot, sk.why,
+                             true)
+        }
+        guard let id = self.socks[slot].id else { return Step.Done }
+        let st = match stack.tcp_status(id) {
+            case Ok(st) -> st,
+            case Err(why) -> {
+                return self.fail(&var port, &var stack, &var sink, now, &inc, &req, slot, why,
+                                 true)
+            },
+        }
+        if not self.sends(st.state) {
+            self.refuse(&var port, inc.ob, NsErr.EPIPE)
+            return Step.Done
+        }
+        let want = req.a as Int
+        if want == 0 {
+            port.reply(inc.ob, &Reply.count(0))
+            return Step.Done
+        }
+        let room = send_capacity() - st.queued
+        if room <= 0 { return Step.Blocked }
+        var take = want
+        if room < take { take = room }
+        var buf = Buf.empty()
+        // The inline bytes of a send are the address it names, never its data.
+        if req.op == NsOp.Write && req.is_inline() {
+            var i = 0
+            while i < take {
+                buf.bytes[i] = req.inline[i]
+                i = i + 1
+            }
+        } else {
+            try gather(&var port, inc.ob, &inc.areas, take, &var buf) catch {
+                self.drop(&var port, inc.ob)
+                return Step.Done
+            }
+        }
+        if port.reply_landed(inc.ob, &Reply.count(take as UInt64)) {
+            let written = try! stack.tcp_write(id, &buf.bytes[0..take], now, &var sink)
+            assert(written == take, "the stack took what its send buffer had room for")
+        } else {
+            self.dropped = self.dropped + 1
+        }
+        Step.Done
+    }
+
+    // Bind and listen.
+
+    /// Whether another socket's bound or listening address overlaps `ip` and
+    /// `port`.
+    func port_taken(&self, ip: Ipv4Addr, port: UInt16, except: Int) -> Bool {
+        var i = 0
+        while i < self.socks.len() {
+            let sk = self.socks[i]
+            let listens = sk.phase == Phase.Listening
+            let binds = sk.phase == Phase.Fresh && sk.bound
+            if i != except && (listens || binds) && sk.local.port == port {
+                if sk.local.addr.is_unspecified() || ip.is_unspecified() || sk.local.addr == ip {
+                    return true
+                }
+            }
+            i = i + 1
+        }
+        false
+    }
+
+    /// A port of the dynamic range no socket of the core is bound to, or 0.
+    func pick_port(&var self, ip: Ipv4Addr) -> UInt16 {
+        var tries = 0
+        while tries < ((EPHEMERAL_LAST - EPHEMERAL_FIRST) as Int) + 1 {
+            let candidate = self.next_port
+            self.next_port = if candidate == EPHEMERAL_LAST { EPHEMERAL_FIRST } else { candidate + 1 }
+            if not self.port_taken(ip, candidate, -1) { return candidate }
+            tries = tries + 1
+        }
+        0
+    }
+
+    func bind_op<P: Port>(&var self, port: &var P, stack: &Stack, inc: &Incoming, req: &Request,
+                          slot: Int) {
+        let a = try req.address() catch {
+            self.refuse(&var port, inc.ob, error.status())
+            return
+        }
+        if self.socks[slot].phase != Phase.Fresh || self.socks[slot].bound {
+            self.refuse(&var port, inc.ob, NsErr.EINVAL)
+            return
+        }
+        let ip = Ipv4Addr(a: a.ip[0], b: a.ip[1], c: a.ip[2], d: a.ip[3])
+        var ours = ip.is_unspecified() || ip.is_loopback()
+        if let cfg = stack.config() {
+            if cfg.addr() == ip { ours = true }
+        }
+        if not ours {
+            self.refuse(&var port, inc.ob, NsErr.EADDRNOTAVAIL)
+            return
+        }
+        var chosen = a.port
+        if chosen == 0 {
+            chosen = self.pick_port(ip)
+            if chosen == 0 {
+                self.refuse(&var port, inc.ob, NsErr.EADDRINUSE)
+                return
+            }
+        } else if self.port_taken(ip, chosen, slot) {
+            self.refuse(&var port, inc.ob, NsErr.EADDRINUSE)
+            return
+        }
+        self.socks[slot].bound = true
+        self.socks[slot].local = SocketAddr(addr: ip, port: chosen)
+        port.reply(inc.ob, &Reply.address(&SockAddr.inet(a.ip, chosen)))
+    }
+
+    /// How many connections a listener of `client`'s may have made and not
+    /// handed out: the places the rule grants a client alone (its promise, or a
+    /// quarter of the table), less one for each listener it has and what they
+    /// may queue, and less the new listener's own.
+    func queue_room(&self, client: UInt32) -> Int {
+        var allowance = self.places / 4
+        if allowance < LISTEN_PROMISE { allowance = LISTEN_PROMISE }
+        if allowance > self.places { allowance = self.places }
+        var used = 1
+        var i = 0
+        while i < self.socks.len() {
+            if self.socks[i].phase == Phase.Listening && self.socks[i].client == client {
+                used = used + 1 + self.socks[i].backlog
+            }
+            i = i + 1
+        }
+        allowance - used
+    }
+
+    func listen_op<P: Port>(&var self, port: &var P, stack: &var Stack, inc: &Incoming,
+                            req: &Request, slot: Int) {
+        let sk = self.socks[slot]
+        match sk.phase {
+            case Free -> {
+                self.refuse(&var port, inc.ob, NsErr.EBADF)
+                return
+            },
+            case Reserved -> {
+                self.refuse(&var port, inc.ob, NsErr.EBADF)
+                return
+            },
+            case Listening -> {
+                port.reply(inc.ob, &Reply.status(NsErr.Ok))
+                return
+            },
+            case Connecting -> {
+                self.refuse(&var port, inc.ob, NsErr.EINVAL)
+                return
+            },
+            case Connected -> {
+                self.refuse(&var port, inc.ob, NsErr.EINVAL)
+                return
+            },
+            case Fresh -> {},
+        }
+        // A backlog is a 64-bit word on the wire: past what the table holds it
+        // is what the table holds.
+        var backlog = self.places
+        if req.a < (self.places as UInt64) { backlog = req.a as Int }
+        // And past what the share rule grants a client alone, less the
+        // listener's own place, and less what its other listeners may queue:
+        // the stack gives the place set aside to the next SYN, so a queue the
+        // client never takes from would shut out a listener that has the
+        // promise.
+        let room = self.queue_room(sk.client)
+        if room < 1 {
+            self.refuse(&var port, inc.ob, NsErr.ENOBUFS)
+            return
+        }
+        if backlog > room { backlog = room }
+        // The listener's own place, and the one set aside for its next client.
+        if not self.may_take(&stack, sk.client, 2, LISTEN_PROMISE) {
+            self.refuse(&var port, inc.ob, NsErr.ENOBUFS)
+            return
+        }
+        let spare = try port.open_conn() catch {
+            self.refuse(&var port, inc.ob, error)
+            return
+        }
+        let wanted = if sk.bound { sk.local } else { SocketAddr(addr: Ipv4Addr.unspecified(), port: 0) }
+        let id = try stack.tcp_listen_on(wanted.addr, wanted.port, backlog) catch {
+            port.close_conn(spare)
+            self.refuse(&var port, inc.ob, open_error(error))
+            return
+        }
+        // The port the stack chose for a listener that asked for none.
+        var own = wanted
+        if let st = try? stack.tcp_status(id) { own = st.local }
+        self.socks[spare.id] = Sock.free()
+        self.socks[spare.id].phase = Phase.Reserved
+        self.socks[spare.id].client = sk.client
+        self.socks[slot].phase = Phase.Listening
+        self.socks[slot].id = id
+        self.socks[slot].bound = true
+        self.socks[slot].local = own
+        self.socks[slot].backlog = backlog
+        self.socks[slot].spare = spare.id
+        port.reply(inc.ob, &Reply.status(NsErr.Ok))
+    }
+
+    // Accept.
+
+    func accept_request<P: Port, S: Sink>(&var self, port: &var P, stack: &var Stack, sink: &var S,
+                                          now: UInt64, inc: &Incoming, req: &Request, slot: Int) {
+        if self.socks[slot].phase != Phase.Listening {
+            self.refuse(&var port, inc.ob, NsErr.EINVAL)
+            return
+        }
+        var step = Step.Blocked
+        if self.held.first_on(HeldKind.Accept, slot) < 0 {
+            step = self.accept_step(&var port, &var stack, &var sink, now, &inc, slot)
+        }
+        match step {
+            case Done -> {},
+            case Blocked -> {
+                if self.socks[slot].nonblock || req.is_nowait() {
+                    self.refuse(&var port, inc.ob, NsErr.EAGAIN)
+                } else {
+                    self.hold(&var port, &inc, &req, slot, HeldKind.Accept)
+                }
+            },
+        }
+    }
+
+    /// Hands out the connection of listener `slot` that has waited longest,
+    /// with the socket set aside for it, if there is one of each. The stack
+    /// gives the connection up as the answer is made, and has it back when the
+    /// answer does not land.
+    func accept_step<P: Port, S: Sink>(&var self, port: &var P, stack: &var Stack, sink: &var S,
+                                       now: UInt64, inc: &Incoming, slot: Int) -> Step {
+        if not self.set_aside(&var port, &stack, slot) { return Step.Blocked }
+        let sk = self.socks[slot]
+        guard let listener = sk.id else { return Step.Blocked }
+        while {
+            let child = match stack.tcp_accept(listener) {
+                case Ok(child) -> child,
+                case Err(why) -> {
+                    match classify(why) {
+                        case Wait -> { return Step.Blocked },
+                        case Over -> self.refuse(&var port, inc.ob, NsErr.ECONNABORTED),
+                        case Fail(e) -> self.refuse(&var port, inc.ob, e),
+                        case Bad -> self.refuse(&var port, inc.ob, NsErr.EINVAL),
+                    }
+                    return Step.Done
+                },
+            }
+            // A connection that ended as it was handed out has no peer to name.
+            guard let st = try? stack.tcp_status(child) else {
+                let _ = stack.tcp_abort(child, now, &var sink)
+                continue
+            }
+            let peer = SockAddr.inet(octets_of(st.remote.addr), st.remote.port)
+            let spare = sk.spare
+            if port.reply_with_landed(inc.ob, &Reply.address(&peer), Conn(id: spare)) {
+                var s = Sock.free()
+                s.phase = Phase.Connected
+                s.client = inc.pid
+                s.id = child
+                s.up = true
+                s.bound = true
+                s.local = sk.local
+                s.own = st.local
+                s.remote = st.remote
+                s.reuse = sk.reuse
+                s.nodelay = sk.nodelay
+                s.keepalive = sk.keepalive
+                s.idle = sk.idle
+                s.interval = sk.interval
+                s.probes = sk.probes
+                self.socks[spare] = s
+                self.socks[slot].spare = -1
+                self.tune(&var stack, &var sink, now, spare)
+            } else {
+                self.dropped = self.dropped + 1
+                if not taken_back(stack.tcp_unaccept(listener, child)) {
+                    let _ = stack.tcp_abort(child, now, &var sink)
+                }
+                port.close_conn(Conn(id: spare))
+                self.socks[spare] = Sock.free()
+                self.socks[slot].spare = -1
+            }
+            let _ = self.set_aside(&var port, &stack, slot)
+            return Step.Done
+        }
+    }
+
+    // Connect.
+
+    func connect_op<P: Port, S: Sink>(&var self, port: &var P, stack: &var Stack, sink: &var S,
+                                      now: UInt64, inc: &Incoming, req: &Request, slot: Int) {
+        let to = try req.address() catch {
+            self.refuse(&var port, inc.ob, error.status())
+            return
+        }
+        let sk = self.socks[slot]
+        let nowait = sk.nonblock || req.is_nowait()
+        match sk.phase {
+            case Free -> { self.refuse(&var port, inc.ob, NsErr.EBADF) },
+            case Reserved -> { self.refuse(&var port, inc.ob, NsErr.EBADF) },
+            case Listening -> { self.refuse(&var port, inc.ob, NsErr.EISCONN) },
+            case Connected -> { self.refuse(&var port, inc.ob, NsErr.EISCONN) },
+            case Connecting -> {
+                // A second connect is the same one, waited for.
+                match self.connect_state(&var port, &var stack, &var sink, now, &inc, slot) {
+                    case Done -> {},
+                    case Blocked -> {
+                        if nowait {
+                            self.refuse(&var port, inc.ob, NsErr.EALREADY)
+                        } else {
+                            self.hold(&var port, &inc, &req, slot, HeldKind.Connect)
+                        }
+                    },
+                }
+            },
+            case Fresh -> {
+                if sk.bound && sk.local.addr.is_loopback() {
+                    // There is no loopback: the stack sends from its own
+                    // address.
+                    self.refuse(&var port, inc.ob, NsErr.EADDRNOTAVAIL)
+                    return
+                }
+                if not self.may_take(&stack, sk.client, 1, self.promised(sk.client)) {
+                    self.refuse(&var port, inc.ob, NsErr.ENOBUFS)
+                    return
+                }
+                let peer = SocketAddr(addr: Ipv4Addr(a: to.ip[0], b: to.ip[1], c: to.ip[2],
+                                                     d: to.ip[3]), port: to.port)
+                // From the port a bind named, or one the stack chooses.
+                let from = if sk.bound { sk.local.port } else { 0 }
+                let made = if from == 0 {
+                    stack.tcp_connect(peer, now, &var sink)
+                } else {
+                    stack.tcp_connect_from(from, peer, now, &var sink)
+                }
+                let id = try made catch {
+                    self.refuse(&var port, inc.ob, open_error(error))
+                    return
+                }
+                self.socks[slot].id = id
+                self.socks[slot].phase = Phase.Connecting
+                self.socks[slot].remote = peer
+                if let st = try? stack.tcp_status(id) { self.socks[slot].own = st.local }
+                self.tune(&var stack, &var sink, now, slot)
+                match self.connect_state(&var port, &var stack, &var sink, now, &inc, slot) {
+                    case Done -> {},
+                    case Blocked -> {
+                        if nowait {
+                            self.refuse(&var port, inc.ob, NsErr.EINPROGRESS)
+                        } else {
+                            self.hold(&var port, &inc, &req, slot, HeldKind.Connect)
+                        }
+                    },
+                }
+            },
+        }
+    }
+
+    /// Answers a connect of `slot` if its handshake has ended: made, or failed
+    /// with an error that is told to this call. One that did not land tells
+    /// nothing, and the next call that can will.
+    func connect_state<P: Port, S: Sink>(&var self, port: &var P, stack: &var Stack, sink: &var S,
+                                         now: UInt64, inc: &Incoming, slot: Int) -> Step {
+        match self.look(&stack, slot) {
+            case Pending -> return Step.Blocked,
+            case Up -> {
+                if port.reply_landed(inc.ob, &Reply.status(NsErr.Ok)) {
+                    self.socks[slot].phase = Phase.Connected
+                } else {
+                    self.dropped = self.dropped + 1
+                }
+            },
+            case Over(why) -> {
+                var e = NsErr.ECONNABORTED
+                match classify(why) {
+                    case Wait -> {},
+                    case Over -> {},
+                    case Fail(f) -> { e = self.told_as(slot, f) },
+                    case Bad -> {},
+                }
+                if port.reply_landed(inc.ob, &Reply.status(e)) {
+                    self.spend(&var stack, &var sink, now, slot)
+                } else {
+                    self.dropped = self.dropped + 1
+                }
+            },
+        }
+        Step.Done
+    }
+
+    /// Gives a connection what the socket's options say.
+    func tune<S: Sink>(&var self, stack: &var Stack, sink: &var S, now: UInt64, slot: Int) {
+        let sk = self.socks[slot]
+        guard let id = sk.id else { return }
+        // An option on a connection that has ended is of no use to anyone: the
+        // stack refuses it, and the socket keeps the value to tell.
+        if sk.nodelay { let _ = stack.tcp_nodelay(id, true, now, &var sink) }
+        if sk.keepalive {
+            let _ = stack.tcp_keepalive_times(id, effective(sk.idle, KEEPALIVE_IDLE_MS) * 1000,
+                                              effective(sk.interval, KEEPALIVE_INTERVAL_MS) * 1000,
+                                              probes_of(sk.probes))
+            let _ = stack.tcp_keepalive(id, true, now)
+        }
+    }
+
+    // Shutdown, names and options.
+
+    func shutdown_op<P: Port, S: Sink>(&var self, port: &var P, stack: &var Stack, sink: &var S,
+                                       now: UInt64, inc: &Incoming, req: &Request, slot: Int) {
+        if req.a != SHUT_RD && req.a != SHUT_WR && req.a != SHUT_RDWR {
+            self.refuse(&var port, inc.ob, NsErr.EINVAL)
+            return
+        }
+        match self.socks[slot].phase {
+            case Free -> {
+                self.refuse(&var port, inc.ob, NsErr.EBADF)
+                return
+            },
+            case Reserved -> {
+                self.refuse(&var port, inc.ob, NsErr.EBADF)
+                return
+            },
+            case Fresh -> {
+                self.refuse(&var port, inc.ob, NsErr.ENOTCONN)
+                return
+            },
+            case Listening -> {
+                self.refuse(&var port, inc.ob, NsErr.ENOTCONN)
+                return
+            },
+            case Connecting -> {
+                match self.look(&stack, slot) {
+                    case Up -> {},
+                    case Pending -> {
+                        self.refuse(&var port, inc.ob, NsErr.ENOTCONN)
+                        return
+                    },
+                    case Over(_) -> {},
+                }
+            },
+            case Connected -> {},
+        }
+        if self.socks[slot].over {
+            self.refuse(&var port, inc.ob, NsErr.ENOTCONN)
+            return
+        }
+        if let id = self.socks[slot].id {
+            // A connection that has ended has nothing to shut.
+            if not stack.tcp_status(id).is_ok() {
+                self.refuse(&var port, inc.ob, NsErr.ENOTCONN)
+                return
+            }
+        }
+        if req.a == SHUT_RD || req.a == SHUT_RDWR { self.socks[slot].read_shut = true }
+        if (req.a == SHUT_WR || req.a == SHUT_RDWR) && not self.socks[slot].write_shut {
+            self.socks[slot].write_shut = true
+            if let id = self.socks[slot].id {
+                // A connection whose FIN is out already is shut.
+                let _ = stack.tcp_shutdown(id, now, &var sink)
+            }
+        }
+        port.reply(inc.ob, &Reply.status(NsErr.Ok))
+    }
+
+    func name_op<P: Port>(&var self, port: &var P, inc: &Incoming, req: &Request, slot: Int) {
+        let sk = self.socks[slot]
+        if req.a == SOCK_LOCAL {
+            var at = sk.local
+            if sk.phase == Phase.Connecting || sk.phase == Phase.Connected { at = sk.own }
+            let rec = SockAddr.inet(octets_of(at.addr), at.port)
+            port.reply(inc.ob, &Reply.address(&rec))
+        } else if req.a == SOCK_PEER {
+            if sk.phase != Phase.Connecting && sk.phase != Phase.Connected {
+                self.refuse(&var port, inc.ob, NsErr.ENOTCONN)
+                return
+            }
+            let rec = SockAddr.inet(octets_of(sk.remote.addr), sk.remote.port)
+            port.reply(inc.ob, &Reply.address(&rec))
+        } else {
+            self.refuse(&var port, inc.ob, NsErr.EINVAL)
+        }
+    }
+
+    /// The option the level and the name of a `SockOpt` say.
+    func opt_of(&self, level: UInt64, name: UInt64) -> Opt {
+        if level == SOL_SOCKET {
+            if name == SO_ERROR { return Opt.Error }
+            if name == SO_TYPE { return Opt.Type }
+            if name == SO_ACCEPTCONN { return Opt.AcceptConn }
+            if name == SO_REUSEADDR { return Opt.Reuse }
+            if name == SO_SNDBUF { return Opt.SendBuf }
+            if name == SO_RCVBUF { return Opt.RecvBuf }
+            if name == SO_KEEPALIVE { return Opt.KeepAlive }
+            // The two timeouts are named by the protocol and not acted on.
+            if name == SO_RCVTIMEO || name == SO_SNDTIMEO { return Opt.Unknown }
+        } else if level == IPPROTO_TCP {
+            if name == TCP_NODELAY { return Opt.NoDelay }
+            if name == TCP_KEEPIDLE { return Opt.KeepIdle }
+            if name == TCP_KEEPINTVL { return Opt.KeepInterval }
+            if name == TCP_KEEPCNT { return Opt.KeepCount }
+        }
+        Opt.Unknown
+    }
+
+    func opt_op<P: Port, S: Sink>(&var self, port: &var P, stack: &var Stack, sink: &var S,
+                                  now: UInt64, inc: &Incoming, req: &Request, slot: Int) {
+        if req.d > 1 || (req.d == 1 && req.c > WORD32) {
+            self.refuse(&var port, inc.ob, NsErr.EINVAL)
+            return
+        }
+        let setting = req.d == 1
+        let opt = self.opt_of(req.a, req.b)
+        let sk = self.socks[slot]
+        var value: UInt64 = 0
+        match opt {
+            case Unknown -> {
+                self.refuse(&var port, inc.ob, NsErr.ENOPROTOOPT)
+                return
+            },
+            case Error -> {
+                if setting {
+                    self.refuse(&var port, inc.ob, NsErr.ENOPROTOOPT)
+                    return
+                }
+                let e = self.pending_error(&stack, slot)
+                // The error is spent only by an answer that landed.
+                if port.reply_landed(inc.ob, &Reply.count(e as UInt64)) {
+                    if e != NsErr.Ok { self.spend(&var stack, &var sink, now, slot) }
+                } else {
+                    self.dropped = self.dropped + 1
+                }
+                return
+            },
+            case Type -> {
+                if setting {
+                    self.refuse(&var port, inc.ob, NsErr.ENOPROTOOPT)
+                    return
+                }
+                value = SOCK_STREAM
+            },
+            case AcceptConn -> {
+                if setting {
+                    self.refuse(&var port, inc.ob, NsErr.ENOPROTOOPT)
+                    return
+                }
+                value = if sk.phase == Phase.Listening { 1 } else { 0 }
+            },
+            case SendBuf -> {
+                if setting {
+                    self.refuse(&var port, inc.ob, NsErr.ENOPROTOOPT)
+                    return
+                }
+                value = send_capacity() as UInt64
+            },
+            case RecvBuf -> {
+                if setting {
+                    self.refuse(&var port, inc.ob, NsErr.ENOPROTOOPT)
+                    return
+                }
+                value = receive_capacity() as UInt64
+            },
+            case Reuse -> {
+                if setting { self.socks[slot].reuse = req.c != 0 }
+                value = if self.socks[slot].reuse { 1 } else { 0 }
+            },
+            case KeepAlive -> {
+                if setting {
+                    self.socks[slot].keepalive = req.c != 0
+                    self.apply_keepalive(&var stack, now, slot)
+                }
+                value = if self.socks[slot].keepalive { 1 } else { 0 }
+            },
+            case NoDelay -> {
+                if setting {
+                    self.socks[slot].nodelay = req.c != 0
+                    if let id = self.socks[slot].id {
+                        // As in `tune`: a connection that has ended keeps the
+                        // value and nothing more.
+                        let _ = stack.tcp_nodelay(id, req.c != 0, now, &var sink)
+                    }
+                }
+                value = if self.socks[slot].nodelay { 1 } else { 0 }
+            },
+            case KeepIdle -> {
+                if setting {
+                    if not in_range(req.c * 1000, KEEPALIVE_MIN_MS, KEEPALIVE_MAX_MS) {
+                        self.refuse(&var port, inc.ob, NsErr.EINVAL)
+                        return
+                    }
+                    self.socks[slot].idle = req.c as UInt32
+                    self.apply_keepalive(&var stack, now, slot)
+                }
+                value = effective(self.socks[slot].idle, KEEPALIVE_IDLE_MS) as UInt64
+            },
+            case KeepInterval -> {
+                if setting {
+                    if not in_range(req.c * 1000, KEEPALIVE_MIN_MS, KEEPALIVE_MAX_MS) {
+                        self.refuse(&var port, inc.ob, NsErr.EINVAL)
+                        return
+                    }
+                    self.socks[slot].interval = req.c as UInt32
+                    self.apply_keepalive(&var stack, now, slot)
+                }
+                value = effective(self.socks[slot].interval, KEEPALIVE_INTERVAL_MS) as UInt64
+            },
+            case KeepCount -> {
+                if setting {
+                    if req.c < 1 || req.c > (KEEPALIVE_MAX_PROBES as UInt64) {
+                        self.refuse(&var port, inc.ob, NsErr.EINVAL)
+                        return
+                    }
+                    self.socks[slot].probes = req.c as UInt32
+                    self.apply_keepalive(&var stack, now, slot)
+                }
+                value = probes_of(self.socks[slot].probes) as UInt64
+            },
+        }
+        port.reply(inc.ob, &Reply.count(value))
+    }
+
+    /// Gives a connection the keep-alive times its socket holds.
+    func apply_keepalive(&var self, stack: &var Stack, now: UInt64, slot: Int) {
+        let sk = self.socks[slot]
+        guard let id = sk.id else { return }
+        if sk.phase == Phase.Listening { return }
+        // The stack refuses a connection that has ended; the socket keeps the
+        // values.
+        let _ = stack.tcp_keepalive_times(id, effective(sk.idle, KEEPALIVE_IDLE_MS) * 1000,
+                                          effective(sk.interval, KEEPALIVE_INTERVAL_MS) * 1000,
+                                          probes_of(sk.probes))
+        let _ = stack.tcp_keepalive(id, sk.keepalive, now)
+    }
+
+    // Poll.
+
+    /// What the socket of `slot` is ready for, of what was asked and the
+    /// events that are always reported.
+    func revents(&var self, stack: &Stack, slot: Int, asked: UInt64) -> UInt64 {
+        let sk = self.socks[slot]
+        var ev: UInt64 = 0
+        match sk.phase {
+            case Free -> {},
+            case Reserved -> {},
+            case Fresh -> { ev = POLLOUT | POLLHUP },
+            case Listening -> {
+                if sk.spare >= 0 {
+                    if let id = sk.id {
+                        if let q = try? stack.tcp_queued(id) {
+                            if q.ready > 0 { ev = POLLIN }
+                        }
+                    }
+                }
+            },
+            case Connecting -> {
+                match self.look(&stack, slot) {
+                    case Pending -> {},
+                    case Up -> { ev = self.stream_events(&stack, slot) },
+                    case Over(_) -> { ev = POLLOUT | POLLERR | POLLHUP },
+                }
+            },
+            case Connected -> { ev = self.stream_events(&stack, slot) },
+        }
+        ev & (asked | POLLERR | POLLHUP)
+    }
+
+    /// What a made connection is ready for.
+    func stream_events(&self, stack: &Stack, slot: Int) -> UInt64 {
+        let sk = self.socks[slot]
+        var ev: UInt64 = 0
+        if sk.over {
+            // What ended is read to its end and written to at once, with an
+            // error or `EPIPE`.
+            ev = POLLIN | POLLOUT | POLLHUP
+            match classify(sk.why) {
+                case Wait -> {},
+                case Over -> {},
+                case Fail(_) -> { if not sk.told { ev = ev | POLLERR } },
+                case Bad -> { ev = ev | POLLERR },
+            }
+            return ev
+        }
+        guard let id = sk.id else { return POLLERR }
+        var probe: [UInt8; 1] = [0]
+        if sk.read_shut {
+            ev = ev | POLLIN
+        } else {
+            match stack.tcp_peek(id, &var probe) {
+                case Ok(_) -> { ev = ev | POLLIN },
+                case Err(why) -> {
+                    match classify(why) {
+                        case Wait -> {},
+                        case Over -> { ev = ev | POLLIN },
+                        case Fail(_) -> {
+                            ev = ev | POLLIN
+                            if not sk.told { ev = ev | POLLERR }
+                        },
+                        case Bad -> { ev = ev | POLLERR },
+                    }
+                },
+            }
+        }
+        match stack.tcp_status(id) {
+            case Ok(st) -> {
+                if sk.write_shut {
+                    ev = ev | POLLOUT
+                } else if self.sends(st.state) && send_capacity() - st.queued > 0 {
+                    ev = ev | POLLOUT
+                }
+                if sk.write_shut && (sk.read_shut || not self.peer_open(st.state)) {
+                    ev = ev | POLLHUP
+                }
+            },
+            case Err(why) -> {
+                // What ended is written to at once, with an error or `EPIPE`.
+                ev = ev | POLLOUT | POLLHUP
+                match classify(why) {
+                    case Wait -> {},
+                    case Over -> {},
+                    case Fail(_) -> { if not sk.told { ev = ev | POLLERR } },
+                    case Bad -> { ev = ev | POLLERR },
+                }
+            },
+        }
+        ev
+    }
+
+    func poll_op<P: Port>(&var self, port: &var P, stack: &Stack, inc: &Incoming, req: &Request,
+                          slot: Int) {
+        let ev = self.revents(&stack, slot, req.a)
+        // A wait of 0 is answered with what holds now, none included.
+        if ev != 0 || req.b == 0 {
+            port.reply(inc.ob, &Reply.count(ev))
+            return
+        }
+        self.hold(&var port, &inc, &req, slot, HeldKind.Poll)
+    }
+
+    // Held requests.
+
+    /// Takes over the ending of every connection the stack has finished with
+    /// and holds no bytes of that the socket has not read: the socket records
+    /// how it ended and whether the handshake was made, and lets its id go, so
+    /// that the place counts as free. The stack gives a CLOSED place to the
+    /// next connection first of all, and an id of an older generation says only
+    /// that there is no connection: the record is what keeps a reset from
+    /// reading as the end of a stream. One with bytes left keeps its id until
+    /// they are read.
+    ///
+    /// This rests on the driver calling `settle` after every single frame,
+    /// timer or change of the interface's address, before the next one reaches
+    /// the stack: one call of the stack ends connections and a later one makes
+    /// connections, and only a call that ends one and takes its place within
+    /// itself would lose an ending. The stack has none: a segment is for one
+    /// connection or spawns one in a place it finds, `connect` is a request
+    /// (which absorbs first), and the timers and the loss of an address only
+    /// end connections.
+    func absorb(&var self, stack: &Stack) {
+        var i = 0
+        while i < self.socks.len() {
+            let sk = self.socks[i]
+            let ours = sk.phase == Phase.Connecting || sk.phase == Phase.Connected
+            if ours && not sk.over {
+                if let id = sk.id {
+                    match stack.tcp_state(id) {
+                        case Closed -> self.record_end(&stack, i, id),
+                        case SynSent -> {},
+                        case SynReceived -> {},
+                        case Listen -> {},
+                        case Established -> { self.socks[i].up = true },
+                        case FinWait1 -> { self.socks[i].up = true },
+                        case FinWait2 -> { self.socks[i].up = true },
+                        case Closing -> { self.socks[i].up = true },
+                        case TimeWait -> { self.socks[i].up = true },
+                        case CloseWait -> { self.socks[i].up = true },
+                        case LastAck -> { self.socks[i].up = true },
+                    }
+                }
+            }
+            i = i + 1
+        }
+    }
+
+    /// Records the ending of socket `slot`, whose connection `id` is CLOSED,
+    /// and lets the id go unless bytes are left to read.
+    func record_end(&var self, stack: &Stack, slot: Int, id: ConnId) {
+        let why = match stack.tcp_status(id) {
+            case Ok(_) -> return,
+            case Err(e) -> e,
+        }
+        var probe: [UInt8; 1] = [0]
+        let unread = match stack.tcp_peek(id, &var probe) {
+            case Ok(n) -> n > 0,
+            case Err(_) -> false,
+        }
+        if unread { return }
+        self.socks[slot].over = true
+        self.socks[slot].why = why
+        self.socks[slot].id = None
+    }
+
+    /// Sets aside the next socket of each listener that has none.
+    func set_asides<P: Port>(&var self, port: &var P, stack: &Stack) {
+        var s = 0
+        while s < self.socks.len() {
+            if self.socks[s].phase == Phase.Listening {
+                let _ = self.set_aside(&var port, &stack, s)
+            }
+            s = s + 1
+        }
+    }
+
+    /// Answers every held request that can be, in the order the calls of each
+    /// socket came, until nothing changes, and sets aside the next socket of
+    /// each listener that has none: the driver calls it after every frame,
+    /// timer or change of the address (`absorb`), whether or not anything is
+    /// held, since any of them can have made a call ready or given a place
+    /// back.
+    public func settle<P: Port, S: Sink>(&var self, port: &var P, stack: &var Stack, sink: &var S,
+                                         now: UInt64) {
+        var progress = true
+        while progress {
+            progress = false
+            self.absorb(&stack)
+            self.set_asides(&var port, &stack)
+            self.note_firsts()
+            var i = 0
+            while i < self.held.end {
+                if self.held.has(Ob(id: i)) {
+                    if self.try_held(&var port, &var stack, &var sink, now, i) { progress = true }
+                }
+                i = i + 1
+            }
+        }
+    }
+
+    /// Finds, in one walk of the held table, the oldest read, write and accept
+    /// of each socket: the one of its kind that is answered first.
+    func note_firsts(&var self) {
+        var j = 0
+        while j < self.firsts.len() {
+            self.firsts[j] = -1
+            j = j + 1
+        }
+        var i = 0
+        while i < self.held.end {
+            let (used, kind, slot, seq) = borrow let h = self.held.items[i] {
+                (h.used, h.kind, h.desc, h.seq)
+            }
+            var at = -1
+            if used {
+                match kind {
+                    case Read -> { at = 3 * slot },
+                    case Write -> { at = 3 * slot + 1 },
+                    case Accept -> { at = 3 * slot + 2 },
+                    case Poll -> {},
+                    case Connect -> {},
+                    case Lookup -> {},
+                    case Flock -> {},
+                    case Covers -> {},
+                    case Single -> {},
+                    case Begin -> {},
+                    case Piece -> {},
+                }
+            }
+            if at >= 0 {
+                let first = self.firsts[at]
+                if first < 0 || seq < self.held.items[first].seq { self.firsts[at] = i }
+            }
+            i = i + 1
+        }
+    }
+
+    /// Answers held request `i` if it can be, and says whether it was.
+    func try_held<P: Port, S: Sink>(&var self, port: &var P, stack: &var Stack, sink: &var S,
+                                    now: UInt64, i: Int) -> Bool {
+        let (kind, slot) = borrow let h = self.held.items[i] { (h.kind, h.desc) }
+        // Only the oldest of a socket's reads, writes or accepts is tried.
+        match kind {
+            case Read -> { if self.firsts[3 * slot] != i { return false } },
+            case Write -> { if self.firsts[3 * slot + 1] != i { return false } },
+            case Accept -> { if self.firsts[3 * slot + 2] != i { return false } },
+            case Poll -> {},
+            case Connect -> {},
+            case Lookup -> {},
+            case Flock -> {},
+            case Covers -> {},
+            case Single -> {},
+            case Begin -> {},
+            case Piece -> {},
+        }
+        let inc = self.held.items[i].inc
+        let req = try! Request.decode(&inc.frame)
+        match kind {
+            case Read -> {
+                if self.read_step(&var port, &var stack, &var sink, now, &inc, &req, slot) == Step.Done {
+                    self.held.free(i)
+                    return true
+                }
+            },
+            case Write -> {
+                if self.write_step(&var port, &var stack, &var sink, now, &inc, &req, slot) == Step.Done {
+                    self.held.free(i)
+                    return true
+                }
+            },
+            case Accept -> {
+                if self.accept_step(&var port, &var stack, &var sink, now, &inc, slot) == Step.Done {
+                    self.held.free(i)
+                    return true
+                }
+            },
+            case Connect -> {
+                if self.connect_state(&var port, &var stack, &var sink, now, &inc, slot) == Step.Done {
+                    self.held.free(i)
+                    return true
+                }
+            },
+            case Poll -> {
+                let ev = self.revents(&stack, slot, self.held.items[i].amount)
+                if ev != 0 {
+                    self.held.free(i)
+                    port.reply(inc.ob, &Reply.count(ev))
+                    return true
+                }
+            },
+            case Lookup -> panic("a socket server holds only the calls of a socket"),
+            case Flock -> panic("a socket server holds only the calls of a socket"),
+            case Covers -> panic("a socket server holds only the calls of a socket"),
+            case Single -> panic("a socket server holds only the calls of a socket"),
+            case Begin -> panic("a socket server holds only the calls of a socket"),
+            case Piece -> panic("a socket server holds only the calls of a socket"),
+        }
+        false
+    }
+
+    // Events the driver reports.
+
+    /// The driver could not watch held request `ob` for its claim's drop: the
+    /// hold is dropped and the request answered `ENOMEM`. A connect it was
+    /// holding goes on all the same.
+    public func unwatched<P: Port, S: Sink>(&var self, port: &var P, stack: &var Stack,
+                                            sink: &var S, now: UInt64, ob: Ob) {
+        if not self.held.has(ob) { return }
+        self.held.free(ob.id)
+        self.refuse(&var port, ob, NsErr.ENOMEM)
+        self.settle(&var port, &var stack, &var sink, now)
+    }
+
+    /// The claim of request `ob` was dropped: a held request is forgotten, and
+    /// what was held behind it is answered if it can be. The stack is as it
+    /// was: a held `Accept` took nothing, and a held `Connect` goes on.
+    public func abandoned<P: Port, S: Sink>(&var self, port: &var P, stack: &var Stack,
+                                            sink: &var S, now: UInt64, ob: Ob) {
+        if not self.held.has(ob) { return }
+        self.held.free(ob.id)
+        self.settle(&var port, &var stack, &var sink, now)
+    }
+
+    /// The last inlet of socket `slot` is gone, however its client ended: its
+    /// held requests are answered to nobody, its listener or connection is
+    /// closed in the stack, which keeps the place only while it has bytes to
+    /// send, and its connection and the one it had set aside are given back.
+    public func closed<P: Port, S: Sink>(&var self, port: &var P, stack: &var Stack, sink: &var S,
+                                         now: UInt64, slot: Int) {
+        if not self.live(slot) { return }
+        var i = 0
+        while i < self.held.end {
+            if self.held.of_desc(i, slot) {
+                self.held.free(i)
+                self.drop(&var port, Ob(id: i))
+            }
+            i = i + 1
+        }
+        let sk = self.socks[slot]
+        if let id = sk.id {
+            // An id the stack no longer knows has nothing to give back.
+            let _ = stack.tcp_close(id, now, &var sink)
+        }
+        if sk.spare >= 0 {
+            port.close_conn(Conn(id: sk.spare))
+            self.socks[sk.spare] = Sock.free()
+        }
+        self.socks[slot] = Sock.free()
+        port.close_conn(Conn(id: slot))
+        self.settle(&var port, &var stack, &var sink, now)
+    }
+}
+
+/// The bytes a connection's send buffer holds, and its receive buffer: the
+/// stack's own, which is all the server assumes of either.
+func send_capacity() -> Int { SEND_BUFFER }
+
+func receive_capacity() -> Int { RECEIVE_BUFFER }
+
+/// The octets of an address, in the order it is written.
+func octets_of(a: Ipv4Addr) -> [UInt8; 4] {
+    [(a.value >> 24) as UInt8, ((a.value >> 16) & 0xFF) as UInt8,
+     ((a.value >> 8) & 0xFF) as UInt8, (a.value & 0xFF) as UInt8]
+}
+
+/// Whether the stack handed a connection back.
+func taken_back(r: Result<Void, CallError>) -> Bool {
+    match r {
+        case Ok(_) -> true,
+        case Err(_) -> false,
+    }
+}
+
+/// A keep-alive time in seconds, or the stack's own when none was set, in
+/// milliseconds' thousandth: seconds.
+func effective(set: UInt32, default_ms: UInt64) -> UInt64 {
+    if set == 0 { default_ms / 1000 } else { set as UInt64 }
+}
+
+/// A keep-alive count, or the stack's own when none was set.
+func probes_of(set: UInt32) -> UInt32 {
+    if set == 0 { KEEPALIVE_PROBES } else { set }
+}
+
+/// Whether `v` is at least `low` and at most `high`.
+func in_range(v: UInt64, low: UInt64, high: UInt64) -> Bool {
+    v >= low && v <= high
+}

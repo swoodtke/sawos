@@ -1,0 +1,284 @@
+// Every way a connection's id is forgotten gives its place back: the last
+// description closed (with bytes unread, after a reset that kept bytes, with
+// held calls), an accept whose answer did not land, a claim dropped, a client
+// that was killed, a listener closed with connections not yet accepted and a
+// held accept, an address lost, a connect that failed, a listen that could not
+// be made. Each ends with every place of the stack free, no socket and no held
+// call left, and every connection the port made given back.
+
+import nscore.fake.{Lent}
+import nscore.port.{Ob}
+import netstack.{ConnId, SocketAddr}
+import nsproto.{NsErr, Request}
+import sockserve.harness.{World, addr, check, ip_a}
+import sockserve.{Phase}
+
+static PEER: UInt16 = 7000
+
+func main() {
+    close_with_unread()
+    close_after_reset_kept()
+    close_with_held_calls()
+    client_killed()
+    listener_closed_with_queue()
+    listener_closed_with_held_accept()
+    address_lost()
+    child_ended_before_accept()
+    connect_refused_told()
+    connect_refused_unspent_then_closed()
+    listen_refused()
+    bound_only_and_fresh()
+    closed_twice()
+}
+
+/// Closes every socket of the world, as the driver does for a client that was
+/// killed: each description's last inlet is gone.
+func close_all(w: &var World) {
+    var i = 0
+    while i < 64 {
+        if w.core.phase_of(i) != Phase.Free && w.core.phase_of(i) != Phase.Reserved {
+            w.close(i)
+        }
+        i = i + 1
+    }
+}
+
+/// A connection closed with bytes it did not read: reset, and its place free.
+func close_with_unread() {
+    var w = World.up(8)
+    let p = w.pair(1, PEER)
+    w.peer_send(p.peer, 100, 0)
+    w.close(p.sock)
+    check(w.core.sockets_open() == 0, "the socket is gone")
+    let _ = w.b.tcp_close(p.peer, w.now, &var w.pb)
+    w.pump()
+    w.ends_empty()
+}
+
+/// A reset that kept bytes the server did not read: the place is held for
+/// them, and the close lets it go.
+func close_after_reset_kept() {
+    var w = World.up(8)
+    let p = w.pair(1, PEER)
+    w.peer_send(p.peer, 100, 0)
+    let _ = w.b.tcp_abort(p.peer, w.now, &var w.pb)
+    w.pump()
+    check(w.a.tcp_kept() == 1, "the stack keeps the place for the bytes")
+    w.close(p.sock)
+    check(w.a.tcp_kept() == 0, "and the close lets it go")
+    w.ends_empty()
+}
+
+/// A socket closed with a read, a write, a poll and an accept held on it.
+func close_with_held_calls() {
+    var w = World.up(8)
+    let p = w.pair(1, PEER)
+    let filled = w.fill(p.sock, 1)
+    check(filled > 0, "the send buffer is full")
+    let wr = w.write_call(p.sock, 1, 10, 0)
+    let rd = w.read_call(p.sock, 2, 10)
+    let pl = w.poll_call(p.sock, 3, 8, 1)
+    let _ = w.serve()
+    check(w.core.held_count() == 3, "three calls are held")
+    w.close(p.sock)
+    check(w.core.held_count() == 0, "a closed socket holds no call")
+    check(w.net.answered(wr) && w.net.answered(rd) && w.net.answered(pl), "each was answered, to nobody")
+    w.net.release(wr)
+    w.net.release(rd)
+    w.net.release(pl)
+    let _ = w.b.tcp_abort(p.peer, w.now, &var w.pb)
+    w.pump()
+    w.ends_empty()
+}
+
+/// A client that is killed: all its sockets are closed at once, whatever they
+/// are doing.
+func client_killed() {
+    var w = World.up(8)
+    let p = w.pair(1, PEER)
+    let l = w.listener(1, 80, 4)
+    let c = try! w.b.tcp_connect(SocketAddr(addr: ip_a(), port: 80), w.now, &var w.pb)
+    w.pump()
+    let acc = w.call(l, &Request.accept(), 1, Lent.absent(), Lent.absent())
+    let rd = w.read_call(p.sock, 1, 10)
+    let _ = w.serve()
+    w.net.release(acc)
+    w.net.release(rd)
+    w.peer_send(p.peer, 10, 0)
+    close_all(&var w)
+    check(w.core.sockets_open() == 0 && w.core.held_count() == 0, "nothing is left of the client")
+    let _ = w.b.tcp_close(c, w.now, &var w.pb)
+    let _ = w.b.tcp_close(p.peer, w.now, &var w.pb)
+    w.pump()
+    w.ends_empty()
+}
+
+/// A listener closed with connections made and not accepted.
+func listener_closed_with_queue() {
+    var w = World.up(8)
+    let l = w.listener(1, 80, 4)
+    var from = Vector<ConnId>()
+    var k = 0
+    while k < 3 {
+        try! from.push(try! w.b.tcp_connect(SocketAddr(addr: ip_a(), port: 80), w.now, &var w.pb))
+        w.pump()
+        k = k + 1
+    }
+    let a = w.ask(l, &Request.accept(), 1)
+    check(w.says(a, NsErr.Ok), "one of them is accepted")
+    let s = w.net.carried(a)
+    w.net.release(a)
+    w.close(l)
+    check(w.core.phase_of(s) == Phase.Connected, "the accepted one lives on")
+    w.close(s)
+    var i = 0
+    while i < from.len() {
+        let _ = w.b.tcp_close(from[i], w.now, &var w.pb)
+        i = i + 1
+    }
+    w.pump()
+    w.ends_empty()
+}
+
+/// A listener closed while an accept is held on it.
+func listener_closed_with_held_accept() {
+    var w = World.up(8)
+    let l = w.listener(1, 80, 4)
+    let acc = w.call(l, &Request.accept(), 1, Lent.absent(), Lent.absent())
+    let _ = w.serve()
+    check(w.core.held_count() == 1, "the accept is held")
+    w.close(l)
+    check(w.core.held_count() == 0, "and let go with the listener")
+    w.net.release(acc)
+    w.ends_empty()
+}
+
+/// The interface loses its address: connections end with `ENETDOWN`, the one
+/// held read is told, listeners stay, and every place comes back once closed.
+func address_lost() {
+    var w = World.up(8)
+    let p = w.pair(1, PEER)
+    let q = w.pair(2, 7001)
+    let l = w.listener(3, 80, 4)
+    w.peer_send(q.peer, 20, 0)
+    let held = w.read_call(p.sock, 1, 10)
+    let _ = w.serve()
+    check(w.core.held_count() == 1, "a read is held")
+    w.a.deconfigure()
+    w.pump()
+    check(w.says(held, NsErr.ENETDOWN), "the read is told the network went")
+    w.net.release(held)
+    check(w.core.phase_of(l) == Phase.Listening, "the listener stays")
+    let data = w.read_now(q.sock, 2, 100)
+    check(w.count(data) == 20, "what had arrived is read still")
+    w.net.release(data)
+    let told = w.read_now(q.sock, 2, 100)
+    check(w.says(told, NsErr.ENETDOWN), "and then the error, once")
+    w.net.release(told)
+    close_all(&var w)
+    let _ = w.b.tcp_abort(p.peer, w.now, &var w.pb)
+    let _ = w.b.tcp_abort(q.peer, w.now, &var w.pb)
+    w.pump()
+    w.restore()
+    w.ends_empty()
+}
+
+/// A connection that ended before it was accepted.
+func child_ended_before_accept() {
+    var w = World.up(8)
+    let l = w.listener(1, 80, 4)
+    let c = try! w.b.tcp_connect(SocketAddr(addr: ip_a(), port: 80), w.now, &var w.pb)
+    w.pump()
+    let _ = w.b.tcp_abort(c, w.now, &var w.pb)
+    w.pump()
+    let a = w.call(l, &Request.accept().nowait(), 1, Lent.absent(), Lent.absent())
+    let _ = w.serve()
+    w.pump()
+    w.net.release(a)
+    w.close(l)
+    w.ends_empty()
+}
+
+/// A connect refused and told to the call that waits.
+func connect_refused_told() {
+    var w = World.up(8)
+    let s = w.socket(1)
+    let e = w.ask(s, &Request.connect(&addr(10, 0, 0, 2, 9)), 1)
+    check(w.says(e, NsErr.ECONNREFUSED), "the connect is refused")
+    w.net.release(e)
+    check(w.core.phase_of(s) == Phase.Fresh && w.core.places_of(&w.a, 1) == 0, "the socket is as it was, with no place")
+    let again = w.ask(s, &Request.connect(&addr(10, 0, 0, 2, 9)), 1)
+    check(w.says(again, NsErr.ECONNREFUSED), "and may connect again")
+    w.net.release(again)
+    w.close(s)
+    w.ends_empty()
+}
+
+/// A connect refused with nobody waiting, closed before the error was told.
+func connect_refused_unspent_then_closed() {
+    var w = World.up(8)
+    let s = w.socket(1)
+    let e = w.call(s, &Request.connect(&addr(10, 0, 0, 2, 9)), 1, Lent.absent(), Lent.absent())
+    let _ = w.serve()
+    w.net.drop_claim(e)
+    w.core.abandoned(&var w.net, &var w.a, &var w.pa, w.now, Ob(id: e))
+    w.pump()
+    w.net.release(e)
+    w.close(s)
+    w.ends_empty()
+}
+
+/// Listens that cannot be made: no connection of the port's for the next
+/// client, an address in use.
+func listen_refused() {
+    var w = World.up(8)
+    let _l = w.listener(1, 80, 4)
+    let s = w.socket(2)
+    let b = w.ask(s, &Request.bind(&addr(0, 0, 0, 0, 80)), 2)
+    check(w.says(b, NsErr.EADDRINUSE), "a second bind to the port is refused")
+    w.net.release(b)
+    let t = w.socket(3)
+    w.net.conn_room = 0
+    let e = w.ask(t, &Request.listen(4), 3)
+    check(w.says(e, NsErr.ENFILE), "no connection of the port's for the next client")
+    w.net.release(e)
+    check(w.core.phase_of(t) == Phase.Fresh && w.core.places_of(&w.a, 3) == 0, "the listen changed nothing")
+    w.net.conn_room = -1
+    // A listen the stack refuses once the address is gone.
+    let u = w.socket(4)
+    let named = w.ask(u, &Request.bind(&addr(10, 0, 0, 1, 85)), 4)
+    check(w.says(named, NsErr.Ok), "the interface's address is bound")
+    w.net.release(named)
+    w.a.deconfigure()
+    let lost = w.ask(u, &Request.listen(4), 4)
+    check(w.says(lost, NsErr.ENETUNREACH), "a listen on an address the interface lost is refused")
+    w.net.release(lost)
+    check(w.core.phase_of(u) == Phase.Fresh && w.core.places_of(&w.a, 4) == 0, "and changed nothing")
+    w.restore()
+    close_all(&var w)
+    w.ends_empty()
+}
+
+/// Sockets that never had an id.
+func bound_only_and_fresh() {
+    var w = World.up(8)
+    let s = w.socket(1)
+    let t = w.socket(2)
+    let b = w.ask(t, &Request.bind(&addr(0, 0, 0, 0, 90)), 2)
+    w.net.release(b)
+    w.close(s)
+    w.close(t)
+    w.ends_empty()
+}
+
+/// A socket closed twice, and one that was never open, are nothing.
+func closed_twice() {
+    var w = World.up(8)
+    let p = w.pair(1, PEER)
+    w.close(p.sock)
+    w.close(p.sock)
+    w.close(40)
+    let _ = w.b.tcp_close(p.peer, w.now, &var w.pb)
+    w.pump()
+    w.ends_empty()
+}

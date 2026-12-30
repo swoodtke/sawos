@@ -1,0 +1,314 @@
+// The places of the stack, shared by the rule `nscore` has for every table:
+// four clients that take all they are granted, and then a client that listens,
+// which is promised its listener, the place set aside for its next client and
+// two connections. And a connection that has come and has no socket to be
+// handed out as waits for one, with no error.
+
+import nscore.fake.{Lent}
+import netstack.{ConnId, SocketAddr}
+import netstack.tcpconn.{CONNECTIONS}
+import nsproto.{NsErr, Request}
+import sockserve.harness.{World, addr, any, check, ip_a}
+import sockserve.{Phase}
+
+static PEER: UInt16 = 7000
+
+func main() {
+    greedy_then_listener()
+    no_socket_to_hand_out()
+    listen_without_places()
+    connection_waiting_needs_no_place()
+    lazy_listener()
+    listeners_of_one_client()
+    lazy_listeners_of_two_clients()
+}
+
+/// Client `pid` connects sockets to the peer's listener until the server
+/// refuses it a place: how many it got.
+func take_all(w: &var World, pid: UInt32) -> Int {
+    var got = 0
+    var tries = 0
+    while tries < CONNECTIONS {
+        let s = w.socket(pid)
+        let e = w.ask(s, &Request.connect(&addr(10, 0, 0, 2, PEER)), pid)
+        check(w.net.answered(e), "a connect is answered")
+        if w.net.status(e) == NsErr.ENOBUFS {
+            w.net.release(e)
+            w.close(s)
+            break
+        }
+        check(w.says(e, NsErr.Ok), "a connect is made or has no place")
+        w.net.release(e)
+        got = got + 1
+        tries = tries + 1
+    }
+    got
+}
+
+func greedy_then_listener() {
+    var w = World.up(CONNECTIONS)
+    // The peer listens, and takes every connection it is given.
+    let pl = try! w.b.tcp_listen_on(any(), PEER, CONNECTIONS)
+    let first = take_all(&var w, 11)
+    check(first == 2, "a client alone is granted two places of eight, not {first}")
+    let second = take_all(&var w, 12)
+    let third = take_all(&var w, 13)
+    let fourth = take_all(&var w, 14)
+    check(second == 1 && third == 1 && fourth == 1, "and each of the next its first place")
+    check(w.core.places_of(&w.a, 11) == 2 && w.core.places_of(&w.a, 14) == 1, "which the core counts")
+
+    // The listener of another client is granted its place, the one set aside
+    // and then two connections, though the others hold all they could take.
+    let l = w.socket(1)
+    let b = w.ask(l, &Request.bind(&addr(0, 0, 0, 0, 80)), 1)
+    w.net.release(b)
+    let e = w.ask(l, &Request.listen(4), 1)
+    check(w.says(e, NsErr.Ok), "the listen is granted its two places")
+    w.net.release(e)
+    check(w.core.places_of(&w.a, 1) == 2 && w.core.spare_of(l) >= 0, "the listener holds its own and the one set aside")
+    let c1 = try! w.b.tcp_connect(SocketAddr(addr: ip_a(), port: 80), w.now, &var w.pb)
+    w.pump()
+    let a1 = w.ask(l, &Request.accept(), 1)
+    check(w.says(a1, NsErr.Ok), "the first connection is accepted")
+    let s1 = w.net.carried(a1)
+    w.net.release(a1)
+    check(w.core.spare_of(l) >= 0, "and the next one's place is set aside")
+    let c2 = try! w.b.tcp_connect(SocketAddr(addr: ip_a(), port: 80), w.now, &var w.pb)
+    w.pump()
+    let a2 = w.ask(l, &Request.accept(), 1)
+    check(w.says(a2, NsErr.Ok), "the second connection is accepted")
+    let s2 = w.net.carried(a2)
+    w.net.release(a2)
+    check(w.core.places_of(&w.a, 1) == 3, "the listener and its two connections: the promise is kept")
+    check(w.core.spare_of(l) < 0, "and no place is left for another set aside")
+
+    // The others cannot take what is left, and a third client is refused.
+    let late = w.socket(15)
+    let x = w.ask(late, &Request.connect(&addr(10, 0, 0, 2, PEER)), 15)
+    check(w.says(x, NsErr.ENOBUFS), "no place is left for a client that holds nothing")
+    w.net.release(x)
+    w.close(late)
+
+    let _ = w.b.tcp_close(c1, w.now, &var w.pb)
+    let _ = w.b.tcp_close(c2, w.now, &var w.pb)
+    let _ = w.b.tcp_close(pl, w.now, &var w.pb)
+    w.pump()
+    // Closing any socket gives its place back; the listener's spare comes then.
+    w.close(s1)
+    w.close(s2)
+    w.close(l)
+    check(w.net.violations == 0, "no area op outside what was lent")
+    // Every other socket of the clients goes.
+    var i = 0
+    while i < 64 {
+        if w.core.phase_of(i) != Phase.Free && w.core.phase_of(i) != Phase.Reserved {
+            w.close(i)
+        }
+        i = i + 1
+    }
+    w.ends_empty()
+}
+
+/// A connection is there, and the listener has no socket to hand it out as: an
+/// accept waits for one, and takes the connection when one is made.
+func no_socket_to_hand_out() {
+    var w = World.up(CONNECTIONS)
+    let l = w.listener(1, 80, 4)
+    w.net.conn_room = 0
+    let c1 = try! w.b.tcp_connect(SocketAddr(addr: ip_a(), port: 80), w.now, &var w.pb)
+    w.pump()
+    let c2 = try! w.b.tcp_connect(SocketAddr(addr: ip_a(), port: 80), w.now, &var w.pb)
+    w.pump()
+    let a1 = w.ask(l, &Request.accept(), 1)
+    check(w.says(a1, NsErr.Ok), "the first accept has the socket set aside")
+    let s1 = w.net.carried(a1)
+    w.net.release(a1)
+    check(w.core.spare_of(l) < 0, "and the port had no connection for the next")
+    // A connection is ready and nothing to hand it out as.
+    let hold = w.call(l, &Request.accept(), 1, Lent.absent(), Lent.absent())
+    let _ = w.serve()
+    check(not w.net.answered(hold) && w.core.held_count() == 1, "the accept waits, with no error")
+    let flagged = w.ask(l, &Request.accept().nowait(), 1)
+    check(w.says(flagged, NsErr.EAGAIN), "one that must not wait is told so")
+    w.net.release(flagged)
+    // The port has a connection again: the held accept is answered.
+    w.net.conn_room = -1
+    w.pump()
+    check(w.says(hold, NsErr.Ok) && w.core.held_count() == 0, "and is answered when there is one")
+    let s2 = w.net.carried(hold)
+    w.net.release(hold)
+    w.close(s1)
+    w.close(s2)
+    w.close(l)
+    let _ = w.b.tcp_close(c1, w.now, &var w.pb)
+    let _ = w.b.tcp_close(c2, w.now, &var w.pb)
+    w.pump()
+    w.ends_empty()
+}
+
+/// A listen that cannot have its two places says so, and changes nothing.
+func listen_without_places() {
+    var w = World.up(CONNECTIONS)
+    let pl = try! w.b.tcp_listen_on(any(), PEER, CONNECTIONS)
+    var n = 0
+    while n < 7 {
+        let s = w.socket(20 + (n as UInt32))
+        let e = w.ask(s, &Request.connect(&addr(10, 0, 0, 2, PEER)), 20 + (n as UInt32))
+        check(w.says(e, NsErr.Ok), "a connect")
+        w.net.release(e)
+        n = n + 1
+    }
+    check(w.core.places_of(&w.a, 20) == 1, "one place each")
+    let l = w.socket(1)
+    let made = w.net.conns_made
+    let e = w.ask(l, &Request.listen(4), 1)
+    check(w.says(e, NsErr.ENOBUFS), "a listen that cannot have its two places says so")
+    check(w.net.conns_made == made && w.core.phase_of(l) == Phase.Fresh && w.core.places_of(&w.a, 1) == 0,
+          "and changed nothing")
+    w.net.release(e)
+    let _ = w.b.tcp_close(pl, w.now, &var w.pb)
+    var i = 0
+    while i < 64 {
+        if w.core.phase_of(i) != Phase.Free && w.core.phase_of(i) != Phase.Reserved {
+            w.close(i)
+        }
+        i = i + 1
+    }
+    w.ends_empty()
+}
+
+/// Closes every socket, and the peer's connections are given up.
+func close_all(w: &var World) {
+    var i = 0
+    while i < 64 {
+        if w.core.phase_of(i) != Phase.Free && w.core.phase_of(i) != Phase.Reserved {
+            w.close(i)
+        }
+        i = i + 1
+    }
+}
+
+/// With a second client's connection waiting there is a place for the next
+/// socket of the listener, though the table is full: it is that connection's.
+func connection_waiting_needs_no_place() {
+    var w = World.up(CONNECTIONS)
+    let pl = try! w.b.tcp_listen_on(any(), PEER, CONNECTIONS)
+    var k = 0
+    while k < 5 {
+        let s = w.socket(11 + (k as UInt32))
+        let e = w.ask(s, &Request.connect(&addr(10, 0, 0, 2, PEER)), 11 + (k as UInt32))
+        check(w.says(e, NsErr.Ok), "a connect")
+        w.net.release(e)
+        k = k + 1
+    }
+    let l = w.listener(1, 80, 4)
+    let c1 = try! w.b.tcp_connect(SocketAddr(addr: ip_a(), port: 80), w.now, &var w.pb)
+    w.pump()
+    let c2 = try! w.b.tcp_connect(SocketAddr(addr: ip_a(), port: 80), w.now, &var w.pb)
+    w.pump()
+    let a = w.ask(l, &Request.accept(), 1)
+    check(w.says(a, NsErr.Ok), "the first connection is accepted")
+    let s1 = w.net.carried(a)
+    w.net.release(a)
+    check(w.core.spare_of(l) >= 0, "and the socket for the second is set aside, the table being full")
+    close_all(&var w)
+    let _ = w.b.tcp_abort(c1, w.now, &var w.pb)
+    let _ = w.b.tcp_abort(c2, w.now, &var w.pb)
+    let _ = w.b.tcp_close(pl, w.now, &var w.pb)
+    let _ = s1
+    w.pump()
+    w.ends_empty()
+}
+
+/// A listener asks for a queue of 128 and takes none from it, and strangers
+/// connect to it: it holds what a client alone is granted, and the listener
+/// of another client is accepted from at once, and a client that holds
+/// nothing still connects.
+func lazy_listener() {
+    var w = World.up(CONNECTIONS)
+    let pl = try! w.b.tcp_listen_on(any(), PEER, CONNECTIONS)
+    let lazy = w.listener(1, 80, 128)
+    check(w.core.socks[lazy].backlog == 3, "a queue is at most what a client alone is granted, less its listener")
+    let good = w.listener(2, 81, 4)
+    var strangers = Vector<ConnId>()
+    var k = 0
+    while k < 5 {
+        try! strangers.push(try! w.b.tcp_connect(SocketAddr(addr: ip_a(), port: 80), w.now, &var w.pb))
+        w.pump()
+        k = k + 1
+    }
+    check(w.core.places_of(&w.a, 1) == 4, "the lazy client holds its listener and a queue of three")
+    let c = try! w.b.tcp_connect(SocketAddr(addr: ip_a(), port: 81), w.now, &var w.pb)
+    w.pump()
+    let a = w.ask(good, &Request.accept().nowait(), 2)
+    check(w.says(a, NsErr.Ok), "the client that is called is accepted at once")
+    let s = w.net.carried(a)
+    w.net.release(a)
+    let out = w.socket(3)
+    let e = w.ask(out, &Request.connect(&addr(10, 0, 0, 2, PEER)), 3)
+    check(w.says(e, NsErr.Ok), "and a client that holds nothing connects")
+    w.net.release(e)
+    let _ = s
+    close_all(&var w)
+    var i = 0
+    while i < strangers.len() {
+        let _ = w.b.tcp_abort(strangers[i], w.now, &var w.pb)
+        i = i + 1
+    }
+    let _ = w.b.tcp_abort(c, w.now, &var w.pb)
+    let _ = w.b.tcp_close(pl, w.now, &var w.pb)
+    w.pump()
+    w.ends_empty()
+}
+
+/// Two listeners of one client share what a client alone is granted: the first
+/// takes what it asks for, the second what is left, and a third none.
+func listeners_of_one_client() {
+    var w = World.up(CONNECTIONS)
+    let first = w.socket(1)
+    let e1 = w.ask(first, &Request.listen(1), 1)
+    check(w.says(e1, NsErr.Ok) && w.core.socks[first].backlog == 1, "a queue of one")
+    w.net.release(e1)
+    let second = w.socket(1)
+    let e2 = w.ask(second, &Request.listen(128), 1)
+    check(w.says(e2, NsErr.Ok) && w.core.socks[second].backlog == 1, "the second has what the first left")
+    w.net.release(e2)
+    let third = w.socket(1)
+    let e3 = w.ask(third, &Request.listen(1), 1)
+    check(w.says(e3, NsErr.ENOBUFS), "and a third listener has none")
+    w.net.release(e3)
+    close_all(&var w)
+    w.ends_empty()
+}
+
+/// Two lazy clients that never accept, and strangers that connect to both: each
+/// client holds no more than a client alone is granted, and no queue of one is
+/// another's. What the bound does not do is keep a place for the listener of a
+/// third client when the two together can take the whole table, as they can of
+/// eight places: the stack gives the place set aside to the next SYN.
+func lazy_listeners_of_two_clients() {
+    var w = World.up(CONNECTIONS)
+    let a = w.listener(1, 80, 128)
+    let b = w.listener(2, 81, 128)
+    check(w.core.socks[a].backlog == 3 && w.core.socks[b].backlog == 3,
+          "each queue is what a client alone is granted, less its listener")
+    var held = Vector<ConnId>()
+    var k = 0
+    while k < 3 {
+        try! held.push(try! w.b.tcp_connect(SocketAddr(addr: ip_a(), port: 80), w.now, &var w.pb))
+        w.pump()
+        try! held.push(try! w.b.tcp_connect(SocketAddr(addr: ip_a(), port: 81), w.now, &var w.pb))
+        w.pump()
+        k = k + 1
+    }
+    check(w.core.places_of(&w.a, 1) == 4 && w.core.places_of(&w.a, 2) == 4,
+          "each holds its listener and a queue of three, and no more")
+    close_all(&var w)
+    var i = 0
+    while i < held.len() {
+        let _ = w.b.tcp_abort(held[i], w.now, &var w.pb)
+        i = i + 1
+    }
+    w.pump()
+    w.ends_empty()
+}

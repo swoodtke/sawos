@@ -1,0 +1,136 @@
+// One scene of a server's life, over a second stack as the peer: a listener
+// that a held poll waits on until a peer connects, an accept that names the
+// peer, two clients that read one socket, 8 KiB written to a peer that reads
+// slowly and arrives in order, the sending side shut down while the receiving
+// side goes on, and the close of everything, after which every place is free.
+
+import nscore.port.{Ob}
+import netstack.{ConnId, SocketAddr}
+import nsproto.{NsErr, Request}
+import sockserve.harness.{World, check, ip_a}
+import sockserve.{Phase, POLLIN}
+
+/// What the peer reads of what arrived, 1 KiB at a time: how many bytes, which
+/// are the counting bytes from `seen`.
+func take(w: &var World, from: ConnId, seen: Int) -> Int {
+    var buf: [UInt8; 1024] = [0; 1024]
+    var total = 0
+    while {
+        let n = try w.b.tcp_read(from, &var buf, w.now, &var w.pb) catch { break }
+        var i = 0
+        while i < n {
+            check(buf[i] == (((seen + total + i) % 251) as UInt8), "the bytes arrive in order")
+            i = i + 1
+        }
+        total = total + n
+    }
+    total
+}
+
+func main() {
+    var w = World.up(8)
+    // A listener on 80, and a poll that waits for a client.
+    let l = w.listener(1, 80, 4)
+    check(w.core.phase_of(l) == Phase.Listening, "the socket listens")
+    let poll = w.poll_call(l, 1, 1, 1)
+    let _ = w.serve()
+    check(not w.net.answered(poll) && w.core.is_held(Ob(id: poll)), "the poll is held")
+
+    // A peer connects; the poll is answered by the stack's turn.
+    let from = try! w.b.tcp_connect(SocketAddr(addr: ip_a(), port: 80), w.now, &var w.pb)
+    w.pump()
+    check(w.events(poll) == POLLIN, "the poll says a client has come")
+    w.net.release(poll)
+
+    // The accept names the peer and brings the socket.
+    let acc = w.ask(l, &Request.accept(), 1)
+    check(w.says(acc, NsErr.Ok), "the accept was answered")
+    let s = w.net.carried(acc)
+    check(s >= 0 && w.core.phase_of(s) == Phase.Connected, "the new socket is a connection")
+    let peer = w.net.reply(acc)
+    check(peer.len == 32 && peer.bytes[8 + 8] == 10 && peer.bytes[8 + 11] == 2, "it names the peer")
+    w.net.release(acc)
+    let name = w.ask(s, &Request.sock_name(1), 2)
+    check(w.says(name, NsErr.Ok) && w.net.reply(name).bytes[8 + 8] == 10, "SockName names the peer")
+    w.net.release(name)
+
+    // Two clients read one socket: the one that asked first has what comes
+    // first.
+    let r1 = w.read_call(s, 2, 8)
+    let r2 = w.read_call(s, 3, 8)
+    let _ = w.serve()
+    check(w.core.held_count() == 2, "both reads are held")
+    let hello: [UInt8; 5] = [1, 2, 3, 4, 5]
+    let _ = try! w.b.tcp_write(from, &hello, w.now, &var w.pb)
+    w.pump()
+    check(w.count(r1) == 5 && w.net.byte(r1, 0, 4) == 5, "the first reader has the bytes")
+    check(not w.net.answered(r2) && w.core.held_count() == 1, "the second still waits")
+    let more: [UInt8; 2] = [6, 7]
+    let _ = try! w.b.tcp_write(from, &more, w.now, &var w.pb)
+    w.pump()
+    check(w.count(r2) == 2 && w.net.byte(r2, 0, 1) == 7, "the second has the next")
+    w.net.release(r1)
+    w.net.release(r2)
+
+    // 8 KiB to a peer that takes 1 KiB at a time: it arrives whole and in
+    // order.
+    var sent = 0
+    var got = 0
+    var buf: [UInt8; 1024] = [0; 1024]
+    var turns = 0
+    while got < 8192 {
+        turns = turns + 1
+        check(turns < 200, "the transfer ends")
+        if sent < 8192 {
+            let e = w.write_call(s, 2, 8192 - sent, (sent % 251) as UInt8)
+            let _ = w.serve()
+            w.pump()
+            if w.net.answered(e) {
+                check(w.net.status(e) == NsErr.Ok, "a write is answered")
+                sent = sent + w.count(e)
+                w.net.release(e)
+            } else {
+                check(w.core.held_count() == 1, "a write that has no room is held")
+                // The write is held: free the peer's window to let it go.
+                got = got + take(&var w, from, got)
+                w.pump()
+                check(w.net.answered(e), "and the write went on")
+                sent = sent + w.count(e)
+                w.net.release(e)
+            }
+        } else {
+            got = got + take(&var w, from, got)
+            w.pump()
+        }
+    }
+    check(sent == 8192, "everything was written")
+
+    // The sending side is shut: the peer reads the end, and writes more, which
+    // the server still reads.
+    let sd = w.ask(s, &Request.shutdown(1), 2)
+    check(w.says(sd, NsErr.Ok), "the shutdown was answered")
+    w.net.release(sd)
+    let end = try! w.b.tcp_read(from, &var buf, w.now, &var w.pb)
+    check(end == 0, "the peer reads the end of the stream")
+    let tail: [UInt8; 3] = [9, 9, 9]
+    let _ = try! w.b.tcp_write(from, &tail, w.now, &var w.pb)
+    w.pump()
+    let r3 = w.read_now(s, 2, 8)
+    check(w.count(r3) == 3, "the server still reads")
+    w.net.release(r3)
+    let wr = w.write_call(s, 2, 4, 1)
+    let _ = w.serve()
+    check(w.says(wr, NsErr.EPIPE), "a write after the shutdown is EPIPE")
+    w.net.release(wr)
+
+    // The peer closes: the server reads the end, and closes.
+    let _ = try! w.b.tcp_close(from, w.now, &var w.pb)
+    w.pump()
+    let r4 = w.read_now(s, 2, 8)
+    check(w.says(r4, NsErr.Ok) && w.count(r4) == 0, "and then the end of the stream")
+    w.net.release(r4)
+    w.close(s)
+    w.close(l)
+    check(w.net.violations == 0, "no area op outside what was lent")
+    w.ends_empty()
+}

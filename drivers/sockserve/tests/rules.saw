@@ -1,0 +1,202 @@
+// Rules each held by a test of its own: what a `Send` that names an address
+// sends, what an accepted connection inherits and whose it is, one port on two
+// addresses, a port somebody asked for by number, a failed connect that leaves
+// the socket bound, a claim that could not be watched, the hang-up of a
+// connection shut both ways, and the connection set aside for a listener's next
+// client that no request may reach.
+
+import nscore.areas.{Source}
+import nscore.fake.{Lent}
+import nscore.port.{AreaMeta, Ob}
+import netstack.{ConnId, SocketAddr}
+import nsproto.{NsErr, Request}
+import sockserve.harness.{Pair, World, addr, any, check, ip_a}
+import sockserve.{Phase, POLLHUP, POLLIN, POLLOUT}
+
+static PEER: UInt16 = 7000
+
+func main() {
+    send_names_an_address()
+    accepted_inherits()
+    ports_and_addresses()
+    failed_connect_stays_bound()
+    unwatched_is_enomem()
+    hang_up_when_shut_both_ways()
+    reserved_and_forwarded_are_refused()
+}
+
+/// The port of an address answer.
+func port_of(w: &World, e: Int) -> Int {
+    (w.net.reply(e).bytes[8 + 2] as Int) | ((w.net.reply(e).bytes[8 + 3] as Int) << 8)
+}
+
+/// A `Send` names the peer in its inline bytes: the bytes it sends are in the
+/// areas, whatever their number, and the address is not among them.
+func send_names_an_address() {
+    var w = World.up(8)
+    let p = w.pair(1, PEER)
+    var sent = 0
+    let lengths = [5, 24, 100]
+    for k in 0..lengths.len() {
+        let len = lengths[k]
+        let to = addr(10, 0, 0, 2, PEER)
+        let e = w.call(p.sock, &Request.send_to(len as UInt32, 0, &to), 1,
+                       Lent.counting(len, (sent % 251) as UInt8), Lent.absent())
+        let _ = w.serve()
+        w.pump()
+        check(w.count(e) == len, "a send to an address took its {len} bytes")
+        w.net.release(e)
+        let got = w.drain(p.peer, sent)
+        check(got == len, "and the peer has those bytes, in order, not the address ({got} of {len})")
+        sent = sent + len
+    }
+    w.close(p.sock)
+    w.ends_empty()
+}
+
+/// Two short writes, served and not carried: how many segments went.
+func segments(w: &var World, slot: Int, pid: UInt32) -> Int {
+    let a = w.call(slot, &Request.write(10), pid, Lent.counting(10, 0), Lent.absent())
+    let _ = w.serve()
+    w.net.release(a)
+    let b = w.call(slot, &Request.write(10), pid, Lent.counting(10, 10), Lent.absent())
+    let _ = w.serve()
+    w.net.release(b)
+    let n = w.pa.frames.len()
+    w.pump()
+    n
+}
+
+/// A connection takes the options of its listener, acts on them, and counts
+/// for the client that accepted it.
+func accepted_inherits() {
+    var w = World.up(8)
+    let l = w.listener(1, 80, 4)
+    for opt in 0..2 {
+        let e = w.ask(l, &Request.set_opt(if opt == 0 { 6 } else { 1 }, if opt == 0 { 1 } else { 9 }, 1), 1)
+        check(w.says(e, NsErr.Ok), "an option of the listener is set")
+        w.net.release(e)
+    }
+    let c = try! w.b.tcp_connect(SocketAddr(addr: ip_a(), port: 80), w.now, &var w.pb)
+    w.pump()
+    let a = w.ask(l, &Request.accept(), 5)
+    check(w.says(a, NsErr.Ok), "the accept was answered")
+    let s = w.net.carried(a)
+    w.net.release(a)
+    check(w.core.places_of(&w.a, 5) == 1, "the connection is a place of the client that accepted it")
+    check(w.core.places_of(&w.a, 1) == 2, "and the listener's client holds the listener and its next")
+    let nodelay = w.ask(s, &Request.get_opt(6, 1), 5)
+    check(w.count(nodelay) == 1, "TCP_NODELAY is the listener's")
+    w.net.release(nodelay)
+    let keep = w.ask(s, &Request.get_opt(1, 9), 5)
+    check(w.count(keep) == 1, "so is SO_KEEPALIVE")
+    w.net.release(keep)
+    check(segments(&var w, s, 5) == 2, "and no-delay acts: the second short segment goes at once")
+    w.close(s)
+    w.close(l)
+    let _ = w.b.tcp_abort(c, w.now, &var w.pb)
+    w.pump()
+    w.ends_empty()
+}
+
+func ports_and_addresses() {
+    var w = World.up(8)
+    // One port on two addresses is no conflict; on any it is.
+    let a = w.socket(1)
+    let b = w.socket(2)
+    let c = w.socket(3)
+    let e1 = w.ask(a, &Request.bind(&addr(127, 0, 0, 1, 80)), 1)
+    let e2 = w.ask(b, &Request.bind(&addr(10, 0, 0, 1, 80)), 2)
+    let e3 = w.ask(c, &Request.bind(&addr(0, 0, 0, 0, 80)), 3)
+    check(w.says(e1, NsErr.Ok) && w.says(e2, NsErr.Ok), "one port on two addresses of ours")
+    check(w.says(e3, NsErr.EADDRINUSE), "and any is in conflict with both")
+    w.net.release(e1)
+    w.net.release(e2)
+    w.net.release(e3)
+    // A port that was asked for by number is passed over by a bind to 0: the
+    // first the core would give is the first of the range.
+    let d = w.socket(4)
+    let f = w.socket(5)
+    let named = w.ask(d, &Request.bind(&addr(0, 0, 0, 0, 49152)), 4)
+    check(w.says(named, NsErr.Ok), "the first port of the range is asked for")
+    w.net.release(named)
+    let chosen = w.ask(f, &Request.bind(&addr(0, 0, 0, 0, 0)), 5)
+    check(w.says(chosen, NsErr.Ok) && port_of(&w, chosen) != 49152, "and a bind to 0 does not give it again")
+    w.net.release(chosen)
+    var i = 0
+    while i < 64 {
+        if w.core.phase_of(i) != Phase.Free && w.core.phase_of(i) != Phase.Reserved { w.close(i) }
+        i = i + 1
+    }
+    w.ends_empty()
+}
+
+/// A connect that failed and was told is not a socket that was never bound.
+func failed_connect_stays_bound() {
+    var w = World.up(8)
+    let s = w.socket(1)
+    let b = w.ask(s, &Request.bind(&addr(0, 0, 0, 0, 5000)), 1)
+    w.net.release(b)
+    let e = w.ask(s, &Request.connect(&addr(10, 0, 0, 2, 9)), 1)
+    check(w.says(e, NsErr.ECONNREFUSED), "the connect was refused")
+    w.net.release(e)
+    let n = w.ask(s, &Request.sock_name(0), 1)
+    check(port_of(&w, n) == 5000, "the socket is bound still")
+    w.net.release(n)
+    let again = w.ask(s, &Request.bind(&addr(0, 0, 0, 0, 5001)), 1)
+    check(w.says(again, NsErr.EINVAL), "and binds once")
+    w.net.release(again)
+    w.close(s)
+    w.ends_empty()
+}
+
+/// A claim the driver could not watch is answered `ENOMEM`, and let go.
+func unwatched_is_enomem() {
+    var w = World.up(8)
+    let p = w.pair(1, PEER)
+    let r = w.read_call(p.sock, 1, 10)
+    let _ = w.serve()
+    check(w.core.is_held(Ob(id: r)), "the read is held")
+    w.core.unwatched(&var w.net, &var w.a, &var w.pa, w.now, Ob(id: r))
+    check(w.says(r, NsErr.ENOMEM) && w.core.held_count() == 0, "a claim that cannot be watched is answered ENOMEM")
+    w.net.release(r)
+    w.close(p.sock)
+    w.ends_empty()
+}
+
+/// A connection shut both ways has hung up, and one shut one way has not.
+func hang_up_when_shut_both_ways() {
+    var w = World.up(8)
+    let p = w.pair(1, PEER)
+    let one = w.ask(p.sock, &Request.shutdown(1), 1)
+    w.net.release(one)
+    let before = w.ask(p.sock, &Request.poll((POLLIN | POLLOUT) as UInt32, 0), 1)
+    check((w.events(before) & POLLHUP) == 0, "shut one way, a connection has not hung up")
+    w.net.release(before)
+    let both = w.ask(p.sock, &Request.shutdown(0), 1)
+    w.net.release(both)
+    let after = w.ask(p.sock, &Request.poll((POLLIN | POLLOUT) as UInt32, 0), 1)
+    check((w.events(after) & POLLHUP) != 0, "shut both ways, it has")
+    w.net.release(after)
+    w.close(p.sock)
+    w.ends_empty()
+}
+
+/// The slot of a listener's next socket answers no request, nor does a request
+/// that was forwarded.
+func reserved_and_forwarded_are_refused() {
+    var w = World.up(8)
+    let l = w.listener(1, 80, 4)
+    let spare = w.core.spare_of(l)
+    check(spare >= 0 && w.core.phase_of(spare) == Phase.Reserved, "the listener has a socket set aside")
+    let e = w.ask(spare, &Request.fstat(), 1)
+    check(w.says(e, NsErr.EBADF), "no request reaches it")
+    w.net.release(e)
+    let f = w.net.call_forged(0, Source.Desc(l), &Request.fstat(), 1, Lent.absent(), Lent.absent(),
+                              [AreaMeta.none(); 2])
+    let _ = w.serve()
+    check(w.says(f, NsErr.EINVAL), "a forwarded request is refused")
+    w.net.release(f)
+    w.close(l)
+    w.ends_empty()
+}

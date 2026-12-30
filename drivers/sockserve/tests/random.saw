@@ -1,0 +1,533 @@
+// Random lives against a model: several clients open sockets, connect, listen,
+// accept, read, write, poll, shut down and close, with their claims dropped at
+// random moments, a peer that sends, reads, finishes and resets, and an
+// address that goes. The model is each connection's two byte streams: what a
+// write that landed said it took must be what the peer has received, in order,
+// and what a read that landed has is the peer's stream at the place the last
+// one stopped. At the end every socket is closed, and every place of the stack,
+// the held table and the socket table must be free.
+
+import nscore.fake.{Lent}
+import nscore.port.{Ob}
+import netstack.{ConnId, SocketAddr}
+import nsproto.{NsErr, Request}
+import sockserve.harness.{World, addr, any, check, ip_a}
+import sockserve.{Phase}
+
+static PEER: UInt16 = 7000
+static CLIENTS: UInt32 = 4
+static MAX_LINKS: Int = 6
+
+struct Dice { s: UInt64 }
+
+extension Dice {
+    func below(&var self, n: Int) -> Int {
+        self.s = self.s &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+        (((self.s >> 29) ^ (self.s >> 3)) % (n as UInt64)) as Int
+    }
+}
+
+/// How a call's claim goes: kept (0), dropped before the server looks, dropped
+/// as the reply is made, or dropped while the call is held.
+static BEFORE: Int = 1
+static AT_REPLY: Int = 2
+static WHILE_HELD: Int = 3
+
+/// A call of the model: its exchange, or -1, and how its claim goes.
+struct Call {
+    e: Int,
+    how: Int,
+    len: Int,
+    /// Its error was counted already.
+    noted: Bool,
+}
+
+/// One connection: the server's socket and the peer's end of it.
+struct Link {
+    slot: Int,
+    peer: ConnId,
+    pid: UInt32,
+    /// What the server's writes that landed took, what the peer has read of it,
+    /// what the peer sent and what the server's reads that landed have.
+    wrote: Int,
+    got: Int,
+    sent: Int,
+    read: Int,
+    read_call: Call,
+    write_call: Call,
+    /// The peer reset it (so it sends no more).
+    reset: Bool,
+    /// The connection may have ended with an error (a reset, or an address that
+    /// went), which must have if it was not over already in order (`must`), and
+    /// that error told.
+    broken: Bool,
+    must: Bool,
+    told: Bool,
+    /// The server shut its sending side; the peer finished its own.
+    shut: Bool,
+    fin: Bool,
+    open: Bool,
+}
+
+/// Whether `s` is an error of a connection that ended, which is told once.
+func is_error_told(s: NsErr) -> Bool {
+    s == NsErr.ECONNRESET || s == NsErr.ENETDOWN || s == NsErr.ETIMEDOUT
+}
+
+/// An error `how` told of link `l`: the connection must have ended with it, and
+/// it is told once.
+func tell(l: &var Link, errno: Int, how: String) {
+    check(l.broken, "{how}: an error told of a connection that had none")
+    check(not l.told, "{how}: an error told twice")
+    l.told = true
+}
+
+func none() -> Call { Call(e: -1, how: 0, len: 0, noted: false) }
+
+struct Model {
+    links: Vector<Link>,
+    listener: Int,
+    /// The peer's connections to the listener, not yet accepted, oldest first.
+    queued: Vector<ConnId>,
+    /// The peer's connections that no link of the model has.
+    strays: Vector<ConnId>,
+    accept: Call,
+    lost: Bool,
+    /// How many accepts landed.
+    accepts: Int,
+}
+
+extension Model: NoCopy {}
+
+/// What a life did: connections made, bytes of writes and of reads that landed,
+/// accepts that landed.
+struct Done {
+    links: Int,
+    wrote: Int,
+    read: Int,
+    accepts: Int,
+}
+
+func main() {
+    var seed = 1
+    var links = 0
+    var wrote = 0
+    var read = 0
+    var accepts = 0
+    while seed <= 400 {
+        let done = life(seed)
+        links = links + done.links
+        wrote = wrote + done.wrote
+        read = read + done.read
+        accepts = accepts + done.accepts
+        seed = seed + 1
+    }
+    check(links > 60 && wrote > 20_000 && read > 10_000 && accepts > 10,
+          "the lives did something: {links} connections, {wrote} bytes written, {read} read, {accepts} accepted")
+}
+
+/// The call `c` as the model makes it, with its claim handled as it says.
+func prepare(w: &var World, c: &Call, how: Int) {
+    if how == BEFORE { w.net.drop_claim(c.e) }
+    if how == AT_REPLY { w.net.drop_claim_at_reply(c.e) }
+}
+
+func life(seed: Int) -> Done {
+    var d = Dice(s: (seed as UInt64) &* 2_654_435_761 &+ 7)
+    var w = World.up(8)
+    let pl = try! w.b.tcp_listen_on(any(), PEER, 8)
+    var m = Model(links: Vector<Link>(), listener: -1, queued: Vector<ConnId>(), strays: Vector<ConnId>(), accept: none(),
+                  lost: false, accepts: 0)
+    var step = 0
+    while step < 400 {
+        step = step + 1
+        let what = d.below(16)
+        let pid = 1 + (d.below(CLIENTS as Int) as UInt32)
+        if what == 0 || what == 1 {
+            connect(&var w, &var m, pid, pl)
+        } else if what == 2 {
+            listen_and_accept(&var w, &var m, &var d, pid)
+        } else if m.links.len() > 0 {
+            let k = d.below(m.links.len())
+            if what <= 5 {
+                write(&var w, &var m, &var d, k)
+            } else if what <= 8 {
+                read(&var w, &var m, &var d, k)
+            } else if what == 9 {
+                peer_send(&var w, &var m, &var d, k)
+            } else if what == 10 {
+                peer_take(&var w, &var m, k)
+            } else if what == 11 {
+                peer_end(&var w, &var m, &var d, k)
+            } else if what == 12 {
+                close_link(&var w, &var m, k)
+            } else if what == 13 && m.links[k].open {
+                let e = w.ask(m.links[k].slot, &Request.shutdown(1), m.links[k].pid)
+                if w.says(e, NsErr.Ok) { m.links[k].shut = true }
+                w.net.release(e)
+            } else if what == 14 {
+                w.tick((1 + d.below(2500)) as UInt64)
+            } else if m.links[k].open {
+                let e = w.ask(m.links[k].slot, &Request.get_opt(1, 4), m.links[k].pid)
+                let value = w.count(e)
+                w.net.release(e)
+                if value > 0 { tell(&var m.links[k], value, "SO_ERROR") }
+            }
+        }
+        // What the step answered is looked at before the address can go.
+        settle_calls(&var w, &var m)
+        if d.below(40) == 0 && not m.lost {
+            w.a.deconfigure()
+            m.lost = true
+            // Every connection that had not ended in order ended with the
+            // address.
+            var i = 0
+            while i < m.links.len() {
+                if m.links[i].open {
+                    m.links[i].broken = true
+                    // A connection both of whose ends finished may be over in
+                    // order, or waiting out its time with the application
+                    // there.
+                    if not (m.links[i].shut && m.links[i].fin) { m.links[i].must = true }
+                }
+                i = i + 1
+            }
+        } else if m.lost && d.below(4) == 0 {
+            w.restore()
+            m.lost = false
+        }
+        w.pump()
+        settle_calls(&var w, &var m)
+        check(w.net.violations == 0, "seed {seed} step {step}: no area op outside what was lent")
+    }
+    // The end: the address back, every call settled, every socket closed.
+    if m.lost { w.restore() }
+    w.tick(1)
+    settle_calls(&var w, &var m)
+    var i = 0
+    var wrote = 0
+    var read = 0
+    while i < m.links.len() {
+        verify_streams(&var w, &var m, i)
+        wrote = wrote + m.links[i].wrote
+        read = read + m.links[i].read
+        i = i + 1
+    }
+    i = 0
+    while i < m.links.len() {
+        owed(&var w, &var m, i)
+        i = i + 1
+    }
+    var s = 0
+    while s < 64 {
+        if w.core.phase_of(s) != Phase.Free && w.core.phase_of(s) != Phase.Reserved { w.close(s) }
+        s = s + 1
+    }
+    i = 0
+    while i < m.links.len() {
+        let _ = w.b.tcp_abort(m.links[i].peer, w.now, &var w.pb)
+        i = i + 1
+    }
+    while m.strays.len() > 0 {
+        let q = m.strays.pop()
+        let _ = w.b.tcp_abort(q!, w.now, &var w.pb)
+    }
+    while m.queued.len() > 0 {
+        let q = m.queued.pop()
+        let _ = w.b.tcp_abort(q!, w.now, &var w.pb)
+    }
+    let _ = w.b.tcp_close(pl, w.now, &var w.pb)
+    w.pump()
+    // Calls still outstanding were answered when their sockets closed.
+    w.ends_empty()
+    Done(links: m.links.len(), wrote: wrote, read: read, accepts: m.accepts)
+}
+
+/// A new connection from a client to the peer's listener, if the server has a
+/// place and the model has room.
+func connect(w: &var World, m: &var Model, pid: UInt32, pl: ConnId) {
+    if m.links.len() >= MAX_LINKS || m.lost { return }
+    let s = w.socket(pid)
+    let e = w.ask(s, &Request.connect(&addr(10, 0, 0, 2, PEER)), pid)
+    if not w.net.answered(e) {
+        // The peer has no room: the client gives up, and the socket goes.
+        w.net.drop_claim(e)
+        w.core.abandoned(&var w.net, &var w.a, &var w.pa, w.now, Ob(id: e))
+        w.net.release(e)
+        w.close(s)
+        return
+    }
+    if w.net.status(e) != NsErr.Ok {
+        check(w.says(e, NsErr.ENOBUFS), "a connect is made or has no place")
+        w.net.release(e)
+        w.close(s)
+        return
+    }
+    w.net.release(e)
+    // The peer's end of it: a connection a client gave up before it was made
+    // may be waiting there too, so it is the one from the port the server used.
+    let name = w.ask(s, &Request.sock_name(0), pid)
+    let port = (w.net.reply(name).bytes[8 + 2] as Int) | ((w.net.reply(name).bytes[8 + 3] as Int) << 8)
+    w.net.release(name)
+    while let c = try? w.b.tcp_accept(pl) { try! m.strays.push(c) }
+    var at = -1
+    var q = 0
+    while q < m.strays.len() {
+        if let st = try? w.b.tcp_status(m.strays[q]) {
+            if (st.remote.port as Int) == port { at = q }
+        }
+        q = q + 1
+    }
+    check(at >= 0, "the peer has the connection")
+    let peer = m.strays[at]
+    m.strays.remove(at: at)
+    try! m.links.push(Link(slot: s, peer: peer, pid: pid, wrote: 0, got: 0, sent: 0, read: 0,
+                           read_call: none(), write_call: none(), reset: false, broken: false, must: false, told: false, shut: false, fin: false, open: true))
+}
+
+/// A listener, the peer connecting to it, and an accept of one of them.
+func listen_and_accept(w: &var World, m: &var Model, d: &var Dice, pid: UInt32) {
+    if m.lost { return }
+    if m.listener < 0 {
+        let s = w.socket(pid)
+        let b = w.ask(s, &Request.bind(&addr(0, 0, 0, 0, 80)), pid)
+        w.net.release(b)
+        let e = w.ask(s, &Request.listen(4), pid)
+        if w.net.status(e) != NsErr.Ok {
+            check(w.says(e, NsErr.ENOBUFS), "a listen is made or has no places")
+            w.net.release(e)
+            w.close(s)
+            return
+        }
+        w.net.release(e)
+        m.listener = s
+        return
+    }
+    if d.below(3) == 0 {
+        if let id = try? w.b.tcp_connect(SocketAddr(addr: ip_a(), port: 80), w.now, &var w.pb) {
+            try! m.queued.push(id)
+        }
+        return
+    }
+    if m.accept.e >= 0 { return }
+    let e = w.call(m.listener, &Request.accept(), 1, Lent.absent(), Lent.absent())
+    let how = d.below(4)
+    prepare(&var w, &Call(e: e, how: how, len: 0, noted: false), how)
+    let _ = w.serve()
+    m.accept = Call(e: e, how: how, len: 0, noted: false)
+    abandon_if_held(&var w, &var m.accept)
+}
+
+/// A call held, whose client lets go: the model of `WHILE_HELD`.
+func abandon_if_held(w: &var World, c: &var Call) {
+    if c.how == WHILE_HELD && w.core.is_held(Ob(id: c.e)) {
+        w.net.drop_claim(c.e)
+        w.core.abandoned(&var w.net, &var w.a, &var w.pa, w.now, Ob(id: c.e))
+        w.net.release(c.e)
+        c.e = -1
+    }
+}
+
+func write(w: &var World, m: &var Model, d: &var Dice, k: Int) {
+    if m.links[k].write_call.e >= 0 || not m.links[k].open { return }
+    let len = 1 + d.below(3000)
+    let how = d.below(4)
+    let e = w.write_call(m.links[k].slot, m.links[k].pid, len, (m.links[k].wrote % 251) as UInt8)
+    prepare(&var w, &Call(e: e, how: how, len: len, noted: false), how)
+    let _ = w.serve()
+    m.links[k].write_call = Call(e: e, how: how, len: len, noted: false)
+    abandon_if_held(&var w, &var m.links[k].write_call)
+}
+
+func read(w: &var World, m: &var Model, d: &var Dice, k: Int) {
+    if m.links[k].read_call.e >= 0 || not m.links[k].open { return }
+    let len = 1 + d.below(3000)
+    let how = d.below(4)
+    var e = 0
+    if d.below(3) == 0 {
+        e = w.call(m.links[k].slot, &Request.read(len as UInt32).nowait(), m.links[k].pid,
+                   Lent.sink(if len > 4096 { 4096 } else { len }), if len > 4096 { Lent.sink(len - 4096) } else { Lent.absent() })
+    } else {
+        e = w.read_call(m.links[k].slot, m.links[k].pid, len)
+    }
+    prepare(&var w, &Call(e: e, how: how, len: len, noted: false), how)
+    let _ = w.serve()
+    m.links[k].read_call = Call(e: e, how: how, len: len, noted: false)
+    abandon_if_held(&var w, &var m.links[k].read_call)
+}
+
+func peer_send(w: &var World, m: &var Model, d: &var Dice, k: Int) {
+    if m.links[k].reset { return }
+    var data: [UInt8; 2000] = [0; 2000]
+    let n = 1 + d.below(2000)
+    var i = 0
+    while i < n {
+        data[i] = (((m.links[k].sent + i) % 251) as UInt8)
+        i = i + 1
+    }
+    if let took = try? w.b.tcp_write(m.links[k].peer, &data[..n], w.now, &var w.pb) {
+        m.links[k].sent = m.links[k].sent + took
+    }
+}
+
+func peer_take(w: &var World, m: &var Model, k: Int) {
+    let n = w.drain(m.links[k].peer, m.links[k].got)
+    m.links[k].got = m.links[k].got + n
+}
+
+/// The peer finishes the connection, or resets it.
+func peer_end(w: &var World, m: &var Model, d: &var Dice, k: Int) {
+    if m.links[k].reset { return }
+    if d.below(2) == 0 {
+        let _ = w.b.tcp_shutdown(m.links[k].peer, w.now, &var w.pb)
+        m.links[k].fin = true
+    } else {
+        let _ = w.b.tcp_abort(m.links[k].peer, w.now, &var w.pb)
+        m.links[k].reset = true
+        // A connection both of whose ends had finished may be over already, and
+        // a reset reaches nobody.
+        m.links[k].broken = true
+        if not (m.links[k].shut && m.links[k].fin) { m.links[k].must = true }
+    }
+}
+
+/// A socket closed, its calls answered to nobody.
+func close_link(w: &var World, m: &var Model, k: Int) {
+    if not m.links[k].open { return }
+    w.close(m.links[k].slot)
+    m.links[k].open = false
+}
+
+/// Looks at every call that was answered: a write that landed took what it
+/// said, a read that landed has the peer's bytes in order, and each error is
+/// one the connection can have.
+func settle_calls(w: &var World, m: &var Model) {
+    // The errors told come first: the order the answers were made in is not
+    // known to the model, and an error told to one call of a link is what the
+    // other calls of it find.
+    var t = 0
+    while t < m.links.len() {
+        let wc = m.links[t].write_call
+        if wc.e >= 0 && w.net.answered(wc.e) && wc.how != BEFORE && wc.how != AT_REPLY && is_error_told(w.net.status(wc.e)) {
+            tell(&var m.links[t], w.net.status(wc.e) as UInt8 as Int, "a write")
+            m.links[t].write_call.noted = true
+        }
+        let rc = m.links[t].read_call
+        if rc.e >= 0 && w.net.answered(rc.e) && rc.how != BEFORE && rc.how != AT_REPLY && is_error_told(w.net.status(rc.e)) {
+            tell(&var m.links[t], w.net.status(rc.e) as UInt8 as Int, "a read")
+            m.links[t].read_call.noted = true
+        }
+        t = t + 1
+    }
+    var k = 0
+    while k < m.links.len() {
+        let wc = m.links[k].write_call
+        if wc.e >= 0 && w.net.answered(wc.e) {
+            if w.net.status(wc.e) == NsErr.Ok && wc.how != BEFORE && wc.how != AT_REPLY {
+                let n = w.count(wc.e)
+                check(n >= 1 && n <= wc.len, "a write took some of its bytes")
+                m.links[k].wrote = m.links[k].wrote + n
+            } else if w.net.status(wc.e) != NsErr.Ok && wc.how != BEFORE && wc.how != AT_REPLY {
+                let s = w.net.status(wc.e)
+                if is_error_told(s) {
+                    check(wc.noted, "an error told was counted")
+                } else if s == NsErr.EPIPE {
+                    check(m.links[k].shut || m.links[k].told || (m.links[k].broken && not m.links[k].must),
+                          "EPIPE for a connection that is not shut and has no error told")
+                } else {
+                    check(s == NsErr.EIO || s == NsErr.ENOMEM, "a write answered {s as UInt8}")
+                }
+            }
+            w.net.release(wc.e)
+            m.links[k].write_call = none()
+        }
+        let rc = m.links[k].read_call
+        if rc.e >= 0 && w.net.answered(rc.e) {
+            let st = w.net.status(rc.e)
+            if st == NsErr.Ok && rc.how != BEFORE && rc.how != AT_REPLY {
+                let n = w.count(rc.e)
+                check(n >= 0 && n <= rc.len, "a read took at most what it asked")
+                check(w.counting_is(rc.e, n, (m.links[k].read % 251) as UInt8), "the bytes of a read are the peer's, in order")
+                m.links[k].read = m.links[k].read + n
+                check(m.links[k].read <= m.links[k].sent, "a read has no more than was sent")
+                // The end of the stream is the peer's finish, or an error told.
+                check(n > 0 || not m.links[k].must || m.links[k].told,
+                      "a connection that was reset is not read as ended before its error is told")
+            } else if st != NsErr.Ok && rc.how != BEFORE && rc.how != AT_REPLY {
+                if is_error_told(st) {
+                    check(rc.noted, "an error told was counted")
+                } else {
+                    check(st == NsErr.EIO || st == NsErr.EAGAIN || st == NsErr.ENOMEM, "a read answered {st as UInt8}")
+                }
+            }
+            w.net.release(rc.e)
+            m.links[k].read_call = none()
+        }
+        k = k + 1
+    }
+    let ac = m.accept
+    if ac.e >= 0 && w.net.answered(ac.e) {
+        if w.net.status(ac.e) == NsErr.Ok && ac.how != BEFORE && ac.how != AT_REPLY {
+            let s = w.net.carried(ac.e)
+            // The connection the answer names is one the peer made.
+            let port = (w.net.reply(ac.e).bytes[8 + 2] as Int) | ((w.net.reply(ac.e).bytes[8 + 3] as Int) << 8)
+            var at = -1
+            var q = 0
+            while q < m.queued.len() {
+                if let st = try? w.b.tcp_status(m.queued[q]) {
+                    if (st.local.port as Int) == port { at = q }
+                }
+                q = q + 1
+            }
+            check(at >= 0, "an accept has a connection of the peer's")
+            let first = m.queued[at]
+            m.queued.remove(at: at)
+            m.accepts = m.accepts + 1
+            check(m.links.len() < 64, "room for the model")
+            try! m.links.push(Link(slot: s, peer: first, pid: 1, wrote: 0, got: 0, sent: 0, read: 0,
+                                   read_call: none(), write_call: none(), reset: false, broken: false, must: false, told: false, shut: false, fin: false, open: true))
+        }
+        w.net.release(ac.e)
+        m.accept = none()
+    }
+}
+
+/// What the server wrote that landed is what the peer has, in order, once
+/// nothing is in flight; a connection that was reset may have less.
+func verify_streams(w: &var World, m: &var Model, k: Int) {
+    let n = w.drain(m.links[k].peer, m.links[k].got)
+    m.links[k].got = m.links[k].got + n
+    check(m.links[k].got <= m.links[k].wrote, "the peer has no more than the server wrote")
+}
+
+/// A connection that ended with an error has it told to the first call that
+/// can, after the last byte, whatever became of the places meanwhile: read to
+/// the end, the next answer is the error if none was told, and the end of the
+/// stream after it.
+func owed(w: &var World, m: &var Model, k: Int) {
+    if not m.links[k].open || not m.links[k].must { return }
+    var steps = 0
+    while true {
+        steps = steps + 1
+        check(steps < 40, "the bytes of a connection come to an end")
+        let e = w.read_now(m.links[k].slot, m.links[k].pid, 4000)
+        let st = w.net.status(e)
+        if st == NsErr.Ok && w.count(e) > 0 {
+            check(w.counting_is(e, w.count(e), (m.links[k].read % 251) as UInt8), "the bytes of a read are the peer's, in order")
+            m.links[k].read = m.links[k].read + w.count(e)
+            w.net.release(e)
+            continue
+        }
+        if st == NsErr.Ok {
+            check(m.links[k].told, "a reset connection ended in no error: its error was lost")
+        } else {
+            check(st == NsErr.ECONNRESET || st == NsErr.ENETDOWN || st == NsErr.ETIMEDOUT, "the error of a connection is told")
+            tell(&var m.links[k], 0, "the last read")
+        }
+        w.net.release(e)
+        break
+    }
+    let again = w.read_now(m.links[k].slot, m.links[k].pid, 10)
+    check(w.net.status(again) == NsErr.Ok && w.count(again) == 0, "and then the end")
+    w.net.release(again)
+}

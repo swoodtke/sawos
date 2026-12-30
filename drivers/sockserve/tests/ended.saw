@@ -1,0 +1,259 @@
+// A connection that ended, with nothing left to read, is given back to the
+// stack, which gives its place to the next connection first of all: the socket
+// has taken the ending over by then, and tells it. Five endings (a reset, a
+// keep-alive given up, an address lost, a connect refused and one made and then
+// reset, neither told) each have every place taken by new connections, and then
+// the error is told once, by whichever of a read, a write and `SO_ERROR` is
+// first, a poll before it saying so without spending it, and the end of the
+// stream, `EPIPE` and 0 after.
+
+import nscore.fake.{Lent}
+import nscore.port.{Ob}
+import netstack
+import netstack.tcpconn.{CONNECTIONS}
+import nsproto.{NsErr, Request}
+import sockserve.harness.{World, addr, any, check}
+import sockserve.{POLLERR, POLLHUP, POLLIN, POLLOUT, Phase}
+
+static RESET: Int = 0
+static TIMED_OUT: Int = 1
+static ADDRESS_LOST: Int = 2
+static REFUSED: Int = 3
+static MADE_THEN_RESET: Int = 4
+
+/// Which call tells the error.
+static BY_READ: Int = 0
+static BY_WRITE: Int = 1
+static BY_SO_ERROR: Int = 2
+
+static PEER: UInt16 = 7000
+
+func main() {
+    var kind = 0
+    while kind < 5 {
+        var first = 0
+        while first < 3 {
+            ended(kind, first)
+            first = first + 1
+        }
+        kind = kind + 1
+    }
+    places_after_an_end()
+    listener_spare_returns()
+    bound_connect()
+}
+
+/// The error a kind of ending is told as.
+func told_as(kind: Int) -> NsErr {
+    if kind == RESET || kind == MADE_THEN_RESET { return NsErr.ECONNRESET }
+    if kind == TIMED_OUT { return NsErr.ETIMEDOUT }
+    if kind == ADDRESS_LOST { return NsErr.ENETDOWN }
+    NsErr.ECONNREFUSED
+}
+
+/// Sets option `name` of `level` of socket `slot` to `value`.
+func set_opt(w: &var World, slot: Int, level: UInt64, name: UInt64, value: UInt64) {
+    let e = w.ask(slot, &Request.set_opt(level, name, value), 1)
+    check(w.says(e, NsErr.Ok), "an option is set")
+    w.net.release(e)
+}
+
+/// A connect to the peer's `port` whose client let go of it at once.
+func connect_forgotten(w: &var World, port: UInt16) -> Int {
+    let s = w.socket(1)
+    let e = w.call(s, &Request.connect(&addr(10, 0, 0, 2, port)), 1, Lent.absent(), Lent.absent())
+    let _ = w.serve()
+    w.net.drop_claim(e)
+    w.core.abandoned(&var w.net, &var w.a, &var w.pa, w.now, Ob(id: e))
+    w.net.release(e)
+    s
+}
+
+func ended(kind: Int, first: Int) {
+    var w = World.up(8)
+    let pid: UInt32 = 1
+    var slot = 0
+    if kind == RESET || kind == TIMED_OUT || kind == ADDRESS_LOST {
+        let p = w.pair(pid, PEER)
+        slot = p.sock
+        if kind == RESET {
+            let _ = w.b.tcp_abort(p.peer, w.now, &var w.pb)
+            w.pump()
+        } else if kind == TIMED_OUT {
+            set_opt(&var w, slot, 1, 9, 1)
+            set_opt(&var w, slot, 6, 4, 1)
+            set_opt(&var w, slot, 6, 5, 1)
+            set_opt(&var w, slot, 6, 6, 1)
+            var t = 0
+            while t < 30 {
+                // Only the server's timers run: nothing it sends is heard.
+                w.now = w.now + 1000
+                w.a.poll(w.now, &var w.pa)
+                w.pa.frames.clear()
+                w.core.settle(&var w.net, &var w.a, &var w.pa, w.now)
+                t = t + 1
+            }
+        } else {
+            w.a.deconfigure()
+            w.pump()
+            w.restore()
+        }
+    } else if kind == REFUSED {
+        slot = connect_forgotten(&var w, 9)
+        w.pump()
+    } else {
+        let l = try! w.b.tcp_listen_on(any(), PEER, 4)
+        slot = connect_forgotten(&var w, PEER)
+        w.pump()
+        let peer = try! w.b.tcp_accept(l)
+        let _ = w.b.tcp_abort(peer, w.now, &var w.pb)
+        w.pump()
+    }
+    check(w.core.places_of(&w.a, pid) == 0, "kind {kind}: the ended connection's place is not the client's")
+    // The stack gives the place away: every place of it is taken.
+    let taken = w.places_left()
+    check(taken == CONNECTIONS, "kind {kind}: every place was there to take")
+    let mut_poll = w.ask(slot, &Request.poll((POLLIN | POLLOUT) as UInt32, 0), pid)
+    check((w.events(mut_poll) & POLLERR) != 0, "kind {kind}: a poll says there is an error")
+    w.net.release(mut_poll)
+    let errno = told_as(kind)
+    var e = 0
+    if first == BY_READ {
+        e = w.read_now(slot, pid, 10)
+        check(w.says(e, errno), "kind {kind}: a read is told the error")
+    } else if first == BY_WRITE {
+        e = w.write_now(slot, pid, 10, 0)
+        check(w.says(e, errno), "kind {kind}: a write is told the error")
+    } else {
+        e = w.ask(slot, &Request.get_opt(1, 4), pid)
+        check(w.count(e) == (errno as UInt8 as Int), "kind {kind}: SO_ERROR is the error")
+    }
+    w.net.release(e)
+    // Told once: what is left is the end.
+    let fresh = kind == REFUSED
+    let again = w.ask(slot, &Request.poll((POLLIN | POLLOUT) as UInt32, 0), pid)
+    check((w.events(again) & POLLERR) == 0, "kind {kind}: a poll no longer says error")
+    w.net.release(again)
+    let r = w.read_now(slot, pid, 10)
+    if fresh { check(w.says(r, NsErr.ENOTCONN), "kind {kind}: a failed connect is a new socket") }
+    else { check(w.count(r) == 0, "kind {kind}: then a read is the end of the stream") }
+    w.net.release(r)
+    let wr = w.write_now(slot, pid, 10, 0)
+    check(w.says(wr, if fresh { NsErr.ENOTCONN } else { NsErr.EPIPE }), "kind {kind}: then a write is EPIPE")
+    w.net.release(wr)
+    let so = w.ask(slot, &Request.get_opt(1, 4), pid)
+    check(w.count(so) == 0, "kind {kind}: and SO_ERROR is 0")
+    w.net.release(so)
+    w.close(slot)
+    w.ends_empty()
+}
+
+/// A connection with bytes to read keeps its place until they are read; the
+/// place goes back then, and the error is told after them, once.
+func places_after_an_end() {
+    var w = World.up(8)
+    let p = w.pair(1, PEER)
+    check(w.core.places_of(&w.a, 1) == 1, "a connection is a place")
+    w.peer_send(p.peer, 10, 0)
+    let _ = w.b.tcp_abort(p.peer, w.now, &var w.pb)
+    w.pump()
+    check(w.core.places_of(&w.a, 1) == 1, "bytes unread keep the place")
+    let data = w.read_now(p.sock, 1, 4)
+    check(w.count(data) == 4, "some are read")
+    w.net.release(data)
+    check(w.core.places_of(&w.a, 1) == 1, "the place is kept while any are left")
+    let rest = w.read_now(p.sock, 1, 100)
+    check(w.count(rest) == 6, "and the last are read")
+    w.net.release(rest)
+    check(w.core.places_of(&w.a, 1) == 0, "the place is given back with the last")
+    let taken = w.places_left()
+    check(taken == 8, "and the stack has it")
+    let told = w.read_now(p.sock, 1, 100)
+    check(w.says(told, NsErr.ECONNRESET), "the reset is told after the bytes, not lost with the place")
+    w.net.release(told)
+    w.close(p.sock)
+    w.ends_empty()
+}
+
+/// A listener that has no socket set aside gets one when the means come back,
+/// with no call held: a poll that must not wait sees its client.
+func listener_spare_returns() {
+    var w = World.up(8)
+    let l = w.listener(1, 80, 4)
+    w.net.conn_room = 0
+    let c1 = try! w.b.tcp_connect(netstack_peer(80), w.now, &var w.pb)
+    w.pump()
+    let a1 = w.ask(l, &Request.accept(), 1)
+    check(w.says(a1, NsErr.Ok), "the first accept has the socket set aside")
+    let s1 = w.net.carried(a1)
+    w.net.release(a1)
+    let c2 = try! w.b.tcp_connect(netstack_peer(80), w.now, &var w.pb)
+    w.pump()
+    let before = w.ask(l, &Request.poll(POLLIN as UInt32, 0), 1)
+    check(w.events(before) == 0, "with no socket to hand it out as, a client is not offered")
+    w.net.release(before)
+    w.net.conn_room = -1
+    w.pump()
+    check(w.core.held_count() == 0 && w.core.spare_of(l) >= 0, "the socket is set aside, nothing held")
+    let after = w.ask(l, &Request.poll(POLLIN as UInt32, 0), 1)
+    check(w.events(after) == POLLIN, "and the client is seen")
+    w.net.release(after)
+    w.close(s1)
+    w.close(l)
+    let _ = w.b.tcp_close(c1, w.now, &var w.pb)
+    let _ = w.b.tcp_close(c2, w.now, &var w.pb)
+    w.pump()
+    w.ends_empty()
+}
+
+/// The server's address and a port, as the peer connects to it.
+func netstack_peer(port: UInt16) -> netstack.SocketAddr {
+    netstack.SocketAddr(addr: netstack.Ipv4Addr(a: 10, b: 0, c: 0, d: 1), port: port)
+}
+
+/// A connect from the port a bind named, which the bind of port 0 chose.
+func bound_connect() {
+    var w = World.up(8)
+    let l = try! w.b.tcp_listen_on(any(), PEER, 4)
+    let m = try! w.b.tcp_listen_on(any(), 7001, 4)
+    let s = w.socket(1)
+    let b = w.ask(s, &Request.bind(&addr(0, 0, 0, 0, 0)), 1)
+    let chosen = (w.net.reply(b).bytes[8 + 2] as Int) | ((w.net.reply(b).bytes[8 + 3] as Int) << 8)
+    w.net.release(b)
+    let c = w.ask(s, &Request.connect(&addr(10, 0, 0, 2, PEER)), 1)
+    check(w.says(c, NsErr.Ok), "a bound socket connects")
+    w.net.release(c)
+    let peer = try! w.b.tcp_accept(l)
+    check(((try! w.b.tcp_status(peer)).remote.port as Int) == chosen, "from the port the bind chose")
+    let n = w.ask(s, &Request.sock_name(0), 1)
+    check(((w.net.reply(n).bytes[8 + 2] as Int) | ((w.net.reply(n).bytes[8 + 3] as Int) << 8)) == chosen,
+          "and says so")
+    w.net.release(n)
+    // The same four addresses are in use; another remote port is not the same.
+    let t = w.socket(2)
+    let b2 = w.ask(t, &Request.bind(&addr(0, 0, 0, 0, chosen as UInt16)), 2)
+    check(w.says(b2, NsErr.Ok), "a connected port may be bound by another socket")
+    w.net.release(b2)
+    let dup = w.ask(t, &Request.connect(&addr(10, 0, 0, 2, PEER)), 2)
+    check(w.says(dup, NsErr.EADDRINUSE), "the same four addresses are refused")
+    w.net.release(dup)
+    let other = w.ask(t, &Request.connect(&addr(10, 0, 0, 2, 7001)), 2)
+    check(w.says(other, NsErr.Ok), "another remote port is not")
+    w.net.release(other)
+    let u = w.socket(3)
+    let lo = w.ask(u, &Request.bind(&addr(127, 0, 0, 1, 0)), 3)
+    w.net.release(lo)
+    let loop_connect = w.ask(u, &Request.connect(&addr(10, 0, 0, 2, PEER)), 3)
+    check(w.says(loop_connect, NsErr.EADDRNOTAVAIL), "a socket bound to loopback has no way out")
+    w.net.release(loop_connect)
+    let _ = w.core.phase_of(u) == Phase.Fresh
+    let _ = m
+    var i = 0
+    while i < 64 {
+        if w.core.phase_of(i) != Phase.Free && w.core.phase_of(i) != Phase.Reserved { w.close(i) }
+        i = i + 1
+    }
+    let _ = w.b.tcp_abort(peer, w.now, &var w.pb)
+    w.pump()
+    w.ends_empty()
+}

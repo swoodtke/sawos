@@ -1,0 +1,271 @@
+// Addresses and options: what a bind accepts, the port a listener or a bind
+// chooses, the names a socket gives, and each option that is read or acted on,
+// and each that is refused for doing nothing.
+
+import nscore.fake.{Lent}
+import nsproto.{FileKind, NsErr, Reply, Request}
+import sockserve.harness.{World, addr, check}
+
+static PEER: UInt16 = 7000
+
+static SOL_SOCKET: UInt64 = 1
+static IPPROTO_TCP: UInt64 = 6
+
+func main() {
+    binds()
+    names()
+    options_read()
+    options_set()
+    nodelay_acts()
+    keepalive_times()
+    refused_options()
+    stat_and_the_rest()
+}
+
+/// The port of an address answer.
+func port_of(w: &World, e: Int) -> Int {
+    (w.net.reply(e).bytes[8 + 2] as Int) | ((w.net.reply(e).bytes[8 + 3] as Int) << 8)
+}
+
+func binds() {
+    var w = World.up(8)
+    let a = w.socket(1)
+    let b = w.socket(2)
+    let e1 = w.ask(a, &Request.bind(&addr(10, 0, 0, 3, 80)), 1)
+    check(w.says(e1, NsErr.EADDRNOTAVAIL), "an address that is not ours")
+    w.net.release(e1)
+    let e2 = w.ask(a, &Request.bind(&addr(127, 0, 0, 1, 80)), 1)
+    check(w.says(e2, NsErr.Ok) && port_of(&w, e2) == 80, "127.0.0.1 is ours")
+    w.net.release(e2)
+    let e3 = w.ask(b, &Request.bind(&addr(0, 0, 0, 0, 80)), 2)
+    check(w.says(e3, NsErr.EADDRINUSE), "any overlaps 127.0.0.1")
+    w.net.release(e3)
+    let e4 = w.ask(b, &Request.bind(&addr(10, 0, 0, 1, 81)), 2)
+    check(w.says(e4, NsErr.Ok), "the interface's address is ours")
+    w.net.release(e4)
+    let c = w.socket(3)
+    let e5 = w.ask(c, &Request.bind(&addr(0, 0, 0, 0, 0)), 3)
+    check(w.says(e5, NsErr.Ok) && port_of(&w, e5) >= 49_152, "port 0 is a port of the dynamic range")
+    let first = port_of(&w, e5)
+    w.net.release(e5)
+    let d = w.socket(4)
+    let e6 = w.ask(d, &Request.bind(&addr(0, 0, 0, 0, 0)), 4)
+    check(w.says(e6, NsErr.Ok) && port_of(&w, e6) != first, "and another's is another")
+    w.net.release(e6)
+    let e7 = w.ask(c, &Request.bind(&addr(0, 0, 0, 0, 90)), 3)
+    check(w.says(e7, NsErr.EINVAL), "a socket binds once")
+    w.net.release(e7)
+    // A listener without a bind has the port the stack chose.
+    let l = w.socket(5)
+    let e8 = w.ask(l, &Request.listen(4), 5)
+    check(w.says(e8, NsErr.Ok), "a listen with no bind")
+    w.net.release(e8)
+    let n = w.ask(l, &Request.sock_name(0), 5)
+    check(port_of(&w, n) >= 49_152, "listens on a port of the dynamic range")
+    w.net.release(n)
+    // A closed socket gives its port back.
+    w.close(a)
+    let f = w.socket(6)
+    let e9 = w.ask(f, &Request.bind(&addr(0, 0, 0, 0, 80)), 6)
+    check(w.says(e9, NsErr.Ok), "the port was given back")
+    w.net.release(e9)
+    w.close(b)
+    w.close(c)
+    w.close(d)
+    w.close(l)
+    w.close(f)
+    w.ends_empty()
+}
+
+func names() {
+    var w = World.up(8)
+    let p = w.pair(1, PEER)
+    let local = w.ask(p.sock, &Request.sock_name(0), 1)
+    check(w.says(local, NsErr.Ok) && w.net.reply(local).bytes[8 + 8] == 10 &&
+          w.net.reply(local).bytes[8 + 11] == 1 && port_of(&w, local) >= 49_152, "the local name is the interface's, with a port")
+    w.net.release(local)
+    let remote = w.ask(p.sock, &Request.sock_name(1), 1)
+    check(w.says(remote, NsErr.Ok) && port_of(&w, remote) == 7000 && w.net.reply(remote).bytes[8 + 11] == 2,
+          "the peer's name")
+    w.net.release(remote)
+    let bad = w.ask(p.sock, &Request.sock_name(2), 1)
+    check(w.says(bad, NsErr.EINVAL), "no other name")
+    w.net.release(bad)
+    w.close(p.sock)
+    w.ends_empty()
+}
+
+/// The value an option answers.
+func opt(w: &var World, slot: Int, level: UInt64, name: UInt64) -> Int {
+    let e = w.ask(slot, &Request.get_opt(level, name), 1)
+    var v = -1
+    if w.says(e, NsErr.Ok) { v = w.count(e) }
+    w.net.release(e)
+    v
+}
+
+func options_read() {
+    var w = World.up(8)
+    let p = w.pair(1, PEER)
+    let l = w.listener(2, 80, 4)
+    let v1 = opt(&var w, p.sock, SOL_SOCKET, 3)
+    check(v1 == 1, "SO_TYPE is a stream")
+    let v2 = opt(&var w, p.sock, SOL_SOCKET, 30)
+    let v3 = opt(&var w, l, SOL_SOCKET, 30)
+    check(v2 == 0 && v3 == 1, "SO_ACCEPTCONN says which listens")
+    let v4 = opt(&var w, p.sock, SOL_SOCKET, 4)
+    check(v4 == 0, "SO_ERROR is 0")
+    let send = opt(&var w, p.sock, SOL_SOCKET, 7)
+    let receive = opt(&var w, p.sock, SOL_SOCKET, 8)
+    check(send == 2048 && receive == 4096, "the buffers are the stack's")
+    let idle = opt(&var w, p.sock, IPPROTO_TCP, 4)
+    let interval = opt(&var w, p.sock, IPPROTO_TCP, 5)
+    let probes = opt(&var w, p.sock, IPPROTO_TCP, 6)
+    check(idle == 7200 && interval == 75 && probes == 9, "the keep-alive times are the stack's")
+    w.close(p.sock)
+    w.close(l)
+    w.ends_empty()
+}
+
+/// Sets an option and answers what the server says it is now.
+func set(w: &var World, slot: Int, level: UInt64, name: UInt64, value: UInt64) -> NsErr {
+    let e = w.ask(slot, &Request.set_opt(level, name, value), 1)
+    let st = w.net.status(e)
+    if st == NsErr.Ok { check(w.count(e) == (value as Int), "a set answers the value it made") }
+    w.net.release(e)
+    st
+}
+
+func options_set() {
+    var w = World.up(8)
+    let p = w.pair(1, PEER)
+    let v5 = set(&var w, p.sock, SOL_SOCKET, 2, 1)
+    let v6 = opt(&var w, p.sock, SOL_SOCKET, 2)
+    check(v5 == NsErr.Ok && v6 == 1, "SO_REUSEADDR is kept")
+    let v7 = set(&var w, p.sock, SOL_SOCKET, 9, 1)
+    let v8 = opt(&var w, p.sock, SOL_SOCKET, 9)
+    check(v7 == NsErr.Ok && v8 == 1, "SO_KEEPALIVE is kept")
+    let v9 = set(&var w, p.sock, SOL_SOCKET, 9, 0)
+    let v10 = opt(&var w, p.sock, SOL_SOCKET, 9)
+    check(v9 == NsErr.Ok && v10 == 0, "and turned off")
+    let v11 = set(&var w, p.sock, IPPROTO_TCP, 1, 1)
+    let v12 = opt(&var w, p.sock, IPPROTO_TCP, 1)
+    check(v11 == NsErr.Ok && v12 == 1, "TCP_NODELAY is kept")
+    w.close(p.sock)
+    w.ends_empty()
+}
+
+/// Two short writes, served and not carried: how many segments the server
+/// sent for them.
+func segments(w: &var World, slot: Int) -> Int {
+    let a = w.call(slot, &Request.write(10), 1, Lent.counting(10, 0), Lent.absent())
+    let _ = w.serve()
+    w.net.release(a)
+    let b = w.call(slot, &Request.write(10), 1, Lent.counting(10, 10), Lent.absent())
+    let _ = w.serve()
+    w.net.release(b)
+    let n = w.pa.frames.len()
+    w.pump()
+    n
+}
+
+/// With no-delay a short segment goes at once, though one is in flight;
+/// without it the second waits for the first's acknowledgment.
+func nodelay_acts() {
+    var w = World.up(8)
+    let p = w.pair(1, PEER)
+    let q = w.pair(2, 7001)
+    let v13 = set(&var w, q.sock, IPPROTO_TCP, 1, 1)
+    check(v13 == NsErr.Ok, "no-delay on one")
+    check(segments(&var w, p.sock) == 1, "the second short segment waits for the first's acknowledgment")
+    check(segments(&var w, q.sock) == 2, "and with no-delay it goes at once")
+    let _ = w.swallow(p.peer)
+    let _ = w.swallow(q.peer)
+    w.close(p.sock)
+    w.close(q.sock)
+    w.ends_empty()
+}
+
+func keepalive_times() {
+    var w = World.up(8)
+    let p = w.pair(1, PEER)
+    let v14 = set(&var w, p.sock, IPPROTO_TCP, 4, 30)
+    let v15 = opt(&var w, p.sock, IPPROTO_TCP, 4)
+    check(v14 == NsErr.Ok && v15 == 30, "TCP_KEEPIDLE")
+    let v16 = set(&var w, p.sock, IPPROTO_TCP, 5, 10)
+    let v17 = opt(&var w, p.sock, IPPROTO_TCP, 5)
+    check(v16 == NsErr.Ok && v17 == 10, "TCP_KEEPINTVL")
+    let v18 = set(&var w, p.sock, IPPROTO_TCP, 6, 3)
+    let v19 = opt(&var w, p.sock, IPPROTO_TCP, 6)
+    check(v18 == NsErr.Ok && v19 == 3, "TCP_KEEPCNT")
+    let v20 = set(&var w, p.sock, IPPROTO_TCP, 4, 0)
+    check(v20 == NsErr.EINVAL, "a time of 0 is refused")
+    let v21 = set(&var w, p.sock, IPPROTO_TCP, 5, 0xFFFF_FFFF)
+    check(v21 == NsErr.EINVAL, "one past the stack's most is refused")
+    let v22 = set(&var w, p.sock, IPPROTO_TCP, 6, 0)
+    check(v22 == NsErr.EINVAL, "no probes is refused")
+    let v23 = set(&var w, p.sock, IPPROTO_TCP, 6, 500)
+    check(v23 == NsErr.EINVAL, "too many is refused")
+    let v24 = opt(&var w, p.sock, IPPROTO_TCP, 4)
+    check(v24 == 30, "and nothing changed")
+    w.close(p.sock)
+    w.ends_empty()
+}
+
+func refused_options() {
+    var w = World.up(8)
+    let p = w.pair(1, PEER)
+    let v25 = set(&var w, p.sock, SOL_SOCKET, 20, 1_000_000)
+    check(v25 == NsErr.ENOPROTOOPT, "a receive timeout is not acted on")
+    let v26 = set(&var w, p.sock, SOL_SOCKET, 21, 1_000_000)
+    check(v26 == NsErr.ENOPROTOOPT, "nor a send timeout")
+    let v27 = set(&var w, p.sock, SOL_SOCKET, 4, 0)
+    check(v27 == NsErr.ENOPROTOOPT, "SO_ERROR is read only")
+    let v28 = set(&var w, p.sock, SOL_SOCKET, 3, 1)
+    check(v28 == NsErr.ENOPROTOOPT, "so is SO_TYPE")
+    let v29 = set(&var w, p.sock, SOL_SOCKET, 7, 8192)
+    check(v29 == NsErr.ENOPROTOOPT, "a buffer's size is the stack's")
+    let v30 = set(&var w, p.sock, SOL_SOCKET, 99, 1)
+    check(v30 == NsErr.ENOPROTOOPT, "an option unknown")
+    let v31 = set(&var w, p.sock, 17, 1, 1)
+    check(v31 == NsErr.ENOPROTOOPT, "a level unknown")
+    let v32 = opt(&var w, p.sock, SOL_SOCKET, 20)
+    check(v32 == -1, "and a get of one is as refused")
+    let wide = w.ask(p.sock, &Request.set_opt(SOL_SOCKET, 2, 0x1_0000_0000), 1)
+    check(w.says(wide, NsErr.EINVAL), "a value past 32 bits is refused")
+    w.net.release(wide)
+    var r = Request.get_opt(SOL_SOCKET, 2)
+    r.d = 2
+    let two = w.ask(p.sock, &r, 1)
+    check(w.says(two, NsErr.EINVAL), "a set that is neither a get nor a set")
+    w.net.release(two)
+    w.close(p.sock)
+    w.ends_empty()
+}
+
+func stat_and_the_rest() {
+    var w = World.up(8)
+    let p = w.pair(1, PEER)
+    let st = w.ask(p.sock, &Request.fstat(), 1)
+    check(w.says(st, NsErr.Ok), "fstat")
+    let rec = try! Reply.stat_of(&w.net.reply(st))
+    check(rec.kind == FileKind.Socket && rec.dev == 0x50C7, "a socket, of the server's device")
+    w.net.release(st)
+    let seek = w.ask(p.sock, &Request.seek(0, 0), 1)
+    check(w.says(seek, NsErr.ESPIPE), "a socket does not seek")
+    w.net.release(seek)
+    let ioc = w.ask(p.sock, &Request.ioctl(0x5401), 1)
+    check(w.says(ioc, NsErr.ENOTTY), "and is no terminal")
+    w.net.release(ioc)
+    let tr = w.ask(p.sock, &Request.truncate(0), 1)
+    check(w.says(tr, NsErr.EINVAL), "or a file")
+    w.net.release(tr)
+    let ex = w.ask(p.sock, &Request.make_pipe(0), 1)
+    check(w.says(ex, NsErr.EINVAL), "an op of a service is refused")
+    w.net.release(ex)
+    let gone = w.ask(40, &Request.fstat(), 1)
+    check(w.says(gone, NsErr.EBADF), "a connection that is no socket")
+    w.net.release(gone)
+    w.close(p.sock)
+    w.ends_empty()
+}
