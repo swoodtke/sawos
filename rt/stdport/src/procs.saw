@@ -15,7 +15,7 @@
 //! made by the thread that calls the seam.
 
 import nsproto.{FileKind, NsErr, Request}
-import procproto.{ARG_MAX, Errno, FD_ROOM, FLAG_SETPGROUP, FLAG_SETSID, FdKind, ProcBody, ProcOp, ProcRequest, Reply}
+import procproto.{ARG_MAX, Errno, FD_ROOM, FLAG_EXEC, FLAG_SETPGROUP, FLAG_SETSID, FdKind, ProcBody, ProcOp, ProcRequest, Reply}
 import sos.{Memory, PipeAreas, PipeMsg, PipeHandles, PipeReply, PipeOutlet, SosStatus}
 import sosstd.core.{Core, Lease}
 import sosstd.kernel.{Conn, Failure, Opened, Target}
@@ -34,6 +34,7 @@ import sosstdstart.{EnvError, EnvTable, ends_by, default_set}
 import sosstdstart.tags.{TAG_BAD_DESCRIPTOR, TAG_DENIED, TAG_EXHAUSTED, TAG_INVALID, TAG_IO_FAILED, TAG_NOT_DIRECTORY,
                          TAG_NOT_FOUND, TAG_NOT_EXECUTABLE, TAG_OTHER, TAG_TOO_LARGE, TAG_UNSUPPORTED, TAG_WOULD_BLOCK, tag_of}
 import sosstdproc.lock.{Cell}
+import sosstdproc.{Signals}
 
 /// What a launch that could not execute its program answers: its tag biased by
 /// this, and a directory that could not be entered by that.
@@ -131,6 +132,27 @@ extension PortLine: ProcLine {
         let reply = ProcBody(bytes: msg.bytes)
         return try Reply.decode(req.op(), &reply, msg.len) catch { return LineFailure.Broken }
     }
+
+    func pump(&self, signals: &Signals) unsafe {
+        let read = FuncPointer<() sync -> Int>.from_raw(PUMP_AT as UnsafePointer<UInt8>)
+        let _ = read()
+    }
+
+    func pause(&self) unsafe {
+        __saw_rt_thread_yield()
+    }
+}
+
+extern "C" {
+    func __saw_rt_thread_yield() safe
+}
+
+/// The function that takes the signal pipe's messages off, by address: it marks
+/// tasks through the reactor, which reads this module, so the start binds it.
+unsafe static var PUMP_AT: UInt = 0
+
+public func bind_pump(at: UInt) unsafe {
+    PUMP_AT = at
 }
 
 /// The deadline of a wait that has none.
@@ -236,6 +258,15 @@ public func proc_tag(error: &ProcError) -> Int {
         case Absent -> return TAG_UNSUPPORTED,
         case Gone -> return TAG_IO_FAILED,
         case Broken -> return TAG_IO_FAILED,
+    }
+}
+
+/// The raw code of a failure of `procd`: the errno it answered with, and 0 for a
+/// failure that has none (no `procd`, a gone one, a call that did not go).
+public func proc_code(error: &ProcError) -> Int {
+    match error {
+        case Refused(errno) -> return errno as UInt8 as Int,
+        case _ -> return 0,
     }
 }
 
@@ -537,20 +568,44 @@ func rt_proc_start(request: UnsafePointer<Int>) unsafe -> Int {
     if joins && (leads || words[10] < 1) {
         return answer(TAG_INVALID, 0)
     }
+    var held = Vector<Held>()
+    let launched = launch(words, flags, false, &var held)
+    release_all(&held)
+    launched
+}
+
+/// This process turned into the program the twelve words of `request` describe,
+/// as `__saw_rt_proc_start` reads them: it answers only a failure, and a failed
+/// one leaves the process as it was (what an exec takes hold of is a lease for
+/// each file, an image kept for the program and, in `procd`, a half-built
+/// spawn, each given back on every way out). A group or a session needs a
+/// parent that stays, and is refused before anything is asked.
+@export("__saw_rt_proc_replace")
+func rt_proc_replace(request: UnsafePointer<Int>) unsafe -> Int {
+    let words = request
+    let flags = words[9]
+    if (flags & ~(FLAG_NO_INHERIT | FLAG_IGNORE)) != 0 {
+        return answer(TAG_INVALID, 0)
+    }
+    var held = Vector<Held>()
+    let launched = launch(words, flags, true, &var held)
+    release_all(&held)
+    // A process `procd` has replaced is not here to see its answer.
+    if launched >= 0 {
+        return answer(TAG_IO_FAILED, 0)
+    }
+    launched
+}
+
+/// The body of `rt_proc_start` and, with `replace`, of `rt_proc_replace`, with
+/// every lease in `held` for it to give back: the child's pid, or the negated
+/// tag.
+func launch(words: UnsafePointer<Int>, flags: Int, replace: Bool, held: &var Vector<Held>) unsafe -> Int {
     var ignored: UInt64 = 0
     if (flags & FLAG_IGNORE) != 0 {
         let set = try ignored_set(words[11]) catch { return answer(error, 0) }
         ignored = set
     }
-    var held = Vector<Held>()
-    let launched = launch(words, flags, ignored, &var held)
-    release_all(&held)
-    launched
-}
-
-/// The body of `rt_proc_start`, with every lease in `held` for it to give back:
-/// the child's pid, or the negated tag.
-func launch(words: UnsafePointer<Int>, flags: Int, ignored: UInt64, held: &var Vector<Held>) unsafe -> Int {
     // The streams and the passed descriptors, held before anything is opened.
     let count = words[8]
     let pairs = (words[7] as UInt) as UnsafePointer<Int>
@@ -645,7 +700,9 @@ func launch(words: UnsafePointer<Int>, flags: Int, ignored: UInt64, held: &var V
     }
     var pgroup = 0
     var spawn_flags: UInt32 = 0
-    if (flags & FLAG_NEW_SESSION) != 0 {
+    if replace {
+        spawn_flags = FLAG_EXEC
+    } else if (flags & FLAG_NEW_SESSION) != 0 {
         spawn_flags = FLAG_SETSID
     } else if (flags & FLAG_NEW_GROUP) != 0 {
         spawn_flags = FLAG_SETPGROUP
@@ -675,13 +732,16 @@ func spawn_answer(why: &SpawnError) -> Int {
             if p == PlanError.Fds {
                 return answer(TAG_BAD_DESCRIPTOR, 0)
             }
+            if p == PlanError.Flags {
+                return answer(TAG_INVALID, 0)
+            }
             return answer(TAG_EXHAUSTED, 0)
         },
         case Failed(e) -> {
             if is_exec_failure(&e) {
-                return answer(EXEC_FAILED_BIAS + proc_tag(&e), 0)
+                return answer(EXEC_FAILED_BIAS + proc_tag(&e), proc_code(&e))
             }
-            return answer(proc_tag(&e), 0)
+            return answer(proc_tag(&e), proc_code(&e))
         },
     }
 }
@@ -736,7 +796,7 @@ func rt_proc_exit_status(pid: Int) unsafe -> Int {
     let line = PortLine()
     match port()[0].procs.status(&line, pid) {
         case Ok(state) -> return status_answer(&state),
-        case Err(e) -> return answer(proc_tag(&e), 0),
+        case Err(e) -> return answer(proc_tag(&e), proc_code(&e)),
     }
 }
 
@@ -750,7 +810,7 @@ func rt_proc_reap(pid: Int) unsafe -> Int {
                 case Ended(_) -> return 0,
             }
         },
-        case Err(e) -> return answer(proc_tag(&e), 0),
+        case Err(e) -> return answer(proc_tag(&e), proc_code(&e)),
     }
 }
 
@@ -790,7 +850,7 @@ func rt_proc_signal(pid: Int, group: Int, signal: Int) unsafe -> Int {
     }
     match sent {
         case Ok(_) -> return 0,
-        case Err(e) -> return answer(proc_tag(&e), 0),
+        case Err(e) -> return answer(proc_tag(&e), proc_code(&e)),
     }
 }
 
@@ -821,11 +881,11 @@ func rt_proc_group_running(group: Int) unsafe -> Int {
                 case Ended(_) -> {},
             }
         },
-        case Err(e) -> return answer(proc_tag(&e), 0),
+        case Err(e) -> return answer(proc_tag(&e), proc_code(&e)),
     }
     match port()[0].procs.group_runs(&line, group) {
         case Ok(runs) -> return if runs { 1 } else { 0 },
-        case Err(e) -> return answer(proc_tag(&e), 0),
+        case Err(e) -> return answer(proc_tag(&e), proc_code(&e)),
     }
 }
 
@@ -856,7 +916,7 @@ func rt_proc_identity(out: UnsafePointer<Int>, count: Int) unsafe -> Int {
                 words[2] = there.group
                 words[3] = there.session
             },
-            case Err(e) -> return answer(proc_tag(&e), 0),
+            case Err(e) -> return answer(proc_tag(&e), proc_code(&e)),
         }
     }
     var n = count
@@ -877,7 +937,7 @@ func rt_proc_lead_group() unsafe -> Int {
     let line = PortLine()
     match port()[0].procs.lead_group(&line, kept_at()[0].pid) {
         case Ok(_) -> return 0,
-        case Err(e) -> return answer(proc_tag(&e), 0),
+        case Err(e) -> return answer(proc_tag(&e), proc_code(&e)),
     }
 }
 
@@ -896,6 +956,6 @@ func rt_proc_send(target: Int, group: Int, number: Int) unsafe -> Int {
     let line = PortLine()
     match port()[0].procs.signal(&line, target, group == 1, number) {
         case Ok(_) -> return 0,
-        case Err(e) -> return answer(proc_tag(&e), 0),
+        case Err(e) -> return answer(proc_tag(&e), proc_code(&e)),
     }
 }

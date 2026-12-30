@@ -2,6 +2,9 @@
 //! lock, a spawn from `SpawnBegin` to `SpawnGo`'s answer, the children's list and
 //! the set of signals `procd` ends the process by.
 //!
+//! An exec (`FLAG_EXEC`) is the same sequence, with the signal pipe read to its
+//! fence before `SpawnGo` (`send_spawn`).
+//!
 //! A process has one connection to `procd`, and a spawn is a sequence on it: any
 //! other request in the middle is answered `EINVAL` and the spawn is abandoned.
 //! With two threads that would happen, so one lock is held from `SpawnBegin` to
@@ -15,7 +18,7 @@
 //! runs the other threads' operations: there they find the lock taken, which is
 //! what the tests hold the code to.
 
-import procproto.{Errno, FDS_PER_MESSAGE, ProcRequest, Reply, SIGNAL_MAX, WNOHANG, WNOWAIT, piece_len}
+import procproto.{Errno, FDS_PER_MESSAGE, FLAG_EXEC, ProcRequest, Reply, SIGNAL_MAX, WNOHANG, WNOWAIT, piece_len}
 import sosstdproc.children.{Children}
 import sosstdproc.error.{ProcError}
 import sosstdproc.line.{Carry, LineFailure, ProcLine}
@@ -138,7 +141,7 @@ extension Procs {
                                                    between: &var B) unsafe -> Result<Int, SpawnError> {
         let plan = try make_plan(&spec) catch { return SpawnError.Plan(error) }
         borrow var held = self.line.lock() {
-            return send_spawn(&line, &spec, &plan, &var between)
+            return send_spawn(&line, &self.signals, &spec, &plan, &var between)
         }
     }
 
@@ -346,11 +349,55 @@ func looked<L: ProcLine>(line: &L, pid: Int, options: UInt32) unsafe -> Result<C
     return ChildState.Ended(reply.status)
 }
 
+/// Wait until the signal pipe has been read up to the fence an exec's
+/// `SpawnBegin` made `procd` post, `mark` being the fences read before it was
+/// sent: whichever thread read it, every signal ahead of it is counted for its
+/// watch. False when the pipe has no sender left, so that no fence will come.
+///
+/// The fence read may be an earlier try's, left in the pipe when that try was
+/// refused after its `SpawnBegin`. That does no harm: a read takes the ring
+/// empty, so what stood ahead of either fence has been counted; what `procd`
+/// could not post (a full ring) is its backlog, which it holds from the new
+/// `SpawnBegin` and gives to the new image, or back to the old pipe once if
+/// the exec is refused. A signal is in the ring or in the backlog, never both,
+/// so none is counted for the old watch and held for the new image too.
+func await_fence<L: ProcLine>(line: &L, signals: &Signals, mark: Int) unsafe -> Bool {
+    while {
+        line.pump(&signals)
+        if signals.fenced(mark) {
+            return true
+        }
+        if signals.closed() {
+            return false
+        }
+        line.pause()
+    }
+}
+
 /// The requests of a spawn, with the lock held. A failure after `SpawnBegin`
 /// was taken sends `clear`, which `procd` answers `EINVAL` if the spawn is
 /// still half built, and which leaves nothing half built.
-func send_spawn<L: ProcLine, B: Between>(line: &L, spec: &SpawnSpec, plan: &Plan,
+///
+/// An exec (`FLAG_EXEC`) is the same sequence. From its `SpawnBegin` `procd`
+/// holds the signals that arrive and posts a fence into the signal pipe behind
+/// those already there; the fence is read before `SpawnGo`, so that every
+/// signal ahead of it is counted for its watch and none is left in the pipe for
+/// the new program, and no set of pending signals is sent. A refusal at any
+/// step is `clear`ed like a spawn's, and `procd` then gives the held signals
+/// back to the old pipe, where the pumps count them once; nothing else of this
+/// process was touched, since the request is made of copies (the files are
+/// leases, the image a kept entry) and the lock is released on every way out.
+///
+/// `SpawnGo` is the point of no return, on `procd`'s side: it kills the old
+/// image once it has made the new one, and answers a request it has served
+/// nothing. Every refusal that comes back is from ahead of that point, where
+/// the old image is whole; past it nothing can fail that this process would
+/// see, since it is not here to see it (a new image that cannot start ends the
+/// process by `SIGKILL`, in `procd`).
+func send_spawn<L: ProcLine, B: Between>(line: &L, signals: &Signals, spec: &SpawnSpec, plan: &Plan,
                                          between: &var B) unsafe -> Result<Int, SpawnError> {
+    let exec = (spec.flags & FLAG_EXEC) != 0
+    let mark = signals.fences()
     let length = plan.block.len()
     let first = piece_len(length, 0)
     // A child starts with every signal at its default and none blocked, whatever
@@ -396,6 +443,13 @@ func send_spawn<L: ProcLine, B: Between>(line: &L, spec: &SpawnSpec, plan: &Plan
         from = from + n
     }
     between.before(2)
+    if exec {
+        if not await_fence(&line, &signals, mark) {
+            clear(&line)
+            return SpawnError.Failed(ProcError.Gone)
+        }
+        between.before(3)
+    }
     let went = plain(&line, &ProcRequest.SpawnGo(0))
     let reply = try went catch {
         clear(&line)

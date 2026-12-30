@@ -1,0 +1,316 @@
+// A program turned into another in place, through Saw's standard library and
+// nothing of this system: `Command.exec` makes the process the program, with
+// the same pid, and returns only a failure, with the process as it was. The
+// program starts itself as its own children (the first argument names what a
+// child does) and says what it finds, line by line. The same lines are the
+// output on a Mac and on sawos.
+//
+// With no argument it is the parent, and what it does is, in this order:
+//   execpipe a child that holds the writing end of the parent's pipe, with a
+//           second thread running, and becomes a program that does not have
+//           it: the parent's read comes to its end once the new program runs,
+//           which it does not while the old program lives;
+//   become  a child that starts a child of a command, says its own pid and
+//           turns itself into the program of the same command: the program
+//           has the pid, and everything else a child of the command has
+//           (directory, environment, passed file, the signal ignored);
+//   fails   a child that watches a signal, sends it to itself, holds a file,
+//           the directory and a child of its own, fails an exec in each way
+//           and finds all of it as it was, and then starts a program.
+
+import std.data.{Data}
+import std.directory.{Directory}
+import std.env.{Env}
+import std.file.{File}
+import std.path.{Path}
+import std.process.{Child, Command, Process}
+import std.signal.{Signal, SignalWatch, SystemSignal}
+import std.systemerror.{SystemError, SystemErrorKind}
+import std.thread.{Thread}
+
+/// The number the parent's pipe has in the child of `execpipe`.
+static PIPE_NUMBER: Int = 4
+
+func file_path() -> Path {
+    Path(s: "/tmp/std-exec.txt")
+}
+
+func command(mode: String) -> Command {
+    var c = Command(program: me())
+    try! c.arg(mode)
+    move c
+}
+
+func text_of(data: Data) -> String {
+    try! data.to_string()
+}
+
+func data_of(text: String) -> Data {
+    try! text.to_data()
+}
+
+/// The path of this program, absolute: the directory a command starts in is
+/// not always this one.
+func me() -> String {
+    let named = try! Env.argument(0)
+    if named.starts_with("/") {
+        return named
+    }
+    let here = try! Directory.current()
+    "{here.shown()}/{named}"
+}
+
+func main() -> Int {
+    let mode = try Env.argument(1) catch { "parent" }
+    if mode == "become" {
+        return become()
+    }
+    if mode == "tell" {
+        return tell()
+    }
+    if mode == "fails" {
+        return fails()
+    }
+    if mode == "execpipe" {
+        return execpipe()
+    }
+    if mode == "held" {
+        return held()
+    }
+    if mode == "sleeper" {
+        return sleeper()
+    }
+    parent()
+    return 0
+}
+
+// The program the exec and the spawn make: its directory, environment, passed
+// file and ignored signal are the command's.
+func told(program: String) -> Command {
+    var c = Command(program: program)
+    try! c.arg("tell")
+    try! c.env("EXEC_ADDED", "added")
+    try! c.remove_env("EXEC_GONE")
+    c.working_directory(Path(s: "/tmp"))
+    try! c.pass(try! File.open(Path(s: "/dev/null")), 7)
+    try! c.ignore_signal(SystemSignal.named("USR2")!)
+    move c
+}
+
+/// What the command printed on its standard output.
+func said(c: &Command) -> String {
+    let out = try! c.output()
+    out.stdout.trim()
+}
+
+func described(error: SystemError) -> String {
+    "{error.kind()}"
+}
+
+// The children.
+
+/// Says what the program of `told` finds, as one line.
+func tell() -> Int {
+    let here = try! Directory.current()
+    let added = try Env.get("EXEC_ADDED") catch { "-" }
+    let gone = try Env.get("EXEC_GONE") catch { "-" }
+    let kept = try Env.get("EXEC_KEPT") catch { "-" }
+    var open = ""
+    var n = 3
+    while n < 12 {
+        match File.inherited(n) {
+            case Ok(_) -> open = "{open}{n},",
+            case Err(_) -> {},
+        }
+        n = n + 1
+    }
+    print("tell cwd_is_tmp={here.shown().ends_with("/tmp")} env={added},{gone},{kept} usr2_ignored={Signal.User2.is_ignored()} open={open} pid={Process.id()}")
+    return 0
+}
+
+/// Starts a child of `told`, says its own pid and turns into the same program.
+func become() -> Int {
+    try! Env.set("EXEC_GONE", "here")
+    try! Env.set("EXEC_KEPT", "kept")
+    print("child: {said(&told(me()))}")
+    print("old pid={Process.id()}")
+    let c = told(me())
+    try c.exec() catch {
+        print("failed: {error}")
+        return 1
+    }
+}
+
+extern "C" {
+    // How a thread sleeps on every system: `sleep` parks a task, and the body
+    // of a thread is none.
+    func __saw_rt_sleep_ns(ns: UInt64) safe
+}
+
+/// Runs for as long as its program does.
+func spin() -> Int {
+    while {
+        __saw_rt_sleep_ns(1_000_000)
+    }
+}
+
+/// Holds the writing end of the parent's pipe as number 4, runs a second
+/// thread, says it is there and becomes `held`, which is given no pipe.
+func execpipe() -> Int {
+    var out = try! File.inherited(PIPE_NUMBER)
+    var thread = try! Thread.spawn { spin() }
+    thread.detach()
+    let _ = try! out.write(data_of("old"))
+    var c = command("held")
+    try c.exec() catch {
+        print("execpipe: failed: {error}")
+        return 1
+    }
+}
+
+/// The new program: waits for its standard input to end.
+func held() -> Int {
+    var input = File.stdin()
+    while {
+        let bytes = try! input.read(16)
+        if bytes.is_empty() {
+            break
+        }
+    }
+    print("held: its standard input ended")
+    return 0
+}
+
+/// A child that waits for its standard input to end.
+func sleeper() -> Int {
+    var input = File.stdin()
+    var n = 0
+    while {
+        let bytes = try! input.read(16)
+        if bytes.is_empty() {
+            break
+        }
+        n = n + bytes.len()
+    }
+    print("sleeper: read {n} bytes, then the end")
+    return 0
+}
+
+/// Whether `result` of an exec is the failure of `kind`.
+func refused_as(result: Result<Never, SystemError>, kind: SystemErrorKind) -> Bool {
+    match result {
+        case Ok(_) -> false,
+        case Err(e) -> e.kind() == kind,
+    }
+}
+
+func kind_of(result: Result<Never, SystemError>) -> String {
+    match result {
+        case Ok(_) -> "started",
+        case Err(e) -> "{e.kind()}",
+    }
+}
+
+/// Fails an exec in each way a program does, holding a watch, a file, a
+/// directory and a child, and finds each as it was.
+func fails() -> Int {
+    try! Directory.set_current(Path(s: "/tmp"))
+    let made = try! File.create(file_path())
+    let _ = try! made.write(data_of("from the file"))
+    let _ = move made
+    var held = try! File.open(file_path())
+    let watch = try! SignalWatch.watch(Signal.User1)
+    let (reader, writer) = try! File.pipe()
+    var c = Command(program: me())
+    try! c.arg("sleeper")
+    try! c.redirect_stdin(&reader)
+    let child = try! c.spawn()
+    let _ = move reader
+    try! Signal.User1.send_to_self()
+
+    var missing = Command(program: "/nonesuch/program")
+    print("fails: a program that is not there: {kind_of(missing.exec())}")
+    var dir = Command(program: "/tmp")
+    print("fails: a directory as the program: {kind_of(dir.exec())}")
+    var away = Command(program: me())
+    away.working_directory(Path(s: "/nonesuch"))
+    print("fails: a directory that is not there: {kind_of(away.exec())}")
+    var piped = Command(program: me())
+    piped.new_process_group()
+    print("fails: a new group: {kind_of(piped.exec())}")
+
+    try! watch.next()
+    print("fails: the signal sent before the failures came")
+    let here = try! Directory.current()
+    let in_tmp = here.shown().ends_with("/tmp")
+    print("fails: the directory is still /tmp: {in_tmp}")
+    let again = try! held.read(64)
+    print("fails: the file reads '{try! again.to_string()}'")
+    try! Signal.User1.send_to_self()
+    try! watch.next()
+    print("fails: a signal sent after them comes too")
+    let _ = try! writer.write(data_of("ping"))
+    let _ = move writer
+    print("fails: the child {try! child.wait()}")
+    print("fails: a spawn after them: {without_pid(said(&told(me())))}")
+    let _ = File.remove(file_path())
+    return 0
+}
+
+// The parent.
+
+func execpipe_scene() {
+    let (made, writer) = try! File.pipe()
+    let (gate, opener) = try! File.pipe()
+    var c = command("execpipe")
+    try! c.pass(move writer, PIPE_NUMBER)
+    try! c.redirect_stdin(&gate)
+    let child = try! c.spawn()
+    let _ = move gate
+    var reader = move made
+    print("execpipe: the old program wrote '{text_of(try! reader.read(64))}'")
+    // The write end is the old program's alone; the end comes when it is gone.
+    let end = try! reader.read(64)
+    print("execpipe: the end of the pipe came: {end.is_empty()}")
+    let _ = move opener
+    print("execpipe: the child {try! child.wait()}")
+}
+
+func without_pid(line: String) -> String {
+    match line.last_index_of(" pid=") {
+        case Some(at) -> line.substring(0, at),
+        case None -> line,
+    }
+}
+
+func parent() {
+    execpipe_scene()
+    var c = Command(program: me())
+    try! c.arg("become")
+    let lines = try! said(&c).split("\n")
+    if lines.len() != 3 {
+        print("become: printed {lines.len()} lines")
+        return
+    }
+    let child = lines[0].substring(7, lines[0].len())
+    let old = lines[1].substring(4, lines[1].len())
+    let program = lines[2]
+    let tail = " {old}"
+    print("become: the program has this process's pid: {program.ends_with(tail)}")
+    print("become: as a child of the same command has it, but for the pid: {without_pid(child) == without_pid(program)}")
+    let ignores = program.contains(" usr2_ignored=true ")
+    let directory = program.contains(" cwd_is_tmp=true ")
+    let environment = program.contains(" env=added,-,kept ")
+    print("become: it ignores USR2, is in /tmp, has the environment's changes: {ignores} {directory} {environment}")
+    let passed = program.contains(" open=7, ")
+    print("become: its descriptors are the one passed: {passed}")
+    var f = Command(program: me())
+    try! f.arg("fails")
+    let out = try! f.output()
+    let said_lines = try! out.stdout.trim().split("\n")
+    var i = 0
+    while i < said_lines.len() {
+        print("{said_lines[i]}")
+        i = i + 1
+    }
+}

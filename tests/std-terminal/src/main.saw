@@ -11,6 +11,8 @@
 //   signals  the signal keys kept: Ctrl-C ends the child by `SIGINT`
 //   panic    ended by a panic
 //   exit     ended by `Process.exit`, which drops nothing
+//   exec     goes raw, starts a thread, and turns itself into `after`, which
+//            reads a line: the raw mode is put back before it starts
 
 import std.console.{read_line}
 import std.env.{Env}
@@ -20,6 +22,7 @@ import std.process.{Command, Process}
 import std.signal.{SystemSignal}
 import std.systemerror.{SystemErrorKind}
 import std.terminal.{Terminal}
+import std.thread.{Thread}
 
 func main() -> Int {
     let mode = try Env.argument(1) catch { "parent" }
@@ -34,6 +37,12 @@ func main() -> Int {
     }
     if mode == "exit" {
         return ends_raw(true)
+    }
+    if mode == "exec" {
+        return ends_exec()
+    }
+    if mode == "after" {
+        return after_exec()
     }
     return parent()
 }
@@ -106,6 +115,56 @@ func ends_raw(by_exit: Bool) -> Int {
     panic("raw")
 }
 
+static RUNNING: Atomic<Int> = Atomic(0)
+
+extern "C" {
+    // How a thread sleeps on every system: `sleep` parks a task, and the body
+    // of a thread is none.
+    func __saw_rt_sleep_ns(ns: UInt64) safe
+}
+
+/// Runs for as long as its program does.
+func spin() -> Int {
+    RUNNING.store(1)
+    while {
+        __saw_rt_sleep_ns(1_000_000)
+    }
+}
+
+/// Goes raw, starts a thread that keeps running, and becomes `after`.
+func ends_exec() -> Int {
+    let held = terminal()
+    wait_foreground(&held)
+    let raw = try! held.raw()
+    var thread = try! Thread.spawn { spin() }
+    thread.detach()
+    while RUNNING.load() == 0 {
+        sleep(Duration.ms(1))
+    }
+    print("tstd: exec child is raw, with a thread running")
+    var c = Command(program: try! Env.argument(0))
+    try! c.arg("after")
+    try! c.arg("{Process.id()}")
+    try c.exec() catch {
+        print("tstd: exec failed: {error}")
+        return 1
+    }
+}
+
+/// What the program an exec made finds: the terminal cooked, so a line typed
+/// to it is edited. One that has not the pid of the program before it asks for
+/// nothing: that program is there still, and what is typed next is another's.
+func after_exec() -> Int {
+    if try! Env.argument(2) != "{Process.id()}" {
+        print("tstd: exec after: in a process of its own")
+        return 1
+    }
+    print("tstd: exec after: type a line")
+    let line = try! read_line()
+    print("tstd: exec after: the line is {line!}")
+    return 0
+}
+
 // -- the parent ----------------------------------------------------------------
 
 func parent() -> Int {
@@ -130,6 +189,7 @@ func parent() -> Int {
     scene(&held, who.group, "signals", "B")
     scene(&held, who.group, "panic", "C")
     scene(&held, who.group, "exit", "D")
+    scene(&held, who.group, "exec", "E")
     print("tstd: done")
     return 0
 }
@@ -148,7 +208,8 @@ func twice(held: &Terminal) {
 }
 
 /// Starts this program as `mode`, makes its group the foreground group, waits
-/// for it, takes the terminal back and reads a line.
+/// for it, takes the terminal back and reads a line. An exec that failed ends
+/// the program there, with nothing more asked for.
 func scene(held: &Terminal, own: Int, mode: String, label: String) {
     var c = Command(program: try! Env.argument(0))
     try! c.arg(mode)
@@ -161,6 +222,9 @@ func scene(held: &Terminal, own: Int, mode: String, label: String) {
     let back = try! held.foreground_group()
     print("tstd: {label}: the foreground group is this process's again: {back == own}")
     print("tstd: {label}: the child {status}")
+    if mode == "exec" && not status.success() {
+        Process.exit(1)
+    }
     print("tstd: {label}: type a line")
     let line = try! read_line()
     print("tstd: {label}: the line is {line!}")

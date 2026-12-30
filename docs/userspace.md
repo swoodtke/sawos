@@ -486,6 +486,22 @@ starts with every signal at its default and none blocked, whatever its parent
 ignores, catches or watches, but those `Command.ignore_signal` names, which it
 starts ignoring. One that names none is ended by `SIGHUP` as any program is.
 
+**It becomes another program.** `Command.exec` is the same exchange with
+`FLAG_EXEC` in `SpawnBegin`, so the pid, parent, group and session stay and the
+files, directory and signals are a plan that a refusal changes nothing of. A
+group, a session or a pipe in the command is refused before anything is asked.
+From `SpawnBegin` `procd` holds the signals that arrive and posts a fence into
+the signal pipe behind those already there; the client reads the pipe up to the
+fence, whichever thread takes it (a batch that began before the fence is waited
+for), so each signal ahead of it is counted for its watch, and sends `SpawnGo`
+with no pending set. A refusal gives the held signals back to the old pipe, once,
+and the spawn is cleared like a failed one; the connection's lock is held from
+`SpawnBegin` to the answer and given back on every way out. `SpawnGo` is the
+point of no return: `procd` kills the old image once the new one is made, which
+returns once it is torn down whole, so a raw terminal's description is closed
+before the new image starts, and a served exec is answered nothing. A script
+with no `#!` line is not executable; one with it is followed as for a spawn.
+
 A task waits for a child by a descriptor of its own (`rt/stdport/src/virtuals.saw`),
 which no server holds: the reactor's question is answered when the `SIGCHLD`
 that `procd` posts comes off the signal pipe, and a task that asks after the

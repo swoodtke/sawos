@@ -255,10 +255,19 @@ public func pump<M: Marker>(m: &M) unsafe {
     if at[0].outlet == None {
         return
     }
+    // A batch is counted from before its first message is taken to after its
+    // last is counted, so that an exec that waits for its fence knows no
+    // signal ahead of it is still in some thread's hand.
+    at[0].procs.signals.pump_begin()
     while {
         let taken = at[0].outlet!.take()
         match taken {
-            case Err(_) -> break,
+            case Err(status) -> {
+                if status == SosStatus.PeerClosed {
+                    at[0].procs.signals.pipe_closed()
+                }
+                break
+            },
             case Ok(pair) -> {
                 let (msg, request) = move pair
                 // The sender asks for no answer: its claim is already let go.
@@ -271,11 +280,12 @@ public func pump<M: Marker>(m: &M) unsafe {
                             let _ = at[0].procs.children.arrived(&m)
                         }
                     },
-                    case Fence -> {},
+                    case Fence -> at[0].procs.signals.fence_read(),
                 }
             },
         }
     }
+    at[0].procs.signals.pump_end()
 }
 
 static SIGCHLD: Int = 17

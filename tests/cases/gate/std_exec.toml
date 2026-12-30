@@ -1,0 +1,92 @@
+format = 1
+
+[[case]]
+name = "std_exec"
+# An ordinary Saw program that turns itself into another program in place
+# (`tests/std-exec`), built over the standard library's runtime and started by
+# `procd` (`tests/images/std_exec_arm64.toml`). `become`: a child starts a child
+# of a command, says its own pid and becomes the program of the same command,
+# which has the pid and what the child of the command has (the directory, the
+# environment's changes, a file at 7 and the signal ignored). `fails`: a child
+# that holds a watch, a file, its directory and a child of its own fails an exec
+# in each way, and finds each of them as it was, the signal it sent itself
+# before the failures among them, and then starts a program. `execpipe`: a child
+# that holds the write end of the parent's pipe and runs a second thread becomes
+# a program that is given no pipe: the parent's read comes to its end once the
+# old image is gone, which it never does while the old one lives. The same program
+# is built for the host and run, and what it prints is what the guest printed,
+# line for line.
+arches = ["arm64"]
+image-file = { arm64 = "std_exec_arm64.toml" }
+timeout-s = 180
+expect-out = [
+  "{banner}",
+  { lines = '''
+SOS posixrun: fd1: execpipe: the old program wrote 'old'
+SOS posixrun: fd1: execpipe: the end of the pipe came: true
+SOS posixrun: fd1: held: its standard input ended
+SOS posixrun: fd1: execpipe: the child exited with code 0
+SOS posixrun: fd1: become: the program has this process's pid: true
+SOS posixrun: fd1: become: as a child of the same command has it, but for the pid: true
+SOS posixrun: fd1: become: it ignores USR2, is in /tmp, has the environment's changes: true true true
+SOS posixrun: fd1: become: its descriptors are the one passed: true
+SOS posixrun: fd1: fails: a program that is not there: not found
+SOS posixrun: fd1: fails: a directory as the program: permission denied
+SOS posixrun: fd1: fails: a directory that is not there: not found
+SOS posixrun: fd1: fails: a new group: invalid argument
+SOS posixrun: fd1: fails: the signal sent before the failures came
+SOS posixrun: fd1: fails: the directory is still /tmp: true
+SOS posixrun: fd1: fails: the file reads 'from the file'
+SOS posixrun: fd1: fails: a signal sent after them comes too
+SOS posixrun: fd1: sleeper: read 4 bytes, then the end
+SOS posixrun: fd1: fails: the child exited with code 0
+SOS posixrun: fd1: fails: a spawn after them: tell cwd_is_tmp=true env=added,-,- usr2_ignored=true open=7,
+SOS posixrun: fd1: posixrun: /bin/std-exec status 0
+''' },
+]
+expect-absent = ["FAILED"]
+
+[case.same-as-host]
+package = "tests/std-exec"
+prefix = "SOS posixrun: fd1: "
+then = "posixrun: /bin/std-exec status 0"
+
+[[case]]
+name = "std_exec_mutant_spawned"
+# The seam starts the program as a child instead of replacing the process.
+like = "std_exec"
+red-by = ["missing expected output 'SOS posixrun: fd1: execpipe: the child exited with code 0"]
+
+[[case.mutate]]
+package = "rt/stdport"
+file = "src/procs.saw"
+old = "    if replace {\n        spawn_flags = FLAG_EXEC\n    } else if"
+new = "    if false {\n        spawn_flags = FLAG_EXEC\n    } else if"
+
+[[case]]
+name = "std_exec_mutant_directory"
+# The program that replaces the process starts in this process's directory, not
+# the command's.
+like = "std_exec"
+red-by = ["missing expected output 'SOS posixrun: fd1: fails: a directory that is not there: not found"]
+
+[[case.mutate]]
+package = "rt/stdport"
+file = "src/procs.saw"
+old = "    if words[3] != 0 {"
+new = "    if words[3] != 0 && not replace {"
+
+[[case]]
+name = "std_exec_mutant_old_lives"
+# `procd` makes the new image and leaves the old one running. The old one finds
+# its connection to `procd` closed, so its exec comes back as a failure, and in
+# `become` it says so into the output the parent reads the new program's from.
+like = "std_exec"
+red-by = ["missing expected output \"SOS posixrun: fd1: become: the program has this process's pid: true"]
+timeout-s = 60
+
+[[case.mutate]]
+package = "drivers/procserve"
+file = "src/core.saw"
+old = "        self.host.kill(old_kpid, SIGKILL)\n        try! self.retired.push(old_kpid)\n        self.close_conn(c)\n"
+new = "        try! self.retired.push(old_kpid)\n        self.close_conn(c)\n"

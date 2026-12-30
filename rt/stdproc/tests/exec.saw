@@ -1,0 +1,479 @@
+// An exec through the client, over `procd`'s core: this process is replaced by
+// the program, or, when `procd` refuses, is as it was. The signals that arrive
+// between `SpawnBegin` and `SpawnGo` are held by `procd` and none is lost or
+// counted twice, whether the exec succeeds or fails; the signals ahead of the
+// fence are counted for their watches before `SpawnGo` is sent.
+
+import procproto.{Errno, FLAG_EXEC, FLAG_SETPGROUP, FLAG_SETSID, FdKind, ProcOp}
+import sosstdproc.error.{ProcError}
+import sosstdproc.fake.{RigLine}
+import sosstdproc.harness.{check}
+import sosstdproc.procs.{Between, Guard, NoBetween, Procs, SpawnError}
+import sosstdproc.script.{ScriptFailure, ScriptHost, spawn_scripts}
+import sosstdproc.{text, ChildFd, PlanError, SpawnSpec}
+import std.arc.{Arc}
+import std.thread.{Thread}
+
+extern "C" {
+    func __saw_rt_thread_yield() safe
+}
+
+static BEGIN: Int = ProcOp.SpawnBegin as Int
+static ARGS: Int = ProcOp.SpawnArgs as Int
+static GO: Int = ProcOp.SpawnGo as Int
+static CLEAR: Int = ProcOp.GroupRuns as Int
+static DEFAULT: Int = ProcOp.Default as Int
+
+static USR1: Int = 10
+static USR2: Int = 12
+
+func exec_spec(flags: UInt32) -> SpawnSpec {
+    var args = Vector<Vector<UInt8>>()
+    try! args.push(text("prog"))
+    SpawnSpec(image: 1, args: move args, env: Vector<Vector<UInt8>>(), cwd: text("/"), fds: Vector<ChildFd>(),
+              flags: flags, pgroup: 0, umask: 18, ignored: 0)
+}
+
+func procs() -> Procs {
+    Procs.new(0, Guard(at: 0, stack: 0, len: 0))
+}
+
+/// What a test does at a step of the spawn, with the lock held: sends a signal
+/// to the process, as another process does, and reads the signal pipe, as
+/// another thread that polls does.
+struct Hook {
+    line: Arc<RigLine>,
+    procs: Arc<Procs>,
+    step: Int,
+    signal: Int,
+    pump: Bool,
+}
+
+extension Hook: NoCopy {}
+
+extension Hook: Between {
+    func before(&var self, step: Int) unsafe sync {
+        if step != self.step {
+            return
+        }
+        if self.signal > 0 {
+            self.line.value().send(self.signal)
+        }
+        if self.pump {
+            borrow let p = self.procs.value() {
+                self.line.value().pump(&p.signals)
+            }
+        }
+    }
+}
+
+func hook(line: Arc<RigLine>, p: Arc<Procs>, step: Int, signal: Int, pump: Bool) -> Hook {
+    Hook(line: line, procs: p, step: step, signal: signal, pump: pump)
+}
+
+func refused_with(r: &Result<Int, SpawnError>, errno: Errno) -> Bool {
+    match r {
+        case Err(why) -> {
+            match why {
+                case Failed(e) -> e == ProcError.Refused(errno),
+                case _ -> false,
+            }
+        },
+        case Ok(_) -> false,
+    }
+}
+
+func failed_as(r: &Result<Int, SpawnError>, want: ProcError) -> Bool {
+    match r {
+        case Err(why) -> {
+            match why {
+                case Failed(e) -> e == want,
+                case _ -> false,
+            }
+        },
+        case Ok(_) -> false,
+    }
+}
+
+/// The ops sent so far, as text, for a check's message.
+func shown(line: &RigLine) -> String {
+    let t = line.trail()
+    var out = ""
+    var k = 0
+    while k < t.len() {
+        out = "{out} {t[k]}"
+        k = k + 1
+    }
+    out
+}
+
+func is_trail(line: &RigLine, want: &[Int]) -> Bool {
+    let t = line.trail()
+
+    if t.len() != want.len() {
+        return false
+    }
+    var i = 0
+    while i < want.len() {
+        if t[i] != want[i] {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+func main() unsafe {
+    a_signal_is_held_and_given_to_the_new_pipe()
+    a_refused_exec_is_as_before()
+    a_signal_at_each_step_of_a_refused_exec()
+    a_signal_ahead_of_the_fence_is_counted_before_go()
+    a_reader_in_a_batch_holds_the_fence_back()
+    a_fence_that_waits_for_room()
+    a_pipe_with_no_sender()
+    exec_refuses_group_and_session_before_asking()
+    a_second_try_has_a_fence_of_its_own()
+    a_fence_left_by_a_refused_try_is_harmless()
+    beside_another_threads_spawn()
+}
+
+/// The exec that succeeds is answered nothing by `procd`, which killed the old
+/// image: a reply that is `Ok` is no answer the client takes for a pid.
+func a_signal_is_held_and_given_to_the_new_pipe() unsafe {
+    let line = try! Arc(value: RigLine.new())
+    let p = try! Arc(value: procs())
+    borrow let l = line.value() {
+        borrow let pr = p.value() {
+            try! pr.watch(&l, USR1)
+            try! pr.watch(&l, USR2)
+            let old = l.kpid()
+            l.send(USR1)
+            var h = hook(line, p, 1, USR2, false)
+            let r = pr.spawn_via(&l, &exec_spec(FLAG_EXEC), &var h)
+            check(failed_as(&r, ProcError.Broken), "an exec that succeeded is answered nothing, which the line reports broken")
+            check(is_trail(&l, &[DEFAULT, DEFAULT, BEGIN, GO, CLEAR]), "the exec is a spawn's requests with its flag, and a clear that nobody was left to read:{shown(&l)}")
+            check(l.kpid() != old && l.kills_of(old) == 1, "the old image was killed and the new one is the process")
+            check(l.fences_to(old) == 1, "one fence was posted behind what the old pipe held")
+            check(l.posts_to(old, USR1) == 1, "the signal ahead of the fence was posted to the old pipe")
+            check(pr.signals.drain(USR1) == 1, "and is counted for its watch before the exec goes")
+            check(l.posts_to(old, USR2) == 0, "the signal that came after is not posted to the old pipe")
+            check(l.posts_to(l.kpid(), USR2) == 1, "it is the new pipe's, once")
+            check(pr.signals.drain(USR2) == 0, "and no watch of the old image has it")
+            check(l.half_built() == 0, "nothing is left half built")
+        }
+    }
+}
+
+/// What a refused exec leaves: the connection, the children's list, the watches
+/// and the set `procd` ends the process by, the old image and the pid.
+func a_refused_exec_is_as_before() unsafe {
+    var errno = 0
+    while errno < 4 {
+        let which = if errno == 0 { Errno.EAGAIN } else if errno == 1 { Errno.ENOEXEC } else if errno == 2 {
+            Errno.EACCES
+        } else {
+            Errno.ENOMEM
+        }
+        let line = try! Arc(value: RigLine.new())
+        let p = try! Arc(value: procs())
+        borrow let l = line.value() {
+            borrow let pr = p.value() {
+                try! pr.watch(&l, USR1)
+                try! pr.children.list(99, 100, 7)
+                let old = l.kpid()
+                let set = l.default_set_of(l.owner())
+                let watched = pr.signals.watched()
+                let listed = pr.children.listed()
+                l.fail_next_create(which)
+                var none = NoBetween()
+                let r = pr.spawn_via(&l, &exec_spec(FLAG_EXEC), &var none)
+                check(refused_with(&r, which), "a refusal of {which.describe()} comes back as it was")
+                check(l.half_built() == 0, "{which.describe()}: nothing is left half built")
+                check(l.kills_of(old) == 0 && l.kpid() == old, "{which.describe()}: the old image still runs")
+                check(l.default_set_of(l.owner()) == set, "{which.describe()}: the set that ends it is the same")
+                check(pr.signals.watched() == watched, "{which.describe()}: the watch is kept")
+                check(pr.children.listed() == listed, "{which.describe()}: the children's list is whole")
+                check(is_trail(&l, &[DEFAULT, BEGIN, GO, CLEAR]), "{which.describe()}: the requests were made")
+                // The request lock is given back: the connection serves the next one.
+                check(pr.group_runs(&l, 1).is_ok(), "{which.describe()}: the connection is not held")
+                // And the process is still its own: it can exec again.
+                let again = pr.spawn_via(&l, &exec_spec(FLAG_EXEC), &var none)
+                check(failed_as(&again, ProcError.Broken), "{which.describe()}: a second exec is made")
+            }
+        }
+        errno = errno + 1
+    }
+}
+
+/// A signal that comes at any step is held, and a refusal gives it back to the
+/// old pipe: once, to a watch that has it once.
+func a_signal_at_each_step_of_a_refused_exec() unsafe {
+    var step = 0
+    while step < 4 {
+        let line = try! Arc(value: RigLine.new())
+        let p = try! Arc(value: procs())
+        borrow let l = line.value() {
+            borrow let pr = p.value() {
+                try! pr.watch(&l, USR1)
+                try! pr.watch(&l, USR2)
+                let old = l.kpid()
+                l.send(USR1)
+                l.fail_next_create(Errno.ENOEXEC)
+                var h = hook(line, p, step, USR2, false)
+                let r = pr.spawn_via(&l, &exec_spec(FLAG_EXEC), &var h)
+                check(refused_with(&r, Errno.ENOEXEC), "step {step}: the refusal")
+                check(l.posts_to(old, USR1) == 1, "step {step}: the signal ahead of the fence is in the old pipe once")
+                check(l.posts_to(old, USR2) == 1, "step {step}: the signal held is given back once")
+                check(pr.signals.drain(USR1) == 1, "step {step}: the first reached its watch, counted when the fence was read")
+                check(pr.signals.drain(USR2) == 0, "step {step}: the held one is not counted till it is read")
+                l.pump(&pr.signals)
+                check(pr.signals.drain(USR2) == 1, "step {step}: the held one reaches its watch once")
+                l.pump(&pr.signals)
+                check(pr.signals.drain(USR1) == 0 && pr.signals.drain(USR2) == 0, "step {step}: none twice")
+            }
+        }
+        step = step + 1
+    }
+}
+
+/// `SpawnGo` is sent after the pipe has been read to the fence: the exec's own
+/// reading counts the signals, without a thread that polls.
+func a_signal_ahead_of_the_fence_is_counted_before_go() unsafe {
+    let line = try! Arc(value: RigLine.new())
+    let p = try! Arc(value: procs())
+    borrow let l = line.value() {
+        borrow let pr = p.value() {
+            try! pr.watch(&l, USR1)
+            l.send(USR1)
+            check(pr.signals.drain(USR1) == 0, "nothing has read the pipe")
+            l.fail_next_create(Errno.ENOEXEC)
+            var none = NoBetween()
+            let r = pr.spawn_via(&l, &exec_spec(FLAG_EXEC), &var none)
+            check(refused_with(&r, Errno.ENOEXEC), "refused")
+            check(pr.signals.drain(USR1) == 1, "the signal ahead of the fence was counted by the exec itself")
+        }
+    }
+}
+
+/// A fence another thread read is no proof that what was ahead of it is counted:
+/// the thread that took a signal may not have counted it yet.
+func a_reader_in_a_batch_holds_the_fence_back() unsafe {
+    let p = procs()
+    let before = p.signals.fences()
+    p.signals.pump_begin()
+    p.signals.fence_read()
+    check(not p.signals.fenced(before), "a batch that began before the fence is not over")
+    p.signals.pump_end()
+    check(p.signals.fenced(before), "it is when the batch is")
+    check(not p.signals.fenced(before + 1), "a fence read before the mark is another exec's")
+}
+
+/// A ring that is full takes the fence when it has room: the exec reads, and
+/// waits, till it comes.
+func a_fence_that_waits_for_room() unsafe {
+    let line = try! Arc(value: RigLine.new())
+    let p = try! Arc(value: procs())
+    borrow let l = line.value() {
+        borrow let pr = p.value() {
+            try! pr.watch(&l, USR1)
+            let old = l.kpid()
+            // An exec that has been made before: its fence is behind the mark.
+            l.fail_next_create(Errno.ENOEXEC)
+            var first = NoBetween()
+            let warm = pr.spawn_via(&l, &exec_spec(FLAG_EXEC), &var first)
+            check(refused_with(&warm, Errno.ENOEXEC), "the first is refused")
+            l.fill_ring(3)
+            l.fail_next_create(Errno.ENOEXEC)
+            var none = NoBetween()
+            let r = pr.spawn_via(&l, &exec_spec(FLAG_EXEC), &var none)
+            check(refused_with(&r, Errno.ENOEXEC), "refused once the fence had come")
+            check(l.fences_to(old) == 2, "the second fence was posted when the ring had room")
+            check(is_trail(&l, &[DEFAULT, BEGIN, GO, CLEAR, BEGIN, GO, CLEAR]), "both tries are whole: {shown(&l)}")
+            check(l.half_built() == 0, "nothing half built")
+        }
+    }
+}
+
+/// A pipe whose senders are gone has no fence to come: the exec is abandoned.
+func a_pipe_with_no_sender() unsafe {
+    let line = try! Arc(value: RigLine.new())
+    let p = try! Arc(value: procs())
+    borrow let l = line.value() {
+        borrow let pr = p.value() {
+            l.fill_ring(1000)
+            l.shut_pipe()
+            let old = l.kpid()
+            var none = NoBetween()
+            let r = pr.spawn_via(&l, &exec_spec(FLAG_EXEC), &var none)
+            check(failed_as(&r, ProcError.Gone), "an exec whose fence cannot come is not made")
+            check(l.half_built() == 0 && l.kills_of(old) == 0, "it is abandoned, the old image kept")
+            check(is_trail(&l, &[BEGIN, CLEAR]), "with the request that clears")
+        }
+    }
+}
+
+/// A group or a session needs a parent that stays: refused before a request.
+func exec_refuses_group_and_session_before_asking() unsafe {
+    var i = 0
+    while i < 2 {
+        let line = try! Arc(value: RigLine.new())
+        let p = try! Arc(value: procs())
+        borrow let l = line.value() {
+            borrow let pr = p.value() {
+                let flags = FLAG_EXEC | (if i == 0 { FLAG_SETPGROUP } else { FLAG_SETSID })
+                var none = NoBetween()
+                let r = pr.spawn_via(&l, &exec_spec(flags), &var none)
+                var plan = false
+                match r {
+                    case Err(why) -> {
+                        match why {
+                            case Plan(e) -> plan = e == PlanError.Flags,
+                            case _ -> {},
+                        }
+                    },
+                    case Ok(_) -> {},
+                }
+                check(plan, "flags {flags}: a plan that is refused")
+                check(l.trail().len() == 0, "flags {flags}: nothing was asked of procd")
+            }
+        }
+        i = i + 1
+    }
+}
+
+/// An exec made again, as for a script's interpreter, has a fence of its own,
+/// and the first one's signals are not counted again.
+func a_second_try_has_a_fence_of_its_own() unsafe {
+    let line = try! Arc(value: RigLine.new())
+    let p = try! Arc(value: procs())
+    borrow let l = line.value() {
+        borrow let pr = p.value() {
+            try! pr.watch(&l, USR1)
+            let old = l.kpid()
+            l.send(USR1)
+            l.fail_next_create(Errno.ENOEXEC)
+            var none = NoBetween()
+            let first = pr.spawn_via(&l, &exec_spec(FLAG_EXEC), &var none)
+            check(refused_with(&first, Errno.ENOEXEC), "the first is refused")
+            l.send(USR1)
+            l.fail_next_create(Errno.ENOEXEC)
+            let second = pr.spawn_via(&l, &exec_spec(FLAG_EXEC), &var none)
+            check(refused_with(&second, Errno.ENOEXEC), "so is the second")
+            check(l.fences_to(old) == 2, "each try posted a fence")
+            check(pr.signals.drain(USR1) == 2, "and each signal was counted once")
+            l.pump(&pr.signals)
+            check(pr.signals.drain(USR1) == 0, "none again")
+        }
+    }
+}
+
+/// A try refused after its `SpawnBegin` and before its wait leaves its fence in
+/// the pipe unread, and the next try reads it as its own with the ring full, so
+/// `SpawnGo` goes before its own fence is posted. What stood ahead of that fence
+/// is not lost: whatever was in the ring was read with the old fence (a read
+/// takes the ring empty), and what was not in it is the ring's backlog, which
+/// `procd` holds from `SpawnBegin` and gives back, once, if the exec is refused.
+func a_fence_left_by_a_refused_try_is_harmless() unsafe {
+    let line = try! Arc(value: RigLine.new())
+    let p = try! Arc(value: procs())
+    borrow let l = line.value() {
+        borrow let pr = p.value() {
+            try! pr.watch(&l, USR1)
+            try! pr.watch(&l, USR2)
+            let old = l.kpid()
+            l.send(USR1)
+            var fds = Vector<ChildFd>()
+            try! fds.push(ChildFd(number: 3, kind: FdKind.Pipe, flags: 0, source: 5))
+            var spec = exec_spec(FLAG_EXEC)
+            spec.fds = move fds
+            l.fail_on(2)
+            var first = NoBetween()
+            let one = pr.spawn_via(&l, &spec, &var first)
+            check(failed_as(&one, ProcError.Broken), "the first try is refused at its descriptors")
+            check(l.fences_to(old) == 1 && pr.signals.fences() == 0, "its fence is in the pipe, unread")
+            l.fill_ring(2)
+            l.send(USR2)
+            l.fail_next_create(Errno.ENOEXEC)
+            var second = NoBetween()
+            let two = pr.spawn_via(&l, &exec_spec(FLAG_EXEC), &var second)
+            check(refused_with(&two, Errno.ENOEXEC), "the second try is refused")
+            check(pr.signals.fences() == 1 && l.fences_to(old) == 1, "it went on the old fence, with its own not posted")
+            check(pr.signals.drain(USR1) == 1, "the signal ahead of the old fence is counted once")
+            check(pr.signals.drain(USR2) == 0, "the one the full ring kept is held back, not counted")
+            l.pause()
+            l.pause()
+            l.pause()
+            l.pump(&pr.signals)
+            check(pr.signals.drain(USR2) == 1, "given back to the pipe, it is counted once")
+            l.pump(&pr.signals)
+            check(pr.signals.drain(USR1) == 0 && pr.signals.drain(USR2) == 0, "none twice")
+        }
+    }
+}
+
+/// What the held exec and the test say to each other.
+static HIT: Atomic<Int> = Atomic(0)
+static GO_ON: Atomic<Int> = Atomic(0)
+
+struct Pause {}
+
+extension Pause: Between {
+    func before(&var self, step: Int) unsafe sync {
+        if step == 3 {
+            HIT.store(1)
+            while GO_ON.load() == 0 {
+                __saw_rt_thread_yield()
+            }
+        }
+    }
+}
+
+func execer(line: Arc<RigLine>, procs: Arc<Procs>) -> Int {
+    var pause = Pause()
+    borrow let l = line.value() {
+        borrow let p = procs.value() {
+            let r = p.spawn_via(&l, &exec_spec(FLAG_EXEC), &var pause)
+            return if refused_with(&r, Errno.ENOEXEC) { 1 } else { 0 }
+        }
+    }
+}
+
+func spawner(line: Arc<RigLine>, procs: Arc<Procs>) -> Int {
+    borrow let l = line.value() {
+        borrow let p = procs.value() {
+            var none = NoBetween()
+            match p.spawn_via(&l, &exec_spec(0), &var none) {
+                case Ok(pid) -> return pid,
+                case Err(_) -> return -1,
+            }
+        }
+    }
+}
+
+/// A spawn made by another thread waits for the exec's request to end, and is
+/// made once a refused exec has given the connection back.
+func beside_another_threads_spawn() unsafe {
+    HIT.store(0)
+    GO_ON.store(0)
+    let line = try! Arc(value: RigLine.new())
+    let p = try! Arc(value: procs())
+    line.value().fail_next_create(Errno.ENOEXEC)
+    var a = try! Thread.spawn { [line, p] in execer(line, p) }
+    while HIT.load() == 0 {
+        __saw_rt_thread_yield()
+    }
+    var b = try! Thread.spawn { [line, p] in spawner(line, p) }
+    var rounds = 0
+    while rounds < 2000 && line.value().trail().len() == 1 {
+        __saw_rt_thread_yield()
+        rounds = rounds + 1
+    }
+    let seen = line.value().trail()
+    check(seen.len() == 1 && seen[0] == BEGIN, "nothing of the spawn is sent while the exec is half built")
+    GO_ON.store(1)
+    let exec_done = a.join()
+    let pid = b.join()
+    check(exec_done == 1, "the exec is refused")
+    check(pid > 1, "the spawn is made afterwards")
+    check(line.value().half_built() == 0, "nothing is left half built")
+}

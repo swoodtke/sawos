@@ -14,7 +14,12 @@ stops them all at the link, and this check finds it by its name before that.
     runtime serves beside (`exports` of the tree), is in the list;
   - each entry of the list is a seam one of the modules asks for, so that
     an entry whose family has a real answer is taken out;
-  - no seam is both in the list and served elsewhere.
+  - no seam is both in the list and served elsewhere;
+  - no exported seam of the runtime answers a failure by a bare tag: a
+    `return TAG_...` or a `status_out[0] = TAG_...` in the body of an export
+    leaves the raw code of the failure before it. A failure is answered
+    through `words.answer` or `answer_out`, which stamp the code (0 when the
+    system gave none).
 
 `check_red` holds each of those comparisons to a text that breaks it.
 """
@@ -29,6 +34,8 @@ LIST = os.path.join("rt", "stdport", "src", "unsupported.saw")
 SERVED = ("rt/stdport/src", "kernel/sysapi/src", "rt/common/src")
 
 _EXTERN = re.compile(r'extern\s+"C"\s*\{(.*?)\n\}', re.S)
+_BARE = re.compile(r"return\s+(?:TAG_\w+|-\d+)\b|status_out\[0\]\s*=\s*TAG_")
+_BODY = re.compile(r'@export\("(__saw_rt_[a-z0-9_]+)"\)\n.*?\n}\n', re.S)
 _NAME = re.compile(r"\bfunc\s+(__saw_rt_[a-z0-9_]+)\s*\(")
 _EXPORT = re.compile(r'@export\("(__saw_rt_[a-z0-9_]+)"\)')
 
@@ -70,6 +77,17 @@ def problems(asked_by_std, listed, served):
     return out
 
 
+def unstamped(text):
+    """The exports of `text` that answer a failure by a bare tag, as
+    `seam: line` entries."""
+    out = []
+    for m in _BODY.finditer(text):
+        for line in m.group(0).split("\n"):
+            if _BARE.search(line):
+                out.append(f"{m.group(1)}: {line.strip()}")
+    return out
+
+
 def _read(path):
     with open(path, encoding="utf-8") as f:
         return f.read()
@@ -88,10 +106,18 @@ def _served(tree):
 
 
 def check(tree, std_dir):
-    """Raise `SeamsError` naming each seam that the list and std disagree on."""
+    """Raise `SeamsError` naming each seam that the list and std disagree on,
+    and each export that answers a failure with no raw code."""
     texts = [_read(os.path.join(std_dir, m)) for m in modules(std_dir)]
     found = problems(asked(texts), exports(_read(os.path.join(tree, LIST))),
                      _served(tree))
+    for rel in SERVED:
+        for base, _dirs, files in os.walk(os.path.join(tree, rel)):
+            for name in files:
+                if name.endswith(".saw"):
+                    for bare in unstamped(_read(os.path.join(base, name))):
+                        found.append(f"{name}: {bare} answers a failure with "
+                                     f"no raw code: use words.answer")
     if found:
         raise SeamsError("; ".join(found))
 
@@ -116,6 +142,11 @@ def check_red():
         if modules(d) != ["env.saw", "terminal.saw"]:
             raise SeamsError(f"the modules read were {modules(d)}: every "
                              f"module of std but the sockets' is held to the list")
+    bare = '@export("__saw_rt_x")\nfunc rt_x() -> Int {\n    return TAG_INVALID\n}\n'
+    kept = '@export("__saw_rt_x")\nfunc rt_x() -> Int {\n    return answer(TAG_INVALID, 0)\n}\n'
+    if not unstamped(bare) or unstamped(kept):
+        raise SeamsError("an export that answers a bare tag is told from "
+                         "one that stamps it")
     cases = [
         ("a seam std asks for that nothing defines",
          problems(base, {"__saw_rt_a"}, set()), "__saw_rt_b"),

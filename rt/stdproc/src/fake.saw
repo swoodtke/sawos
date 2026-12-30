@@ -12,7 +12,10 @@ import procproto.{Areas, BlockView, Errno, ProcOp, ProcRequest, Reply, StringAt,
 import procserve.bench.{Rig}
 import procserve.core.{Served}
 import procserve.host.{Handle}
+import procserve.fake.{Event}
 import sosstdproc.line.{Carry, LineFailure, ProcLine}
+import sosstdproc.marker.{Marks}
+import sosstdproc.signals.{Signals}
 import std.mutex.{Mutex}
 
 struct Inner: NoCopy {
@@ -27,6 +30,13 @@ struct Inner: NoCopy {
     absent: Bool,
     /// The pid of the connection's process.
     owner: Int,
+    /// How far the signal pipe's events have been read, what marked a task
+    /// while they were, how many pauses are left before a full ring has room
+    /// again (-1 for none waiting), and whether the pipe has no sender.
+    cursor: Int,
+    marks: Marks,
+    room_after: Int,
+    shut: Bool,
 }
 
 public struct RigLine: NoCopy {
@@ -41,7 +51,8 @@ extension RigLine {
         let first = rig.boot()
         let conn = rig.conn_of(first)
         RigLine(inner: Mutex(value: Inner(rig: move rig, conn: conn, trail: Vector<Int>(), carried: Vector<Int>(),
-                                          calls: 0, fail_on: 0, absent: false, owner: first)))
+                                          calls: 0, fail_on: 0, absent: false, owner: first,
+                                          cursor: 0, marks: Marks.new(), room_after: -1, shut: false)))
     }
 
     /// A server whose connection is that of a process `depth` generations
@@ -57,7 +68,8 @@ extension RigLine {
         }
         let conn = rig.conn_of(at)
         RigLine(inner: Mutex(value: Inner(rig: move rig, conn: conn, trail: Vector<Int>(), carried: Vector<Int>(),
-                                          calls: 0, fail_on: 0, absent: false, owner: at)))
+                                          calls: 0, fail_on: 0, absent: false, owner: at,
+                                          cursor: 0, marks: Marks.new(), room_after: -1, shut: false)))
     }
 
     /// The process has no `procd`, as one that root started has none.
@@ -177,9 +189,104 @@ extension RigLine {
     public func owner(&self) -> Int {
         borrow var s = self.inner.lock() { s.owner }
     }
+
+    /// Send the process `signal` from a connection no process owns, as `procd`
+    /// takes a `Kill`: it is posted to the signal pipe, held across an exec or
+    /// acted on, as for any.
+    public func send(&self, signal: Int) {
+        borrow var s = self.inner.lock() {
+            let from = s.rig.external()
+            let owner = s.owner
+            let _ = s.rig.call(from, ProcRequest.Kill(owner, signal))
+        }
+    }
+
+    /// The signal ring takes no post from now: an exec's fence waits for room.
+    /// It has room again after `pauses` pauses of a client that waits for the
+    /// fence.
+    public func fill_ring(&self, pauses: Int) {
+        borrow var s = self.inner.lock() {
+            s.rig.core.host.ring_room = false
+            s.room_after = pauses
+        }
+    }
+
+    /// The signal pipe has nobody left to send.
+    public func shut_pipe(&self) {
+        borrow var s = self.inner.lock() { s.shut = true }
+    }
+
+    /// How many times `signal` was posted to the pipe of kernel process `kpid`.
+    public func posts_to(&self, kpid: Int, signal: Int) -> Int {
+        borrow var s = self.inner.lock() { s.rig.core.host.posts(kpid, signal) }
+    }
+
+    /// How many fences were posted to the pipe of kernel process `kpid`.
+    public func fences_to(&self, kpid: Int) -> Int {
+        borrow var s = self.inner.lock() { s.rig.core.host.fences(kpid) }
+    }
+
+    /// How many times kernel process `kpid` was killed.
+    public func kills_of(&self, kpid: Int) -> Int {
+        borrow var s = self.inner.lock() { s.rig.core.host.kills(kpid) }
+    }
+
+    /// How many times `token` was marked by a signal that came off the pipe.
+    public func marked(&self, token: Int) -> Int {
+        borrow var s = self.inner.lock() { s.marks.count_of(token) }
+    }
+
+    /// The process the connection belongs to is the one `procd` knows by `pid`
+    /// now: after an exec the kernel pid changed and the pid did not.
+    public func kpid(&self) -> Int {
+        borrow var s = self.inner.lock() { s.rig.kpid_of(s.owner) }
+    }
 }
 
 extension RigLine: ProcLine {
+    func pump(&self, signals: &Signals) unsafe {
+        signals.pump_begin()
+        borrow var s = self.inner.lock() {
+            let kpid = s.rig.kpid_of(s.owner)
+            while s.cursor < s.rig.core.host.events.len() {
+                match s.rig.core.host.events[s.cursor] {
+                    case Posted(k, signal, _) -> {
+                        if k == kpid {
+                            signals.arrived(signal, &s.marks)
+                        }
+                    },
+                    case Fenced(k) -> {
+                        if k == kpid {
+                            signals.fence_read()
+                        }
+                    },
+                    case _ -> {},
+                }
+                s.cursor = s.cursor + 1
+            }
+            if s.shut {
+                signals.pipe_closed()
+            }
+        }
+        signals.pump_end()
+    }
+
+    func pause(&self) unsafe {
+        borrow var s = self.inner.lock() {
+            if s.room_after < 0 {
+                return
+            }
+            if s.room_after > 0 {
+                s.room_after = s.room_after - 1
+                return
+            }
+            s.room_after = -1
+            s.rig.core.host.ring_room = true
+            let kpid = s.rig.kpid_of(s.owner)
+            s.rig.core.ring_has_room(kpid)
+        }
+    }
+
     func call(&self, req: &ProcRequest, lent: &[UInt8], carry: &Carry) unsafe -> Result<Reply, LineFailure> {
         borrow var s = self.inner.lock() {
             if s.absent {

@@ -8,6 +8,12 @@
 //! it, which are on a list as a child's end is.
 //!
 //! The table has a lock of its own, held across no call of `procd`.
+//!
+//! It also counts what an exec needs of the signal pipe: the fences that have
+//! been read off it, and the readers that are partway through a batch. An exec
+//! has read up to its fence once a fence it asked for has been read and no
+//! reader is left that took a message ahead of it (`fenced`): a signal ahead of
+//! the fence is then counted for its watch, whichever thread took it.
 
 import sosstdproc.error.{ProcError}
 import sosstdproc.lock.{Cell}
@@ -52,6 +58,12 @@ struct State: NoCopy {
     /// has one entry, found again by the next wait whatever key it is asked
     /// under: waits that run out of time leave this one and no more.
     waiting: Vector<Int>,
+    /// How many fences have been read off the signal pipe, how many readers are
+    /// partway through a batch of its messages, and whether it has no sender
+    /// left.
+    fences: Int,
+    pumping: Int,
+    closed: Bool,
 }
 
 public struct Signals: NoCopy {
@@ -72,7 +84,8 @@ extension Signals {
             try! waiting.push(0)
             i = i + 1
         }
-        Signals(state: Cell.new(State(watched: 0, pending: move pending, waiting: move waiting)))
+        Signals(state: Cell.new(State(watched: 0, pending: move pending, waiting: move waiting, fences: 0, pumping: 0,
+                                  closed: false)))
     }
 
     /// The signals that are watched now.
@@ -184,5 +197,43 @@ extension Signals {
             s.pending[signal - 1] = 0
             return n
         }
+    }
+
+    /// A reader of the signal pipe begins a batch: before it takes a message.
+    public func pump_begin(&self) unsafe {
+        borrow var s = self.state.lock() { s.pumping = s.pumping + 1 }
+    }
+
+    /// The reader's batch is over: each message it took has been counted.
+    public func pump_end(&self) unsafe {
+        borrow var s = self.state.lock() { s.pumping = s.pumping - 1 }
+    }
+
+    /// A fence came off the pipe, after every message it was posted behind that
+    /// the reader took.
+    public func fence_read(&self) unsafe {
+        borrow var s = self.state.lock() { s.fences = s.fences + 1 }
+    }
+
+    /// The pipe has nobody left to send: no fence will come.
+    public func pipe_closed(&self) unsafe {
+        borrow var s = self.state.lock() { s.closed = true }
+    }
+
+    /// How many fences have been read. An exec takes this before it asks for its
+    /// own, and `fenced` compares.
+    public func fences(&self) unsafe -> Int {
+        borrow var s = self.state.lock() { s.fences }
+    }
+
+    /// Whether a fence has been read since `mark`, and every batch that began
+    /// before it is over: the signals posted ahead of it are counted.
+    public func fenced(&self, mark: Int) unsafe -> Bool {
+        borrow var s = self.state.lock() { s.fences > mark && s.pumping == 0 }
+    }
+
+    /// Whether the pipe has no sender left.
+    public func closed(&self) unsafe -> Bool {
+        borrow var s = self.state.lock() { s.closed }
     }
 }
