@@ -280,7 +280,10 @@ parked one. The servers can:
   asks the kernel, by the obligation of the transfer's `Begin`, which it has,
   whether that client is suspended (`ReplyOp.CallerSuspended`). If it is, the
   transfer ends there: its `Begin` is answered with the count moved so far, as
-  a short one, and the client's runtime goes on with the rest in a new transfer
+  a short one, or with `Restart` (5.4) when nothing was, since a read of 0 is
+  the end of the file. The question is asked of every transfer that holds the
+  file, since several reads may; a running client's is waited for as today.
+  The client's runtime goes on with the rest in a new transfer
   when it runs again, an append at the end the file has by then. Nothing is
   written twice, and what is lost is that the whole was one piece to others. A
   request that waited already when the stop came waits on: it is no shell's,
