@@ -567,6 +567,60 @@ func udp_and_echo(up: Bool) {
     check(w.frames == 0, "no frame for either")
 }
 
+/// Datagrams to the stack itself go to the sockets bound to the address they
+/// name: a socket bound to 127.0.0.1 gets those to a loopback address and not
+/// those to the interface's own, and the other way round.
+func udp_bound_addresses() {
+    var w = Wire.fresh()
+    var s = stack(true, &var w)
+    let from = try! s.udp_open(0)
+    let on_lo = try! s.udp_open_on(lo(), 6000)
+    let on_own = try! s.udp_open_on(ip_a(), 6000)
+    let any = try! s.udp_open_on(Ipv4Addr.unspecified(), 6001)
+    let data: [UInt8; 3] = [7, 8, 9]
+    let _ = s.udp_send(from.id, SocketAddr(addr: lo(), port: 6000), &data, 0, &var w)
+    check(w.got.len() == 1 && w.got[0].delivery == Delivery.Datagram(
+              id: on_lo.id, from: SocketAddr(addr: lo(), port: from.port)),
+          "127.0.0.1's socket takes what is sent to a loopback address")
+    let _ = s.udp_send(from.id, SocketAddr(addr: ip_a(), port: 6000), &data, 0, &var w)
+    check(w.got.len() == 2 && w.got[1].delivery == Delivery.Datagram(
+              id: on_own.id, from: SocketAddr(addr: ip_a(), port: from.port)),
+          "ours takes what is sent to our address")
+    let _ = s.udp_send(from.id, SocketAddr(addr: lo5(), port: 6000), &data, 0, &var w)
+    check(w.got.len() == 2 && s.drops(Drop.UdpNoPort) == 1,
+          "and neither takes another address of 127.0.0.0/8")
+    let _ = s.udp_send(from.id, SocketAddr(addr: lo5(), port: 6001), &data, 0, &var w)
+    check(w.got.len() == 3 && w.got[2].delivery == Delivery.Datagram(
+              id: any.id, from: SocketAddr(addr: lo(), port: from.port)),
+          "one bound to any takes it")
+    check(w.frames == 0, "no frame")
+}
+
+/// A datagram to the stack itself comes from the address its sender is bound
+/// to, where it is bound to one, and from the address it names (127.0.0.1 for
+/// a loopback one) where it is bound to none.
+func udp_sources() {
+    var w = Wire.fresh()
+    var s = stack(true, &var w)
+    let on_lo5 = try! s.udp_open_on(lo5(), 6100)
+    let target = try! s.udp_open_on(lo5(), 6101)
+    let on_own = try! s.udp_open_on(ip_a(), 6102)
+    let any = try! s.udp_open(0)
+    let data: [UInt8; 2] = [1, 2]
+    let _ = s.udp_send(on_lo5.id, SocketAddr(addr: lo5(), port: 6101), &data, 0, &var w)
+    check(w.got.len() == 1 && w.got[0].delivery == Delivery.Datagram(
+              id: target.id, from: SocketAddr(addr: lo5(), port: 6100)),
+          "from the loopback address the sender is bound to")
+    let _ = s.udp_send(on_own.id, SocketAddr(addr: lo5(), port: 6101), &data, 0, &var w)
+    check(w.got.len() == 2 && w.got[1].delivery == Delivery.Datagram(
+              id: target.id, from: SocketAddr(addr: ip_a(), port: 6102)),
+          "and from the interface's own address when it is bound to that")
+    let _ = s.udp_send(any.id, SocketAddr(addr: lo5(), port: 6101), &data, 0, &var w)
+    check(w.got.len() == 3 && w.got[2].delivery == Delivery.Datagram(
+              id: target.id, from: SocketAddr(addr: lo(), port: any.port)),
+          "a sender bound to no address is 127.0.0.1")
+}
+
 // -----------------------------------------------------------------------------
 // The interface's address goes
 // -----------------------------------------------------------------------------
@@ -623,5 +677,7 @@ func main() {
     outbox_queue()
     udp_and_echo(true)
     udp_and_echo(false)
+    udp_bound_addresses()
+    udp_sources()
     lease_lost()
 }

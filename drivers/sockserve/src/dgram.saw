@@ -1,0 +1,183 @@
+//! The datagrams a server's UDP sockets have received and not yet read: one
+//! pool, of `new`'s size, shared by the sockets and kept to a share for each,
+//! in the order they came.
+//!
+//! The datagrams that come off the wire the pool is given by the driver
+//! (`SockCore.udp_in`), which has them in its own sink, and those a socket of
+//! the core sends to an address of the stack's own come through `Caught`; the
+//! core places both the same way (`SockCore.deliver_dgram`), and only the ids
+//! of its own sockets go into the pool. A datagram with no room in the pool,
+//! or none in its socket's share, or from a stranger to a connected socket,
+//! is lost and counted, as one is on a wire.
+
+import netstack.{Delivery, Sink, SinkError, SocketAddr, MAX_UDP_DATA}
+import netstack.bytes.{put_bytes}
+import netstack.addr.{Ipv4Addr}
+
+/// One datagram, and where it came from.
+public struct Dgram {
+    used: Bool,
+    /// The stack's id of the socket it is for.
+    id: UInt8,
+    /// Which came first.
+    seq: UInt64,
+    from: SocketAddr,
+    len: Int,
+    bytes: [UInt8; MAX_UDP_DATA],
+}
+
+extension Dgram {
+    static func free() -> Dgram {
+        Dgram(used: false, id: 0, seq: 0,
+                 from: SocketAddr(addr: Ipv4Addr.unspecified(), port: 0), len: 0,
+                 bytes: [0; MAX_UDP_DATA])
+    }
+}
+
+/// The pool.
+public struct Datagrams {
+    entries: Vector<Dgram>,
+    /// The most one socket may have queued.
+    per_socket: Int,
+    next_seq: UInt64,
+    /// How many datagrams were lost for want of room.
+    lost: Int,
+}
+
+extension Datagrams: NoCopy {}
+
+extension Datagrams {
+    /// A pool with no room: every datagram is lost.
+    public static func none() -> Datagrams {
+        Datagrams(entries: Vector<Dgram>(), per_socket: 0, next_seq: 0, lost: 0)
+    }
+
+    /// A pool of `total` datagrams, `per_socket` at the most for any one
+    /// socket.
+    public static func of(total: Int, per_socket: Int) -> Result<Datagrams, AllocError> {
+        var entries = try Vector<Dgram>(capacity: total)
+        for _i in 0..total { try entries.push(Dgram.free()) }
+        return Datagrams(entries: move entries, per_socket: per_socket, next_seq: 0, lost: 0)
+    }
+
+    /// Whether there is a pool at all.
+    public func present(&self) -> Bool { self.entries.len() > 0 }
+
+    /// How many datagrams socket `id` has queued.
+    public func queued(&self, id: UInt8) -> Int {
+        var n = 0
+        var i = 0
+        while i < self.entries.len() {
+            if self.entries[i].used && self.entries[i].id == id { n = n + 1 }
+            i = i + 1
+        }
+        n
+    }
+
+    /// The oldest datagram socket `id` has queued, or -1.
+    public func oldest(&self, id: UInt8) -> Int {
+        var at = -1
+        var i = 0
+        while i < self.entries.len() {
+            if self.entries[i].used && self.entries[i].id == id {
+                if at < 0 || self.entries[i].seq < self.entries[at].seq { at = i }
+            }
+            i = i + 1
+        }
+        at
+    }
+
+    /// Gives up entry `i`.
+    public func release(&var self, i: Int) {
+        self.entries[i].used = false
+    }
+
+    /// Gives up every datagram of socket `id` that is not from `from`, as a
+    /// socket that is connected to it holds only its own: each is counted lost.
+    public func keep_only(&var self, id: UInt8, from: SocketAddr) {
+        var i = 0
+        while i < self.entries.len() {
+            if self.entries[i].used && self.entries[i].id == id && self.entries[i].from != from {
+                self.entries[i].used = false
+                self.lost = self.lost + 1
+            }
+            i = i + 1
+        }
+    }
+
+    /// Gives up every datagram of socket `id`.
+    public func clear(&var self, id: UInt8) {
+        var i = 0
+        while i < self.entries.len() {
+            if self.entries[i].used && self.entries[i].id == id { self.entries[i].used = false }
+            i = i + 1
+        }
+    }
+
+    /// Queues `data` from `from` for socket `id`, or answers `Full` and counts
+    /// the datagram lost.
+    public func put(&var self, id: UInt8, from: SocketAddr,
+                    data: &[UInt8]) -> Result<Void, SinkError> {
+        if data.len() > MAX_UDP_DATA || self.queued(id) >= self.per_socket {
+            self.lost = self.lost + 1
+            return SinkError.Full
+        }
+        var i = 0
+        while i < self.entries.len() {
+            if not self.entries[i].used {
+                self.entries[i].used = true
+                self.entries[i].id = id
+                self.entries[i].seq = self.next_seq
+                self.entries[i].from = from
+                self.entries[i].len = data.len()
+                put_bytes(&var self.entries[i].bytes, 0, &data)
+                self.next_seq = self.next_seq + 1
+                return
+            }
+            i = i + 1
+        }
+        self.lost = self.lost + 1
+        return SinkError.Full
+    }
+}
+
+/// One datagram the stack handed to a sink while a socket sent it to an
+/// address of the stack's own: kept for the core to place, in its pool when
+/// the socket is its own, and in the driver's sink, as if it had come off the
+/// wire, when it is not.
+public struct Caught {
+    full: Bool,
+    id: UInt8,
+    from: SocketAddr,
+    len: Int,
+    bytes: [UInt8; MAX_UDP_DATA],
+}
+
+extension Caught {
+    public static func empty() -> Caught {
+        Caught(full: false, id: 0, from: SocketAddr(addr: Ipv4Addr.unspecified(), port: 0), len: 0,
+               bytes: [0; MAX_UDP_DATA])
+    }
+}
+
+extension Caught: Sink {
+    /// Nothing is for a device here: a frame is refused.
+    func transmit(&var self, frame: &[UInt8]) -> Result<Void, SinkError> {
+        SinkError.Full
+    }
+
+    func deliver(&var self, delivery: Delivery, data: &[UInt8]) -> Result<Void, SinkError> {
+        match delivery {
+            case Datagram(id, from) -> {
+                if self.full || data.len() > MAX_UDP_DATA { return SinkError.Full }
+                self.id = id
+                self.from = from
+                self.len = data.len()
+                put_bytes(&var self.bytes, 0, &data)
+                self.full = true
+                return
+            },
+            case EchoReply(_, _, _) -> { return SinkError.Full },
+        }
+    }
+}

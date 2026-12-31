@@ -1,0 +1,1025 @@
+// UDP sockets of the server, over the stack's own UDP and its loopback: bind,
+// connect, send and receive, one datagram each and cut to the room, what a
+// connected socket hears, what a socket bound to 127.0.0.1 does not, polls,
+// shutdown, options, the queue's bounds, and what a call whose answer does not
+// land leaves untouched. The peer is a second stack at 10.0.0.2 with a UDP
+// socket of its own.
+
+import nscore.fake.{Lent}
+import nscore.port.{Ob}
+import netstack.{Config, Drop, Ipv4Addr, SocketAddr}
+import nsproto.{NsErr, Reply, Request, SockAddr}
+import sockserve.harness.{World, addr, check}
+import sockserve.{Phase, POLLIN, POLLOUT, UDP_RESERVED}
+
+static PORT: UInt16 = 5000
+static PEER_PORT: UInt16 = 7000
+
+/// What a `Recv` answered.
+struct Rx {
+    ok: Bool,
+    count: Int,
+    total: Int,
+    cut: Bool,
+    from: SockAddr,
+}
+
+func lo() -> Ipv4Addr { Ipv4Addr.loopback() }
+
+/// The record of `ip` and `port`.
+func rec(a: Int, b: Int, c: Int, d: Int, port: UInt16) -> SockAddr {
+    addr(a as UInt8, b as UInt8, c as UInt8, d as UInt8, port)
+}
+
+/// A `Recv` of up to `len` bytes with `flags`, served and pumped: its exchange.
+func recv_now(w: &var World, slot: Int, pid: UInt32, len: Int, flags: UInt64) -> Int {
+    let e = w.call(slot, &Request.recv(len as UInt32, flags), pid, Lent.sink(len), Lent.absent())
+    let _ = w.serve()
+    w.pump()
+    e
+}
+
+/// A `Recv` that may not wait, served: its exchange.
+func recv_nb(w: &var World, slot: Int, pid: UInt32) -> Int {
+    let e = w.call(slot, &Request.recv(100, 0).nowait(), pid, Lent.sink(100), Lent.absent())
+    let _ = w.serve()
+    w.pump()
+    e
+}
+
+func rx_of(w: &World, e: Int) -> Rx {
+    let nowhere = addr(0, 0, 0, 0, 0)
+    if not w.net.answered(e) || w.net.status(e) != NsErr.Ok {
+        return Rx(ok: false, count: 0, total: 0, cut: false, from: nowhere)
+    }
+    let f = w.net.reply(e)
+    let r = try! Reply.received_of(&f)
+    var from = nowhere
+    if let a = r.from { from = a }
+    Rx(ok: true, count: r.count as Int, total: r.total as Int, cut: r.cut, from: from)
+}
+
+/// A `Send` of `len` counting bytes from `first`, to `to`, served and pumped.
+func send_to_now(w: &var World, slot: Int, pid: UInt32, len: Int, first: UInt8, to: &SockAddr) -> Int {
+    let e = w.call(slot, &Request.send_to(len as UInt32, 0, &to), pid, Lent.counting(len, first),
+                   Lent.absent())
+    let _ = w.serve()
+    w.pump()
+    e
+}
+
+func bind_now(w: &var World, slot: Int, pid: UInt32, a: &SockAddr) -> Int {
+    let e = w.ask(slot, &Request.bind(&a), pid)
+    e
+}
+
+func connect_now(w: &var World, slot: Int, pid: UInt32, a: &SockAddr) -> Int {
+    w.ask(slot, &Request.connect(&a), pid)
+}
+
+/// Whether the peer's socket `id` was handed `len` counting bytes from `first`
+/// by `from`, and that is all it was handed.
+func peer_got(w: &World, id: UInt8, from: SocketAddr, len: Int, first: UInt8) -> Bool {
+    if w.pb.grams.len() != 1 { return false }
+    let g = w.pb.grams[0]
+    if g.id != id || g.from != from || g.len != len { return false }
+    var i = 0
+    while i < len {
+        if g.bytes[i] != (((first as Int) + i) % 251) as UInt8 { return false }
+        i = i + 1
+    }
+    true
+}
+
+func main() {
+    states()
+    bind_rules()
+    receive_and_cut()
+    send_rules()
+    connected()
+    loopback()
+    no_interface()
+    polls()
+    shutdown_and_options()
+    bounds()
+    landing()
+    closing()
+    foreign_sockets()
+    strangers()
+    port_share()
+    client_share()
+    socket_share()
+    loopback_sources()
+    zero_lengths()
+    small_rules()
+}
+
+/// What each op says of a socket that has no port.
+func states() {
+    var w = World.up(8)
+    let s = w.udp_socket(1)
+    check(w.core.phase_of(s) == Phase.Fresh, "a UDP socket is new")
+    let nodest = w.write_now(s, 1, 3, 0)
+    check(w.says(nodest, NsErr.EDESTADDRREQ), "a write with no peer has none to send to")
+    w.net.release(nodest)
+    let l = w.ask(s, &Request.listen(1), 1)
+    check(w.says(l, NsErr.EOPNOTSUPP), "a datagram socket does not listen")
+    w.net.release(l)
+    let a = w.ask(s, &Request.accept(), 1)
+    check(w.says(a, NsErr.EOPNOTSUPP), "nor accept")
+    w.net.release(a)
+    let nameless = w.ask(s, &Request.sock_name(1), 1)
+    check(w.says(nameless, NsErr.ENOTCONN), "it has no peer")
+    w.net.release(nameless)
+    let own = w.ask(s, &Request.sock_name(0), 1)
+    check(w.says(own, NsErr.Ok) && w.net.reply(own).bytes[8 + 2] == 0, "and no port yet")
+    w.net.release(own)
+    let held = w.read_call(s, 1, 10)
+    let _ = w.serve()
+    check(not w.net.answered(held) && w.core.held_count() == 1, "a read of a socket with no port waits")
+    w.close(s)
+    check(w.core.held_count() == 0, "and is let go with the socket")
+    w.ends_empty()
+}
+
+/// Ports: the stack's, with the address a socket is bound to.
+func bind_rules() {
+    var w = World.up(8)
+    let s = w.udp_socket(1)
+    let b = bind_now(&var w, s, 1, &addr(0, 0, 0, 0, PORT))
+    check(w.says(b, NsErr.Ok) && w.net.reply(b).bytes[8 + 2] == ((PORT & 0xFF) as UInt8), "a bind of 5000")
+    w.net.release(b)
+    let again = bind_now(&var w, s, 1, &addr(0, 0, 0, 0, 5001))
+    check(w.says(again, NsErr.EINVAL), "a second bind is refused")
+    w.net.release(again)
+    let t = w.udp_socket(2)
+    let used = bind_now(&var w, t, 2, &addr(0, 0, 0, 0, PORT))
+    check(w.says(used, NsErr.EADDRINUSE), "a port in use")
+    w.net.release(used)
+    let overlap = bind_now(&var w, t, 2, &addr(127, 0, 0, 1, PORT))
+    check(w.says(overlap, NsErr.EADDRINUSE), "an address of the same port overlaps any address")
+    w.net.release(overlap)
+    let foreign = bind_now(&var w, t, 2, &addr(10, 9, 9, 9, 6000))
+    check(w.says(foreign, NsErr.EADDRNOTAVAIL), "an address that is not ours")
+    w.net.release(foreign)
+    let lo_6000 = bind_now(&var w, t, 2, &addr(127, 0, 0, 1, 6000))
+    check(w.says(lo_6000, NsErr.Ok), "127.0.0.1 is ours")
+    w.net.release(lo_6000)
+    let u = w.udp_socket(3)
+    let own_6000 = bind_now(&var w, u, 3, &addr(10, 0, 0, 1, 6000))
+    check(w.says(own_6000, NsErr.Ok), "and the same port of our own address is another")
+    w.net.release(own_6000)
+    let v = w.udp_socket(3)
+    let chosen = bind_now(&var w, v, 3, &addr(0, 0, 0, 0, 0))
+    check(w.says(chosen, NsErr.Ok), "port 0 takes one")
+    let p = (w.net.reply(chosen).bytes[8 + 2] as Int) | ((w.net.reply(chosen).bytes[8 + 3] as Int) << 8)
+    check(p >= 49152, "of the dynamic range, not 0: {p}")
+    w.net.release(chosen)
+    // A TCP socket's port is another namespace.
+    let tcp = w.socket(4)
+    let tcp_bind = bind_now(&var w, tcp, 4, &addr(0, 0, 0, 0, PORT))
+    check(w.says(tcp_bind, NsErr.Ok), "a TCP socket may have the same number")
+    w.net.release(tcp_bind)
+    var i = 0
+    while i < 64 {
+        if w.core.phase_of(i) != Phase.Free && w.core.phase_of(i) != Phase.Reserved { w.close(i) }
+        i = i + 1
+    }
+    w.ends_empty()
+}
+
+/// A datagram arrives and is read whole, or cut to the room with its length
+/// told, and what does not fit is gone; a peek leaves it; a read held for one
+/// is answered when it comes.
+func receive_and_cut() {
+    var w = World.up(8)
+    let s = w.udp_socket(1)
+    let b = bind_now(&var w, s, 1, &addr(0, 0, 0, 0, PORT))
+    w.net.release(b)
+    let peer = try! w.b.udp_open(PEER_PORT)
+    let to = SocketAddr(addr: Ipv4Addr(a: 10, b: 0, c: 0, d: 1), port: PORT)
+    let me = SocketAddr(addr: Ipv4Addr(a: 10, b: 0, c: 0, d: 2), port: PEER_PORT)
+    // A read that waits for the first.
+    let held = w.call(s, &Request.recv(100, 0), 1, Lent.sink(100), Lent.absent())
+    let _ = w.serve()
+    check(not w.net.answered(held) && w.core.held_count() == 1, "a receive waits for a datagram")
+    let data: [UInt8; 40] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+                             25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40]
+    try! w.b.udp_send(peer.id, to, &data, w.now, &var w.pb)
+    w.pump()
+    let r = rx_of(&w, held)
+    check(r.ok && r.count == 40 && r.total == 40 && not r.cut && r.from == rec(10, 0, 0, 2, PEER_PORT),
+          "it comes whole, with its sender")
+    check(w.counting_is(held, 40, 1), "and its bytes")
+    w.net.release(held)
+    // Cut to the room, the rest gone.
+    var big: [UInt8; 1000] = [0; 1000]
+    var k = 0
+    while k < 1000 {
+        big[k] = ((k + 7) % 251) as UInt8
+        k = k + 1
+    }
+    try! w.b.udp_send(peer.id, to, &big, w.now, &var w.pb)
+    w.pump()
+    let peeked = recv_now(&var w, s, 1, 100, 2)
+    let p = rx_of(&w, peeked)
+    check(p.ok && p.count == 100 && p.total == 1000 && p.cut, "a peek is cut and says how long it was")
+    check(w.counting_is(peeked, 100, 7), "of its first bytes")
+    w.net.release(peeked)
+    let cut = recv_now(&var w, s, 1, 100, 0)
+    let c = rx_of(&w, cut)
+    check(c.ok && c.count == 100 && c.total == 1000 && c.cut, "the receive that takes it is cut too")
+    w.net.release(cut)
+    let gone = recv_nb(&var w, s, 1)
+    check(w.says(gone, NsErr.EAGAIN), "and the rest of it is gone")
+    w.net.release(gone)
+    // A plain read takes one datagram's bytes and no more.
+    try! w.b.udp_send(peer.id, to, &big, w.now, &var w.pb)
+    try! w.b.udp_send(peer.id, to, &data, w.now, &var w.pb)
+    w.pump()
+    let rd = w.read_now(s, 1, 30)
+    check(w.count(rd) == 30 && w.counting_is(rd, 30, 7), "a read is cut to its length")
+    w.net.release(rd)
+    let next = recv_now(&var w, s, 1, 100, 0)
+    check(rx_of(&w, next).total == 40, "and the next datagram is the next")
+    w.net.release(next)
+    // A zero-length datagram is a datagram.
+    let none: [UInt8; 0] = []
+    try! w.b.udp_send(peer.id, to, &none, w.now, &var w.pb)
+    w.pump()
+    let empty = recv_now(&var w, s, 1, 10, 0)
+    let em = rx_of(&w, empty)
+    check(em.ok && em.count == 0 && em.total == 0 && not em.cut, "an empty one is read as one")
+    w.net.release(empty)
+    w.close(s)
+    w.ends_empty()
+}
+
+/// Sends: to an address a send names, from the port the socket has, one
+/// datagram each, and the refusals before anything is sent.
+func send_rules() {
+    var w = World.up(8)
+    let s = w.udp_socket(1)
+    let peer = try! w.b.udp_open(PEER_PORT)
+    let b = bind_now(&var w, s, 1, &addr(0, 0, 0, 0, PORT))
+    w.net.release(b)
+    let e = send_to_now(&var w, s, 1, 300, 3, &addr(10, 0, 0, 2, PEER_PORT))
+    check(w.says(e, NsErr.Ok) && w.count(e) == 300, "a send is answered with its count")
+    w.net.release(e)
+    check(peer_got(&w, peer.id, SocketAddr(addr: Ipv4Addr(a: 10, b: 0, c: 0, d: 1), port: PORT), 300, 3),
+          "and the peer has the datagram, from our port")
+    w.pb.grams.clear()
+    let long = send_to_now(&var w, s, 1, 1473, 0, &addr(10, 0, 0, 2, PEER_PORT))
+    check(w.says(long, NsErr.EMSGSIZE), "a datagram too long is refused, not answered with a count")
+    w.net.release(long)
+    let most = send_to_now(&var w, s, 1, 1472, 0, &addr(10, 0, 0, 2, PEER_PORT))
+    check(w.says(most, NsErr.Ok) && w.count(most) == 1472 && w.pb.grams.len() == 1, "the longest goes whole")
+    w.net.release(most)
+    w.pb.grams.clear()
+    let port0 = send_to_now(&var w, s, 1, 5, 0, &addr(10, 0, 0, 2, 0))
+    check(w.says(port0, NsErr.EINVAL) && w.pb.grams.len() == 0, "port 0 is no port")
+    w.net.release(port0)
+    let far = send_to_now(&var w, s, 1, 5, 0, &addr(192, 0, 2, 7, 9))
+    check(w.says(far, NsErr.ENETUNREACH), "an address off the subnet, with no gateway, has no route")
+    w.net.release(far)
+    let group = send_to_now(&var w, s, 1, 5, 0, &addr(224, 0, 0, 1, 9))
+    check(w.says(group, NsErr.ENETUNREACH), "a group has none")
+    w.net.release(group)
+    let everyone = send_to_now(&var w, s, 1, 5, 0, &addr(255, 255, 255, 255, 9))
+    check(w.says(everyone, NsErr.EACCES), "and a broadcast wants an option no socket has")
+    w.net.release(everyone)
+    let lo_bound = w.udp_socket(2)
+    let lb = bind_now(&var w, lo_bound, 2, &addr(127, 0, 0, 1, 0))
+    w.net.release(lb)
+    let out = send_to_now(&var w, lo_bound, 2, 5, 0, &addr(10, 0, 0, 2, PEER_PORT))
+    check(w.says(out, NsErr.EINVAL), "a socket bound to 127.0.0.1 sends nothing to the wire")
+    w.net.release(out)
+    // A send with no port finds one.
+    let fresh = w.udp_socket(3)
+    let first = send_to_now(&var w, fresh, 3, 4, 9, &addr(10, 0, 0, 2, PEER_PORT))
+    check(w.says(first, NsErr.Ok) && w.pb.grams.len() == 1, "a send needs no bind")
+    w.net.release(first)
+    let own = w.ask(fresh, &Request.sock_name(0), 3)
+    check(w.says(own, NsErr.Ok) && w.net.reply(own).bytes[8 + 3] >= 0xC0, "it gave the socket a port of the dynamic range")
+    w.net.release(own)
+    let rebind = bind_now(&var w, fresh, 3, &addr(0, 0, 0, 0, 5999))
+    check(w.says(rebind, NsErr.EINVAL), "which a bind then no longer changes")
+    w.net.release(rebind)
+    w.close(s)
+    w.close(lo_bound)
+    w.close(fresh)
+    w.ends_empty()
+}
+
+/// A connected socket sends to its peer with a plain write, hears only that
+/// peer, and 0.0.0.0 is this host.
+func connected() {
+    var w = World.up(8)
+    let s = w.udp_socket(1)
+    let peer = try! w.b.udp_open(PEER_PORT)
+    let other = try! w.b.udp_open(PEER_PORT + 1)
+    let c = connect_now(&var w, s, 1, &addr(10, 0, 0, 2, PEER_PORT))
+    check(w.says(c, NsErr.Ok) && w.core.phase_of(s) == Phase.Connected, "a connect to the peer")
+    w.net.release(c)
+    let name = w.ask(s, &Request.sock_name(1), 1)
+    check(w.says(name, NsErr.Ok) && w.net.reply(name).bytes[8 + 8 + 3] == 2, "names the peer")
+    w.net.release(name)
+    let own = w.ask(s, &Request.sock_name(0), 1)
+    check(w.says(own, NsErr.Ok) && w.net.reply(own).bytes[8 + 8] == 10 && w.net.reply(own).bytes[8 + 11] == 1,
+          "and our end, the interface's address")
+    w.net.release(own)
+    let wr = w.write_now(s, 1, 20, 4)
+    check(w.says(wr, NsErr.Ok) && w.count(wr) == 20, "a write goes to the peer")
+    w.net.release(wr)
+    check(w.pb.grams.len() == 1 && w.pb.grams[0].id == peer.id && w.pb.grams[0].len == 20,
+          "as one datagram")
+    // It was sent from the socket's own port: the peer answers there.
+    let me = w.pb.grams[0].from
+    w.pb.grams.clear()
+    let data: [UInt8; 3] = [9, 8, 7]
+    try! w.b.udp_send(other.id, SocketAddr(addr: me.addr, port: me.port), &data, w.now, &var w.pb)
+    w.pump()
+    let stray = recv_nb(&var w, s, 1)
+    check(w.says(stray, NsErr.EAGAIN), "a datagram from another port is not for it")
+    w.net.release(stray)
+    try! w.b.udp_send(peer.id, SocketAddr(addr: me.addr, port: me.port), &data, w.now, &var w.pb)
+    w.pump()
+    let heard = recv_now(&var w, s, 1, 10, 0)
+    check(rx_of(&w, heard).count == 3, "the peer's is")
+    w.net.release(heard)
+    // A send that names an address goes there whoever the peer is.
+    let named = send_to_now(&var w, s, 1, 6, 1, &addr(10, 0, 0, 2, PEER_PORT + 1))
+    check(w.says(named, NsErr.Ok) && w.pb.grams.len() == 1 && w.pb.grams[0].id == other.id, "a named address wins")
+    w.net.release(named)
+    let zero = w.udp_socket(2)
+    let z = connect_now(&var w, zero, 2, &addr(0, 0, 0, 0, 9))
+    check(w.says(z, NsErr.Ok), "a connect to 0.0.0.0 is made, as on Linux")
+    w.net.release(z)
+    let zn = w.ask(zero, &Request.sock_name(1), 2)
+    check(w.says(zn, NsErr.Ok) && w.net.reply(zn).bytes[8 + 8] == 127, "it is this host")
+    w.net.release(zn)
+    let port0 = w.udp_socket(2)
+    let p0 = connect_now(&var w, port0, 2, &addr(10, 0, 0, 2, 0))
+    check(w.says(p0, NsErr.EINVAL), "a connect to port 0 is refused")
+    w.net.release(p0)
+    let off = w.udp_socket(2)
+    let o = connect_now(&var w, off, 2, &addr(192, 0, 2, 7, 9))
+    check(w.says(o, NsErr.ENETUNREACH), "one with no route")
+    w.net.release(o)
+    let bound_lo = w.udp_socket(2)
+    let bl = bind_now(&var w, bound_lo, 2, &addr(127, 0, 0, 1, 0))
+    w.net.release(bl)
+    let wire = connect_now(&var w, bound_lo, 2, &addr(10, 0, 0, 2, PEER_PORT))
+    check(w.says(wire, NsErr.EINVAL), "from 127.0.0.1 the wire is not reached")
+    w.net.release(wire)
+    let local = connect_now(&var w, bound_lo, 2, &addr(127, 0, 0, 1, 9))
+    check(w.says(local, NsErr.Ok), "loopback is")
+    w.net.release(local)
+    var i = 0
+    while i < 64 {
+        if w.core.phase_of(i) != Phase.Free && w.core.phase_of(i) != Phase.Reserved { w.close(i) }
+        i = i + 1
+    }
+    w.ends_empty()
+}
+
+/// Sockets of the server talk to each other with no frame, whatever address
+/// they use, and one bound to a loopback address is not reached from the wire.
+func loopback() {
+    var w = World.up(8)
+    w.pa.frames.clear()
+    let a = w.udp_socket(1)
+    let b = w.udp_socket(2)
+    let ba = bind_now(&var w, a, 1, &addr(127, 0, 0, 1, 6000))
+    w.net.release(ba)
+    let held = w.call(a, &Request.recv(100, 0), 1, Lent.sink(100), Lent.absent())
+    let _ = w.serve()
+    let c = connect_now(&var w, b, 2, &addr(127, 0, 0, 1, 6000))
+    check(w.says(c, NsErr.Ok), "a connect to 127.0.0.1")
+    w.net.release(c)
+    let wr = w.write_now(b, 2, 12, 5)
+    check(w.says(wr, NsErr.Ok), "a write to it")
+    w.net.release(wr)
+    check(w.net.answered(held), "reaches the held read at once")
+    let r = rx_of(&w, held)
+    check(r.ok && r.count == 12 && r.from.ip[0] == 127 && r.from.ip[3] == 1, "from 127.0.0.1")
+    check(w.counting_is(held, 12, 5), "with its bytes")
+    w.net.release(held)
+    check(w.pa.frames.len() == 0, "no frame")
+    // Another address of the network is not the one it is bound to.
+    let other = send_to_now(&var w, b, 2, 4, 0, &addr(127, 0, 0, 5, 6000))
+    check(w.says(other, NsErr.Ok), "a send to another address of 127.0.0.0/8 is answered")
+    w.net.release(other)
+    let nothing = recv_nb(&var w, a, 1)
+    check(w.says(nothing, NsErr.EAGAIN), "and is nobody's")
+    w.net.release(nothing)
+    // From the wire, a socket bound to 127.0.0.1 is not reached.
+    let peer = try! w.b.udp_open(PEER_PORT)
+    let data: [UInt8; 2] = [1, 2]
+    let before = w.a.drops(Drop.UdpNoPort)
+    try! w.b.udp_send(peer.id, SocketAddr(addr: Ipv4Addr(a: 10, b: 0, c: 0, d: 1), port: 6000), &data, w.now,
+                      &var w.pb)
+    w.pump()
+    check(w.a.drops(Drop.UdpNoPort) == before + 1, "a datagram to its port from the network finds no socket")
+    let still = recv_nb(&var w, a, 1)
+    check(w.says(still, NsErr.EAGAIN), "and it has none")
+    w.net.release(still)
+    // To our own address.
+    let own = w.udp_socket(3)
+    let bo = bind_now(&var w, own, 3, &addr(10, 0, 0, 1, 6001))
+    w.net.release(bo)
+    let to_own = send_to_now(&var w, b, 2, 7, 2, &addr(10, 0, 0, 1, 6001))
+    check(w.says(to_own, NsErr.Ok), "a send to our own address")
+    w.net.release(to_own)
+    let got = recv_now(&var w, own, 3, 10, 0)
+    check(rx_of(&w, got).count == 7 && w.pa.frames.len() == 0, "arrives with no frame")
+    w.net.release(got)
+    w.close(a)
+    w.close(b)
+    w.close(own)
+    w.ends_empty()
+}
+
+/// With no interface address, loopback works and the rest has no route.
+func no_interface() {
+    var w = World.up(8)
+    w.a.deconfigure()
+    w.pump()
+    let a = w.udp_socket(1)
+    let b = w.udp_socket(1)
+    let ba = bind_now(&var w, a, 1, &addr(127, 0, 0, 1, 6000))
+    w.net.release(ba)
+    let c = connect_now(&var w, b, 1, &addr(127, 0, 0, 1, 6000))
+    check(w.says(c, NsErr.Ok), "a connect to 127.0.0.1 with no address")
+    w.net.release(c)
+    let wr = w.write_now(b, 1, 5, 1)
+    check(w.says(wr, NsErr.Ok), "and a write")
+    w.net.release(wr)
+    let r = recv_now(&var w, a, 1, 10, 0)
+    check(rx_of(&w, r).count == 5, "is read")
+    w.net.release(r)
+    let off = w.udp_socket(1)
+    let o = connect_now(&var w, off, 1, &addr(10, 0, 0, 2, 9))
+    check(w.says(o, NsErr.ENETUNREACH), "the peer is unreachable")
+    w.net.release(o)
+    let s = send_to_now(&var w, off, 1, 5, 1, &addr(10, 0, 0, 2, 9))
+    check(w.says(s, NsErr.ENETUNREACH), "a send too")
+    w.net.release(s)
+    let own = bind_now(&var w, off, 1, &addr(10, 0, 0, 1, 0))
+    check(w.says(own, NsErr.EADDRNOTAVAIL), "and no address of ours is bound")
+    w.net.release(own)
+    w.restore()
+    w.close(a)
+    w.close(b)
+    w.close(off)
+    w.ends_empty()
+}
+
+/// A poll: a send is always ready, a read when a datagram waits, and one held
+/// for it is answered when it comes.
+func polls() {
+    var w = World.up(8)
+    let s = w.udp_socket(1)
+    let b = bind_now(&var w, s, 1, &addr(0, 0, 0, 0, PORT))
+    w.net.release(b)
+    let now = w.ask(s, &Request.poll((POLLIN | POLLOUT) as UInt32, 0), 1)
+    check(w.events(now) == POLLOUT, "writable, not readable")
+    w.net.release(now)
+    let held = w.poll_call(s, 1, POLLIN as UInt32, 1)
+    let _ = w.serve()
+    check(not w.net.answered(held), "a wait for a read is held")
+    let peer = try! w.b.udp_open(PEER_PORT)
+    let data: [UInt8; 2] = [1, 2]
+    try! w.b.udp_send(peer.id, SocketAddr(addr: Ipv4Addr(a: 10, b: 0, c: 0, d: 1), port: PORT), &data, w.now,
+                      &var w.pb)
+    w.pump()
+    check(w.events(held) == POLLIN, "and answered when a datagram comes")
+    w.net.release(held)
+    let after = w.ask(s, &Request.poll((POLLIN | POLLOUT) as UInt32, 0), 1)
+    check(w.events(after) == (POLLIN | POLLOUT), "both then")
+    w.net.release(after)
+    w.close(s)
+    w.ends_empty()
+}
+
+/// Shutdown, and what a socket says of its type and buffers.
+func shutdown_and_options() {
+    var w = World.up(8)
+    let s = w.udp_socket(1)
+    let early = w.ask(s, &Request.shutdown(0), 1)
+    check(w.says(early, NsErr.ENOTCONN), "a socket with no peer has nothing to shut")
+    w.net.release(early)
+    let peer = try! w.b.udp_open(PEER_PORT)
+    let c = connect_now(&var w, s, 1, &addr(10, 0, 0, 2, PEER_PORT))
+    w.net.release(c)
+    let rd = w.ask(s, &Request.shutdown(0), 1)
+    check(w.says(rd, NsErr.Ok), "its receiving side is shut")
+    w.net.release(rd)
+    let r = w.read_now(s, 1, 10)
+    check(w.count(r) == 0, "a read is then the end")
+    w.net.release(r)
+    let wr = w.ask(s, &Request.shutdown(1), 1)
+    w.net.release(wr)
+    let w2 = w.write_now(s, 1, 4, 0)
+    check(w.says(w2, NsErr.EPIPE), "and a write after its sending side is shut is EPIPE")
+    w.net.release(w2)
+    let ty = w.ask(s, &Request.get_opt(1, 3), 1)
+    check(w.count(ty) == 2, "SO_TYPE is a datagram socket's")
+    w.net.release(ty)
+    let er = w.ask(s, &Request.get_opt(1, 4), 1)
+    check(w.count(er) == 0, "SO_ERROR is 0")
+    w.net.release(er)
+    let nd = w.ask(s, &Request.set_opt(6, 1, 1), 1)
+    check(w.says(nd, NsErr.ENOPROTOOPT), "TCP_NODELAY is a stream's")
+    w.net.release(nd)
+    let ru = w.ask(s, &Request.set_opt(1, 2, 1), 1)
+    check(w.count(ru) == 1, "SO_REUSEADDR is kept")
+    w.net.release(ru)
+    let sb = w.ask(s, &Request.get_opt(1, 7), 1)
+    check(w.count(sb) == 1472, "a send buffer is a datagram")
+    w.net.release(sb)
+    let rb = w.ask(s, &Request.get_opt(1, 8), 1)
+    check(w.count(rb) == 4 * 1472, "a receive buffer is the socket's share")
+    w.net.release(rb)
+    let _ = peer
+    w.close(s)
+    w.ends_empty()
+}
+
+/// A socket keeps at most its share, in the order they came and the oldest
+/// first; the pool is the sockets' together; what is lost is counted.
+func bounds() {
+    var w = World.up(8)
+    let s = w.udp_socket(1)
+    let b = bind_now(&var w, s, 1, &addr(0, 0, 0, 0, PORT))
+    w.net.release(b)
+    let peer = try! w.b.udp_open(PEER_PORT)
+    let to = SocketAddr(addr: Ipv4Addr(a: 10, b: 0, c: 0, d: 1), port: PORT)
+    var k = 0
+    while k < 6 {
+        let d: [UInt8; 1] = [k as UInt8]
+        try! w.b.udp_send(peer.id, to, &d, w.now, &var w.pb)
+        k = k + 1
+    }
+    w.pump()
+    check(w.core.datagrams_lost() == 2 && w.core.datagrams_queued() == 4, "four are kept and two lost")
+    k = 0
+    while k < 4 {
+        let r = recv_now(&var w, s, 1, 10, 0)
+        check(rx_of(&w, r).count == 1 && w.net.byte(r, 0, 0) == (k as UInt8), "the oldest first: {k}")
+        w.net.release(r)
+        k = k + 1
+    }
+    // The pool is one for all: three sockets of four make twelve, and a
+    // fourth has no room for its first.
+    let t = w.udp_socket(2)
+    let u = w.udp_socket(3)
+    let v = w.udp_socket(4)
+    let bt = bind_now(&var w, t, 2, &addr(0, 0, 0, 0, 5101))
+    let bu = bind_now(&var w, u, 3, &addr(0, 0, 0, 0, 5102))
+    let bv = bind_now(&var w, v, 4, &addr(0, 0, 0, 0, 5103))
+    w.net.release(bt)
+    w.net.release(bu)
+    w.net.release(bv)
+    let stray: [UInt8; 1] = [0]
+    check(match w.core.udp_in(77, SocketAddr(addr: Ipv4Addr(a: 10, b: 0, c: 0, d: 2), port: 1), &stray) {
+              case Err(_) -> true, case Ok(_) -> false },
+          "a datagram for a stack socket that is not the server's is refused")
+    let lost = w.core.datagrams_lost()
+    var port: UInt16 = 5101
+    while port <= 5103 {
+        k = 0
+        while k < 4 {
+            let d: [UInt8; 1] = [k as UInt8]
+            try! w.b.udp_send(peer.id, SocketAddr(addr: Ipv4Addr(a: 10, b: 0, c: 0, d: 1), port: port), &d, w.now,
+                              &var w.pb)
+            k = k + 1
+        }
+        port = port + 1
+    }
+    w.pump()
+    check(w.core.datagrams_queued() == 12 && w.core.datagrams_lost() == lost, "three sockets fill the pool")
+    let one: [UInt8; 1] = [0]
+    try! w.b.udp_send(peer.id, to, &one, w.now, &var w.pb)
+    w.pump()
+    check(w.core.datagrams_lost() == lost + 1, "and the next has no room")
+    w.close(s)
+    w.close(t)
+    w.close(u)
+    w.close(v)
+    check(w.core.datagrams_queued() == 0, "a closed socket's datagrams are given back")
+    w.ends_empty()
+}
+
+/// Nothing moves until the answer has landed: a receive whose claim is gone
+/// leaves the datagram, and a send whose claim is gone sends nothing.
+func landing() {
+    var w = World.up(8)
+    let s = w.udp_socket(1)
+    let b = bind_now(&var w, s, 1, &addr(0, 0, 0, 0, PORT))
+    w.net.release(b)
+    let peer = try! w.b.udp_open(PEER_PORT)
+    let to = SocketAddr(addr: Ipv4Addr(a: 10, b: 0, c: 0, d: 1), port: PORT)
+    let data: [UInt8; 3] = [4, 5, 6]
+    try! w.b.udp_send(peer.id, to, &data, w.now, &var w.pb)
+    w.pump()
+    let lost = w.call(s, &Request.recv(10, 0), 1, Lent.sink(10), Lent.absent())
+    w.net.drop_claim_at_reply(lost)
+    let _ = w.serve()
+    w.pump()
+    w.net.release(lost)
+    check(w.core.datagrams_queued() == 1, "a receive whose answer did not land left the datagram")
+    let again = recv_now(&var w, s, 1, 10, 0)
+    check(rx_of(&w, again).count == 3, "for the next one")
+    w.net.release(again)
+    check(w.core.datagrams_queued() == 0, "which took it")
+    let c = connect_now(&var w, s, 1, &addr(10, 0, 0, 2, PEER_PORT))
+    w.net.release(c)
+    let e = w.write_call(s, 1, 8, 0)
+    w.net.drop_claim_at_reply(e)
+    let _ = w.serve()
+    w.pump()
+    w.net.release(e)
+    check(w.pb.grams.len() == 0, "a send whose answer did not land sent nothing")
+    // A read whose claim goes while it waits is forgotten.
+    let held = w.read_call(s, 1, 10)
+    let _ = w.serve()
+    w.net.drop_claim(held)
+    w.core.abandoned(&var w.net, &var w.a, &var w.pa, w.now, Ob(id: held))
+    check(w.core.held_count() == 0, "and a held read whose claim is gone is let go")
+    w.net.release(held)
+    w.close(s)
+    w.ends_empty()
+}
+
+/// A socket that is closed gives its port back to the stack, its queue to the
+/// pool and its held calls to nobody.
+func closing() {
+    var w = World.up(8)
+    let s = w.udp_socket(1)
+    let b = bind_now(&var w, s, 1, &addr(0, 0, 0, 0, PORT))
+    w.net.release(b)
+    let held = w.read_call(s, 1, 10)
+    let _ = w.serve()
+    w.close(s)
+    w.net.release(held)
+    let t = w.udp_socket(1)
+    let again = bind_now(&var w, t, 1, &addr(0, 0, 0, 0, PORT))
+    check(w.says(again, NsErr.Ok), "the port is free again")
+    w.net.release(again)
+    w.close(t)
+    w.ends_empty()
+}
+
+/// Sockets of the stack that are not the server's (the DNS stub's, the DHCP
+/// client's, a `sockproto` client's) share its table of ports and its loopback.
+/// A datagram a socket of the server sends to one of them reaches the driver's
+/// sink as one off the wire and takes nothing of the pool; one they send to a
+/// socket of the server's is the pool's.
+func foreign_sockets() {
+    var w = World.up(8)
+    let s = w.udp_socket(1)
+    let b = bind_now(&var w, s, 1, &addr(0, 0, 0, 0, PORT))
+    w.net.release(b)
+    let foreign = try! w.a.udp_open(6000)
+    var k = 0
+    while k < 6 {
+        let to_lo = send_to_now(&var w, s, 1, 10, k as UInt8, &addr(127, 0, 0, 1, 6000))
+        check(w.says(to_lo, NsErr.Ok), "a send to a socket that is not the server's is answered")
+        w.net.release(to_lo)
+        let to_own = send_to_now(&var w, s, 1, 10, k as UInt8, &addr(10, 0, 0, 1, 6000))
+        w.net.release(to_own)
+        k = k + 1
+    }
+    check(w.core.datagrams_queued() == 0 && w.core.datagrams_lost() == 0, "the pool has none of them")
+    check(w.pa.grams.len() == 12 && w.pa.grams[0].id == foreign.id &&
+          w.pa.grams[0].from == SocketAddr(addr: Ipv4Addr.loopback(), port: PORT) &&
+          w.pa.grams[1].from == SocketAddr(addr: Ipv4Addr(a: 10, b: 0, c: 0, d: 1), port: PORT),
+          "the driver's sink has them, from the sender's address")
+    w.pa.grams.clear()
+    // The other way: a socket that is not the server's sends to one that is.
+    let data: [UInt8; 3] = [1, 2, 3]
+    try! w.a.udp_send(foreign.id, SocketAddr(addr: Ipv4Addr.loopback(), port: PORT), &data, w.now, &var w.pa)
+    w.forward()
+    check(w.core.datagrams_queued() == 1, "the pool has what another socket sent to the server's")
+    let got = recv_now(&var w, s, 1, 10, 0)
+    let r = rx_of(&w, got)
+    check(r.ok && r.count == 3 && r.from.ip[0] == 127 && r.from.port == 6000, "and the socket reads it")
+    w.net.release(got)
+    w.close(s)
+    w.ends_empty()
+}
+
+/// A connected socket hears only its peer, decided where a datagram is taken:
+/// strangers, from the wire or over loopback, fill nothing and are counted; a
+/// connect drops what others had sent.
+func strangers() {
+    var w = World.up(8)
+    let s = w.udp_socket(1)
+    let peer = try! w.b.udp_open(PEER_PORT)
+    let other = try! w.b.udp_open(PEER_PORT + 1)
+    let c = connect_now(&var w, s, 1, &addr(10, 0, 0, 2, PEER_PORT))
+    w.net.release(c)
+    let me = SocketAddr(addr: Ipv4Addr(a: 10, b: 0, c: 0, d: 1), port: PORT)
+    let name = w.ask(s, &Request.sock_name(0), 1)
+    let port = (w.net.reply(name).bytes[8 + 2] as UInt16) | ((w.net.reply(name).bytes[8 + 3] as UInt16) << 8)
+    w.net.release(name)
+    let to = SocketAddr(addr: me.addr, port: port)
+    let data: [UInt8; 2] = [1, 2]
+    var k = 0
+    while k < 6 {
+        try! w.b.udp_send(other.id, to, &data, w.now, &var w.pb)
+        k = k + 1
+    }
+    w.pump()
+    check(w.core.datagrams_queued() == 0 && w.core.datagrams_lost() == 6, "six strangers fill nothing, and are counted")
+    let held = w.poll_call(s, 1, POLLIN as UInt32, 1)
+    let _ = w.serve()
+    check(not w.net.answered(held), "a poll waits")
+    try! w.b.udp_send(peer.id, to, &data, w.now, &var w.pb)
+    w.pump()
+    check(w.events(held) == POLLIN, "and is answered by the peer's datagram, which the strangers did not crowd out")
+    w.net.release(held)
+    let got = recv_now(&var w, s, 1, 10, 0)
+    check(rx_of(&w, got).from == rec(10, 0, 0, 2, PEER_PORT), "from the peer")
+    w.net.release(got)
+    // Over loopback: another socket of the server is a stranger too.
+    let t = w.udp_socket(2)
+    let bt = bind_now(&var w, t, 2, &addr(127, 0, 0, 1, 6001))
+    w.net.release(bt)
+    let u = w.udp_socket(3)
+    let bu = bind_now(&var w, u, 3, &addr(0, 0, 0, 0, 6002))
+    w.net.release(bu)
+    let cu = connect_now(&var w, u, 3, &addr(127, 0, 0, 1, 6001))
+    w.net.release(cu)
+    let lost = w.core.datagrams_lost()
+    let stray = send_to_now(&var w, s, 1, 5, 0, &addr(127, 0, 0, 1, 6002))
+    w.net.release(stray)
+    check(w.core.datagrams_lost() == lost + 1 && w.core.datagrams_of(u) == 0, "over loopback a stranger is dropped too")
+    let mate = send_to_now(&var w, t, 2, 5, 0, &addr(127, 0, 0, 1, 6002))
+    w.net.release(mate)
+    check(w.core.datagrams_of(u) == 1, "and the peer is not")
+    // A connect drops what others had sent.
+    try! w.b.udp_send(other.id, SocketAddr(addr: me.addr, port: 6002), &data, w.now, &var w.pb)
+    w.pump()
+    let v = w.udp_socket(4)
+    let bv = bind_now(&var w, v, 4, &addr(0, 0, 0, 0, 6003))
+    w.net.release(bv)
+    try! w.b.udp_send(other.id, SocketAddr(addr: me.addr, port: 6003), &data, w.now, &var w.pb)
+    w.pump()
+    check(w.core.datagrams_of(v) == 1, "a socket with no peer takes any sender")
+    let cv = connect_now(&var w, v, 4, &addr(10, 0, 0, 2, PEER_PORT))
+    w.net.release(cv)
+    check(w.core.datagrams_of(v) == 0, "a connect drops what others sent")
+    var i = 0
+    while i < 64 {
+        if w.core.phase_of(i) != Phase.Free && w.core.phase_of(i) != Phase.Reserved { w.close(i) }
+        i = i + 1
+    }
+    w.ends_empty()
+}
+
+/// The stack's table of UDP ports is everybody's: one client cannot take them
+/// all, a client that holds none is served, and the server's own users (the
+/// DNS stub, the DHCP client) keep their places.
+func port_share() {
+    var w = World.up(8)
+    var alone = 0
+    var refused = false
+    while not refused && alone < 20 {
+        let s = w.udp_socket(1)
+        let b = bind_now(&var w, s, 1, &addr(0, 0, 0, 0, (5200 + alone) as UInt16))
+        if w.says(b, NsErr.Ok) {
+            alone = alone + 1
+        } else {
+            check(w.says(b, NsErr.ENOBUFS), "a client with its share is refused for want of room")
+            refused = true
+        }
+        w.net.release(b)
+    }
+    check(refused && alone == 3, "one client takes a quarter of the table, and no more: {alone}")
+    var clients: UInt32 = 2
+    while clients < 8 {
+        let s = w.udp_socket(clients)
+        let b = bind_now(&var w, s, clients, &addr(0, 0, 0, 0, (5300 + (clients as Int)) as UInt16))
+        check(w.says(b, NsErr.Ok), "a client that holds none is served: {clients}")
+        w.net.release(b)
+        clients = clients + 1
+    }
+    var users = 0
+    while users < UDP_RESERVED {
+        let opened = try? w.a.udp_open(0)
+        check(opened.is_some(), "the server's own users still find a port: {users}")
+        users = users + 1
+    }
+}
+
+/// A datagram from the wire to port `port` of the server's, from the peer.
+func wire_to(w: &var World, peer: UInt8, port: UInt16, n: Int) {
+    var k = 0
+    while k < n {
+        let d: [UInt8; 1] = [k as UInt8]
+        try! w.b.udp_send(peer, SocketAddr(addr: Ipv4Addr(a: 10, b: 0, c: 0, d: 1), port: port), &d, w.now,
+                          &var w.pb)
+        k = k + 1
+    }
+    w.pump()
+}
+
+/// A client's datagrams are bounded by the rule of the pool, as its ports are:
+/// it is promised one socket's share, and has more only while half of the pool
+/// stays free for the clients that hold nothing. A client that opens sockets
+/// and never reads cannot leave the others with none; what it is refused is
+/// lost and counted, and a read gives it room again.
+func client_share() {
+    var w = World.up(8)
+    let peer = try! w.b.udp_open(PEER_PORT)
+    let s1 = w.udp_socket(1)
+    let s2 = w.udp_socket(1)
+    let s3 = w.udp_socket(1)
+    let b1 = bind_now(&var w, s1, 1, &addr(0, 0, 0, 0, 5400))
+    let b2 = bind_now(&var w, s2, 1, &addr(0, 0, 0, 0, 5401))
+    let b3 = bind_now(&var w, s3, 1, &addr(0, 0, 0, 0, 5402))
+    w.net.release(b1)
+    w.net.release(b2)
+    w.net.release(b3)
+    wire_to(&var w, peer.id, 5400, 4)
+    check(w.core.datagrams_of(s1) == 4 && w.core.datagrams_lost() == 0, "a socket keeps its share")
+    wire_to(&var w, peer.id, 5401, 4)
+    wire_to(&var w, peer.id, 5402, 4)
+    check(w.core.datagrams_held_by(1) == 4 && w.core.datagrams_of(s2) == 0 && w.core.datagrams_of(s3) == 0,
+          "a client that has a socket's share has no more, on any socket")
+    check(w.core.datagrams_lost() == 8, "what it was refused is counted: {w.core.datagrams_lost()}")
+    // Another client has its share, and the third its own: the pool is full.
+    let t = w.udp_socket(2)
+    let bt = bind_now(&var w, t, 2, &addr(0, 0, 0, 0, 5410))
+    w.net.release(bt)
+    wire_to(&var w, peer.id, 5410, 4)
+    check(w.core.datagrams_of(t) == 4, "another client is sure of a socket's share")
+    let u = w.udp_socket(3)
+    let bu = bind_now(&var w, u, 3, &addr(0, 0, 0, 0, 5420))
+    w.net.release(bu)
+    wire_to(&var w, peer.id, 5420, 4)
+    check(w.core.datagrams_of(u) == 4 && w.core.datagrams_queued() == 12, "and so is a third")
+    // A read gives its client room again, up to the share it is promised.
+    let r = recv_now(&var w, s1, 1, 10, 0)
+    check(rx_of(&w, r).count == 1, "the first client reads one")
+    w.net.release(r)
+    wire_to(&var w, peer.id, 5401, 1)
+    check(w.core.datagrams_of(s2) == 1 && w.core.datagrams_held_by(1) == 4,
+          "and has the room back, on any of its sockets")
+    // What another client's read frees is not for a client that has its share.
+    let r2 = recv_now(&var w, t, 2, 10, 0)
+    w.net.release(r2)
+    let lost = w.core.datagrams_lost()
+    wire_to(&var w, peer.id, 5401, 1)
+    check(w.core.datagrams_lost() == lost + 1 && w.core.datagrams_of(s2) == 1,
+          "the room another's read made is not taken by one that has its share")
+    wire_to(&var w, peer.id, 5410, 1)
+    check(w.core.datagrams_of(t) == 4 - 1 + 1, "the other has it")
+    w.close(s1)
+    w.close(s2)
+    w.close(s3)
+    w.close(t)
+    w.close(u)
+    w.ends_empty()
+}
+
+/// A datagram between two sockets bound to 127.0.0.2 comes from it: a client
+/// connected to that address hears the other, which it would drop as a
+/// stranger from 127.0.0.1.
+func loopback_sources() {
+    var w = World.up(8)
+    let a = w.udp_socket(1)
+    let b = w.udp_socket(2)
+    let ba = bind_now(&var w, a, 1, &addr(127, 0, 0, 2, 6100))
+    let bb = bind_now(&var w, b, 2, &addr(127, 0, 0, 2, 6101))
+    w.net.release(ba)
+    w.net.release(bb)
+    let ca = connect_now(&var w, a, 1, &addr(127, 0, 0, 2, 6101))
+    let cb = connect_now(&var w, b, 2, &addr(127, 0, 0, 2, 6100))
+    check(w.says(ca, NsErr.Ok) && w.says(cb, NsErr.Ok), "each connects to the other's address")
+    w.net.release(ca)
+    w.net.release(cb)
+    let wr = w.write_now(b, 2, 6, 1)
+    w.net.release(wr)
+    check(w.core.datagrams_of(a) == 1 && w.core.datagrams_lost() == 0,
+          "what one writes is the other's, not a stranger's")
+    let r = recv_now(&var w, a, 1, 10, 0)
+    check(rx_of(&w, r).from == addr(127, 0, 0, 2, 6101), "from the address it is bound to")
+    w.net.release(r)
+    // A socket bound to no address is 127.0.0.1 to the one it sends to.
+    let c = w.udp_socket(3)
+    let any = w.udp_socket(4)
+    let bc = bind_now(&var w, c, 3, &addr(0, 0, 0, 0, 6102))
+    w.net.release(bc)
+    let to = send_to_now(&var w, any, 4, 3, 0, &addr(127, 0, 0, 9, 6102))
+    w.net.release(to)
+    let r2 = recv_now(&var w, c, 3, 10, 0)
+    check(rx_of(&w, r2).from.ip[3] == 1 && rx_of(&w, r2).from.ip[0] == 127, "and one bound to none is 127.0.0.1")
+    w.net.release(r2)
+    w.close(a)
+    w.close(b)
+    w.close(c)
+    w.close(any)
+    w.ends_empty()
+}
+
+/// A read of no bytes is answered with none at once, as a stream's is; a
+/// receive of none waits for a datagram and takes it.
+func zero_lengths() {
+    var w = World.up(8)
+    let s = w.udp_socket(1)
+    let b = bind_now(&var w, s, 1, &addr(0, 0, 0, 0, PORT))
+    w.net.release(b)
+    let r = w.read_now(s, 1, 0)
+    check(w.says(r, NsErr.Ok) && w.count(r) == 0, "a read of no bytes is answered with none")
+    w.net.release(r)
+    let held = recv_now(&var w, s, 1, 0, 0)
+    check(not w.net.answered(held), "a receive of none waits for a datagram")
+    let peer = try! w.b.udp_open(PEER_PORT)
+    wire_to(&var w, peer.id, PORT, 1)
+    let got = rx_of(&w, held)
+    check(got.ok && got.count == 0 && got.total == 1 && got.cut, "and takes it, cut to nothing")
+    check(w.core.datagrams_of(s) == 0, "taken from the queue")
+    w.net.release(held)
+    w.close(s)
+    w.ends_empty()
+}
+
+/// Rules that other tests ran past: what a read says after its side is shut,
+/// the pairs of addresses a bound socket reaches, a send the stack then cannot
+/// make, a group, a message flag a datagram has and an option it cannot set.
+func small_rules() {
+    var w = World.up(8)
+    w.a.configure(try! Config(addr: Ipv4Addr(a: 10, b: 0, c: 0, d: 1),
+                              netmask: Ipv4Addr(a: 255, b: 255, c: 255, d: 0), gateway: Ipv4Addr(a: 10, b: 0, c: 0, d: 2)),
+                  &var w.pa)
+    let s = w.udp_socket(1)
+    let peer = try! w.b.udp_open(PEER_PORT)
+    let c = connect_now(&var w, s, 1, &addr(10, 0, 0, 2, PEER_PORT))
+    w.net.release(c)
+    let sd = w.ask(s, &Request.shutdown(0), 1)
+    w.net.release(sd)
+    let p = w.ask(s, &Request.poll(POLLIN as UInt32, 0), 1)
+    check(w.events(p) == POLLIN, "a socket whose reading is shut is readable: it reads the end")
+    w.net.release(p)
+    // A socket bound to our own address has no way to 127.0.0.1.
+    let own = w.udp_socket(2)
+    let bo = bind_now(&var w, own, 2, &addr(10, 0, 0, 1, 5500))
+    w.net.release(bo)
+    let toward = send_to_now(&var w, own, 2, 3, 0, &addr(127, 0, 0, 1, 5500))
+    check(w.says(toward, NsErr.EINVAL), "a socket bound to our own address sends nothing to 127.0.0.1")
+    w.net.release(toward)
+    // A datagram whose answer landed and the stack then cannot send is lost
+    // and counted: its frame finds no room in the driver.
+    check(w.core.datagrams_unsent() == 0, "nothing was unsent")
+    w.pa.limit = 0
+    let lost = send_to_now(&var w, own, 2, 3, 0, &addr(10, 0, 0, 2, PEER_PORT))
+    check(w.says(lost, NsErr.Ok) && w.core.datagrams_unsent() == 1, "a send the driver has no room for is counted")
+    w.net.release(lost)
+    w.pa.limit = -1
+    // A group is not reached, though there is a gateway.
+    let group = send_to_now(&var w, own, 2, 3, 0, &addr(224, 0, 0, 1, 9))
+    check(w.says(group, NsErr.ENETUNREACH), "a group has no route, gateway or not")
+    w.net.release(group)
+    // MSG_TRUNC is a datagram's flag.
+    let mine = w.udp_socket(3)
+    let bm = bind_now(&var w, mine, 3, &addr(0, 0, 0, 0, 5501))
+    w.net.release(bm)
+    wire_to(&var w, peer.id, 5501, 1)
+    let tr = recv_now(&var w, mine, 3, 10, 0x20)
+    check(rx_of(&w, tr).count == 1, "a receive with MSG_TRUNC is taken")
+    w.net.release(tr)
+    let ty = w.ask(mine, &Request.set_opt(1, 3, 2), 3)
+    check(w.says(ty, NsErr.ENOPROTOOPT), "the type is not set")
+    w.net.release(ty)
+    w.close(s)
+    w.close(own)
+    w.close(mine)
+    w.ends_empty()
+}
+
+/// In a pool large enough for a client to have more than a socket's share, a
+/// socket still keeps no more than its own, and the client's second socket has
+/// the rest of what the rule grants the client.
+func socket_share() {
+    var w = World.up(8)
+    try! w.core.enable_udp(24, 4)
+    let peer = try! w.b.udp_open(PEER_PORT)
+    let s1 = w.udp_socket(1)
+    let s2 = w.udp_socket(1)
+    let b1 = bind_now(&var w, s1, 1, &addr(0, 0, 0, 0, 5600))
+    let b2 = bind_now(&var w, s2, 1, &addr(0, 0, 0, 0, 5601))
+    w.net.release(b1)
+    w.net.release(b2)
+    wire_to(&var w, peer.id, 5600, 6)
+    check(w.core.datagrams_of(s1) == 4 && w.core.datagrams_lost() == 2,
+          "a socket keeps its share, though its client may have more")
+    wire_to(&var w, peer.id, 5601, 4)
+    check(w.core.datagrams_of(s2) == 2 && w.core.datagrams_held_by(1) == 6,
+          "and the client's other socket has the rest of the client's: a quarter of the pool")
+    w.close(s1)
+    w.close(s2)
+    w.ends_empty()
+}

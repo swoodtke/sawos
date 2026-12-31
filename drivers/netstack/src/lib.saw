@@ -473,6 +473,22 @@ extension Stack {
         return Opened(id: id, port: self.ports.port_of(id)!)
     }
 
+    /// Opens a UDP socket bound to `port` of `addr`: 0.0.0.0 for any, or a
+    /// loopback address or the interface's own, to which only datagrams sent
+    /// there are delivered (`udp.PortTable.bind_on`). The caller says which
+    /// addresses are the stack's.
+    public func udp_open_on(&var self, addr: Ipv4Addr,
+                            port: UInt16) -> Result<Opened, BindError> {
+        let id = try self.ports.bind_on(addr, port)
+        return Opened(id: id, port: self.ports.port_of(id)!)
+    }
+
+    /// How many UDP sockets are open, of every user of the stack: the table
+    /// has `udp.SOCKETS` places for all of them.
+    public func udp_in_use(&self) -> Int {
+        self.ports.in_use()
+    }
+
     /// Closes UDP socket `id`, freeing its port.
     public func udp_close(&var self, id: UInt8) -> Result<Void, CloseError> {
         if not self.ports.release(id) {
@@ -496,7 +512,7 @@ extension Stack {
             return SendError.BadAddress
         }
         if self.is_local(to.addr) {
-            self.loop_udp(port, to, &data, &var sink)
+            self.loop_udp(id, port, to, &data, &var sink)
             return
         }
         // With no address a datagram can only be broadcast, from 0.0.0.0
@@ -781,7 +797,7 @@ extension Stack {
             self.tally.add_drop(error)
             return
         }
-        guard let id = self.ports.lookup(header.dst_port) else {
+        guard let id = self.ports.lookup_for(header.dst_port, ip.dst) else {
             self.tally.add_drop(Drop.UdpNoPort)
             // RFC 1122 §3.2.2: no ICMP error answers a datagram sent to a
             // broadcast, or one whose source names no single host.
@@ -982,17 +998,23 @@ extension Stack {
         }
     }
 
-    /// Hands a datagram of `data` from the socket on `port` to the socket
-    /// bound to `to.port`, as a datagram that came in.
-    func loop_udp<S: Sink>(&var self, port: UInt16, to: SocketAddr,
+    /// Hands a datagram of `data` from socket `sender`, on `port`, to the
+    /// socket bound to `to`, as a datagram that came in. It comes from the
+    /// address `sender` is bound to, where it is bound to one, and from
+    /// 127.0.0.1 or the interface's own address, as `to` is, where it is not.
+    func loop_udp<S: Sink>(&var self, sender: UInt8, port: UInt16, to: SocketAddr,
                            data: &[UInt8], sink: &var S) {
         self.tally.add(Count.DatagramsSent)
-        guard let id = self.ports.lookup(to.port) else {
+        guard let target = self.ports.lookup_for(to.port, to.addr) else {
             self.tally.add_drop(Drop.UdpNoPort)
             return
         }
-        let from = SocketAddr(addr: self.local_source(to.addr), port: port)
-        try sink.deliver(Delivery.Datagram(id: id, from: from), &data) catch {
+        var source = self.local_source(to.addr)
+        if let bound = self.ports.addr_of(sender) {
+            if not bound.is_unspecified() { source = bound }
+        }
+        let from = SocketAddr(addr: source, port: port)
+        try sink.deliver(Delivery.Datagram(id: target, from: from), &data) catch {
             self.tally.add_drop(Drop.DeliverFull)
             return
         }

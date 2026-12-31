@@ -1,0 +1,288 @@
+// Random lives of UDP sockets against a model: three sockets of the server
+// receive datagrams from the peer and from each other, send to the peer and to
+// each other, read whole or cut, peek, and poll, with the claim of a call kept,
+// dropped before the server looks or dropped as the answer is made. The model
+// is each socket's queue, as the rules make it: at most `TEST_PER_SOCKET`
+// datagrams, the oldest read first, one taken only by an answer that landed,
+// one that comes to a full queue lost. After every step the core's queues are
+// the model's, every datagram read is the one at the head of its socket's
+// queue with its bytes, and every send whose answer landed is the peer's, or
+// the other socket's, and none whose answer did not.
+
+import nscore.fake.{Lent}
+import nscore.port.{Ob}
+import netstack.{Ipv4Addr, SocketAddr}
+import nsproto.{NsErr, Reply, Request}
+import sockserve.harness.{TEST_PER_SOCKET, World, addr, check}
+import sockserve.{Phase, POLLIN}
+
+static SOCKETS: Int = 3
+static PEER_PORT: UInt16 = 7000
+static BASE_PORT: UInt16 = 5000
+static STEPS: Int = 220
+
+struct Dice { s: UInt64 }
+
+extension Dice {
+    func below(&var self, n: Int) -> Int {
+        self.s = self.s &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+        (((self.s >> 29) ^ (self.s >> 3)) % (n as UInt64)) as Int
+    }
+}
+
+/// How a call's claim goes.
+static KEPT: Int = 0
+static BEFORE: Int = 1
+static AT_REPLY: Int = 2
+
+/// One datagram's identity: the socket it is for, and its number there, which
+/// its first four bytes say, and its length.
+struct Item {
+    seq: Int,
+    len: Int,
+    /// Counting bytes from `first` when a socket of the server sent it, and
+    /// the numbered pattern when the peer did.
+    counting: Bool,
+    first: Int,
+}
+
+struct Model {
+    /// Each socket's queue, oldest first.
+    queues: Vector<Vector<Item>>,
+    /// The next number for each socket's datagrams.
+    next: Vector<Int>,
+    /// What each socket's reads have taken.
+    taken: Int,
+    sent_out: Int,
+    lost: Int,
+    reads: Int,
+}
+
+extension Model: NoCopy {}
+
+/// Byte `i` of datagram `seq` for socket `k`.
+func byte_of(k: Int, seq: Int, i: Int) -> UInt8 {
+    if i < 4 { return ((seq >> ((i * 8) as UInt64)) & 0xFF) as UInt8 }
+    ((k * 31 + seq * 7 + i) % 251) as UInt8
+}
+
+func make(k: Int, seq: Int, len: Int, into: &var [UInt8; 1472]) {
+    var i = 0
+    while i < len {
+        into[i] = byte_of(k, seq, i)
+        i = i + 1
+    }
+}
+
+func address_of(k: Int) -> SocketAddr {
+    SocketAddr(addr: Ipv4Addr(a: 10, b: 0, c: 0, d: 1), port: BASE_PORT + (k as UInt16))
+}
+
+/// The socket that is connected to the peer: it hears nobody else.
+static CONNECTED: Int = 2
+
+/// The model's queue of socket `k` takes a datagram, or loses it: that of a
+/// connected socket takes only its peer's.
+func arrive(m: &var Model, k: Int, len: Int, counting: Bool, first: Int, stranger: Bool) -> Int {
+    let seq = m.next[k]
+    m.next[k] = seq + 1
+    if k == CONNECTED && stranger {
+        m.lost = m.lost + 1
+    } else if m.queues[k].len() >= TEST_PER_SOCKET {
+        m.lost = m.lost + 1
+    } else {
+        try! m.queues[k].push(Item(seq: seq, len: len, counting: counting, first: first))
+    }
+    seq
+}
+
+func queued_total(m: &Model) -> Int {
+    var n = 0
+    var k = 0
+    while k < SOCKETS {
+        n = n + m.queues[k].len()
+        k = k + 1
+    }
+    n
+}
+
+func main() {
+    var seed = 1
+    var reads = 0
+    var sends = 0
+    var lost = 0
+    while seed <= 300 {
+        let done = life(seed)
+        reads = reads + done.reads
+        sends = sends + done.sent_out
+        lost = lost + done.lost
+        seed = seed + 1
+    }
+    check(reads > 3000 && sends > 1000 && lost > 100,
+          "the lives did something: {reads} datagrams read, {sends} sent, {lost} lost")
+}
+
+struct Done {
+    reads: Int,
+    sent_out: Int,
+    lost: Int,
+}
+
+/// A call of the model: `call`'s exchange with its claim handled as `how` says.
+func start(w: &var World, e: Int, how: Int) {
+    if how == BEFORE { w.net.drop_claim(e) }
+    if how == AT_REPLY { w.net.drop_claim_at_reply(e) }
+}
+
+func life(seed: Int) -> Done {
+    var d = Dice(s: (seed as UInt64) &* 2_654_435_761 &+ 3)
+    var w = World.up(8)
+    var m = Model(queues: Vector<Vector<Item>>(), next: Vector<Int>(), taken: 0, sent_out: 0, lost: 0, reads: 0)
+    var slots = Vector<Int>()
+    var k = 0
+    while k < SOCKETS {
+        try! m.queues.push(Vector<Item>())
+        try! m.next.push(0)
+        let s = w.udp_socket(1 + (k as UInt32))
+        try! slots.push(s)
+        let b = w.ask(s, &Request.bind(&addr(0, 0, 0, 0, BASE_PORT + (k as UInt16))), 1 + (k as UInt32))
+        check(w.says(b, NsErr.Ok), "seed {seed}: bound")
+        w.net.release(b)
+        k = k + 1
+    }
+    let peer = try! w.b.udp_open(PEER_PORT)
+    let other = try! w.b.udp_open(PEER_PORT + 1)
+    let foreign = try! w.a.udp_open(6000)
+    let cn = w.ask(slots[CONNECTED], &Request.connect(&addr(10, 0, 0, 2, PEER_PORT)), 1 + (CONNECTED as UInt32))
+    check(w.says(cn, NsErr.Ok), "seed {seed}: connected")
+    w.net.release(cn)
+    var buf: [UInt8; 1472] = [0; 1472]
+    var step = 0
+    while step < STEPS {
+        step = step + 1
+        let op = d.below(100)
+        let i = d.below(SOCKETS)
+        let pid = 1 + (i as UInt32)
+        let how = d.below(4) % 3
+        if op < 25 {
+            // The peer sends to socket i, or a stranger does.
+            let len = d.below(600)
+            let stranger = d.below(3) == 0
+            let seq = arrive(&var m, i, len, false, 0, stranger)
+            make(i, seq, len, &var buf)
+            try! w.b.udp_send(if stranger { other.id } else { peer.id }, address_of(i), &buf[..len], w.now,
+                              &var w.pb)
+            w.pump()
+        } else if op < 45 {
+            // Socket i sends to the peer.
+            let len = d.below(500)
+            let e = w.call(slots[i], &Request.send_to(len as UInt32, 0, &addr(10, 0, 0, 2, PEER_PORT)), pid,
+                           Lent.counting(len, 3), Lent.absent())
+            start(&var w, e, how)
+            let _ = w.serve()
+            w.pump()
+            if how == KEPT {
+                check(w.says(e, NsErr.Ok) && w.count(e) == len, "seed {seed}: a send answers its count")
+                check(w.pb.grams.len() == 1 && w.pb.grams[0].len == len, "seed {seed}: and the peer has it")
+                m.sent_out = m.sent_out + 1
+            } else {
+                check(w.pb.grams.len() == 0, "seed {seed}: a send whose claim is gone sent nothing")
+            }
+            w.pb.grams.clear()
+            w.net.release(e)
+        } else if op < 60 {
+            // Socket i sends to socket j over loopback.
+            let j = d.below(SOCKETS)
+            let len = d.below(600)
+            let first = d.below(200)
+            let e = w.call(slots[i], &Request.send_to(len as UInt32, 0, &addr(127, 0, 0, 1, BASE_PORT + (j as UInt16))),
+                           pid, Lent.counting(len, first as UInt8), Lent.absent())
+            start(&var w, e, how)
+            let _ = w.serve()
+            w.pump()
+            if how == KEPT {
+                check(w.says(e, NsErr.Ok) && w.count(e) == len, "seed {seed}: a send to a socket of ours is answered")
+                let _ = arrive(&var m, j, len, true, first, true)
+            }
+            check(w.pa.frames.len() == 0, "seed {seed}: and sends no frame")
+            w.net.release(e)
+        } else if op < 68 {
+            // Socket i sends to a socket of the stack that is not the server's:
+            // the driver's sink has it, and the pool nothing.
+            let len = d.below(300)
+            let own = d.below(2) == 0
+            let to = if own { addr(10, 0, 0, 1, 6000) } else { addr(127, 0, 0, 1, 6000) }
+            let before = w.pa.grams.len()
+            let e = w.call(slots[i], &Request.send_to(len as UInt32, 0, &to), pid, Lent.counting(len, 9),
+                           Lent.absent())
+            start(&var w, e, how)
+            let _ = w.serve()
+            w.pump()
+            let expect = if how == KEPT { before + 1 } else { before }
+            check(w.pa.grams.len() == expect, "seed {seed}: the driver's sink has what went to a socket of the stack's")
+            check(how != KEPT || w.pa.grams[before].id == foreign.id, "seed {seed}: for its id")
+            w.pa.grams.clear()
+            w.net.release(e)
+        } else if op < 76 {
+            // A socket of the stack that is not the server's sends to socket i.
+            let len = d.below(300)
+            let own = d.below(2) == 0
+            let first = d.below(200)
+            var j = 0
+            while j < len {
+                buf[j] = ((first + j) % 251) as UInt8
+                j = j + 1
+            }
+            let from = if own { Ipv4Addr(a: 10, b: 0, c: 0, d: 1) } else { Ipv4Addr.loopback() }
+            let _ = w.a.udp_send(foreign.id, SocketAddr(addr: from, port: BASE_PORT + (i as UInt16)),
+                                 &buf[..len], w.now, &var w.pa)
+            w.forward()
+            let _ = arrive(&var m, i, len, true, first, true)
+        } else if op < 92 {
+            // Socket i reads.
+            let len = 1 + d.below(800)
+            let peek = d.below(4) == 0
+            let e = w.call(slots[i], &Request.recv(len as UInt32, if peek { 2 } else { 0 }).nowait(), pid,
+                           Lent.sink(len), Lent.absent())
+            start(&var w, e, how)
+            let _ = w.serve()
+            w.pump()
+            if how == BEFORE || how == AT_REPLY {
+                // Nothing was taken.
+            } else if m.queues[i].len() == 0 {
+                check(w.says(e, NsErr.EAGAIN), "seed {seed}: nothing queued, nothing read")
+            } else {
+                let head = m.queues[i][0]
+                let f = w.net.reply(e)
+                let r = try! Reply.received_of(&f)
+                let want = if len < head.len { len } else { head.len }
+                check(w.says(e, NsErr.Ok) && (r.count as Int) == want && (r.total as Int) == head.len &&
+                      r.cut == (len < head.len), "seed {seed}: the head of the queue, cut to the room")
+                var j = 0
+                while j < want {
+                    let expected = if head.counting { ((head.first + j) % 251) as UInt8 } else { byte_of(i, head.seq, j) }
+                    check(w.net.byte(e, 0, j) == expected, "seed {seed}: its bytes")
+                    j = j + 1
+                }
+                if not peek {
+                    let _ = m.queues[i].remove(at: 0)
+                    m.reads = m.reads + 1
+                }
+            }
+            w.net.release(e)
+        } else {
+            w.tick(100)
+        }
+        check(w.core.datagrams_queued() == queued_total(&m), "seed {seed} step {step}: the queues are the model's")
+        check(w.core.datagrams_lost() == m.lost, "seed {seed} step {step}: and what was lost is counted")
+        check(w.net.violations == 0, "seed {seed} step {step}: no area op outside what was lent")
+    }
+    k = 0
+    while k < SOCKETS {
+        w.close(slots[k])
+        k = k + 1
+    }
+    check(w.core.datagrams_queued() == 0, "seed {seed}: every queue is given back")
+    w.ends_empty()
+    Done(reads: m.reads, sent_out: m.sent_out, lost: m.lost)
+}

@@ -150,6 +150,9 @@ extension BindError: Error {}
 public struct PortTable {
     private bound: [Bool; SOCKETS],
     private ports: [UInt16; SOCKETS],
+    /// The address each is bound to: 0.0.0.0 for every one of the stack's,
+    /// or one that datagrams must be sent to.
+    private addrs: [Ipv4Addr; SOCKETS],
     /// The key an ephemeral search's start is drawn under, once it has one.
     private key0: UInt64,
     private key1: UInt64,
@@ -162,7 +165,7 @@ extension PortTable {
     /// No sockets.
     public static func empty() -> PortTable {
         PortTable(bound: [false; SOCKETS], ports: [0; SOCKETS],
-                  key0: 0, key1: 0, keyed: false, searches: 0)
+                  addrs: [Ipv4Addr.unspecified(); SOCKETS], key0: 0, key1: 0, keyed: false, searches: 0)
     }
 
     /// Gives the table the key its ephemeral searches start from.
@@ -180,7 +183,16 @@ extension PortTable {
     /// Binds a socket to `port`, or to an ephemeral port for 0, and answers
     /// its id. No socket is ever bound to port 0, so it is never in use.
     public func bind(&var self, port: UInt16) -> Result<UInt8, BindError> {
-        if self.lookup(port) != None {
+        self.bind_on(Ipv4Addr.unspecified(), port)
+    }
+
+    /// Binds a socket to `port` of `addr`, which is 0.0.0.0 for any address
+    /// or one of the stack's own, and answers its id. A port is in use when
+    /// a socket is bound to it at an address that overlaps `addr`: the same,
+    /// or either is 0.0.0.0. Only datagrams sent to `addr` reach the socket.
+    public func bind_on(&var self, addr: Ipv4Addr,
+                        port: UInt16) -> Result<UInt8, BindError> {
+        if port != 0 && self.overlapping(addr, port) {
             return BindError.InUse(port)
         }
         if port == 0 && not self.keyed {
@@ -196,6 +208,7 @@ extension PortTable {
         let chosen = if port == 0 { self.ephemeral() } else { port }
         self.bound[id] = true
         self.ports[id] = chosen
+        self.addrs[id] = addr
         return id as UInt8
     }
 
@@ -219,6 +232,55 @@ extension PortTable {
             i = i + 1
         }
         None
+    }
+
+    /// The socket bound to `port` that datagrams sent to `dst` reach, or
+    /// `None`: one bound to `dst` or to every address.
+    public func lookup_for(&self, port: UInt16, dst: Ipv4Addr) -> UInt8? {
+        var i = 0
+        while i < SOCKETS {
+            if self.bound[i] && self.ports[i] == port &&
+               (self.addrs[i].is_unspecified() || self.addrs[i] == dst) {
+                return i as UInt8
+            }
+            i = i + 1
+        }
+        None
+    }
+
+    /// Whether a socket is bound to `port` at an address that overlaps
+    /// `addr`.
+    func overlapping(&self, addr: Ipv4Addr, port: UInt16) -> Bool {
+        var i = 0
+        while i < SOCKETS {
+            if self.bound[i] && self.ports[i] == port &&
+               (self.addrs[i].is_unspecified() || addr.is_unspecified() ||
+                self.addrs[i] == addr) {
+                return true
+            }
+            i = i + 1
+        }
+        false
+    }
+
+    /// How many sockets are bound.
+    public func in_use(&self) -> Int {
+        var n = 0
+        var i = 0
+        while i < SOCKETS {
+            if self.bound[i] { n = n + 1 }
+            i = i + 1
+        }
+        n
+    }
+
+    /// The address socket `id` is bound to, or `None` when it is not bound.
+    public func addr_of(&self, id: UInt8) -> Ipv4Addr? {
+        let i = id as Int
+        if i >= SOCKETS || not self.bound[i] {
+            return None
+        }
+        self.addrs[i]
     }
 
     /// The port socket `id` is bound to, or `None` when it is not bound.

@@ -15,6 +15,11 @@ static FRAME_BYTES: Int = 1514
 /// How many held requests the core of a test has room for.
 public static TEST_HELD: Int = 48
 
+/// The datagrams the pool of a test core holds, and how many one socket may
+/// have unread.
+public static TEST_DATAGRAMS: Int = 12
+public static TEST_PER_SOCKET: Int = 4
+
 /// The device number the test cores have.
 public static TEST_DEV: UInt64 = 0x50C7
 
@@ -34,9 +39,20 @@ extension Packet {
     }
 }
 
-/// One station's side of the wire: the frames it sent and not yet carried.
+/// A datagram the stack handed up to a socket: its id, the sender, and the
+/// bytes.
+public struct Gram {
+    id: UInt8,
+    from: SocketAddr,
+    len: Int,
+    bytes: [UInt8; 1472],
+}
+
+/// One station's side of the wire: the frames it sent and not yet carried, and
+/// the datagrams its stack handed up and nobody took yet.
 public struct Line {
     frames: Vector<Packet>,
+    grams: Vector<Gram>,
     /// How many frames it was given and how many it may hold: a line with a
     /// limit refuses the frames past it, as a driver with no slot does.
     limit: Int,
@@ -47,7 +63,7 @@ extension Line: NoCopy {}
 
 extension Line {
     public static func fresh() -> Line {
-        Line(frames: Vector<Packet>(), limit: -1, refused: 0)
+        Line(frames: Vector<Packet>(), grams: Vector<Gram>(), limit: -1, refused: 0)
     }
 }
 
@@ -62,6 +78,14 @@ extension Line: Sink {
     }
 
     func deliver(&var self, delivery: Delivery, data: &[UInt8]) -> Result<Void, SinkError> {
+        match delivery {
+            case Datagram(id, from) -> {
+                var g = Gram(id: id, from: from, len: data.len(), bytes: [0; 1472])
+                put_bytes(&var g.bytes, 0, &data)
+                try! self.grams.push(g)
+            },
+            case EchoReply(_, _, _) -> {},
+        }
         return
     }
 }
@@ -149,6 +173,7 @@ extension World {
         var w = World(net: Net.new(),
                       core: try! SockCore.new(100, places, TEST_HELD, try! DeviceNumber(TEST_DEV)),
                       a: move a, b: move b, pa: move pa, pb: move pb, now: 0)
+        try! w.core.enable_udp(TEST_DATAGRAMS, TEST_PER_SOCKET)
         w.carry()
         move w
     }
@@ -172,9 +197,32 @@ extension World {
             while i < to_a {
                 let f = self.pb.frames[i]
                 self.a.receive(&f.bytes[..f.len], self.now, &var self.pa)
+                self.forward()
                 i = i + 1
             }
             self.pb.frames.clear()
+        }
+    }
+
+    /// Gives the server's core every datagram its stack handed up for one of
+    /// its sockets, as a driver does after each frame, and keeps the rest.
+    public func forward(&var self) {
+        var kept = Vector<Gram>()
+        var i = 0
+        while i < self.pa.grams.len() {
+            let g = self.pa.grams[i]
+            if self.core.udp_owns(g.id) {
+                let _ = self.core.udp_in(g.id, g.from, &g.bytes[..g.len])
+            } else {
+                try! kept.push(g)
+            }
+            i = i + 1
+        }
+        self.pa.grams.clear()
+        i = 0
+        while i < kept.len() {
+            try! self.pa.grams.push(kept[i])
+            i = i + 1
         }
     }
 
@@ -212,6 +260,7 @@ extension World {
             self.core.request(&var self.net, &var self.a, &var self.pa, self.now, &inc)
             n = n + 1
         }
+        self.forward()
         n
     }
 
@@ -219,6 +268,13 @@ extension World {
     public func socket(&var self, pid: UInt32) -> Int {
         let c = try! self.net.open_conn()
         try! self.core.attach_tcp(c.id, pid, false)
+        c.id
+    }
+
+    /// A UDP socket opened by client `pid`: its slot.
+    public func udp_socket(&var self, pid: UInt32) -> Int {
+        let c = try! self.net.open_conn()
+        try! self.core.attach_udp(c.id, pid, false)
         c.id
     }
 

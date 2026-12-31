@@ -1,4 +1,4 @@
-//! The socket server's request core, for TCP.
+//! The socket server's request core, for TCP and UDP.
 //!
 //! `SockCore` decides everything the server decides about a stream socket's
 //! request and touches no kernel object: the driver hands it each request
@@ -52,6 +52,33 @@
 //! lets the id go. A connection with bytes to read keeps its id until the last
 //! is taken. Every answer after that comes from the record.
 //!
+//! # Datagram sockets
+//!
+//! A socket made by `attach_udp` is a UDP socket (the server must have
+//! `enable_udp`'s pool). It holds no place of the stack's table: its port is the
+//! stack's (`udp_open_on`, at the address it is bound to, so that one bound to
+//! 127.0.0.1 is reached only by datagrams sent to a loopback address), made at
+//! the first of its `Bind`, `Connect` or send, and `Connect` only names the
+//! peer it sends to and hears from. A send is one datagram and never waits:
+//! `EMSGSIZE` past `MAX_UDP_DATA`, `EDESTADDRREQ` with no peer, `ENETUNREACH`
+//! with no way to the address, `EACCES` for a broadcast, `EINVAL` from a socket
+//! bound to a loopback address to one that is not (and the other way round),
+//! all before anything is sent; its bytes are given to the stack only if the
+//! answer landed, and one the stack then cannot send is lost and counted
+//! (`datagrams_unsent`). 0.0.0.0 is this host, as on Linux. A receive takes
+//! the oldest datagram queued for the socket, cut to the room with its length
+//! told (`Received`), and takes it only once the answer has landed; a peek
+//! leaves it. A read of no bytes is answered at once with none, and a receive of
+//! none waits for a datagram and takes it. A socket keeps at most its share of
+//! the pool, a client at most the share the rule grants it (`enable_udp`), and a
+//! datagram that comes to a full share or pool is lost and counted
+//! (`datagrams_lost`).
+//!
+//! The datagrams that come off the wire are the driver's to give: its sink is
+//! the stack's, so it hands each `Delivery.Datagram` for a socket of the core
+//! (`udp_owns`) to `udp_in` before the next `settle`. Those a socket sends to
+//! an address of the stack itself go straight into the pool.
+//!
 //! # Places
 //!
 //! The stack's table has `places` connections, listeners among them, and the
@@ -101,22 +128,28 @@ import nscore.held.{Held, HeldKind, HeldReq}
 import nscore.port.{AreaAccess, Conn, Ob, Port}
 import nscore.share.{share}
 import nscore.tree.{Buf}
-import netstack.{CallError, ConnId, Ipv4Addr, Sink, SocketAddr, Stack}
+import netstack.{BindError, CallError, ConnId, Delivery, Ipv4Addr, SendError, MAX_UDP_DATA, Sink, SinkError, SocketAddr, Stack}
 import netstack.tcpconn.{KEEPALIVE_IDLE_MS, KEEPALIVE_INTERVAL_MS, KEEPALIVE_MAX_MS,
                          KEEPALIVE_MAX_PROBES, KEEPALIVE_MIN_MS, KEEPALIVE_PROBES, RECEIVE_BUFFER,
                          SEND_BUFFER, State}
-import netstack.udp.{EPHEMERAL_FIRST, EPHEMERAL_LAST}
-import nsproto.{DeviceNumber, FileKind, IPPROTO_TCP, MAX_REPLY_INLINE, MSG_PEEK,
+import netstack.udp.{EPHEMERAL_FIRST, EPHEMERAL_LAST, SOCKETS as UDP_TABLE}
+import nsproto.{DeviceNumber, FileKind, IPPROTO_TCP, MAX_REPLY_INLINE, MSG_PEEK, MSG_TRUNC,
                 MSG_WAITALL, NsErr, NsOp, NsStat, PIECE_BYTES, Received, Reply, Request, SHUT_RD,
                 SHUT_RDWR, SHUT_WR, SOCK_LOCAL, SOCK_PEER, SOL_SOCKET, SO_ACCEPTCONN, SO_ERROR,
                 SO_KEEPALIVE, SO_RCVBUF, SO_RCVTIMEO, SO_REUSEADDR, SO_SNDBUF, SO_SNDTIMEO, SO_TYPE,
                 SockAddr, TCP_KEEPCNT, TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_NODELAY}
+import sockserve.dgram.{Caught, Datagrams}
 import sockserve.sock.{Phase, POLLERR, POLLHUP, POLLIN, POLLOUT, Sock, classify,
                        open_error}
 
 /// How many places a client that listens is promised: its listener, the one set
 /// aside for the next connection and two connections.
 public static LISTEN_PROMISE: Int = 4
+
+/// How many of the stack's UDP ports the server's own users keep (the DHCP
+/// client's, the resolver's of each of `sockproto`'s connections and a few
+/// more): the sockets of the core never take the last of them.
+public static UDP_RESERVED: Int = 4
 
 /// How many a client that does not listen is promised.
 public static FIRST_PLACE: Int = 1
@@ -126,8 +159,9 @@ public static FIRST_PLACE: Int = 1
 /// connection at the head of the listener's queue.
 public static CLIENT_SOCKETS: Int = 32
 
-/// A stream socket's `SO_TYPE`.
+/// A stream socket's `SO_TYPE`, and a datagram socket's.
 static SOCK_STREAM: UInt64 = 1
+static SOCK_DGRAM: UInt64 = 2
 
 /// What a stat of a socket says its mode is: the type bits of a socket and all
 /// the permissions.
@@ -199,6 +233,11 @@ public struct SockCore {
     /// The oldest held read, write and accept of each socket (3 for each slot),
     /// as the held table's entry, or -1: one walk of the table finds them all.
     firsts: Vector<Int>,
+    /// The datagrams the UDP sockets have not read.
+    dgrams: Datagrams,
+    /// Datagrams a send's answer landed for that the stack then could not
+    /// send, as a wire loses them.
+    unsent: Int,
 }
 
 extension SockCore: NoCopy {}
@@ -215,7 +254,129 @@ extension SockCore {
         for _i in 0..3 * slots { try firsts.push(-1) }
         return SockCore(socks: move socks, held: try Held.new(held, 0), places: places,
                         next_port: EPHEMERAL_FIRST, dev: dev, dropped: 0, refused: 0,
-                        others: 0, lingering: try Vector<ConnId>(capacity: places), firsts: move firsts)
+                        others: 0, lingering: try Vector<ConnId>(capacity: places), firsts: move firsts,
+                        dgrams: Datagrams.none(), unsent: 0)
+    }
+
+    /// Gives the server a pool of `total` datagrams for its UDP sockets, no
+    /// socket having more than `per_socket` of them unread, and no client more
+    /// than the rule of `nscore.share` grants it: `per_socket` datagrams
+    /// always (so `per_socket` is at most `total`), and more only while half
+    /// the pool is free for clients that hold nothing, which comes to a
+    /// quarter of the pool for a client that is alone. Without a pool,
+    /// `attach_udp` refuses.
+    public func enable_udp(&var self, total: Int, per_socket: Int) -> Result<Void, AllocError> {
+        self.dgrams = try Datagrams.of(total, per_socket)
+        return
+    }
+
+    /// A UDP socket opened on connection `slot` by `client`. It has no port
+    /// until it binds, connects or sends.
+    public func attach_udp(&var self, slot: Int, client: UInt32,
+                           nonblock: Bool) -> Result<Void, NsErr> {
+        if slot < 0 || slot >= self.socks.len() { return NsErr.ENFILE }
+        if not self.dgrams.present() { return NsErr.EPROTONOSUPPORT }
+        assert(self.socks[slot].phase == Phase.Free, "a socket's connection is the port's, and new")
+        var s = Sock.free()
+        s.phase = Phase.Fresh
+        s.client = client
+        s.nonblock = nonblock
+        s.dgram = true
+        self.socks[slot] = s
+        return
+    }
+
+    /// How many datagrams socket `slot` has queued, unread.
+    public func datagrams_of(&self, slot: Int) -> Int {
+        if not self.socks[slot].dgram { return 0 }
+        if let id = self.socks[slot].udp { return self.dgrams.queued(id) }
+        0
+    }
+
+    /// Whether the stack's UDP socket `id` is one of this server's sockets:
+    /// the driver hands the datagrams of those to `udp_in`.
+    public func udp_owns(&self, id: UInt8) -> Bool {
+        self.udp_slot(id) >= 0
+    }
+
+    /// Queues a datagram that came off the wire for the socket the stack
+    /// calls `id`: the driver calls it with each `Delivery.Datagram` its sink
+    /// was given for a socket of this server, before the next call of `settle`
+    /// (which answers the reads and polls it satisfies). `Full` says it was
+    /// lost for want of room, as the driver's own sink would.
+    public func udp_in(&var self, id: UInt8, from: SocketAddr,
+                       data: &[UInt8]) -> Result<Void, SinkError> {
+        self.deliver_dgram(id, from, &data)
+    }
+
+    /// The one place a datagram for a socket of the core is taken or lost,
+    /// whether it came off the wire or from another socket: not for a socket
+    /// that is not the core's, and a connected socket's only from its peer.
+    func deliver_dgram(&var self, id: UInt8, from: SocketAddr,
+                       data: &[UInt8]) -> Result<Void, SinkError> {
+        let slot = self.udp_slot(id)
+        if slot < 0 { return SinkError.Full }
+        if self.socks[slot].phase == Phase.Connected && from != self.socks[slot].remote {
+            self.dgrams.lost = self.dgrams.lost + 1
+            return SinkError.Full
+        }
+        // A client holds what the rule of the pool grants it: one socket's
+        // share always, and more only while half of the pool stays free for
+        // clients that hold nothing.
+        let total = self.dgrams.entries.len()
+        let held = self.datagrams_held_by(self.socks[slot].client)
+        match share(total, total - self.datagrams_queued(), held, self.dgrams.per_socket) {
+            case Granted -> {},
+            case ClientFull -> {
+                self.dgrams.lost = self.dgrams.lost + 1
+                return SinkError.Full
+            },
+            case TableFull -> {
+                self.dgrams.lost = self.dgrams.lost + 1
+                return SinkError.Full
+            },
+        }
+        self.dgrams.put(id, from, &data)
+    }
+
+    /// How many datagrams the sockets of `client` have queued, unread.
+    public func datagrams_held_by(&self, client: UInt32) -> Int {
+        var n = 0
+        var i = 0
+        while i < self.socks.len() {
+            if self.socks[i].dgram && self.socks[i].client == client {
+                if let id = self.socks[i].udp { n = n + self.dgrams.queued(id) }
+            }
+            i = i + 1
+        }
+        n
+    }
+
+    /// How many datagrams were lost for want of room in the pool or a
+    /// socket's share, and how many a send's answer landed for were then not
+    /// sent.
+    public func datagrams_lost(&self) -> Int { self.dgrams.lost }
+    public func datagrams_unsent(&self) -> Int { self.unsent }
+
+    /// How many datagrams are queued, unread, for every socket.
+    public func datagrams_queued(&self) -> Int {
+        var n = 0
+        var i = 0
+        while i < self.dgrams.entries.len() {
+            if self.dgrams.entries[i].used { n = n + 1 }
+            i = i + 1
+        }
+        n
+    }
+
+    /// The slot of the datagram socket the stack calls `id`, or -1.
+    func udp_slot(&self, id: UInt8) -> Int {
+        var i = 0
+        while i < self.socks.len() {
+            if self.socks[i].dgram && self.socks[i].udp == id { return i }
+            i = i + 1
+        }
+        -1
     }
 
     // What a test or the driver may ask.
@@ -385,12 +546,26 @@ extension SockCore {
 
     func desc_request<P: Port, S: Sink>(&var self, port: &var P, stack: &var Stack, sink: &var S,
                                         now: UInt64, inc: &Incoming, req: &Request, slot: Int) {
+        if self.socks[slot].dgram {
+            if req.op == NsOp.Listen || req.op == NsOp.Accept {
+                self.refuse(&var port, inc.ob, NsErr.EOPNOTSUPP)
+                return
+            }
+            if req.op == NsOp.Connect {
+                self.dgram_connect(&var port, &var stack, &inc, &req, slot)
+                return
+            }
+            if req.op == NsOp.SockOpt {
+                self.dgram_opt(&var port, &inc, &req, slot)
+                return
+            }
+        }
         match req.op {
             case Read -> self.io_request(&var port, &var stack, &var sink, now, &inc, &req, slot),
             case Write -> self.io_request(&var port, &var stack, &var sink, now, &inc, &req, slot),
             case Recv -> self.io_request(&var port, &var stack, &var sink, now, &inc, &req, slot),
             case Send -> self.io_request(&var port, &var stack, &var sink, now, &inc, &req, slot),
-            case Bind -> self.bind_op(&var port, &stack, &inc, &req, slot),
+            case Bind -> self.bind_op(&var port, &var stack, &inc, &req, slot),
             case Listen -> self.listen_op(&var port, &var stack, &inc, &req, slot),
             case Accept -> self.accept_request(&var port, &var stack, &var sink, now, &inc, &req, slot),
             case Connect -> self.connect_op(&var port, &var stack, &var sink, now, &inc, &req, slot),
@@ -708,6 +883,7 @@ extension SockCore {
             // server does not act on.
             var known: UInt64 = 0
             if req.op == NsOp.Recv { known = MSG_PEEK | MSG_WAITALL }
+            if req.op == NsOp.Recv && self.socks[slot].dgram { known = known | MSG_TRUNC }
             if (req.b & ~known) != 0 {
                 self.refuse(&var port, inc.ob, NsErr.EOPNOTSUPP)
                 return
@@ -811,6 +987,9 @@ extension SockCore {
     func read_step<P: Port, S: Sink>(&var self, port: &var P, stack: &var Stack, sink: &var S,
                                      now: UInt64, inc: &Incoming, req: &Request,
                                      slot: Int) -> Step {
+        if self.socks[slot].dgram {
+            return self.dgram_read_step(&var port, &inc, &req, slot)
+        }
         let sk = self.socks[slot]
         match sk.phase {
             case Free -> {
@@ -885,6 +1064,9 @@ extension SockCore {
     func write_step<P: Port, S: Sink>(&var self, port: &var P, stack: &var Stack, sink: &var S,
                                       now: UInt64, inc: &Incoming, req: &Request,
                                       slot: Int) -> Step {
+        if self.socks[slot].dgram {
+            return self.dgram_write_step(&var port, &var stack, &var sink, now, &inc, &req, slot)
+        }
         let sk = self.socks[slot]
         match sk.phase {
             case Free -> {
@@ -977,7 +1159,7 @@ extension SockCore {
             let sk = self.socks[i]
             let listens = sk.phase == Phase.Listening
             let binds = sk.phase == Phase.Fresh && sk.bound
-            if i != except && (listens || binds) && sk.local.port == port {
+            if i != except && not sk.dgram && (listens || binds) && sk.local.port == port {
                 if sk.local.addr.is_unspecified() || ip.is_unspecified() || sk.local.addr == ip {
                     return true
                 }
@@ -999,7 +1181,7 @@ extension SockCore {
         0
     }
 
-    func bind_op<P: Port>(&var self, port: &var P, stack: &Stack, inc: &Incoming, req: &Request,
+    func bind_op<P: Port>(&var self, port: &var P, stack: &var Stack, inc: &Incoming, req: &Request,
                           slot: Int) {
         let a = try req.address() catch {
             self.refuse(&var port, inc.ob, error.status())
@@ -1016,6 +1198,22 @@ extension SockCore {
         }
         if not ours {
             self.refuse(&var port, inc.ob, NsErr.EADDRNOTAVAIL)
+            return
+        }
+        if self.socks[slot].dgram {
+            // The stack holds a datagram socket's port, and picks one for 0.
+            if not self.may_open_port(&stack, self.socks[slot].client) {
+                self.refuse(&var port, inc.ob, NsErr.ENOBUFS)
+                return
+            }
+            let opened = try stack.udp_open_on(ip, a.port) catch {
+                self.refuse(&var port, inc.ob, bind_error(error))
+                return
+            }
+            self.socks[slot].bound = true
+            self.socks[slot].local = SocketAddr(addr: ip, port: opened.port)
+            self.socks[slot].udp = opened.id
+            port.reply(inc.ob, &Reply.address(&SockAddr.inet(a.ip, opened.port)))
             return
         }
         var chosen = a.port
@@ -1340,12 +1538,346 @@ extension SockCore {
         }
     }
 
+    // Datagram sockets.
+
+    /// Whether `ip` is the stack itself: a loopback address or the interface's
+    /// own.
+    func local_ip(&self, stack: &Stack, ip: Ipv4Addr) -> Bool {
+        if ip.is_loopback() { return true }
+        if let cfg = stack.config() { return cfg.addr() == ip }
+        false
+    }
+
+    /// Why a datagram to `ip` cannot go, or `Ok`: there is no interface or no
+    /// way to the address, it is a broadcast (which needs a option no socket
+    /// has) or it is a group, of which the stack has none.
+    func dgram_route(&self, stack: &Stack, ip: Ipv4Addr) -> NsErr {
+        if ip.is_multicast() { return NsErr.ENETUNREACH }
+        if self.local_ip(&stack, ip) { return NsErr.Ok }
+        guard let cfg = stack.config() else { return NsErr.ENETUNREACH }
+        if ip.is_broadcast() || cfg.is_broadcast(ip) { return NsErr.EACCES }
+        if cfg.next_hop(ip) == None { return NsErr.ENETUNREACH }
+        NsErr.Ok
+    }
+
+    /// Whether socket `slot`, which is bound to an address, may reach `ip`: one
+    /// bound to a loopback address reaches loopback addresses only, and one
+    /// bound to another no loopback address.
+    func dgram_may_reach(&self, slot: Int, ip: Ipv4Addr) -> Bool {
+        let sk = self.socks[slot]
+        if not sk.bound || sk.local.addr.is_unspecified() { return true }
+        sk.local.addr.is_loopback() == ip.is_loopback()
+    }
+
+    /// How many of the stack's UDP ports `client`'s sockets hold.
+    func udp_ports_of(&self, client: UInt32) -> Int {
+        var n = 0
+        var i = 0
+        while i < self.socks.len() {
+            if self.socks[i].dgram && self.socks[i].client == client && self.socks[i].udp.is_some() {
+                n = n + 1
+            }
+            i = i + 1
+        }
+        n
+    }
+
+    /// Whether `client` may take one UDP port more. The stack's table is
+    /// everybody's, the server's own sockets among them, so its length is
+    /// less what they keep (`UDP_RESERVED`), shared as the TCP table is: half
+    /// of it for clients that hold nothing, and a client takes a port while it
+    /// holds fewer than are left of the rest.
+    func may_open_port(&self, stack: &Stack, client: UInt32) -> Bool {
+        let budget = UDP_TABLE - UDP_RESERVED
+        let left = budget - stack.udp_in_use()
+        match share(budget, left, self.udp_ports_of(client), FIRST_PLACE) {
+            case Granted -> true,
+            case ClientFull -> false,
+            case TableFull -> false,
+        }
+    }
+
+    /// Gives socket `slot` a port if it has none, as the first send or
+    /// connect of a UDP socket does: `Ok`, or why not.
+    func dgram_autobind(&var self, stack: &var Stack, slot: Int) -> NsErr {
+        if self.socks[slot].udp.is_some() { return NsErr.Ok }
+        if not self.may_open_port(&stack, self.socks[slot].client) { return NsErr.ENOBUFS }
+        let opened = try stack.udp_open_on(Ipv4Addr.unspecified(), 0) catch {
+            return bind_error(error)
+        }
+        self.socks[slot].bound = true
+        self.socks[slot].local = SocketAddr(addr: Ipv4Addr.unspecified(), port: opened.port)
+        self.socks[slot].udp = opened.id
+        NsErr.Ok
+    }
+
+    /// A `Connect` of a datagram socket sets the peer it sends to and hears
+    /// from. It waits for nothing, and 0.0.0.0 is this host, as it is on Linux.
+    func dgram_connect<P: Port>(&var self, port: &var P, stack: &var Stack, inc: &Incoming,
+                                req: &Request, slot: Int) {
+        let to = try req.address() catch {
+            self.refuse(&var port, inc.ob, error.status())
+            return
+        }
+        var ip = Ipv4Addr(a: to.ip[0], b: to.ip[1], c: to.ip[2], d: to.ip[3])
+        if ip.is_unspecified() { ip = Ipv4Addr.loopback() }
+        if to.port == 0 || not self.dgram_may_reach(slot, ip) {
+            self.refuse(&var port, inc.ob, NsErr.EINVAL)
+            return
+        }
+        let route = self.dgram_route(&stack, ip)
+        if route != NsErr.Ok {
+            self.refuse(&var port, inc.ob, route)
+            return
+        }
+        let bound = self.dgram_autobind(&var stack, slot)
+        if bound != NsErr.Ok {
+            self.refuse(&var port, inc.ob, bound)
+            return
+        }
+        let sk = self.socks[slot]
+        var own = sk.local.addr
+        if own.is_unspecified() {
+            own = if ip.is_loopback() { Ipv4Addr.loopback() } else { ip }
+            if let cfg = stack.config() {
+                if not ip.is_loopback() { own = cfg.addr() }
+            }
+        }
+        self.socks[slot].remote = SocketAddr(addr: ip, port: to.port)
+        self.socks[slot].own = SocketAddr(addr: own, port: sk.local.port)
+        self.socks[slot].phase = Phase.Connected
+        if let id = self.socks[slot].udp { self.dgrams.keep_only(id, SocketAddr(addr: ip, port: to.port)) }
+        port.reply(inc.ob, &Reply.status(NsErr.Ok))
+    }
+
+    /// A write or a send of a datagram socket: one datagram, to the peer or to
+    /// the address a send names. It never waits. Its bytes are given to the
+    /// stack only if the answer landed, and one the stack then cannot send is
+    /// lost and counted, as a wire loses it.
+    func dgram_write_step<P: Port, S: Sink>(&var self, port: &var P, stack: &var Stack,
+                                            sink: &var S, now: UInt64, inc: &Incoming,
+                                            req: &Request, slot: Int) -> Step {
+        let sk = self.socks[slot]
+        if sk.write_shut {
+            self.refuse(&var port, inc.ob, NsErr.EPIPE)
+            return Step.Done
+        }
+        var to = sk.remote
+        if req.op == NsOp.Send && req.is_inline() {
+            let a = try req.address() catch {
+                self.refuse(&var port, inc.ob, error.status())
+                return Step.Done
+            }
+            to = SocketAddr(addr: Ipv4Addr(a: a.ip[0], b: a.ip[1], c: a.ip[2], d: a.ip[3]),
+                            port: a.port)
+        } else if sk.phase != Phase.Connected {
+            self.refuse(&var port, inc.ob, NsErr.EDESTADDRREQ)
+            return Step.Done
+        }
+        let want = req.a as Int
+        if want > MAX_UDP_DATA {
+            self.refuse(&var port, inc.ob, NsErr.EMSGSIZE)
+            return Step.Done
+        }
+        if to.addr.is_unspecified() { to = SocketAddr(addr: Ipv4Addr.loopback(), port: to.port) }
+        if to.port == 0 || not self.dgram_may_reach(slot, to.addr) {
+            self.refuse(&var port, inc.ob, NsErr.EINVAL)
+            return Step.Done
+        }
+        let route = self.dgram_route(&stack, to.addr)
+        if route != NsErr.Ok {
+            self.refuse(&var port, inc.ob, route)
+            return Step.Done
+        }
+        let bound = self.dgram_autobind(&var stack, slot)
+        if bound != NsErr.Ok {
+            self.refuse(&var port, inc.ob, bound)
+            return Step.Done
+        }
+        var buf = Buf.empty()
+        if req.op == NsOp.Write && req.is_inline() {
+            var i = 0
+            while i < want {
+                buf.bytes[i] = req.inline[i]
+                i = i + 1
+            }
+        } else if want > 0 {
+            try gather(&var port, inc.ob, &inc.areas, want, &var buf) catch {
+                self.drop(&var port, inc.ob)
+                return Step.Done
+            }
+        }
+        if not port.reply_landed(inc.ob, &Reply.count(want as UInt64)) {
+            self.dropped = self.dropped + 1
+            return Step.Done
+        }
+        guard let id = self.socks[slot].udp else { return Step.Done }
+        let sent = if self.local_ip(&stack, to.addr) {
+            self.send_to_ourselves(&var stack, &var sink, id, to, &buf.bytes[0..want], now)
+        } else {
+            stack.udp_send(id, to, &buf.bytes[0..want], now, &var sink)
+        }
+        match sent {
+            case Ok(_) -> {},
+            case Err(_) -> { self.unsent = self.unsent + 1 },
+        }
+        Step.Done
+    }
+
+    /// Sends a datagram to an address of the stack's own, which the stack hands
+    /// straight back: to the core's own socket that has the port, which keeps
+    /// it, and to any other socket of the stack's (the DNS stub's, a
+    /// `sockproto` client's), which has it from the driver's sink as a
+    /// datagram off the wire.
+    func send_to_ourselves<S: Sink>(&var self, stack: &var Stack, sink: &var S, id: UInt8,
+                                    to: SocketAddr, data: &[UInt8],
+                                    now: UInt64) -> Result<Void, SendError> {
+        var caught = Caught.empty()
+        try stack.udp_send(id, to, &data, now, &var caught)
+        if caught.full {
+            if self.udp_slot(caught.id) >= 0 {
+                let _ = self.deliver_dgram(caught.id, caught.from, &caught.bytes[..caught.len])
+            } else {
+                let _ = sink.deliver(Delivery.Datagram(id: caught.id, from: caught.from),
+                                     &caught.bytes[..caught.len])
+            }
+        }
+        return
+    }
+
+    /// Whether socket `slot` has a datagram a read would take.
+    func dgram_ready(&self, slot: Int) -> Bool {
+        guard let id = self.socks[slot].udp else { return false }
+        self.dgrams.queued(id) > 0
+    }
+
+    /// A read or a receive of a datagram socket: the oldest datagram it takes,
+    /// cut to the room, the rest of it gone, or held until one comes. It is
+    /// taken from the queue only once the answer has landed, and a peek leaves
+    /// it.
+    func dgram_read_step<P: Port>(&var self, port: &var P, inc: &Incoming, req: &Request,
+                                  slot: Int) -> Step {
+        let sk = self.socks[slot]
+        let want = req.a as Int
+        var buf = Buf.empty()
+        if sk.read_shut || (req.op == NsOp.Read && want == 0) {
+            let _ = self.answer_bytes(&var port, &inc, &req, &buf, 0)
+            return Step.Done
+        }
+        guard let id = sk.udp else { return Step.Blocked }
+        let at = self.dgrams.oldest(id)
+        if at < 0 { return Step.Blocked }
+        var total = 0
+        var from = sk.remote
+        borrow let e = self.dgrams.entries[at] {
+            total = e.len
+            from = e.from
+            var n0 = total
+            if want < n0 { n0 = want }
+            var i = 0
+            while i < n0 {
+                buf.bytes[i] = e.bytes[i]
+                i = i + 1
+            }
+        }
+        var n = total
+        if want < n { n = want }
+        var landed = false
+        if req.op == NsOp.Recv {
+            try scatter(&var port, inc.ob, &inc.areas, n, &buf) catch {
+                self.drop(&var port, inc.ob)
+                return Step.Done
+            }
+            let r = Received(count: n as UInt64, total: total as UInt64, cut: n < total,
+                             from: SockAddr.inet(octets_of(from.addr), from.port))
+            landed = port.reply_landed(inc.ob, &Reply.received(&r))
+        } else {
+            landed = self.answer_bytes(&var port, &inc, &req, &buf, n)
+        }
+        if landed {
+            if req.op != NsOp.Recv || (req.b & MSG_PEEK) == 0 { self.dgrams.release(at) }
+        } else {
+            self.dropped = self.dropped + 1
+        }
+        Step.Done
+    }
+
+    /// A `SockOpt` of a datagram socket: its type and buffers, `SO_REUSEADDR`,
+    /// and no error, since nothing tells one. A stream's options are
+    /// `ENOPROTOOPT`.
+    func dgram_opt<P: Port>(&var self, port: &var P, inc: &Incoming, req: &Request, slot: Int) {
+        let setting = req.d == 1
+        if req.d > 1 {
+            self.refuse(&var port, inc.ob, NsErr.EINVAL)
+            return
+        }
+        if setting && req.c > WORD32 {
+            self.refuse(&var port, inc.ob, NsErr.EINVAL)
+            return
+        }
+        var value: UInt64 = 0
+        match self.opt_of(req.a, req.b) {
+            case Error -> {
+                if setting {
+                    self.refuse(&var port, inc.ob, NsErr.ENOPROTOOPT)
+                    return
+                }
+            },
+            case Type -> {
+                if setting {
+                    self.refuse(&var port, inc.ob, NsErr.ENOPROTOOPT)
+                    return
+                }
+                value = SOCK_DGRAM
+            },
+            case AcceptConn -> {
+                if setting {
+                    self.refuse(&var port, inc.ob, NsErr.ENOPROTOOPT)
+                    return
+                }
+            },
+            case SendBuf -> {
+                if setting {
+                    self.refuse(&var port, inc.ob, NsErr.ENOPROTOOPT)
+                    return
+                }
+                value = MAX_UDP_DATA as UInt64
+            },
+            case RecvBuf -> {
+                if setting {
+                    self.refuse(&var port, inc.ob, NsErr.ENOPROTOOPT)
+                    return
+                }
+                value = (self.dgrams.per_socket * MAX_UDP_DATA) as UInt64
+            },
+            case Reuse -> {
+                if setting { self.socks[slot].reuse = req.c != 0 }
+                value = if self.socks[slot].reuse { 1 } else { 0 }
+            },
+            case _ -> {
+                self.refuse(&var port, inc.ob, NsErr.ENOPROTOOPT)
+                return
+            },
+        }
+        port.reply(inc.ob, &Reply.count(value))
+    }
+
     // Shutdown, names and options.
 
     func shutdown_op<P: Port, S: Sink>(&var self, port: &var P, stack: &var Stack, sink: &var S,
                                        now: UInt64, inc: &Incoming, req: &Request, slot: Int) {
         if req.a != SHUT_RD && req.a != SHUT_WR && req.a != SHUT_RDWR {
             self.refuse(&var port, inc.ob, NsErr.EINVAL)
+            return
+        }
+        if self.socks[slot].dgram {
+            if self.socks[slot].phase != Phase.Connected {
+                self.refuse(&var port, inc.ob, NsErr.ENOTCONN)
+                return
+            }
+            if req.a == SHUT_RD || req.a == SHUT_RDWR { self.socks[slot].read_shut = true }
+            if req.a == SHUT_WR || req.a == SHUT_RDWR { self.socks[slot].write_shut = true }
+            port.reply(inc.ob, &Reply.status(NsErr.Ok))
             return
         }
         match self.socks[slot].phase {
@@ -1574,6 +2106,13 @@ extension SockCore {
     /// events that are always reported.
     func revents(&var self, stack: &Stack, slot: Int, asked: UInt64) -> UInt64 {
         let sk = self.socks[slot]
+        if sk.dgram {
+            // A send never waits; a read is ready when a datagram it would
+            // take is queued, or once reading is shut.
+            var ready = POLLOUT
+            if sk.read_shut || self.dgram_ready(slot) { ready = ready | POLLIN }
+            return ready & (asked | POLLERR | POLLHUP)
+        }
         var ev: UInt64 = 0
         match sk.phase {
             case Free -> {},
@@ -1911,6 +2450,16 @@ extension SockCore {
             i = i + 1
         }
         let sk = self.socks[slot]
+        if sk.dgram {
+            if let id = sk.udp {
+                self.dgrams.clear(id)
+                let _ = stack.udp_close(id)
+            }
+            self.socks[slot] = Sock.free()
+            port.close_conn(Conn(id: slot))
+            self.settle(&var port, &var stack, &var sink, now)
+            return
+        }
         if let id = sk.id {
             // Each entry holds a place of the stack while it is not over, and
             // those over are out, so there is room for this one.
@@ -1964,4 +2513,13 @@ func probes_of(set: UInt32) -> UInt32 {
 /// Whether `v` is at least `low` and at most `high`.
 func in_range(v: UInt64, low: UInt64, high: UInt64) -> Bool {
     v >= low && v <= high
+}
+
+/// What the stack's refusal to bind a datagram socket is as an error.
+func bind_error(why: BindError) -> NsErr {
+    match why {
+        case InUse(_) -> NsErr.EADDRINUSE,
+        case Full -> NsErr.ENOBUFS,
+        case NoSecret -> NsErr.ENOBUFS,
+    }
 }

@@ -6,7 +6,7 @@
 // freed, is told as the reset it was.
 
 import netstack.{Ipv4Addr}
-import nsproto.{NsErr, Request}
+import nsproto.{NsErr, Reply, Request, SockAddr}
 import sockserve.harness.{World, addr, check}
 import sockserve.{Phase}
 
@@ -110,4 +110,52 @@ func ending_before_the_place_goes() {
 func main() {
     pair_in_one_stack()
     ending_before_the_place_goes()
+    other_loopback_addresses()
+}
+
+/// The address of a `SockName` of `which` on `slot`.
+func name_of(w: &var World, slot: Int, pid: UInt32, which: UInt64) -> SockAddr {
+    let e = w.ask(slot, &Request.sock_name(which), pid)
+    check(w.says(e, NsErr.Ok), "a socket has a name")
+    let f = w.net.reply(e)
+    let a = try! Reply.address_of(&f)
+    w.net.release(e)
+    a
+}
+
+/// A listener bound to 127.0.0.2 is reached by a connect to 127.0.0.2, and a
+/// connecting socket bound there is not given that address: a connection to a
+/// loopback address is from 127.0.0.1, whatever the socket it is made by is
+/// bound to, so it is the listener's peer, and the socket's own name.
+func other_loopback_addresses() {
+    var w = World.up(8)
+    let l = w.socket(1)
+    let bl = w.ask(l, &Request.bind(&addr(127, 0, 0, 2, PORT)), 1)
+    check(w.says(bl, NsErr.Ok), "a listener binds to 127.0.0.2")
+    w.net.release(bl)
+    let ll = w.ask(l, &Request.listen(2), 1)
+    w.net.release(ll)
+    let c = w.socket(2)
+    let bc = w.ask(c, &Request.bind(&addr(127, 0, 0, 2, PORT + 1)), 2)
+    check(w.says(bc, NsErr.Ok), "and so does the socket that connects to it")
+    w.net.release(bc)
+    let made = w.ask(c, &Request.connect(&addr(127, 0, 0, 2, PORT)), 2)
+    check(w.says(made, NsErr.Ok), "the connect is made")
+    w.net.release(made)
+    let acc = w.ask(l, &Request.accept(), 1)
+    check(w.says(acc, NsErr.Ok), "and the listener has it")
+    let s = w.net.carried(acc)
+    w.net.release(acc)
+    let own = name_of(&var w, c, 2, 0)
+    let peer = name_of(&var w, s, 1, 1)
+    check(own.ip[0] == 127 && own.ip[3] == 1 && own.port == PORT + 1,
+          "the connecting socket's own name is 127.0.0.1 and the port it bound")
+    check(peer.ip[0] == 127 && peer.ip[3] == 1 && peer.port == PORT + 1,
+          "the listener's child sees 127.0.0.1 as its peer")
+    let at = name_of(&var w, s, 1, 0)
+    check(at.ip[3] == 2 && at.port == PORT, "and has the address it was reached at as its own")
+    w.close(c)
+    w.close(s)
+    w.close(l)
+    w.ends_empty()
 }

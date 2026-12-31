@@ -13,6 +13,7 @@ import netstack.{
     Count, DROP_KINDS, Delivery, Drop, Ipv4Addr, MAX_ECHO_DATA, MAX_UDP_DATA,
     MacAddr, Opened, SendError, Sink, SinkError, SocketAddr, Stack,
 }
+import netstack
 import netstack.arp
 import netstack.bytes.{checksum, put16, put_bytes, sum16}
 import netstack.ether
@@ -947,6 +948,43 @@ func udp_receive() {
     check(s.drops(Drop.UdpNoPort) == 1 && r.got.len() == 0, "a closed port")
 }
 
+/// A socket bound to an address takes only what is sent there: one bound to
+/// 127.0.0.1 is not reached from the wire, and the ports of different
+/// addresses are different ports.
+func udp_bound_addresses() {
+    let data: [UInt8; 2] = [0x68, 0x69]
+    var r = Recorder.fresh()
+    var s = stack_a_knowing_b(&var r)
+    let lo = try! s.udp_open_on(Ipv4Addr.loopback(), 7)
+    let to_7 = udp_frame(mac_a(), SocketAddr(addr: ip_a(), port: 7), &data)
+    feed(&var s, &to_7, 0, &var r)
+    check(r.got.len() == 0 && s.drops(Drop.UdpNoPort) == 1,
+          "a socket bound to 127.0.0.1 is not reached from the network")
+    let own = try! s.udp_open_on(ip_a(), 7)
+    check(own.id != lo.id, "the same port of another address is another socket")
+    feed(&var s, &to_7, 0, &var r)
+    check(r.got.len() == 1 &&
+          r.got[0].delivery == Delivery.Datagram(
+              id: own.id, from: SocketAddr(addr: ip_b(), port: 5000)),
+          "one bound to our address is")
+    check(match s.udp_open_on(Ipv4Addr.unspecified(), 7) {
+              case Err(e) -> e == netstack.BindError.InUse(port: 7),
+              case Ok(_) -> false },
+          "any address overlaps both")
+    check(match s.udp_open_on(ip_a(), 7) {
+              case Err(e) -> e == netstack.BindError.InUse(port: 7),
+              case Ok(_) -> false },
+          "and an address its own")
+    try! s.udp_close(own.id)
+    let any = try! s.udp_open_on(Ipv4Addr.unspecified(), 9)
+    let to_9 = udp_frame(mac_a(), SocketAddr(addr: ip_a(), port: 9), &data)
+    r.clear()
+    feed(&var s, &to_9, 0, &var r)
+    check(r.got.len() == 1 && r.got[0].delivery == Delivery.Datagram(
+              id: any.id, from: SocketAddr(addr: ip_b(), port: 5000)),
+          "a socket bound to any address takes it")
+}
+
 func unreachables() {
     let data: [UInt8; 2] = [0x68, 0x69]
     let to_7 = udp_frame(mac_a(), SocketAddr(addr: ip_a(), port: 7), &data)
@@ -1578,6 +1616,7 @@ func main() {
     echo()
     icmp_refusals()
     udp_receive()
+    udp_bound_addresses()
     unreachables()
     udp_refusals()
     sends()
