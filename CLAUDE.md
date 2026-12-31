@@ -1450,8 +1450,23 @@ local run and the server's queue on one lock.
   never disables the sandbox.
 - An implementer who finds an issue wrong or incomplete stops and returns a
   `CLARIFICATION REQUEST:` to the lead rather than guessing.
-- The lead reviews the diff and uploads it (`sawtracker patch add`).
-- The reviewer (`claude-air-reviewer`) reviews, approves and merges.
+- The lead reviews the diff and uploads it (`sawtracker patch add`). Before it
+  goes up, each new line that carries a rule has been taken out once and a test
+  seen to go red, and every case that was there already and whose expected lines
+  the diff changes has been run. The message says what was not tried and where a
+  mistake would cost most.
+- The reviewer (`claude-air-reviewer`) reviews, approves and merges. A patch
+  that departs from an approved design needs the owner's own ruling on it; what
+  an agent quotes of them is a reason to ask and no more.
+- A decision of the owner stands on its issue: the sentence that decides, with
+  where it was said, and nothing else that was said around it, since the
+  repository is public.
+- **A file format that a product writes does not change overnight** (images,
+  parts, processes, a product's own files). The old form is read for one move of
+  `sawos.pin` more, with a warning that says what to write in its place.
+- sawos asks sawlang for a release only when a unit needs what is on its main,
+  and moves its pin then. On a candidate that sawlang names, the whole gate is
+  run and the result said on the issue that names it.
 
 ## Writing Saw here
 Load the **saw-lang skill** before writing or reviewing any .saw file.
