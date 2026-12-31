@@ -51,18 +51,18 @@ static DISCOVER_HEAD: [UInt8; 16] = [
 ]
 
 /// DISCOVER's options: the type, a parameter request list of the mask,
-/// router and DNS server, and the end.
-static DISCOVER_OPTIONS: [UInt8; 9] = [
-    0x35, 0x01, 0x01, 0x37, 0x03, 0x01, 0x03, 0x06, 0xFF,
+/// router, DNS server, T1 and T2, and the end.
+static DISCOVER_OPTIONS: [UInt8; 11] = [
+    0x35, 0x01, 0x01, 0x37, 0x05, 0x01, 0x03, 0x06, 0x3A, 0x3B, 0xFF,
 ]
 
 /// The REQUEST that answers an OFFER of 10.0.0.1 from 10.0.0.2: the
 /// requested address and the server's identifier ride in options.
-static REQUEST_OPTIONS: [UInt8; 21] = [
+static REQUEST_OPTIONS: [UInt8; 23] = [
     0x35, 0x01, 0x03,
     0x32, 0x04, 0x0A, 0x00, 0x00, 0x01,
     0x36, 0x04, 0x0A, 0x00, 0x00, 0x02,
-    0x37, 0x03, 0x01, 0x03, 0x06, 0xFF,
+    0x37, 0x05, 0x01, 0x03, 0x06, 0x3A, 0x3B, 0xFF,
 ]
 
 /// A renewal's head: transaction 0x1234567A, no broadcast flag, ciaddr
@@ -72,8 +72,8 @@ static RENEW_HEAD: [UInt8; 16] = [
     0x00, 0x00, 0x00, 0x00, 0x0A, 0x00, 0x00, 0x01,
 ]
 
-static RENEW_OPTIONS: [UInt8; 9] = [
-    0x35, 0x01, 0x03, 0x37, 0x03, 0x01, 0x03, 0x06, 0xFF,
+static RENEW_OPTIONS: [UInt8; 11] = [
+    0x35, 0x01, 0x03, 0x37, 0x05, 0x01, 0x03, 0x06, 0x3A, 0x3B, 0xFF,
 ]
 
 /// The server's reply head, to 0x12345679, with yiaddr 10.0.0.1.
@@ -1085,8 +1085,33 @@ func server_times() {
     m.end()
     refused(&m, Refusal.BadLength(59), "a T2 of five bytes")
 
-    // The client renews at the server's T1.
     var out: [UInt8; 300] = [0; 300]
+    // The client rebinds at the server's T2: a lease of 191 s with a T1 of 85
+    // and a T2 of 110 renews at 85, and its first broadcast, with no retry
+    // before it (the next would be at 145), is at 110, where seven eighths
+    // would be 167.
+    var r = Client(mac: mac_a(), xid: 0x1234_5678, first_retry_ms: 100)
+    let _ = r.poll(0, &var out)
+    let r_offer = Msg.grant_for(2, r.transaction(), 191)
+    let _ = try! r.receive(5, &r_offer.bytes[..r_offer.len], ip_server())
+    let _ = r.poll(10, &var out)
+    var r_ack = Msg.reply(r.transaction(), 0x0A00_0001)
+    r_ack.opt_u8(53, 5)
+    r_ack.opt_u32(54, 0x0A00_0002)
+    r_ack.opt_u32(51, 191)
+    r_ack.opt_u32(58, 85)
+    r_ack.opt_u32(59, 110)
+    r_ack.opt_u32(1, 0xFFFF_FF00)
+    r_ack.end()
+    let _ = try! r.receive(20, &r_ack.bytes[..r_ack.len], ip_server())
+    check(r.due() == 10 + 85_000, "T1 is the server's")
+    check(r.poll(10 + 85_000, &var out) == Step.Send(300, ip_server()), "renewing at it")
+    check(r.due() == 10 + 110_000, "the next is the server's T2, not the retry nor seven eighths")
+    check(r.poll(10 + 110_000 - 1, &var out) == Step.Idle, "nothing before it")
+    check(r.poll(10 + 110_000, &var out) == Step.Send(300, bcast()), "the broadcast is at T2")
+    check(r.state() == State.Rebinding, "rebinding")
+
+    // The client renews at the server's T1.
     var c = Client(mac: mac_a(), xid: 0x1234_5678, first_retry_ms: 100)
     let _ = c.poll(0, &var out)
     let offer = Msg.grant_for(2, c.transaction(), 600)
