@@ -13,8 +13,8 @@
 //! sees.
 
 import nscore.path.{Path}
-import nsproto.{DIRENT_HEAD, DIRENT_INO_AT, DIRENT_NEXT_AT, FileKind, Frame, NsErr, NsStat,
-                PIECE_BYTES, Request}
+import nsproto.{DIRENT_HEAD, DIRENT_INO_AT, DIRENT_NEXT_AT, FileKind, Frame, MAX_REPLY_INLINE,
+                NsErr, NsStat, PATH_MAX, PIECE_BYTES, Request}
 
 /// A file's id, the tree's own number for it.
 public struct FileId {
@@ -78,6 +78,18 @@ extension Opening {
     public static func of(found: Found) -> Opening {
         Opening(found: found, creates: false, dir: FileId(id: 0), at: 0, len: 0, entry: 0)
     }
+}
+
+/// A link a path comes to: where its name ends in the path, and its text, as
+/// much of it as a link answer carries.
+public struct LinkOn {
+    /// The path's bytes up to and including the link's name. The path less
+    /// this is what follows the link.
+    end: Int,
+    /// The text's whole length, 1 to `PATH_MAX`.
+    len: Int,
+    /// The text's first bytes: all of it, or `MAX_REPLY_INLINE` of it.
+    head: [UInt8; MAX_REPLY_INLINE],
 }
 
 /// A `Readdir` answer: the entries' bytes in the buffer (`DIRENT_HEAD` and a
@@ -162,6 +174,61 @@ public trait NsTree {
         let a = opened.child(&name, 1, name.len - 1)
         let b = if name2.len > 1 { opened2.child(&name2, 1, name2.len - 1) } else { Path.root() }
         self.path_op(&req, &a, &b)
+    }
+
+    // Symbolic links. A tree that has none keeps these bodies. A tree that has
+    // them does not follow one: an op that comes to a link in the middle of its
+    // path, or as the last name when `Request.follows_last` says it goes on to
+    // what the name is, is refused `ELOOP`, with nothing changed, and the core
+    // asks `link_on` or `link_named` for the link. A link is a file of kind
+    // `Symlink` whose size is its text's length, which `fstat` and `file_at`
+    // say like any file's.
+
+    /// The first link the walk of `path` comes to: one in the middle, or the
+    /// last name's when `follow_last`. None when the walk meets none, and the
+    /// answer is the same for any op that refused `ELOOP` of it.
+    func link_on(&self, path: &Path, follow_last: Bool) -> LinkOn? { None }
+
+    /// The link that the name `name` in the directory `dir` is, if it is one:
+    /// `end` is the name's length.
+    func link_named(&self, dir: FileId, opened: &Path, name: &Path) -> LinkOn? {
+        let p = opened.child(&name, 1, name.len - 1)
+        let l = self.link_on(&p, true)
+        if let found = l {
+            if found.end == p.len {
+                return LinkOn(end: name.len, len: found.len, head: found.head)
+            }
+        }
+        None
+    }
+
+    /// Copies the text of the link at `path`, whose last name is not followed,
+    /// into the front of `into` and answers its length: `EINVAL` for what is
+    /// no link.
+    func read_link(&self, path: &Path, into: &var [UInt8; PATH_MAX]) -> Result<Int, NsErr> {
+        NsErr.EINVAL
+    }
+
+    /// The same for the name `name` in the directory `dir`.
+    func read_link_named(&self, dir: FileId, opened: &Path, name: &Path,
+                      into: &var [UInt8; PATH_MAX]) -> Result<Int, NsErr> {
+        let p = opened.child(&name, 1, name.len - 1)
+        self.read_link(&p, &var into)
+    }
+
+    /// Makes `path` a link whose text is the first `len` bytes of `text`, 1 to
+    /// `PATH_MAX` of them, with nothing changed when it cannot: the name there
+    /// is `EEXIST`, a missing directory `ENOENT`, a full tree `ENOSPC`. A tree
+    /// that has no links refuses as it refuses a file.
+    func make_link(&var self, path: &Path, text: &[UInt8; PATH_MAX], len: Int) -> Result<Void, NsErr> {
+        NsErr.EROFS
+    }
+
+    /// The same for the name `name` in the directory `dir`.
+    func make_link_named(&var self, dir: FileId, opened: &Path, name: &Path,
+                      text: &[UInt8; PATH_MAX], len: Int) -> Result<Void, NsErr> {
+        let p = opened.child(&name, 1, name.len - 1)
+        self.make_link(&p, &text, len)
     }
 
     /// The file's size.

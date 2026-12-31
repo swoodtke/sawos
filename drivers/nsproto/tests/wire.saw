@@ -9,7 +9,8 @@ import nsproto.{AREAS, AREA_BYTES, BODY_BYTES, CLIENT_AT, DIRENT_HEAD, DIRENT_IN
                 OpClass, OpenedFile, Reply, Request, WireError, device_id,
                 ADDR_BYTES, AF_INET, IP4_BYTES, MSG_PEEK, MSG_WAITALL, RECV_CUT, RESOLVE_MAX, Received,
                 Resolved, SHUT_RDWR, SOCK_PEER, SO_ERROR, SOL_SOCKET, SockAddr,
-                LOCK_EX, LOCK_SH, LOCK_UN}
+                LOCK_EX, LOCK_SH, LOCK_UN, AT_SYMLINK_NOFOLLOW, LINK_INLINE, LINK_LONG,
+                LINK_SECOND, LinkAnswer, PATH_MAX}
 
 /// Holds `ok`, naming what failed when it does not.
 func check(ok: Bool, what: String) {
@@ -120,6 +121,7 @@ func main() {
     socket_ops()
     socket_replies()
     socket_errors()
+    links()
     check(BODY_BYTES == 128 && AREAS == 2 && AREA_BYTES == 4096,
           "the body and the areas are the kernel's")
     check(FLAG_OFFSET == 1 && FLAG_TOKEN == 2 && FLAG_INLINE == 4 && FLAG_WRITE == 8 &&
@@ -138,7 +140,7 @@ func main() {
           NsOp.MakePipe.words() == 1, "the pipe service's op")
     check(NsOp.Serve as UInt8 == 41 && NsOp.Serve.class() == OpClass.Service &&
           NsOp.Serve.words() == 0, "the op that hands a service a connection")
-    check(NsOp.from(raw: 0).is_none() && NsOp.from(raw: 11).is_none() &&
+    check(NsOp.from(raw: 0).is_none() && NsOp.from(raw: 13).is_none() &&
           NsOp.from(raw: 30).is_none() && NsOp.from(raw: 35).is_none() &&
           NsOp.from(raw: 39).is_none() && NsOp.from(raw: 43).is_none() &&
           NsOp.from(raw: 47).is_none() && NsOp.from(raw: 58).is_none() &&
@@ -708,18 +710,138 @@ func socket_errors() {
     check(NsErr.from(raw: 94).is_none() && NsErr.from(raw: 96).is_none() &&
           NsErr.from(raw: 102).is_none() && NsErr.from(raw: 108).is_none() &&
           NsErr.from(raw: 112).is_none() && NsErr.from(raw: 116).is_none() &&
-          NsErr.from(raw: 40).is_none() && NsErr.from(raw: 87).is_none(), "no other status")
+          NsErr.from(raw: 41).is_none() && NsErr.from(raw: 87).is_none(), "no other status")
     check(Reply.status(NsErr.EINPROGRESS).bytes[0] == 115 &&
           (try! Reply.status(NsErr.ECONNREFUSED).status()) == NsErr.ECONNREFUSED, "a status reads back")
     check(FileKind.Socket as UInt8 == 6 && FileKind.from(raw: 6) == FileKind.Socket &&
-          FileKind.from(raw: 7).is_none() && FileKind.from(raw: 0).is_none(), "the kind is 6")
+          FileKind.from(raw: 8).is_none() && FileKind.from(raw: 0).is_none(), "the kind is 6")
     let o = Reply.opened(&OpenedFile(kind: FileKind.Socket, size: 0))
     check(o.bytes[1] == 6 && (try! Reply.opened_of(&o)).kind == FileKind.Socket, "an open answers it")
     var bad = o
-    bad.bytes[1] = 7
-    check(Reply.opened_of(&bad).is_err(), "and 7 is no kind")
+    bad.bytes[1] = 8
+    check(Reply.opened_of(&bad).is_err(), "and 8 is no kind")
     let st = NsStat(dev: 1, rdev: 0, kind: FileKind.Socket, mode: 0x1B6, nlink: 1, ino: 3, size: 0,
                     blocks: 0, atime_sec: 0, atime_nsec: 0, mtime_sec: 0, mtime_nsec: 0,
                     ctime_sec: 0, ctime_nsec: 0)
     check((try! Reply.stat_of(&Reply.stat(&st))).kind == FileKind.Socket, "a stat carries it")
+}
+
+/// A text of `n` bytes, byte `i` being `i` modulo 251 plus 1 (never a `/` or
+/// a NUL by luck, and not UTF-8).
+func text_of(n: Int) -> [UInt8; MAX_REPLY_INLINE] {
+    var t: [UInt8; MAX_REPLY_INLINE] = [0; MAX_REPLY_INLINE]
+    var i = 0
+    while i < n && i < MAX_REPLY_INLINE {
+        t[i] = ((i % 251) + 1) as UInt8
+        i = i + 1
+    }
+    t
+}
+
+/// The two ops a link adds, and the answer a path that comes to one gets.
+func links() {
+    check(NsOp.Readlink as UInt8 == 11 && NsOp.Symlink as UInt8 == 12 &&
+          NsOp.Readlink.class() == OpClass.Path && NsOp.Symlink.class() == OpClass.Path &&
+          NsOp.Readlink.words() == 0 && NsOp.Symlink.words() == 0 &&
+          NsOp.Readlink.at_dir() && NsOp.Symlink.at_dir(),
+          "Readlink and Symlink are path ops, by a name in a directory too")
+    check(NsErr.ELOOP as UInt8 == 40 && FileKind.Symlink as UInt8 == 7 &&
+          FileKind.from(raw: 7) == FileKind.Symlink, "ELOOP and the kind of a link")
+    check(roundtrip(Request.readlink()) && roundtrip(Request.symlink()) &&
+          Request.readlink().encode().len == 8 && Request.symlink().encode().len == 8,
+          "the two ops are the head alone")
+
+    // Which ops follow the last name.
+    check(Request.open(0, 0).follows_last() && Request.open(0x42, 0x1A4).follows_last() &&
+          Request.open(0x40, 0).follows_last() && Request.open(0x80, 0).follows_last(),
+          "an Open follows, O_CREAT alone and O_EXCL alone included")
+    check(not Request.open(0xC2, 0).follows_last() && not Request.open(0xC0, 0).follows_last(),
+          "an Open that creates and must not find the name does not")
+    check(Request.stat(0).follows_last() && not Request.stat(AT_SYMLINK_NOFOLLOW).follows_last() &&
+          Request.stat(0x200).follows_last(), "a Stat follows unless it says not")
+    check(Request.access(4).follows_last() && Request.chmod(0x1A4).follows_last() &&
+          Request.utimens(0, 0, 0, 0).follows_last() && Request.statfs().follows_last(),
+          "an Access, a Chmod, a Utimens and a Statfs follow")
+    check(not Request.mkdir(0x1ED).follows_last() && not Request.unlink(0).follows_last() &&
+          not Request.unlink(0x200).follows_last() && not Request.rename().follows_last() &&
+          not Request.link().follows_last() && not Request.readlink().follows_last() &&
+          not Request.symlink().follows_last() && not Request.lookup(0, 0).follows_last(),
+          "the rest are about the name itself")
+
+    // A link answer, each shape.
+    let sizes = [1, 7, 119, 120, 121, 255, 4095, 4096]
+    for si in 0..sizes.len() {
+        let n = sizes[si]
+        let head = text_of(n)
+        let f = Reply.link(&head, n, 33, false)
+        check(f.bytes[0] == 40 && Reply.is_link(&f) && (try! f.status()) == NsErr.ELOOP, "a link answer is ELOOP")
+        let got = try! Reply.link_of(&f)
+        let rides = n <= MAX_REPLY_INLINE
+        check(got.len == n && got.left == 33 && got.inline == rides && not got.second,
+              "the answer reads back: length, left, how it rides")
+        check(f.len == (if rides { (8 + n) as UInt } else { 8 }), "a text that fits rides, one that does not leaves")
+        if rides {
+            var same = true
+            var i = 0
+            while i < n {
+                if got.text[i] != head[i] { same = false }
+                i = i + 1
+            }
+            check(same, "the text is the bytes put in, whatever they are")
+        }
+        let s = Reply.link(&head, n, 0, true)
+        let gs = try! Reply.link_of(&s)
+        check(gs.second && gs.left == 0 && gs.len == n, "a link on the second path says so")
+    }
+    check(LINK_INLINE == 1 && LINK_LONG == 2 && LINK_SECOND == 4 && PATH_MAX == 4096,
+          "the answer's words")
+    // The byte-level layout.
+    let head = text_of(3)
+    let f = Reply.link(&head, 3, 0x0102, false)
+    check(f.len == 11 && f.bytes[1] == 1 && f.bytes[2] == 3 && f.bytes[3] == 0 &&
+          f.bytes[4] == 2 && f.bytes[5] == 1 && f.bytes[6] == 0 && f.bytes[8] == 1 &&
+          f.bytes[9] == 2 && f.bytes[10] == 3, "a link answer's bytes")
+    let big = Reply.link(&text_of(300), 300, 0, false)
+    check(big.bytes[1] == 2 && big.bytes[2] == 0x2C && big.bytes[3] == 1,
+          "a long text's length is a u16")
+
+    // An ELOOP of the status alone is no link; and what is not a link answer
+    // is refused by name.
+    let plain = Reply.status(NsErr.ELOOP)
+    check(not Reply.is_link(&plain) && not Reply.is_link(&Reply.status(NsErr.ENOENT)),
+          "an ELOOP of the status alone says nothing of a link")
+    var bad = Reply.link(&head, 3, 0, false)
+    bad.len = 10
+    check(Reply.link_of(&bad).is_err(), "a text cut short")
+    bad = Reply.link(&head, 3, 0, false)
+    bad.len = 12
+    check(Reply.link_of(&bad).is_err(), "a text with bytes after it")
+    bad = Reply.link(&head, 3, 0, false)
+    bad.bytes[1] = 0
+    check(Reply.link_of(&bad).is_err(), "a head that says nothing of how the text rides")
+    bad.bytes[1] = 3
+    check(Reply.link_of(&bad).is_err(), "or both")
+    bad.bytes[1] = 8 | 1
+    check(Reply.link_of(&bad).is_err(), "a bit the answer does not have")
+    bad = Reply.link(&head, 3, 0, false)
+    bad.bytes[2] = 0
+    bad.len = 8
+    check(Reply.link_of(&bad).is_err(), "a text of no bytes")
+    bad = Reply.link(&text_of(300), 300, 0, false)
+    bad.bytes[3] = 0x11
+    check(Reply.link_of(&bad).is_err(), "a text longer than a path")
+    bad = Reply.link(&text_of(300), 300, 0, false)
+    bad.bytes[1] = 1
+    check(Reply.link_of(&bad).is_err(), "a text said to ride that cannot")
+    bad = Reply.link(&text_of(300), 300, 0, false)
+    bad.bytes[2] = 5
+    bad.bytes[3] = 0
+    check(Reply.link_of(&bad).is_err(), "a text said to leave that would have ridden")
+    bad = Reply.link(&text_of(300), 300, 0, false)
+    bad.len = 9
+    check(Reply.link_of(&bad).is_err(), "a long answer with bytes after its head")
+    let notlink = Reply.status(NsErr.ENOENT)
+    check(Reply.link_of(&notlink).is_err(), "no status but ELOOP is a link")
+    let one = LinkAnswer(left: 0, len: 1, inline: false, second: false, text: [0; MAX_REPLY_INLINE])
+    check(one == one, "an answer is comparable")
 }

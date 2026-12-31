@@ -1,0 +1,411 @@
+// Links against a model. A namespace of three servers (the host forwards `/m1`
+// and `/m2` to the first two, the rest to the third) is filled at random with
+// directories, files and links, whose texts lead anywhere in it, into other
+// servers' trees and back, in loops, to nothing, and as long as an answer
+// carries and longer. Random paths are then stated through the core as a
+// client does: a link answer sends the client back to the top with the path it
+// makes of the text and what was left of its own, until a status ends it. What
+// the client reaches must be what a model that resolves the whole namespace in
+// one piece reaches, status, device, serial number and kind, with the same
+// forty links allowed.
+
+import nscore.{Link, NsCore, Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{check, serve, test_core_as}
+import nscore.notree.{NoTree}
+import nscore.testfs.{TestFs}
+import nsproto.{AREA_BYTES, AT_SYMLINK_NOFOLLOW, FileKind, MAX_REPLY_INLINE, NsErr, Reply, Request}
+
+/// The most links one path may pass.
+static HOPS: Int = 40
+
+struct Rng {
+    state: UInt64,
+}
+
+extension Rng {
+    func next(&var self, n: Int) -> Int {
+        self.state = self.state &* 6364136223846793005 &+ 1442695040888963407
+        ((self.state >> 33) % (n as UInt64)) as Int
+    }
+}
+
+/// A node of the namespace, by its absolute path.
+struct MNode {
+    path: String,
+    kind: FileKind,
+    text: String,
+    dev: UInt64,
+    ino: UInt64,
+}
+
+/// What a request comes to.
+struct Out {
+    status: NsErr,
+    dev: UInt64,
+    ino: UInt64,
+    kind: FileKind,
+    size: UInt64,
+}
+
+extension Out {
+    static func err(e: NsErr) -> Out {
+        Out(status: e, dev: 0, ino: 0, kind: FileKind.Regular, size: 0)
+    }
+
+    func same(&self, other: &Out) -> Bool {
+        self.status == other.status && self.dev == other.dev && self.ino == other.ino &&
+            self.kind == other.kind && self.size == other.size
+    }
+}
+
+/// How many of each outcome the run came to, so that it is known to have met
+/// every kind.
+struct Stats {
+    requests: Int,
+    ok: Int,
+    enoent: Int,
+    eloop: Int,
+    links_followed: Int,
+    longest_chain: Int,
+    read_links: Int,
+    lstat_links: Int,
+}
+
+/// The names a scenario may have in each server's tree: a directory's children
+/// follow it, and the last three are links.
+func slot(i: Int) -> String {
+    if i == 0 { return "/d" }
+    if i == 1 { return "/e" }
+    if i == 2 { return "/f" }
+    if i == 3 { return "/d/l" }
+    if i == 4 { return "/l1" }
+    "/l2"
+}
+
+func text_of(i: Int) -> String {
+    if i == 0 { return "/m1/d" }
+    if i == 1 { return "/m1/d/f" }
+    if i == 2 { return "/m2/e" }
+    if i == 3 { return "/m2/l1" }
+    if i == 4 { return "/d/f" }
+    if i == 5 { return "/f" }
+    if i == 6 { return "/m1" }
+    if i == 7 { return "/m2/l2" }
+    if i == 8 { return "/nowhere/x" }
+    if i == 9 { return "/m1/l1/d" }
+    if i == 10 { return "f" }
+    if i == 11 { return "d" }
+    if i == 12 { return "d/f" }
+    if i == 13 { return "l1" }
+    if i == 14 { return "l2" }
+    if i == 15 { return "e/l" }
+    if i == 16 { return "g" }
+    if i == 17 { return "x/y" }
+    if i == 18 { return "/" }
+    "/l1"
+}
+
+static TEXTS: Int = 20
+
+/// A text too long to ride an answer, which leads nowhere.
+func long_text() -> String {
+    var b = StringBuilder()
+    for _ in 0..27 { try! b.append("/xxxxxxxxxx") }
+    b.build()
+}
+
+func names() -> [String; 8] { ["d", "e", "f", "l1", "l2", "l", "g", "x"] }
+
+struct World {
+    net: Net,
+    host: NsCore,
+    c1: NsCore,
+    c2: NsCore,
+    c3: NsCore,
+    f1: TestFs,
+    f2: TestFs,
+    f3: TestFs,
+    nodes: Vector<MNode>,
+}
+
+extension World: NoCopy {}
+
+extension World {
+    static func new() -> World {
+        var w = World(net: Net.new(), host: test_core_as(false, 0x10), c1: test_core_as(false, 0x11),
+                      c2: test_core_as(false, 0x12), c3: test_core_as(false, 0x13),
+                      f1: TestFs.new(), f2: TestFs.new(), f3: TestFs.new(),
+                      nodes: Vector<MNode>())
+        let a = try! w.host.declare("/m1")
+        let b = try! w.host.declare("/m2")
+        let c = try! w.host.declare("")
+        w.mount(a, 1)
+        w.mount(b, 2)
+        w.mount(c, 3)
+        try! w.nodes.push(MNode(path: "/m1", kind: FileKind.Directory, text: "", dev: 0x11,
+                                ino: 0))
+        try! w.nodes.push(MNode(path: "/m2", kind: FileKind.Directory, text: "", dev: 0x12,
+                                ino: 0))
+        return move w
+    }
+
+    func mount(&var self, idx: Int, far: Int) {
+        let e = self.net.call_mount(0, Source.Mount(idx), 40, Link(id: far))
+        var none = NoTree.new()
+        serve(&var self.net, 0, &var self.host, &var none)
+        check(self.net.status(e) == NsErr.Ok, "mount")
+        self.net.release(e)
+    }
+
+    /// Adds the node `rel` of server `s` (1 to 3) of `kind` with `text`.
+    func add(&var self, s: Int, rel: String, kind: FileKind, text: String) {
+        var prefix = ""
+        var ino: UInt64 = 0
+        if s == 1 {
+            prefix = "/m1"
+            ino = self.f1.add_of(rel, kind, text).id
+        }
+        if s == 2 {
+            prefix = "/m2"
+            ino = self.f2.add_of(rel, kind, text).id
+        }
+        if s == 3 { ino = self.f3.add_of(rel, kind, text).id }
+        try! self.nodes.push(MNode(path: "{prefix}{rel}", kind: kind, text: text,
+                              dev: 0x10 + (s as UInt64), ino: ino))
+    }
+
+    /// Serves what each server has.
+    func pump(&var self) {
+        var none = NoTree.new()
+        serve(&var self.net, 0, &var self.host, &var none)
+        serve(&var self.net, 1, &var self.c1, &var self.f1)
+        serve(&var self.net, 2, &var self.c2, &var self.f2)
+        serve(&var self.net, 3, &var self.c3, &var self.f3)
+    }
+
+    // The model.
+
+    func find(&self, path: String) -> Int {
+        var i = 0
+        while i < self.nodes.len() {
+            if self.nodes[i].path.equals(path) { return i }
+            i = i + 1
+        }
+        -1
+    }
+
+    /// The model's answer for `path`, the whole namespace resolved at once.
+    func model(&self, path: String, follow_last: Bool, stats: &var Stats) -> Out {
+        var cur = path
+        var hops = 0
+        while {
+            if cur.len() == 1 {
+                return Out(status: NsErr.Ok, dev: 0x13, ino: 0, kind: FileKind.Directory, size: 0)
+            }
+            var pos = 0
+            var turned = false
+            var at = -1
+            while pos < cur.len() && not turned {
+                let end = comp_end(cur, pos + 1)
+                let prefix = cur.substring(0, end)
+                at = self.find(prefix)
+                if at < 0 { return Out.err(NsErr.ENOENT) }
+                if self.nodes[at].kind == FileKind.Symlink && (end < cur.len() || follow_last) {
+                    if hops == HOPS { return Out.err(NsErr.ELOOP) }
+                    hops = hops + 1
+                    cur = made(prefix, self.nodes[at].text, cur.substring(end, cur.len()))
+                    turned = true
+                }
+                pos = end
+            }
+            if not turned {
+                stats.links_followed = stats.links_followed + hops
+                if hops > stats.longest_chain { stats.longest_chain = hops }
+                let n = self.nodes[at]
+                var size: UInt64 = 0
+                if n.kind == FileKind.Symlink { size = n.text.len() as UInt64 }
+                return Out(status: NsErr.Ok, dev: n.dev, ino: n.ino, kind: n.kind, size: size)
+            }
+        }
+        Out.err(NsErr.EIO)
+    }
+
+    // The client.
+
+    /// A `Readlink` of `path`, the text as a string and its length.
+    func readlink(&var self, path: String) -> String {
+        let e = self.net.call(0, Source.Ns, &Request.readlink(), 7, Lent.text(path),
+                              Lent.sink(AREA_BYTES))
+        self.pump()
+        check(self.net.status(e) == NsErr.Ok, "the Readlink of {path} is answered")
+        let n = self.net.reply(e).word(8) as Int
+        var b = StringBuilder()
+        var i = 0
+        while i < n {
+            try! b.append(char(self.net.byte(e, 1, i)))
+            i = i + 1
+        }
+        self.net.release(e)
+        b.build()
+    }
+
+    /// What a client reaches by stating `path`: asking from the top again with
+    /// the path a link makes, until a status answers.
+    func client(&var self, path: String, follow: Bool, stats: &var Stats) -> Out {
+        var req = Request.stat(0)
+        if not follow { req = Request.stat(AT_SYMLINK_NOFOLLOW) }
+        var cur = path
+        var hops = 0
+        while {
+            let e = self.net.call(0, Source.Ns, &req, 7, Lent.text(cur), Lent.absent())
+            self.pump()
+            check(self.net.answered(e), "the Stat of {cur} is answered")
+            let reply = self.net.reply(e)
+            if Reply.is_link(&reply) {
+                let l = try! Reply.link_of(&reply)
+                self.net.release(e)
+                if hops == HOPS { return Out.err(NsErr.ELOOP) }
+                hops = hops + 1
+                let cut = cur.len() - (l.left as Int)
+                let prefix = cur.substring(0, cut)
+                var text = ""
+                if l.inline {
+                    var b = StringBuilder()
+                    var i = 0
+                    while i < l.len {
+                        try! b.append(char(l.text[i]))
+                        i = i + 1
+                    }
+                    text = b.build()
+                } else {
+                    // Too long to ride: the text is asked of the link's own name.
+                    check(l.len > MAX_REPLY_INLINE, "only a long text is left behind")
+                    text = self.readlink(prefix)
+                    check(text.len() == l.len, "and is the length the answer said")
+                    stats.read_links = stats.read_links + 1
+                }
+                cur = made(prefix, text, cur.substring(cut, cur.len()))
+            } else {
+                var out = Out.err(self.net.status(e))
+                if out.status == NsErr.Ok {
+                    let st = try! Reply.stat_of(&self.net.reply(e))
+                    out = Out(status: NsErr.Ok, dev: st.dev, ino: st.ino, kind: st.kind,
+                              size: st.size)
+                }
+                self.net.release(e)
+                return out
+            }
+        }
+        Out.err(NsErr.EIO)
+    }
+}
+
+/// The one-byte string of `b`, which is ASCII.
+func char(b: UInt8) -> String {
+    let t = "0123456789abcdefghijklmnopqrstuvwxyz/ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    var i = 0
+    while i < t.len() {
+        if t.byte_at(i) == b { return t.substring(i, i + 1) }
+        i = i + 1
+    }
+    "?"
+}
+
+/// The path a link makes of its text: the text if it is absolute, else it in
+/// the directory of the link's own path, `prefix`; and what was left after it.
+func made(prefix: String, text: String, rest: String) -> String {
+    var base = text
+    if text.byte_at(0) != 0x2F {
+        base = "{prefix.substring(0, comp_start(prefix))}/{text}"
+    }
+    if base.equals("/") && rest.len() > 0 { return rest }
+    "{base}{rest}"
+}
+
+/// Where the component that ends `p` begins: the index of its `/`.
+func comp_start(p: String) -> Int {
+    var i = p.len() - 1
+    while i > 0 && p.byte_at(i) != 0x2F { i = i - 1 }
+    i
+}
+
+/// The end of the component of `p` that begins at `from`: its next `/`, or the
+/// end.
+func comp_end(p: String, from: Int) -> Int {
+    var i = from
+    while i < p.len() && p.byte_at(i) != 0x2F { i = i + 1 }
+    i
+}
+
+func scenario(seed: Int, stats: &var Stats) {
+    var rng = Rng(state: ((seed as UInt64) + 1) &* 0x9E3779B97F4A7C15)
+    var w = World.new()
+    for s in 1..4 {
+        var have_d = false
+        for i in 0..6 {
+            let rel = slot(i)
+            if rng.next(6) == 0 { continue }
+            // A name needs its directory.
+            if i == 3 {
+                if not have_d { continue }
+            }
+            if i == 0 {
+                have_d = true
+                w.add(s, rel, FileKind.Directory, "")
+            } else if i == 1 {
+                w.add(s, rel, FileKind.Directory, "")
+            } else if i == 2 {
+                w.add(s, rel, FileKind.Regular, "")
+            } else {
+                var text = text_of(rng.next(TEXTS))
+                if rng.next(10) == 0 { text = long_text() }
+                w.add(s, rel, FileKind.Symlink, text)
+            }
+        }
+    }
+    let starts = ["", "/m1", "/m2"]
+    for _ in 0..60 {
+        var path = starts[rng.next(3)]
+        var n = 1 + rng.next(4)
+        if rng.next(4) != 0 {
+            // Most paths begin at a node there is, with a name or two more.
+            path = w.nodes[rng.next(w.nodes.len())].path
+            n = rng.next(3)
+        }
+        for _ in 0..n {
+            let nm = names()
+            path = "{path}/{nm[rng.next(8)]}"
+        }
+        if path.equals("") { path = "/" }
+        let follow = rng.next(4) != 0
+        let want = w.model(path, follow, &var stats)
+        let got = w.client(path, follow, &var stats)
+        if not want.same(&got) {
+            print("seed {seed}: {path} follow={follow}")
+            print("  model  status {want.status as UInt8} dev {want.dev} ino {want.ino} kind {want.kind as UInt8} size {want.size}")
+            print("  client status {got.status as UInt8} dev {got.dev} ino {got.ino} kind {got.kind as UInt8} size {got.size}")
+        }
+        check(want.same(&got), "the client reaches what the model does")
+        stats.requests = stats.requests + 1
+        if got.status == NsErr.Ok { stats.ok = stats.ok + 1 }
+        if got.status == NsErr.ENOENT { stats.enoent = stats.enoent + 1 }
+        if got.status == NsErr.ELOOP { stats.eloop = stats.eloop + 1 }
+        if not follow && got.kind == FileKind.Symlink { stats.lstat_links = stats.lstat_links + 1 }
+    }
+    check(w.net.violations == 0, "no area op outside what was lent")
+}
+
+func main() {
+    var stats = Stats(requests: 0, ok: 0, enoent: 0, eloop: 0, links_followed: 0,
+                      longest_chain: 0, read_links: 0, lstat_links: 0)
+    for seed in 0..120 { scenario(seed, &var stats) }
+    // The run met every outcome, or it proves nothing.
+    check(stats.requests == 7200, "every request was asked")
+    check(stats.ok > 800 && stats.enoent > 100, "paths that are there and paths that are not")
+    check(stats.eloop > 50, "loops, and forty-one links")
+    check(stats.links_followed > 200, "links followed")
+    check(stats.longest_chain >= 3, "a link that leads to a link that leads to a link")
+    check(stats.read_links > 100, "a text too long to ride, read by Readlink")
+    check(stats.lstat_links > 50, "a link stated, not followed")
+}

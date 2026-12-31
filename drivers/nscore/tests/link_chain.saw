@@ -1,0 +1,198 @@
+// Links met in a chain of servers: the server that has the link answers the
+// client, whatever the chain before it forwarded or rewrote, and `left` counts
+// from the end of the path the client sent. The client goes on from the top
+// and the text may lead into another server's tree, or back through the
+// mount point it was reached by. A name that stops being what a held request
+// found is not the request's concern: it runs on the file it found.
+
+import nscore.{Link, NsCore, Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{check, count_of, open_at, send_begin, send_write_piece, serve, test_core}
+import nscore.notree.{NoTree}
+import nscore.testfs.{TestFs}
+import nsproto.{LinkAnswer, NsErr, Reply, Request}
+
+/// Declares `point` on `host` and mounts server `far` there.
+func mount_at(net: &var Net, host_id: Int, host: &var NsCore, point: String, far: Int) {
+    let idx = try! host.declare(point)
+    let e = net.call_mount(host_id, Source.Mount(idx), 40, Link(id: far))
+    var none = NoTree.new()
+    serve(&var net, host_id, &var host, &var none)
+    check(net.status(e) == NsErr.Ok, "mount {point}")
+    net.release(e)
+}
+
+func main() {
+    one_hop()
+    a_link_in_the_second_server()
+    into_another_servers_tree()
+    through_its_own_mount_point()
+    a_held_request_stays_on_its_file()
+}
+
+func link_of(net: &Net, e: Int) -> LinkAnswer {
+    let f = net.reply(e)
+    check(net.status(e) == NsErr.ELOOP && Reply.is_link(&f), "the answer is a link")
+    try! Reply.link_of(&f)
+}
+
+/// `/tmp` is a server with a link at `/a`: the path `/tmp/a/b/c` reaches it as
+/// `/a/b/c` and the link answers the client, from the far end of one forward.
+func one_hop() {
+    var none = NoTree.new()
+    var net = Net.new()
+    var host = test_core(false)
+    var tmp = test_core(false)
+    var fs = TestFs.new()
+    fs.add_link("/a", "/etc/x")
+    mount_at(&var net, 0, &var host, "/tmp", 1)
+    let e = net.call(0, Source.Ns, &Request.stat(0), 9, Lent.text("/tmp/a/b/c"), Lent.absent())
+    serve(&var net, 0, &var host, &var none)
+    check(not net.answered(e), "the host forwarded it")
+    serve(&var net, 1, &var tmp, &var fs)
+    let l = link_of(&net, e)
+    check(l.len == 6 && l.left == 4, "the link answers, with /b/c left of the client's path")
+    check(net.forwards == 1, "one forward: the link costs no request")
+    net.release(e)
+    // The link as the last name, and the mount point itself.
+    let e2 = net.call(0, Source.Ns, &Request.stat(0), 9, Lent.text("/tmp/a"), Lent.absent())
+    serve(&var net, 0, &var host, &var none)
+    serve(&var net, 1, &var tmp, &var fs)
+    check(link_of(&net, e2).left == 0, "left is 0 for the last name")
+    net.release(e2)
+    let e3 = net.call(0, Source.Ns, &Request.stat(0), 9, Lent.text("/tmp"), Lent.absent())
+    serve(&var net, 0, &var host, &var none)
+    serve(&var net, 1, &var tmp, &var fs)
+    check(net.status(e3) == NsErr.Ok, "the mount point is the server's root, no link")
+    net.release(e3)
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// Three servers, the path read at offsets 0, 2 and 4: the link in the third
+/// is counted from the path's end as the client sent it.
+func a_link_in_the_second_server() {
+    var none = NoTree.new()
+    var net = Net.new()
+    var s0 = test_core(false)
+    var s1 = test_core(false)
+    var s2 = test_core(false)
+    var fs1 = TestFs.new()
+    var fs2 = TestFs.new()
+    fs1.add_link("/l", "x")
+    fs2.add_link("/m", "y")
+    mount_at(&var net, 0, &var s0, "/a", 1)
+    mount_at(&var net, 1, &var s1, "/b", 2)
+    let e = net.call(0, Source.Ns, &Request.stat(0), 9, Lent.text("/a/b/m/zz"), Lent.absent())
+    serve(&var net, 0, &var s0, &var none)
+    serve(&var net, 1, &var s1, &var fs1)
+    serve(&var net, 2, &var s2, &var fs2)
+    let l = link_of(&net, e)
+    check(l.left == 3 && l.len == 1, "the third server's link: /zz is left")
+    net.release(e)
+    let e2 = net.call(0, Source.Ns, &Request.stat(0), 9, Lent.text("/a/l/q"), Lent.absent())
+    serve(&var net, 0, &var s0, &var none)
+    serve(&var net, 1, &var s1, &var fs1)
+    let l2 = link_of(&net, e2)
+    check(l2.left == 2, "the second server's, with its own offset")
+    net.release(e2)
+    // Both paths of a Rename, through the same mount.
+    let e3 = net.call(0, Source.Ns, &Request.rename(), 9, Lent.text("/a/l"), Lent.text("/a/l/x"))
+    serve(&var net, 0, &var s0, &var none)
+    serve(&var net, 1, &var s1, &var fs1)
+    let l3 = link_of(&net, e3)
+    check(l3.second && l3.left == 2, "a Rename's second path through a mount")
+    net.release(e3)
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// A link whose text leads into another server's tree: the client asks again
+/// from the top, and neither server knows of the other.
+func into_another_servers_tree() {
+    var none = NoTree.new()
+    var net = Net.new()
+    var host = test_core(false)
+    var tmp = test_core(false)
+    var rest = test_core(false)
+    var fs_tmp = TestFs.new()
+    var fs_rest = TestFs.new()
+    fs_tmp.add_link("/sh", "/bin/busybox")
+    fs_rest.add_dir("/bin")
+    fs_rest.add_file("/bin/busybox", "elf")
+    mount_at(&var net, 0, &var host, "/tmp", 1)
+    mount_at(&var net, 0, &var host, "", 2)
+    let e = net.call(0, Source.Ns, &Request.stat(0), 9, Lent.text("/tmp/sh"), Lent.absent())
+    serve(&var net, 0, &var host, &var none)
+    serve(&var net, 1, &var tmp, &var fs_tmp)
+    let l = link_of(&net, e)
+    check(l.left == 0 && l.len == 12 && l.inline, "the link says where it leads")
+    net.release(e)
+    // The client's second ask, for the text.
+    let e2 = net.call(0, Source.Ns, &Request.stat(0), 9, Lent.text("/bin/busybox"), Lent.absent())
+    serve(&var net, 0, &var host, &var none)
+    serve(&var net, 2, &var rest, &var fs_rest)
+    check(net.status(e2) == NsErr.Ok, "from the top it is the other server's file")
+    check(fs_tmp.path_ops == 1 && fs_rest.path_ops == 1, "each server was asked once")
+    net.release(e2)
+}
+
+/// A link in the root server whose text leads back through a mount point of
+/// the host: it is the client's to make the path and the host's to forward.
+func through_its_own_mount_point() {
+    var none = NoTree.new()
+    var net = Net.new()
+    var host = test_core(false)
+    var tmp = test_core(false)
+    var rest = test_core(false)
+    var fs_tmp = TestFs.new()
+    var fs_rest = TestFs.new()
+    fs_rest.add_link("/t", "/tmp/in")
+    fs_tmp.add_link("/in", "up/../../x")
+    mount_at(&var net, 0, &var host, "/tmp", 1)
+    mount_at(&var net, 0, &var host, "", 2)
+    let e = net.call(0, Source.Ns, &Request.stat(0), 9, Lent.text("/t/q"), Lent.absent())
+    serve(&var net, 0, &var host, &var none)
+    serve(&var net, 2, &var rest, &var fs_rest)
+    let l = link_of(&net, e)
+    check(l.left == 2 && l.len == 7, "the root server's link, with /q left")
+    net.release(e)
+    // "/tmp/in/q": the second server's.
+    let e2 = net.call(0, Source.Ns, &Request.stat(0), 9, Lent.text("/tmp/in/q"), Lent.absent())
+    serve(&var net, 0, &var host, &var none)
+    serve(&var net, 1, &var tmp, &var fs_tmp)
+    let l2 = link_of(&net, e2)
+    check(l2.left == 2 && l2.len == 10, "and the mounted server's, text with dots and all")
+    net.release(e2)
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// A request held for a file's lock runs on the file it found: the name it
+/// found becoming a link while it waits changes nothing for it, and the next
+/// request for the name is the link's answer.
+func a_held_request_stays_on_its_file() {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = test_core(false)
+    let f = fs.add_file("/f", "")
+    let w = open_at(&var net, 0, &var core, &var fs, 1, "/f", 1)
+    let ba = send_begin(&var net, 0, w, 100, 0, true, 16_384)
+    let _a1 = send_write_piece(&var net, 0, w, 100, 0, 8192, 0x41)
+    serve(&var net, 0, &var core, &var fs)
+    let t = net.call(0, Source.Ns, &Request.open(0x201, 0), 200, Lent.text("/f"), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(not net.answered(t), "an O_TRUNC open waits for the running write")
+    // The name becomes a link while it waits: the file has another name.
+    fs.rename_node(f, "/old")
+    fs.add_link("/f", "/old")
+    let _a2 = send_write_piece(&var net, 0, w, 100, 0, 8192, 0x41)
+    serve(&var net, 0, &var core, &var fs)
+    check(count_of(&net, ba) == 16_384, "the write ends whole")
+    check(net.answered(t) && net.status(t) == NsErr.Ok && net.carried(t) >= 0,
+          "the held open runs on the file it found, not on what the name is now")
+    check(fs.size_of(f) == 0, "and truncates that file")
+    let n = net.call(0, Source.Ns, &Request.open(0x201, 0), 200, Lent.text("/f"), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    let l = link_of(&net, n)
+    check(l.left == 0 && l.len == 4, "a new request is told the name is a link")
+    net.release(n)
+    check(net.violations == 0, "no area op outside what was lent")
+}

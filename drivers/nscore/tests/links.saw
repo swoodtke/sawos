@@ -1,0 +1,443 @@
+// Symbolic links as the core answers them over a tree that has them (the test
+// tree): a path that comes to a link in the middle, or as the last name of an
+// op that follows, is answered the link's words, and `left` counts what follows
+// the link's name in the path as the client sent it; each op that does not
+// follow the last name reaches the tree; `Readlink` and `Symlink` move the
+// text through area 1; a name in a directory's description is answered as a
+// link with nothing left. Nothing of a link is a request more: a path without
+// one is answered as it was.
+
+import nscore.{NsCore, Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{check, open_at, serve, test_core}
+import nscore.testfs.{TestFs}
+import nsproto.{AREA_BYTES, AT_SYMLINK_NOFOLLOW, FileKind, LinkAnswer, MAX_REPLY_INLINE, NsErr,
+                NsOp, Reply, Request}
+
+static CREAT_EXCL: UInt32 = 0xC0
+
+func main() {
+    follows()
+    does_not_follow()
+    link_in_the_middle()
+    readlink()
+    symlink()
+    long_texts()
+    names_in_a_directory()
+    no_request_more()
+}
+
+/// The server with the files the cases use: a file, a directory with a file
+/// and a link in it, links to a file, to nothing, to itself and to a directory,
+/// and a link whose text is not UTF-8.
+func rig() -> (Net, TestFs, NsCore) {
+    var fs = TestFs.new()
+    fs.add_dir("/d")
+    fs.add_link("/a", "/d/f")
+    fs.add_link("/d/rel", "f")
+    fs.add_link("/self", "/self")
+    fs.add_link("/none", "/nowhere/at/all")
+    (Net.new(), move fs, test_core(false))
+}
+
+/// The same with no link to itself or to nothing: room for more nodes.
+func small_rig() -> (Net, TestFs, NsCore) {
+    var fs = TestFs.new()
+    fs.add_dir("/d")
+    fs.add_link("/a", "/d/f")
+    fs.add_link("/d/rel", "f")
+    (Net.new(), move fs, test_core(false))
+}
+
+/// `req` on `path` served, its exchange: the caller reads it and releases it.
+func ask(net: &var Net, core: &var NsCore, fs: &var TestFs, req: &Request, path: String) -> Int {
+    let e = net.call(0, Source.Ns, &req, 7, Lent.text(path), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(net.answered(e), "the op on {path} was answered")
+    e
+}
+
+/// The link a reply says, or a failure when it says none.
+func link_of(net: &Net, e: Int) -> LinkAnswer {
+    let f = net.reply(e)
+    check(net.status(e) == NsErr.ELOOP && Reply.is_link(&f), "the answer is a link")
+    try! Reply.link_of(&f)
+}
+
+func text_is(l: &LinkAnswer, text: String) -> Bool {
+    if l.len != text.len() || not l.inline { return false }
+    var i = 0
+    while i < l.len {
+        if l.text[i] != text.byte_at(i) { return false }
+        i = i + 1
+    }
+    true
+}
+
+/// A path op that follows the last name: a link there is the answer, with
+/// nothing left, and whatever follows the link's name is counted from the end.
+func follows() {
+    var (net, fs, core) = rig()
+    fs.add_file("/d/f", "data")
+    // A link as the last name.
+    let e = ask(&var net, &var core, &var fs, &Request.stat(0), "/a")
+    let l = link_of(&net, e)
+    check(text_is(&l, "/d/f") && l.left == 0 && not l.second, "Stat of a link says it, whole")
+    net.release(e)
+    // The same with more of the path after it.
+    let e2 = ask(&var net, &var core, &var fs, &Request.stat(0), "/a/x/yy")
+    let l2 = link_of(&net, e2)
+    check(text_is(&l2, "/d/f") && l2.left == 5, "Stat through a link: left is /x/yy")
+    net.release(e2)
+    // A name that is no link is the file.
+    let e3 = ask(&var net, &var core, &var fs, &Request.stat(0), "/d/f")
+    check(net.status(e3) == NsErr.Ok, "a file is stated")
+    net.release(e3)
+    // Each op that follows the last name.
+    let ops = [Request.access(4), Request.chmod(0x1A4), Request.utimens(1, 2, 3, 4),
+               Request.open(0, 0), Request.open(0x42, 0x1A4), Request.open(0x40, 0)]
+    for i in 0..ops.len() {
+        let eo = ask(&var net, &var core, &var fs, &ops[i], "/d/rel")
+        let lo = link_of(&net, eo)
+        check(text_is(&lo, "f") && lo.left == 0, "op {i} follows: the link is the answer")
+        net.release(eo)
+        let em = ask(&var net, &var core, &var fs, &ops[i], "/d/rel/z")
+        let lm = link_of(&net, em)
+        check(lm.left == 2, "op {i} through a link in the middle: left is /z")
+        net.release(em)
+    }
+    check(core.descs.count() == 0, "no description is made of a link")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// The ops about the name itself reach the tree, and `lstat` and an `Open` that
+/// creates and must not find the name see the link or refuse it.
+func does_not_follow() {
+    var (net, fs, core) = rig()
+    // Stat with the flag is the link's own record.
+    let e = ask(&var net, &var core, &var fs, &Request.stat(AT_SYMLINK_NOFOLLOW), "/a")
+    check(net.status(e) == NsErr.Ok, "lstat of a link is answered")
+    let st = try! Reply.stat_of(&net.reply(e))
+    check(st.kind == FileKind.Symlink && st.size == 4, "its kind and the text's length")
+    net.release(e)
+    // An open that creates and must not find the name: it is there.
+    let ee = ask(&var net, &var core, &var fs, &Request.open(CREAT_EXCL | 2, 0x1A4), "/a")
+    check(net.status(ee) == NsErr.EEXIST, "O_CREAT | O_EXCL of a link is EEXIST, not its target")
+    net.release(ee)
+    let en = ask(&var net, &var core, &var fs, &Request.open(CREAT_EXCL | 2, 0x1A4), "/none")
+    check(net.status(en) == NsErr.EEXIST, "and a dangling one the same")
+    net.release(en)
+    // Each op that is about the name reaches the tree and is not a link answer.
+    let ops = [Request.mkdir(0x1ED), Request.unlink(0), Request.unlink(0x200), Request.rename(),
+               Request.link()]
+    let names = [NsOp.Mkdir, NsOp.Unlink, NsOp.Unlink, NsOp.Rename, NsOp.Link]
+    for i in 0..ops.len() {
+        let paths = fs.path_ops
+        let e1 = net.call(0, Source.Ns, &ops[i], 7, Lent.text("/a"), Lent.text("/self"))
+        serve(&var net, 0, &var core, &var fs)
+        check(net.status(e1) == NsErr.Ok && fs.path_ops == paths + 1 && fs.last_op == names[i],
+              "op {i} on a link is the tree's, for the name itself")
+        check(fs.last_a.is_text("/a"), "of the name /a")
+        net.release(e1)
+    }
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// A link in the middle is the answer to every op, the name's own included,
+/// and on a `Rename` or a `Link` the second path's says so.
+func link_in_the_middle() {
+    var (net, fs, core) = rig()
+    let ops = [Request.mkdir(0x1ED), Request.unlink(0), Request.access(0), Request.stat(0),
+               Request.stat(AT_SYMLINK_NOFOLLOW), Request.open(CREAT_EXCL, 0x1A4),
+               Request.chmod(0x1A4), Request.readlink()]
+    for i in 0..ops.len() {
+        let e = ask(&var net, &var core, &var fs, &ops[i], "/a/q")
+        let l = link_of(&net, e)
+        check(l.left == 2 && not l.second && text_is(&l, "/d/f"),
+              "op {i}: a link in the middle is answered, whatever the op")
+        net.release(e)
+    }
+    // The second path of a Rename and of a Link.
+    let names = [Request.rename(), Request.link()]
+    for i in 0..2 {
+        let e = net.call(0, Source.Ns, &names[i], 7, Lent.text("/d/x"), Lent.text("/a/yz"))
+        serve(&var net, 0, &var core, &var fs)
+        let l = link_of(&net, e)
+        check(l.second && l.left == 3 && text_is(&l, "/d/f"), "a link on the second path says so")
+        net.release(e)
+        // On the first path, the first.
+        let e2 = net.call(0, Source.Ns, &names[i], 7, Lent.text("/a/yz"), Lent.text("/a/y"))
+        serve(&var net, 0, &var core, &var fs)
+        let l2 = link_of(&net, e2)
+        check(not l2.second && l2.left == 3, "the first path is looked at first")
+        net.release(e2)
+        // Both names that are links are the links' own: nothing is followed.
+        let e3 = net.call(0, Source.Ns, &names[i], 7, Lent.text("/a"), Lent.text("/self"))
+        serve(&var net, 0, &var core, &var fs)
+        check(net.status(e3) == NsErr.Ok, "a Rename or a Link of two links is the tree's")
+        net.release(e3)
+    }
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// `Readlink`: the text in area 1, as much as fits, the count; `EINVAL` for
+/// what is no link and for no room, and a link in the middle is a link answer.
+func readlink() {
+    var (net, fs, core) = rig()
+    fs.add_file("/d/f", "data")
+    let e = net.call(0, Source.Ns, &Request.readlink(), 7, Lent.text("/a"), Lent.sink(AREA_BYTES))
+    serve(&var net, 0, &var core, &var fs)
+    check(net.status(e) == NsErr.Ok && net.reply(e).word(8) == 4, "Readlink counts the text")
+    check(net.byte(e, 1, 0) == 0x2F && net.byte(e, 1, 1) == 0x64 && net.byte(e, 1, 3) == 0x66,
+          "and writes it to area 1")
+    net.release(e)
+    // Room for less: the first bytes, as readlink(2) truncates.
+    let e2 = net.call(0, Source.Ns, &Request.readlink(), 7, Lent.text("/a"), Lent.sink(2))
+    serve(&var net, 0, &var core, &var fs)
+    check(net.status(e2) == NsErr.Ok && net.reply(e2).word(8) == 2 && net.byte(e2, 1, 1) == 0x64,
+          "a short area takes the first bytes")
+    net.release(e2)
+    // No area for it, one to read, none lent.
+    let e3 = net.call(0, Source.Ns, &Request.readlink(), 7, Lent.text("/a"), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(net.status(e3) == NsErr.EINVAL, "no room for the text is EINVAL")
+    net.release(e3)
+    let e4 = net.call(0, Source.Ns, &Request.readlink(), 7, Lent.text("/a"), Lent.text("xxxx"))
+    serve(&var net, 0, &var core, &var fs)
+    check(net.status(e4) == NsErr.EINVAL, "an area that is to be read is no room")
+    net.release(e4)
+    // Not a link, a missing name, the root.
+    let not_links = ["/d/f", "/d", "/"]
+    for k in 0..not_links.len() {
+        let p = not_links[k]
+        let en = net.call(0, Source.Ns, &Request.readlink(), 7, Lent.text(p), Lent.sink(AREA_BYTES))
+        serve(&var net, 0, &var core, &var fs)
+        check(net.status(en) == NsErr.EINVAL, "Readlink of {p} is EINVAL")
+        net.release(en)
+    }
+    let em = net.call(0, Source.Ns, &Request.readlink(), 7, Lent.text("/zz"), Lent.sink(AREA_BYTES))
+    serve(&var net, 0, &var core, &var fs)
+    check(net.status(em) == NsErr.ENOENT, "a name that is not there is ENOENT")
+    net.release(em)
+    // A link in the middle.
+    let ek = net.call(0, Source.Ns, &Request.readlink(), 7, Lent.text("/a/rel"),
+                      Lent.sink(AREA_BYTES))
+    serve(&var net, 0, &var core, &var fs)
+    let l = link_of(&net, ek)
+    check(l.left == 4, "Readlink through a link in the middle: left is /rel")
+    net.release(ek)
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// `Symlink`: the text of area 1, bytes of any value, 1 to a path's length;
+/// the name that is there is `EEXIST`, one past a link is the link's answer.
+func symlink() {
+    var (net, fs, core) = small_rig()
+    let e = net.call(0, Source.Ns, &Request.symlink(), 7, Lent.text("/d/new"), Lent.text("../x/y"))
+    serve(&var net, 0, &var core, &var fs)
+    check(net.status(e) == NsErr.Ok, "a link is made")
+    net.release(e)
+    let r = net.call(0, Source.Ns, &Request.readlink(), 7, Lent.text("/d/new"),
+                     Lent.sink(AREA_BYTES))
+    serve(&var net, 0, &var core, &var fs)
+    check(net.status(r) == NsErr.Ok && net.reply(r).word(8) == 6 && net.byte(r, 1, 0) == 0x2E,
+          "and reads back")
+    net.release(r)
+    let st = ask(&var net, &var core, &var fs, &Request.stat(AT_SYMLINK_NOFOLLOW), "/d/new")
+    check((try! Reply.stat_of(&net.reply(st))).kind == FileKind.Symlink, "it is a link")
+    net.release(st)
+    // The name is there: a file, a link, a directory.
+    let there = ["/d", "/a", "/d/new"]
+    for k in 0..there.len() {
+        let p = there[k]
+        let ex = net.call(0, Source.Ns, &Request.symlink(), 7, Lent.text(p), Lent.text("t"))
+        serve(&var net, 0, &var core, &var fs)
+        check(net.status(ex) == NsErr.EEXIST, "Symlink at {p} finds the name there")
+        net.release(ex)
+    }
+    // No directory, a link in the way.
+    let en = net.call(0, Source.Ns, &Request.symlink(), 7, Lent.text("/zz/n"), Lent.text("t"))
+    serve(&var net, 0, &var core, &var fs)
+    check(net.status(en) == NsErr.ENOENT, "a directory that is not there")
+    net.release(en)
+    let ek = net.call(0, Source.Ns, &Request.symlink(), 7, Lent.text("/a/n"), Lent.text("t"))
+    serve(&var net, 0, &var core, &var fs)
+    let l = link_of(&net, ek)
+    check(l.left == 2, "Symlink past a link in the middle: left is /n")
+    net.release(ek)
+    // No text.
+    let e0 = net.call(0, Source.Ns, &Request.symlink(), 7, Lent.text("/d/z"), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(net.status(e0) == NsErr.EINVAL, "no area for the text is EINVAL")
+    net.release(e0)
+    let ee = net.call(0, Source.Ns, &Request.symlink(), 7, Lent.text("/d/z"), Lent.text(""))
+    serve(&var net, 0, &var core, &var fs)
+    check(net.status(ee) == NsErr.ENOENT, "a text of no bytes is ENOENT, as on Linux")
+    net.release(ee)
+    let e1 = net.call(0, Source.Ns, &Request.symlink(), 7, Lent.text("/d/z"), Lent.sink(8))
+    serve(&var net, 0, &var core, &var fs)
+    check(net.status(e1) == NsErr.EINVAL, "an area that is not to be read holds no text")
+    net.release(e1)
+    // Bytes of any value: not UTF-8, a NUL and a slash among them.
+    var odd = Lent.counting(9, 0xF0)
+    odd.bytes[2] = 0
+    odd.bytes[3] = 0x2F
+    odd.bytes[4] = 0xFF
+    let eo = net.call(0, Source.Ns, &Request.symlink(), 7, Lent.text("/d/odd"), odd)
+    serve(&var net, 0, &var core, &var fs)
+    check(net.status(eo) == NsErr.Ok, "a text of any bytes")
+    net.release(eo)
+    let ro = net.call(0, Source.Ns, &Request.readlink(), 7, Lent.text("/d/odd"),
+                      Lent.sink(AREA_BYTES))
+    serve(&var net, 0, &var core, &var fs)
+    check(net.reply(ro).word(8) == 9 && net.byte(ro, 1, 2) == 0 && net.byte(ro, 1, 4) == 0xFF &&
+          net.byte(ro, 1, 0) == 0xF0, "read back as it was put")
+    net.release(ro)
+    // The tree is full: nothing is changed.
+    var more = 0
+    while fs.free_node() >= 0 {
+        let ef = net.call(0, Source.Ns, &Request.symlink(), 7, Lent.text("/f{more}"),
+                          Lent.text("t"))
+        serve(&var net, 0, &var core, &var fs)
+        check(net.status(ef) == NsErr.Ok, "a link while there is room")
+        net.release(ef)
+        more = more + 1
+    }
+    let ef = net.call(0, Source.Ns, &Request.symlink(), 7, Lent.text("/full"), Lent.text("t"))
+    serve(&var net, 0, &var core, &var fs)
+    check(net.status(ef) == NsErr.ENOSPC, "no room is ENOSPC")
+    net.release(ef)
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// A text of a path's length: as long as an area, one byte shorter, and one
+/// that is too long to ride the answer.
+func long_texts() {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = test_core(false)
+    let lens = [1, MAX_REPLY_INLINE, MAX_REPLY_INLINE + 1, 300, 4095, 4096]
+    for i in 0..lens.len() {
+        let n = lens[i]
+        let e = net.call(0, Source.Ns, &Request.symlink(), 7, Lent.text("/l{i}"),
+                         Lent.counting(n, 3))
+        serve(&var net, 0, &var core, &var fs)
+        check(net.status(e) == NsErr.Ok, "a text of {n} bytes is made")
+        net.release(e)
+        // As the last name of a following op.
+        let s = ask(&var net, &var core, &var fs, &Request.stat(0), "/l{i}/k")
+        let l = link_of(&net, s)
+        check(l.len == n && l.left == 2, "the answer says its length, {n}, and what is left")
+        check(l.inline == (n <= MAX_REPLY_INLINE), "a text rides when it fits")
+        if l.inline {
+            check(l.text[0] == 3 && l.text[n - 1] == (((3 + n - 1) % 251) as UInt8),
+                  "its bytes ride")
+        }
+        net.release(s)
+        // And read whole through Readlink.
+        let r = net.call(0, Source.Ns, &Request.readlink(), 7, Lent.text("/l{i}"),
+                         Lent.sink(AREA_BYTES))
+        serve(&var net, 0, &var core, &var fs)
+        check(net.reply(r).word(8) == (n as UInt64), "Readlink gives all {n}")
+        check(net.byte(r, 1, n - 1) == (((3 + n - 1) % 251) as UInt8), "to its last byte")
+        net.release(r)
+    }
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// A name in a directory's description: a link is the answer with nothing
+/// left, whatever the op; the ops of the name itself reach the tree.
+func names_in_a_directory() {
+    var (net, fs, core) = small_rig()
+    fs.add_file("/d/f", "data")
+    let dir = open_at(&var net, 0, &var core, &var fs, 7, "/d", 0)
+    let e = net.call(0, Source.Desc(dir), &Request.lookup(0, 0), 7, Lent.text("rel"),
+                     Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    let l = link_of(&net, e)
+    check(text_is(&l, "f") && l.left == 0, "Lookup of a link: the link, nothing left")
+    net.release(e)
+    check(core.descs.count() == 1, "and no description of it")
+    let ex = net.call(0, Source.Desc(dir), &Request.lookup(CREAT_EXCL | 2, 0x1A4), 7,
+                      Lent.text("rel"), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(net.status(ex) == NsErr.EEXIST, "an exclusive create of the name is EEXIST")
+    net.release(ex)
+    let ef = net.call(0, Source.Desc(dir), &Request.lookup(0, 0), 7, Lent.text("f"),
+                      Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(net.status(ef) == NsErr.Ok, "a file is opened")
+    net.release(ef)
+    // Ops by the name.
+    let follow = [Request.stat(0), Request.access(4), Request.chmod(0x1A4),
+                  Request.utimens(1, 2, 3, 4)]
+    for i in 0..follow.len() {
+        let eo = net.call(0, Source.Desc(dir), &follow[i], 7, Lent.text("rel"), Lent.absent())
+        serve(&var net, 0, &var core, &var fs)
+        let lo = link_of(&net, eo)
+        check(lo.left == 0 && text_is(&lo, "f"), "op {i} by a name that is a link")
+        net.release(eo)
+    }
+    let st = net.call(0, Source.Desc(dir), &Request.stat(AT_SYMLINK_NOFOLLOW), 7,
+                      Lent.text("rel"), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(net.status(st) == NsErr.Ok &&
+          (try! Reply.stat_of(&net.reply(st))).kind == FileKind.Symlink, "lstat by the name")
+    net.release(st)
+    let ul = net.call(0, Source.Desc(dir), &Request.unlink(0), 7, Lent.text("rel"), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(net.status(ul) == NsErr.Ok && fs.last_op == NsOp.Unlink && fs.last_a.is_text("/d/rel"),
+          "an Unlink by the name is the name's")
+    net.release(ul)
+    // Readlink and Symlink by a name.
+    let rl = net.call(0, Source.Desc(dir), &Request.readlink(), 7, Lent.text("rel"),
+                      Lent.sink(AREA_BYTES))
+    serve(&var net, 0, &var core, &var fs)
+    check(net.status(rl) == NsErr.Ok && net.reply(rl).word(8) == 1 && net.byte(rl, 1, 0) == 0x66,
+          "Readlink by a name")
+    net.release(rl)
+    let sl = net.call(0, Source.Desc(dir), &Request.symlink(), 7, Lent.text("made"),
+                      Lent.text("to/there"))
+    serve(&var net, 0, &var core, &var fs)
+    check(net.status(sl) == NsErr.Ok, "Symlink by a name")
+    net.release(sl)
+    let rm = net.call(0, Source.Desc(dir), &Request.readlink(), 7, Lent.text("made"),
+                      Lent.sink(AREA_BYTES))
+    serve(&var net, 0, &var core, &var fs)
+    check(net.reply(rm).word(8) == 8, "and it is in the directory")
+    net.release(rm)
+    let ge = net.call(0, Source.Ns, &Request.readlink(), 7, Lent.text("/d/made"),
+                      Lent.sink(AREA_BYTES))
+    serve(&var net, 0, &var core, &var fs)
+    check(net.reply(ge).word(8) == 8, "as /d/made")
+    net.release(ge)
+    let names = ["made", "f"]
+    for k in 0..names.len() {
+        let nm = names[k]
+        let ee = net.call(0, Source.Desc(dir), &Request.symlink(), 7, Lent.text(nm),
+                          Lent.text("t"))
+        serve(&var net, 0, &var core, &var fs)
+        check(net.status(ee) == NsErr.EEXIST, "Symlink by {nm}, which is there")
+        net.release(ee)
+    }
+    let ez = net.call(0, Source.Desc(dir), &Request.symlink(), 7, Lent.text("a/b"), Lent.text("t"))
+    serve(&var net, 0, &var core, &var fs)
+    check(net.status(ez) == NsErr.EINVAL, "a name is one component")
+    net.release(ez)
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// A path without a link costs what it did: the same forwards, the same
+/// length queries, one answer.
+func no_request_more() {
+    var (net, fs, core) = rig()
+    fs.add_file("/d/f", "data")
+    let e = ask(&var net, &var core, &var fs, &Request.stat(0), "/d/f")
+    check(net.status(e) == NsErr.Ok && net.reply(e).len == 104, "a stat is a stat record")
+    net.release(e)
+    check(net.forwards == 0 && net.len_queries == 0, "nothing forwarded or asked")
+    let o = ask(&var net, &var core, &var fs, &Request.open(0, 0), "/d/f")
+    check(net.status(o) == NsErr.Ok && net.carried(o) >= 0, "an open carries its connection")
+    net.release(o)
+    check(core.refused == 0, "and none of it was a refusal")
+}

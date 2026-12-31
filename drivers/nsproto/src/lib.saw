@@ -42,6 +42,8 @@
 //! Rename    a, b: 0 (two paths: areas 0 and 1) status; EXDEV across mounts
 //! Link      a, b: 0 (two paths: areas 0 and 1) status; EXDEV across mounts
 //! Statfs    -                                  the counts
+//! Readlink  -; the text: a Write area 1        the count of the text's bytes
+//! Symlink   -; the text: a Read area 1         status
 //! ```
 //!
 //! # Description ops
@@ -53,7 +55,7 @@
 //! Lookup    a flags, b mode; name: area 0      as Open, in this directory
 //! DirRef    -                                  the server's device and a word that
 //!                                              names this directory's description
-//! Stat, Mkdir, Unlink, Access, Chmod, Utimens, Rename, Link
+//! Stat, Mkdir, Unlink, Access, Chmod, Utimens, Rename, Link, Readlink, Symlink
 //!           the words of the path op; name: area 0 (Rename and Link: the new
 //!                                              name in area 1)
 //!                                              as the path op, of the name in
@@ -110,6 +112,55 @@
 //! description's `Lock` and nothing else, no read, write or other op, and they
 //! end when the description does, whoever holds it. A server that keeps no
 //! files answers it as an op it does not know, `ENOSYS`.
+//!
+//! # Symbolic links
+//!
+//! A link is a file of kind `Symlink` whose bytes are its text, 1 to
+//! `PATH_MAX` of them, any bytes but not a path's shape: the server keeps the
+//! text and never reads it. A server does not follow a link. A path op that
+//! comes to one, in the middle of its path or as the last name of an op that
+//! follows (`follows_last`), is answered `ELOOP` with the link's own words, and
+//! the client makes the path again from the text and asks from the top, through
+//! the namespace, so a link may lead into another server's tree.
+//!
+//! ```text
+//! link   0  ELOOP
+//!        1  how the text rides: LINK_INLINE (it is at 8) or LINK_LONG
+//!           (it is too long to ride: Readlink the path as far as the
+//!           link's name), or'd with LINK_SECOND when the link is on the
+//!           second path of a Rename or a Link
+//!        2  text length u16, 1 to PATH_MAX
+//!        4  left u32: the bytes of the path after the link's name, as
+//!           the client sent them: 0 when the link is the last name
+//!        8  the text, when it rides (at most MAX_REPLY_INLINE bytes)
+//! ```
+//!
+//! `left` is counted from the end of the client's path, so it is the same
+//! whichever server answers and however many of them forwarded the path or
+//! rewrote its front. The client's path as far as the link's name is its
+//! length less `left`.
+//!
+//! A reply that is `ELOOP` and no longer than its status is an `ELOOP` of
+//! some other kind, and a client that does not know the answer takes the link
+//! for it: a program that meets a link through a library older than this
+//! gets `ELOOP`, no file.
+//!
+//! The ops that do not follow the last name, which is the name of the link
+//! itself: `Mkdir` (`EEXIST`), `Unlink` (removes the link, `ENOTDIR` with
+//! `AT_REMOVEDIR`), `Rename` and `Link` (both names), `Readlink` (`EINVAL` of
+//! what is no link) and `Symlink` (`EEXIST`); and `Stat` with
+//! `AT_SYMLINK_NOFOLLOW`, whose record is `Symlink`'s, mode 0777, size the
+//! text's length. An `Open` with `O_CREAT` and `O_EXCL` does not follow either:
+//! the name being there, a link or not, is `EEXIST`. Every other op follows.
+//! An op by a name in a directory's description (`Lookup`, and the path ops
+//! of `at_dir`) names one component and never follows: a link there is answered
+//! with `left` 0 and the client goes on from the directory or from the root.
+//!
+//! `Symlink` makes a link at area 0's path whose text is area 1's bytes, as
+//! lent: area 1 is no path, and no skip or shape applies to it. `Readlink`
+//! writes the text into area 1, lent for writing, as many bytes of it as the
+//! area has room for, and answers how many, as Linux's `readlink` does: a
+//! client that wants the whole text lends `PATH_MAX` bytes.
 //!
 //! # Socket ops
 //!
@@ -293,6 +344,25 @@ public static PIECE_BYTES: Int = 8192
 /// `O_EXEC` as `O_PATH`. `Image` answers only on a description that has it.
 public static O_EXEC: UInt32 = 0x20_0000
 
+/// `O_CREAT` and `O_EXCL`, which together make an `Open` that does not follow
+/// the last name.
+static O_CREAT_EXCL: UInt64 = 0xC0
+
+/// `Stat`'s flag that says the last name is not followed: `lstat`. It is
+/// Linux's `AT_SYMLINK_NOFOLLOW`.
+public static AT_SYMLINK_NOFOLLOW: UInt32 = 0x100
+
+/// The byte 1 of a link answer: the text rides at `LINK_TEXT_AT`, or it is
+/// too long to and the client asks `Readlink`. `LINK_SECOND` is or'd in when
+/// the link lies on the second path of a `Rename` or a `Link`.
+public static LINK_INLINE: UInt8 = 1
+public static LINK_LONG: UInt8 = 2
+public static LINK_SECOND: UInt8 = 4
+static LINK_KNOWN: UInt8 = 7
+
+/// Where a link answer's text begins, and the length of its head.
+public static LINK_TEXT_AT: Int = 8
+
 /// `Lock`'s `how`, by `flock`'s numbers: a shared lock, an exclusive one, or
 /// the lock let go. `LOCK_NB` is FLAG_NOWAIT.
 public static LOCK_SH: UInt64 = 1
@@ -436,6 +506,8 @@ public enum NsOp: UInt8 {
     case Rename = 8,
     case Link = 9,
     case Statfs = 10,
+    case Readlink = 11,
+    case Symlink = 12,
     case Lookup = 16,
     case Read = 17,
     case Write = 18,
@@ -515,6 +587,8 @@ extension NsOp {
             case Rename -> OpClass.Path,
             case Link -> OpClass.Path,
             case Statfs -> OpClass.Path,
+            case Readlink -> OpClass.Path,
+            case Symlink -> OpClass.Path,
             case Lookup -> OpClass.Desc,
             case Read -> OpClass.Desc,
             case Write -> OpClass.Desc,
@@ -561,6 +635,8 @@ extension NsOp {
             case Rename -> 2,
             case Link -> 2,
             case Statfs -> 0,
+            case Readlink -> 0,
+            case Symlink -> 0,
             case Lookup -> 2,
             case Read -> 2,
             case Write -> 2,
@@ -606,6 +682,8 @@ extension NsOp {
             case Utimens -> true,
             case Rename -> true,
             case Link -> true,
+            case Readlink -> true,
+            case Symlink -> true,
             case _ -> false,
         }
     }
@@ -703,6 +781,7 @@ public enum NsErr: UInt8 {
     case ENAMETOOLONG = 36,
     case ENOSYS = 38,
     case ENOTEMPTY = 39,
+    case ELOOP = 40,
     case ENOTSOCK = 88,
     case EDESTADDRREQ = 89,
     case EMSGSIZE = 90,
@@ -740,6 +819,9 @@ public enum FileKind: UInt8 {
     /// A socket: what an `Open` of a network server's `tcp` or `udp` makes, and
     /// an `Accept` brings.
     case Socket = 6,
+    /// A symbolic link: no description is ever of this kind; a stat and a
+    /// directory's entry say it.
+    case Symlink = 7,
 }
 
 @synthesize
@@ -921,6 +1003,12 @@ extension Request {
     public static func rename() -> Request { Request(op: NsOp.Rename) }
 
     public static func link() -> Request { Request(op: NsOp.Link) }
+
+    /// A `Readlink` of the path in area 0, whose text is written to area 1.
+    public static func readlink() -> Request { Request(op: NsOp.Readlink) }
+
+    /// A `Symlink` that makes the path in area 0 a link to the text in area 1.
+    public static func symlink() -> Request { Request(op: NsOp.Symlink) }
 
     /// A `Rename` on a directory's connection into the directory that `word`
     /// (a `DirRef` answer) names on the server `dev`.
@@ -1123,6 +1211,23 @@ extension Request {
     public func has_token(&self) -> Bool { (self.flags & FLAG_TOKEN) != 0 }
 
     public func is_inline(&self) -> Bool { (self.flags & FLAG_INLINE) != 0 }
+
+    /// Whether a path op that finds a link as its last name goes on to what it
+    /// names. A name by a directory's description (`Lookup`) never does, and
+    /// an `Open` that creates and must not find the name (`O_CREAT` with
+    /// `O_EXCL`) finds the link itself, and so is refused for the name being
+    /// there.
+    public func follows_last(&self) -> Bool {
+        match self.op {
+            case Open -> (self.a & O_CREAT_EXCL) != O_CREAT_EXCL,
+            case Stat -> (self.a & (AT_SYMLINK_NOFOLLOW as UInt64)) == 0,
+            case Access -> true,
+            case Chmod -> true,
+            case Utimens -> true,
+            case Statfs -> true,
+            case _ -> false,
+        }
+    }
 
     public func is_write(&self) -> Bool { (self.flags & FLAG_WRITE) != 0 }
 
@@ -1625,6 +1730,71 @@ extension Reply {
                         files_free: f.word(40))
     }
 
+    /// A link answer (`ELOOP` and the link's words): `head` holds the first
+    /// `MAX_REPLY_INLINE` bytes of the text, or fewer, `len` is the text's whole
+    /// length, 1 to `PATH_MAX`, and `left` the bytes of the path after the
+    /// link's name. The text rides when it fits.
+    public static func link(head: &[UInt8; MAX_REPLY_INLINE], len: Int, left: UInt32,
+                            second: Bool) -> Frame {
+        var f = Frame.zeroed(LINK_TEXT_AT as UInt)
+        f.bytes[0] = NsErr.ELOOP as UInt8
+        var how = LINK_LONG
+        if len <= MAX_REPLY_INLINE { how = LINK_INLINE }
+        if second { how = how | LINK_SECOND }
+        f.bytes[1] = how
+        f.bytes[2] = (len & 0xFF) as UInt8
+        f.bytes[3] = ((len >> 8) & 0xFF) as UInt8
+        f.put_u32(4, left)
+        if len <= MAX_REPLY_INLINE {
+            var i = 0
+            while i < len {
+                f.bytes[LINK_TEXT_AT + i] = head[i]
+                i = i + 1
+            }
+            f.len = (LINK_TEXT_AT + len) as UInt
+        }
+        f
+    }
+
+    /// Whether a reply that is `ELOOP` carries a link's words: one of the
+    /// status alone is some other `ELOOP`.
+    public static func is_link(f: &Frame) -> Bool {
+        f.len > 1 && f.bytes[0] == (NsErr.ELOOP as UInt8)
+    }
+
+    /// The link a reply of `ELOOP` and more than its status says: a head or a
+    /// length that is not the one the builder writes is refused.
+    public static func link_of(f: &Frame) -> Result<LinkAnswer, WireError> {
+        if f.len < (LINK_TEXT_AT as UInt) || f.bytes[0] != (NsErr.ELOOP as UInt8) {
+            return WireError.Length(f.len)
+        }
+        let how = f.bytes[1]
+        if (how & ~LINK_KNOWN) != 0 { return WireError.Flags(how) }
+        let kind = how & ~LINK_SECOND
+        let len = (f.bytes[2] as Int) | ((f.bytes[3] as Int) << 8)
+        if len < 1 || len > PATH_MAX { return WireError.Length(f.len) }
+        var a = LinkAnswer(left: f.u32(4), len: len, inline: false,
+                           second: (how & LINK_SECOND) != 0, text: [0; MAX_REPLY_INLINE])
+        if kind == LINK_INLINE {
+            if len > MAX_REPLY_INLINE || f.len != ((LINK_TEXT_AT + len) as UInt) {
+                return WireError.Length(f.len)
+            }
+            a.inline = true
+            var i = 0
+            while i < len {
+                a.text[i] = f.bytes[LINK_TEXT_AT + i]
+                i = i + 1
+            }
+        } else if kind == LINK_LONG {
+            if len <= MAX_REPLY_INLINE || f.len != (LINK_TEXT_AT as UInt) {
+                return WireError.Length(f.len)
+            }
+        } else {
+            return WireError.Flags(how)
+        }
+        return a
+    }
+
     /// A `DirRef` answer: the server's device and the word that names the
     /// description, 24 bytes.
     public static func dir_ref(dev: UInt64, word: UInt64) -> Frame {
@@ -1744,6 +1914,23 @@ extension Reply {
         return r
     }
 }
+
+/// What a link answer says: the link the path came to, its text when it rides
+/// the answer, and how much of the client's path follows the link's name.
+public struct LinkAnswer {
+    /// The bytes of the path after the link's name.
+    left: UInt32,
+    /// The text's length. `text` holds all of it when `inline`, and nothing
+    /// when not: the client asks `Readlink`.
+    len: Int,
+    inline: Bool,
+    /// The link lies on the second path of a `Rename` or a `Link`.
+    second: Bool,
+    text: [UInt8; MAX_REPLY_INLINE],
+}
+
+@synthesize
+extension LinkAnswer: Equatable {}
 
 /// A `Recv` answer: the bytes are in the areas, `count` of them; `total` is the
 /// length the datagram had, and `cut` says that it was longer than the room.

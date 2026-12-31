@@ -9,6 +9,13 @@
 //!     into it, the names a mount covers, the forms a path may not take, two
 //!     paths across mounts, a request a forwarder lies about, and what a
 //!     client that holds no mount handle may not do;
+//!   - `links`: symbolic links met through the root namespace and the servers
+//!     behind it: the answer a link is, with what is left of the path counted
+//!     from the end of the client's, a link followed from the top into another
+//!     server's tree, through a mount point and up out of one, a text too long
+//!     to ride the answer, forty links and no more, `Symlink` and `Readlink`
+//!     through a forward, the calls that do not follow the last name, and a
+//!     name in a directory;
 //!   - `late`: a lookup held until its server mounts, and one under a point
 //!     whose server ends without mounting;
 //!   - `attached`: a lookup that is to be held, sent on with an obligation
@@ -74,8 +81,8 @@
 import sos.{AttachMode, PipeAreas, PipeHandles, PipeInlet, PipeMsg, PipeReply, SosStatus,
             PIPE_BODY_BYTES}
 import nsproto
-import nsproto.{FileKind, Frame, Reply, Request, SockAddr, IPPROTO_TCP, SO_RCVBUF, SO_REUSEADDR,
-                SO_TYPE, SOCK_LOCAL, SOCK_PEER, SOL_SOCKET, TCP_NODELAY}
+import nsproto.{FileKind, Frame, Reply, Request, SockAddr, AT_SYMLINK_NOFOLLOW, IPPROTO_TCP,
+                SO_RCVBUF, SO_REUSEADDR, SO_TYPE, SOCK_LOCAL, SOCK_PEER, SOL_SOCKET, TCP_NODELAY}
 import sosmain
 import nscase.{name}
 
@@ -97,6 +104,7 @@ static EACCES: Int = 13
 static EEXIST: Int = 17
 static EXDEV: Int = 18
 static ENOTDIR: Int = 20
+static ELOOP: Int = 40
 static EISDIR: Int = 21
 static EINVAL: Int = 22
 static ENOTTY: Int = 25
@@ -350,6 +358,314 @@ func refusals(ns: &PipeInlet) {
 func liar(ns: &PipeInlet) {
     say(stat(&ns, "/liar/xyz") == EINVAL,
         "a skip past the path, from a forwarder that lies, is EINVAL to the client")
+}
+
+// =============================================================================
+// links
+// =============================================================================
+
+/// What a link answer says.
+struct Seen {
+    /// The reply's status, and `NO_ANSWER` for none.
+    status: Int,
+    /// Whether it is a link answer: `ELOOP` and its words.
+    link: Bool,
+    left: Int,
+    len: Int,
+    inline: Bool,
+    second: Bool,
+    /// The first bytes of the text, when it rides.
+    text: [UInt8; 16],
+}
+
+func seen_of(r: &Result<PipeMsg, SosStatus>) -> Seen {
+    var out = Seen(status: NO_ANSWER, link: false, left: 0, len: 0, inline: false, second: false,
+                   text: [0; 16])
+    match r {
+        case Ok(msg) -> {
+            out.status = msg.bytes[0] as Int
+            let f = Frame(len: msg.len, bytes: msg.bytes)
+            if Reply.is_link(&f) {
+                match Reply.link_of(&f) {
+                    case Err(_) -> {},
+                    case Ok(l) -> {
+                    out.link = true
+                    out.left = l.left as Int
+                    out.len = l.len
+                    out.inline = l.inline
+                    out.second = l.second
+                    var i = 0
+                    while i < 16 && i < l.len {
+                        out.text[i] = l.text[i]
+                        i = i + 1
+                    }
+                    },
+                }
+            }
+        },
+        case Err(_) -> {},
+    }
+    out
+}
+
+/// A one-path op on `ns`, as what it said.
+func asked(ns: &PipeInlet, req: &Request, path: String) unsafe -> Seen {
+    let n = put_text(&var PATH0, path)
+    let f = req.encode()
+    let r = ns.send_reading(&f.bytes, f.len, &PATH0[0..n])
+    seen_of(&r)
+}
+
+/// A two-path op on `ns`, as what it said.
+func asked_two(ns: &PipeInlet, req: &Request, a: String, b: String) unsafe -> Seen {
+    let n0 = put_text(&var PATH0, a)
+    let n1 = put_text(&var PATH1, b)
+    var areas = PipeAreas.none()
+    areas.lend_read(0, ((&var PATH0) as UnsafePointer<UInt>) as UInt, n0 as UInt)
+    areas.lend_read(1, ((&var PATH1) as UnsafePointer<UInt>) as UInt, n1 as UInt)
+    var none = PipeHandles.none()
+    let f = req.encode()
+    let r = ns.send_areas(&f.bytes, f.len, &var none, &areas)
+    seen_of(&r)
+}
+
+/// The text a `Readlink` writes.
+unsafe static var TEXT: [UInt8; 512] = [0; 512]
+
+/// A `Readlink` of `path` into `TEXT`: the count it answered, or minus the
+/// status it answered, or -1 for none.
+func readlink(ns: &PipeInlet, path: String) unsafe -> Int {
+    let n = put_text(&var PATH0, path)
+    var areas = PipeAreas.none()
+    areas.lend_read(0, ((&var PATH0) as UnsafePointer<UInt>) as UInt, n as UInt)
+    areas.lend_write(1, ((&var TEXT) as UnsafePointer<UInt>) as UInt, 512)
+    var none = PipeHandles.none()
+    let f = Request.readlink().encode()
+    let msg = try ns.send_areas(&f.bytes, f.len, &var none, &areas) catch { return -1 }
+    if msg.bytes[0] != 0 { return -(msg.bytes[0] as Int) }
+    Frame(len: msg.len, bytes: msg.bytes).word(8) as Int
+}
+
+/// Whether the first bytes of the text a link answer carries are `text`.
+func text_says(s: &Seen, text: String) -> Bool {
+    if s.len != text.len() || not s.inline { return false }
+    var i = 0
+    while i < text.len() && i < 16 {
+        if s.text[i] != text.byte_at(i) { return false }
+        i = i + 1
+    }
+    true
+}
+
+/// Follows `path` from the top as a client would, with `Stat`, until a status
+/// ends it: the status and how many links it passed. The path a link makes is
+/// its text if it is absolute, else the text in the directory of the link's own
+/// path, then what was left; the text is the first 16 bytes the answer carried,
+/// which is all the links here have.
+func follow(ns: &PipeInlet, path: String, req: &Request) unsafe -> (Int, Int) {
+    var cur = path
+    var hops = 0
+    while {
+        let s = asked(&ns, &req, cur)
+        if not s.link { return (s.status, hops) }
+        if hops == 40 { return (ELOOP, hops) }
+        hops = hops + 1
+        let cut = cur.len() - s.left
+        var text = StringBuilder()
+        var i = 0
+        while i < s.len && i < 16 {
+            try! text.append(Byte(s.text[i]))
+            i = i + 1
+        }
+        let t = text.build()
+        var base = t
+        if t.byte_at(0) != 0x2F {
+            var d = cut - 1
+            while d > 0 && cur.byte_at(d) != 0x2F { d = d - 1 }
+            base = "{cur.substring(0, d)}/{t}"
+        }
+        cur = "{base}{cur.substring(cut, cur.len())}"
+    }
+    (EIO_STATUS, hops)
+}
+
+static EIO_STATUS: Int = 5
+
+/// The path the link in reply `fr` makes of `cur`, or "" when the reply is no
+/// link whose text rides. A call of its own, so that the walk that asks for it
+/// keeps no copy of the text.
+@inline(never)
+func path_after_link(cur: String, fr: &Frame) -> String {
+    let l = try Reply.link_of(&fr) catch { return "" }
+    if not l.inline { return "" }
+    let cut = cur.len() - (l.left as Int)
+    var t = StringBuilder()
+    var i = 0
+    while i < l.len {
+        try! t.append(Byte(l.text[i]))
+        i = i + 1
+    }
+    let tt = t.build()
+    var base = tt
+    if tt.byte_at(0) != 0x2F {
+        var d = cut - 1
+        while d > 0 && cur.byte_at(d) != 0x2F { d = d - 1 }
+        base = "{cur.substring(0, d)}/{tt}"
+    }
+    "{base}{cur.substring(cut, cur.len())}"
+}
+
+/// What one `Open` of `path` came to: the file's connection, or the path a
+/// link makes of it, or neither.
+struct Step {
+    conn: PipeInlet?,
+    next: String,
+}
+
+extension Step: NoCopy {}
+
+/// A call of its own, so that the message it holds is not on the stack of the
+/// walk that goes on.
+@inline(never)
+func open_step(ns: &PipeInlet, path: String) unsafe -> Step {
+    let n = put_text(&var PATH0, path)
+    let f = Request.open(0, 0).encode()
+    var msg = try ns.send_reading(&f.bytes, f.len, &PATH0[0..n]) catch {
+        return Step(conn: None, next: "")
+    }
+    let fr = Frame(len: msg.len, bytes: msg.bytes)
+    if Reply.is_link(&fr) {
+        return Step(conn: None, next: path_after_link(path, &fr))
+    }
+    if msg.bytes[0] != 0 { return Step(conn: None, next: "") }
+    if let h = msg.handles[0].take() {
+        match h {
+            case Inlet(conn) -> { return Step(conn: move conn, next: "") },
+            case _ -> {},
+        }
+    }
+    Step(conn: None, next: "")
+}
+
+/// Whether `path`, followed from the top, opens a file that reads `text`.
+func reads_through(ns: &PipeInlet, path: String, text: String) unsafe -> Bool {
+    var cur = path
+    var hops = 0
+    while hops <= 40 {
+        var step = open_step(&ns, cur)
+        if let conn = step.conn.take() {
+            return in_is(read(&conn), text)
+        }
+        if step.next.len() == 0 { return false }
+        cur = step.next
+        hops = hops + 1
+    }
+    false
+}
+
+func links(ns: &PipeInlet) unsafe {
+    links_answers(&ns)
+    links_followed(&ns)
+    links_bound(&ns)
+    links_calls(&ns)
+    links_make(&ns)
+    links_excl(&ns)
+    links_named(&ns)
+}
+
+/// What a link says, and how it is followed. Each part is a call of its own
+/// (`@inline(never)`), so that the stack holds the part that runs.
+@inline(never)
+func links_answers(ns: &PipeInlet) unsafe {
+    // What a link says, and what is left counted from the end of the path the
+    // client sent, whichever server answers and however many forwarded it.
+    let root = asked(&ns, &Request.stat(0), "/rl")
+    say(root.link && root.left == 0 && text_says(&root, "/tmp/f") && not root.second,
+        "a link of the root server is answered with its text and nothing left")
+    let tmp = asked(&ns, &Request.stat(0), "/tmp/to_root/x/y")
+    let deep = asked(&ns, &Request.stat(0), "/a/b/bl/zz")
+    say(tmp.link && tmp.left == 4 && text_says(&tmp, "/f") && deep.link && deep.left == 3 &&
+        text_says(&deep, "/a/c"),
+        "through one forward and two, what is left is counted from the end of the client's path")
+}
+
+/// A link followed from the top.
+@inline(never)
+func links_followed(ns: &PipeInlet) unsafe {
+    say(reads_through(&ns, "/rl", "tmp-f") && reads_through(&ns, "/tmp/to_root", "root-f") &&
+        reads_through(&ns, "/tmp/l", "tmp-f"),
+        "a link followed from the top leads into another server's tree, or a relative one into its own")
+    say(reads_through(&ns, "/a/al", "b-c") && reads_through(&ns, "/a/b/bl", "a-c") &&
+        reads_through(&ns, "/t/f", "tmp-f"),
+        "a link leads into a mount below its server, up out of one, and through the point it is reached by")
+}
+
+/// The most links a path may pass.
+@inline(never)
+func links_bound(ns: &PipeInlet) unsafe {
+    let (loop_status, loop_hops) = follow(&ns, "/loop1", &Request.stat(0))
+    let (ok_status, ok_hops) = follow(&ns, "/rl", &Request.stat(0))
+    say(loop_status == ELOOP && loop_hops == 40 && ok_status == OK && ok_hops == 1,
+        "two links that lead to each other are ELOOP at the fortieth, and one link is one")
+}
+
+/// The calls that make, read and move links, and `lstat`.
+@inline(never)
+func links_calls(ns: &PipeInlet) unsafe {
+    let nofollow = asked(&ns, &Request.stat(AT_SYMLINK_NOFOLLOW), "/tmp/to_root")
+    say(not nofollow.link && nofollow.status == OK && asked(&ns, &Request.stat(AT_SYMLINK_NOFOLLOW),
+        "/tmp/to_root/x").link, "lstat is the link's own record, and still meets a link in the middle")
+    let long = asked(&ns, &Request.stat(0), "/tmp/long/k")
+    let count = readlink(&ns, "/tmp/long")
+    say(long.link && long.len == 300 && not long.inline && long.left == 2 && count == 300 &&
+        TEXT[0] == 0x2F && TEXT[299] == 0x78,
+        "a text too long to ride the answer is read by Readlink of the path as far as the link")
+    say(readlink(&ns, "/tmp/l") == 1 && TEXT[0] == 0x66 && readlink(&ns, "/tmp/f") == -22 &&
+        readlink(&ns, "/tmp/zz") == -2,
+        "Readlink gives the text, EINVAL of a file and ENOENT of nothing, through a forward")
+}
+
+/// `Symlink` through a forward, and the calls that find the name there.
+@inline(never)
+func links_make(ns: &PipeInlet) unsafe {
+    let made = asked_two(&ns, &Request.symlink(), "/tmp/new", "up/to\u{1}")
+    say(made.status == OK && readlink(&ns, "/tmp/new") == 6 && TEXT[3] == 0x74 && TEXT[5] == 1 &&
+        asked_two(&ns, &Request.symlink(), "/tmp/new", "x").status == EEXIST &&
+        asked_two(&ns, &Request.symlink(), "/tmp/l/q", "x").left == 2,
+        "Symlink through a forward: the text of area 1 crosses, EEXIST where it is, a link in the way is answered")
+}
+
+/// An exclusive create, and a `Rename` of links.
+@inline(never)
+func links_excl(ns: &PipeInlet) unsafe {
+    var excl = open_flags(&ns, "/tmp/l", 0xC2)
+    say(excl.status == EEXIST && stat(&ns, "/tmp/l") == ELOOP &&
+        asked_two(&ns, &Request.rename(), "/tmp/f", "/tmp/l/x").second &&
+        asked_two(&ns, &Request.rename(), "/tmp/l", "/tmp/m").status == OK,
+        "O_CREAT | O_EXCL finds the name; a Rename moves the link itself and finds a link on its second path")
+}
+
+/// A name in a directory.
+@inline(never)
+func links_named(ns: &PipeInlet) unsafe {
+    var d = open(&ns, "/tmp")
+    guard let dir = d.conn.take() else {
+        say(false, "/tmp opens")
+        return
+    }
+    let named = lookup_seen(&dir, "to_root")
+    say(named.link && named.left == 0 && text_says(&named, "/f") && lookup(&dir, "f") == OK,
+        "a name in a directory that is a link is answered with nothing left")
+    say(reads_through(&ns, "/id", "root") && reads_through(&ns, "/a/b/c", "b-c"),
+        "the namespace still answers")
+}
+
+/// A `Lookup` of `name` on `dir`, as what it said.
+func lookup_seen(dir: &PipeInlet, name: String) unsafe -> Seen {
+    let n = put_text(&var PATH0, name)
+    let f = Request.lookup(0, 0).encode()
+    let r = dir.send_reading(&f.bytes, f.len, &PATH0[0..n])
+    seen_of(&r)
 }
 
 // =============================================================================
@@ -718,6 +1034,19 @@ func devfs(ns: &PipeInlet) unsafe {
         "the namespace answers on")
 }
 
+/// devfs has no link.
+@inline(never)
+func devfs_links(ns: &PipeInlet) unsafe {
+    let sym = Request.symlink()
+    say(two_paths(&ns, &sym, "/dev/null", "t") == EEXIST &&
+        two_paths(&ns, &sym, "/dev/new", "t") == EROFS &&
+        two_paths(&ns, &sym, "/dev/nosuch/x", "t") == ENOENT &&
+        two_paths(&ns, &sym, "/dev/zero/x", "t") == ENOTDIR &&
+        readlink(&ns, "/dev/null") == -EINVAL && readlink(&ns, "/dev/tty") == -EINVAL &&
+        readlink(&ns, "/dev/nosuch") == -ENOENT && readlink(&ns, "/dev/zero/x") == -ENOTDIR,
+        "devfs has no link: one is made nowhere, as a file is, and none of its names is read as one")
+}
+
 // =============================================================================
 // launch
 // =============================================================================
@@ -842,6 +1171,10 @@ func net_mount(ns: &PipeInlet) unsafe {
     say(up, "net: status says the interface is up with its address")
     say(in_is(head_of(&ns, "/net/resolv.conf"), "nameserver 10.0.2.2\n"),
         "net: resolv.conf names the name server")
+    say(two_paths(&ns, &Request.symlink(), "/net/tcp", "t") == EEXIST &&
+        two_paths(&ns, &Request.symlink(), "/net/new", "t") == EROFS &&
+        readlink(&ns, "/net/status") == -EINVAL && readlink(&ns, "/net/nosuch") == -ENOENT,
+        "net: /net has no link: one is made nowhere, as a file is, and none of its names is read as one")
     var o = open_flags(&ns, "/net/tcp", 0)
     say(o.status == OK && o.kind == SOCKET_KIND, "net: /net/tcp opens a socket")
     guard let sock = o.conn.take() else { return }
@@ -1454,6 +1787,12 @@ func net_leases_exit(ns: &PipeInlet) unsafe -> Int {
 }
 
 @inline(never)
+func links_exit(ns: &PipeInlet) unsafe -> Int {
+    links(&ns)
+    if FAILS == 0 { EXIT_OK } else { EXIT_FAILED }
+}
+
+@inline(never)
 func net_mount_exit(ns: &PipeInlet) unsafe -> Int {
     net_mount(&ns)
     if FAILS == 0 { EXIT_OK } else { EXIT_FAILED }
@@ -1589,6 +1928,9 @@ func main() -> Int {
         name().equals("net_udp_meets") {
         return net_udp_exit(&ns)
     }
+    if name().equals("links") {
+        return links_exit(&ns)
+    }
     if name().equals("net_accept_dropped") {
         return net_accept_dropped_exit(&ns)
     }
@@ -1633,6 +1975,7 @@ func run(ns: &PipeInlet, go: &PipeInlet, go2: &PipeInlet) unsafe -> Int {
         dead(&ns)
     } else if which.equals("devfs") {
         devfs(&ns)
+        devfs_links(&ns)
     } else if which.equals("launch") {
         launch(&ns, &go)
     } else {

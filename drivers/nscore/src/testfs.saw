@@ -10,8 +10,9 @@
 import nscore.mounts.{Point}
 import nscore.path.{Path}
 import nscore.testterm.{TermModel}
-import nscore.tree.{Buf, DirChunk, FileId, Found, ImageId, NsTree, Opening}
-import nsproto.{DIRENT_HEAD, FileKind, Frame, NsErr, NsOp, NsStat, NsStatfs, Reply, Request}
+import nscore.tree.{Buf, DirChunk, FileId, Found, ImageId, LinkOn, NsTree, Opening}
+import nsproto.{DIRENT_HEAD, FileKind, Frame, MAX_REPLY_INLINE, NsErr, NsOp, NsStat, NsStatfs,
+                PATH_MAX, Reply, Request}
 
 public static MAX_NODES: Int = 6
 public static NODE_BYTES: Int = 36_864
@@ -62,6 +63,7 @@ public struct TestFs {
 }
 
 static O_CREAT: UInt32 = 0x40
+static O_EXCL: UInt32 = 0x80
 static O_TRUNC: UInt32 = 0x200
 
 extension TestFs {
@@ -101,6 +103,51 @@ extension TestFs {
 
     public func add_dir(&var self, path: String) -> FileId { self.add(path, FileKind.Directory) }
 
+    /// Adds a node of `kind` at `path`: a link has `text`, anything else is empty.
+    public func add_of(&var self, path: String, kind: FileKind, text: String) -> FileId {
+        if kind == FileKind.Symlink { return self.add_link(path, text) }
+        self.add(path, kind)
+    }
+
+    /// Adds a symbolic link at `path` whose text is `text`.
+    public func add_link(&var self, path: String, text: String) -> FileId {
+        let id = self.add(path, FileKind.Symlink)
+        var i = 0
+        while i < text.len() {
+            self.nodes[id.id as Int - 1].data[i] = text.byte_at(i)
+            i = i + 1
+        }
+        self.nodes[id.id as Int - 1].size = text.len()
+        self.nodes[id.id as Int - 1].mode = 0x1FF
+        id
+    }
+
+    /// Gives node `f` the name `path` and takes it from the one it had: what a
+    /// rename does to the name and not to the file.
+    public func rename_node(&var self, f: FileId, path: String) {
+        self.nodes[f.id as Int - 1].path = Point.of(path)
+    }
+
+    /// The first link the walk of `path` comes to, as the node and the length
+    /// of the path that ends at its name: -1 for none. The last name is one
+    /// only when `follow_last`.
+    public func link_scan(&self, path: &Path, follow_last: Bool) -> (Int, Int) {
+        var e = 1
+        while e <= path.len {
+            if e == path.len || path.bytes[e] == 0x2F {
+                var pre = path
+                pre.len = e
+                let i = self.find(&pre)
+                if i >= 0 && self.nodes[i].kind == FileKind.Symlink &&
+                   (e < path.len || follow_last) {
+                    return (i, e)
+                }
+            }
+            e = e + 1
+        }
+        (-1, 0)
+    }
+
     public func add_node(&var self, path: String, kind: FileKind) -> FileId {
         self.add(path, kind)
     }
@@ -126,7 +173,7 @@ extension TestFs {
     }
 
     /// A free node, or -1.
-    func free_node(&self) -> Int {
+    public func free_node(&self) -> Int {
         var i = 0
         while i < MAX_NODES {
             if not self.nodes[i].used { return i }
@@ -224,6 +271,12 @@ extension TestFs: NsTree {
             return Opening.of(Found(file: FileId(id: 0), kind: FileKind.Directory, size: 0))
         }
         let i = self.find(&path)
+        // The last name that is there, a link or not, is `EEXIST` to a create
+        // that must not find it; one in the middle, or the last of an open
+        // that goes on to what it names, is a link to follow.
+        if i >= 0 && (flags & O_CREAT) != 0 && (flags & O_EXCL) != 0 { return NsErr.EEXIST }
+        let (at, _) = self.link_scan(&path, true)
+        if at >= 0 { return NsErr.ELOOP }
         if i >= 0 { return Opening.of(self.found(i)) }
         if (flags & O_CREAT) == 0 { return NsErr.ENOENT }
         let free = self.free_node()
@@ -260,6 +313,12 @@ extension TestFs: NsTree {
         self.last_a = a
         self.last_b = b
         self.path_ops = self.path_ops + 1
+        let (la, _) = self.link_scan(&a, req.follows_last())
+        if la >= 0 { return NsErr.ELOOP }
+        if req.op == NsOp.Rename || req.op == NsOp.Link {
+            let (lb, _) = self.link_scan(&b, false)
+            if lb >= 0 { return NsErr.ELOOP }
+        }
         if req.op == NsOp.Stat {
             if a.is_root() {
                 return Reply.stat(&self.stat_of(-1))
@@ -273,6 +332,56 @@ extension TestFs: NsTree {
                                           files: 6, files_free: 2))
         }
         return Reply.status(NsErr.Ok)
+    }
+
+    func link_on(&self, path: &Path, follow_last: Bool) -> LinkOn? {
+        let (i, end) = self.link_scan(&path, follow_last)
+        if i < 0 { return None }
+        var head: [UInt8; MAX_REPLY_INLINE] = [0; MAX_REPLY_INLINE]
+        var j = 0
+        while j < self.nodes[i].size && j < MAX_REPLY_INLINE {
+            head[j] = self.nodes[i].data[j]
+            j = j + 1
+        }
+        LinkOn(end: end, len: self.nodes[i].size, head: head)
+    }
+
+    func read_link(&self, path: &Path, into: &var [UInt8; PATH_MAX]) -> Result<Int, NsErr> {
+        if path.is_root() { return NsErr.EINVAL }
+        let (la, _) = self.link_scan(&path, false)
+        if la >= 0 { return NsErr.ELOOP }
+        let i = self.find(&path)
+        if i < 0 { return NsErr.ENOENT }
+        if self.nodes[i].kind != FileKind.Symlink { return NsErr.EINVAL }
+        var j = 0
+        while j < self.nodes[i].size {
+            into[j] = self.nodes[i].data[j]
+            j = j + 1
+        }
+        return self.nodes[i].size
+    }
+
+    func make_link(&var self, path: &Path, text: &[UInt8; PATH_MAX], len: Int) -> Result<Void, NsErr> {
+        if path.is_root() { return NsErr.EEXIST }
+        let (la, _) = self.link_scan(&path, false)
+        if la >= 0 { return NsErr.ELOOP }
+        if self.find(&path) >= 0 { return NsErr.EEXIST }
+        let dir = path.parent()
+        if not dir.is_root() {
+            let d = self.find(&dir)
+            if d < 0 { return NsErr.ENOENT }
+            if self.nodes[d].kind != FileKind.Directory { return NsErr.ENOTDIR }
+        }
+        if self.free_node() < 0 { return NsErr.ENOSPC }
+        let id = self.add_point(Point.of_path(&path), FileKind.Symlink)
+        var j = 0
+        while j < len {
+            self.nodes[id.id as Int - 1].data[j] = text[j]
+            j = j + 1
+        }
+        self.nodes[id.id as Int - 1].size = len
+        self.nodes[id.id as Int - 1].mode = 0x1FF
+        return
     }
 
     func size(&self, file: FileId) -> UInt64 {
