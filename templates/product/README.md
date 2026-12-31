@@ -43,9 +43,12 @@ format = 1
 name = "box-arm64"
 extends = "sawos:images/std-arm64.toml"
 
-[first]
+[[launch]]
+name = "box"
 args = ["/bin/box", "run", "-i", "typed on standard input", "/bin/box", "cat", "/etc/motd", "-"]
 env = ["PATH=/bin", "BOX_BANNER=a banner from the environment"]
+terminal = true
+on-exit = "shutdown"
 
 [archive]
 include = [ { file = "images/box.toml" } ]
@@ -58,15 +61,21 @@ files = [
   console's driver, the namespace and file servers, `/tmp`, `/dev`, pipes, the
   terminal and the process server), the memory they need and the limits that
   add up to it. Its comments say what each number allows. The image states its
-  own name, its archive's entries (after the base's) and `[first]`, and may
+  own name, its archive's entries (after the base's) and its `[[launch]]` entries, and may
   state a `[limits]` count or a `[[pool]]` `len` in place of the base's: a
   pool is the memory something is made in, so a program that needs a bigger
   `/tmp` or more memory for its children raises `tmpfiles` or `users`. Anything
   else, a process, a mount, a quota, is refused by its name.
-- `[first]` is the program `procd` starts first, as pid 1, with the terminal
-  as its descriptors 0, 1 and 2: `args` is its argv, whose first word is its
-  path in the archive, and `env` its environment, each `NAME=value`. It must be
-  a file of the archive.
+- `[[launch]]` is a program `procd` starts at boot, here the first, which is pid
+  1: `args` is its argv, whose first word is its path in the archive, and `env`
+  its environment, each `NAME=value`. It must be a file of the archive.
+  `terminal = true` gives it the terminal as its descriptors 0, 1 and 2 (one
+  program has it), and `on-exit` says what its end does: `"shutdown"` ends the
+  machine, `"report"` (the default) says so and goes on, `"restart"` starts it
+  again. A part may state `[[launch]]` entries too, so that including it
+  launches its programs; an image that states one of the same `name` overrides
+  the keys it gives, and the `skip` of an include names a program by its name
+  to leave it out.
 - `include` takes the entries of a part, here `images/box.toml`, which holds
   the program (see "Parts, and other products"). An archive entry with
   `package = "box"` is a path from the product's root,
@@ -106,7 +115,7 @@ release, in one line that names both and the command that mends it
 An image that needs more than the base gives (another server, a mount, a
 quota) copies `images/std-arm64.toml` from the sawos tree (`.sawos/images/`),
 drops `base = true` and states its own rows; a copy has no `extends`, and
-states `[first]` as well.
+states its `[[launch]]` entries as well.
 
 ## Parts, and other products
 

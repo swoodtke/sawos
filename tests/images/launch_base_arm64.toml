@@ -1,0 +1,196 @@
+# A base that launches a program (`[[launch]]`), copied from `images/std-arm64.toml`
+# for the case `launch_merged`: the image extends it, includes a part that
+# launches two more and skips one, and overrides another.
+# The base of an image for a Saw program that starts others, on the arm64
+# `virt` board: `[image] extends = "sawos:images/std-arm64.toml"`
+# (docs/formats.md, "Extending a base"). It is not built by itself.
+#
+# The processes are the console's driver (the PL011), the root namespace server
+# with the archive's file server at `/`, tmpfs at `/tmp`, devfs at `/dev` and the
+# terminal server `ttyd` at `/dev/term`, the pipe server and the process server,
+# `procd`. An image that extends this one adds the archive's programs and
+# `[[launch]]` entries for those `procd` starts. When the one that says
+# `on-exit = "shutdown"` ends, `procd` ends with its status, and the machine with
+# it.
+#
+# What the numbers allow, for a reader who needs more (an image that extends
+# this one may state a `[limits]` count or a pool's `len` in place of them):
+#
+#   files         open at once in a program that is alone: 64 in `tmpfs`, 32 in
+#                 `imagefs` and `devfs`. A server's table of open descriptions
+#                 is its `pipes` row less one: 256 places in `tmpfs`, 128 in
+#                 the others. A client alone is granted a quarter of a table
+#                 (`nscore`'s `share`), and one that comes after it half of
+#                 what is left of the shared half. Held requests are its
+#                 `attachments` row less its own, a place and a mount for each
+#                 description: 64 in `tmpfs`, 32 in the others, of which a
+#                 client alone holds a quarter.
+#   arenas        each server's tables are as long as its rows make them, taken
+#                 from its arena when it starts, which it refuses to do, naming
+#                 the table, when the arena is short: a description is 304
+#                 bytes and 17 more in the port's tables, a held request 320
+#                 and 24. `tmpfs`: 13.6 KiB of its own and 101.8 KiB for 256
+#                 descriptions and 64 held requests are 115.4 KiB; the arena is
+#                 144 KiB. `imagefs`: 61.7 and 50.9 KiB for 128 and 32 are 112.6
+#                 KiB; 136 KiB. `devfs`: 11.7 and 50.9 KiB for 128 and 32 are 62.6
+#                 KiB; 80 KiB. Each arena has a fifth over at least.
+#   dates         of the archive's files: `[archive] time`, which the image
+#                 states; of the devices: `devfs`'s start, by the clock's
+#                 offset it asks `procd` for.
+#   a program     that starts twelve children at once, each with a pipe for
+#                 each of its three streams (`procd`'s `childpipes`: 40
+#                 connections a process may make for itself).
+#   processes     32: root, the 8 of this image and up to 23 of the programs'.
+#   pools         `users` 96 MiB, the memory every program's image, stack
+#                 (1 MiB unless its archive entry's `stack` says more) and heap
+#                 are made in; `tmpfiles` 8 MiB, what `/tmp` holds: 512 files
+#                 and 1024 names; `rings` 4 MiB, 64 KiB for each of the 64 pipes
+#                 `piped` serves; `images` 1 MiB, the archive's files (each
+#                 `package` of it is a file the size of its image, which must
+#                 fit with the others); `tmpimages` 256 KiB, the programs
+#                 `/tmp` holds.
+#   `[limits]`    the kernel's slabs hold what the processes' rows below add up
+#                 to, and the processes `procd` makes beside them: raise
+#                 `processes` and `threads` first for more programs at once, and
+#                 `pipes` and `attachments` with them (the builder names the
+#                 total a count falls short of).
+#
+# An image that needs another server, a mount or a quota copies this file and
+# states its own rows.
+format = 1
+
+[image]
+name = "launch-base-arm64"
+board = "arm64-virt"
+base = true
+tick = true
+spawner = "procd"
+arena = 0x20000
+console = "console.uart"
+
+[limits]
+processes = 32
+threads = 96
+pipes = 751
+memories = 512
+mappings = 512
+attachments = 1868
+handle-blocks = 512
+waiters = 96
+
+[root]
+package = "stock"
+
+[[pool]]
+name = "images"
+len = 0x100000
+
+[[pool]]
+name = "tmpimages"
+len = 0x40000
+
+[[pool]]
+name = "users"
+len = 0x6000000
+
+[[pool]]
+name = "tmpfiles"
+len = 0x800000
+
+[[pool]]
+name = "rings"
+len = 0x400000
+
+[[process]]
+name = "console"
+package = "sawos:drivers/svc-uart-pl011"
+on-exit = "shutdown"
+device = { uart = "UART0" }
+
+[[process]]
+name = "namespaced"
+package = "sawos:drivers/svc-namespace"
+on-exit = "shutdown"
+
+[[process]]
+name = "imagefs"
+package = "sawos:drivers/svc-imagefs"
+on-exit = "shutdown"
+pools = { images = "images" }
+arena = 0x22000
+quota = { pipes = 129, attachments = 162 }
+
+[[process]]
+name = "tmpfs"
+package = "sawos:drivers/svc-tmpfs"
+clients = { proc = "procd.proc" }
+on-exit = "shutdown"
+pools = { images = "tmpimages", files = "tmpfiles" }
+arena = 0x24000
+quota = { pipes = 257, attachments = 322, handles = 128 }
+
+[[process]]
+name = "piped"
+package = "sawos:drivers/svc-pipe"
+on-exit = "shutdown"
+pools = { rings = "rings" }
+arena = 0x20000
+quota = { pipes = 128, attachments = 449, handles = 256 }
+
+[[process]]
+name = "devfs"
+package = "sawos:drivers/svc-devfs"
+clients = { proc = "procd.proc" }
+on-exit = "shutdown"
+arena = 0x14000
+quota = { pipes = 129, attachments = 167 }
+
+[[process]]
+name = "procd"
+package = "sawos:drivers/svc-proc"
+clients = { pipes = "piped.pipes", ns = "namespaced.ns" }
+pools = { users = "users" }
+quota = { pipes = 48 }
+on-exit = "shutdown"
+inputs = { childpipes = "sawos:images/std-arm64-pipes.saw" }
+
+[[process]]
+name = "ttyd"
+package = "sawos:drivers/svc-tty"
+on-exit = "shutdown"
+clients = { uart = "console.uart", proc = "procd.proc" }
+
+[[mount]]
+host = "namespaced"
+at = "/"
+server = "imagefs"
+
+[[mount]]
+host = "namespaced"
+at = "/tmp"
+server = "tmpfs"
+
+[[mount]]
+host = "namespaced"
+at = "/dev"
+server = "devfs"
+
+[[mount]]
+host = "devfs"
+at = "/term"
+server = "ttyd"
+
+[archive]
+files = [
+  { path = "/tmp", dir = true, mode = 0o1777 },
+  { path = "/dev", dir = true, mode = 0o755 },
+  { path = "/bin/probe", package = "sawos:tests/launch-probe", std = true },
+  { path = "/etc/motd", file = "sawos:tests/archive-list/motd.txt" },
+]
+
+[[launch]]
+name = "shell"
+args = ["/bin/probe", "wait", "/tmp/part"]
+env = ["PATH=/bin", "HOME=/"]
+terminal = true
+on-exit = "shutdown"

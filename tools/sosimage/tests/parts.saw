@@ -12,6 +12,7 @@ import sosimage.build.{ensure_directory}
 import sosimage.extend.{image_extends, load_image, parse_extending_parts}
 import sosimage.failure.{BuildError}
 import sosimage.imagefile.{ImageFile}
+import sosimage.launch.{LaunchEntry, merge_launches, read_launches}
 import sosimage.parts.{Merged, PartSet, is_part, load_includes, load_part_file, locate, normal,
                        own_entries, parse_products, product_name_fault, reach_products, read_products,
                        refuse_base_include, split_product}
@@ -334,7 +335,7 @@ func the_prefixes() {
     // own product's or the sawos tree's.
     let b = board()
     let proc = the_base().replace("package = \"sawos:drivers/svc-proc\"", "package = \"sawbox:drivers/svc-proc\"").replace("base = true\n", "")
-    let got_proc = match ImageFile.parse("{proc}[first]\nargs = [\"/bin/tool\"]\n", "i.toml", &b, 4) {
+    let got_proc = match ImageFile.parse("{proc}[[launch]]\nname = \"t\"\nargs = [\"/bin/tool\"]\n", "i.toml", &b, 4) {
         case Ok(_) -> "",
         case Err(e) -> e.message
     }
@@ -498,7 +499,7 @@ func the_base() -> String {
 /// An image that extends the base and includes `include`, with the archive
 /// entries `files`.
 func extending(include: String, files: String) -> String {
-    "format = 1\n[image]\nname = \"mine\"\nextends = \"sawos:images/base.toml\"\n[first]\nargs = [\"/bin/tool\"]\n[archive]\ninclude = [{include}]\nfiles = [\n{files}]\n"
+    "format = 1\n[image]\nname = \"mine\"\nextends = \"sawos:images/base.toml\"\n[[launch]]\nname = \"t\"\nargs = [\"/bin/tool\"]\n[archive]\ninclude = [{include}]\nfiles = [\n{files}]\n"
 }
 
 /// The image `text` read over the base with the parts it includes, from the
@@ -543,9 +544,9 @@ func the_image() {
     assert((own.archive.get(own.archive.len() - 1)!).source.equals("mine"), "the image's own takes its place")
     // A link to a skipped program is refused, naming the skip.
     expect(read_said("img", extending(inc_skip("images/a.toml", "\"/bin/a\""), "")),
-           "which is no entry of the archive; `/bin/a` was left out by the `skip` at .build/parts/img/images/i.toml: line 8, column 46")
+           "which is no entry of the archive; `/bin/a` was left out by the `skip` at .build/parts/img/images/i.toml: line 9, column 46")
     // An image with no include is what it was.
-    let plain = try! read_extending("img", "format = 1\n[image]\nname = \"mine\"\nextends = \"sawos:images/base.toml\"\n[first]\nargs = [\"/bin/tool\"]\n[archive]\nfiles = [\n{entry("/bin/own", "po")}]\n")
+    let plain = try! read_extending("img", "format = 1\n[image]\nname = \"mine\"\nextends = \"sawos:images/base.toml\"\n[[launch]]\nname = \"t\"\nargs = [\"/bin/tool\"]\n[archive]\nfiles = [\n{entry("/bin/own", "po")}]\n")
     assert(plain.archive.len() == 3, "no include: the base's and its own")
     // A base may not include.
     let b = board()
@@ -614,7 +615,7 @@ func the_plain_image() {
     let base = the_base().replace("base = true\n", "").replace("[archive]\nfiles = [", "[archive]\ninclude = [{inc("images/a.toml")}]\nfiles = [")
     let m = try! merged("plain", base)
     let b = board()
-    let image = try! ImageFile.parse_parts("{base}[first]\nargs = [\"/bin/tool\"]\n", ".build/parts/plain/images/i.toml", &b, 4, &m)
+    let image = try! ImageFile.parse_parts("{base}[[launch]]\nname = \"t\"\nargs = [\"/bin/tool\"]\n", ".build/parts/plain/images/i.toml", &b, 4, &m)
     var order = Vector<String>()
     var i = 0
     while i < image.archive.len() {
@@ -623,17 +624,190 @@ func the_plain_image() {
     }
     assert(order.join(" ").equals("/bin/a /bin/tool /tmp"), "an image with no base: the parts' entries, then its own: {order.join(" ")}")
     // Read without its parts, it says so.
-    let none = match ImageFile.parse("{base}[first]\nargs = [\"/bin/tool\"]\n", "i.toml", &b, 4) {
+    let none = match ImageFile.parse("{base}[[launch]]\nname = \"t\"\nargs = [\"/bin/tool\"]\n", "i.toml", &b, 4) {
         case Ok(_) -> "",
         case Err(e) -> e.message
     }
     expect(none, "`include` in [archive] names parts, which are read with the image")
 }
 
+/// A part with `[[launch]]` entries `launch` after its archive.
+func part_launching(name: String, files: String, launch: String) -> String {
+    "{part(name, "", files)}\n{launch}"
+}
+
+func entry_text(name: String, path: String, extra: String) -> String {
+    "[[launch]]\nname = \"{name}\"\nargs = [\"{path}\"]\n{extra}"
+}
+
+func names_of(m: &Merged) -> String {
+    var out = Vector<String>()
+    var i = 0
+    while i < m.launches.len() {
+        try! out.push(m.launches[i].name)
+        i = i + 1
+    }
+    out.join(" ")
+}
+
+func the_launches() {
+    put("launch/images/a.toml", part_launching("a", entry("/bin/a", "pa"),
+        "{entry_text("one", "/bin/a", "")}{entry_text("two", "/bin/a", "on-exit = \"restart\"\n")}"))
+    put("launch/images/b.toml", part_launching("b", entry("/bin/b", "pb"), entry_text("three", "/bin/b", "")))
+    // The parts' entries are in the order the parts come, a part's before what
+    // it includes does not apply (b has no include): a then b.
+    let both = try! merged("launch", image_with("{inc("images/a.toml")}, {inc("images/b.toml")}"))
+    assert(names_of(&both).equals("one two three"), "in the order of the parts: {names_of(&both)}")
+    // `skip` names a program as it names an archive path.
+    let left = try! merged("launch", image_with("{inc_skip("images/a.toml", "\"two\"")}, {inc("images/b.toml")}"))
+    assert(names_of(&left).equals("one three"), "a skipped program is left out: {names_of(&left)}")
+    expect(said(merged("launch", image_with(inc_skip("images/a.toml", "\"nosuch\"")))),
+           "`skip` names `nosuch`, which the include of")
+    // Two parts that state a name are refused, with both places, as one
+    // image's entries twice are.
+    put("launch/images/c.toml", part_launching("c", entry("/bin/c", "pc"), entry_text("one", "/bin/c", "")))
+    let clash = try! merged("launch", image_with("{inc("images/a.toml")}, {inc("images/c.toml")}"))
+    let refused_twice = match merge_launches(&clash.launches, &Vector<LaunchEntry>(), "i.toml") {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+    expect(refused_twice, "the launched program `one` is stated here and at ")
+    // The image overrides by name, keeping the place; a new name is last.
+    let own = try! read_launches_text("{entry_text("two", "/bin/a", "on-exit = \"shutdown\"\n")}{entry_text("four", "/bin/a", "terminal = true\n")}")
+    let merged_all = try! merge_launches(&both.launches, &own, "i.toml")
+    var order = Vector<String>()
+    var i = 0
+    while i < merged_all.len() {
+        try! order.push("{merged_all[i].name}={merged_all[i].on_exit}")
+        i = i + 1
+    }
+    assert(order.join(" ").equals("one= two=shutdown three= four="), "override keeps its place: {order.join(" ")}")
+    the_overrides()
+    the_launches_places()
+    // An image states a name once.
+    let own_twice = try! read_launches_text("{entry_text("n", "/bin/a", "")}{entry_text("n", "/bin/a", "")}")
+    expect(match merge_launches(&Vector<LaunchEntry>(), &own_twice, "i.toml") { case Ok(_) -> "", case Err(e) -> e.message },
+           "the launched program `n` is stated twice in the image, here and at ")
+    // An entry that is new and has no `args`, two terminals, and more than
+    // the table holds are refused.
+    let noargs = try! read_launches_text("[[launch]]\nname = \"x\"\n")
+    expect(match merge_launches(&Vector<LaunchEntry>(), &noargs, "i.toml") { case Ok(_) -> "", case Err(e) -> e.message },
+           "[[launch]] `x` has no `args`")
+    let terminals = try! read_launches_text("{entry_text("p", "/bin/a", "terminal = true\n")}{entry_text("q", "/bin/a", "terminal = true\n")}")
+    expect(match merge_launches(&Vector<LaunchEntry>(), &terminals, "i.toml") { case Ok(_) -> "", case Err(e) -> e.message },
+           "has the terminal, and so does another")
+    var many = ""
+    var n = 0
+    while n < 17 {
+        many = "{many}{entry_text("n{n}", "/bin/a", "")}"
+        n = n + 1
+    }
+    let seventeen = try! read_launches_text(many)
+    expect(match merge_launches(&Vector<LaunchEntry>(), &seventeen, "i.toml") { case Ok(_) -> "", case Err(e) -> e.message },
+           "`procd` has room to launch 16")
+    // `[first]` is refused, with what to write.
+    let first = match ImageFile.parse("format = 1\n[first]\nargs = [\"/bin/a\"]\n", "i.toml", &board(), 4) {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+    expect(first, "[first] is gone: write the program as a [[launch]] entry")
+    // A word that is no program's value is refused.
+    let bad = match read_launches_text(entry_text("z", "/bin/a", "on-exit = \"sleep\"\n")) {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+    expect(bad, "not one of \"report\", \"shutdown\", \"restart\"")
+}
+
+/// Every key of an entry, as one line.
+func whole(e: &LaunchEntry) -> String {
+    "{e.name} [{e.args.join(" ")}] [{e.env.join(" ")}] {e.terminal} {e.on_exit}"
+}
+
+/// The entry `earlier` with the image's entry `own` over it.
+func over(earlier: String, own: String) -> String {
+    let first = try! read_launches_text(earlier)
+    let second = try! read_launches_text(own)
+    let both = try! merge_launches(&first, &second, "i.toml")
+    assert(both.len() == 1, "one entry")
+    whole(&both[0])
+}
+
+/// An override replaces each key it states and leaves each it does not.
+func the_overrides() {
+    let earlier = "[[launch]]\nname = \"d\"\nargs = [\"/bin/a\", \"x\"]\nenv = [\"A=1\", \"B=2\"]\nterminal = true\non-exit = \"restart\"\n"
+    let name = "[[launch]]\nname = \"d\"\n"
+    let got: Vector<String> = [over(earlier, name),
+                               over(earlier, "{name}args = [\"/bin/b\"]\n"),
+                               over(earlier, "{name}env = [\"C=3\"]\n"),
+                               over(earlier, "{name}env = []\n"),
+                               over(earlier, "{name}terminal = false\n"),
+                               over(earlier, "{name}on-exit = \"report\"\n")]
+    let want: Vector<String> = ["d [/bin/a x] [A=1 B=2] true restart",
+                                "d [/bin/b] [A=1 B=2] true restart",
+                                "d [/bin/a x] [C=3] true restart",
+                                "d [/bin/a x] [] true restart",
+                                "d [/bin/a x] [A=1 B=2] false restart",
+                                "d [/bin/a x] [A=1 B=2] true report"]
+    var i = 0
+    while i < want.len() {
+        assert((got.get(i) ?? "").equals(want.get(i) ?? ""), "override {i}: {got.get(i) ?? ""}")
+        i = i + 1
+    }
+}
+
+/// What the image of two files refuses, each in the file and at the line that
+/// states it.
+func the_launches_places() {
+    let b = board()
+    // The part's `args` name a program its include skips by its path; the
+    // image overrides `env` alone, so the line is the part's.
+    let part_text = part_launching("a", entry("/bin/a", "pa"), entry_text("da", "/bin/a", ""))
+    put("places/images/a.toml", part_text)
+    let line = line_of_args(part_text)
+    let image = the_base().replace("base = true\n", "").replace("[archive]\nfiles = [", "[archive]\ninclude = [{inc_skip("images/a.toml", "\"/bin/a\"")}]\nfiles = [")
+    let m = try! merged("places", image)
+    let gone = match ImageFile.parse_parts("{image}[[launch]]\nname = \"da\"\nenv = [\"A=1\"]\n", "i.toml", &b, 4, &m) {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+    expect(gone, ".build/parts/places/images/a.toml: line {line}, column 1: the program `/bin/a` of [[launch]] `da` is no entry of the archive")
+    expect(gone, "; `/bin/a` was left out by the `skip` at ")
+    expect(gone, "to leave the program out, skip its name, `da`, too")
+    // A part's entry that nobody gives `args`.
+    put("places/images/n.toml", part_launching("n", entry("/bin/n", "pn"), "[[launch]]\nname = \"nothing\"\n"))
+    let none = try! merged("places", image_with(inc("images/n.toml")))
+    let told = match merge_launches(&none.launches, &Vector<LaunchEntry>(), "i.toml") {
+        case Ok(_) -> "",
+        case Err(e) -> e.message
+    }
+    expect(told, ".build/parts/places/images/n.toml: line ")
+    expect(told, "[[launch]] `nothing` has no `args`")
+}
+
+/// The line of `args` in `text`.
+func line_of_args(text: String) -> Int {
+    var line = 1
+    for one in text.lines() {
+        if one.starts_with("args") { return line }
+        line = line + 1
+    }
+    0
+}
+
+/// The `[[launch]]` entries of the document `text`.
+func read_launches_text(text: String) -> Result<Vector<LaunchEntry>, BuildError> {
+    let doc = try parse_description("format = 1\n{text}", "x.toml")
+    borrow let root = doc.root() {
+        return try read_launches(&root, "x.toml")
+    }
+}
+
 func main() {
     the_order()
     the_ring()
     the_skip()
+    the_launches()
     the_ways()
     the_places()
     the_products_file()

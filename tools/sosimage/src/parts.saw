@@ -50,7 +50,8 @@ import toml.{TomlKind, TomlPosition, TomlTable}
 import sosimage.archive.{ArchiveEntry, ArchiveKind, Skipped, read_archive_entries}
 import sosimage.board.{require_table}
 import sosimage.failure.{BuildError}
-import sosimage.rules.{KeyTable, check_format, check_name, check_path, holds,
+import sosimage.launch.{LaunchEntry, read_launches}
+import sosimage.rules.{KeyTable, check_format, check_name, check_path, holds, is_name,
                        namespace_path_fault, only_keys, parse_description, refused, text,
                        toml_refused, where_is}
 import sosimage.tool.{read_text}
@@ -72,7 +73,7 @@ public func product_keys() -> Vector<String> {
 
 /// The top-level keys of a part.
 public func part_top_keys() -> Vector<String> {
-    ["format", "part", "archive"]
+    ["format", "part", "archive", "launch"]
 }
 
 /// The keys of `[part]`.
@@ -319,6 +320,8 @@ public struct Part {
     file: String
     entries: Vector<ArchiveEntry>
     includes: Vector<Include>
+    /// The `[[launch]]` entries it brings.
+    launches: Vector<LaunchEntry>
 }
 
 @synthesize
@@ -341,6 +344,9 @@ public struct Merged {
     loaded: Bool
     entries: Vector<ArchiveEntry>
     skipped: Vector<Skipped>
+    /// The programs the parts launch, in the order of their entries, less
+    /// what `skip` named.
+    launches: Vector<LaunchEntry>
     notes: Vector<String>
 }
 
@@ -351,7 +357,7 @@ extension Merged {
     /// No parts, and none loaded.
     public static func none() -> Merged {
         Merged(loaded: false, entries: Vector<ArchiveEntry>(), skipped: Vector<Skipped>(),
-               notes: Vector<String>())
+               launches: Vector<LaunchEntry>(), notes: Vector<String>())
     }
 }
 
@@ -568,7 +574,7 @@ extension Loader {
         }
         let index = self.parts.len()
         try! self.parts.push(Part(key: key, name: "", file: path, entries: Vector<ArchiveEntry>(),
-                                  includes: Vector<Include>()))
+                                  includes: Vector<Include>(), launches: Vector<LaunchEntry>()))
         let doc = try parse_description(source, path)
         borrow let root = doc.root() {
             if root.contains("image") {
@@ -607,10 +613,12 @@ extension Loader {
                 }
                 includes = try self.read_includes(&a, path, r.product)
             }
+            let launches = try read_launches(&root, path)
             borrow var one = self.parts[index] {
                 one.name = name
                 one.entries = move entries
                 one.includes = move includes
+                one.launches = move launches
             }
         }
         return index
@@ -689,8 +697,8 @@ func string_of(t: &TomlTable, key: String) -> String {
     return try t.string(key) catch { "" }
 }
 
-/// The `skip` of an include: each a canonical absolute archive path, none
-/// twice.
+/// The `skip` of an include: each a canonical absolute archive path or the
+/// name of a launched program, none twice.
 func read_skip(t: &TomlTable, file: String) -> Result<Vector<Skip>, BuildError> {
     var out = Vector<Skip>()
     let _ = try t.expect("skip", TomlKind.Array) catch {
@@ -703,9 +711,15 @@ func read_skip(t: &TomlTable, file: String) -> Result<Vector<Skip>, BuildError> 
                 return toml_refused(file, error)
             }
             let at = list.position(i) ?? list.defined_at()
-            let fault = namespace_path_fault(path, false)
-            if not fault.is_empty() {
-                return refused(file, at, "the skipped path `{path}` {fault}: `skip` names the canonical absolute path of an archive entry")
+            if not path.contains("/") {
+                if not is_name(path) {
+                    return refused(file, at, "the skipped `{path}` is neither a canonical absolute archive path nor the name of a launched program: `skip` names an archive entry by its path and a [[launch]] entry by its name")
+                }
+            } else {
+                let fault = namespace_path_fault(path, false)
+                if not fault.is_empty() {
+                    return refused(file, at, "the skipped path `{path}` {fault}: `skip` names the canonical absolute path of an archive entry, or the name of a launched program")
+                }
             }
             var j = 0
             while j < out.len() {
@@ -980,11 +994,18 @@ func check_skip(set: &PartSet, include: &Include) -> Result<Void, BuildError> {
                     }
                     e = e + 1
                 }
+                var l = 0
+                while l < set.parts[p].launches.len() {
+                    if set.parts[p].launches[l].name.equals(skip.path) {
+                        brought = true
+                    }
+                    l = l + 1
+                }
             }
             p = p + 1
         }
         if not brought {
-            return refused(include.file, skip.at, "`skip` names `{skip.path}`, which the include of {set.parts[include.target].file} does not bring: it skips the paths of the entries of that part and of the parts it includes")
+            return refused(include.file, skip.at, "`skip` names `{skip.path}`, which the include of {set.parts[include.target].file} does not bring: it skips the paths of the entries and the names of the launched programs of that part and of the parts it includes")
         }
     }
     return
@@ -1138,5 +1159,28 @@ public func merge(set: &PartSet) -> Result<Merged, BuildError> {
             }
         }
     }
-    return Merged(loaded: true, entries: move entries, skipped: move skipped, notes: move notes)
+    var launches = Vector<LaunchEntry>()
+    o = 0
+    while o < order.len() {
+        let index = order[o]
+        o = o + 1
+        var l = 0
+        while l < set.parts[index].launches.len() {
+            let launch = set.parts[index].launches[l].copy()
+            l = l + 1
+            var stays = true
+            var k = 0
+            while k < paths.len() {
+                if (paths.get(k) ?? "").equals(launch.name) && not alive[k][index] {
+                    stays = false
+                }
+                k = k + 1
+            }
+            if stays {
+                try! launches.push(move launch)
+            }
+        }
+    }
+    return Merged(loaded: true, entries: move entries, skipped: move skipped,
+                  launches: move launches, notes: move notes)
 }

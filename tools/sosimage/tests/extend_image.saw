@@ -1,5 +1,5 @@
-// An image that extends a base (`sosimage.extend`) and `[first]`
-// (`sosimage.first`): what the merge makes of the base and the image, the
+// An image that extends a base (`sosimage.extend`) and `[[launch]]`
+// (`sosimage.launch`): what the merge makes of the base and the image, the
 // module the builder writes for the first program, and each refusal by its
 // message. The base is a small one with a spawner, a pool, a limit and an
 // archive of its own.
@@ -10,7 +10,7 @@ import sosimage.failure.{BuildError}
 import sosimage.build.{ensure_directory}
 import sosimage.extend.{blame, image_extends, load_image, parse_extending}
 import sosimage.tool.{write_lines}
-import sosimage.first.{FirstProgram, first_module}
+import sosimage.launch.{LaunchEntry, launch_module}
 import sosimage.imagefile.{ImageFile, InputSource, bind}
 import sosimage.rules.{joined, refused, toml_refused}
 import toml.{TomlError, TomlErrorKind}
@@ -95,7 +95,7 @@ func own(extra: String) -> String {
 }
 
 func good() -> String {
-    "[first]\nargs = [\"/bin/tool\", \"cat\", \"/etc/motd\"]\nenv = [\"PATH=/bin\"]\n[archive]\nfiles = [\n  \{ path = \"/etc/motd\", file = \"data/motd.txt\" \},\n  \{ path = \"/bin/cat\", link = \"/bin/tool\" \},\n]\n[limits]\nattachments = 200\n[[pool]]\nname = \"users\"\nlen = 0x20000\n"
+    "[[launch]]\nname = \"t\"\nargs = [\"/bin/tool\", \"cat\", \"/etc/motd\"]\nenv = [\"PATH=/bin\"]\n[archive]\nfiles = [\n  \{ path = \"/etc/motd\", file = \"data/motd.txt\" \},\n  \{ path = \"/bin/cat\", link = \"/bin/tool\" \},\n]\n[limits]\nattachments = 200\n[[pool]]\nname = \"users\"\nlen = 0x20000\n"
 }
 
 func merged(text: String) -> Result<ImageFile, BuildError> {
@@ -143,7 +143,7 @@ func the_merge() {
     assert(image.archive.len() == 4, "the base's entries, then its own")
     assert((image.archive.get(0)!).path.equals("/bin/tool") && (image.archive.get(3)!).path.equals("/bin/cat"),
            "in the base's order, the image's after")
-    assert(image.has_first && image.first.args.len() == 3, "a first program")
+    assert(image.launches.len() == 1 && image.launches[0].args.len() == 3, "a launched program")
     assert((image.pools.get(0)!).len == 0x20000, "the pool's length is the image's")
     var processes = -1
     var attachments = -1
@@ -160,7 +160,7 @@ func the_merge() {
     // A base that states no limits takes the image's.
     let none = "format = 1\n[image]\nname = \"b\"\nboard = \"esp32s3\"\nbase = true\ntick = false\nspawner = \"procd\"\n[root]\npackage = \"stock\"\n[[process]]\nname = \"procd\"\npackage = \"x\"\n[archive]\nfiles = [ \{ path = \"/bin/tool\", package = \"x\" \} ]\n"
     let b = board()
-    let more = try! parse_extending(own("[limits]\nprocesses = 3\n[first]\nargs = [\"/bin/tool\"]\n"), "mine.toml", none, "base.toml", &b, 4)
+    let more = try! parse_extending(own("[limits]\nprocesses = 3\n[[launch]]\nname = \"t\"\nargs = [\"/bin/tool\"]\n"), "mine.toml", none, "base.toml", &b, 4)
     assert(more.has_limits && more.limits.totals.len() == 1, "limits over a base with none")
 }
 
@@ -185,7 +185,7 @@ func the_base_alone() {
     let b = board()
     let base = try! ImageFile.parse(the_base(), "base.toml", &b, 4)
     assert(base.base, "a base says so")
-    assert(not base.has_first, "a base has no first program")
+    assert(base.launches.len() == 0, "this base launches nothing")
     assert(try! image_extends(the_base(), "base.toml") == "", "a base extends none")
     assert(try! image_extends(own(good()), "mine.toml") == "sawos:images/base.toml", "the base an image names")
 }
@@ -214,29 +214,39 @@ func the_archive() {
                    "the archive path `/bin/tool` is sawos:images/base.toml's")
     expect_refusal(own("[archive]\nfiles = [ \{ path = \"/bin/x\", link = \"/bin/nosuch\" \} ]\n"), base,
                    "names `/bin/nosuch`, which is no entry of the archive")
-    let ok = refusal(own("[first]\nargs = [\"/bin/tool\"]\n[archive]\nfiles = [ \{ path = \"/bin/x\", link = \"/bin/tool\" \} ]\n"), base)
+    let ok = refusal(own("[[launch]]\nname = \"t\"\nargs = [\"/bin/tool\"]\n[archive]\nfiles = [ \{ path = \"/bin/x\", link = \"/bin/tool\" \} ]\n"), base)
     assert(ok.is_empty(), "a link to the base's file")
 }
 
 func the_base_named() {
     expect_refusal(own(""), base_text(""), "which is no base")
     expect_refusal(own(""), base_text("base = true\nextends = \"sawos:images/other.toml\"\n"), "which extends sawos:images/other.toml itself")
-    expect_refusal(own("[first]\nargs = [\"/bin/tool\"]\n"), base_text("base = true\n[first]\nargs = [\"/bin/tool\"]\n"), "[first] is in a base")
+    // A base may launch programs, and an image overrides one by its name.
+    let with = base_text("base = true\n[[launch]]\nname = \"t\"\nargs = [\"/bin/tool\"]\non-exit = \"restart\"\n")
+    let kept = try! parse_extending(own(""), "mine.toml", with, "base.toml", &board(), 4)
+    assert(kept.launches.len() == 1 && kept.launches[0].on_exit.equals("restart"), "the base's program")
+    let over = try! parse_extending(own("[[launch]]\nname = \"t\"\non-exit = \"shutdown\"\n"), "mine.toml", with, "base.toml", &board(), 4)
+    assert(over.launches.len() == 1 && over.launches[0].on_exit.equals("shutdown") && over.launches[0].args.len() == 1, "overridden by its name, keeping its args")
+    expect_refusal(own("skip = [\"nosuch\"]\n"), with, "which is no program")
+    let mine = "[[launch]]\nname = \"mine\"\nargs = [\"/bin/tool\"]\n"
+    let without = try! parse_extending(own("skip = [\"t\"]\n{mine}"), "mine.toml", with, "base.toml", &board(), 4)
+    assert(without.launches.len() == 1 && without.launches[0].name.equals("mine"), "the base's program is left out by its name")
+    expect_refusal(own("skip = [\"t\", \"t\"]\n{mine}"), with, "`t` is named twice in `skip` of [image]")
 }
 
 func the_first_program() {
     let base = the_base()
-    expect_refusal(own("[first]\nargs = [\"/bin/nosuch\"]\n"), base, "the first program `/bin/nosuch` is no entry of the archive")
-    expect_refusal(own("[first]\nargs = [\"/tmp\"]\n"), base, "the first program `/tmp` is a directory")
-    expect_refusal(own("[first]\nargs = []\n"), base, "`args` in [first] is empty")
-    expect_refusal(own("[first]\nenv = [\"A=1\"]\n"), base, "[first] has no `args`")
-    expect_refusal(own("[first]\nargs = [\"bin/tool\"]\n"), base, "the first word is the program's canonical absolute path")
-    expect_refusal(own("[first]\nargs = [\"/bin/tool\"]\nenv = [\"NOPE\"]\n"), base, "is not `NAME=value` with a name")
-    expect_refusal(own("[first]\nargs = [\"/bin/tool\"]\nenv = [\"=1\"]\n"), base, "is not `NAME=value` with a name")
-    expect_refusal(own("[first]\nargs = [\"/bin/tool\", \"café\"]\n"), base, "holds a byte outside printable ASCII")
-    expect_refusal(own("[first]\nargs = [\"/bin/tool\"]\nkind = 1\n"), base, "`kind` is not a key of [first]")
+    expect_refusal(own("[[launch]]\nname = \"t\"\nargs = [\"/bin/nosuch\"]\n"), base, "the program `/bin/nosuch` of [[launch]] `t` is no entry of the archive")
+    expect_refusal(own("[[launch]]\nname = \"t\"\nargs = [\"/tmp\"]\n"), base, "the program `/tmp` of [[launch]] `t` is a directory")
+    expect_refusal(own("[[launch]]\nname = \"t\"\nargs = []\n"), base, "`args` in [[launch]] `t` is empty")
+    expect_refusal(own("[[launch]]\nname = \"t\"\nenv = [\"A=1\"]\n"), base, "[[launch]] `t` has no `args`")
+    expect_refusal(own("[[launch]]\nname = \"t\"\nargs = [\"bin/tool\"]\n"), base, "the first word is the program's canonical absolute path")
+    expect_refusal(own("[[launch]]\nname = \"t\"\nargs = [\"/bin/tool\"]\nenv = [\"NOPE\"]\n"), base, "is not `NAME=value` with a name")
+    expect_refusal(own("[[launch]]\nname = \"t\"\nargs = [\"/bin/tool\"]\nenv = [\"=1\"]\n"), base, "is not `NAME=value` with a name")
+    expect_refusal(own("[[launch]]\nname = \"t\"\nargs = [\"/bin/tool\", \"café\"]\n"), base, "holds a byte outside printable ASCII")
+    expect_refusal(own("[[launch]]\nname = \"t\"\nargs = [\"/bin/tool\"]\nkind = 1\n"), base, "`kind` is not a key of [[launch]]")
     // Without a spawner there is no process server to start it.
-    let none = "format = 1\n[image]\nname = \"n\"\nboard = \"esp32s3\"\ntick = false\n[root]\npackage = \"stock\"\n[[process]]\nname = \"p\"\npackage = \"x\"\n[first]\nargs = [\"/bin/tool\"]\n[archive]\nfiles = [ \{ path = \"/bin/tool\", package = \"x\" \} ]\n"
+    let none = "format = 1\n[image]\nname = \"n\"\nboard = \"esp32s3\"\ntick = false\n[root]\npackage = \"stock\"\n[[process]]\nname = \"p\"\npackage = \"x\"\n[[launch]]\nname = \"t\"\nargs = [\"/bin/tool\"]\n[archive]\nfiles = [ \{ path = \"/bin/tool\", package = \"x\" \} ]\n"
     plain_refusal(none, "names no `spawner`")
 }
 
@@ -249,13 +259,13 @@ func the_binding() {
     var i = 0
     while i < bound.inputs.len() {
         let v = bound.inputs.get(i)!
-        if v.input.equals("launches") && v.source == InputSource.First {
+        if v.input.equals("launches") && v.source == InputSource.Launches {
             found = true
         }
         i = i + 1
     }
-    assert(found, "the spawner's input comes from [first]")
-    assert(bound.first.args.len() == 3, "the bindings carry the first program")
+    assert(found, "the spawner's input comes from [[launch]]")
+    assert(bound.launches[0].args.len() == 3, "the bindings carry the programs")
 
     // The spawner's package has no such input.
     let none = decls(false)
@@ -273,7 +283,7 @@ func the_binding() {
         case Ok(_) -> "",
         case Err(e) -> e.message
     }
-    assert(said.contains("an image states one of them"), "a path and a [first]: {said}")
+    assert(said.contains("an image states one of them"), "a path and [[launch]]: {said}")
 }
 
 func the_module() {
@@ -284,14 +294,22 @@ func the_module() {
     try! env.push("PATH=/bin")
     let b = board()
     let image = try! merged(own(good()))
-    let first = FirstProgram(args: move args, env: move env, at: image.first.at, args_at: image.first.at)
-    let lines = first_module(&first)
+    var entry = image.launches[0].copy()
+    entry.args = move args
+    entry.env = move env
+    entry.terminal = true
+    entry.on_exit = "restart"
+    var entries = Vector<LaunchEntry>()
+    try! entries.push(move entry)
+    let lines = launch_module(&entries)
     let text = join(&lines)
     assert(text.contains("public static COUNT: Int = 1"), "one program")
     assert(text.contains("try! out.push(\"/bin/box\")"), "its path")
     assert(text.contains("try! out.push(\"say \\\"hi\\\" \\\{x\\\}\\\\\")"), "its words escaped: {text}")
     assert(text.contains("try! out.push(\"PATH=/bin\")"), "its environment")
     assert(text.contains("public func envs(run: Int)"), "the environment's function")
+    assert(text.contains("if run == 0 \{ return true \}"), "the terminal")
+    assert(text.contains("if run == 0 \{ return 2 \}"), "what its end does")
 }
 
 func the_blame() {
@@ -417,17 +435,18 @@ func the_files_of_lines() {
     let told = refused(image.file, pool, "too long").message
     assert(told.starts_with("mine.toml: line {own_at},"), "a pool's replaced length in the image's file: {told}")
     // And a pool the image leaves is the base's.
-    let left = try! merged(own("[first]\nargs = [\"/bin/tool\"]\n"))
+    let left = try! merged(own("[[launch]]\nname = \"t\"\nargs = [\"/bin/tool\"]\n"))
     let base_at = line_of(base, "name = \"users\"")
     let kept = refused(left.file, (left.pools.get(0)!).at, "too long").message
     assert(kept.starts_with("base.toml: line {base_at},"), "a pool the image leaves is the base's: {kept}")
 }
 
-func the_pool_twice_and_no_first() {
+func the_pool_twice_and_no_launch() {
     let base = the_base()
-    let twice = own("[first]\nargs = [\"/bin/tool\"]\n[[pool]]\nname = \"users\"\nlen = 0x20000\n[[pool]]\nname = \"users\"\nlen = 0x30000\n")
+    let twice = own("[[launch]]\nname = \"t\"\nargs = [\"/bin/tool\"]\n[[pool]]\nname = \"users\"\nlen = 0x20000\n[[pool]]\nname = \"users\"\nlen = 0x30000\n")
     expect_refusal(twice, base, "the pool `users` is named twice, here and at line ")
-    expect_refusal(own("[limits]\nprocesses = 3\n"), base, "mine.toml: line 4, column 1: the image has no [first]")
+    expect_refusal(own("[limits]\nprocesses = 3\n"), base,
+                   "the image launches no program: neither sawos:images/base.toml, nor a part, nor the image has a [[launch]] entry")
 }
 
 /// A chain of three descriptions on disk is refused when the first is loaded,
@@ -448,7 +467,7 @@ func the_chain() {
 func main() {
     the_plan_blame()
     the_files_of_lines()
-    the_pool_twice_and_no_first()
+    the_pool_twice_and_no_launch()
     the_chain()
     the_merge()
     the_archive_time()

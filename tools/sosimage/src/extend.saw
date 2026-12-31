@@ -13,18 +13,22 @@
 //!     [image]
 //!     name = "box"                        # the image's name
 //!     extends = "sawos:images/std-arm64.toml"
-//!     [first]                             # the program `procd` starts
+//!     [[launch]]                          # a program `procd` starts
+//!     name = "box"
 //!     args = ["/bin/box", "cat", "/etc/motd"]
+//!     on-exit = "shutdown"
 //!     [archive]
 //!     include = [ ... ]                   # parts (`sosimage.parts`)
 //!     files = [ ... ]                     # added to the base's
 //!     [limits]                            # a count replaces the base's
 //!     [[pool]]                            # a pool's `len` replaces the base's
 //!
-//! The result is the base's description with the image's name, its first
-//! program, its archive entries after the base's, the included parts' and
-//! its limits and pool lengths in place of the base's
-//! (`parse_extending_parts`). A base states no `include`; the parts an image
+//! The result is the base's description with the image's name, its launched
+//! programs (the base's less what `[image] skip` names, the parts', the
+//! image's own, one of a name overriding the earlier), its archive entries after
+//! the base's, the included parts' and its limits and pool lengths in place of
+//! the base's (`parse_extending_parts`). An image that comes to no launched
+//! program is refused, since its machine would stop as it starts. A base states no `include`; the parts an image
 //! includes are read with it (`load_image`), and the entries they bring come
 //! between the base's and the image's own. A path the base's
 //! archive has is refused by name, as is any other table or key: an image that
@@ -37,23 +41,23 @@ import toml.{TomlKind, TomlPosition, TomlTable}
 import sosimage.archive.{ArchiveEntry, check_entries_skipping, read_archive_entries, read_time}
 import sosimage.board.{Board, LimitsSpec, NamedCount, expect_table, require_table}
 import sosimage.failure.{BuildError}
-import sosimage.first.{read_first}
+import sosimage.launch.{LaunchEntry, first_refused, merge_launches, read_launches}
 import sosimage.imagefile.{Entry, ImageFile, PoolEntry, image_board, read_pool}
 import sosimage.parts.{Merged, is_part, load_includes, load_part_file, locate, own_entries,
                        refuse_base_include}
-import sosimage.rules.{BASE_LINES, at_text, check_format, check_name, check_path, holds, joined,
+import sosimage.rules.{BASE_LINES, strings, at_text, check_format, check_name, check_path, holds, joined,
                        own_file, parse_description, raised, refused, text, toml_refused,
                        where_is}
 import sosimage.tool.{read_text}
 
 /// The top-level tables an image that extends a base states.
 func extending_tables() -> Vector<String> {
-    ["format", "image", "archive", "first", "limits", "pool"]
+    ["format", "image", "archive", "launch", "limits", "pool"]
 }
 
 /// The keys of `[image]` in an image that extends a base.
 func extending_image_keys() -> Vector<String> {
-    ["name", "extends"]
+    ["name", "extends", "skip"]
 }
 
 /// The keys of a `[[pool]]` in an image that extends a base.
@@ -64,7 +68,7 @@ func extending_pool_keys() -> Vector<String> {
 /// The sentence a refusal of something an extending image may not state ends
 /// with.
 func states_its_own() -> String {
-    "an image that extends a base states its name, first program, archive entries, limits and pool lengths: an image that needs more states its rows itself, as the base does"
+    "an image that extends a base states its name, launched programs, archive entries, limits and pool lengths: an image that needs more states its rows itself, as the base does"
 }
 
 /// A description read with its base's text, when it extends one.
@@ -246,6 +250,9 @@ func overlay(base: &Vector<NamedCount>, over: &Vector<NamedCount>) -> Vector<Nam
 
 func extend_root(root: &TomlTable, file: String, base_text: String, base_file: String,
                  board: &Board, grain: UInt64, parts: &Merged) -> Result<ImageFile, BuildError> {
+    if let f = root.table("first") {
+        return first_refused(file, f.defined_at())
+    }
     let tables = extending_tables()
     try only_own(&root, &tables, file, "an image description")
     try check_format(&root, file)
@@ -253,6 +260,8 @@ func extend_root(root: &TomlTable, file: String, base_text: String, base_file: S
     var name = ""
     var extends = ""
     var extends_at = root.defined_at()
+    var skip_base = Vector<String>()
+    var skip_at = root.defined_at()
     if let i = root.table("image") {
         let keys = extending_image_keys()
         try only_own(&i, &keys, file, "[image]")
@@ -260,6 +269,22 @@ func extend_root(root: &TomlTable, file: String, base_text: String, base_file: S
         try check_name(name, file, where_is(&i, "name"), "an image's name")
         extends = try text(&i, "extends", file)
         extends_at = where_is(&i, "extends")
+        if i.contains("skip") {
+            skip_base = try strings(&i, "skip", file)
+            skip_at = where_is(&i, "skip")
+            var s = 0
+            while s < skip_base.len() {
+                var j = 0
+                while j < s {
+                    if (skip_base.get(j) ?? "").equals(skip_base.get(s) ?? "") {
+                        return refused(file, skip_at,
+                                       "`{skip_base.get(s) ?? ""}` is named twice in `skip` of [image]")
+                    }
+                    j = j + 1
+                }
+                s = s + 1
+            }
+        }
     }
 
     // The base: one level, and a base.
@@ -392,18 +417,44 @@ func extend_root(root: &TomlTable, file: String, base_text: String, base_file: S
         image.has_archive = true
     }
 
-    // [first]
-    try expect_table(&root, "first", file)
-    if let f = root.table("first") {
-        image.first = try read_first(&f, file)
-        image.has_first = true
+    // [[launch]]: the base's programs less those `[image] skip` names, the
+    // parts', then the image's own.
+    var earlier = Vector<LaunchEntry>()
+    var k = 0
+    while k < image.launches.len() {
+        let entry = image.launches[k].copy()
+        k = k + 1
+        if not holds(&skip_base, entry.name) {
+            try! earlier.push(move entry)
+        }
+    }
+    k = 0
+    while k < skip_base.len() {
+        var found = false
+        var m = 0
+        while m < image.launches.len() {
+            if image.launches[m].name.equals(skip_base.get(k) ?? "") { found = true }
+            m = m + 1
+        }
+        if not found {
+            return refused(file, skip_at,
+                           "`skip` names `{skip_base.get(k) ?? ""}`, which is no program {extends} launches: `skip` in [image] leaves out a [[launch]] entry of the base")
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < parts.launches.len() {
+        try! earlier.push(parts.launches[k].copy())
+        k = k + 1
+    }
+    let own_launches = try read_launches(&root, file)
+    image.launches = try merge_launches(&earlier, &own_launches, file)
+    if image.launches.len() == 0 && image.spawner != None {
+        return refused(file, extends_at,
+                       "the image launches no program: neither {extends}, nor a part, nor the image has a [[launch]] entry that is not skipped, and the machine would stop as soon as it has started")
     }
     image.overrides = move overrides
-    if not image.has_first {
-        return refused(file, extends_at,
-                       "the image has no [first]: {extends} is a base, which runs nothing, and the image states the program `procd` starts first")
-    }
-    try image.check_first()
+    try image.check_launches(&parts.skipped)
     return move image
 }
 

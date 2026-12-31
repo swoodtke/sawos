@@ -17731,7 +17731,7 @@ def _product_rows(scratch, builder_before):
         if "run" not in boxed:
             # The failing image is the template's with its file left out of
             # the archive: `box cat` cannot open it and `box run` ends with
-            # that status. Its `[first]` is the template's, so `procd`, whose
+            # that status. Its `[[launch]]` is the template's, so `procd`, whose
             # build input it is, is built once for both.
             with open(os.path.join(product, "images",
                                    "box-arm64.toml")) as f:
@@ -17833,7 +17833,12 @@ def _product_rows(scratch, builder_before):
             'format = 1\n[part]\nname = "util"\n[archive]\nfiles = [\n'
             '  { path = "/bin/box", package = "box", std = true },\n'
             '  { path = "/bin/b-cat", link = "/bin/box" },\n'
-            '  { path = "/bin/b-other", link = "/bin/box" },\n]\n')}
+            '  { path = "/bin/b-other", link = "/bin/box" },\n]\n'
+            # The part launches a program of its own, which an image that
+            # includes it runs beside its own.
+            '[[launch]]\nname = "helper"\n'
+            'args = ["/bin/b-cat", "run", "/bin/b-other"]\n'
+            'env = ["PATH=/bin"]\n')}
     uses = {}
 
     def commit(repo, files, message):
@@ -17891,8 +17896,9 @@ def _product_rows(scratch, builder_before):
                  'std = true } ]\n') if own else ""
         skipped = f", {skip}" if skip else ""
         return ('format = 1\n[image]\nname = "app-arm64"\n'
-                'extends = "sawos:images/std-arm64.toml"\n[first]\n'
-                f'args = [{first}]\nenv = ["PATH=/bin"]\n[archive]\n'
+                'extends = "sawos:images/std-arm64.toml"\n[[launch]]\n'
+                f'name = "app"\nargs = [{first}]\nenv = ["PATH=/bin"]\n'
+                'terminal = true\non-exit = "shutdown"\n[archive]\n'
                 f'include = [ {{ file = "{include}"{skipped} }} ]\n{files}')
 
     run_first = '"/bin/b-cat", "run", "/bin/b-other"'
@@ -17920,6 +17926,7 @@ def _product_rows(scratch, builder_before):
         ok, reason = _check({"expect_out": [
             "{banner}",
             "SOS procd: first program /bin/b-cat: pid 1",
+            "SOS procd: first program /bin/b-cat: pid 2",
             "the image's own program ran",
             "root: procd ended status=65536",
             "test app-arm64: passed"], "expect_clean_exit": True},
@@ -18105,8 +18112,8 @@ def _product_rows(scratch, builder_before):
                 f.write(f'[{x}]\nurl = "{repo}"\nsha = "{sha}"\n')
         with open(os.path.join(path, "images", "i.toml"), "w") as f:
             f.write('format = 1\n[image]\nname = "i"\n'
-                    'extends = "sawos:images/std-arm64.toml"\n[first]\n'
-                    'args = ["/bin/x"]\n[archive]\n'
+                    'extends = "sawos:images/std-arm64.toml"\n[[launch]]\n'
+                    'name = "x"\nargs = ["/bin/x"]\n[archive]\n'
                     'include = [ { file = "x:images/x.toml" }, '
                     '{ file = "y:images/y.toml" } ]\n')
         r = _sawos_py(path, ["build"], tree)
@@ -18138,8 +18145,8 @@ def _product_rows(scratch, builder_before):
                     "own/src/main.saw": 'func main() {\n    print("own")\n}\n',
                     "images/same-arm64.toml":
                         'format = 1\n[image]\nname = "same-arm64"\n'
-                        'extends = "sawos:images/std-arm64.toml"\n[first]\n'
-                        'args = ["/bin/b-other"]\n[archive]\n' + archive,
+                        'extends = "sawos:images/std-arm64.toml"\n[[launch]]\n'
+                        'name = "b"\nargs = ["/bin/b-other"]\n[archive]\n' + archive,
                     **extra}.items():
                 os.makedirs(os.path.dirname(os.path.join(path, rel)),
                             exist_ok=True)
@@ -18722,7 +18729,7 @@ held = tool.make_products(
         ("product_parts_say", parts_said),
         ("product_parts_skipped_is_gone", parts_variant(
             "gone", app_image('"/bin/b-other"', own=False),
-            "the first program `/bin/b-other` is no entry of the archive")),
+            "the program `/bin/b-other` of [[launch]] `app` is no entry of the archive")),
         ("product_parts_duplicate", parts_variant(
             "dup", app_image(run_first, skip=""),
             "is given twice, here and at")),

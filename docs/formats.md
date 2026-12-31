@@ -446,8 +446,9 @@ package is a hand-written root, whose processes give only `name` and
   server reads. See `[archive]`.
 - `mount` -- array of `[[mount]]` tables, optional, stock root only. The
   namespace servers mounted into one another.
-- `first` -- table, optional, stock root only. The program the spawner starts
-  first. See `[first]`.
+- `launch` -- array of `[[launch]]` tables, optional, stock root only. The
+  programs the spawner starts at boot. See `[[launch]]`. (`[first]` is gone, and
+  refused with what to write instead.)
 
 ### `[image]`
 
@@ -478,7 +479,7 @@ package is a hand-written root, whose processes give only `name` and
   (a process's `heap-ram`). Default: the board's `[ram.default] pool`.
 - `base` -- boolean, optional. Default `false`. `true` makes the description
   a base that other images extend: it is read and held to its board like any
-  image and is not built by itself, and it has no `[first]`. See
+  image and is not built by itself, and may state `[[launch]]` entries. See
   [Extending a base](#extending-a-base).
 - `extends` -- path, optional. The base this image is made over, in a
   package's form (`sawos:images/NAME.toml`, or a path from the product's
@@ -794,9 +795,10 @@ is, and which an image takes archive entries from.
   product the including file belongs to, `sawos:PATH` in the sawos tree, or
   `NAME:PATH` in the product NAME, which that product's `products.toml` names
   (see "products.toml"). No `..`.
-- `skip` -- list of archive paths, optional. Entries to leave out, each the
-  canonical absolute `path` of an entry that the include brings: one of the
-  part's and of the parts it includes. A path the include does not bring is
+- `skip` -- list of archive paths and launched programs' names, optional.
+  Entries to leave out, each the canonical absolute `path` of an archive entry
+  that the include brings, or the `name` of a `[[launch]]` entry it brings: one
+  of the part's and of the parts it includes. One the include does not bring is
   refused, as is one named twice.
 
 A part reached by several ways is included once: it is known by its product
@@ -809,22 +811,137 @@ says that `skip` leaves one out; a link whose target was skipped is refused
 naming the skip. The builder prints a line for each part it included, `part
 NAME FILE, included by FILE`.
 
-### `[first]`
+### `[[launch]]`
 
-The program the spawner (`[image] spawner`) starts first, with the console's
-terminal as its descriptors 0, 1 and 2, as pid 1. The builder writes it as the
-spawner's build input `launches`, so an image states the program as data
-and not as a Saw file; an image that gives that input a path as well is
-refused. The spawner's declaration must have the input. The process server
-ends, with the first program's status, when that program ends, and the stock
-root ends the machine with it when the spawner's `on-exit` is `"shutdown"`.
+A program the spawner (`[image] spawner`) starts at boot, in an image, a base
+or a part. The builder writes the entries as the spawner's build input
+`launches`, so an image states the programs as data and not as a Saw file; an
+image that gives that input a path as well is refused. The spawner's
+declaration must have the input. The programs are launched in order, and none
+waits for another: a program that needs a server asks it and waits there.
+The order is the base's entries, then the parts' in the order their entries
+come, then the image's own; an entry of the image with the name of an earlier
+one overrides the keys it states and keeps the earlier one's place. A name
+stated twice by the earlier files, or twice by the image, is refused with both
+places. An include's `skip` takes names too, besides archive paths: a name
+leaves out that program of the part it brings, as it does for an archive entry
+(see `[archive]`), and an extending image's `[image] skip` names programs of its
+base. At most 16 entries are launched, which is what `procd` has room for, and
+more is refused; at most one has `terminal`.
 
-- `args` -- list of strings, required. The program's argv. The first is its
-  canonical absolute path, a file of the image's `[archive]` (a package, a
-  file or a link; a directory or a path the archive lacks is refused). Words
-  are printable ASCII.
+- `name` -- name, required. What the image calls it, which overrides and `skip`
+  name.
+- `args` -- list of strings, required unless the entry overrides an earlier
+  one. The program's argv. The first is its canonical absolute path, a file of
+  the image's `[archive]` (a package, a file or a link; a directory or a path
+  the archive lacks is refused). Words are printable ASCII.
 - `env` -- list of strings, optional. Default: none. The program's
   environment, each `NAME=value` with a name. Words are printable ASCII.
+- `terminal` -- boolean, optional. Default `false`. Whether the program has the
+  console's terminal as its descriptors 0, 1 and 2 and its group in front. The
+  others have `/dev/null` as 0 and the console's output as 1 and 2.
+- `on-exit` -- string, optional, `"report"`, `"shutdown"` or `"restart"`.
+  Default `"report"`. `"report"`: the console says how it ended and everything
+  goes on. `"shutdown"`: the process server ends with its status, so the stock
+  root stops the machine when the spawner's own `on-exit` is `"shutdown"`; this
+  is the program an image is there for, and the one that is pid 1 when it is
+  first. `"restart"`: it is launched again after a pause of 1 s that doubles to
+  32 s and starts over once it has run a minute; the console says each
+  restart. The process server ends, with status 0, when every program has been
+  started, none is running or waiting to restart, and no process is left.
+  See `docs/userspace.md`.
+
+A program that cannot be launched is that entry's end, not the process
+server's: `report` says why and goes on, `restart` tries again after the pause,
+and `shutdown` ends the process server.
+
+A whole example: a base that launches the shell, a part that launches the
+network daemon, a part that launches `sshd` and includes the first, and an image
+that includes the second. Including `sshd.toml` launches `sshd` with its
+arguments, and the `network.toml` it includes launches the daemon it needs:
+
+```toml
+# images/box-base.toml: the base, `images/std-arm64.toml`'s servers and rows
+# with the program the image is there for.
+format = 1
+
+[image]
+name = "box-base"
+base = true
+# (board, tick, spawner, console, [limits], [[pool]], [[process]], [[mount]]:
+# as `images/std-arm64.toml` has them)
+
+[archive]
+files = [ { path = "/bin/box", package = "box", std = true } ]
+
+[[launch]]
+name = "shell"
+args = ["/bin/box", "sh"]
+env = ["PATH=/bin", "HOME=/"]
+terminal = true
+on-exit = "shutdown"
+```
+
+```toml
+# images/network.toml: a part
+format = 1
+
+[part]
+name = "network"
+
+[archive]
+files = [ { path = "/bin/netd", package = "netd", std = true } ]
+
+[[launch]]
+name = "netd"
+args = ["/bin/netd"]
+on-exit = "restart"
+```
+
+```toml
+# images/sshd.toml: a part that needs another
+format = 1
+
+[part]
+name = "sshd"
+
+[archive]
+include = [ { file = "images/network.toml" } ]
+files = [
+  { path = "/bin/sshd", package = "sshd", std = true },
+  { path = "/etc/sshd.conf", file = "data/sshd.conf" },
+]
+
+[[launch]]
+name = "sshd"
+args = ["/bin/sshd", "-f", "/etc/sshd.conf"]
+env = ["PATH=/bin"]
+on-exit = "restart"
+```
+
+```toml
+# images/box-arm64.toml: the image
+format = 1
+
+[image]
+name = "box-arm64"
+extends = "images/box-base.toml"
+
+[archive]
+include = [ { file = "images/sshd.toml" } ]
+
+# The image states `sshd` again to change one key; the entry keeps its place.
+[[launch]]
+name = "sshd"
+env = ["PATH=/bin", "LOGLEVEL=debug"]
+```
+
+The programs are launched in the order `shell` (the base's), `netd` (the part
+`sshd.toml` includes, whose entries come before its own), `sshd`: pid 1 is the
+shell, which says `shutdown` and is the init, so the orphans of the others are
+its own while it lives and the machine ends with it. `skip = ["netd"]` in the
+include of `sshd.toml` would leave `netd` out, and the image would run `sshd`
+without it.
 
 ### `[[mount]]`
 
@@ -854,18 +971,21 @@ An image whose `[image]` has `extends` is the base's description with what
 the image states in its place. The base is a description of the same format
 whose `[image]` says `base = true`: the processes, mounts, pools and limits
 that programs of one kind need, with a comment on each number that says what
-it allows. A base extends none, has no `[first]`, and is read, held to its
-board and checked with the tree's descriptions and not built by itself.
+it allows. A base extends none, may state `[[launch]]` entries, and is read,
+held to its board and checked with the tree's descriptions and not built by
+itself.
 
 The image that extends it states:
 
-- `[image] name` and `extends`, and no other key of `[image]`: the board, the
-  tick, the console and the spawner are the base's.
+- `[image] name`, `extends` and `skip`, and no other key of `[image]`: the
+  board, the tick, the console and the spawner are the base's.
 - `[archive] files`, added after the base's entries and the included parts'
   (`[archive] include`). A path the base's archive has is refused by name; a
   link may name one of the base's files.
-- `[first]`, which it must state: a base runs nothing, so an image that
-  extends one and has no `[first]` is refused, at its `extends`.
+- `[[launch]]` entries, added after the base's and the parts', where one of a
+  name the base has overrides the keys it states; `[image] skip` names the
+  base's programs that the image leaves out. An image that comes to no program
+  at all is refused, at its `extends`.
 - `[limits]`: each count it states, and each of its `quota`, replaces the
   base's, and a count it does not state is the base's.
 - `[[pool]]` with `name` and `len`: the length of a pool the base has, which
@@ -893,9 +1013,9 @@ too long, the builder's refusal names those keys, in the image's file.
 
 A part is a file of its own kind, kept beside the images of a product (or the
 sawos tree) and included by images and by other parts (`[archive] include`).
-It states archive entries and what it needs for them, and nothing else: no
-process, mount, limit, pool or first program. It has the `[part]` table that
-says what it is. `build` and `test` of a product's tools, named no image, pass
+It states archive entries and `[[launch]]` entries for them, and nothing else:
+no process, mount, limit or pool. It has the `[part]` table that says what it
+is. `build` and `test` of a product's tools, named no image, pass
 over a part, and one that is named is refused, as a base is. The tree's check
 reads every part.
 
@@ -924,6 +1044,9 @@ product names. A refusal of a part's line names the part's file.
 - `format` -- integer, required. Always `1`.
 - `part` -- table, required. See `[part]`.
 - `archive` -- table, required. The entries and includes of the part.
+- `launch` -- array of `[[launch]]` tables, optional. The programs the part
+  launches: including it launches them. A part's entry cannot state a name an
+  earlier file has: the including image overrides one by stating the name.
 
 ### `[part]`
 

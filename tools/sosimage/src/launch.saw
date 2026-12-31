@@ -1,0 +1,396 @@
+//! `[[launch]]` in an image description, a base or a part: a program `procd`
+//! starts at boot, with its arguments and environment, whether it has the
+//! console's terminal, and what its end does.
+//!
+//!     [[launch]]
+//!     name = "sh"                             # what the image calls it
+//!     args = ["/bin/box", "sh"]               # the first is the program's path
+//!     env = ["PATH=/bin", "HOME=/"]           # optional
+//!     terminal = true                         # optional, default false
+//!     on-exit = "shutdown"                    # optional, default "report"
+//!
+//! The builder writes the entries as the process server's build input
+//! `launches` (`launch_module`), so an image states the programs as data and
+//! not as a Saw file. Each program is a file of the image's archive, which
+//! the image's reader holds it to (`ImageFile.check_launches`); `env` is
+//! `NAME=value` strings, as the spawn record carries them.
+//!
+//! The entries are in the order the image reaches them: a base's, the parts'
+//! in the order their entries come, the image's own. An image (and an image
+//! that extends a base) that states an entry with the name of an earlier one
+//! overrides the keys it states, the entry staying where it was. A part's entry
+//! is left out by the `skip` of the include that brings it (`sosimage.parts`: a
+//! name among the paths). A name stated twice by the earlier files, or twice by
+//! the image, is refused with both places. At most one entry has the terminal
+//! and at most `launch_max()` entries are launched, which is what `procd` has
+//! room for.
+//!
+//! Refused as the table is read: an `args` that is empty or whose first word
+//! is no canonical absolute path, an `env` entry that is not `NAME=value`
+//! with a name, a word with a byte outside printable ASCII, which the
+//! module's string literal is held to, and an `on-exit` that is none of
+//! `report`, `shutdown` and `restart`. `[first]` is refused, with what to
+//! write instead.
+
+import toml.{TomlKind, TomlPosition, TomlTable}
+import sosimage.failure.{BuildError}
+import sosimage.rules.{at_text, check_name, flag, namespace_path_fault, only_keys, refused, strings,
+                       text, toml_refused, where_is}
+
+/// The name of the process server's input this table writes.
+public func launch_input() -> String {
+    "launches"
+}
+
+/// The most entries `procd` launches: `procserve.LAUNCH_MAX`, which this
+/// package, a tool of the host, cannot import.
+public func launch_max() -> Int {
+    16
+}
+
+/// The keys of one `[[launch]]`.
+public func launch_keys() -> Vector<String> {
+    ["name", "args", "env", "terminal", "on-exit"]
+}
+
+/// The values of `on-exit`, in the order `procserve` numbers them.
+public func on_exit_values() -> Vector<String> {
+    ["report", "shutdown", "restart"]
+}
+
+/// The number the module writes for `on-exit` `word`.
+func on_exit_number(word: String) -> Int {
+    var i = 0
+    while i < 3 {
+        if word.equals(on_exit_values().get(i) ?? "") { return i }
+        i = i + 1
+    }
+    0
+}
+
+/// One `[[launch]]`: what it states, and once the entries are merged, what the
+/// program is launched with.
+public struct LaunchEntry {
+    name: String
+    args: Vector<String>
+    env: Vector<String>
+    terminal: Bool
+    /// `""` when the entry states none: `report`, unless an earlier entry of
+    /// the name said another.
+    on_exit: String
+    has_args: Bool
+    has_env: Bool
+    has_terminal: Bool
+    at: TomlPosition
+    /// Where its `args` stand, in `args_file`: an entry the image overrides
+    /// without `args` keeps the earlier file's.
+    args_at: TomlPosition
+    args_file: String
+    /// The file that states it.
+    file: String
+}
+
+@synthesize
+extension LaunchEntry: ExplicitCopy {}
+
+/// Whether `word` holds a byte outside printable ASCII, which the module's
+/// string literal is held to.
+func not_printable(word: String) -> Bool {
+    var i = 0
+    while i < word.len() {
+        let b = word.byte_at(i)
+        if b < 0x20 || b > 0x7E {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+/// Whether `entry` is `NAME=value` with a name.
+func named_value(entry: String) -> Bool {
+    var i = 0
+    while i < entry.len() {
+        if entry.byte_at(i) == 61 {
+            return i > 0
+        }
+        i = i + 1
+    }
+    false
+}
+
+/// The refusal of `[first]`, which `[[launch]]` replaced.
+public func first_refused(file: String, at: TomlPosition) -> BuildError {
+    refused(file, at,
+            "[first] is gone: write the program as a [[launch]] entry, `[[launch]]` with `name = \"NAME\"`, the same `args` and `env`, `terminal = true` and `on-exit = \"shutdown\"` for what [first] did: the program with the console's terminal whose end ends the machine")
+}
+
+/// Reads the `[[launch]]` entries of `root` in the file `file`.
+public func read_launches(root: &TomlTable,
+                          file: String) -> Result<Vector<LaunchEntry>, BuildError> {
+    var out = Vector<LaunchEntry>()
+    let _ = try root.expect("launch", TomlKind.Array) catch {
+        return toml_refused(file, error)
+    }
+    if let list = root.array("launch") {
+        var i = 0
+        while i < list.len() {
+            if let t = list.table(i) {
+                try! out.push(try read_launch(&t, file))
+            } else {
+                return refused(file, list.position(i) ?? list.defined_at(),
+                               "`launch` is an array of tables: write each as [[launch]]")
+            }
+            i = i + 1
+        }
+    }
+    return move out
+}
+
+/// Reads one `[[launch]]` table.
+func read_launch(t: &TomlTable, file: String) -> Result<LaunchEntry, BuildError> {
+    let known = launch_keys()
+    try only_keys(&t, &known, file, "[[launch]]")
+    let at = t.defined_at()
+    let name = try text(&t, "name", file)
+    try check_name(name, file, where_is(&t, "name"), "a launched program's name")
+    var args = Vector<String>()
+    var args_at = at
+    var has_args = false
+    if t.contains("args") {
+        args_at = where_is(&t, "args")
+        args = try strings(&t, "args", file)
+        has_args = true
+        if args.len() == 0 {
+            return refused(file, args_at,
+                           "`args` in [[launch]] `{name}` is empty: its first word is the program's path")
+        }
+        let path = args.get(0) ?? ""
+        let fault = namespace_path_fault(path, false)
+        if not fault.is_empty() {
+            return refused(file, args_at,
+                           "the program `{path}` in `args` of [[launch]] `{name}` {fault}: the first word is the program's canonical absolute path in the archive")
+        }
+        var k = 0
+        while k < args.len() {
+            if not_printable(args.get(k) ?? "") {
+                return refused(file, args_at,
+                               "word {k} of `args` in [[launch]] `{name}` holds a byte outside printable ASCII")
+            }
+            k = k + 1
+        }
+    }
+    var env = Vector<String>()
+    var has_env = false
+    if t.contains("env") {
+        env = try strings(&t, "env", file)
+        has_env = true
+        var k = 0
+        while k < env.len() {
+            let entry = env.get(k) ?? ""
+            if not named_value(entry) {
+                return refused(file, where_is(&t, "env"),
+                               "`{entry}` in `env` of [[launch]] `{name}` is not `NAME=value` with a name")
+            }
+            if not_printable(entry) {
+                return refused(file, where_is(&t, "env"),
+                               "`{entry}` in `env` of [[launch]] `{name}` holds a byte outside printable ASCII")
+            }
+            k = k + 1
+        }
+    }
+    var terminal = false
+    var has_terminal = false
+    if t.contains("terminal") {
+        terminal = try flag(&t, "terminal", false, file)
+        has_terminal = true
+    }
+    var on_exit = ""
+    if t.contains("on-exit") {
+        on_exit = try text(&t, "on-exit", file)
+        let values = on_exit_values()
+        var found = false
+        var k = 0
+        while k < values.len() {
+            if on_exit.equals(values.get(k) ?? "") { found = true }
+            k = k + 1
+        }
+        if not found {
+            return refused(file, where_is(&t, "on-exit"),
+                           "`on-exit` of [[launch]] `{name}` is \"{on_exit}\", not one of \"report\", \"shutdown\", \"restart\"")
+        }
+    }
+    return LaunchEntry(name: name, args: move args, env: move env, terminal: terminal,
+                                  on_exit: on_exit, has_args: has_args,
+                                  has_env: has_env, has_terminal: has_terminal, at: at,
+                                  args_at: args_at, args_file: file, file: file)
+}
+
+/// The entries `earlier` (a base's and the parts', in order, each name once)
+/// and `own` (the image's) come to: an own entry of a name `earlier` has
+/// overrides the keys it states; the rest follow in the image's order. Refused:
+/// a name stated twice in `earlier` or in `own`, an entry that never states
+/// `args`, a second terminal, and more entries than `launch_max()`.
+public func merge_launches(earlier: &Vector<LaunchEntry>, own: &Vector<LaunchEntry>,
+                           file: String) -> Result<Vector<LaunchEntry>, BuildError> {
+    var out = Vector<LaunchEntry>()
+    var i = 0
+    while i < earlier.len() {
+        let e = earlier[i].copy()
+        i = i + 1
+        var k = 0
+        while k < out.len() {
+            let other = out[k].copy()
+            if other.name.equals(e.name) {
+                return refused(e.file, e.at,
+                               "the launched program `{e.name}` is stated here and at {at_text(other.file, other.at)}: a name is one program, and the image overrides an earlier entry by stating the name")
+            }
+            k = k + 1
+        }
+        try! out.push(e.copy())
+    }
+    var stated = Vector<String>()
+    var j = 0
+    while j < own.len() {
+        let e = own[j].copy()
+        j = j + 1
+        var k = 0
+        while k < j - 1 {
+            if own[k].name.equals(e.name) {
+                return refused(file, e.at,
+                               "the launched program `{e.name}` is stated twice in the image, here and at {at_text(file, own[k].at)}")
+            }
+            k = k + 1
+        }
+        var found = -1
+        k = 0
+        while k < out.len() {
+            if out[k].name.equals(e.name) { found = k }
+            k = k + 1
+        }
+        if found < 0 {
+            try! out.push(e.copy())
+            continue
+        }
+        var one = out[found].copy()
+        if e.has_args {
+            one.args = e.args.copy()
+            one.args_at = e.args_at
+            one.args_file = e.args_file
+            one.has_args = true
+        }
+        if e.has_env { one.env = e.env.copy() }
+        if e.has_terminal { one.terminal = e.terminal }
+        if not e.on_exit.is_empty() { one.on_exit = e.on_exit }
+        one.file = e.file
+        one.at = e.at
+        out[found] = move one
+    }
+    var terminals = 0
+    var n = 0
+    while n < out.len() {
+        let e = out[n].copy()
+        n = n + 1
+        if not e.has_args {
+            return refused(e.file, e.at,
+                           "[[launch]] `{e.name}` has no `args`: the first of them is the program's path")
+        }
+        if e.terminal {
+            terminals = terminals + 1
+            if terminals > 1 {
+                return refused(e.file, e.at,
+                               "[[launch]] `{e.name}` has the terminal, and so does another: at most one program has the console's terminal as its descriptors and its group in front")
+            }
+        }
+    }
+    if out.len() > launch_max() {
+        let e = out[launch_max()].copy()
+        return refused(e.file, e.at,
+                       "[[launch]] `{e.name}` is the {out.len()}th program launched, and `procd` has room to launch {launch_max()}")
+    }
+    return move out
+}
+
+/// A word as a string literal of the module: a backslash, a quote and a
+/// brace are escaped, since a brace starts an interpolation.
+func literal(word: String) -> String {
+    var out = "\""
+    var i = 0
+    while i < word.len() {
+        let b = word.byte_at(i)
+        if b == 0x5C || b == 0x22 || b == 0x7B || b == 0x7D {
+            out = "{out}\\"
+        }
+        out = "{out}{word.substring(i, i + 1)}"
+        i = i + 1
+    }
+    return "{out}\""
+}
+
+/// The lines of one function of the module that returns the strings `words`
+/// of every entry `which` picks.
+func strings_function(out: &var Vector<String>, name: String, doc: String,
+                      entries: &Vector<LaunchEntry>, args: Bool) {
+    try! out.push(doc)
+    try! out.push("public func {name}(run: Int) -> Vector<String> \{")
+    try! out.push("    var out = Vector<String>()")
+    var r = 0
+    while r < entries.len() {
+        let e = entries[r].copy()
+        try! out.push("    if run == {r} \{")
+        let words = if args { e.args.copy() } else { e.env.copy() }
+        var i = 0
+        while i < words.len() {
+            try! out.push("        try! out.push({literal(words.get(i) ?? "")})")
+            i = i + 1
+        }
+        try! out.push("    \}")
+        r = r + 1
+    }
+    try! out.push("    move out")
+    try! out.push("\}")
+}
+
+/// The text of the module `launches` for `entries`: the shape `svc-proc`'s
+/// build input has.
+public func launch_module(entries: &Vector<LaunchEntry>) -> Vector<String> {
+    var out = Vector<String>()
+    try! out.push("//! The programs of the image, written by the image builder from `[[launch]]`.")
+    try! out.push("")
+    try! out.push("/// How many programs `procd` launches at its start.")
+    try! out.push("public static COUNT: Int = {entries.len()}")
+    try! out.push("")
+    strings_function(&var out, "args", "/// The argv of program `run`, argv[0] the path it is opened at.",
+                     &entries, true)
+    try! out.push("")
+    strings_function(&var out, "envs", "/// Its environment, each string `NAME=value`.", &entries, false)
+    try! out.push("")
+    try! out.push("/// Whether program `run` has the console's terminal as its descriptors and")
+    try! out.push("/// its group in front.")
+    try! out.push("public func terminal(run: Int) -> Bool \{")
+    var r = 0
+    while r < entries.len() {
+        if entries[r].terminal {
+            try! out.push("    if run == {r} \{ return true \}")
+        }
+        r = r + 1
+    }
+    try! out.push("    false")
+    try! out.push("\}")
+    try! out.push("")
+    try! out.push("/// What the end of program `run` does: 0 reports it, 1 stops `procd` with its")
+    try! out.push("/// status, 2 launches it again.")
+    try! out.push("public func on_exit(run: Int) -> Int \{")
+    r = 0
+    while r < entries.len() {
+        let e = entries[r].copy()
+        let number = on_exit_number(e.on_exit)
+        if number != 0 {
+            try! out.push("    if run == {r} \{ return {number} \}")
+        }
+        r = r + 1
+    }
+    try! out.push("    0")
+    try! out.push("\}")
+    return move out
+}

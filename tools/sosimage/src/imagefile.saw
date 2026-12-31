@@ -57,7 +57,7 @@
 //! `uartproto`.
 
 import toml.{TomlKind, TomlPosition, TomlTable}
-import sosimage.archive.{ArchiveEntry, ArchiveKind, read_std, read_time, archive_dirs, archive_entry_keys, archive_table_keys,
+import sosimage.archive.{ArchiveEntry, ArchiveKind, Skipped, read_std, read_time, archive_dirs, archive_entry_keys, archive_table_keys,
                          check_entries_skipping, read_archive_entries}
 import sosimage.parts.{Merged, include_keys, own_entries}
 import sosimage.mounts.{check_ring, MountEntry, MountPoint, mount_table_keys, read_mount}
@@ -68,7 +68,8 @@ import sosimage.declaration.{band_names, read_bands, read_cores, BootRecord, Dec
                              read_rights}
 import sosimage.envinput.{ssid_variable, wifi_from_environment}
 import sosimage.failure.{BuildError}
-import sosimage.first.{FirstProgram, first_input, first_table_keys, read_first}
+import sosimage.launch.{LaunchEntry, first_refused, launch_input, launch_keys, merge_launches,
+                        read_launches}
 import sosimage.heapsize.{first_growth}
 import sosimage.hex.{hex}
 import sosimage.layout.{choose_range}
@@ -194,9 +195,9 @@ public struct ImageFile {
     /// `[image] extends`: the base this image was merged over (`sosimage.extend`),
     /// as the image names it; empty when it extends none.
     extends: String
-    /// `[first]`, when `has_first`.
-    has_first: Bool
-    first: FirstProgram
+    /// The programs `procd` launches, in order: the base's, the parts' and the
+    /// image's own `[[launch]]` entries, merged.
+    launches: Vector<LaunchEntry>
     /// What an image that extends states in place of its base's, as
     /// `KEY` (in `value`) and where it is written, for a refusal to name.
     overrides: Vector<Entry>
@@ -341,6 +342,9 @@ extension ImageFile {
     /// `read`, with the parts the image includes (`included`).
     public static func read_parts(root: &TomlTable, file: String, board: &Board, grain: UInt64,
                                   included: &Merged) -> Result<ImageFile, BuildError> {
+        if let f = root.table("first") {
+            return first_refused(file, f.defined_at())
+        }
         let top_keys = image_description_keys()
         try only_keys(&root, &top_keys, file, "an image description")
         try check_format(&root, file)
@@ -403,17 +407,8 @@ extension ImageFile {
             has_limits = true
         }
 
-        var has_first = false
-        var first = FirstProgram.none()
-        try expect_table(&root, "first", file)
-        if let f = root.table("first") {
-            if base {
-                return refused(file, f.defined_at(),
-                               "[first] is in a base, which no one runs: the image that extends it states its first program")
-            }
-            first = try read_first(&f, file)
-            has_first = true
-        }
+        let own_launches = try read_launches(&root, file)
+        let launches = try merge_launches(&included.launches, &own_launches, file)
 
         var keys = Vector<KeyChoice>()
         try expect_table(&root, "keys", file)
@@ -671,7 +666,7 @@ extension ImageFile {
                          console: console, console_at: console_at,
                          spawner: spawner, spawner_at: spawner_at, arena: arena,
                          heap_ram: heap_ram, base: base, extends: "",
-                         has_first: has_first, first: move first,
+                         launches: move launches,
                          overrides: Vector<Entry>(), has_limits: has_limits, limits: move limits,
                          keys: move keys,
                          stock: stock,
@@ -687,36 +682,51 @@ extension ImageFile {
                          row_devices: move row_devices, row_pools: move row_pools,
                          has_archive: has_archive, archive: move archive, archive_at: archive_at,
                          archive_time: archive_time, mounts: move mounts)
-        try image.check_first()
+        try image.check_launches(&included.skipped)
         return move image
     }
 
-    /// Holds `[first]` to the image: it needs a spawner, and its program is a
-    /// file of the archive.
-    public func check_first(&self) -> Result<Void, BuildError> {
-        if not self.has_first {
-            return
-        }
-        if self.spawner == None {
-            return refused(self.file, self.first.at,
-                           "[first] is the program the process server starts, and the image names no `spawner` in [image]: name the process server there")
-        }
-        let path = self.first.args.get(0) ?? ""
-        var i = 0
-        while i < self.archive.len() {
-            let entry = self.archive.get(i)!
-            i = i + 1
-            if not entry.path.equals(path) {
-                continue
+    /// Holds `[[launch]]` to the image: it needs a spawner, and each program
+    /// is a file of the archive. `skipped` is what the includes left out, which
+    /// a program that is gone by its path is told.
+    public func check_launches(&self, skipped: &Vector<Skipped>) -> Result<Void, BuildError> {
+        var n = 0
+        while n < self.launches.len() {
+            let entry = self.launches[n].copy()
+            n = n + 1
+            if self.spawner == None {
+                return refused(entry.file, entry.at,
+                               "[[launch]] `{entry.name}` is a program the process server starts, and the image names no `spawner` in [image]: name the process server there")
             }
-            if entry.kind == ArchiveKind.Dir {
-                return refused(self.file, self.first.args_at,
-                               "the first program `{path}` is a directory of the archive")
+            let path = entry.args.get(0) ?? ""
+            var found = false
+            var i = 0
+            while i < self.archive.len() {
+                let e = self.archive.get(i)!
+                i = i + 1
+                if not e.path.equals(path) {
+                    continue
+                }
+                if e.kind == ArchiveKind.Dir {
+                    return refused(entry.args_file, entry.args_at,
+                                   "the program `{path}` of [[launch]] `{entry.name}` is a directory of the archive")
+                }
+                found = true
             }
-            return
+            if not found {
+                var left = ""
+                var s = 0
+                while s < skipped.len() {
+                    if (skipped.get(s)!).path.equals(path) {
+                        left = "; `{path}` was left out by the `skip` at {(skipped.get(s)!).place}: to leave the program out, skip its name, `{entry.name}`, too"
+                    }
+                    s = s + 1
+                }
+                return refused(entry.args_file, entry.args_at,
+                               "the program `{path}` of [[launch]] `{entry.name}` is no entry of the archive: the program is a file the image's archive holds{left}")
+            }
         }
-        return refused(self.file, self.first.args_at,
-                       "the first program `{path}` is no entry of the archive: the program is a file the image's archive holds")
+        return
     }
 
     /// The process named `name`.
@@ -737,7 +747,7 @@ extension ImageFile {
 /// The keys of an image description's top level.
 public func image_description_keys() -> Vector<String> {
     ["format", "image", "limits", "keys", "root", "system", "setup", "process",
-     "pool", "rows", "archive", "mount", "first"]
+     "pool", "rows", "archive", "mount", "launch"]
 }
 
 /// The keys of `[image]`.
@@ -799,7 +809,7 @@ public func image_tables() -> Vector<KeyTable> {
     try! out.push(KeyTable.of("[archive] files", archive_entry_keys()))
     try! out.push(KeyTable.of("[archive] include", include_keys()))
     try! out.push(KeyTable.of("[[mount]]", mount_table_keys()))
-    try! out.push(KeyTable.of("[first]", first_table_keys()))
+    try! out.push(KeyTable.of("[[launch]]", launch_keys()))
     return move out
 }
 
@@ -1113,8 +1123,8 @@ public enum InputSource {
     /// has no path.
     case Mounts,
     /// The builder: the module `launches` of the spawner, written from the
-    /// image's `[first]`. It has no path.
-    case First
+    /// image's `[[launch]]` entries. It has no path.
+    case Launches
 }
 
 @synthesize
@@ -1150,9 +1160,9 @@ public struct Bindings {
     /// Each mount, in the image's order, with the tag its host's handle is
     /// given under.
     mount_points: Vector<MountPoint>
-    /// The image's `[first]`, which the module of `InputSource.First` is
-    /// written from.
-    first: FirstProgram
+    /// The image's launched programs, which the module of
+    /// `InputSource.Launches` is written from.
+    launches: Vector<LaunchEntry>
 }
 
 @synthesize
@@ -1200,7 +1210,7 @@ public func bind(image: &ImageFile, board: &Board, decls: &Vector<Declaration>,
     try console_right(&image, &decls)
     try spawner_right(&image, &decls)
     try servers_end_stated(&image, &decls)
-    try first_held(&image, &decls)
+    try launches_held(&image, &decls)
     try bind_archive(&image, &decls)
     let mount_points = try bind_mounts(&image, &decls)
 
@@ -1235,7 +1245,7 @@ public func bind(image: &ImageFile, board: &Board, decls: &Vector<Declaration>,
     }
     return Bindings(windows: move windows, inputs: move values, ranges: move ranges,
                     heaps: move heaps, notes: move notes, mount_points: move mount_points,
-                    first: image.first.copy())
+                    launches: image.launches.copy())
 }
 
 /// `bind` for the heaps of `process`, whose declaration is `d`, appended to
@@ -1412,13 +1422,13 @@ func bind_process(image: &ImageFile, board: &Board, d: &Declaration,
                                         source: InputSource.Mounts))
             continue
         }
-        if input.equals(first_input()) && image.has_first && is_spawner(&image, process.name) {
+        if input.equals(launch_input()) && image.launches.len() > 0 && is_spawner(&image, process.name) {
             if let given = image.entry(&image.inputs, process.name, input) {
-                return refused(file, given.at, "`{input}` of the process {process.name} is given a path, and the image has a [first], which the builder writes it from: an image states one of them")
+                return refused(file, given.at, "`{input}` of the process {process.name} is given a path, and the image has [[launch]] entries, which the builder writes it from: an image states one of them")
             }
             try! values.push(InputValue(process: process.name, input: input, path: "",
-                                        source: InputSource.First))
-            try! notes.push("{process.name}: input `{input}` from [first]")
+                                        source: InputSource.Launches))
+            try! notes.push("{process.name}: input `{input}` from [[launch]]")
             continue
         }
         let board_value = board_value_of(&board, &windows, process.name, input)
@@ -1462,10 +1472,10 @@ func is_spawner(image: &ImageFile, name: String) -> Bool {
     false
 }
 
-/// Holds `[first]` to the spawner's declaration: the process server has the
+/// Holds `[[launch]]` to the spawner's declaration: the process server has the
 /// input it is written to.
-func first_held(image: &ImageFile, decls: &Vector<Declaration>) -> Result<Void, BuildError> {
-    if not image.has_first {
+func launches_held(image: &ImageFile, decls: &Vector<Declaration>) -> Result<Void, BuildError> {
+    if image.launches.len() == 0 {
         return
     }
     guard let spawner = image.spawner else {
@@ -1475,10 +1485,11 @@ func first_held(image: &ImageFile, decls: &Vector<Declaration>) -> Result<Void, 
         return
     }
     borrow let d = decls[n] {
-        if not holds(&d.inputs, first_input()) {
+        if not holds(&d.inputs, launch_input()) {
             let process = image.processes.get(n)!
-            return refused(image.file, image.first.at,
-                           "[first] is written to the input `{first_input()}`, which the spawner {spawner}'s package {process.package} does not have: its inputs are {inputs_listed(&d)}")
+            let first = image.launches[0].copy()
+            return refused(first.file, first.at,
+                           "[[launch]] is written to the input `{launch_input()}`, which the spawner {spawner}'s package {process.package} does not have: its inputs are {inputs_listed(&d)}")
         }
     }
     return

@@ -1,6 +1,58 @@
 format = 1
 
 [[case]]
+name = "launch_shutdown"
+# `shutdown` with a status: the last program ends with 7 and `procd` ends with
+# its status word, which root says; the `report` program before it is no end.
+arches = ["arm64"]
+image-file = { arm64 = "launch_shutdown_arm64.toml" }
+timeout-s = 120
+expect-out = [
+  "{banner}",
+  "launch-probe: made /tmp/first",
+  "launch-probe: bye",
+  "root: procd ended status=67328",
+]
+# A machine that ends with a status that is not success says so: 1.
+expect-clean-exit = false
+expect-status = 1
+
+[[case]]
+name = "launch_restart"
+# `restart`: the program counts its starts in a file of `/tmp`, ends with 1
+# until the third, and the other program waits for the file the third makes
+# and ends the image. The console says each restart and the starts come in
+# order; how long the pauses were is never asserted.
+arches = ["arm64"]
+image-file = { arm64 = "launch_restart_arm64.toml" }
+timeout-s = 120
+expect-out = [
+  "{banner}",
+  "launch-probe: start 1",
+  "; launched again in 1 s",
+  "SOS procd: restart /bin/probe: pid ",
+  "launch-probe: start 2",
+  "; launched again in 2 s",
+  "launch-probe: start 3",
+  "launch-probe: saw /tmp/starts.done",
+  "root: procd ended status=65536",
+]
+
+[[case]]
+name = "launch_restart_mutant_once"
+# A `restart` that does not launch again: the second start never comes.
+like = "launch_restart"
+timeout-s = 40
+timeout-red = "the program that waits for the third start waits for ever, and only the harness's timeout ends it"
+red-by = ["QEMU hung"]
+
+[[case.mutate]]
+package = "drivers/procserve"
+file = "src/launch.saw"
+old = "            self.entries[entry].state = STATE_WAITING"
+new = "            self.entries[entry].state = STATE_ENDED"
+
+[[case]]
 name = "launch_daemons"
 # A first program that is a daemon with `report` (pid 1, and no init), one with
 # `restart` that counts its starts in a file of `/tmp` and stays at its third,
@@ -43,8 +95,12 @@ new = "            return true\n"
 
 [[case]]
 name = "launch_orphans"
-# Two programs that report, the first leaving an orphan that ends last: the
-# machine is at rest when the orphan has ended, which `procd` says after it.
+# Two programs that report, the first leaving an orphan that ends last. The
+# second waits for the end of the first by asking `procd` for it (`kill -0 1`
+# answers `ESRCH` once `procd` has read the death, and its line is said by
+# then), so it runs after a `report` and the machine is not at rest: the image
+# goes on. The orphan waits for the file the second makes, and the machine is
+# at rest when the orphan has ended, which `procd` says after it.
 arches = ["arm64"]
 image-file = { arm64 = "launch_orphans_arm64.toml" }
 timeout-s = 120
@@ -53,10 +109,24 @@ expect-out = [
   "a done",
   "/bin/sh (1): exited with 0",
   "b done",
-  "/bin/sh (2): exited with 0",
   "orphan done",
   "root: procd ended status=65536",
 ]
+# `procd` says the second's end when it reads it, before or after the orphan's
+# line.
+expect-groups = [["/bin/sh (2): exited with 0"]]
+
+[[case]]
+name = "launch_orphans_mutant_report"
+# A `report` that ends the machine: the second program never runs.
+like = "launch_orphans"
+red-by = ["missing expected output 'b done'"]
+
+[[case.mutate]]
+package = "drivers/procserve"
+file = "src/launch.saw"
+old = "        self.entries[entry].state = STATE_ENDED\n        Fate.Report"
+new = "        self.stopping = true\n        self.status = status\n        self.entries[entry].state = STATE_ENDED\n        Fate.Report"
 
 [[case]]
 name = "launch_orphans_mutant_rest"
@@ -116,3 +186,34 @@ package = "drivers/procserve"
 file = "src/launch.saw"
 old = "            self.entries[entry].state = STATE_WAITING"
 new = "            self.entries[entry].state = STATE_ENDED"
+
+[[case]]
+name = "launch_merged"
+# The three merged: the base launches `shell` (the program the image is there
+# for), the part it includes launches `daemon`, the include skips `unwanted` by
+# its name, and the image states `daemon` again to end with 4 and not the
+# part's 5. The shell waits for the file the daemon makes; the skipped program
+# never runs.
+arches = ["arm64"]
+image-file = { arm64 = "launch_merged_arm64.toml" }
+timeout-s = 120
+expect-out = [
+  "{banner}",
+  "launch-probe: made /tmp/part",
+  "root: procd ended status=65536",
+]
+# The shell sees the file whether or not `procd` has said how the daemon ended.
+expect-groups = [["/bin/probe (2): exited with 4"], ["launch-probe: saw /tmp/part"]]
+expect-absent = ["never-runs", "stopped"]
+
+[[case]]
+name = "launch_merged_mutant_unskipped"
+# The include no longer skips `unwanted`: it runs.
+like = "launch_merged"
+red-by = ["never-runs"]
+
+[[case.mutate]]
+package = "tests/images"
+file = "launch_merged_arm64.toml"
+old = ", skip = [\"unwanted\"]"
+new = ""
