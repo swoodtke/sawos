@@ -320,24 +320,45 @@ _GIT_LOCAL_ENV = (
     "GIT_INDEX_FILE", "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE",
     "GIT_PREFIX", "GIT_SHALLOW_FILE", "GIT_COMMON_DIR",
 )
+# The variables that decide what a new repository is made from, each of which
+# stands over the setting that `_git_argv` gives.
+_GIT_NEW_REPOSITORY_ENV = ("GIT_TEMPLATE_DIR", "GIT_DEFAULT_HASH")
 
 
 def _git_environment():
-    """The caller's environment without the variables that name a repository."""
-    return {k: v for k, v in os.environ.items() if k not in _GIT_LOCAL_ENV}
+    """The caller's environment without the variables that name a repository or
+    what a new one is made from, and without the system's attributes file."""
+    env = {k: v for k, v in os.environ.items()
+           if k not in _GIT_LOCAL_ENV + _GIT_NEW_REPOSITORY_ENV}
+    env["GIT_ATTR_NOSYSTEM"] = "1"
+    return env
 
 
 def _git_argv(args):
-    """`git ARGS` with line-ending conversion and hooks off.
+    """`git ARGS` with every setting that changes a checkout's bytes turned off.
 
     The one place a git command line is made: the checkout of a pinned commit
-    must be the bytes of the commit, whatever the user's `core.autocrlf` says,
-    and runs no hook the user's templates or configuration name. (SL-1511)
+    must be the bytes of the commit, whatever the person's settings say, and
+    runs no hook their templates or configuration name. Closed: line-ending
+    conversion (`core.autocrlf`, `core.eol`), an attributes file of the
+    person's (`core.attributesFile`) or one a template copies into the new
+    repository (`init.templateDir`), the system's attributes file
+    (`GIT_ATTR_NOSYSTEM`, in `_git_environment`), symlinks written as files
+    (`core.symlinks`), hooks, and a default of another object format, whose
+    repository cannot fetch the commit (`init.defaultObjectFormat`). Left open: `filter.*` (the commit's own
+    `.gitattributes` names the filter, and which one is the person's), `url.*.insteadOf`
+    and credentials (a mirror is the person's to choose), `core.fileMode` and
+    `core.protectNTFS` (neither changes a byte written on a POSIX host) and
+    `safe.directory` (it refuses a repository, it writes nothing). (SL-1523)
 
     ENTRY POINTS:
         _fetch
     """
-    return ["git", "-c", "core.autocrlf=false", "-c", "core.hooksPath=/dev/null",
+    return ["git",
+            "-c", "core.autocrlf=false", "-c", "core.eol=lf",
+            "-c", "core.attributesFile=/dev/null", "-c", "init.templateDir=",
+            "-c", "init.defaultObjectFormat=sha1",
+            "-c", "core.symlinks=true", "-c", "core.hooksPath=/dev/null",
             *args[1:]]
 
 

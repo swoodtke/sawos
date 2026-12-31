@@ -684,7 +684,9 @@ terminal's settings are `Unsupported`, each in the form the ABI gives it (a
 negative tag; `rt/stdport/src/unsupported.saw`). What a Saw program cannot do
 here is that file's answers and the `network` group, and `tools/seamtags.py`
 holds each export of the runtime to answering a failure with the raw code
-stamped. No child stops here, so `Child.wait_change` answers its end alone.
+stamped. No child stops here, so `Child.wait_change` answers its end alone, and
+`Command.in_foreground` is refused (`InvalidArgument`): a shell starts its job
+and calls `set_foreground_group`.
 
 **Its threads** (`Thread.spawn`, `join` and `detach`, a `Mutex` and a `Channel`
 between them) are kernel threads of the process, each on a stack of 512 KiB from
