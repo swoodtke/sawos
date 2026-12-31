@@ -65,27 +65,52 @@
 // this server, and only the image's own clients share the connection a `Serve`
 // goes on, so the call is one round of the other's turns.
 //
-// # The first programs
+// # The launched programs
 //
-// A thread of its own launches each program of `firstprograms` as a client of
+// A thread of its own launches each program of `launches` as a client of
 // `procd`, over a connection no process owns that is made for it: it opens the
 // program through the `namespaced` inlet, asks its `Image`, and sends the
 // spawn as any client does, so the program starts with the spawn right. The
-// real external connection is attached to the
-// Waiter once the thread is done, so every first program's attachments are
-// older than it.
+// programs are launched in order, and none waits for another. A program that
+// is spawned over this connection has no parent, so `procd` holds it, and the
+// core is told which entry it is (`launching`, read from `LAUNCH_ENTRY` when
+// the spawn arrives). The real external connection is attached to the Waiter
+// once the thread says, through an Event, that every program is launched, so
+// every launched program's attachments are older than it.
 //
-// Each program is given the terminal, `/dev/console` opened through the same
-// inlet, as fds 0, 1 and 2: one description, the connection `open` returned
-// and two siblings of it, sent as the spawn's `SpawnFds`. The first program,
-// pid 1, leads the terminal's foreground group, which `procd` sets with
-// `TIOCSPGRP` on the description before the spawn goes; the group is the
-// program's own pid, which a process with no parent leads. A terminal that does
-// not open (an image with no `/dev`, or no `ttyd`) leaves the program with no
-// fds and a line that says what `open` answered. The launching thread's
-// handles on the way (the file's connection, the terminal and its siblings) are
-// within the allowance of the half-built spawn they become, which the first
-// program's three fds leave nearly all of.
+// What the end of a program does is its entry's `on_exit`, which `procserve`
+// decides (`Procd.settle`): `report` says so on the console, `shutdown` ends
+// `procd` with the program's status word, and `restart` launches it again
+// once a pause is over. The pause runs on a Timer attached to the loop's
+// Waiter, so nothing waits for it; when it is over the loop asks the launching
+// thread, through a second Event and a Waiter of the thread's own, to launch
+// the entry again, which it does as it did at the start, so a program that
+// restarts is given what it had, its terminal included, and a new pid. A
+// thread that has nothing to restart ends once it has launched everything.
+//
+// Each program is given its descriptors: the terminal, `/dev/console` opened
+// through the same inlet, as fds 0, 1 and 2 for the entry that says
+// `terminal`: one description, the connection `open` returned and two siblings
+// of it, sent as the spawn's `SpawnFds`; and for the others `/dev/null` as fd
+// 0 and the console opened for writing as fds 1 and 2. The program that is
+// launched first at boot is pid 1 and leads the terminal's foreground group,
+// which `procd` sets with `TIOCSPGRP` on the description before the spawn
+// goes; the group is the program's own pid, which a process with no parent
+// leads. A terminal program that is launched later (it is not the first entry,
+// or it restarts) is given the group of its pid as soon as it has one, the
+// pid being unknown before; the window before it is set closes with the
+// spawn's own flag for the foreground (job control). A descriptor that does not open (an image with no
+// `/dev`, or no `ttyd`) leaves the program with no fds and a line that says
+// what `open` answered. The launching thread's handles on the way (the file's
+// connection and the descriptors' three, and the terminal's fourth) are within
+// the allowance of the half-built spawn they become, which the program's three
+// fds leave nearly all of.
+//
+// A program that cannot be launched (its file does not open, its spawn is
+// refused) is that entry's end, with status 1, and the launching thread says
+// why: `report` goes on with the next entry, `restart` is owed another try
+// after the pause, and `shutdown` ends `procd`. What stops `procd` is a failure
+// of its own: its clock, its Timer, its Events.
 //
 // # Handles that ride in
 //
@@ -104,18 +129,20 @@
 // # The end
 //
 // The process ends, exit 0, when the external connection has no client end
-// left and no process is live. When the build input `firstprograms` names
-// programs it is the init: it ends with the status of pid 1, the first of
-// them, when that ends. When the build input `procdlog` says so, each
-// time a process ends it prints its status word and what the server still
-// holds: the half-built spawns, the handles that rode in and the records. A
-// process that ends with a spawn half built leaves none of them.
+// left and no process is live. When the build input `launches` names programs
+// it is the init, and ends when the programs say: with the status word of the
+// first to end that says `shutdown`, or with 0 once every program has ended,
+// none is owed a restart and no process is left. When the build input
+// `procdlog` says so, each time a process ends it prints its status word and
+// what the server still holds: the half-built spawns, the handles that rode in
+// and the records. A process that ends with a spawn half built leaves none of
+// them.
 
 import sos.rt.{console_attached}
-import sos.{AttachMode, IoMemory, Mapping, MapAccess, Memory, MemoryRight,
+import sos.{AttachMode, Clock, Event, IoMemory, Mapping, MapAccess, Memory, MemoryRight,
             PipeAreas, PipeHandles, PipeInlet, PipeInletRight, PipeMsg, PipeOutlet, PipeOutletRight, PipeRequest,
             PIPE_BODY_BYTES, PIPE_MSG_HANDLES, Pool, PoolRight, Process, ProcessRight, QuotaKind,
-            SosStatus, SystemRight, WaitResult, Waiter}
+            SosStatus, SystemRight, Timer, WaitResult, Waiter}
 import nsproto
 import procproto
 import procproto.{AREA_LEN_MAX, Areas, BlockBuilder, BlockError, BlockInfo, ProcBody, ProcOp, ProcRequest, Errno,
@@ -123,12 +150,12 @@ import procproto.{AREA_LEN_MAX, Areas, BlockBuilder, BlockError, BlockInfo, Proc
                   TAG_NAMESPACE, TAG_PIPED, TAG_POOL, TAG_PROC, TAG_RECORD, TAG_SIGNALS,
                   TAG_SYSTEM, fd_tag, parse_block, piece_len, write_header}
 import procserve
-import procserve.{ChildSpec, CopyError, DeathRecord, Handle, Host, Line, Procd, Served}
+import procserve.{ChildSpec, CopyError, DeathRecord, Handle, Host, Line, LAUNCH_MAX, ON_RESTART, Procd, Served}
 import procserve.host.{HandleKind}
 import sosmain
 import childpipes
 import procdlog.{per_death}
-import firstprograms.{COUNT, args, envs}
+import launches.{COUNT, args, envs, on_exit, terminal}
 
 static_assert(procproto.BODY_BYTES == PIPE_BODY_BYTES, "the wire's body is the kernel's")
 static_assert(nsproto.SERVED_MAX >= 2 * PROCS_MAX,
@@ -141,6 +168,9 @@ static TAG_USERS: UInt = 4
 static TAG_RTC: UInt = 5
 static TAG_NS: UInt = 6
 
+/// The launching thread's Event, and the Timer a restart's pause runs on.
+static KEY_LAUNCHER: UInt = 4
+static KEY_TIMER: UInt = 5
 static KEY_CONN: UInt = 16
 /// A process's death is attached under `KEY_PROC + slot`, its slot in the
 /// host's table.
@@ -1074,6 +1104,8 @@ func memory_handle(id: Int, rights: UInt32) -> Handle {
 
 struct Shell {
     core: Procd<KernelHost>,
+    /// The core's number for the launching thread's connection, or -1.
+    launcher: Int,
 }
 
 extension Shell: NoCopy {}
@@ -1081,6 +1113,7 @@ extension Shell: NoCopy {}
 extension Shell {
     /// One request on connection `conn`: its handles tabled, then served.
     func message(&var self, conn: Int, m: PipeMsg, r: PipeRequest) {
+        if conn == self.launcher { self.core.launching(LAUNCH_ENTRY.load()) }
         var msg = move m
         var handles = Vector<Handle>()
         var i = 0
@@ -1198,9 +1231,10 @@ static OPEN_MODE: UInt32 = 0x1A4
 /// The status of an open that was not answered.
 static NO_ANSWER: Int = 255
 
-/// `open`'s flag for read and write, and the ioctl that sets a terminal's
-/// foreground group.
+/// `open`'s flags for read and write and for write alone, and the ioctl that
+/// sets a terminal's foreground group.
 static O_RDWR: UInt32 = 2
+static O_WRONLY: UInt32 = 1
 static TIOCSPGRP: UInt32 = 0x5410
 
 /// The creation mask a first program starts with, 022: the one Linux gives its
@@ -1209,8 +1243,11 @@ static TIOCSPGRP: UInt32 = 0x5410
 /// the parent's.
 static FIRST_UMASK: UInt32 = 0o022
 
-/// The foreground group the first program leads: it has no parent, so its
-/// group is its own pid, and the first program is pid 1.
+/// The foreground group of the first program launched at boot: it has no
+/// parent, so its group is its own pid, and it is pid 1. Its terminal is
+/// given the group before it is started; a program launched later (another
+/// entry, or a restart) leads the group of the pid it is given, which is known
+/// once it is started.
 static FIRST_GROUP: Int = 1
 
 /// The fds the terminal is given as.
@@ -1234,11 +1271,15 @@ func first_stack_top() unsafe -> UInt {
 }
 
 /// What the launching thread is given, which it takes and lets go of at its
-/// end: a sibling of the `namespaced` inlet, and the inlet of the connection it
-/// spawns over.
+/// end: a sibling of the `namespaced` inlet, the inlet of the connection it
+/// spawns over, the Event it tells the loop it is done with, and the Waiter
+/// and Event the loop asks it for a restart through.
 struct Launch {
     ns: PipeInlet?,
     proc: PipeInlet?,
+    done: Event?,
+    waiter: Waiter?,
+    wake: Event?,
 }
 
 extension Launch: NoCopy {}
@@ -1327,51 +1368,123 @@ func first_call(proc: &PipeInlet, req: &ProcRequest, op: ProcOp, handles: &var P
     }
 }
 
-/// Sets the foreground group of the terminal `term` is open on to
-/// `FIRST_GROUP`; whether `ttyd` took it.
-func first_foreground(term: &PipeInlet) -> Bool {
+/// Sets the foreground group of the terminal `term` is open on to `group`;
+/// whether `ttyd` took it.
+func first_foreground(term: &PipeInlet, group: Int) -> Bool {
     var arg: [UInt8; nsproto.MAX_INLINE_DATA] = [0; nsproto.MAX_INLINE_DATA]
-    arg[0] = FIRST_GROUP as UInt8
+    arg[0] = UInt8.from(truncating: group)
+    arg[1] = UInt8.from(truncating: group >> 8)
+    arg[2] = UInt8.from(truncating: group >> 16)
+    arg[3] = UInt8.from(truncating: group >> 24)
     let f = nsproto.Request.ioctl(TIOCSPGRP).with_inline(&arg, 4).encode()
     let msg = try term.send(&f.bytes, f.len) catch { return false }
     msg.bytes[0] == 0
 }
 
-/// Gives the spawn on `proc` the terminal `term` is open on as fds 0, 1 and 2,
-/// one description shared by the three (two siblings of its connection). The
-/// program that leads the terminal's foreground group has it set first;
-/// whether the terminal was given.
-func first_give_terminal(proc: &PipeInlet, term: PipeInlet, lead: Bool) -> Bool {
-    let held = move term
-    if lead && not first_foreground(&held) { return false }
-    let one = try held.mint() catch { return false }
-    let two = try held.mint() catch { return false }
+/// Gives the spawn on `proc` `a`, `b` and `c` as fds 0, 1 and 2; whether they
+/// were given.
+func first_give_fds(proc: &PipeInlet, a: PipeInlet, b: PipeInlet, c: PipeInlet) -> Bool {
     var handles = PipeHandles.none()
-    handles.put(0, move held)
-    handles.put(1, move one)
-    handles.put(2, move two)
+    handles.put(0, move a)
+    handles.put(1, move b)
+    handles.put(2, move c)
     let req = ProcRequest.SpawnFds(TERMINAL_FDS, [0, 1, 2, 0])
     first_call(&proc, &req, ProcOp.SpawnFds, &var handles, &PipeAreas.none()).0 == 0
 }
 
-/// Launches first program `run` over `proc`.
-func launch_one(ns: &PipeInlet, proc: &PipeInlet, run: Int) unsafe -> Bool {
+/// What a launch gives the program as fds 0, 1 and 2: the terminal when the
+/// entry says `terminal`, one description shared by the three (two siblings
+/// of its connection), and otherwise `/dev/null` for 0 and the console, opened
+/// for writing, for 1 and 2.
+struct Fds {
+    zero: PipeInlet?,
+    one: PipeInlet?,
+    two: PipeInlet?,
+    /// For a terminal: a sibling that sets the foreground group once the
+    /// program has its pid.
+    control: PipeInlet?,
+    kind_in: UInt8,
+    kind_out: UInt8,
+}
+
+extension Fds: NoCopy {}
+
+/// Opens the descriptors of program `path`, entry `run`. A refusal is
+/// `first_stop`'s false; a program whose device does not open starts with no
+/// fds, and the reason is said. `lead` is set when the terminal's foreground
+/// group is the program's before it starts.
+func first_fds(ns: &PipeInlet, path: String, terminal: Bool, lead: Bool) unsafe -> Fds? {
+    var fds = Fds(zero: None, one: None, two: None, control: None, kind_in: 0, kind_out: 0)
+    if terminal {
+        let (status, kind, console) = first_open(&ns, "/dev/console", O_RDWR)
+        var held = move console
+        if held.is_none() {
+            print("SOS procd: first program {}: no terminal: open answered {}", path, status)
+        }
+        fds.kind_in = kind
+        fds.kind_out = kind
+        if let term = held.take() {
+            if lead && not first_foreground(&term, FIRST_GROUP) {
+                let _ = first_stop(path, "its terminal is refused")
+                return None
+            }
+            let one = try term.mint() catch {
+                let _ = first_stop(path, "its terminal is refused")
+                return None
+            }
+            let two = try term.mint() catch {
+                let _ = first_stop(path, "its terminal is refused")
+                return None
+            }
+            if not lead {
+                fds.control = try term.mint() catch {
+                    let _ = first_stop(path, "its terminal is refused")
+                    return None
+                }
+            }
+            fds.zero = move term
+            fds.one = move one
+            fds.two = move two
+        }
+        return move fds
+    }
+    let (null_status, null_kind, null) = first_open(&ns, "/dev/null", O_RDWR)
+    let (status, kind, console) = first_open(&ns, "/dev/console", O_WRONLY)
+    var input = move null
+    var output = move console
+    if input.is_none() || output.is_none() {
+        print("SOS procd: first program {}: no descriptors: open answered {} and {}", path,
+              null_status, status)
+        return move fds
+    }
+    fds.kind_in = null_kind
+    fds.kind_out = kind
+    let console_out = output.take()!
+    let second = try console_out.mint() catch {
+        let _ = first_stop(path, "its console is refused")
+        return None
+    }
+    fds.zero = move input
+    fds.one = move console_out
+    fds.two = move second
+    move fds
+}
+
+/// Launches program `run` over `proc`. `lead` says it is the first program of
+/// the boot, so its pid is 1; `restart` that it is launched again, and `boot`
+/// that it is one of those the start launches, which cannot open a file of
+/// `/tmp`.
+func launch_one(ns: &PipeInlet, proc: &PipeInlet, run: Int, lead: Bool,
+                restart: Bool) unsafe -> Bool {
     let argv = args(run)
     let path = argv.get(0) ?? ""
-    // The one path a launch opens that an input names: the terminal's is
-    // fixed, and the working directory is `/`.
-    if under_tmp(path) { return first_stop(path, "/tmp is empty at the start") }
+    // The one path a launch at the start opens that an input names: the
+    // terminal's is fixed, and the working directory is `/`.
+    if not restart && under_tmp(path) { return first_stop(path, "/tmp is empty at the start") }
     let (_, _, file) = first_open(&ns, path, O_EXEC)
     guard var conn = move file else { return first_stop(path, "it cannot be opened") }
     guard let image = first_image(&conn) else { return first_stop(path, "its Image is refused") }
-    // The terminal is the program's when it opens; a program without one
-    // starts with no fds, and the reason is said.
-    let (status, kind, console) = first_open(&ns, "/dev/console", O_RDWR)
-    var terminal = move console
-    if terminal.is_none() {
-        print("SOS procd: first program {}: no terminal: open answered {}", path, status)
-    }
-    let fd_kind = FdKind.from(raw: kind) ?? FdKind.CharDevice
+    guard var fds = first_fds(&ns, path, terminal(run), lead) else { return false }
     var block = try BlockBuilder("/") catch { return first_stop(path, "its block") }
     var i = 0
     while i < argv.len() {
@@ -1384,9 +1497,11 @@ func launch_one(ns: &PipeInlet, proc: &PipeInlet, run: Int) unsafe -> Bool {
         try block.env(env.get(i) ?? "") catch { return first_stop(path, "its block") }
         i = i + 1
     }
-    if terminal.is_some() {
+    if fds.zero.is_some() {
         var fd = 0
         while fd < TERMINAL_FDS {
+            let raw = if fd == 0 { fds.kind_in } else { fds.kind_out }
+            let fd_kind = FdKind.from(raw: raw) ?? FdKind.CharDevice
             try block.fd(fd, fd_kind, "") catch { return first_stop(path, "its block") }
             fd = fd + 1
         }
@@ -1414,8 +1529,10 @@ func launch_one(ns: &PipeInlet, proc: &PipeInlet, run: Int) unsafe -> Bool {
         if errno != 0 { return first_stop(path, "its spawn is refused") }
         taken = taken + piece
     }
-    if let term = terminal.take() {
-        if not first_give_terminal(&proc, move term, run == 0) {
+    if let zero = fds.zero.take() {
+        let one = fds.one.take()!
+        let two = fds.two.take()!
+        if not first_give_fds(&proc, move zero, move one, move two) {
             return first_stop(path, "its terminal is refused")
         }
     }
@@ -1423,28 +1540,98 @@ func launch_one(ns: &PipeInlet, proc: &PipeInlet, run: Int) unsafe -> Bool {
     let (errno, pid) = first_call(&proc, &ProcRequest.SpawnGo(0), ProcOp.SpawnGo, &var none,
                                   &PipeAreas.none())
     if errno != 0 { return first_stop(path, "it does not start") }
-    print("SOS procd: first program {}: pid {}", path, pid)
+    if restart {
+        print("SOS procd: restart {}: pid {}", path, pid)
+    } else {
+        print("SOS procd: first program {}: pid {}", path, pid)
+    }
+    if let control = fds.control.take() {
+        // The program is started: it runs without the terminal's group in
+        // front, and the launch is not to be made again beside it.
+        if not first_foreground(&control, pid) {
+            print("SOS procd: first program {}: pid {}: its terminal's group is refused", path,
+                  pid)
+        }
+    }
     true
 }
 
-/// 1 once a first program was not launched.
-static FIRST_FAILED: Atomic<Int>
+/// What the launching thread tells the serving loop through its Event: every
+/// program the start launches is launched, or one was not.
+static DONE_LAUNCHED: UInt = 1
+static DONE_FAILED: UInt = 2
+/// Bit `NOT_LAUNCHED + n` says entry `n` could not be launched, which is its
+/// end: the reason is said by the launching thread.
+static NOT_LAUNCHED: UInt = 4
 
-/// The launching thread, handed the address of a `Launch` that outlives it.
-/// It stops the launching at the first program that is not launched.
+/// The entry the launching thread launches, which the serving loop reads
+/// when the spawn arrives, to tell the core whose it is.
+static LAUNCH_ENTRY: Atomic<Int>
+
+/// The word with bit `n` set.
+func bit_of(n: UInt) -> UInt {
+    let one: UInt = 1
+    one << n
+}
+
+/// Whether an entry of the image restarts.
+func any_restart() -> Bool {
+    var run = 0
+    while run < COUNT {
+        if on_exit(run) == ON_RESTART { return true }
+        run = run + 1
+    }
+    false
+}
+
+/// Tells the serving loop that the launching is over: `bits`.
+func tell_done(done: &Event, bits: UInt) {
+    try done.signal(bits) catch { print("SOS procd: the launching thread's Event: {}", error) }
+}
+
+/// The launching thread, handed the address of a `Launch` that outlives it. It
+/// launches each program in order, tells the loop it is done, and when an
+/// entry restarts goes on to launch what the loop asks for. A program that is
+/// not launched is that entry's end, which the loop is told.
 func launch_thread(arg: UInt) unsafe sync -> UInt {
     borrow var held = (arg as UnsafePointer<Launch>)[0..1] {
         guard let proc = held[0].proc.take() else { return EXIT_FAILED }
         guard let ns = held[0].ns.take() else { return EXIT_FAILED }
+        guard let done = held[0].done.take() else { return EXIT_FAILED }
+        guard let waiter = held[0].waiter.take() else { return EXIT_FAILED }
+        guard let _wake = held[0].wake.take() else { return EXIT_FAILED }
         var run = 0
+        var spawned = false
         while run < COUNT {
-            if not launch_one(&ns, &proc, run) {
-                FIRST_FAILED.store(1)
-                return EXIT_FAILED
+            LAUNCH_ENTRY.store(run)
+            if launch_one(&ns, &proc, run, not spawned, false) {
+                spawned = true
+            } else {
+                tell_done(&done, bit_of(NOT_LAUNCHED + (run as UInt)))
             }
             run = run + 1
         }
-        return EXIT_OK
+        tell_done(&done, DONE_LAUNCHED)
+        if not any_restart() { return EXIT_OK }
+        while {
+            let woken = try waiter.wait() catch {
+                print("SOS procd: the launching thread's wait: {}", error)
+                tell_done(&done, DONE_FAILED)
+                return EXIT_FAILED
+            }
+            let bits = event_word(&woken)
+            let one: UInt = 1
+            var entry = 0
+            while entry < COUNT {
+                if (bits & (one << (entry as UInt))) != 0 {
+                    LAUNCH_ENTRY.store(entry)
+                    if not launch_one(&ns, &proc, entry, false, true) {
+                        tell_done(&done, bit_of(NOT_LAUNCHED + (entry as UInt)))
+                    }
+                }
+                entry = entry + 1
+            }
+        }
     }
 }
 
@@ -1462,7 +1649,7 @@ static ROW_WAITERS: Int = 4
 static ROW_TIMERS: Int = 1
 static ROW_MEMORIES: Int = 136
 static ROW_MAPPINGS: Int = 16
-static ROW_HANDLES: Int = 1514
+static ROW_HANDLES: Int = 1521
 static ROW_PIPES: Int = 4 + childpipes.OWN
 static ROW_ATTACHMENTS: Int = 460
 
@@ -1613,43 +1800,143 @@ func run() unsafe -> UInt {
         return failed("the Waiter", &error)
     }
     var shell = Shell(core: Procd<KernelHost>.new(KernelHost.new(move waiter, move pool,
-                                                                  move ns, move piped, offset)))
+                                                                  move ns, move piped, offset)),
+                      launcher: -1)
     let conn = shell.core.connect_external()
     if not handles_at_rest(1) { return EXIT_FAILED }
     var pending: PipeOutlet? = move external
+    let clock = try sosmain.context().system().clock_get() catch { return failed("the clock", &error) }
+    let timer = try clock.timer_create() catch { return failed("the restart Timer", &error) }
+    let wake = try sosmain.context().process().event_create() catch { return failed("the restart Event", &error) }
+    let wake_tx = try wake.mint() catch { return failed("the restart Event's sibling", &error) }
+    var supervisor = Supervisor(clock: move clock, timer: move timer, wake: move wake_tx)
     if COUNT == 0 {
         try shell.core.host.watch(pending.take()!, conn) catch {
             return failed("the external connection's attach", &error)
         }
-        return serve(&var shell, conn, -1, &var pending)
+        return serve(&var shell, conn, &var supervisor, false, &var pending)
     }
-    // The first programs are launched over a connection of their own, and the
+    // The programs are launched over a connection of their own, and the
     // external one is attached once the launching is done.
+    if COUNT > LAUNCH_MAX {
+        print("SOS procd: the image launches {} programs, and it has room for {}", COUNT,
+              LAUNCH_MAX)
+        return EXIT_FAILED
+    }
+    var run = 0
+    while run < COUNT {
+        if not shell.core.add_launch(on_exit(run)) {
+            return failed("the launched programs", &"an entry's on-exit is not known")
+        }
+        run = run + 1
+    }
     let (inlet, outlet) = try sosmain.context().process().pipe_create() catch {
         return failed("the first programs' connection", &error)
     }
-    let launching = shell.core.connect_external()
+    let launching = shell.core.connect_launcher()
+    shell.launcher = launching
     try shell.core.host.watch(move outlet, launching) catch {
         return failed("the first programs' connection's attach", &error)
     }
     let sibling = try shell.core.host.ns.mint() catch {
         return failed("the first programs' namespace inlet", &error)
     }
-    var launch = Launch(ns: move sibling, proc: move inlet)
+    let done = try sosmain.context().process().event_create() catch { return failed("the launching Event", &error) }
+    let done_tx = try done.mint() catch { return failed("the launching Event's sibling", &error) }
+    try shell.core.host.waiter.add(event: &done, key: KEY_LAUNCHER,
+                                   mode: AttachMode.Persistent) catch {
+        return failed("the launching Event's attach", &error)
+    }
+    let launch_waiter = try sosmain.context().process().waiter_create() catch {
+        return failed("the launching thread's Waiter", &error)
+    }
+    try launch_waiter.add(event: &wake, key: 1, mode: AttachMode.Persistent) catch {
+        return failed("the restart Event's attach", &error)
+    }
+    try shell.core.host.waiter.add(timer: &supervisor.timer, key: KEY_TIMER, mode: AttachMode.Persistent) catch {
+        return failed("the restart Timer's attach", &error)
+    }
+    var launch = Launch(ns: move sibling, proc: move inlet, done: move done_tx,
+                        waiter: move launch_waiter, wake: move wake)
     let arg = ((&var launch) as UnsafePointer<Launch>) as UInt
     let thread = try sosmain.context().process().thread_create(run: launch_thread, arg: arg,
                                                               stack_top: first_stack_top()) catch {
         return failed("the launching thread", &error)
     }
     try thread.start() catch { return failed("the launching thread's start", &error) }
-    let code = serve(&var shell, conn, launching, &var pending)
+    let code = serve(&var shell, conn, &var supervisor, true, &var pending)
     let _ = move launch
+    let _ = move done
     code
 }
 
+/// What the loop keeps to supervise the programs it launched: the clock, the
+/// Timer a restart's pause runs on, and the Event that asks the launching
+/// thread for a restart.
+struct Supervisor {
+    clock: Clock,
+    timer: Timer,
+    wake: Event,
+}
+
+extension Supervisor: NoCopy {}
+
+/// The word an Event's delivery carries.
+func event_word(r: &WaitResult) -> UInt {
+    match r.what {
+        case Event(word) -> word,
+        case _ -> 0,
+    }
+}
+
+extension Shell {
+    /// Acts on the launched programs' starts and ends the loop has seen: reads
+    /// the clock for them, says what an end says, and arms the Timer for the
+    /// first pause that is not over. False when the clock or the Timer fails.
+    func settle(&var self, sup: &Supervisor) -> Bool {
+        if not self.core.unsettled() { return true }
+        let now = try sup.clock.now() catch {
+            print("SOS procd: the clock: {}", error)
+            return false
+        }
+        self.core.settle(now)
+        return self.arm(&sup, now)
+    }
+
+    /// Arms the Timer for the first restart that is not yet due.
+    func arm(&var self, sup: &Supervisor, now: UInt64) -> Bool {
+        guard let due = self.core.next_restart() else { return true }
+        var after: UInt64 = 1
+        if due > now { after = due - now }
+        try sup.timer.arm(after_ns: after) catch {
+            print("SOS procd: the restart Timer: {}", error)
+            return false
+        }
+        true
+    }
+
+    /// The Timer fired: the restarts whose pause is over are asked of the
+    /// launching thread, and the Timer is armed for the next.
+    func restarts(&var self, sup: &Supervisor) -> Bool {
+        let now = try sup.clock.now() catch {
+            print("SOS procd: the clock: {}", error)
+            return false
+        }
+        let bits = self.core.take_restarts(now)
+        if bits != 0 {
+            try sup.wake.signal(bits as UInt) catch {
+                print("SOS procd: the restart Event: {}", error)
+                return false
+            }
+        }
+        return self.arm(&sup, now)
+    }
+}
+
 /// Every delivery, until the external connection's client is gone and no
-/// process is live.
-func serve(s: &var Shell, external: Int, launching: Int, pending: &var PipeOutlet?) -> UInt {
+/// process is live, or the launched programs say `procd` ends.
+func serve(s: &var Shell, external: Int, sup: &var Supervisor, launched: Bool,
+           pending: &var PipeOutlet?) -> UInt {
     var external_gone = false
     while {
         let wake = try s.core.host.waiter.wait() catch {
@@ -1690,21 +1977,35 @@ func serve(s: &var Shell, external: Int, launching: Int, pending: &var PipeOutle
             if gone {
                 if conn == external { external_gone = true }
                 s.core.disconnect(conn)
-                if conn == launching && pending.is_some() {
-                    if FIRST_FAILED.load() != 0 { return EXIT_FAILED }
-                    // The launching thread has let its end go: the external
-                    // connection is served from here.
-                    try s.core.host.watch(pending.take()!, external) catch {
-                        return failed("the external connection's attach", &error)
-                    }
+                if conn == s.launcher { s.launcher = -1 }
+            }
+        } else if key == KEY_LAUNCHER {
+            let word = event_word(&wake)
+            let one: UInt = 1
+            if (word & DONE_FAILED) != 0 { return EXIT_FAILED }
+            var entry = 0
+            while entry < COUNT {
+                if (word & (one << (NOT_LAUNCHED + (entry as UInt)))) != 0 {
+                    s.core.launch_failed(entry)
+                }
+                entry = entry + 1
+            }
+            if (word & DONE_LAUNCHED) != 0 && pending.is_some() {
+                // The launching thread has launched every program: the
+                // external connection is served from here.
+                try s.core.host.watch(pending.take()!, external) catch {
+                    return failed("the external connection's attach", &error)
                 }
             }
+        } else if key == KEY_TIMER {
+            if not s.restarts(&sup) { return EXIT_FAILED }
         }
         if s.core.host.met_calls.len() > 0 {
             let call = s.core.host.met_calls.get(0) ?? ""
             return stop(&s, call, &s.core.host.met_whys[0])
         }
-        if launching >= 0 {
+        if launched {
+            if not s.settle(&sup) { return EXIT_FAILED }
             if let status = s.core.ended() { return status as UInt }
         }
         if external_gone && s.core.process_count() == 0 { break }

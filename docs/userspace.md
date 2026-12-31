@@ -281,15 +281,62 @@ A process may make no kernel connection for itself, unless the image's build
 input `childpipes` says how many: the kernel has a fixed number, and the servers
 take theirs from them too.
 
-Its build input `firstprograms` names programs it starts by itself. The first of
-them is pid 1. Each gets the terminal, `/dev/console`, as fds 0, 1 and 2 when
-the image has one, and when pid 1 ends `procd` ends with its status.
+Its build input `launches` names the programs it starts by itself, in order,
+and none waits for another. Each entry says whether it has the terminal and
+what its end does.
 
-A signal that pid 1 has no handler for does nothing to it, whoever sends it, so
-`^C` at a script that is pid 1 ends the command the script runs and not the
-image. `SIGKILL` still ends it. That is pid 1's own POSIX backend's rule: `procd`
-gives pid 1 a signal as it gives it to any process, and a pid 1 that is no
-POSIX program does with it what it is written to do.
+- **The descriptors.** The entry that has the terminal gets `/dev/console` as
+  fds 0, 1 and 2, one description, when the image has one, and leads the
+  terminal's foreground group; at most one entry has it. The others get
+  `/dev/null` as fd 0 and the console, opened for writing, as fds 1 and 2.
+- **`report`**: the console says `NAME (PID): exited with 3` or `NAME (PID):
+  ended by signal 9` and everything goes on. **`shutdown`**: `procd` ends with the program's status
+  word and says nothing of its own, so the machine ends with it when root's
+  `on-exit` for `procd` is `shutdown`. **`restart`**: the console says so, and
+  the program is launched again after a pause that is one second the first
+  time and doubles for each end that follows a run shorter than a minute, up to
+  32 seconds; a run of a minute or more starts it over. Nothing waits for the
+  pause (it runs on a Timer of `procd`'s loop), and the new launch gives the
+  program what it had at the start, the terminal included, with a new pid.
+  A program that cannot be launched (it does not open, its spawn is refused)
+  is that entry's end, with status 1, and the console says why: `report` goes
+  on with the next entry, `restart` tries again after the pause, and `shutdown`
+  ends `procd`. What stops `procd` is a failure of its own: its clock, its
+  Timer, its Events.
+- **The line of an end** reads `NAME (PID): exited with 3` or `NAME (PID): ended
+  by signal 9`, with `; launched again in 4 s` for a restart.
+- **At rest.** `procd` ends with status 0 when every entry has been started,
+  none is running or waiting to restart, and no process is left. Until then it
+  goes on, and an image whose programs all say `report` ends when the last
+  process has.
+
+No program's end is `procd`'s own, so `procd` is the init in what it does and
+not in what it is: it has no pid, and it holds every process that has no
+parent.
+
+- **pid 1** is the first program launched at boot, so the first entry; the
+  numbers after it are given as they are made, and a restart has a new one.
+  It is the init only when its entry says `shutdown`, the program the image is
+  there for (a shell, a test runner). The init keeps what Linux's does: a
+  process whose parent ends is its own, and is sent `SIGCHLD` for it as before;
+  a signal it has no handler for does nothing to it, `kill(1)` included,
+  whoever sends it, and `SIGKILL` ends it; `kill(-1)` spares it. Any other
+  first program, a daemon that reports or restarts, is a process like the
+  others, with none of this.
+- **The parents and the orphans.** A launched program has no parent, and
+  `getppid` says 0, as pid 1's always has. It leads a session and a group of
+  its own, its pid: it is no child of the first, and its end leaves no zombie
+  for anyone to wait for. A process whose parent ends is `procd`'s unless the
+  init is there to take it: it has no parent, its end leaves no zombie and
+  nobody is told, and `getppid` says 1 of it either way, as on Linux and macOS,
+  where init and launchd are 1. When the init is not pid 1 the number is nobody's
+  and `kill(1)` is whatever that process does with it.
+- **The foreground group.** The terminal's first foreground group is the
+  group of the first program launched at boot, 1. An entry with the terminal
+  that is not the first, and a restart, are given the terminal's foreground
+  as soon as they have their pid, which is a moment after they start, since
+  the pid is known when the spawn is done; the spawn's own flag for the
+  foreground closes that window (job control).
 
 A child has 12 threads and 56 mappings to its name (`QUOTA_THREADS` and
 `QUOTA_MAPPINGS` in `procd`), and `procd` itself has 12 threads: the kernel ends

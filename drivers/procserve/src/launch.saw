@@ -1,0 +1,219 @@
+//! The programs `procd` launches at its start, and what the end of each
+//! one does.
+//!
+//! An entry is a program the image names, in the order the image names them.
+//! Each has an `on-exit`:
+//!
+//!   - `ON_REPORT`: the console says it ended, and everything goes on;
+//!   - `ON_SHUTDOWN`: `procd` ends with the status word of the program;
+//!   - `ON_RESTART`: the program is launched again after a pause.
+//!
+//! The pause before a restart starts at `PAUSE_MIN_NS` and doubles for each
+//! end that follows a run shorter than `STEADY_NS`, up to `PAUSE_MAX_NS`; a
+//! run of `STEADY_NS` or more starts it over. A program that ends at once
+//! therefore costs `procd` a launch every `PAUSE_MAX_NS` at the most, and one
+//! that failed after a long run is back in `PAUSE_MIN_NS`. The one second is
+//! what the usual supervisors wait (runit, s6), the 32 s keeps a program that
+//! cannot start from using the machine, and the minute is longer than any
+//! start-up a program of an image has.
+//!
+//! This holds the entries' states and the arithmetic of the pauses; the clock
+//! is the caller's, so every method takes the time it is to act on, in
+//! nanoseconds from any fixed point. Nothing here waits.
+//!
+//! The machine is at rest when every entry has been started once and none is
+//! running, waiting for its pause or asked of the launcher; `procd` itself
+//! adds that no process is left.
+
+/// What an entry's end does.
+public static ON_REPORT: Int = 0
+public static ON_SHUTDOWN: Int = 1
+public static ON_RESTART: Int = 2
+
+/// The most entries: one bit of the word that names those due.
+public static LAUNCH_MAX: Int = 16
+
+/// The first pause before a restart, the most it grows to, and the length of
+/// a run after which it starts over.
+public static PAUSE_MIN_NS: UInt64 = 1_000_000_000
+public static PAUSE_MAX_NS: UInt64 = 32_000_000_000
+public static STEADY_NS: UInt64 = 60_000_000_000
+
+static_assert(LAUNCH_MAX <= 32, "an entry is a bit of a 32-bit word")
+
+/// Where an entry is in its life.
+static STATE_NEVER: Int = 0
+static STATE_RUNNING: Int = 1
+/// Ended, and owed a restart once its pause is over.
+static STATE_WAITING: Int = 2
+/// Its pause is over and the launcher has been asked.
+static STATE_ASKED: Int = 3
+/// Ended and not to be launched again.
+static STATE_ENDED: Int = 4
+
+struct Entry {
+    mode: Int,
+    state: Int,
+    /// When the pause ends, while the entry waits.
+    due: UInt64,
+    /// The pause the next end is given.
+    pause: UInt64,
+    started_at: UInt64,
+    starts: Int,
+}
+
+/// What an end comes to.
+public enum Fate {
+    /// Said, and nothing more.
+    case Report,
+    /// `procd` ends with this status word.
+    case Shutdown(status: UInt32),
+    /// The program is launched again once `pause` nanoseconds are over.
+    case Restart(pause: UInt64),
+}
+
+@synthesize
+extension Fate: Equatable {}
+
+public struct Launches {
+    private entries: Vector<Entry>,
+    stopping: Bool,
+    status: UInt32,
+}
+
+extension Launches: NoCopy {}
+
+extension Launches {
+    /// No entries: nothing is launched and nothing is at rest.
+    public static func none() -> Launches {
+        Launches(entries: Vector<Entry>(), stopping: false, status: 0)
+    }
+
+    /// Adds an entry whose end does `mode`; false when the table is full or
+    /// the mode is none of the three.
+    public func add(&var self, mode: Int) -> Bool {
+        if self.entries.len() >= LAUNCH_MAX { return false }
+        if mode != ON_REPORT && mode != ON_SHUTDOWN && mode != ON_RESTART { return false }
+        try! self.entries.push(Entry(mode: mode, state: STATE_NEVER, due: 0, pause: PAUSE_MIN_NS,
+                                     started_at: 0, starts: 0))
+        true
+    }
+
+    public func count(&self) -> Int {
+        self.entries.len()
+    }
+
+    /// How many times entry `entry` has been started.
+    public func starts(&self, entry: Int) -> Int {
+        self.entries[entry].starts
+    }
+
+    /// Whether entry `entry` is running.
+    public func is_running(&self, entry: Int) -> Bool {
+        self.entries[entry].state == STATE_RUNNING
+    }
+
+    /// Entry `entry` could not be launched at `now`: its end, as a run of no
+    /// length, so a program that never starts is paused as one that fails at
+    /// once, however long ago the entry last ran.
+    public func failed(&var self, entry: Int, status: UInt32, now: UInt64) -> Fate {
+        self.entries[entry].started_at = now
+        self.ended(entry, status, now)
+    }
+
+    /// What entry `entry`'s end does (`ON_*`).
+    public func mode_of(&self, entry: Int) -> Int {
+        self.entries[entry].mode
+    }
+
+    /// Entry `entry` was started at `now`.
+    public func started(&var self, entry: Int, now: UInt64) {
+        self.entries[entry].state = STATE_RUNNING
+        self.entries[entry].started_at = now
+        self.entries[entry].starts = self.entries[entry].starts + 1
+    }
+
+    /// Entry `entry` ended with `status` at `now`: what that comes to.
+    public func ended(&var self, entry: Int, status: UInt32, now: UInt64) -> Fate {
+        let mode = self.entries[entry].mode
+        if mode == ON_SHUTDOWN {
+            self.entries[entry].state = STATE_ENDED
+            if not self.stopping {
+                self.stopping = true
+                self.status = status
+            }
+            return Fate.Shutdown(status)
+        }
+        if mode == ON_RESTART {
+            var ran: UInt64 = 0
+            if now > self.entries[entry].started_at { ran = now - self.entries[entry].started_at }
+            var pause = self.entries[entry].pause
+            if ran >= STEADY_NS { pause = PAUSE_MIN_NS }
+            var next = pause * 2
+            if next > PAUSE_MAX_NS { next = PAUSE_MAX_NS }
+            self.entries[entry].pause = next
+            self.entries[entry].state = STATE_WAITING
+            self.entries[entry].due = now + pause
+            return Fate.Restart(pause)
+        }
+        self.entries[entry].state = STATE_ENDED
+        Fate.Report
+    }
+
+    /// When the first pause that is not over ends, if one is running.
+    public func next_due(&self) -> UInt64? {
+        var found: UInt64? = None
+        var i = 0
+        while i < self.entries.len() {
+            if self.entries[i].state == STATE_WAITING {
+                let at = self.entries[i].due
+                if let best = found {
+                    if at < best { found = at }
+                } else {
+                    found = at
+                }
+            }
+            i = i + 1
+        }
+        found
+    }
+
+    /// The entries whose pause is over at `now`, one bit each, which are now
+    /// asked of the launcher.
+    public func take_due(&var self, now: UInt64) -> UInt32 {
+        var bits: UInt32 = 0
+        var i = 0
+        while i < self.entries.len() {
+            if self.entries[i].state == STATE_WAITING && self.entries[i].due <= now {
+                self.entries[i].state = STATE_ASKED
+                let one: UInt32 = 1
+                bits = bits | (one << (i as UInt32))
+            }
+            i = i + 1
+        }
+        bits
+    }
+
+    /// Whether every entry has been started and none is running or owed a
+    /// launch.
+    public func at_rest(&self) -> Bool {
+        if self.entries.len() == 0 { return false }
+        var i = 0
+        while i < self.entries.len() {
+            let state = self.entries[i].state
+            if state == STATE_NEVER || state == STATE_RUNNING || state == STATE_WAITING ||
+                state == STATE_ASKED {
+                return false
+            }
+            i = i + 1
+        }
+        true
+    }
+
+    /// The status word `procd` ends with once an entry that says `shutdown`
+    /// has ended.
+    public func shutdown(&self) -> UInt32? {
+        if self.stopping { return self.status }
+        None
+    }
+}

@@ -1,0 +1,288 @@
+// The programs `procd` launches at its start: what each end does, the pause
+// of a restart, who holds the processes whose parent ended, and when the
+// machine is at rest.
+
+import procproto.{ProcRequest, RECORD_INIT, status_exited}
+import procserve.bench.{Plan, Rig}
+import procserve.core.{Served}
+import procserve.launch.{Fate, Launches, ON_REPORT, ON_RESTART, ON_SHUTDOWN, PAUSE_MAX_NS,
+                         PAUSE_MIN_NS, STEADY_NS}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+/// A rig with an entry for each mode.
+func launched(modes: &[Int]) -> Rig {
+    var r = Rig.new()
+    var i = 0
+    while i < modes.len() {
+        check(r.core.add_launch(modes[i]), "an entry is added")
+        i = i + 1
+    }
+    move r
+}
+
+/// Launches entry `entry` over `conn`; its pid.
+func launch(r: &var Rig, conn: Int, entry: Int) -> Int {
+    r.core.launching(entry)
+    r.spawn_pid(conn, &Plan.minimal())
+}
+
+func call_as(r: &var Rig, pid: Int, req: ProcRequest) -> Served {
+    let c = r.conn_of(pid)
+    r.call(c, req)
+}
+
+func the_pause_doubles_to_its_bound_and_a_steady_run_starts_it_over() {
+    var l = Launches.none()
+    check(l.add(ON_RESTART), "added")
+    var now: UInt64 = 1000
+    l.started(0, now)
+    var want = PAUSE_MIN_NS
+    var n = 0
+    while n < 8 {
+        now = now + 5
+        let fate = l.ended(0, 1, now)
+        check(fate == Fate.Restart(want), "the pause is {want}")
+        check(l.next_due() == now + want, "due when the pause is over")
+        check(l.take_due(now + want - 1) == 0, "not before")
+        check(l.take_due(now + want) == 1, "then")
+        now = now + want
+        l.started(0, now)
+        want = want * 2
+        if want > PAUSE_MAX_NS { want = PAUSE_MAX_NS }
+        n = n + 1
+    }
+    check(want == PAUSE_MAX_NS, "it stopped at the bound")
+    now = now + STEADY_NS
+    check(l.ended(0, 0, now) == Fate.Restart(PAUSE_MIN_NS), "a steady run starts it over")
+    check(l.starts(0) == 9, "the starts are counted")
+}
+
+func a_shutdown_keeps_the_first_status() {
+    var l = Launches.none()
+    check(l.add(ON_SHUTDOWN) && l.add(ON_SHUTDOWN), "added")
+    l.started(0, 1)
+    l.started(1, 1)
+    check(l.shutdown() == None, "running")
+    check(l.ended(1, 7, 2) == Fate.Shutdown(7), "the end says so")
+    let _ = l.ended(0, 9, 3)
+    check(l.shutdown() == 7, "the first one decides")
+}
+
+func the_table_is_bounded_and_a_mode_is_known() {
+    var l = Launches.none()
+    check(not l.add(3), "no such mode")
+    var n = 0
+    while n < 16 {
+        check(l.add(ON_REPORT), "room")
+        n = n + 1
+    }
+    check(not l.add(ON_REPORT), "no more than the table holds")
+}
+
+func a_report_ends_one_program_and_not_the_machine() {
+    var r = launched(&[ON_REPORT, ON_REPORT])
+    let c = r.core.connect_launcher()
+    let a = launch(&var r, c, 0)
+    let b = launch(&var r, c, 1)
+    r.core.settle(10)
+    check(a == 1 && b == 2, "pids in the order of the launches")
+    r.exit(a, 3)
+    r.core.settle(20)
+    check(r.core.host.said_times("prog (1): exited with 3") == 1, "the console says so")
+    check(r.core.ended() == None, "the other goes on")
+    r.exit(b, 0)
+    check(r.core.ended() == None, "an end not settled yet is not a rest")
+    r.core.settle(30)
+    check(r.core.ended() == 0, "at rest once every program has ended")
+}
+
+func nothing_is_at_rest_before_every_entry_has_started() {
+    var r = launched(&[ON_REPORT, ON_REPORT])
+    let c = r.core.connect_launcher()
+    let a = launch(&var r, c, 0)
+    r.core.settle(10)
+    r.exit(a, 0)
+    r.core.settle(20)
+    check(r.core.ended() == None, "the second is not launched yet")
+    let b = launch(&var r, c, 1)
+    r.core.settle(30)
+    check(r.core.ended() == None, "and now it runs")
+    r.exit(b, 0)
+    r.core.settle(40)
+    check(r.core.ended() == 0, "at rest")
+}
+
+func a_process_that_is_left_keeps_the_machine_from_rest() {
+    var r = launched(&[ON_REPORT])
+    let c = r.core.connect_launcher()
+    let a = launch(&var r, c, 0)
+    r.core.settle(10)
+    let child = r.child_of(a)
+    r.exit(a, 0)
+    r.core.settle(20)
+    check(r.core.ended() == None, "its child still runs")
+    r.exit(child, 0)
+    check(r.core.ended() == 0, "at rest when it has ended")
+}
+
+func a_shutdown_ends_procd_with_the_status_of_the_program() {
+    var r = launched(&[ON_REPORT, ON_SHUTDOWN])
+    let c = r.core.connect_launcher()
+    let a = launch(&var r, c, 0)
+    let b = launch(&var r, c, 1)
+    r.core.settle(10)
+    let child = r.child_of(a)
+    r.exit(b, 3)
+    r.core.settle(20)
+    check(r.core.ended() == status_exited(3), "with its status, though processes are left")
+    check(r.core.host.lines_said() == 0, "and says nothing of it")
+    check(r.core.process(child) != None, "the others are left to the machine's end")
+}
+
+func a_restart_is_owed_until_it_is_launched() {
+    var r = launched(&[ON_RESTART])
+    let c = r.core.connect_launcher()
+    let a = launch(&var r, c, 0)
+    r.core.settle(1000)
+    r.exit(a, 1)
+    r.core.settle(2000)
+    check(r.core.host.said_times("prog (1): exited with 1; launched again in 1 s") == 1,
+          "the console says it comes again")
+    check(r.core.ended() == None, "not at rest while it is owed")
+    check(r.core.next_restart() == 2000 + PAUSE_MIN_NS, "the pause is counted from the end")
+    check(r.core.take_restarts(2001) == 0, "not yet")
+    check(r.core.take_restarts(2000 + PAUSE_MIN_NS) == 1, "now")
+    check(r.core.next_restart() == None, "asked once")
+    check(r.core.ended() == None, "still owed until it starts")
+    let again = launch(&var r, c, 0)
+    r.core.settle(5000)
+    check(again == 2, "a new pid")
+    check(r.core.ended() == None, "running")
+}
+
+func a_launched_program_has_no_parent_and_leads_a_session() {
+    // The first says `shutdown`, so it is the init, and even then no parent of
+    // the ones launched beside it.
+    var r = launched(&[ON_SHUTDOWN, ON_REPORT])
+    let c = r.core.connect_launcher()
+    let a = launch(&var r, c, 0)
+    let b = launch(&var r, c, 1)
+    check(r.core.process(b)!.parent == 0, "no parent, not pid 1")
+    check(r.core.process(b)!.pgid == b && r.core.process(b)!.sid == b, "a session of its own")
+    check(r.core.process(a)!.pgid == a, "as the first is")
+    let ppid = call_as(&var r, b, ProcRequest.GetPpid(0))
+    check(r.reply(&ppid).id == 0, "getppid says 0")
+}
+
+func the_children_of_a_program_that_ended_are_procds_unless_pid_one_shuts_down() {
+    var r = launched(&[ON_REPORT, ON_REPORT])
+    let c = r.core.connect_launcher()
+    let a = launch(&var r, c, 0)
+    let b = launch(&var r, c, 1)
+    let child = r.child_of(b)
+    r.exit(a, 0)
+    r.exit(b, 0)
+    check(r.core.process(child)!.parent == 0, "no parent")
+    let ppid = call_as(&var r, child, ProcRequest.GetPpid(0))
+    check(r.reply(&ppid).id == 1, "getppid says init's number")
+    let live = launched(&[ON_REPORT, ON_REPORT])
+    var q = move live
+    let qc = q.core.connect_launcher()
+    let _first = launch(&var q, qc, 0)
+    let second = launch(&var q, qc, 1)
+    let orphan = q.child_of(second)
+    q.exit(second, 0)
+    check(q.core.process(orphan)!.parent == 0, "procd's even while a pid 1 that says report lives")
+    let before = r.core.zombie_count()
+    r.exit(child, 5)
+    check(r.core.zombie_count() == before, "no one waits for it: its end leaves nothing")
+}
+
+func orphans_of_a_pid_one_that_shuts_down_are_its_own() {
+    var r = launched(&[ON_SHUTDOWN, ON_REPORT])
+    let c = r.core.connect_launcher()
+    let a = launch(&var r, c, 0)
+    let b = launch(&var r, c, 1)
+    let child = r.child_of(b)
+    r.exit(b, 0)
+    check(r.core.process(child)!.parent == a, "pid 1 holds it while it lives")
+    let ppid = call_as(&var r, child, ProcRequest.GetPpid(0))
+    check(r.reply(&ppid).id == a, "and getppid says it")
+}
+
+func a_launch_that_fails_is_the_entrys_end() {
+    var r = launched(&[ON_REPORT, ON_RESTART, ON_SHUTDOWN])
+    r.core.launch_failed(0)
+    r.core.settle(100)
+    check(r.core.ended() == None, "a report goes on")
+    r.core.launch_failed(1)
+    r.core.settle(200)
+    check(r.core.next_restart() == 200 + PAUSE_MIN_NS, "a restart is owed after the pause")
+    check(r.core.take_restarts(200 + PAUSE_MIN_NS) == 2, "it is asked")
+    r.core.launch_failed(1)
+    r.core.settle(300 + PAUSE_MIN_NS)
+    check(r.core.next_restart() == 300 + PAUSE_MIN_NS + 2 * PAUSE_MIN_NS, "and owed again, longer")
+    check(r.core.ended() == None, "not at rest")
+    r.core.launch_failed(2)
+    r.core.settle(400)
+    check(r.core.ended() == 1, "a shutdown ends procd with the status of a failure")
+    check(r.core.host.lines_said() == 0, "the reason is the launcher's to say")
+}
+
+func a_launch_that_fails_after_a_long_uptime_is_paused_as_a_new_one() {
+    var l = Launches.none()
+    check(l.add(ON_RESTART), "added")
+    var now: UInt64 = 3_600_000_000_000
+    l.started(0, 5)
+    var want = PAUSE_MIN_NS
+    var n = 0
+    while n < 8 {
+        check(l.failed(0, 1, now) == Fate.Restart(want), "the pause {want}, whatever the entry's last run")
+        check(l.take_due(now + want) == 1, "asked")
+        now = now + want
+        want = want * 2
+        if want > PAUSE_MAX_NS { want = PAUSE_MAX_NS }
+        n = n + 1
+    }
+}
+
+func the_init_is_the_mark_of_the_record_and_not_the_number() {
+    var r = launched(&[ON_REPORT, ON_SHUTDOWN])
+    let c = r.core.connect_launcher()
+    let a = launch(&var r, c, 0)
+    let b = launch(&var r, c, 1)
+    check((r.core.host.made[a - 1].header().flags & RECORD_INIT) == 0, "a first program that reports is no init")
+    check((r.core.host.made[b - 1].header().flags & RECORD_INIT) == 0, "nor is the second")
+    var s = launched(&[ON_SHUTDOWN, ON_REPORT])
+    let sc = s.core.connect_launcher()
+    let x = launch(&var s, sc, 0)
+    let y = launch(&var s, sc, 1)
+    check((s.core.host.made[x - 1].header().flags & RECORD_INIT) != 0, "one that shuts down is")
+    check((s.core.host.made[y - 1].header().flags & RECORD_INIT) == 0, "the one after is not")
+    var plain = Rig.new()
+    let first = plain.boot()
+    check((plain.core.host.made[first - 1].header().flags & RECORD_INIT) != 0, "pid 1 of a rig with no entries is")
+}
+
+func main() {
+    the_pause_doubles_to_its_bound_and_a_steady_run_starts_it_over()
+    a_shutdown_keeps_the_first_status()
+    the_table_is_bounded_and_a_mode_is_known()
+    a_report_ends_one_program_and_not_the_machine()
+    nothing_is_at_rest_before_every_entry_has_started()
+    a_process_that_is_left_keeps_the_machine_from_rest()
+    a_shutdown_ends_procd_with_the_status_of_the_program()
+    a_restart_is_owed_until_it_is_launched()
+    a_launched_program_has_no_parent_and_leads_a_session()
+    the_children_of_a_program_that_ended_are_procds_unless_pid_one_shuts_down()
+    orphans_of_a_pid_one_that_shuts_down_are_its_own()
+    a_launch_that_fails_is_the_entrys_end()
+    a_launch_that_fails_after_a_long_uptime_is_paused_as_a_new_one()
+    the_init_is_the_mark_of_the_record_and_not_the_number()
+}

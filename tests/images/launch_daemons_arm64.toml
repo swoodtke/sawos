@@ -1,0 +1,249 @@
+# The programs `procd` launches at boot are those of `tests/images/toybox/launch_daemons.saw`; the image is `toybox_shell`'s otherwise.
+# of its configuration, over `procd`, `namespaced` serving the archive at `/`,
+# tmpfs at `/tmp`, devfs at `/dev` with ttyd mounted on it at `/term`, `piped`
+# and the PL011 driver as the image's console. `procd`'s first program is
+# `/bin/sh`, started with the terminal as its fds 0, 1 and 2 and the arguments
+# its build input names (`tests/images/toybox/first_*.saw`). The gate's
+# `toybox_script` and `toybox_shell` cases build this with `sosimage build`,
+# each with its own input; `toybox_jobs` runs `/etc/jobs.sh` at this one's
+# prompt, and `posix_limits` runs `/etc/limits.sh`, the work its rows are
+# sized for. `toybox_script_arm64.toml` states the same rows by hand.
+#
+# arm64 alone, as `procd_first` is.
+format = 1
+
+[image]
+name = "launch_daemons"
+board = "arm64-virt"
+tick = true
+spawner = "procd"
+arena = 0x20000
+console = "console.uart"
+
+# The slabs hold what the rows of the image's processes add up to and what the
+# processes `procd` makes take beside them.
+#
+#   processes: root, the 8 of the image and the 64 `procd` keeps
+#     (`PROCS_MAX`), 73, in the 80 bodies the board has.
+#   threads: 2 for each of those 64 and 32 for root and the image's.
+#   pipes: the rows 513 + 257 + 256 + 129 + 129 + 8 (tmpfs, imagefs, piped,
+#     devfs, ttyd, procd), 1292; 4 connections for each of 64 processes and for
+#     16 more on their way out, 320; and 20 more.
+#   attachments: the rows 6 + 281 + 514 + 770 + 897 + 175 + 460 + 387 (the
+#     console, namespaced, imagefs, tmpfs, piped, devfs, procd, ttyd), 3490;
+#     root's own, 8 + 7; and what the 64 processes take, 1076.
+[limits]
+processes = 80
+threads = 160
+pipes = 1632
+memories = 512
+mappings = 512
+attachments = 4581
+handle-blocks = 1024
+waiters = 128
+timers = 128
+
+[root]
+package = "stock"
+
+# The pool the archive's file server's images are allocated from, tmpfs's, and
+# the pool the processes `procd` makes are: 128 MiB, for 64 processes of about
+# 1 MiB each (a toybox image of some 330 KiB, a stack of 256 KiB and a first
+# chunk of heap of 256 KiB) and the spawns `procd` has half built.
+[[pool]]
+name = "images"
+len = 0x200000
+
+[[pool]]
+name = "tmpimages"
+len = 0x100000
+
+[[pool]]
+name = "users"
+len = 0x8000000
+
+# The pool tmpfs's files lie in, which is `/tmp`'s space: 16 MiB, of which a
+# file or directory takes one entry for each 16 KiB, 1024 of them, and two names
+# for each entry, 2048.
+[[pool]]
+name = "tmpfiles"
+len = 0x1000000
+
+# The pool the pipes' rings lie in: 64 KiB for each of the 128 pipes that
+# `piped`'s row of connections allows, 8 MiB.
+[[pool]]
+name = "rings"
+len = 0x800000
+
+[[process]]
+name = "console"
+package = "sawos:drivers/svc-uart-pl011"
+on-exit = "shutdown"
+device = { uart = "UART0" }
+
+[[process]]
+name = "namespaced"
+package = "sawos:drivers/svc-namespace"
+# 128 held lookups. `attachments`: its own connection, two for each of the 8
+# mounts it may host, one for each process's connection (`nsproto.SERVED_MAX`)
+# and the 8 mounts' handles, 1 + 16 + 128 + 8, and the lookups: 153 + 128.
+# `handles`: its own 15, the 8 mounts', a lookup each, the one being served and
+# a delivery's 8, 15 + 8 + 128 + 1 + 8.
+quota = { attachments = 281, handles = 160 }
+arena = 0x18000
+on-exit = "shutdown"
+
+[[process]]
+name = "imagefs"
+package = "sawos:drivers/svc-imagefs"
+on-exit = "shutdown"
+pools = { images = "images" }
+# 256 open descriptions and 256 held requests. `pipes`: the connection of its
+# own and one for each description, 1 + 256. `attachments`: its own 2, one for
+# each description and one for each held request, 2 + 256 + 256. `handles`: its
+# own 27, a handle for each held request, the one being served and a delivery's
+# 8, 27 + 256 + 1 + 8. `arena` holds the tables those rows make, and the
+# archive's index.
+quota = { pipes = 257, attachments = 514, handles = 292 }
+arena = 0x40000
+
+[[process]]
+name = "tmpfs"
+package = "sawos:drivers/svc-tmpfs"
+on-exit = "shutdown"
+clients = { proc = "procd.proc" }
+pools = { images = "tmpimages", files = "tmpfiles" }
+# 512 open descriptions and 256 held requests. `pipes`: 1 + 512.
+# `attachments`: its own 2, a description each and a held request each,
+# 2 + 512 + 256. `handles`: its own 25, a held request each, the one being
+# served and a delivery's 8, 25 + 256 + 1 + 8.
+quota = { pipes = 513, attachments = 770, handles = 290 }
+arena = 0x60000
+
+[[process]]
+name = "piped"
+package = "sawos:drivers/svc-pipe"
+on-exit = "shutdown"
+pools = { rings = "rings" }
+# 128 pipes, two connections each, and 512 held requests. `pipes`: 2 * 128.
+# `attachments`: its own connection and one for each process's
+# (`nsproto.SERVED_MAX`), a connection each for the pipes' ends and a held
+# request each, 1 + 128 + 256 + 512. `handles`: its own 7, a held request each,
+# the one being served and a delivery's 8, 7 + 512 + 1 + 8.
+quota = { pipes = 256, attachments = 897, handles = 528 }
+arena = 0x50000
+
+[[process]]
+name = "devfs"
+package = "sawos:drivers/svc-devfs"
+# 128 open descriptions and 40 held requests, which nothing there waits for
+# more than a few of. `pipes`: 1 + 128. `attachments`: its own 6, the mount it
+# hosts, a description each and a held request each, 6 + 1 + 128 + 40.
+quota = { pipes = 129, attachments = 175 }
+arena = 0x18000
+on-exit = "shutdown"
+
+[[process]]
+name = "procd"
+package = "sawos:drivers/svc-proc"
+clients = { pipes = "piped.pipes", ns = "namespaced.ns" }
+pools = { users = "users" }
+on-exit = "shutdown"
+inputs = { launches = "tests/images/toybox/launch_daemons.saw" }
+
+[[process]]
+name = "ttyd"
+package = "sawos:drivers/svc-tty"
+on-exit = "shutdown"
+clients = { uart = "console.uart", proc = "procd.proc" }
+# 128 open descriptions and 256 held requests. `pipes`: 1 + 128.
+# `attachments`: its own 3, a description each and a held request each,
+# 3 + 128 + 256. `handles`: its own 16, a held request each, the one being
+# served and a delivery's 8, 16 + 256 + 1 + 8.
+quota = { pipes = 129, attachments = 387, handles = 281 }
+arena = 0x30000
+
+[[mount]]
+host = "namespaced"
+at = "/"
+server = "imagefs"
+
+[[mount]]
+host = "namespaced"
+at = "/tmp"
+server = "tmpfs"
+
+[[mount]]
+host = "namespaced"
+at = "/dev"
+server = "devfs"
+
+[[mount]]
+host = "devfs"
+at = "/term"
+server = "ttyd"
+
+[archive]
+files = [
+  { path = "/bin/toybox", package = "sawos:posix/toybox", mode = 0o755 },
+  { path = "/bin/[", link = "/bin/toybox" },
+  { path = "/bin/basename", link = "/bin/toybox" },
+  { path = "/bin/cat", link = "/bin/toybox" },
+  { path = "/bin/chmod", link = "/bin/toybox" },
+  { path = "/bin/clear", link = "/bin/toybox" },
+  { path = "/bin/cmp", link = "/bin/toybox" },
+  { path = "/bin/cp", link = "/bin/toybox" },
+  { path = "/bin/cut", link = "/bin/toybox" },
+  { path = "/bin/date", link = "/bin/toybox" },
+  { path = "/bin/dirname", link = "/bin/toybox" },
+  { path = "/bin/echo", link = "/bin/toybox" },
+  { path = "/bin/egrep", link = "/bin/toybox" },
+  { path = "/bin/env", link = "/bin/toybox" },
+  { path = "/bin/false", link = "/bin/toybox" },
+  { path = "/bin/fgrep", link = "/bin/toybox" },
+  { path = "/bin/find", link = "/bin/toybox" },
+  { path = "/bin/grep", link = "/bin/toybox" },
+  { path = "/bin/head", link = "/bin/toybox" },
+  { path = "/bin/kill", link = "/bin/toybox" },
+  { path = "/bin/ln", link = "/bin/toybox" },
+  { path = "/bin/ls", link = "/bin/toybox" },
+  { path = "/bin/md5sum", link = "/bin/toybox" },
+  { path = "/bin/mkdir", link = "/bin/toybox" },
+  { path = "/bin/mv", link = "/bin/toybox" },
+  { path = "/bin/od", link = "/bin/toybox" },
+  { path = "/bin/printenv", link = "/bin/toybox" },
+  { path = "/bin/printf", link = "/bin/toybox" },
+  { path = "/bin/pwd", link = "/bin/toybox" },
+  { path = "/bin/readlink", link = "/bin/toybox" },
+  { path = "/bin/realpath", link = "/bin/toybox" },
+  { path = "/bin/rm", link = "/bin/toybox" },
+  { path = "/bin/rmdir", link = "/bin/toybox" },
+  { path = "/bin/sed", link = "/bin/toybox" },
+  { path = "/bin/seq", link = "/bin/toybox" },
+  { path = "/bin/setsid", link = "/bin/toybox" },
+  { path = "/bin/sh", link = "/bin/toybox" },
+  { path = "/bin/sha1sum", link = "/bin/toybox" },
+  { path = "/bin/sleep", link = "/bin/toybox" },
+  { path = "/bin/sort", link = "/bin/toybox" },
+  { path = "/bin/stat", link = "/bin/toybox" },
+  { path = "/bin/tail", link = "/bin/toybox" },
+  { path = "/bin/tee", link = "/bin/toybox" },
+  { path = "/bin/test", link = "/bin/toybox" },
+  { path = "/bin/touch", link = "/bin/toybox" },
+  { path = "/bin/tr", link = "/bin/toybox" },
+  { path = "/bin/true", link = "/bin/toybox" },
+  { path = "/bin/tty", link = "/bin/toybox" },
+  { path = "/bin/uname", link = "/bin/toybox" },
+  { path = "/bin/uniq", link = "/bin/toybox" },
+  { path = "/bin/wc", link = "/bin/toybox" },
+  { path = "/bin/which", link = "/bin/toybox" },
+  { path = "/bin/xargs", link = "/bin/toybox" },
+  { path = "/bin/yes", link = "/bin/toybox" },
+  { path = "/usr/bin/sigprobe", package = "sawos:posix/tests/sigprobe", mode = 0o755 },
+  { path = "/tmp", dir = true, mode = 0o1777 },
+  { path = "/dev", dir = true, mode = 0o755 },
+  { path = "/etc/m6.sh", file = "sawos:posix/tests/m6.sh", mode = 0o644 },
+  { path = "/etc/jobs.sh", file = "sawos:posix/tests/jobs.sh", mode = 0o644 },
+  { path = "/etc/orphans.sh", file = "sawos:posix/tests/orphans.sh", mode = 0o644 },
+  { path = "/etc/limits.sh", file = "sawos:posix/tests/limits.sh", mode = 0o644 },
+]

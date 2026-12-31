@@ -813,7 +813,7 @@ NAME FILE, included by FILE`.
 
 The program the spawner (`[image] spawner`) starts first, with the console's
 terminal as its descriptors 0, 1 and 2, as pid 1. The builder writes it as the
-spawner's build input `firstprograms`, so an image states the program as data
+spawner's build input `launches`, so an image states the program as data
 and not as a Saw file; an image that gives that input a path as well is
 refused. The spawner's declaration must have the input. The process server
 ends, with the first program's status, when that program ends, and the stock

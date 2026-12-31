@@ -1,0 +1,118 @@
+format = 1
+
+[[case]]
+name = "launch_daemons"
+# A first program that is a daemon with `report` (pid 1, and no init), one with
+# `restart` that counts its starts in a file of `/tmp` and stays at its third,
+# and a shell with the terminal that waits for the third start and sends
+# `kill 1`: the daemon is no init, so the signal's default ends it, and the
+# console says so; the shell ends and so does the image. The shell asks whether
+# the daemon is there until it is gone, ten times at most: `procd` answers each
+# question, and says the end before the answer that there is no such process,
+# so the lines have one order. A start is seen by its line and its count, and no
+# time is asserted.
+arches = ["arm64"]
+image-file = { arm64 = "launch_daemons_arm64.toml" }
+timeout-s = 120
+expect-out = [
+  "{banner}",
+  "daemon up",
+  "start 1",
+  "launched again in 1 s",
+  "start 2",
+  "launched again in 2 s",
+  "start 3",
+  "/bin/sh (1): ended by signal 15",
+  "kill1 0",
+  "end",
+  "root: procd ended status=65536",
+]
+
+[[case]]
+name = "launch_daemons_mutant_init"
+# A first program that reports is marked the init in its record: `kill 1`
+# does nothing to it, and the console says no end of it.
+like = "launch_daemons"
+red-by = ["missing expected output '/bin/sh (1): ended by signal 15'"]
+
+[[case.mutate]]
+package = "drivers/procserve"
+file = "src/core.saw"
+old = "            return self.table.mode_of(self.next_entry) == ON_SHUTDOWN\n"
+new = "            return true\n"
+
+[[case]]
+name = "launch_orphans"
+# Two programs that report, the first leaving an orphan that ends last: the
+# machine is at rest when the orphan has ended, which `procd` says after it.
+arches = ["arm64"]
+image-file = { arm64 = "launch_orphans_arm64.toml" }
+timeout-s = 120
+expect-out = [
+  "{banner}",
+  "a done",
+  "/bin/sh (1): exited with 0",
+  "b done",
+  "/bin/sh (2): exited with 0",
+  "orphan done",
+  "root: procd ended status=65536",
+]
+
+[[case]]
+name = "launch_orphans_mutant_rest"
+# A machine at rest while a process of a launched program is left: `procd`
+# ends before the orphan has.
+like = "launch_orphans"
+red-by = ["missing expected output 'orphan done'"]
+
+[[case.mutate]]
+package = "drivers/procserve"
+file = "src/core.saw"
+old = "if self.table.at_rest() && self.process_count() == 0 && self.unsettled_events.len() == 0 {"
+new = "if self.table.at_rest() && self.unsettled_events.len() == 0 {"
+
+[[case]]
+name = "launch_shell"
+# A shell with the terminal and `restart`: `^C` at a command and `exit 4`, and
+# the same again at the next shell; the third start ends at once and the
+# program that waits for it ends the image. The terminal is the restarted
+# shell's as it was the first's: its prompt comes again and `^C` reaches the
+# command it runs. A restart is seen by its line, never by a time.
+arches = ["arm64"]
+image-file = { arm64 = "launch_shell_arm64.toml" }
+stdin-at-once = true
+timeout-s = 120
+dialogue = [
+  { after = "$ ", type = "sh -c 'echo started; exec yes > /dev/null'\n" },
+  { after = "started\r\n", type = "\u0003" },
+  { after = "$ ", type = "echo $?\n" },
+  { after = "$ ", type = "exit 4\n" },
+  { after = "$ ", type = "sh -c 'echo started2; exec yes > /dev/null'\n" },
+  { after = "started2\r\n", type = "\u0003" },
+  { after = "$ ", type = "echo $?\n" },
+  { after = "$ ", type = "exit 4\n" },
+]
+expect-out = [
+  "{banner}",
+  "130\r\n",
+  "exited with 4; launched again in 1 s",
+  "130\r\n",
+  "exited with 4; launched again in 2 s",
+  "shells over",
+  "root: procd ended status=65536",
+]
+
+[[case]]
+name = "launch_shell_mutant_once"
+# A `restart` that does not launch again: no second shell, so the image waits
+# for ever and only the harness's timeout ends it.
+like = "launch_shell"
+timeout-s = 40
+timeout-red = "the program that waits for the third start waits for ever, and only the harness's timeout ends it"
+red-by = ["QEMU hung"]
+
+[[case.mutate]]
+package = "drivers/procserve"
+file = "src/launch.saw"
+old = "            self.entries[entry].state = STATE_WAITING"
+new = "            self.entries[entry].state = STATE_ENDED"

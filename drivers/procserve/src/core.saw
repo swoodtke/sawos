@@ -159,15 +159,23 @@
 import procproto.{ARG_MAX, BlockInfo, Areas, BEGIN_HANDLES, BLOCK_HEADER_BYTES, BLOCK_MAX, Errno,
                   FD_RECORD_BYTES, FD_ROOM, FLAG_EXEC, FLAG_NOSPAWN, FLAG_SETPGROUP,
                   FLAG_SETSID, PROCS_KEPT, PROCS_MAX, PROGRAM_NAME_BYTES, ProcRequest,
-                  RECORD_EXEC, RECORD_HEADER_BYTES, RECORD_NOSPAWN, RecordHeader, Reply,
+                  RECORD_EXEC, RECORD_HEADER_BYTES, RECORD_INIT, RECORD_NOSPAWN, RecordHeader, Reply,
                   SIGNAL_MAX, SPAWN_PENDING_MAX, WAIT_IGNORED, WAITS_HELD_MAX, WNOHANG, WNOWAIT,
                   ZOMBIES_MAX, piece_len, status_signaled}
 import nscore.share.{Share, share}
 import procserve.host.{ChildSpec, Handle, HandleKind, Host}
 import procserve.lines.{Line}
+import procserve.launch.{Fate, Launches, ON_SHUTDOWN}
 import procserve.sigset.{SIGCHLD, SIGCONT, SIGKILL, SIGSTOP, SIGTSTP, SigSet, bit, default_ends}
 import procserve.death.{DeathCause, DeathRecord}
 import procserve.zombies.{Which, Zombie, Zombies}
+
+/// What `GetPpid` says of a process `procd` holds because its parent ended
+/// and pid 1 is not there to take it: the number of init.
+static INIT_PID: Int = 1
+
+/// The nanoseconds in a second, for the pause a line says.
+static PAUSE_SECOND: UInt64 = 1_000_000_000
 
 /// The most pids: the counter stops here rather than wrap.
 public static PID_LIMIT: Int = 0x7FFF_FFFF
@@ -234,6 +242,11 @@ public struct Proc {
     /// about its end say.
     program: [UInt8; PROGRAM_NAME_BYTES],
     program_len: Int,
+    /// The launched program (`Launches`' entry) this process is, or -1.
+    entry: Int,
+    /// Whether `procd` or pid 1 holds the process because its parent ended;
+    /// `GetPpid` says 1 of it either way.
+    adopted: Bool,
 }
 
 extension Proc {
@@ -244,7 +257,8 @@ extension Proc {
         Proc(pid: pid, kpid: kpid, parent: parent, pgid: pgid, sid: sid, conn: conn, live: true,
              execed: false, may_spawn: may_spawn, holding: false, held: SigSet.empty(),
              backlog: SigSet.empty(), fence_due: false, default_set: 0, guard_at: 0, stack: 0,
-             stack_len: 0, doomed: false, program: [0; PROGRAM_NAME_BYTES], program_len: 0)
+             stack_len: 0, doomed: false, program: [0; PROGRAM_NAME_BYTES], program_len: 0,
+             entry: -1, adopted: false)
     }
 }
 
@@ -260,6 +274,9 @@ struct Conn {
     pid: Int,
     open: Bool,
     evicted: Bool,
+    /// Whether it is the connection the launched programs are made over: what
+    /// is spawned on it has no parent, and is an entry of `Launches`.
+    launcher: Bool,
     waits: Vector<HeldWait>,
 }
 
@@ -347,8 +364,24 @@ public struct Procd<H: Host> {
     retired: Vector<Int>,
     next_pid: Int,
     seq: Int,
-    finished: Bool,
-    finished_status: UInt32,
+    /// What `procd` launches at its start, and what the end of each does.
+    private table: Launches,
+    /// The entry the next spawn on the launcher's connection is.
+    next_entry: Int,
+    /// Starts and ends of entries the clock has not been read for.
+    private unsettled_events: Vector<Settle>,
+}
+
+/// An entry's start or end, kept until the caller gives a time to act on.
+struct Settle {
+    entry: Int,
+    ended: Bool,
+    status: UInt32,
+    /// Whether the program was never launched: its reason is said already.
+    failed: Bool,
+    pid: Int,
+    program: [UInt8; PROGRAM_NAME_BYTES],
+    program_len: Int,
 }
 
 extension Procd<H: Host>: NoCopy {}
@@ -358,7 +391,8 @@ extension Procd<H: Host> {
     public static func new(host: H) -> Procd<H> {
         Procd<H>(host: move host, procs: Vector<Proc>(), zombies: Zombies.empty(),
                  conns: Vector<Conn>(), spawns: Vector<Spawn>(), retired: Vector<Int>(),
-                 next_pid: 1, seq: 0, finished: false, finished_status: 0)
+                 next_pid: 1, seq: 0, table: Launches.none(),
+                 next_entry: -1, unsettled_events: Vector<Settle>())
     }
 
     // -- connections -----------------------------------------------------
@@ -369,12 +403,114 @@ extension Procd<H: Host> {
         self.open_conn(0)
     }
 
+    /// The connection the launched programs are made over. What is spawned on
+    /// it has no parent, so `procd` holds it, and each spawn is the entry
+    /// `launching` last named.
+    public func connect_launcher(&var self) -> Int {
+        let c = self.open_conn(0)
+        self.conns[c].launcher = true
+        c
+    }
+
+    /// Adds a program to launch whose end does `mode` (`launch`'s `ON_*`);
+    /// false when there is no room or the mode is unknown. The entries are
+    /// numbered in the order they are added.
+    public func add_launch(&var self, mode: Int) -> Bool {
+        self.table.add(mode)
+    }
+
+    /// The next spawn on the launcher's connection is entry `entry`.
+    public func launching(&var self, entry: Int) {
+        self.next_entry = entry
+    }
+
+    /// Entry `entry` could not be launched, and the reason is said: that is
+    /// its end, as a run of no length with status 1 (`EXIT_FAILED`).
+    public func launch_failed(&var self, entry: Int) {
+        try! self.unsettled_events.push(
+            Settle(entry: entry, ended: true, status: 1, failed: true, pid: 0,
+                   program: [0; PROGRAM_NAME_BYTES], program_len: 0))
+    }
+
+    /// Whether pid 1 is the init: it is there, and is not a launched program
+    /// that goes on or comes again without it, so orphans are its own and a
+    /// signal's default action does not end it. Any other process that has no
+    /// parent, or whose parent ended, is `procd`'s.
+    func is_init(&self, pid: Int) -> Bool {
+        if pid != 1 { return false }
+        let row = self.find_pid(1)
+        if row < 0 { return false }
+        let entry = self.procs[row].entry
+        entry < 0 || self.table.mode_of(entry) == ON_SHUTDOWN
+    }
+
+    /// Whether the process the spawn on connection `c` makes is the init: an
+    /// exec keeps the caller's mark, and a new process has it when it is pid 1
+    /// and no launched program that goes on or comes again.
+    func spawn_is_init(&self, c: Int, exec: Bool, pid: Int) -> Bool {
+        if exec { return self.is_init(pid) }
+        if pid != 1 { return false }
+        if self.conns[c].launcher && self.next_entry >= 0 {
+            return self.table.mode_of(self.next_entry) == ON_SHUTDOWN
+        }
+        true
+    }
+
+    /// Whether an entry started or ended since `settle` was last given the
+    /// time.
+    public func unsettled(&self) -> Bool {
+        self.unsettled_events.len() > 0
+    }
+
+    /// Acts on the starts and ends of entries at `now`: a program that ends
+    /// with `report` or `restart` is said, and the pause of a restart begins.
+    public func settle(&var self, now: UInt64) {
+        var i = 0
+        while i < self.unsettled_events.len() {
+            let e = self.unsettled_events[i]
+            if not e.ended {
+                self.table.started(e.entry, now)
+            } else {
+                let fate = if e.failed { self.table.failed(e.entry, e.status, now) } else { self.table.ended(e.entry, e.status, now) }
+                match fate {
+                    case Report -> {
+                        if not e.failed {
+                            let line = Line.ended(&e.program, e.program_len, e.pid, e.status, 0)
+                            self.host.say(&line)
+                        }
+                    },
+                    case Restart(pause) -> {
+                        if not e.failed {
+                            let secs = (pause + PAUSE_SECOND - 1) / PAUSE_SECOND
+                            let line = Line.ended(&e.program, e.program_len, e.pid, e.status, secs)
+                            self.host.say(&line)
+                        }
+                    },
+                    case Shutdown(_) -> {},
+                }
+            }
+            i = i + 1
+        }
+        self.unsettled_events.clear()
+    }
+
+    /// When the first restart's pause ends, on the clock `settle` is given.
+    public func next_restart(&self) -> UInt64? {
+        self.table.next_due()
+    }
+
+    /// The entries whose pause is over at `now`, a bit each: the launcher is
+    /// to start them.
+    public func take_restarts(&var self, now: UInt64) -> UInt32 {
+        self.table.take_due(now)
+    }
+
     /// Opens a connection in the lowest slot no open connection holds, so the
     /// tables stay as long as the most connections open at once. The host
     /// serves nothing on a connection once the core has closed it, so a slot
     /// is never read through a name that meant its earlier use.
     func open_conn(&var self, pid: Int) -> Int {
-        let fresh = Conn(pid: pid, open: true, evicted: false, waits: Vector<HeldWait>())
+        let fresh = Conn(pid: pid, open: true, evicted: false, launcher: false, waits: Vector<HeldWait>())
         var i = 0
         while i < self.conns.len() {
             if not self.conns[i].open {
@@ -423,9 +559,13 @@ extension Procd<H: Host> {
 
     // -- queries ---------------------------------------------------------
 
-    /// The status of pid 1's end, once it has ended.
+    /// The status `procd` ends with, once it is to: a launched program that
+    /// says `shutdown` ended, or the machine is at rest, which is status 0.
     public func ended(&self) -> UInt32? {
-        if self.finished { return self.finished_status }
+        if let status = self.table.shutdown() { return status }
+        if self.table.at_rest() && self.process_count() == 0 && self.unsettled_events.len() == 0 {
+            return 0
+        }
         return None
     }
 
@@ -1011,6 +1151,7 @@ extension Procd<H: Host> {
         var record_flags: UInt32 = 0
         if exec { record_flags = record_flags | RECORD_EXEC }
         if not may_spawn { record_flags = record_flags | RECORD_NOSPAWN }
+        if self.spawn_is_init(c, exec, pid) { record_flags = record_flags | RECORD_INIT }
         let header = RecordHeader(flags: record_flags, pid: pid,
                                   ppid: parent, pgid: group.pgid, sid: group.sid,
                                   umask: umask, block_len: length,
@@ -1054,6 +1195,13 @@ extension Procd<H: Host> {
                 return refuse(error)
             }
             self.next_pid = pid + 1
+            if self.conns[c].launcher && self.next_entry >= 0 {
+                self.procs[idx].entry = self.next_entry
+                try! self.unsettled_events.push(
+                    Settle(entry: self.next_entry, ended: false, status: 0, failed: false, pid: pid,
+                           program: [0; PROGRAM_NAME_BYTES], program_len: 0))
+                self.next_entry = -1
+            }
             var number = 1
             while number <= SIGNAL_MAX {
                 if (told & bit(number)) != 0 {
@@ -1113,8 +1261,8 @@ extension Procd<H: Host> {
     func parent_of_conn(&self, c: Int) -> Int {
         let owner = self.conns[c].pid
         if owner != 0 { return owner }
-        let first = self.find_pid(1)
-        if first >= 0 { return 1 }
+        if self.conns[c].launcher { return 0 }
+        if self.is_init(1) { return 1 }
         return 0
     }
 
@@ -1285,7 +1433,7 @@ extension Procd<H: Host> {
                 var hit = false
                 if pid > 0 { hit = self.procs[i].pid == pid }
                 if pid == 0 { hit = self.procs[i].pgid == self.procs[me].pgid }
-                if pid == -1 { hit = self.procs[i].pid != sender && self.procs[i].pid != 1 }
+                if pid == -1 { hit = self.procs[i].pid != sender && not self.is_init(self.procs[i].pid) }
                 if pid < -1 { hit = self.procs[i].pgid == -pid }
                 if hit { try! targets.push(i) }
             }
@@ -1391,7 +1539,7 @@ extension Procd<H: Host> {
     /// ends it by that signal, or nothing. Pid 1 is not ended, as the POSIX
     /// backend's pid 1 is not: the image ends with it.
     func act_default(&var self, idx: Int, signal: Int) {
-        if self.procs[idx].doomed || self.procs[idx].pid == 1 || not default_ends(signal) {
+        if self.procs[idx].doomed || self.is_init(self.procs[idx].pid) || not default_ends(signal) {
             return
         }
         self.procs[idx].doomed = true
@@ -1531,6 +1679,9 @@ extension Procd<H: Host> {
             if ended < 0 { return refuse(Errno.ESRCH) }
             return Served.Now(Reply.with_id(self.procs[self.zombies.at(ended).parent as Int].pid))
         }
+        if self.procs[idx].parent == 0 && self.procs[idx].adopted {
+            return Served.Now(Reply.with_id(INIT_PID))
+        }
         Served.Now(Reply.with_id(self.procs[idx].parent))
     }
 
@@ -1599,20 +1750,22 @@ extension Procd<H: Host> {
         self.procs[idx].kpid = -1
         if ended.conn >= 0 { self.close_conn(ended.conn) }
         self.zombies.drop_children(idx)
+        // Its children are pid 1's while pid 1 lives, and otherwise `procd`'s:
+        // they have no parent, so no one waits for them and an end of theirs
+        // leaves nothing behind.
+        let init_lives = pid != 1 && self.is_init(1)
         var j = 0
         while j < self.procs.len() {
             if self.procs[j].live && self.procs[j].parent == pid {
-                if pid == 1 {
-                    self.procs[j].parent = 0
-                } else {
-                    self.procs[j].parent = 1
-                }
+                self.procs[j].parent = if init_lives { 1 } else { 0 }
+                self.procs[j].adopted = true
             }
             j = j + 1
         }
-        if pid == 1 {
-            self.finished = true
-            self.finished_status = status
+        if ended.entry >= 0 {
+            try! self.unsettled_events.push(
+                Settle(entry: ended.entry, ended: true, status: status, failed: false, pid: pid,
+                       program: ended.program, program_len: ended.program_len))
         }
         let p = self.find_pid(ended.parent)
         if p < 0 { return }
