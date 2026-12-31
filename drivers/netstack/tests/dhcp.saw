@@ -36,7 +36,7 @@ static HOUR: UInt32 = 3600
 func the_lease(secs: UInt32) -> Lease {
     let config = try! Config(addr: ip_lease(), netmask: mask24(),
                              gateway: ip_router())
-    Lease(config: config, server: ip_server(), dns: ip_dns(), lease_secs: secs)
+    Lease(config: config, server: ip_server(), dns: ip_dns(), lease_secs: secs, t1_secs: 0, t2_secs: 0)
 }
 
 // -----------------------------------------------------------------------------
@@ -301,7 +301,7 @@ func parsing() {
     m.pad()
     m.pad()
     let want = Lease(config: the_lease(HOUR).config, server: ip_server(),
-                     dns: Ipv4Addr.unspecified(), lease_secs: HOUR)
+                     dns: Ipv4Addr.unspecified(), lease_secs: HOUR, t1_secs: 0, t2_secs: 0)
     check(parsed(&m) == Reply.Offer(want), "pads, an unknown option, and bytes after the end")
 
     // With no router, no DNS server: the lease says so.
@@ -314,7 +314,7 @@ func parsing() {
     let bare = Lease(config: try! Config(addr: ip_lease(), netmask: mask24(),
                                          gateway: Ipv4Addr.unspecified()),
                      server: ip_server(), dns: Ipv4Addr.unspecified(),
-                     lease_secs: dhcp.INFINITE_SECS)
+                     lease_secs: dhcp.INFINITE_SECS, t1_secs: 0, t2_secs: 0)
     check(parsed(&n) == Reply.Ack(bare), "an ACK with no router or DNS server")
 
     // The first of several routers, and of several DNS servers.
@@ -336,7 +336,7 @@ func parsing() {
     many.end()
     check(parsed(&many) == Reply.Offer(Lease(config: the_lease(60).config,
                                             server: ip_server(), dns: ip_dns(),
-                                            lease_secs: 60)),
+                                            lease_secs: 60, t1_secs: 0, t2_secs: 0)),
           "the first router and the first DNS server")
 }
 
@@ -774,7 +774,7 @@ func rebinding() {
     ack.bytes[240 + 3 + 5] = 0x03
     check(try! c.receive(t2 + 1, &ack.bytes[..ack.len], ip_other()) == Step.Leased(
               Lease(config: the_lease(HOUR).config, server: ip_other(),
-                    dns: ip_dns(), lease_secs: HOUR)),
+                    dns: ip_dns(), lease_secs: HOUR, t1_secs: 0, t2_secs: 0)),
           "any server's ACK renews while rebinding")
     check(c.state() == State.Bound, "Bound")
     check(c.due() == t1 + 1_800_000, "from the exchange's first REQUEST, not the broadcast")
@@ -926,7 +926,7 @@ func repeats() {
     let config = try! Config(addr: ip_lease(), netmask: mask24(),
                              gateway: Ipv4Addr.unspecified())
     let want = Lease(config: config, server: ip_server(),
-                     dns: Ipv4Addr.unspecified(), lease_secs: HOUR)
+                     dns: Ipv4Addr.unspecified(), lease_secs: HOUR, t1_secs: 0, t2_secs: 0)
     check(parsed(&r) == Reply.Offer(want), "the last of a repeated option")
 }
 
@@ -1022,7 +1022,92 @@ func xid_wraps() {
     check(wrap.transaction() == 0, "the id wraps to zero")
 }
 
+/// An ACK of a lease of `secs` that gives the options 58 and 59 whose values
+/// are not 0 (`t1`, `t2`), parsed.
+func acked_with(secs: UInt32, t1: UInt32, t2: UInt32) -> Lease {
+    var m = Msg.reply(XID, 0x0A00_0001)
+    m.opt_u8(53, 5)
+    m.opt_u32(54, 0x0A00_0002)
+    m.opt_u32(51, secs)
+    if t1 != 0xFFFF_FFFF { m.opt_u32(58, t1) }
+    if t2 != 0xFFFF_FFFF { m.opt_u32(59, t2) }
+    m.opt_u32(1, 0xFFFF_FF00)
+    m.end()
+    match parsed(&m) {
+        case Ack(lease) -> lease,
+        case _ -> {
+            check(false, "an ACK")
+            the_lease(secs)
+        },
+    }
+}
+
+/// The server's T1 and T2 are used when it gives them in order, and are the
+/// lease's half and seven eighths otherwise.
+func server_times() {
+    let absent: UInt32 = 0xFFFF_FFFF
+    let none = acked_with(600, absent, absent)
+    check(none.t1_ms() == 300_000 && none.t2_ms() == 525_000, "none given: a half and seven eighths")
+    let both = acked_with(600, 100, 500)
+    check(both.t1_ms() == 100_000 && both.t2_ms() == 500_000, "both given: as given")
+    let only_t1 = acked_with(600, 1, absent)
+    check(only_t1.t1_ms() == 1_000 && only_t1.t2_ms() == 525_000, "T1 alone: T2 stays seven eighths")
+    let only_t2 = acked_with(600, absent, 500)
+    check(only_t2.t1_ms() == 300_000 && only_t2.t2_ms() == 500_000, "T2 alone: T1 stays a half")
+    let swapped = acked_with(600, 500, 100)
+    check(swapped.t1_ms() == 300_000 && swapped.t2_ms() == 525_000, "T2 before T1: neither is used")
+    let equal = acked_with(600, 300, 300)
+    check(equal.t1_ms() == 300_000 && equal.t2_ms() == 525_000, "equal: neither is used")
+    let past = acked_with(600, 100, 600)
+    check(past.t1_ms() == 300_000 && past.t2_ms() == 525_000, "T2 at the lease: neither is used")
+    let late_t1 = acked_with(600, 530, absent)
+    check(late_t1.t1_ms() == 300_000 && late_t1.t2_ms() == 525_000, "T1 past the default T2: neither is used")
+    let zero_t1 = acked_with(600, 0, 500)
+    check(zero_t1.t1_ms() == 300_000 && zero_t1.t2_ms() == 500_000, "0 is not given")
+    let zero_both = acked_with(600, 0, 0)
+    check(zero_both.t1_ms() == 300_000 && zero_both.t2_ms() == 525_000, "0 and 0 are none")
+    let endless = acked_with(dhcp.INFINITE_SECS, 5, 10)
+    check(endless.t1_ms() == 0xFFFF_FFFF_FFFF_FFFF && endless.t2_ms() == 0xFFFF_FFFF_FFFF_FFFF, "a lease that does not end has none")
+
+    // A length that is not four is refused.
+    var m = Msg.reply(XID, 0x0A00_0001)
+    m.opt_u8(53, 5)
+    m.opt_u32(54, 0x0A00_0002)
+    m.opt_u32(51, 600)
+    m.opt_len(58, 3)
+    m.end()
+    refused(&m, Refusal.BadLength(58), "a T1 of three bytes")
+    m = Msg.reply(XID, 0x0A00_0001)
+    m.opt_u8(53, 5)
+    m.opt_u32(54, 0x0A00_0002)
+    m.opt_u32(51, 600)
+    m.opt_len(59, 5)
+    m.end()
+    refused(&m, Refusal.BadLength(59), "a T2 of five bytes")
+
+    // The client renews at the server's T1.
+    var out: [UInt8; 300] = [0; 300]
+    var c = Client(mac: mac_a(), xid: 0x1234_5678, first_retry_ms: 100)
+    let _ = c.poll(0, &var out)
+    let offer = Msg.grant_for(2, c.transaction(), 600)
+    let _ = try! c.receive(5, &offer.bytes[..offer.len], ip_server())
+    let _ = c.poll(10, &var out)
+    var ack = Msg.reply(c.transaction(), 0x0A00_0001)
+    ack.opt_u8(53, 5)
+    ack.opt_u32(54, 0x0A00_0002)
+    ack.opt_u32(51, 600)
+    ack.opt_u32(58, 1)
+    ack.opt_u32(1, 0xFFFF_FF00)
+    ack.end()
+    let leased = try! c.receive(20, &ack.bytes[..ack.len], ip_server())
+    check(leased != Step.Idle, "the ACK is taken")
+    check(c.due() == 10 + 1_000, "T1 is the server's, from the REQUEST")
+    check(c.poll(1_009, &var out) == Step.Idle, "nothing before it")
+    check(c.poll(1_010, &var out) == Step.Send(300, ip_server()), "and a renewal at it")
+}
+
 func main() {
+    server_times()
     addresses()
     repeats()
     hostile_renewal()

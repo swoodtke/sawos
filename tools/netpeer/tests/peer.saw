@@ -609,6 +609,8 @@ func script_tests() {
     check(known("silent"), "silent")
     check(known("dhcp"), "dhcp")
     check(known("dhcp_retry"), "dhcp_retry")
+    check(known("dhcp_mute"), "dhcp_mute")
+    check(known("dhcp_ends"), "dhcp_ends")
     check(known("dns"), "dns")
     check(known("tcp_echo"), "tcp_echo")
     check(known("tcp_reorder"), "tcp_reorder")
@@ -1943,6 +1945,127 @@ func stall_tests() {
     check(not quiet.stalls(&ask), "a peer that does not answer holds nothing")
 }
 
+/// The scripts that never give a lease and that give one and take it back.
+func lease_scripts() {
+    let who = "52:54:00:12:34:56"
+    let df = broadcast_frame(&DhcpSpec.discover().message())
+
+    // `dhcp_mute` hears the DISCOVER and says nothing, every time, and says so
+    // once.
+    var mute = Peer(script: Script.DhcpMute)
+    let first = mute.handle(&df)
+    lines_are(&first, &one("peer: dhcp message type 1 from {who}, not answered"), "mute: heard")
+    check(first.replies.len() == 0, "mute: and not answered")
+    let again = mute.handle(&df)
+    check(again.lines.len() == 0 && again.replies.len() == 0, "mute: the DISCOVER again, quietly")
+    let rf = broadcast_frame(&DhcpSpec.request().message())
+    let req = mute.handle(&rf)
+    check(req.lines.len() == 1 && req.replies.len() == 0, "mute: a REQUEST is no more answered")
+    check(mute.count() == 2, "mute: what came again is not counted")
+
+    // `dhcp_ends` offers a lease of ten minutes with a T1 of a second,
+    // acknowledges every renewal in silence until its connection to port 8080
+    // stands, refuses the first one after that with a NAK, and gives a second
+    // lease, with no T1, and a connection of its own to port 8080.
+    var ends = Peer(script: Script.DhcpEnds)
+    let offer = ends.handle(&df)
+    lines_are(&offer, &one("peer: dhcp discover from {who}, offered 10.0.2.15"), "ends: offered")
+    let ack = ends.handle(&rf)
+    check((ack.lines.get(0) ?? "") == "peer: dhcp request for 10.0.2.15 from {who}, acked", "ends: acked")
+    check(ack.replies.len() == 1, "ends: and no connection is opened before the guest announces")
+    let announce = ends.handle(&ArpSpec.request(GUEST_IP).frame())
+    check(announce.lines.len() == 2 && (announce.lines.get(1) ?? "") == "peer: tcp dial to 10.0.2.15:8080",
+          "ends: it is, to port 8080, when the guest announces its address")
+    let acked = ack.replies.get(0) ?? Data()
+    check(dhcp_option_is(&acked, 51, 600) && dhcp_option_is(&acked, 58, 1),
+          "ends: the lease is ten minutes, with a T1 of a second")
+    var renew = DhcpSpec.request()
+    renew.flags = 0
+    renew.ciaddr = LEASE_IP
+    renew.requested = 0
+    renew.server = 0
+    renew.xid = 0x1234_567A
+    // Before the dial stands, a renewal is acknowledged, in silence, and is not
+    // counted, however many come.
+    let before = ends.count()
+    var quiet = 0
+    while quiet < 3 {
+        var early_renewal = renew
+        early_renewal.xid = 0x1234_5700 + (quiet as UInt)
+        let early = ends.handle(&renewing_frame(&early_renewal.message()))
+        check(early.lines.len() == 0 && early.replies.len() == 1, "ends: a renewal before the dial stands is acked quietly")
+        let early_ack = early.replies.get(0) ?? Data()
+        check(at(&early_ack, 46, 4) == 0x1234_5700 + (quiet as UInt) && at(&early_ack, 14 + 20 + 8 + 240 + 2, 1) == 5 &&
+              dhcp_option_is(&early_ack, 51, 600) && dhcp_option_is(&early_ack, 58, 1),
+              "ends: with the lease and its T1")
+        quiet = quiet + 1
+    }
+    check(ends.count() == before, "ends: and none of them counts")
+    // The dial stands.
+    var dial_up = TcpSpec.of(5000, DIAL_ISS + 1, SYN | ACK, "")
+    dial_up.sport = 8080
+    dial_up.dport = DIAL_PORT
+    let standing = say(&var ends, dial_up)
+    lines_are(&standing, &one("peer: tcp dial established"), "ends: the dial stands")
+    let refused = ends.handle(&renewing_frame(&renew.message()))
+    lines_are(&refused, &one("peer: dhcp request for 10.0.2.15 from {who}, renewal refused"),
+              "ends: the renewal")
+    check(refused.replies.len() == 1, "ends: is answered")
+    let nak = refused.replies.get(0) ?? Data()
+    check(at(&nak, 46, 4) == 0x1234_567A && at(&nak, 14 + 20 + 8 + 240 + 2, 1) == 6, "ends: with a NAK")
+    var second = DhcpSpec.discover()
+    second.xid = 0x1234_567B
+    let second_offer = ends.handle(&broadcast_frame(&second.message()))
+    check(not dhcp_option_is(&(second_offer.replies.get(0) ?? Data()), 58, 1), "ends: the second offer has no T1")
+    var third = DhcpSpec.request()
+    third.xid = 0x1234_567B
+    let new_lease = ends.handle(&broadcast_frame(&third.message()))
+    check(new_lease.replies.len() == 1, "ends: the second lease is acknowledged")
+    check(not dhcp_option_is(&(new_lease.replies.get(0) ?? Data()), 58, 1) &&
+          dhcp_option_is(&(new_lease.replies.get(0) ?? Data()), 51, 600), "ends: with no T1 of its own")
+    // A renewal after the one refused is acknowledged, in silence.
+    var later = DhcpSpec.request()
+    later.flags = 0
+    later.ciaddr = LEASE_IP
+    later.requested = 0
+    later.server = 0
+    later.xid = 0x1234_567C
+    let late_renewal = ends.handle(&renewing_frame(&later.message()))
+    check(late_renewal.lines.len() == 0 && late_renewal.replies.len() == 1, "ends: a renewal is refused once")
+    let again_announced = ends.handle(&ArpSpec.request(GUEST_IP).frame())
+    check(again_announced.lines.len() == 2 && again_announced.replies.len() == 1 &&
+          (again_announced.lines.get(1) ?? "") == "peer: tcp dial to 10.0.2.15:8080",
+          "ends: and has a connection opened as well, though the announcement is not new")
+    let syn = again_announced.replies.get(0) ?? Data()
+    check(at(&syn, 36, 2) == 8080 && at(&syn, 47, 1) == SYN, "ends: by its SYN")
+    // `dhcp` leases for an hour, and refuses no renewal.
+    var plain = Peer(script: Script.Dhcp)
+    let plain_ack = plain.handle(&rf)
+    check(dhcp_option_is(&(plain_ack.replies.get(0) ?? Data()), 51, 3600), "the lease of `dhcp` is an hour")
+    let kept = plain.handle(&renewing_frame(&renew.message()))
+    lines_are(&kept, &one("peer: dhcp request for 10.0.2.15 from {who}, acked"), "`dhcp` renews")
+}
+
+/// Whether the reply's option `code` is the number `value`: an option of four
+/// bytes.
+func dhcp_option_is(m: &Data, code: UInt, value: UInt) -> Bool {
+    // The options begin after the 14 + 20 + 8 bytes of headers and the 240 of
+    // the message's own.
+    var i = 14 + 20 + 8 + 240
+    while i + 1 < m.len() {
+        let c = at(&m, i, 1)
+        if c == 255 { return false }
+        if c == 0 {
+            i = i + 1
+        } else {
+            let n = at(&m, i + 1, 1) as Int
+            if c == code && n == 4 { return at(&m, i + 2, 4) == value }
+            i = i + 2 + n
+        }
+    }
+    false
+}
+
 func main() {
     stall_tests()
     greeting_tests()
@@ -1953,6 +2076,7 @@ func main() {
     script_tests()
     dhcp_tests()
     dhcp_refusals()
+    lease_scripts()
     dns_tests()
     dns_refusals()
     tcp_tests()

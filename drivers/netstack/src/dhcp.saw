@@ -80,10 +80,13 @@
 //!
 //! The client asks for the broadcast reply (the flags' high bit) while it
 //! holds no address, since a server cannot unicast to an address the client
-//! has not configured. The lease time is T1 and T2's basis: options 58 and 59
-//! (the server's own T1 and T2) are not read, nor is option 52, the overload
-//! of `sname` and `file` with options. A renewal's retry is the fixed
-//! `RENEW_RETRY_MS`, not RFC 2131's half of the time left.
+//! has not configured. T1 and T2 are the server's options 58 and 59 (RFC 2131
+//! §4.4.5) when it gives them in the order T1 < T2 < the lease, and half and
+//! seven eighths of the lease when it gives neither, gives one that is 0, or
+//! gives them in another order (one given alone is held to the other's
+//! default); an option of another length than four bytes is refused. Option 52,
+//! the overload of `sname` and `file` with options, is not read. A renewal's
+//! retry is the fixed `RENEW_RETRY_MS`, not RFC 2131's half of the time left.
 //!
 //! # Refusals
 //!
@@ -147,6 +150,8 @@ static OPT_ROUTER: UInt8 = 3
 static OPT_DNS: UInt8 = 6
 static OPT_REQUESTED: UInt8 = 50
 static OPT_LEASE: UInt8 = 51
+static OPT_T1: UInt8 = 58
+static OPT_T2: UInt8 = 59
 static OPT_TYPE: UInt8 = 53
 static OPT_SERVER: UInt8 = 54
 static OPT_PARAMETERS: UInt8 = 55
@@ -262,6 +267,9 @@ public struct Lease {
     dns: Ipv4Addr,
     /// `INFINITE_SECS` for a lease that does not end.
     lease_secs: UInt32,
+    /// The server's T1 and T2 in seconds, 0 when it gave none (`t1_ms`).
+    t1_secs: UInt32,
+    t2_secs: UInt32,
 }
 
 @synthesize
@@ -282,16 +290,35 @@ extension Lease {
         }
     }
 
-    /// T1: when renewing starts, half the lease.
-    func t1_ms(&self) -> UInt64 {
-        let total = self.total_ms()
-        if total == NEVER { NEVER } else { total / 2 }
+    /// T1, in milliseconds from the lease's start: when renewing starts.
+    /// The server's, or half the lease (`times_ms`).
+    public func t1_ms(&self) -> UInt64 {
+        let (t1, _) = self.times_ms()
+        t1
     }
 
-    /// T2: when rebinding starts, seven eighths of the lease.
-    func t2_ms(&self) -> UInt64 {
+    /// T2: when rebinding starts. The server's, or seven eighths of the lease.
+    public func t2_ms(&self) -> UInt64 {
+        let (_, t2) = self.times_ms()
+        t2
+    }
+
+    /// T1 and T2. A lease that does not end has none. A server's are used
+    /// when each, its own or the default of the one it did not give, is
+    /// more than 0 and they and the lease are in the order T1 < T2 < lease;
+    /// else both are the defaults.
+    func times_ms(&self) -> (UInt64, UInt64) {
         let total = self.total_ms()
-        if total == NEVER { NEVER } else { (total / 8) * 7 }
+        if total == NEVER { return (NEVER, NEVER) }
+        let half = total / 2
+        let seven = (total / 8) * 7
+        let t1 = if self.t1_secs != 0 { (self.t1_secs as UInt64) * 1000 } else { half }
+        let t2 = if self.t2_secs != 0 { (self.t2_secs as UInt64) * 1000 } else { seven }
+        if t1 > 0 && t1 < t2 && t2 < total {
+            return (t1, t2)
+        }
+        // Out of order, or past the lease: what the server gave is not used.
+        (half, seven)
     }
 }
 
@@ -388,6 +415,8 @@ public func parse_reply(payload: &[UInt8], mac: MacAddr,
     var router = Ipv4Addr.unspecified()
     var dns = Ipv4Addr.unspecified()
     var lease_secs: UInt32 = 0
+    var t1_secs: UInt32 = 0
+    var t2_secs: UInt32 = 0
     var has_type = false
     var has_server = false
     var has_mask = false
@@ -434,6 +463,16 @@ public func parse_reply(payload: &[UInt8], mac: MacAddr,
             }
             lease_secs = be32(&payload, at)
             has_lease = true
+        } else if code == OPT_T1 {
+            if len != 4 {
+                return Refusal.BadLength(code)
+            }
+            t1_secs = be32(&payload, at)
+        } else if code == OPT_T2 {
+            if len != 4 {
+                return Refusal.BadLength(code)
+            }
+            t2_secs = be32(&payload, at)
         } else if code == OPT_MASK {
             if len != 4 {
                 return Refusal.BadLength(code)
@@ -495,7 +534,7 @@ public func parse_reply(payload: &[UInt8], mac: MacAddr,
         return Refusal.BadAddress(OPT_DNS)
     }
     let lease = Lease(config: config, server: server, dns: dns,
-                      lease_secs: lease_secs)
+                      lease_secs: lease_secs, t1_secs: t1_secs, t2_secs: t2_secs)
     if known == MessageType.Offer {
         return Reply.Offer(lease)
     }

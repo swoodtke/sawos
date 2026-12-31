@@ -1265,6 +1265,141 @@ old = "        if self.mount_live || self.ns_live || self.fs.open_count() != 0 {
 new = ""
 
 [[case]]
+name = "net_ns_accept_dropped"
+# An `Accept` answered into a claim the client let go, on `/net`. The peer's
+# connection waits in the listener, the client posts an `Accept` and lets its
+# claim go before `svc-net` takes it, so the answer lands nowhere
+# (`Port.reply_with_landed`): the connection goes back to the head of the queue
+# and the next `Accept`, which must not wait, has it. The peer sees nothing of
+# it, and no reset.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+net = { script = "svc" }
+expect-out = [
+  "{banner}",
+  { list = "driver_up" },
+  "SOS nsclient: net: tcp opens a socket",
+  "SOS nsclient: net: the bind of port 8080 succeeds",
+  "SOS nsclient: net: the listen succeeds",
+  "SOS nsclient: net: another socket opens",
+  "SOS nsclient: net: the connect to the peer's echo port is made",
+  "SOS nsclient: net: the request to dial is written",
+  "SOS nsclient: net: the connection is queued",
+  "SOS nsclient: net: the next accept has the connection the dropped one left",
+  "SOS nsclient: net: it brings a socket",
+  "SOS nsclient: net: the echo is read back",
+  "SOS nsclient: net: done",
+]
+expect-peer = [
+  "peer: arp announce 10.0.2.15 at 52:54:00:12:34:56",
+  "peer: arp request for 10.0.2.2 from 10.0.2.15 at 52:54:00:12:34:56, answered",
+  "peer: tcp syn from 10.0.2.15:ephemeral to port 7, answered",
+  "peer: tcp established",
+  "peer: tcp 9 bytes, echoed",
+  "peer: tcp dial to 10.0.2.15:8080",
+  "peer: tcp dial established",
+  "peer: tcp dial fin, answered with fin",
+  "peer: tcp fin, answered with fin",
+  "peer: tcp dial closed",
+  "peer: tcp closed",
+  "peer: closed after 11 frames",
+]
+
+[case.image-file]
+riscv32 = "net_ns_accept_dropped.toml"
+riscv32-flat = "net_ns_accept_dropped_flat.toml"
+arm64 = "net_ns_accept_dropped_arm64.toml"
+
+[[case]]
+name = "net_ns_accept_dropped_mutant_aborted"
+# The connection an answer that did not land would bring is aborted and not
+# handed back, so the next `Accept` finds none.
+like = "net_ns_accept_dropped"
+red-by = ["net: the next accept has the connection the dropped one left"]
+
+[[case.mutate]]
+package = "drivers/sockserve"
+file = "src/core.saw"
+old = "                if not taken_back(stack.tcp_unaccept(listener, child)) {"
+new = "                if true {"
+
+[[case]]
+name = "net_ns_no_lease"
+# A peer that never answers DHCP: `svc-net`, mounted at `/net` of `namespaced`,
+# serves with no address. `status` says the interface is down with no address,
+# `resolv.conf` is empty, a listener listens, and a connect is unreachable.
+arches = ["arm64"]
+net = { script = "dhcp_mute" }
+expect-out = [
+  "{banner}",
+  { list = "driver_up" },
+  "SOS nsclient: net: status says there is no address",
+  "SOS nsclient: net: resolv.conf is empty",
+  "SOS nsclient: net: /net/tcp opens a socket",
+  "SOS nsclient: net: the bind succeeds",
+  "SOS nsclient: net: the listen succeeds",
+  "SOS nsclient: net: another socket opens",
+  "SOS nsclient: net: a connect with no address is unreachable",
+  "SOS nsclient: net: done",
+]
+expect-peer = [
+  "peer: dhcp message type 1 from 52:54:00:12:34:56, not answered",
+  "peer: closed after 1 frames",
+]
+
+[case.image-file]
+arm64 = "net_ns_no_lease_arm64.toml"
+
+[[case]]
+name = "net_ns_lease_ends"
+# A renewal that is refused, with an `Accept` held. The peer's first lease has a
+# T1 of a second, it dials the listener after each lease, and it acknowledges
+# every renewal, in silence, until its dial stands: the first renewal after
+# that is refused, once, and the second lease has no T1. The first connection
+# ends with `ENETDOWN` when the renewal is refused and the address goes, and the
+# listener, which stays, accepts the connection of the lease that follows. The
+# case waits on nothing but what the peer did: no renewal is refused before the
+# connection stands, however slow the host, none is asked of the second lease,
+# and the renewals before the refusal are not in the log or the count.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+net = { script = "dhcp_ends" }
+expect-out = [
+  "{banner}",
+  { list = "driver_up" },
+  "SOS nsclient: net: tcp opens a socket",
+  "SOS nsclient: net: the bind succeeds",
+  "SOS nsclient: net: the listen succeeds",
+  "SOS nsclient: net: the first lease's connection is accepted",
+  "SOS nsclient: net: the connection ends with ENETDOWN",
+  "SOS nsclient: net: the listener, which stayed, accepts the second lease's connection",
+  "SOS nsclient: net: status says the interface is up again",
+  "SOS nsclient: net: the sending side is shut down",
+  "SOS nsclient: net: the peer's end comes as the end of the stream",
+  "SOS nsclient: net: done",
+]
+expect-peer = [
+  "peer: dhcp discover from 52:54:00:12:34:56, offered 10.0.2.15",
+  "peer: dhcp request for 10.0.2.15 from 52:54:00:12:34:56, acked",
+  "peer: arp announce 10.0.2.15 at 52:54:00:12:34:56",
+  "peer: tcp dial to 10.0.2.15:8080",
+  "peer: arp request for 10.0.2.2 from 10.0.2.15 at 52:54:00:12:34:56, answered",
+  "peer: tcp dial established",
+  "peer: dhcp request for 10.0.2.15 from 52:54:00:12:34:56, renewal refused",
+  "peer: dhcp discover from 52:54:00:12:34:56, offered 10.0.2.15",
+  "peer: dhcp request for 10.0.2.15 from 52:54:00:12:34:56, acked",
+  "peer: arp announce 10.0.2.15 at 52:54:00:12:34:56",
+  "peer: tcp dial to 10.0.2.15:8080",
+  "peer: tcp dial established",
+  "peer: tcp dial fin, answered with fin",
+  "peer: tcp dial closed",
+  "peer: closed after 12 frames",
+]
+
+[case.image-file]
+riscv32 = "net_ns_lease_ends.toml"
+riscv32-flat = "net_ns_lease_ends_flat.toml"
+arm64 = "net_ns_lease_ends_arm64.toml"
+
+[[case]]
 name = "net_ns_mount"
 # `svc-net` mounted at `/net` of `namespaced`, and a client that reaches it by
 # path: the directory, `status` and `resolv.conf` once the interface is up,

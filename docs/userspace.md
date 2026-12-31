@@ -62,7 +62,7 @@ library; to learn what it is given and why, read its `process.toml`.
 | UART driver | `drivers/svc-uart-pl011`, `-ns16550`, `-esp32s3` | a UART's bytes, both ways | `uartproto` | `uartcore` |
 | `svc-console` | `drivers/svc-console` | output through the kernel's console, for a board or image with no UART driver | `uartproto` | `consolecore` |
 | network driver | `drivers/svc-virtio-net`, `svc-openeth`, `svc-radio-esp32s3` | Ethernet frames, in a shared ring | `netdevproto` | `virtio`, `openeth`, `netdevserve` |
-| network server | `drivers/svc-net` | TCP and UDP sockets, and name lookups by DNS | `sockproto` | `netserve`, `netstack` |
+| network server | `drivers/svc-net` | TCP and UDP sockets, and name lookups by DNS, in a ring; TCP sockets as files under `/net` | `sockproto`, `nsproto` | `netserve`, `netstack`, `netfs`, `sockserve`, `nscore` |
 
 The libraries and protocol packages are all under `drivers/`. The names in the
 first column are the usual ones; an image names its processes itself.
@@ -344,6 +344,19 @@ join.
 
 The clients of `svc-net` are native programs. The POSIX backend has no sockets:
 `socket` answers `EAFNOSUPPORT`.
+
+`svc-net` also serves a tree, `/net`, to an image that mounts it (a `[[mount]]`,
+which `svc-net`'s `mount` record takes) or binds a client to its `net`
+connection. `tcp` opens a TCP socket, which is a file whose connection takes
+`Bind`, `Listen`, `Accept`, `Connect`, `Shutdown`, `SockName`, `SockOpt`, `Read`,
+`Write` and `Poll`; an `Accept` brings the new socket. `status` is a text of the
+interface (up or down, its address, mask, gateway, name server, MAC address and
+MTU) and of each socket, one to a line, and `resolv.conf` names the name server
+in use. Both are made when they are opened and read-only. A client may own 32
+sockets. The tree is served before the interface has an address: a listener
+listens, and a connect is `ENETUNREACH`; when a lease is lost the connections
+made from its address end with `ENETDOWN` and the listeners stay. An image that
+does neither has no `/net`, and `svc-net` serves `sockproto` as before.
 
 ### Other drivers
 

@@ -102,6 +102,15 @@ static LEASE_ROUTER: UInt = 0x0A00_0202
 static LEASE_DNS: UInt = 0x0A00_0203
 public static LEASE_SECS: UInt = 3600
 
+/// The lease of a script that ends its leases, the T1 of its first lease, and
+/// the port it dials once it has given one. A lease of ten minutes with a T1 of
+/// a second ends when the first renewal after the first dial stands is
+/// refused, and at no time that depends on the host's speed; the second lease
+/// has no T1 of its own, so nothing ends it.
+public static ENDS_LEASE_SECS: UInt = 600
+public static ENDS_T1_SECS: UInt = 1
+static RELEASE_DIAL_PORT: UInt = 8080
+
 /// The address the name table answers with, for each of its names.
 public static NAME_IP: UInt = 0x0A00_0207
 public static NAME_TTL: UInt = 300
@@ -155,7 +164,9 @@ public enum Script {
     case TcpReorder,
     case Svc,
     case SvcIds,
-    case TcpDrop
+    case TcpDrop,
+    case DhcpMute,
+    case DhcpEnds
 }
 
 extension Script {
@@ -174,6 +185,8 @@ extension Script {
         if name.equals("svc") { return Script.Svc }
         if name.equals("svc_ids") { return Script.SvcIds }
         if name.equals("tcp_drop") { return Script.TcpDrop }
+        if name.equals("dhcp_mute") { return Script.DhcpMute }
+        if name.equals("dhcp_ends") { return Script.DhcpEnds }
         None
     }
 
@@ -184,6 +197,27 @@ extension Script {
             case DhcpRetry -> true,
             case Svc -> true,
             case SvcIds -> true,
+            case DhcpMute -> true,
+            case DhcpEnds -> true,
+            case _ -> false,
+        }
+    }
+
+    /// Whether the script hears every DHCP message and answers none, and says so
+    /// once for each.
+    func mutes_dhcp(&self) -> Bool {
+        match self {
+            case DhcpMute -> true,
+            case _ -> false,
+        }
+    }
+
+    /// Whether the script ends its first lease: it dials the client's port 8080
+    /// for each lease it gives, and refuses the first renewal after a dial stood,
+    /// so that the client's address is no longer its own and it asks again.
+    func ends_leases(&self) -> Bool {
+        match self {
+            case DhcpEnds -> true,
             case _ -> false,
         }
     }
@@ -202,6 +236,7 @@ extension Script {
             case Dns -> true,
             case Svc -> true,
             case SvcIds -> true,
+            case DhcpEnds -> true,
             case _ -> false,
         }
     }
@@ -253,6 +288,7 @@ extension Script {
             case Svc -> true,
             case SvcIds -> true,
             case TcpDrop -> true,
+            case DhcpEnds -> true,
             case _ -> false,
         }
     }
@@ -290,8 +326,20 @@ extension Script {
         match self {
             case Svc -> true,
             case SvcIds -> true,
+            case DhcpEnds -> true,
             case _ -> false,
         }
+    }
+
+    /// The T1 the leases it gives state, in seconds, or 0: a script that ends
+    /// leases gives its first one a T1, and the leases after the refusal none.
+    func lease_t1_secs_of(&self, refused: Bool) -> UInt {
+        if self.ends_leases() && not refused { ENDS_T1_SECS } else { 0 }
+    }
+
+    /// The lease time the script's ACKs state, in seconds.
+    func lease_secs(&self) -> UInt {
+        if self.ends_leases() { ENDS_LEASE_SECS } else { LEASE_SECS }
     }
 }
 
@@ -457,6 +505,13 @@ public struct Peer {
     repeats: Int,
     /// The DISCOVERs heard.
     discovers: Int,
+    /// A script that ends leases has acknowledged one, and dials the guest when
+    /// the guest announces its address.
+    dial_owed: Bool,
+    /// A script that ends leases: its dial has stood, and the one renewal it
+    /// refuses has been.
+    dial_stood: Bool,
+    renewal_refused: Bool,
     private echo: Echo,
     private dial: Dial,
     /// What `svc` has answered once: each ARP sender's address, each DHCP
@@ -509,7 +564,8 @@ func seen_before(seen: &var Seen, x: UInt) -> Bool {
 
 extension Peer {
     public init(script: Script) -> Peer {
-        Peer(script: script, frames: 0, repeats: 0, discovers: 0,
+        Peer(script: script, frames: 0, repeats: 0, discovers: 0, dial_owed: false,
+             dial_stood: false, renewal_refused: false,
              echo: Echo(state: EchoState.Listen, port: 0, rcv_nxt: 0, snd_nxt: 0,
                         behind: 0),
              dial: Dial(state: DialState.Idle, port: 0, rcv_nxt: 0, notify_port: 0),
@@ -629,8 +685,13 @@ extension Peer {
         let tip = be32(&frame, 38)
         if sip == tip {
             out.line("arp announce {ip_text(sip)} at {mac_text(smac)}")
-            if self.script.serves_sockets() && seen_before(&var self.arp_seen, sip | (1 << 40)) {
+            if self.script.serves_sockets() && not self.script.ends_leases() &&
+               seen_before(&var self.arp_seen, sip | (1 << 40)) {
                 self.repeated(&var out)
+            }
+            if self.dial_owed {
+                self.dial_owed = false
+                self.start_dial(sip, 0, RELEASE_DIAL_PORT, smac, &var out)
             }
             return
         }
@@ -858,43 +919,81 @@ extension Peer {
             return
         }
         let who = mac_text(mac)
-        let again = self.script.serves_sockets() &&
+        let again = (self.script.serves_sockets() || self.script.mutes_dhcp()) &&
                     seen_before(&var self.dhcp_seen, (kind << 32) | xid)
-        self.dhcp_answer(kind, xid, flags, ciaddr, mac, requested, server, who, &var out)
-        if self.script.logs_ids() && not again {
+        if self.script.mutes_dhcp() {
+            // Heard and not answered, whatever it is; a message heard again is
+            // neither logged nor counted (`repeated`).
+            out.line("dhcp message type {kind} from {who}, not answered")
+            if again { self.repeated(&var out) }
+            return
+        }
+        let quiet = self.dhcp_answer(kind, xid, flags, ciaddr, mac, requested, server, who,
+                                     &var out)
+        if self.script.logs_ids() && not again && not quiet {
             out.line("ids: dhcp xid {xid}")
         }
-        if again { self.repeated(&var out) }
+        if again || quiet { self.repeated(&var out) }
+    }
+
+    /// The T1 the next lease states (`Script.lease_t1_secs_of`).
+    func lease_t1_secs(&self) -> UInt {
+        self.script.lease_t1_secs_of(self.renewal_refused)
     }
 
     /// The answer to a DHCP message of type `kind`, as `dhcp` read it.
     func dhcp_answer(&var self, kind: UInt, xid: UInt, flags: UInt, ciaddr: UInt, mac: UInt,
-                     requested: UInt, server: UInt, who: String, out: &var Handled) {
+                     requested: UInt, server: UInt, who: String, out: &var Handled) -> Bool {
         if kind == 1 {
             self.discovers = self.discovers + 1
             if self.script.drops_first_discover() && self.discovers == 1 {
                 out.line("dhcp discover from {who}, dropped")
-                return
+                return false
             }
-            out.reply(dhcp_frame(mac, xid, flags, ciaddr, 2))
+            out.reply(dhcp_frame(mac, xid, flags, ciaddr, 2, self.script.lease_secs(),
+                                 self.lease_t1_secs()))
             out.line("dhcp discover from {who}, offered {ip_text(LEASE_IP)}")
         } else if kind == 3 {
             if server != 0 && server != PEER_IP {
                 out.line("dhcp request from {who} for another server")
-                return
+                return false
             }
             let wanted = if requested != 0 { requested } else { ciaddr }
+            if self.script.ends_leases() && requested == 0 && ciaddr != 0 {
+                if self.dial_stood && not self.renewal_refused {
+                    // The first renewal after the dial stood: the address is
+                    // not the client's to keep.
+                    self.renewal_refused = true
+                    out.reply(dhcp_frame(mac, xid, flags, ciaddr, 6, 0, 0))
+                    out.line("dhcp request for {ip_text(wanted)} from {who}, renewal refused")
+                    return false
+                }
+                // A renewal before it, or after the one refused: acknowledged,
+                // in silence and not counted, since how many come is the
+                // host's speed and not the case's.
+                out.reply(dhcp_frame(mac, xid, flags, ciaddr, 5, self.script.lease_secs(),
+                                     self.lease_t1_secs()))
+                return true
+            }
             if wanted == LEASE_IP {
-                out.reply(dhcp_frame(mac, xid, flags, ciaddr, 5))
+                out.reply(dhcp_frame(mac, xid, flags, ciaddr, 5, self.script.lease_secs(),
+                                     self.lease_t1_secs()))
                 out.line("dhcp request for {ip_text(wanted)} from {who}, acked")
+                if self.script.ends_leases() {
+                    // Each lease has a connection to the guest's listener, once
+                    // the guest has said the address is its own: a SYN sent
+                    // with the ACK is met before the ACK is acted on.
+                    self.dial_owed = true
+                }
             } else {
-                out.reply(dhcp_frame(mac, xid, flags, ciaddr, 6))
+                out.reply(dhcp_frame(mac, xid, flags, ciaddr, 6, 0, 0))
                 let ip = ip_text(wanted)
                 out.line("dhcp request for {ip} from {who}, refused")
             }
         } else {
             out.unexpected("a DHCP message of type {kind}")
         }
+        false
     }
 
     /// A DNS query of `len` bytes at `at` in `frame`, from `src`:`sport`.
@@ -1027,7 +1126,7 @@ func char_text(b: UInt) -> String {
 /// to the client `mac`'s exchange `xid`: broadcast when the client asked for
 /// it or has no address, else to its `ciaddr`.
 func dhcp_frame(mac: UInt, xid: UInt, flags: UInt, ciaddr: UInt,
-                kind: UInt) -> Data {
+                kind: UInt, secs: UInt, t1: UInt) -> Data {
     var m = Data()
     put8(&var m, 2)
     put8(&var m, 1)
@@ -1056,7 +1155,12 @@ func dhcp_frame(mac: UInt, xid: UInt, flags: UInt, ciaddr: UInt,
     if kind != 6 {
         put8(&var m, 51)
         put8(&var m, 4)
-        put32(&var m, LEASE_SECS)
+        put32(&var m, secs)
+        if t1 != 0 {
+            put8(&var m, 58)
+            put8(&var m, 4)
+            put32(&var m, t1)
+        }
         put8(&var m, 1)
         put8(&var m, 4)
         put32(&var m, LEASE_MASK)
@@ -1503,6 +1607,7 @@ extension Peer {
                     put_from_text(&var payload, "dialed")
                     out.reply(udp_frame(smac, src, self.dial.notify_port, &payload))
                 }
+                self.dial_stood = true
                 out.line("tcp dial established")
             },
             case Established -> {

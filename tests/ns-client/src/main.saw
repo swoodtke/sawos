@@ -23,6 +23,17 @@
 //!     connects to the peer's echo port and asks it, in the data, to dial
 //!     8080; the accept brings the peer's connection, whose address it names;
 //!     every socket closed at the end. It takes no other connection;
+//!   - `net_accept_dropped`: a listener the peer has connected to, an `Accept`
+//!     whose claim is let go before `svc-net` takes it, and an `Accept` that
+//!     must not wait: the connection the first would have brought is at the head
+//!     of the queue still, and the second has it;
+//!   - `net_no_lease`: `svc-net` mounted at `/net` of `namespaced` with an interface
+//!     whose peer never answers DHCP: `status` says there is no address and
+//!     `resolv.conf` is empty, a listener listens, and a connect is
+//!     `ENETUNREACH`;
+//!   - `net_lease_ends`: a listener, and an `Accept` held while the peer's lease
+//!     ends: the connection the first lease brought ends with `ENETDOWN`, and
+//!     the listener, which stays, has the connection the second lease brings;
 //!   - `net_mount`: `svc-net` mounted at `/net` of `namespaced`: the directory
 //!     lists `tcp`, `status` and `resolv.conf`, `status` says when the
 //!     interface is up and `resolv.conf` names its name server, and `/net/tcp`
@@ -808,6 +819,150 @@ func net_mount(ns: &PipeInlet) unsafe {
 }
 
 @inline(never)
+func net_accept_dropped(ns: &PipeInlet) unsafe {
+    guard let listener = tcp_socket(&ns, "net: tcp opens a socket") else { return }
+    say(plain(&listener, &Request.bind(&SockAddr.inet([0, 0, 0, 0], LISTEN_PORT))) == OK,
+        "net: the bind of port 8080 succeeds")
+    say(plain(&listener, &Request.listen(2)) == OK, "net: the listen succeeds")
+    guard let dialer = tcp_socket(&ns, "net: another socket opens") else { return }
+    // The connect waits for the interface's address.
+    say(plain(&dialer, &Request.connect(&SockAddr.inet([10, 0, 2, 2], ECHO_PORT))) == OK,
+        "net: the connect to the peer's echo port is made")
+    let ask = "dial 8080"
+    var i = 0
+    while i < ask.len() {
+        OUT[i] = ask.byte_at(i)
+        i = i + 1
+    }
+    say(write(&dialer, ask.len()) == ask.len(), "net: the request to dial is written")
+    // The poll waits until the peer's connection is made: it is queued.
+    let pf = Request.poll(1, 1).encode()
+    let polled = try listener.send(&pf.bytes, pf.len) catch {
+        say(false, "net: the poll is answered")
+        return
+    }
+    say(polled.bytes[0] == 0 && (Frame(len: polled.len, bytes: polled.bytes).word(8) & 1) == 1,
+        "net: the connection is queued")
+    // An `Accept` whose claim is let go before `svc-net` runs: its answer
+    // lands nowhere, and the connection goes back.
+    let af = Request.accept().encode()
+    let claim = try listener.post(&af.bytes, af.len) catch {
+        say(false, "net: the accept is posted")
+        return
+    }
+    let _ = move claim
+    // The accept after it must not wait, and has the connection.
+    let nf = Request.accept().nowait().encode()
+    var msg = try listener.send(&nf.bytes, nf.len) catch {
+        say(false, "net: the next accept is answered")
+        return
+    }
+    say(msg.bytes[0] == 0, "net: the next accept has the connection the dropped one left")
+    var accepted: PipeInlet? = None
+    if let h = msg.handles[0].take() {
+        match h {
+            case Inlet(c) -> { accepted = move c },
+            case _ -> {},
+        }
+    }
+    say(accepted.is_some(), "net: it brings a socket")
+    let n = read_fresh(&dialer)
+    say(n == ask.len(), "net: the echo is read back")
+    print("SOS nsclient: net: done")
+}
+
+@inline(never)
+func net_accept_dropped_exit(ns: &PipeInlet) unsafe -> Int {
+    net_accept_dropped(&ns)
+    if FAILS == 0 { EXIT_OK } else { EXIT_FAILED }
+}
+
+static ENETUNREACH: Int = 101
+static ENETDOWN: Int = 100
+
+/// The status of a `Read` on `conn`: 0, or the error it answers.
+func read_status(conn: &PipeInlet) unsafe -> Int {
+    let f = Request.read(64).encode()
+    let r = conn.send_writing(&f.bytes, f.len, &var IN[0..64])
+    status_of(&r)
+}
+
+@inline(never)
+func net_no_lease(ns: &PipeInlet) unsafe {
+    let n = head_of(&ns, "/net/status")
+    say(n >= 30 && in_starts("interface down\naddress 0.0.0.0\n"),
+        "net: status says there is no address")
+    say(head_of(&ns, "/net/resolv.conf") == 0, "net: resolv.conf is empty")
+    var o = open_flags(&ns, "/net/tcp", 0)
+    say(o.status == OK && o.kind == SOCKET_KIND, "net: /net/tcp opens a socket")
+    guard let sock = o.conn.take() else { return }
+    say(plain(&sock, &Request.bind(&SockAddr.inet([0, 0, 0, 0], LISTEN_PORT))) == OK,
+        "net: the bind succeeds")
+    say(plain(&sock, &Request.listen(2)) == OK, "net: the listen succeeds")
+    guard let other = tcp_socket_at(&ns, "/net/tcp") else { return }
+    say(plain(&other, &Request.connect(&SockAddr.inet([10, 0, 2, 2], ECHO_PORT))) == ENETUNREACH,
+        "net: a connect with no address is unreachable")
+    print("SOS nsclient: net: done")
+}
+
+/// A socket opened at `path`, or none.
+func tcp_socket_at(ns: &PipeInlet, path: String) unsafe -> PipeInlet? {
+    var o = open_flags(&ns, path, 0)
+    say(o.status == OK && o.kind == SOCKET_KIND, "net: another socket opens")
+    o.conn.take()
+}
+
+/// An `Accept` on `listener`, waited for: the socket it brings, or none.
+func accepted(listener: &PipeInlet) unsafe -> PipeInlet? {
+    let f = Request.accept().encode()
+    var msg = try listener.send(&f.bytes, f.len) catch { return None }
+    if msg.bytes[0] != 0 { return None }
+    if let h = msg.handles[0].take() {
+        match h {
+            case Inlet(c) -> { return move c },
+            case _ -> {},
+        }
+    }
+    None
+}
+
+@inline(never)
+func net_lease_ends(ns: &PipeInlet) unsafe {
+    guard let listener = tcp_socket(&ns, "net: tcp opens a socket") else { return }
+    say(plain(&listener, &Request.bind(&SockAddr.inet([0, 0, 0, 0], LISTEN_PORT))) == OK,
+        "net: the bind succeeds")
+    say(plain(&listener, &Request.listen(2)) == OK, "net: the listen succeeds")
+    // The first lease has the peer connect.
+    guard let first = accepted(&listener) else {
+        say(false, "net: the first lease's connection is accepted")
+        return
+    }
+    say(true, "net: the first lease's connection is accepted")
+    // The renewal is refused, which takes the address away: what the connection
+    // had to read is the end of it, and an error is told once.
+    say(read_status(&first) == ENETDOWN, "net: the connection ends with ENETDOWN")
+    // The listener stays, and has the connection of the lease that follows.
+    guard let second = accepted(&listener) else {
+        say(false, "net: the listener, which stayed, accepts the second lease's connection")
+        return
+    }
+    say(true, "net: the listener, which stayed, accepts the second lease's connection")
+    let n = head_of(&ns, "/status")
+    say(n >= 30 && in_starts("interface up\naddress 10.0.2.15\n"), "net: status says the interface is up again")
+    // The sending side is shut down and the peer's end is waited for, so that
+    // the peer has seen it all when the program ends.
+    say(plain(&second, &Request.shutdown(1)) == OK, "net: the sending side is shut down")
+    say(read(&second) == 0, "net: the peer's end comes as the end of the stream")
+    print("SOS nsclient: net: done")
+}
+
+@inline(never)
+func net_leases_exit(ns: &PipeInlet) unsafe -> Int {
+    if name().equals("net_no_lease") { net_no_lease(&ns) } else { net_lease_ends(&ns) }
+    if FAILS == 0 { EXIT_OK } else { EXIT_FAILED }
+}
+
+@inline(never)
 func net_mount_exit(ns: &PipeInlet) unsafe -> Int {
     net_mount(&ns)
     if FAILS == 0 { EXIT_OK } else { EXIT_FAILED }
@@ -878,6 +1033,12 @@ func main() -> Int {
     }
     // Each of the scenarios is a call of its own (`@inline(never)`), so that the
     // stack holds the one that runs and not the frames of all.
+    if name().equals("net_no_lease") || name().equals("net_lease_ends") {
+        return net_leases_exit(&ns)
+    }
+    if name().equals("net_accept_dropped") {
+        return net_accept_dropped_exit(&ns)
+    }
     if name().equals("net_mount") {
         return net_mount_exit(&ns)
     }

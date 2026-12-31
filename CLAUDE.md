@@ -132,7 +132,8 @@ drivers/           # userspace device drivers and the protocol packages their
                    # for its hosted tests, whose `_settled` events settle a
                    # `sockserve` core after every frame, timer and change of
                    # the address, and svc-net/ the process around
-                   # it, whose interface setup is its build input
+                   # it, which serves `sockproto` and also `/net` (below),
+                   # and whose interface setup is its build input
                    # `netconfig`, whose give-up limits are its build input
                    # `nettiming`, and which draws its key through seeddraw/,
                    # the draw that waits for the kernel's seed. sockserve/ is
@@ -142,7 +143,15 @@ drivers/           # userspace device drivers and the protocol packages their
                    # stack can answer them, the share of the stack's places and
                    # a listener's promise of four, and bytes or an accepted
                    # connection given out only once the answer has landed),
-                   # with a second stack as the peer in its hosted tests.
+                   # with a second stack as the peer in its hosted tests;
+                   # netfs/ is `/net` for it: the tree (`tcp`, whose opens
+                   # are handed over as sockets, and `status` and
+                   # `resolv.conf`, texts made at the open) and the routing of
+                   # a connection between `nscore`'s descriptions and
+                   # `sockserve`'s sockets, over `netserve`'s server, which
+                   # svc-net reaches by the mount handle of an image that
+                   # mounts it, or by a connection an image binds to it, and
+                   # serves before the interface has an address.
                    # uartcore/ is
                    # the UART drivers' hosted core: the receive and transmit
                    # rings, gap marks, held reads and writes, sync marks and the
@@ -484,7 +493,10 @@ tools/sawsort/     # sorts the programs of sawlang's own tests (the
 tools/netpeer/     # the network peer a `net` case boots beside QEMU: a hosted
                    # Saw package that answers the guest's frames over a
                    # loopback stream (ARP, ICMP echo, the scripts of
-                   # src/peer.saw), with hosted tests in tests/
+                   # src/peer.saw: among them a peer that never answers
+                   # DHCP, one whose short leases it refuses to renew, and a
+                   # connection it dials to the guest's listener), with
+                   # hosted tests in tests/ and a `mutants.toml`
 tools/sosimage/    # the image builder, a hosted Saw package Blade builds: it
                    # builds each process's package through a script of the
                    # process's own (its region and flash slot, the runner's
