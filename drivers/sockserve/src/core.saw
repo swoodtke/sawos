@@ -1247,10 +1247,14 @@ extension SockCore {
                 }
             },
             case Fresh -> {
-                if sk.bound && sk.local.addr.is_loopback() {
-                    // There is no loopback: the stack sends from its own
-                    // address.
-                    self.refuse(&var port, inc.ob, NsErr.EADDRNOTAVAIL)
+                // A connection leaves from the address of the network its peer is
+                // on: a socket bound to a loopback address reaches only
+                // loopback addresses, and one bound to the interface's own
+                // reaches none.
+                let target = Ipv4Addr(a: to.ip[0], b: to.ip[1], c: to.ip[2], d: to.ip[3])
+                if sk.bound && not sk.local.addr.is_unspecified() &&
+                   sk.local.addr.is_loopback() != target.is_loopback() {
+                    self.refuse(&var port, inc.ob, NsErr.EINVAL)
                     return
                 }
                 if not self.may_take(&stack, sk.client, 1, self.promised(sk.client)) {
@@ -1682,11 +1686,13 @@ extension SockCore {
     /// This rests on the driver calling `settle` after every single frame,
     /// timer or change of the interface's address, before the next one reaches
     /// the stack: one call of the stack ends connections and a later one makes
-    /// connections, and only a call that ends one and takes its place within
-    /// itself would lose an ending. The stack has none: a segment is for one
-    /// connection or spawns one in a place it finds, `connect` is a request
-    /// (which absorbs first), and the timers and the loss of an address only
-    /// end connections.
+    /// connections, and a call that ended one and took its place within itself
+    /// would lose an ending. A call of the stack does make connections within
+    /// itself, since a segment it sends to itself is taken in before the call
+    /// returns, but it keeps the place of every connection that ended in it
+    /// until it returns (`Table.hold_ended`), a connection that finds none
+    /// being refused as one finds a full table. `connect` is a request, which
+    /// absorbs first.
     func absorb(&var self, stack: &Stack) {
         var i = 0
         while i < self.socks.len() {

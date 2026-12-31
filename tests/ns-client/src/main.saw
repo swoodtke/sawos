@@ -34,6 +34,9 @@
 //!   - `net_lease_ends`: a listener, and an `Accept` held while the peer's lease
 //!     ends: the connection the first lease brought ends with `ENETDOWN`, and
 //!     the listener, which stays, has the connection the second lease brings;
+//!   - `net_loopback`: `/net` on this connection again, for a connection to
+//!     itself: a socket bound to 127.0.0.1 listens, another connects to it,
+//!     the accept brings the other end, and bytes go both ways in order;
 //!   - `net_mount`: `svc-net` mounted at `/net` of `namespaced`: the directory
 //!     lists `tcp`, `status` and `resolv.conf`, `status` says when the
 //!     interface is up and `resolv.conf` names its name server, and `/net/tcp`
@@ -725,6 +728,7 @@ func launch(ns: &PipeInlet, go: &PipeInlet) unsafe {
 static SOCKET_KIND: Int = 6
 static LISTEN_PORT: UInt16 = 8080
 static ECHO_PORT: UInt16 = 7
+static LOOPBACK_PORT: UInt16 = 8081
 
 /// The status of a call with no area on `conn`, or `NO_ANSWER`.
 func plain(conn: &PipeInlet, req: &Request) -> Int {
@@ -974,6 +978,64 @@ func net_listen_exit(ns: &PipeInlet) unsafe -> Int {
     if FAILS == 0 { EXIT_OK } else { EXIT_FAILED }
 }
 
+@inline(never)
+func net_loopback_exit(ns: &PipeInlet) unsafe -> Int {
+    net_loopback(&ns)
+    if FAILS == 0 { EXIT_OK } else { EXIT_FAILED }
+}
+
+/// Writes `n` bytes of a pattern from `first` to `from`, and reads them at
+/// `to`: whether they came whole and in order.
+func carried(from: &PipeInlet, to: &PipeInlet, n: Int, first: UInt8) unsafe -> Bool {
+    var i = 0
+    while i < n {
+        OUT[i] = first &+ (i as UInt8)
+        i = i + 1
+    }
+    if write(&from, n) != n { return false }
+    if read_fresh(&to) != n { return false }
+    i = 0
+    while i < n {
+        if IN[i] != first &+ (i as UInt8) { return false }
+        i = i + 1
+    }
+    true
+}
+
+func net_loopback(ns: &PipeInlet) unsafe {
+    guard let listener = tcp_socket(&ns, "net: tcp opens a socket") else { return }
+    let bound = plain(&listener, &Request.bind(&SockAddr.inet([127, 0, 0, 1], LOOPBACK_PORT))) == OK
+    say(bound, "net: the bind of 127.0.0.1 succeeds")
+    if not bound { return }
+    say(plain(&listener, &Request.listen(2)) == OK, "net: the listen succeeds")
+    guard let client = tcp_socket(&ns, "net: another socket opens") else { return }
+    say(plain(&client, &Request.connect(&SockAddr.inet([127, 0, 0, 1], LOOPBACK_PORT))) == OK,
+        "net: the connect to itself is made")
+    let f = Request.accept().encode()
+    var msg = try listener.send(&f.bytes, f.len) catch {
+        say(false, "net: the accept is answered")
+        return
+    }
+    say(msg.bytes[0] == 0, "net: the accept is answered")
+    var accepted: PipeInlet? = None
+    if let h = msg.handles[0].take() {
+        match h {
+            case Inlet(c) -> { accepted = move c },
+            case _ -> {},
+        }
+    }
+    guard let server = accepted.take() else {
+        say(false, "net: it brings a socket")
+        return
+    }
+    say(true, "net: it brings a socket")
+    let peer = Frame(len: msg.len, bytes: msg.bytes)
+    say(peer.bytes[8 + 8] == 127 && peer.bytes[8 + 11] == 1, "net: from 127.0.0.1")
+    say(carried(&client, &server, 40, 1), "net: bytes go from the connecting socket")
+    say(carried(&server, &client, 40, 90), "net: and from the accepted one")
+    print("SOS nsclient: net: done")
+}
+
 func net_listen(ns: &PipeInlet) unsafe {
     guard let listener = tcp_socket(&ns, "net: tcp opens a socket") else { return }
     // The texts are served with or without an address, and are whole.
@@ -1044,6 +1106,9 @@ func main() -> Int {
     }
     if name().equals("net_listen") {
         return net_listen_exit(&ns)
+    }
+    if name().equals("net_loopback") {
+        return net_loopback_exit(&ns)
     }
     guard var go_rec = set.take(TAG_GO) else {
         print("SOS nsclient: no PipeInlet under tag {}", TAG_GO)
