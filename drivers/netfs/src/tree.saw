@@ -1,19 +1,23 @@
-//! The tree of `/net`: `tcp`, `status` and `resolv.conf` in a root directory,
-//! and the sockets the opens of `tcp` hand over.
+//! The tree of `/net`: `tcp`, `udp`, `status` and `resolv.conf` in a root
+//! directory, and the sockets the opens of `tcp` and `udp` hand over.
 //!
-//! A node is a number: 0 is the root, 1 `tcp`, 2 `status` and 3 `resolv.conf`.
+//! A node is a number: 0 is the root, 1 `tcp`, 2 `udp`, 3 `status` and 4
+//! `resolv.conf`.
 //! Nothing can be made, removed, renamed or linked: those answer `EROFS`, or
 //! `EEXIST` for a name that is there. A path that goes through a file answers
 //! `ENOTDIR`.
 //!
 //! # Sockets
 //!
-//! An open of `tcp` makes a connection and no description (`hands_over`): the
-//! core of `nscore` answers with it as a socket, and the tree, which owns the
-//! `SockCore`, takes it over (`handed`) when the answer landed. A client that
-//! owns `CLIENT_SOCKETS` sockets is refused `EMFILE` before a connection is
-//! made. A connection that cannot be taken over is kept in `stranded` for the
-//! process to give back to the port.
+//! An open of `tcp` or `udp` makes a connection and no description
+//! (`hands_over`): the core of `nscore` answers with it as a socket, and the
+//! tree, which owns the `SockCore`, takes it over (`handed`) when the answer
+//! landed, as a stream socket for `tcp` and a datagram socket for `udp`. A
+//! client that owns `CLIENT_SOCKETS` sockets, of both kinds together, is
+//! refused `EMFILE` before a connection is made; an open of `udp` in a server
+//! with no pool for datagrams is refused `EPROTONOSUPPORT`. A connection that
+//! cannot be taken over is kept in `stranded` for the process to give back to
+//! the port.
 //!
 //! # Text
 //!
@@ -35,8 +39,12 @@ public static SNAPS: Int = 8
 
 static N_ROOT: Int = 0
 static N_TCP: Int = 1
-static N_STATUS: Int = 2
-static N_RESOLV: Int = 3
+static N_UDP: Int = 2
+static N_STATUS: Int = 3
+static N_RESOLV: Int = 4
+
+/// How many entries the root lists.
+static ENTRIES: Int = 4
 
 /// The number of the first snapshot.
 static SNAP_BASE: Int = 16
@@ -56,6 +64,7 @@ static S_IFCHR: UInt32 = 0x2000
 static S_IFREG: UInt32 = 0x8000
 
 func tcp_name() -> String { "tcp" }
+func udp_name() -> String { "udp" }
 func status_name() -> String { "status" }
 func resolv_name() -> String { "resolv.conf" }
 
@@ -157,15 +166,22 @@ extension NetTree {
                 line.put(" pid ")
                 line.put_number(sk.client as UInt64)
                 line.put(" ")
-                line.put(phase_name(sk.phase))
+                line.put(if sk.dgram { dgram_phase_name(sk.phase) } else { phase_name(sk.phase) })
                 line.put(" ")
-                line.put_addr(sk.own.addr)
+                // A datagram socket that is not connected has only the address
+                // it is bound to.
+                let own = if sk.dgram && sk.phase != Phase.Connected { sk.local } else { sk.own }
+                line.put_addr(own.addr)
                 line.put(":")
-                line.put_number(sk.own.port as UInt64)
+                line.put_number(own.port as UInt64)
                 line.put(" ")
                 line.put_addr(sk.remote.addr)
                 line.put(":")
                 line.put_number(sk.remote.port as UInt64)
+                if sk.dgram {
+                    line.put(" queued ")
+                    line.put_number(self.socks.datagrams_of(i) as UInt64)
+                }
                 line.put("\n")
                 if not t.put_line(&line) { break }
             }
@@ -198,9 +214,15 @@ func phase_name(p: Phase) -> String {
     }
 }
 
+/// What a datagram socket's phase is called in `status`: whether it has a
+/// peer.
+func dgram_phase_name(p: Phase) -> String {
+    if p == Phase.Connected { "udp-connected" } else { "udp" }
+}
+
 func node_kind(id: Int) -> FileKind {
     if id == N_ROOT { return FileKind.Directory }
-    if id == N_TCP { return FileKind.CharDevice }
+    if id == N_TCP || id == N_UDP { return FileKind.CharDevice }
     FileKind.Regular
 }
 
@@ -218,6 +240,7 @@ func walk(path: &Path) -> Walk {
     let first = path.component(0)
     var id = -1
     if path.component_is(first, tcp_name()) { id = N_TCP }
+    if path.component_is(first, udp_name()) { id = N_UDP }
     if path.component_is(first, status_name()) { id = N_STATUS }
     if path.component_is(first, resolv_name()) { id = N_RESOLV }
     if path.count() == 1 { return Walk(id: id, through: false, placed: true) }
@@ -236,7 +259,7 @@ func found(id: Int, size: UInt64) -> Found {
 func stat_of(id: Int, size: UInt64) -> NsStat {
     var mode = S_IFREG | 0x124
     if id == N_ROOT { mode = S_IFDIR | 0x16D }
-    if id == N_TCP { mode = S_IFCHR | 0x1B6 }
+    if id == N_TCP || id == N_UDP { mode = S_IFCHR | 0x1B6 }
     NsStat(dev: 0, rdev: 0, kind: node_kind(id), mode: mode, nlink: 1, ino: (id as UInt64) + 1,
            size: size, blocks: 0, atime_sec: 0, atime_nsec: 0, mtime_sec: 0, mtime_nsec: 0,
            ctime_sec: 0, ctime_nsec: 0)
@@ -245,6 +268,7 @@ func stat_of(id: Int, size: UInt64) -> NsStat {
 /// The name of node `id` as a directory entry.
 func name_of(id: Int) -> String {
     if id == N_TCP { return tcp_name() }
+    if id == N_UDP { return udp_name() }
     if id == N_STATUS { return status_name() }
     resolv_name()
 }
@@ -313,17 +337,26 @@ extension NetTree: NsTree {
     }
 
     func hands_over(&self, file: FileId) -> FileKind? {
-        if (file.id as Int) == N_TCP { return FileKind.Socket }
+        let id = file.id as Int
+        if id == N_TCP || id == N_UDP { return FileKind.Socket }
         None
     }
 
     func admit_handed(&self, file: FileId, client: UInt32) -> Result<Void, NsErr> {
         if self.socks.sockets_of(client) >= CLIENT_SOCKETS { return NsErr.EMFILE }
+        if (file.id as Int) == N_UDP && not self.socks.udp_enabled() { return NsErr.EPROTONOSUPPORT }
         return
     }
 
-    func handed(&var self, conn: Int, client: UInt32, flags: UInt32, landed: Bool) {
+    func handed(&var self, file: FileId, conn: Int, client: UInt32, flags: UInt32, landed: Bool) {
         if not landed { return }
+        if (file.id as Int) == N_UDP {
+            let nonblock = (flags & O_NONBLOCK) != 0
+            try self.socks.attach_udp(conn, client, nonblock) catch {
+                try! self.stranded.push(conn)
+            }
+            return
+        }
         try self.socks.attach_tcp(conn, client, (flags & O_NONBLOCK) != 0) catch {
             try! self.stranded.push(conn)
         }
@@ -340,8 +373,8 @@ extension NetTree: NsTree {
                 let w = walk(&a)
                 if w.id < 0 { return missing(&w) }
                 let want = req.a as UInt32
-                // Only `tcp` is written; only the root is searched.
-                if (want & ACCESS_W) != 0 && w.id != N_TCP { return NsErr.EACCES }
+                // Only `tcp` and `udp` are written; only the root is searched.
+                if (want & ACCESS_W) != 0 && w.id != N_TCP && w.id != N_UDP { return NsErr.EACCES }
                 if (want & ACCESS_X) != 0 && w.id != N_ROOT { return NsErr.EACCES }
                 return Reply.status(NsErr.Ok)
             },
@@ -352,7 +385,7 @@ extension NetTree: NsTree {
             },
             case Statfs -> {
                 return Reply.statfs(&NsStatfs(block_size: 4096, blocks: 0, blocks_free: 0,
-                                              files: 4, files_free: 0))
+                                              files: 5, files_free: 0))
             },
             case Mkdir -> {
                 return self.refuse_change(&a, true)
@@ -414,10 +447,10 @@ extension NetTree: NsTree {
                  into: &var Buf) -> Result<DirChunk, NsErr> {
         // The core lists the descriptions of directories alone, and the root is
         // the one directory here.
-        // The entries are at places 0 to 2, and the place after the last is 3.
+        // The entries are at places 0 to 3, and the place after the last is 4.
         var at = 0
         var place = cookie
-        while place < 3 {
+        while place < (ENTRIES as UInt64) {
             let id = (place as Int) + 1
             let name = name_of(id)
             if at + DIRENT_HEAD + name.len() > len {

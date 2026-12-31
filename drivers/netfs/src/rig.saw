@@ -7,7 +7,7 @@ import netserve.fake.{FakeLink, FakeMemory}
 import netserve.link.{Setup}
 import netserve.server.{Server, SECRET_BYTES, SLOT}
 import netstack.bytes.{put_bytes}
-import netstack.{Config, Delivery, Ipv4Addr, MacAddr, Sink, SinkError, Stack}
+import netstack.{Config, Delivery, Ipv4Addr, MacAddr, Sink, SinkError, SocketAddr, Stack}
 import nscore.areas.{Source}
 import nscore.fake.{Lent, Net}
 import nscore.share.{Limits}
@@ -15,6 +15,10 @@ import nsproto.{DeviceNumber, NsErr, Request}
 import pktring.{Endpoint, Layout, SlotRange}
 
 static FRAME_BYTES: Int = 1514
+
+/// The pool of datagrams a test server has, and what one socket may hold.
+public static UDP_DATAGRAMS: Int = 12
+public static UDP_PER_SOCKET: Int = 4
 
 /// Holds `ok`, naming what failed when it does not.
 public func check(ok: Bool, what: String) {
@@ -29,9 +33,19 @@ public struct Packet {
     bytes: [UInt8; FRAME_BYTES],
 }
 
-/// The frames the peer's stack sent and the ring has not been given.
+/// A datagram the peer's stack handed up to one of its sockets.
+public struct Gram {
+    id: UInt8,
+    from: SocketAddr,
+    len: Int,
+    bytes: [UInt8; 1472],
+}
+
+/// The frames the peer's stack sent and the ring has not been given, and the
+/// datagrams it was handed.
 public struct Line {
     frames: Vector<Packet>,
+    grams: Vector<Gram>,
 }
 
 extension Line: NoCopy {}
@@ -45,6 +59,14 @@ extension Line: Sink {
     }
 
     func deliver(&var self, delivery: Delivery, data: &[UInt8]) -> Result<Void, SinkError> {
+        match delivery {
+            case Datagram(id, from) -> {
+                var g = Gram(id: id, from: from, len: data.len(), bytes: [0; 1472])
+                put_bytes(&var g.bytes, 0, &data)
+                try! self.grams.push(g)
+            },
+            case EchoReply(_, _, _) -> {},
+        }
         return
     }
 }
@@ -87,12 +109,13 @@ extension Rig {
         peer.tcp_secret(&key)
         let ports: [UInt8; 32] = [0xC3; 32]
         peer.port_secret(&ports)
-        var line = Line(frames: Vector<Packet>())
+        var line = Line(frames: Vector<Packet>(), grams: Vector<Gram>())
         peer.configure(try! Config(addr: peer_ip(), netmask: netmask(), gateway: guest_ip()),
                        &var line)
         line.frames.clear()
-        let fs = try! NetFs.new(true, try! DeviceNumber(0x50C7),
+        var fs = try! NetFs.new(true, try! DeviceNumber(0x50C7),
                                 &Limits(descs: 64, held: 32, mounts: 0), 8)
+        try! fs.enable_udp(UDP_DATAGRAMS, UDP_PER_SOCKET)
         var r = Rig(server: move server, driver: driver, peer: move peer, line: move line,
                     fs: move fs, net: Net.new(), now: 0)
         if started {
@@ -117,8 +140,9 @@ extension Rig {
     /// more: a socket past them cannot be taken over.
     public static func few_sockets(slots: Int) -> Rig {
         var r = Rig.up()
-        let fs = try! NetFs.sized(true, try! DeviceNumber(0x50C7),
+        var fs = try! NetFs.sized(true, try! DeviceNumber(0x50C7),
                                   &Limits(descs: 64, held: 32, mounts: 0), 8, slots)
+        try! fs.enable_udp(UDP_DATAGRAMS, UDP_PER_SOCKET)
         r.fs = move fs
         move r
     }

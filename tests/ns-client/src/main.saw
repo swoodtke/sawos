@@ -37,8 +37,30 @@
 //!   - `net_loopback`: `/net` on this connection again, for a connection to
 //!     itself: a socket bound to 127.0.0.1 listens, another connects to it,
 //!     the accept brings the other end, and bytes go both ways in order;
+//!   - `net_udp`: `/net` on this connection once more, for datagrams: `udp`
+//!     opens a socket, which sends to the peer's echo port and reads the answer
+//!     with the sender's address; a datagram goes between two sockets over
+//!     127.0.0.1, one longer than the reader's buffer is cut and says so, a
+//!     poll waits for one that is sent later, a socket that nobody reads keeps
+//!     its share and loses the rest while a TCP socket beside it goes on, and a
+//!     datagram too long to send is refused; `SockName`, `SockOpt` and
+//!     `Shutdown` answer for a datagram socket, a connected one writes and
+//!     reads plainly (to a peer on this host and one on the wire), a write with
+//!     no peer and a send to a broadcast address are refused, a datagram from
+//!     one that is not a connected socket's peer is not kept for it, a read
+//!     that its client gives up does not take the next datagram, and a socket
+//!     closed with a read waiting gives its port back;
+//!   - `net_udp_meets`: a datagram socket here and one `tests/sock-client` has
+//!     of `sockproto`, which meet over 127.0.0.1 in `svc-net`, a datagram each
+//!     way;
+//!   - `net_udp_no_lease`: `svc-net` mounted at `/net` with an interface whose
+//!     peer never answers DHCP: a send to the peer is `ENETUNREACH`, a connect
+//!     to it too, and a datagram over 127.0.0.1 goes all the same;
+//!   - `net_udp_lease`: a lease that is lost and given again, with datagram
+//!     sockets made before: what runs over 127.0.0.1 goes on, and the sockets
+//!     serve the next lease, to its address as to 127.0.0.1;
 //!   - `net_mount`: `svc-net` mounted at `/net` of `namespaced`: the directory
-//!     lists `tcp`, `status` and `resolv.conf`, `status` says when the
+//!     lists `tcp`, `udp`, `status` and `resolv.conf`, `status` says when the
 //!     interface is up and `resolv.conf` names its name server, and `/net/tcp`
 //!     opens a socket that connects to the peer's echo port and shows in
 //!     `status`;
@@ -52,7 +74,8 @@
 import sos.{AttachMode, PipeAreas, PipeHandles, PipeInlet, PipeMsg, PipeReply, SosStatus,
             PIPE_BODY_BYTES}
 import nsproto
-import nsproto.{FileKind, Frame, Request, SockAddr}
+import nsproto.{FileKind, Frame, Reply, Request, SockAddr, IPPROTO_TCP, SO_RCVBUF, SO_REUSEADDR,
+                SO_TYPE, SOCK_LOCAL, SOCK_PEER, SOL_SOCKET, TCP_NODELAY}
 import sosmain
 import nscase.{name}
 
@@ -85,7 +108,7 @@ static PATH_BYTES: Int = 256
 /// The paths a call lends, and the bytes a read lends to be written.
 unsafe static var PATH0: [UInt8; PATH_BYTES] = [0; PATH_BYTES]
 unsafe static var PATH1: [UInt8; PATH_BYTES] = [0; PATH_BYTES]
-unsafe static var IN: [UInt8; 192] = [0; 192]
+unsafe static var IN: [UInt8; 640] = [0; 640]
 unsafe static var OUT: [UInt8; 64] = [0x55; 64]
 
 unsafe static var FAILS: Int = 0
@@ -754,6 +777,17 @@ func head_of(ns: &PipeInlet, path: String) unsafe -> Int {
     Frame(len: msg.len, bytes: msg.bytes).word(8) as Int
 }
 
+/// The first bytes of the file at `path`, up to 600, read into `IN`: how many,
+/// or -1.
+func head_big(ns: &PipeInlet, path: String) unsafe -> Int {
+    var o = open(&ns, path)
+    guard let conn = o.conn.take() else { return -1 }
+    let f = Request.read(600).encode()
+    let msg = try conn.send_writing(&f.bytes, f.len, &var IN[0..600]) catch { return -1 }
+    if msg.bytes[0] != 0 { return -1 }
+    Frame(len: msg.len, bytes: msg.bytes).word(8) as Int
+}
+
 /// Whether `IN` starts with `text`.
 func in_starts(text: String) unsafe -> Bool {
     var i = 0
@@ -789,8 +823,9 @@ func net_mount(ns: &PipeInlet) unsafe {
     say(d.status == OK && d.kind == DIRECTORY, "net: /net opens as a directory")
     if let c = d.conn.take() {
         let n = readdir(&c)
-        say(n == 74 && entry_is(0, CHAR_DEVICE, "tcp") && entry_is(21, 1, "status") &&
-            entry_is(45, 1, "resolv.conf"), "net: it lists tcp, status and resolv.conf")
+        say(n == 95 && entry_is(0, CHAR_DEVICE, "tcp") && entry_is(21, CHAR_DEVICE, "udp") &&
+            entry_is(42, 1, "status") && entry_is(66, 1, "resolv.conf"),
+            "net: it lists tcp, udp, status and resolv.conf")
     } else {
         say(false, "net: /net lists")
     }
@@ -819,6 +854,458 @@ func net_mount(ns: &PipeInlet) unsafe {
     // program ends.
     say(plain(&sock, &Request.shutdown(1)) == OK, "net: the sending side is shut down")
     say(read(&sock) == 0, "net: the peer's end comes as the end of the stream")
+    print("SOS nsclient: net: done")
+}
+
+// =============================================================================
+// net_udp
+// =============================================================================
+
+static EMSGSIZE: Int = 90
+static EAGAIN: Int = 11
+static POLLIN_EVENT: UInt64 = 1
+
+/// How many datagrams a socket of `svc-net` keeps unread (its `UDP_PER_SOCKET`).
+static UDP_SHARE: Int = 4
+
+static DG_BYTES: Int = 1500
+unsafe static var DG: [UInt8; DG_BYTES] = [0; DG_BYTES]
+
+/// What a `Recv` answered: its status, and when it is 0 the count, the length
+/// the datagram had, whether it was cut and its sender.
+struct Rx {
+    status: Int,
+    count: Int,
+    total: Int,
+    cut: Bool,
+    ip: [UInt8; 4],
+    port: Int,
+}
+
+/// A `Send` of `n` counting bytes from `first` to `ip`:`port` on `conn`: its
+/// status, and the count it answered.
+func dg_send(conn: &PipeInlet, ip: [UInt8; 4], port: UInt16, n: Int, first: UInt8) unsafe -> (Int, Int) {
+    var i = 0
+    while i < n {
+        DG[i] = first &+ UInt8.from(truncating: i)
+        i = i + 1
+    }
+    let f = Request.send_to(n as UInt32, 0, &SockAddr.inet(ip, port)).encode()
+    let msg = try conn.send_reading(&f.bytes, f.len, &DG[0..n]) catch { return (NO_ANSWER, 0) }
+    if msg.bytes[0] != 0 { return (msg.bytes[0] as Int, 0) }
+    (0, Frame(len: msg.len, bytes: msg.bytes).word(8) as Int)
+}
+
+/// A `Recv` of up to `len` bytes into `IN`, which holds 0xAA first: it waits
+/// for a datagram unless `nowait`.
+func dg_recv(conn: &PipeInlet, len: Int, nowait: Bool) unsafe -> Rx {
+    var i = 0
+    while i < len {
+        IN[i] = 0xAA
+        i = i + 1
+    }
+    let f = if nowait {
+        Request.recv(len as UInt32, 0).nowait().encode()
+    } else {
+        Request.recv(len as UInt32, 0).encode()
+    }
+    let msg = try conn.send_writing(&f.bytes, f.len, &var IN[0..len]) catch {
+        return Rx(status: NO_ANSWER, count: 0, total: 0, cut: false, ip: [0; 4], port: 0)
+    }
+    if msg.bytes[0] != 0 {
+        return Rx(status: msg.bytes[0] as Int, count: 0, total: 0, cut: false, ip: [0; 4], port: 0)
+    }
+    let fr = Frame(len: msg.len, bytes: msg.bytes)
+    let r = try Reply.received_of(&fr) catch {
+        return Rx(status: NO_ANSWER, count: 0, total: 0, cut: false, ip: [0; 4], port: 0)
+    }
+    var ip: [UInt8; 4] = [0; 4]
+    var port = 0
+    if let a = r.from {
+        ip = a.ip
+        port = a.port as Int
+    }
+    Rx(status: 0, count: r.count as Int, total: r.total as Int, cut: r.cut, ip: ip, port: port)
+}
+
+/// Whether the first `n` bytes of `IN` count up from `first`.
+func in_counts(n: Int, first: UInt8) unsafe -> Bool {
+    var i = 0
+    while i < n {
+        if IN[i] != first &+ (i as UInt8) { return false }
+        i = i + 1
+    }
+    true
+}
+
+/// A socket opened at `path`, or none, said.
+func dg_socket(ns: &PipeInlet, path: String, what: String) unsafe -> PipeInlet? {
+    var o = open_flags(&ns, path, 0)
+    say(o.status == OK && o.kind == SOCKET_KIND, what)
+    o.conn.take()
+}
+
+static EPIPE: Int = 32
+static EDESTADDRREQ: Int = 89
+static ENOPROTOOPT: Int = 92
+static EADDRINUSE: Int = 98
+static ENOBUFS: Int = 105
+static ENOTCONN: Int = 107
+
+/// A call with no area on `conn`: its status, and its answer.
+func asked(conn: &PipeInlet, req: &Request) -> (Int, Frame) {
+    let f = req.encode()
+    let r = conn.send(&f.bytes, f.len)
+    match r {
+        case Ok(msg) -> (msg.bytes[0] as Int, Frame(len: msg.len, bytes: msg.bytes)),
+        case Err(_) -> (NO_ANSWER, Frame.zeroed(0)),
+    }
+}
+
+/// A `SockName` of `which` on `conn`: its status, and the address's octets and
+/// port.
+func name_of(conn: &PipeInlet, which: UInt64) -> (Int, [UInt8; 4], Int) {
+    let (st, fr) = asked(&conn, &Request.sock_name(which))
+    if st != 0 { return (st, [0; 4], 0) }
+    let a = try Reply.address_of(&fr) catch { return (NO_ANSWER, [0; 4], 0) }
+    (0, a.ip, a.port as Int)
+}
+
+/// A `SockOpt` get of `name` at `level`: its status, and its value.
+func opt_of(conn: &PipeInlet, level: UInt64, name: UInt64) -> (Int, Int) {
+    let (st, fr) = asked(&conn, &Request.get_opt(level, name))
+    if st != 0 { return (st, 0) }
+    let v = try Reply.counted(&fr) catch { return (NO_ANSWER, 0) }
+    (0, v as Int)
+}
+
+/// The status of a `Write` of `n` bytes of `OUT` on `conn`.
+func write_status(conn: &PipeInlet, n: Int) unsafe -> Int {
+    let f = Request.write(n as UInt32).encode()
+    let r = conn.send_reading(&f.bytes, f.len, &OUT[0..n])
+    status_of(&r)
+}
+
+/// A bind of every address at `port`, asked again for as long as the answer is
+/// one a socket's end gives way to: the port is in use, or the client holds as
+/// many as it may. Its last status.
+func bind_when_free(conn: &PipeInlet, port: UInt16) -> Int {
+    var st = NO_ANSWER
+    var i = 0
+    while i < WAIT_TURNS {
+        st = plain(&conn, &Request.bind(&SockAddr.inet([0, 0, 0, 0], port)))
+        if st != EADDRINUSE && st != ENOBUFS { return st }
+        yield_now()
+        i = i + 1
+    }
+    st
+}
+
+/// A `Read` of up to 64 bytes into `IN`, posted: it waits for a datagram.
+func post_read(conn: &PipeInlet) unsafe -> Result<PipeReply, SosStatus> {
+    var areas = PipeAreas.none()
+    areas.lend_write(0, ((&var IN) as UnsafePointer<UInt>) as UInt, 64)
+    var none = PipeHandles.none()
+    let f = Request.read(64).encode()
+    conn.post_areas(&f.bytes, f.len, &var none, &areas)
+}
+
+/// Whether a read posted on `conn` is still waiting after some turns, with
+/// nothing to answer it. The claim is dropped as the function ends, which is
+/// the client giving the read up.
+@inline(never)
+func read_given_up(conn: &PipeInlet) unsafe -> Bool {
+    let claim = try post_read(&conn) catch { return false }
+    var turns = 0
+    while turns < 20 {
+        yield_now()
+        turns = turns + 1
+    }
+    let early = try claim.ready() catch { true }
+    not early
+}
+
+/// The same for a socket that is closed with its read posted: the claim and
+/// the last inlet go together.
+@inline(never)
+func closed_while_read(conn: PipeInlet) unsafe -> Bool {
+    let claim = try post_read(&conn) catch { return false }
+    var turns = 0
+    while turns < 20 {
+        yield_now()
+        turns = turns + 1
+    }
+    let early = try claim.ready() catch { true }
+    not early
+}
+
+/// The calls beside `Send` and `Recv`, on `b` and `c`, which each have a port,
+/// and on the sockets that come after `a` is closed. A function of its own so
+/// that the stack holds the one scene and not the frames of both.
+@inline(never)
+func net_udp_calls(ns: &PipeInlet, a: PipeInlet, b: &PipeInlet, c: &PipeInlet) unsafe {
+    // `c` has sent from a port of its own and has no peer.
+    let (own_st, own_ip, own_port) = name_of(&c, SOCK_LOCAL)
+    say(own_st == 0 && own_ip[0] == 0 && own_port != 0, "net: SockName gives a socket's own address, the port chosen")
+    let (peer_st, _, _) = name_of(&c, SOCK_PEER)
+    say(peer_st == ENOTCONN, "net: and its peer, there being none, is ENOTCONN")
+    say(write_status(&c, 5) == EDESTADDRREQ, "net: a write with no peer wants a destination")
+    say(plain(&c, &Request.connect(&SockAddr.inet([127, 0, 0, 1], 5001))) == OK, "net: a datagram socket connects")
+    let (peer2_st, peer2_ip, peer2_port) = name_of(&c, SOCK_PEER)
+    say(peer2_st == 0 && peer2_ip[0] == 127 && peer2_port == 5001, "net: its peer is the address it connected to")
+    let (own2_st, own2_ip, own2_port) = name_of(&c, SOCK_LOCAL)
+    say(own2_st == 0 && own2_ip[0] == 127 && own2_ip[3] == 1 && own2_port == own_port,
+        "net: and its own address is the loopback one, the port it had")
+    var w = 0
+    while w < 64 {
+        OUT[w] = (w + 1) as UInt8
+        w = w + 1
+    }
+    say(write(&c, 7) == 7, "net: a plain write on a connected socket sends a datagram")
+    let heard = dg_recv(&b, 64, false)
+    say(heard.status == 0 && heard.count == 7 && in_counts(7, 1) && heard.ip[0] == 127 && heard.port == own_port,
+        "net: it comes in at the peer, from the port the sender has")
+    say(plain(&b, &Request.connect(&SockAddr.inet([127, 0, 0, 1], own_port as UInt16))) == OK,
+        "net: the other socket connects back")
+    say(write(&b, 5) == 5, "net: and writes")
+    say(read_fresh(&c) == 5 && in_counts(5, 1), "net: a plain read on a connected socket takes the datagram")
+    // A socket's end gives its port back, and a read that is waiting when its
+    // client gives up does not take what comes after.
+    let _ = move a
+    guard let d = dg_socket(&ns, "/udp", "net: a udp socket opens once the first is gone") else { return }
+    say(bind_when_free(&d, 5000) == OK, "net: the port of a socket that has closed is bound again")
+    // A datagram from one that is not the peer of a connected socket is not
+    // kept for it; the peer's is.
+    let (s6, _) = dg_send(&d, [127, 0, 0, 1], own_port as UInt16, 9, 90)
+    say(s6 == 0, "net: a datagram is sent to a connected socket by one that is not its peer")
+    say(write(&b, 4) == 4, "net: and its peer writes")
+    say(read_fresh(&c) == 4 && in_counts(4, 1), "net: the connected socket reads its peer's, not the stranger's")
+    say(dg_send(&d, [255, 255, 255, 255], 9, 4, 0).0 == EACCES, "net: a datagram to the broadcast address is refused")
+    say(dg_send(&d, [10, 0, 2, 255], 9, 4, 0).0 == EACCES, "net: and to the network's")
+    say(read_given_up(&d), "net: a read that waits is not answered while nothing has come")
+    let (s7, _) = dg_send(&c, [127, 0, 0, 1], 5000, 6, 30)
+    say(s7 == 0, "net: a datagram is sent to the socket whose read was given up")
+    let after = dg_recv(&d, 64, true)
+    say(after.status == 0 && after.count == 6 && in_counts(6, 30), "net: it is there for the next read")
+    let (t1, v1) = opt_of(&c, SOL_SOCKET, SO_TYPE)
+    say(t1 == 0 && v1 == 2, "net: SockOpt says the type is a datagram's")
+    let (t2, v2) = opt_of(&c, SOL_SOCKET, SO_RCVBUF)
+    say(t2 == 0 && v2 > 0, "net: and a receive buffer")
+    say(plain(&c, &Request.set_opt(SOL_SOCKET, SO_REUSEADDR, 1)) == OK, "net: SO_REUSEADDR is set")
+    say(opt_of(&c, SOL_SOCKET, SO_REUSEADDR).1 == 1, "net: and reads back")
+    say(opt_of(&c, IPPROTO_TCP, TCP_NODELAY).0 == ENOPROTOOPT, "net: a stream's option is not a datagram socket's")
+    say(plain(&c, &Request.set_opt(SOL_SOCKET, SO_TYPE, 1)) == ENOPROTOOPT, "net: and the type is not set")
+    say(plain(&d, &Request.shutdown(2)) == ENOTCONN, "net: a socket with no peer has nothing to shut")
+    say(plain(&c, &Request.shutdown(0)) == OK, "net: the receiving side of a connected socket is shut down")
+    say(read(&c) == 0, "net: and reads as the end")
+    say(plain(&c, &Request.shutdown(1)) == OK, "net: and the sending side")
+    say(write_status(&c, 3) == EPIPE, "net: and a write is EPIPE")
+    // A socket closed with its read waiting frees its port, and one connected
+    // to the peer's echo port goes through plain writes and reads.
+    say(closed_while_read(move d), "net: a read waits on a socket that is closed with it")
+    guard let e = dg_socket(&ns, "/udp", "net: a udp socket opens once that one is closed") else { return }
+    say(bind_when_free(&e, 5000) == OK, "net: and its port is bound again")
+    say(plain(&e, &Request.connect(&SockAddr.inet([10, 0, 2, 2], ECHO_PORT))) == OK, "net: a socket connects to the peer's echo port")
+    say(write(&e, 5) == 5, "net: a plain write sends to a peer on the wire")
+    say(read_fresh(&e) == 5 && in_counts(5, 1), "net: and the echo is read by a plain read")
+}
+
+@inline(never)
+func net_udp(ns: &PipeInlet) unsafe {
+    guard let a = dg_socket(&ns, "/udp", "net: udp opens a socket") else { return }
+    say(stat(&ns, "/udp") == OK, "net: udp is named")
+    say(plain(&a, &Request.bind(&SockAddr.inet([0, 0, 0, 0], 5000))) == OK, "net: the bind of port 5000 succeeds")
+    // A datagram out to the peer's echo, and its answer in, with the peer's
+    // address: the read waits for it.
+    let (sent, count) = dg_send(&a, [10, 0, 2, 2], ECHO_PORT, 9, 3)
+    say(sent == 0 && count == 9, "net: a datagram goes out and is answered with its count")
+    let echo = dg_recv(&a, 64, false)
+    say(echo.status == 0 && echo.count == 9 && echo.total == 9 && not echo.cut && in_counts(9, 3) &&
+        echo.ip[0] == 10 && echo.ip[3] == 2 && echo.port == (ECHO_PORT as Int),
+        "net: the echo comes in whole, from the peer's address")
+    // Two sockets of this server, over 127.0.0.1.
+    guard let b = dg_socket(&ns, "/udp", "net: another udp socket opens") else { return }
+    guard let c = dg_socket(&ns, "/udp", "net: a third opens") else { return }
+    say(plain(&b, &Request.bind(&SockAddr.inet([127, 0, 0, 1], 5001))) == OK, "net: a bind of 127.0.0.1 succeeds")
+    let (s2, c2) = dg_send(&c, [127, 0, 0, 1], 5001, 12, 20)
+    say(s2 == 0 && c2 == 12, "net: a datagram to 127.0.0.1 is sent")
+    let near = dg_recv(&b, 64, false)
+    say(near.status == 0 && near.count == 12 && in_counts(12, 20) && near.ip[0] == 127 && near.ip[3] == 1,
+        "net: it comes in at the socket bound there, from 127.0.0.1")
+    // One longer than the reader's buffer is cut, says how long it was, and the
+    // rest of it is gone.
+    let (s3, c3) = dg_send(&c, [127, 0, 0, 1], 5001, 300, 1)
+    say(s3 == 0 && c3 == 300, "net: a datagram of 300 bytes is sent")
+    let cut = dg_recv(&b, 100, false)
+    say(cut.status == 0 && cut.count == 100 && cut.total == 300 && cut.cut && in_counts(100, 1),
+        "net: a datagram past the buffer is cut and says how long it was")
+    say(dg_recv(&b, 100, true).status == EAGAIN, "net: and what was cut off is gone")
+    // A datagram too long to send is refused, not answered with a count.
+    let (s4, _) = dg_send(&c, [127, 0, 0, 1], 5001, 1473, 0)
+    say(s4 == EMSGSIZE, "net: a datagram too long to send is refused")
+    // A poll waits for a datagram sent after it.
+    let pf = Request.poll(1, 1).encode()
+    let claim = try b.post(&pf.bytes, pf.len) catch {
+        say(false, "net: the poll is posted")
+        return
+    }
+    var turns = 0
+    while turns < 20 {
+        yield_now()
+        turns = turns + 1
+    }
+    let early = try claim.ready() catch { true }
+    say(not early, "net: a poll that waits is not answered while nothing has come")
+    let (s5, _) = dg_send(&c, [127, 0, 0, 1], 5001, 5, 7)
+    say(s5 == 0, "net: a datagram is sent to it")
+    if not answered(&claim) {
+        say(false, "net: the poll is answered by the datagram")
+    } else {
+        let reply = (move claim).resolve()
+        var events: UInt64 = 0
+        match reply {
+            case Ok(m) -> { events = Frame(len: m.len, bytes: m.bytes).word(8) },
+            case Err(_) -> {},
+        }
+        say((events & POLLIN_EVENT) != 0, "net: the poll is answered by the datagram")
+    }
+    say(dg_recv(&b, 64, false).count == 5, "net: which is read")
+    // A socket nobody reads keeps its share and loses the rest, and a TCP socket
+    // beside it goes on.
+    var k = 0
+    while k < UDP_SHARE + 2 {
+        let (sk, _) = dg_send(&c, [127, 0, 0, 1], 5001, 10, (k * 10) as UInt8)
+        say(sk == 0, "net: a datagram is sent to a socket that is not read")
+        k = k + 1
+    }
+    guard let t = tcp_socket(&ns, "net: a tcp socket opens beside it") else { return }
+    say(plain(&t, &Request.connect(&SockAddr.inet([10, 0, 2, 2], ECHO_PORT))) == OK,
+        "net: and connects to the peer's echo port")
+    let ask = "tcp beside"
+    var j = 0
+    while j < ask.len() {
+        OUT[j] = ask.byte_at(j)
+        j = j + 1
+    }
+    say(write(&t, ask.len()) == ask.len() && read_fresh(&t) == ask.len(), "net: and its data comes back")
+    let n = head_big(&ns, "/status")
+    say(in_has(n, " queued 4\n"), "net: status says the full socket holds its share")
+    var kept = 0
+    var oldest_first = true
+    while kept < UDP_SHARE {
+        let r = dg_recv(&b, 64, false)
+        if r.status != 0 || r.count != 10 || not in_counts(10, (kept * 10) as UInt8) { oldest_first = false }
+        kept = kept + 1
+    }
+    say(oldest_first, "net: a full queue keeps its share, the oldest first")
+    say(dg_recv(&b, 64, true).status == EAGAIN, "net: and drops the rest")
+    net_udp_calls(&ns, move a, &b, &c)
+    say(plain(&t, &Request.shutdown(1)) == OK, "net: the tcp socket's sending side is shut down")
+    say(read(&t) == 0, "net: and the peer's end comes")
+    print("SOS nsclient: net: done")
+}
+
+/// The datagram sockets of `net_udp_no_lease`, whose peer never answers DHCP.
+@inline(never)
+func net_udp_no_lease(ns: &PipeInlet) unsafe {
+    let n = head_of(&ns, "/net/status")
+    say(n >= 30 && in_starts("interface down\naddress 0.0.0.0\n"), "net: status says there is no address")
+    guard let a = dg_socket(&ns, "/net/udp", "net: /net/udp opens a socket") else { return }
+    say(plain(&a, &Request.bind(&SockAddr.inet([0, 0, 0, 0], 5000))) == OK, "net: the bind succeeds")
+    let (sent, _) = dg_send(&a, [10, 0, 2, 2], ECHO_PORT, 9, 3)
+    say(sent == ENETUNREACH, "net: a send with no address is unreachable")
+    guard let b = dg_socket(&ns, "/net/udp", "net: another socket opens") else { return }
+    say(plain(&b, &Request.connect(&SockAddr.inet([10, 0, 2, 2], ECHO_PORT))) == ENETUNREACH,
+        "net: a connect to the peer is unreachable")
+    guard let c = dg_socket(&ns, "/net/udp", "net: a third socket opens") else { return }
+    say(plain(&c, &Request.connect(&SockAddr.inet([0, 0, 0, 0], 5000))) == OK,
+        "net: a connect to 0.0.0.0 is made, to this host")
+    let (s2, c2) = dg_send(&c, [127, 0, 0, 1], 5000, 12, 20)
+    say(s2 == 0 && c2 == 12, "net: a datagram to 127.0.0.1 is sent with no address")
+    let near = dg_recv(&a, 64, false)
+    say(near.status == 0 && near.count == 12 && in_counts(12, 20) && near.ip[0] == 127,
+        "net: and read by the socket bound to every address")
+    let m = head_big(&ns, "/net/status")
+    say(in_has(m, "sockets 3\n") && in_has(m, " udp-connected "), "net: status lists the datagram sockets")
+    print("SOS nsclient: net: done")
+}
+
+/// A datagram socket of this server and one of `tests/sock-client`'s, which
+/// the stack serves the other way, meet over 127.0.0.1. This one binds port
+/// 6000 and sends to port 6001, which that program binds as it starts, so the
+/// datagram is sent again until its answer comes (a datagram to a port nobody
+/// has bound is lost, as on the wire). It answers to the port it was sent from.
+@inline(never)
+func net_udp_meets(ns: &PipeInlet) unsafe {
+    guard let a = dg_socket(&ns, "/udp", "net: a udp socket opens") else { return }
+    say(plain(&a, &Request.bind(&SockAddr.inet([0, 0, 0, 0], 6000))) == OK, "net: it binds port 6000")
+    var heard = dg_recv(&a, 64, true)
+    var all_sent = true
+    var tries = 0
+    while tries < WAIT_TURNS && heard.status != 0 {
+        let (st, _) = dg_send(&a, [127, 0, 0, 1], 6001, 17, 100)
+        if st != 0 { all_sent = false }
+        var k = 0
+        while k < 5 && heard.status != 0 {
+            yield_now()
+            heard = dg_recv(&a, 64, true)
+            k = k + 1
+        }
+        tries = tries + 1
+    }
+    say(all_sent, "net: a datagram to the other server's socket on 127.0.0.1 is sent")
+    say(heard.status == 0 && in_is(heard.count, "and back") && heard.ip[0] == 127 && heard.ip[3] == 1 &&
+        heard.port == 6001, "net: and its answer comes in, from the port that socket has")
+    print("SOS nsclient: net: done")
+}
+
+@inline(never)
+func net_udp_exit(ns: &PipeInlet) unsafe -> Int {
+    if name().equals("net_udp_no_lease") { net_udp_no_lease(&ns) } else if name().equals("net_udp_lease") { net_udp_lease(&ns) } else if name().equals("net_udp_meets") { net_udp_meets(&ns) } else { net_udp(&ns) }
+    if FAILS == 0 { EXIT_OK } else { EXIT_FAILED }
+}
+
+/// Datagram sockets made before a lease is lost serve the next one.
+@inline(never)
+func net_udp_lease(ns: &PipeInlet) unsafe {
+    guard let listener = tcp_socket(&ns, "net: tcp opens a socket") else { return }
+    say(plain(&listener, &Request.bind(&SockAddr.inet([0, 0, 0, 0], LISTEN_PORT))) == OK, "net: the bind succeeds")
+    say(plain(&listener, &Request.listen(2)) == OK, "net: the listen succeeds")
+    guard let a = dg_socket(&ns, "/udp", "net: a udp socket opens") else { return }
+    guard let b = dg_socket(&ns, "/udp", "net: another opens") else { return }
+    say(plain(&a, &Request.bind(&SockAddr.inet([0, 0, 0, 0], 5000))) == OK, "net: the bind of every address succeeds")
+    // Whether the address is there or not yet is not asked: 127.0.0.1 is.
+    let (s1, c1) = dg_send(&b, [127, 0, 0, 1], 5000, 6, 40)
+    say(s1 == 0 && c1 == 6, "net: a datagram to 127.0.0.1 is sent")
+    let first_in = dg_recv(&a, 64, false)
+    say(first_in.status == 0 && first_in.count == 6 && in_counts(6, 40), "net: and read")
+    // The lease is lost (the first connection ends with `ENETDOWN`), and given
+    // again (the listener accepts the next connection).
+    guard let first = accepted(&listener) else {
+        say(false, "net: the first lease's connection is accepted")
+        return
+    }
+    say(true, "net: the first lease's connection is accepted")
+    say(read_status(&first) == ENETDOWN, "net: the lease is lost")
+    guard let second = accepted(&listener) else {
+        say(false, "net: the second lease's connection is accepted")
+        return
+    }
+    say(true, "net: the second lease's connection is accepted")
+    // The sockets made before serve it: a datagram to the new address, and
+    // to 127.0.0.1.
+    let (s2, c2) = dg_send(&b, [10, 0, 2, 15], 5000, 8, 60)
+    say(s2 == 0 && c2 == 8, "net: a datagram to the interface's own address is sent")
+    let own = dg_recv(&a, 64, true)
+    say(own.status == 0 && own.count == 8 && in_counts(8, 60) && own.ip[3] == 15,
+        "net: a datagram socket made before serves the next lease")
+    let (s3, _) = dg_send(&b, [127, 0, 0, 1], 5000, 3, 70)
+    say(s3 == 0, "net: and 127.0.0.1")
+    say(dg_recv(&a, 64, true).count == 3, "net: which is read")
+    let n = head_big(&ns, "/status")
+    say(in_has(n, " udp 0.0.0.0:5000 "), "net: status lists the socket still")
+    say(plain(&second, &Request.shutdown(1)) == OK, "net: the sending side is shut down")
+    say(read(&second) == 0, "net: the peer's end comes as the end of the stream")
     print("SOS nsclient: net: done")
 }
 
@@ -1097,6 +1584,10 @@ func main() -> Int {
     // stack holds the one that runs and not the frames of all.
     if name().equals("net_no_lease") || name().equals("net_lease_ends") {
         return net_leases_exit(&ns)
+    }
+    if name().equals("net_udp") || name().equals("net_udp_no_lease") || name().equals("net_udp_lease") ||
+        name().equals("net_udp_meets") {
+        return net_udp_exit(&ns)
     }
     if name().equals("net_accept_dropped") {
         return net_accept_dropped_exit(&ns)

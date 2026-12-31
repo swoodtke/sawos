@@ -125,6 +125,29 @@ static TAG_SOCKETS: UInt = 3
 /// The connections the process serves: one per `serve` record.
 static CLIENTS: Int = 2
 
+/// The datagrams the UDP sockets of `/net/udp` hold between them, and the most
+/// one socket holds: a datagram is up to `MAX_UDP_DATA`, 1,472 bytes, with its
+/// sender and a few words, so the pool costs about 1.5 KB for each datagram
+/// (the arena's `udp` share): 12 KB for 8, 24 KB for 16 and 48 KB for 32 on the
+/// ESP32-S3, whose RAM is the scarce thing. Eight is a request and its answer
+/// for a few sockets, which is what a name server's or a time server's client
+/// needs; a socket holds half of them, so that a socket nobody reads cannot
+/// take the pool from the others, and what comes to a full pool or share is
+/// lost, as a datagram is on a wire. A client holds a socket's share in all
+/// whatever number of sockets it has, and more only while half the pool stays
+/// free for clients that hold nothing, which comes to a quarter of the pool for
+/// a client alone: with 8, one client has 4 and any other is sure of 4 of the
+/// rest; 16 would give a client alone 4 and 32 give it 8. Each client is
+/// promised a socket's share, so the pool keeps that promise to
+/// `UDP_DATAGRAMS / UDP_PER_SOCKET` clients at once (two here) and no more; a
+/// third finds the pool in use by the others and its datagrams lost until they
+/// read. A pool that keeps it to every client the stack's ports allow is
+/// `(SOCKETS - UDP_RESERVED) * UDP_PER_SOCKET` datagrams, about 72 KB.
+static UDP_DATAGRAMS: Int = 8
+static UDP_PER_SOCKET: Int = UDP_DATAGRAMS / 2
+
+static_assert(UDP_PER_SOCKET >= 1, "a socket holds a datagram")
+
 /// What a ring's Memory must carry for the server to map it read-write: a
 /// ring given without either would end the server at its `map`, so it is
 /// refused as input.
@@ -991,7 +1014,9 @@ func make_server(mac: MacAddr, mtu: UInt16, end: Endpoint<SharedWindow>, link: P
 /// The namespace's tables, made in a frame of their own as the server is.
 @inline(never)
 func make_fs(mounted: Bool, dev: DeviceNumber, limits: &Limits) -> Result<NetFs, AllocError> {
-    NetFs.new(mounted, dev, &limits, CONNECTIONS)
+    var fs = try NetFs.new(mounted, dev, &limits, CONNECTIONS)
+    try fs.enable_udp(UDP_DATAGRAMS, UDP_PER_SOCKET)
+    move fs
 }
 
 /// The server's secret, drawn from the kernel's generator. While it has no

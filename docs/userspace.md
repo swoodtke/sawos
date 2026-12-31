@@ -62,7 +62,7 @@ library; to learn what it is given and why, read its `process.toml`.
 | UART driver | `drivers/svc-uart-pl011`, `-ns16550`, `-esp32s3` | a UART's bytes, both ways | `uartproto` | `uartcore` |
 | `svc-console` | `drivers/svc-console` | output through the kernel's console, for a board or image with no UART driver | `uartproto` | `consolecore` |
 | network driver | `drivers/svc-virtio-net`, `svc-openeth`, `svc-radio-esp32s3` | Ethernet frames, in a shared ring | `netdevproto` | `virtio`, `openeth`, `netdevserve` |
-| network server | `drivers/svc-net` | TCP and UDP sockets, and name lookups by DNS, in a ring; TCP sockets as files under `/net` | `sockproto`, `nsproto` | `netserve`, `netstack`, `netfs`, `sockserve`, `nscore` |
+| network server | `drivers/svc-net` | TCP and UDP sockets, and name lookups by DNS, in a ring; TCP and UDP sockets as files under `/net` | `sockproto`, `nsproto` | `netserve`, `netstack`, `netfs`, `sockserve`, `nscore` |
 
 The libraries and protocol packages are all under `drivers/`. The names in the
 first column are the usual ones; an image names its processes itself.
@@ -395,15 +395,48 @@ The clients of `svc-net` are native programs. The POSIX backend has no sockets:
 `svc-net` also serves a tree, `/net`, to an image that mounts it (a `[[mount]]`,
 which `svc-net`'s `mount` record takes) or binds a client to its `net`
 connection. `tcp` opens a TCP socket, which is a file whose connection takes
-`Bind`, `Listen`, `Accept`, `Connect`, `Shutdown`, `SockName`, `SockOpt`, `Read`,
-`Write` and `Poll`; an `Accept` brings the new socket. `status` is a text of the
-interface (up or down, its address, mask, gateway, name server, MAC address and
-MTU) and of each socket, one to a line, and `resolv.conf` names the name server
-in use. Both are made when they are opened and read-only. A client may own 32
-sockets. The tree is served before the interface has an address: a listener
-listens, and a connect is `ENETUNREACH`; when a lease is lost the connections
-made from its address end with `ENETDOWN` and the listeners stay. An image that
-does neither has no `/net`, and `svc-net` serves `sockproto` as before.
+`Bind`, `Listen`, `Accept`, `Connect`, `Shutdown`, `SockName`, `SockOpt`,
+`Read`, `Write` and `Poll`; an `Accept` brings the new socket.
+
+`udp` opens a UDP socket, whose connection takes `Bind`, `Connect` (which names
+the peer it sends to and hears from, and waits for nothing), `Send` (to the
+address it names, or the peer), `Write`, `Recv` (the sender's address, and how
+long the datagram was when it is cut to the buffer), `Read`, `Shutdown`,
+`SockName`, `SockOpt` and `Poll`. A datagram is one datagram: a send is refused
+`EMSGSIZE` past 1,472 bytes, `EDESTADDRREQ` with no peer, `ENETUNREACH` with no
+way to the address (no address of the interface, or one off the subnet with no
+gateway); a datagram sent to 127.0.0.0/8 or to the interface's own address is
+handed to the socket bound there without reaching the wire.
+
+The server keeps the datagrams that have come for its sockets in one pool
+(`UDP_DATAGRAMS` of `svc-net`, at most half of it for one socket, and for a
+client at most what one socket may keep, and more only while half the pool is
+free for clients that hold nothing): one that comes to a full pool or share is
+lost, as on a wire. Each client is promised one socket's share, so with
+`svc-net`'s 8 and 4 the promise holds for two clients at once; a pool of the
+share times the ports the stack leaves for sockets holds it for every client the
+stack's ports allow. A datagram from a socket bound to a loopback address comes
+from that address.
+
+`status` is a text of the interface (up or down, its address, mask, gateway,
+name server, MAC address and MTU) and of each socket, one to a line (a datagram
+socket says `udp` or `udp-connected` and how many datagrams it has queued), and
+`resolv.conf` names the name server in use. Both are made when they are opened
+and read-only. A client may own 32 sockets of both kinds together. The tree is
+served before the interface has an address: a listener listens, a connect is
+`ENETUNREACH`, and datagrams between sockets of the server go on; when a lease
+is lost the connections made from its address end with `ENETDOWN` and the
+listeners and datagram sockets stay.
+
+A socket bound to the interface's address does not connect to 127.0.0.1 here,
+nor one bound to 127.0.0.1 to an address on the wire (`EINVAL` both ways); macOS
+lets both. A socket bound to every address does either. The
+stack's table of UDP ports is everybody's: a client may take a quarter of what
+the server leaves for sockets (`UDP_RESERVED` of `sockserve` are kept for the
+server's own users), and the rest by the share rule of the TCP table.
+
+An image that neither mounts `svc-net` nor binds its `net` connection has no
+`/net`, and `svc-net` serves `sockproto` alone.
 
 ### Other drivers
 

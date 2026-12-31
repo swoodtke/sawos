@@ -637,6 +637,18 @@ struct Io<M: Shared, L: Link> {
     owners: [Owner; UDP_SOCKETS],
     incoming: Vector<Incoming>,
     dhcp_in: Inbox,
+    /// The datagram the last frame brought for a socket of the socket server
+    /// (`SockCore`), and the stack's id of that socket: handed to the core
+    /// before its next `settle`. A frame brings at most one datagram, and so
+    /// does each datagram a client's `Send` names: `drain` leaves the next
+    /// one in its ring while this place is full (`drain_stopped`), and
+    /// `settle_turns` drains again once it has been handed over.
+    socks_in: Inbox,
+    socks_id: UInt8,
+    /// A `drain` stopped at a datagram for want of `socks_in`'s place.
+    drain_stopped: Bool,
+    /// Which of the stack's UDP sockets are the socket server's, one bit each.
+    socks_udp: UInt32,
     counts: Counts,
     /// The slots a `Tx` or an `RxReturn` is owed for: published or released,
     /// and not yet rung for because the pipe had no room. A count of none is
@@ -713,6 +725,10 @@ extension Io<M: Shared, L: Link>: Sink {
     func deliver(&var self, delivery: Delivery, data: &[UInt8]) -> Result<Void, SinkError> {
         match delivery {
             case Datagram(id, from) -> {
+                if ((self.socks_udp >> (id as UInt32)) & 1) != 0 {
+                    self.socks_id = id
+                    return self.socks_in.put(&data, from)
+                }
                 let owner = self.owners[id as Int]
                 if owner.conn == OWNER_DHCP { return self.dhcp_in.put(&data, from) }
                 if owner.conn < 0 { return SinkError.Full }
@@ -948,7 +964,8 @@ extension Server<M: Shared, L: Link> {
         }
         let io = Io(dev: dev, link: move link, link_up: false, lost: false, fault: None,
                     owners: [Owner.none(); UDP_SOCKETS], incoming: move incoming,
-                    dhcp_in: Inbox.empty(), counts: Counts.zero(),
+                    dhcp_in: Inbox.empty(), socks_in: Inbox.empty(), socks_id: 0, drain_stopped: false,
+                    socks_udp: 0, counts: Counts.zero(),
                     tx_owed: SlotRange(first: 0, count: 0),
                     rx_owed: SlotRange(first: 0, count: 0))
         let dns_server = match setup {
@@ -1257,13 +1274,40 @@ extension Server<M: Shared, L: Link> {
     public func settle_sockets<P: Port>(&var self, core: &var SockCore, port: &var P,
                                         now: UInt64) {
         core.set_others(self.tcp_places())
-        core.settle(&var port, &var self.stack.value(), &var self.io, now)
+        self.settle_turns(&var core, &var port, now)
         self.io.flush()
     }
 
     /// The same without the flush, between the frames of a run.
     func settle_between<P: Port>(&var self, core: &var SockCore, port: &var P, now: UInt64) {
+        self.settle_turns(&var core, &var port, now)
+    }
+
+    /// Hands `core` the datagram in the place, and settles it; and while a
+    /// `drain` has left datagrams in their rings for want of the place, drains
+    /// again and does the same. Each turn that has a datagram left takes one
+    /// out of a ring, so it ends.
+    func settle_turns<P: Port>(&var self, core: &var SockCore, port: &var P, now: UInt64) {
+        self.hand_datagram(&var core)
         core.settle(&var port, &var self.stack.value(), &var self.io, now)
+        self.io.socks_udp = core.udp_ids()
+        while self.io.drain_stopped {
+            self.io.drain_stopped = false
+            self.drain_clients(now)
+            self.hand_datagram(&var core)
+            core.settle(&var port, &var self.stack.value(), &var self.io, now)
+            self.io.socks_udp = core.udp_ids()
+        }
+    }
+
+    /// Gives `core` the datagram the last frame brought for one of its UDP
+    /// sockets, which the stack handed to the sink, before the core settles
+    /// and answers the reads and polls it satisfies.
+    func hand_datagram(&var self, core: &var SockCore) {
+        if not self.io.socks_in.full { return }
+        let _ = core.udp_in(self.io.socks_id, self.io.socks_in.from,
+                            &self.io.socks_in.data[..self.io.socks_in.len])
+        self.io.socks_in.full = false
     }
 
     /// `frames`, with `core` settled after each frame and after what follows.
@@ -1316,6 +1360,7 @@ extension Server<M: Shared, L: Link> {
         core.set_others(self.tcp_places())
         core.request(&var port, &var self.stack.value(), &var self.io, now, &inc)
         self.io.flush()
+        self.io.socks_udp = core.udp_ids()
     }
 
     /// The last inlet of socket `slot` is gone.
@@ -1323,6 +1368,7 @@ extension Server<M: Shared, L: Link> {
                                        slot: Int) {
         core.closed(&var port, &var self.stack.value(), &var self.io, now, slot)
         self.io.flush()
+        self.io.socks_udp = core.udp_ids()
     }
 
     /// The claim of held request `ob` was dropped. What was held behind it may be
@@ -1331,6 +1377,7 @@ extension Server<M: Shared, L: Link> {
                                           now: UInt64, ob: Ob) {
         core.abandoned(&var port, &var self.stack.value(), &var self.io, now, ob)
         self.io.flush()
+        self.io.socks_udp = core.udp_ids()
     }
 
     /// Held request `ob` could not be watched for its claim's drop: as
@@ -1339,12 +1386,21 @@ extension Server<M: Shared, L: Link> {
                                           now: UInt64, ob: Ob) {
         core.unwatched(&var port, &var self.stack.value(), &var self.io, now, ob)
         self.io.flush()
+        self.io.socks_udp = core.udp_ids()
     }
 
     /// What every event ends with: the driver's loss acted on, the DHCP
     /// client's step, each connection's slots taken and its answers read.
     func after(&var self, now: UInt64) {
         self.dhcp_step(now)
+        self.drain_clients(now)
+        self.check_lost(now)
+        self.io.flush()
+    }
+
+    /// Each connection's slots taken and its answers read, and the sockets
+    /// its client closed ended once their slots are.
+    func drain_clients(&var self, now: UInt64) {
         var c = 0
         while c < self.clients.len() {
             if self.clients[c].attached() {
@@ -1354,8 +1410,6 @@ extension Server<M: Shared, L: Link> {
             }
             c = c + 1
         }
-        self.check_lost(now)
-        self.io.flush()
     }
 
     /// The driver's loss, once: counted when its ring failed a check, the
@@ -1951,6 +2005,14 @@ extension Server<M: Shared, L: Link> {
                 continue
             }
             if self.clients[conn].claim_count == 0 { return }
+            // A datagram for a socket of the socket server waits in its ring
+            // while the place the stack hands it over in is taken.
+            let next = self.clients[conn].claims[self.clients[conn].claim_head]
+            if self.io.socks_in.full && next != NO_SOCKET &&
+               self.clients[conn].sockets[next as Int].kind == Kind.Udp {
+                self.io.drain_stopped = true
+                return
+            }
             let owner = try self.clients[conn].take() catch {
                 self.ring_fault(conn, error, now)
                 return

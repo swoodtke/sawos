@@ -1,0 +1,320 @@
+// `/net/udp` as a client sees it, through the whole server: an open that is a
+// datagram socket of the core's, a datagram out to the peer and one back that
+// the stack hands to the driver's sink and the server hands to the core, one
+// over 127.0.0.1 that never reaches the wire, a queue that fills while a TCP
+// socket beside it goes on, the texts of `status` for these sockets, and the
+// refusals. Every test ends with both tables counted.
+
+import netfs.fs.{NetFs}
+import netfs.rig.{Rig, UDP_DATAGRAMS, UDP_PER_SOCKET, check, guest_ip, peer_ip}
+import netstack.{SocketAddr}
+import nscore.areas.{Source}
+import nscore.fake.{Lent}
+import nscore.port.{Ob}
+import nscore.share.{Limits}
+import nsproto.{DeviceNumber, NsErr, Received, Reply, Request, SockAddr}
+import sockserve.{CLIENT_SOCKETS, Phase}
+
+static OURS: UInt16 = 5000
+static PEER: UInt16 = 7000
+
+func main() {
+    opens()
+    no_pool()
+    out_and_in()
+    over_loopback()
+    full_queue_and_tcp_beside()
+    status_lines()
+    stale_ids()
+}
+
+func ends_empty(r: &Rig) {
+    check(r.fs.ns.descs.count() == 0, "no description is open")
+    check(r.fs.tree.socks.sockets_open() == 0, "no socket is open")
+    check(r.fs.tree.socks.held_count() == 0, "nothing is held")
+    check(r.fs.tree.socks.datagrams_queued() == 0, "no datagram is kept")
+    check(r.fs.tree.snaps_open() == 0, "no snapshot is open")
+    check(r.net.conns_made == r.net.conns_closed, "every connection of the port was given back")
+    check(r.net.violations == 0, "the fake saw no violation")
+}
+
+func open_ok(r: &var Rig, path: String, pid: UInt32) -> Int {
+    let e = r.open(path, pid, 0)
+    check(r.says(e, NsErr.Ok), "the open of {path} succeeds")
+    let c = r.net.carried(e)
+    r.net.release(e)
+    c
+}
+
+/// The datagram socket `slot` is bound to `port` of every address.
+func bound(r: &var Rig, slot: Int, pid: UInt32, port: UInt16) {
+    let b = r.ask(slot, &Request.bind(&SockAddr.inet([0, 0, 0, 0], port)), pid)
+    check(r.says(b, NsErr.Ok), "the bind of {port}")
+    r.net.release(b)
+}
+
+/// A `Send` of `len` counting bytes from `first` to `ip`:`port`, served.
+func send_to(r: &var Rig, slot: Int, pid: UInt32, len: Int, first: UInt8, ip: [UInt8; 4],
+             port: UInt16) -> Int {
+    let e = r.net.call(0, Source.Desc(slot), &Request.send_to(len as UInt32, 0, &SockAddr.inet(ip, port)),
+                       pid, Lent.counting(len, first), Lent.absent())
+    r.serve()
+    e
+}
+
+/// A `Recv` of up to `len` bytes, served; it may be held.
+func recv(r: &var Rig, slot: Int, pid: UInt32, len: Int) -> Int {
+    let e = r.net.call(0, Source.Desc(slot), &Request.recv(len as UInt32, 0), pid, Lent.sink(len),
+                       Lent.absent())
+    r.serve()
+    e
+}
+
+func received(r: &Rig, e: Int) -> Received {
+    let f = r.net.reply(e)
+    try! Reply.received_of(&f)
+}
+
+/// The peer sends `len` counting bytes from its socket `id` to the guest's `port`.
+func peer_sends(r: &var Rig, id: UInt8, port: UInt16, len: Int, first: UInt8) {
+    var data: [UInt8; 1472] = [0; 1472]
+    var i = 0
+    while i < len {
+        data[i] = (((first as Int) + i) % 251) as UInt8
+        i = i + 1
+    }
+    try! r.peer.udp_send(id, SocketAddr(addr: guest_ip(), port: port), &data[..len], r.now, &var r.line)
+    r.settle_wire()
+}
+
+/// An open of `udp` is a datagram socket of the core's, in no description's
+/// slot, and counts against its client's sockets with the streams.
+func opens() {
+    var r = Rig.up()
+    let s = open_ok(&var r, "/udp", 7)
+    check(r.fs.is_socket(s) && r.fs.tree.socks.phase_of(s) == Phase.Fresh, "an open of udp is a socket of the core")
+    check(r.fs.ns.descs.count() == 0, "and no description holds it")
+    check(r.fs.tree.socks.sock_of(s).dgram, "a datagram one")
+    let st = r.net.call(0, Source.Ns, &Request.stat(0), 7, Lent.text("/udp"), Lent.absent())
+    r.serve()
+    check(r.says(st, NsErr.Ok), "a stat of the name")
+    r.net.release(st)
+    var socks = Vector<Int>()
+    for _i in 0..(CLIENT_SOCKETS - 1) {
+        try! socks.push(open_ok(&var r, if socks.len() % 2 == 0 { "/tcp" } else { "/udp" }, 7))
+    }
+    let made = r.net.conns_made
+    let e = r.open("/udp", 7, 0)
+    check(r.says(e, NsErr.EMFILE), "a client at its limit of both kinds is refused")
+    let f = r.open("/tcp", 7, 0)
+    check(r.says(f, NsErr.EMFILE), "for either name")
+    check(r.net.conns_made == made, "and no connection is made")
+    r.net.release(e)
+    r.net.release(f)
+    r.close(s)
+    var i = 0
+    while i < socks.len() {
+        r.close(socks[i])
+        i = i + 1
+    }
+    ends_empty(&r)
+}
+
+/// A server with no pool for datagrams refuses the open.
+func no_pool() {
+    var r = Rig.up()
+    let bare = try! NetFs.new(true, try! DeviceNumber(0x50C7), &Limits(descs: 64, held: 32, mounts: 0), 8)
+    r.fs = move bare
+    let e = r.open("/udp", 3, 0)
+    check(r.says(e, NsErr.EPROTONOSUPPORT), "no pool, no datagram socket")
+    check(r.net.conns_made == r.net.conns_closed, "and nothing was made")
+    r.net.release(e)
+    let t = open_ok(&var r, "/tcp", 3)
+    r.close(t)
+    ends_empty(&r)
+}
+
+/// A datagram out to the peer, which the peer answers: the answer comes in
+/// off the wire, through the stack's sink, to a read that was held for it.
+func out_and_in() {
+    var r = Rig.up()
+    let s = open_ok(&var r, "/udp", 4)
+    bound(&var r, s, 4, OURS)
+    let peer = try! r.peer.udp_open(PEER)
+    let held = recv(&var r, s, 4, 100)
+    check(not r.net.answered(held) && r.fs.is_held(Ob(id: held)), "a receive waits for a datagram")
+    let out = send_to(&var r, s, 4, 40, 3, [10, 0, 2, 2], PEER)
+    check(r.says(out, NsErr.Ok) && r.net.reply(out).word(8) == 40, "a send is answered with its count")
+    r.net.release(out)
+    check(r.line.grams.len() == 1 && r.line.grams[0].id == peer.id && r.line.grams[0].len == 40 &&
+          r.line.grams[0].from == SocketAddr(addr: guest_ip(), port: OURS),
+          "the peer has it, from the guest's address and port")
+    r.line.grams.clear()
+    check(not r.net.answered(held), "and the receive still waits")
+    peer_sends(&var r, peer.id, OURS, 25, 9)
+    check(r.says(held, NsErr.Ok), "the peer's answer reaches the read held for it")
+    let rx = received(&r, held)
+    check(rx.count == 25 && rx.total == 25 && not rx.cut, "whole")
+    check(rx.from == SockAddr.inet([10, 0, 2, 2], PEER), "from the peer")
+    var ok = true
+    var i = 0
+    while i < 25 {
+        if r.net.byte(held, 0, i) != (((9 + i) % 251) as UInt8) { ok = false }
+        i = i + 1
+    }
+    check(ok, "with its bytes")
+    r.net.release(held)
+    // One longer than the reader's buffer: cut, its length told, the rest gone.
+    peer_sends(&var r, peer.id, OURS, 300, 1)
+    let cut = recv(&var r, s, 4, 100)
+    let c = received(&r, cut)
+    check(r.says(cut, NsErr.Ok) && c.count == 100 && c.total == 300 && c.cut, "a datagram past the buffer is cut")
+    r.net.release(cut)
+    let none = r.net.call(0, Source.Desc(s), &Request.recv(100, 0).nowait(), 4, Lent.sink(100), Lent.absent())
+    r.serve()
+    check(r.says(none, NsErr.EAGAIN), "and what was cut off is gone")
+    r.net.release(none)
+    r.close(s)
+    ends_empty(&r)
+}
+
+/// A datagram between two sockets over 127.0.0.1 is no frame.
+func over_loopback() {
+    var r = Rig.up()
+    let a = open_ok(&var r, "/udp", 5)
+    let b = open_ok(&var r, "/udp", 6)
+    let ba = r.ask(a, &Request.bind(&SockAddr.inet([127, 0, 0, 1], 6000)), 5)
+    check(r.says(ba, NsErr.Ok), "a socket bound to 127.0.0.1")
+    r.net.release(ba)
+    let out = send_to(&var r, b, 6, 12, 5, [127, 0, 0, 1], 6000)
+    check(r.says(out, NsErr.Ok), "a datagram to it")
+    r.net.release(out)
+    let got = recv(&var r, a, 5, 50)
+    let g = received(&r, got)
+    check(r.says(got, NsErr.Ok) && g.count == 12 && g.from.is_some() && g.from!.ip[0] == 127,
+          "arrives, from 127.0.0.1")
+    r.net.release(got)
+    check(r.line.frames.len() == 0 && r.line.grams.len() == 0, "and the peer saw nothing")
+    // From the wire a socket bound to 127.0.0.1 is not reached.
+    let peer = try! r.peer.udp_open(PEER)
+    peer_sends(&var r, peer.id, 6000, 4, 1)
+    check(r.fs.tree.socks.datagrams_queued() == 0, "the network does not reach it")
+    r.close(a)
+    r.close(b)
+    ends_empty(&r)
+}
+
+/// A socket nobody reads holds its share and loses the rest, and a TCP socket
+/// beside it goes on: its peer connects, and its data moves.
+func full_queue_and_tcp_beside() {
+    var r = Rig.up()
+    let u = open_ok(&var r, "/udp", 8)
+    bound(&var r, u, 8, OURS)
+    let t = open_ok(&var r, "/tcp", 8)
+    let tb = r.ask(t, &Request.bind(&SockAddr.inet([0, 0, 0, 0], 80)), 8)
+    r.net.release(tb)
+    let tl = r.ask(t, &Request.listen(2), 8)
+    r.net.release(tl)
+    let peer = try! r.peer.udp_open(PEER)
+    var k = 0
+    while k < UDP_DATAGRAMS {
+        peer_sends(&var r, peer.id, OURS, 10, k as UInt8)
+        k = k + 1
+    }
+    check(r.fs.tree.socks.datagrams_of(u) == UDP_PER_SOCKET, "the socket keeps its share")
+    check(r.fs.tree.socks.datagrams_lost() == UDP_DATAGRAMS - UDP_PER_SOCKET, "and the rest is lost, counted")
+    // The TCP socket beside it.
+    let held = r.ask(t, &Request.accept(), 8)
+    let from = try! r.peer.tcp_connect(SocketAddr(addr: guest_ip(), port: 80), r.now, &var r.line)
+    r.settle_wire()
+    check(r.says(held, NsErr.Ok), "a TCP connection is accepted beside it")
+    let c = r.net.carried(held)
+    r.net.release(held)
+    let wr = r.net.call(0, Source.Desc(c), &Request.write(20), 8, Lent.counting(20, 1), Lent.absent())
+    r.serve()
+    check(r.says(wr, NsErr.Ok), "and carries data")
+    r.net.release(wr)
+    let _ = from
+    // What the socket kept is the oldest.
+    var j = 0
+    while j < UDP_PER_SOCKET {
+        let e = recv(&var r, u, 8, 50)
+        check(r.says(e, NsErr.Ok) && r.net.byte(e, 0, 0) == (j as UInt8), "the oldest first: {j}")
+        r.net.release(e)
+        j = j + 1
+    }
+    r.close(c)
+    r.close(t)
+    r.close(u)
+    var t2 = 0
+    while t2 < 130 {
+        r.now = r.now + 1000
+        r.peer.poll(r.now, &var r.line)
+        r.server.value().tick_settled(&var r.fs.tree.socks, &var r.net, r.now)
+        r.settle_wire()
+        t2 = t2 + 1
+    }
+    ends_empty(&r)
+}
+
+/// Whether the first area of call `e` holds `text`.
+func area_has(r: &Rig, e: Int, text: String) -> Bool {
+    var at = 0
+    while at + text.len() <= 1024 {
+        var k = 0
+        while k < text.len() && r.net.byte(e, 0, at + k) == text.byte_at(k) { k = k + 1 }
+        if k == text.len() { return true }
+        at = at + 1
+    }
+    false
+}
+
+/// `status` lists a datagram socket, with its address and what it has queued.
+func status_lines() {
+    var r = Rig.up()
+    let s = open_ok(&var r, "/udp", 9)
+    bound(&var r, s, 9, OURS)
+    let c = open_ok(&var r, "/udp", 9)
+    let con = r.ask(c, &Request.connect(&SockAddr.inet([10, 0, 2, 2], PEER)), 9)
+    check(r.says(con, NsErr.Ok), "a datagram socket is connected")
+    r.net.release(con)
+    let peer = try! r.peer.udp_open(PEER)
+    peer_sends(&var r, peer.id, OURS, 5, 0)
+    peer_sends(&var r, peer.id, OURS, 5, 0)
+    let st = open_ok(&var r, "/status", 9)
+    let e = r.net.call(0, Source.Desc(st), &Request.read(1024), 9, Lent.sink(1024), Lent.absent())
+    r.serve()
+    check(r.says(e, NsErr.Ok), "status is read")
+    check(area_has(&r, e, "sockets 2\n"), "it counts both")
+    check(area_has(&r, e, " udp 10.0.2.15:5000 0.0.0.0:0 queued 2\n") ||
+          area_has(&r, e, " udp 0.0.0.0:5000 0.0.0.0:0 queued 2\n"), "the bound one, with what it has queued")
+    check(area_has(&r, e, " udp-connected 10.0.2.15:") && area_has(&r, e, " 10.0.2.2:7000 queued 0\n"),
+          "and the connected one with its peer")
+    r.net.release(e)
+    r.close(st)
+    r.close(s)
+    r.close(c)
+    ends_empty(&r)
+}
+
+/// A socket that is closed has its datagrams given back and its id let go: a
+/// datagram that comes for the id afterwards is the stack's drop, and the
+/// next socket that takes the id is the one it reaches.
+func stale_ids() {
+    var r = Rig.up()
+    let a = open_ok(&var r, "/udp", 2)
+    bound(&var r, a, 2, OURS)
+    let peer = try! r.peer.udp_open(PEER)
+    peer_sends(&var r, peer.id, OURS, 5, 0)
+    check(r.fs.tree.socks.datagrams_queued() == 1, "a datagram waits")
+    r.close(a)
+    check(r.fs.tree.socks.datagrams_queued() == 0, "a closed socket's is given back")
+    peer_sends(&var r, peer.id, OURS, 5, 0)
+    check(r.fs.tree.socks.datagrams_queued() == 0, "and one for its port is nobody's")
+    let b = open_ok(&var r, "/udp", 2)
+    bound(&var r, b, 2, OURS)
+    peer_sends(&var r, peer.id, OURS, 5, 1)
+    check(r.fs.tree.socks.datagrams_of(b) == 1, "the next socket on the port has it")
+    r.close(b)
+    ends_empty(&r)
+}
