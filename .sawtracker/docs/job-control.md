@@ -311,10 +311,17 @@ figure is instructions per round trip, the same in every batch of every boot:
 |---|---|
 | `armprof_ipc`, main | 15,174 |
 | the same with the test in `ready_push` | 15,192 (**+18, 0.12 %**) |
+| the unit as built (SO-477) | 15,218 (**+44, 0.29 %**) |
 
 The round trip has two wakes, so about nine instructions a wake. `llvm-size`
 on the two images: text +56 bytes, data +96 (the process record grew). The
 test is on the path whether or not any process is ever suspended.
+
+**As built, 44.** The figure of 18 was of the test in `ready_push` alone. The unit
+also tests at each switch away from a running thread, at each trap (a call of a
+suspended process is not begun) and at each return to user mode (a held call is
+made again), with the bit kept in the thread's slot for the first two. The owner
+took the 0.29 % on Dec 31, 2026.
 
 Not measured, and what I suppose: riscv32's figure is somewhat larger (the
 stats page's change cost 186 instructions there against arm64's 128); the
