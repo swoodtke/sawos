@@ -1,0 +1,57 @@
+// What the check reads of a runtime file: which lines of an export are a bare
+// tag, which exports are read, what a read counts, and the corners where it
+// reads as Python's regular expressions do.
+
+import sostools.seam_tags.{is_bare, unstamped}
+import support.fixtures.*
+
+func export(body: String) -> String {
+    "@export(\"__saw_rt_x\")\nfunc rt_x() -> Int \{\n    {body}\n}\n"
+}
+
+func found(text: String) -> Int {
+    unstamped(&text).len()
+}
+
+func main() {
+    // The three forms of a bare tag are refused, in an export.
+    let bare: Vector<String> = ["return TAG_INVALID", "return -22", "status_out[0] = TAG_INVALID",
+                                "status_out[0]=TAG_BUSY", "return\tTAG_A", "return   -1"]
+    for body in bare {
+        check(found(export(body)) == 1, "an export that answers `{body}` is refused")
+    }
+    let kept: Vector<String> = ["return answer(TAG_INVALID, 0)", "answer_out(status_out, TAG_X, 0)", "return 0", "return 7",
+                                "return TAG_", "return -22x", "return -", "returnTAG_A", "status_out[0] == TAG_X",
+                                "status_out[1] = TAG_X", "return value"]
+    for body in kept {
+        check(found(export(body)) == 0, "an export that answers `{body}` is not refused")
+    }
+    // `return` is not anchored at the start of a word, as in Python's pattern.
+    check(found(export("xreturn TAG_A")) == 1, "a `return` that ends a longer word is read as Python reads it")
+    check(found(export("return -22_")) == 0, "a number that runs into a word is no number")
+    check(found(export("return -22;")) == 1, "a number that ends at a mark is one")
+    // Only exports are read.
+    check(found("func helper() -> Int \{\n    return TAG_INVALID\n}\n") == 0, "a function that is no export is not read")
+    check(found("@export(\"other\")\nfunc f() -> Int \{\n    return TAG_A\n}\n") == 0, "an export of another name is not read")
+    check(found("@export(\"__saw_rt_A\")\nfunc f() -> Int \{\n    return TAG_A\n}\n") == 0, "a name with a capital is not read")
+    check(found("@export(\"__saw_rt_\")\nfunc f() -> Int \{\n    return TAG_A\n}\n") == 0, "a name of nothing is not read")
+    // An export ends at the first line that is `}` and nothing else; an
+    // indented brace does not end it.
+    let nested = "@export(\"__saw_rt_x\")\nfunc f() -> Int \{\n    if a \{\n        return 1\n    }\n    return TAG_A\n}\n"
+    check(found(nested) == 1, "a bare tag after an indented brace is in the export")
+    let after = "@export(\"__saw_rt_x\")\nfunc f() -> Int \{\n    return 1\n}\nfunc g() -> Int \{\n    return TAG_A\n}\n"
+    check(found(after) == 0, "a bare tag after the export's end is not in it")
+    // As Python reads, an export with no `}` line and a newline after it is
+    // not closed, so is not read.
+    check(found("@export(\"__saw_rt_x\")\nfunc f() -> Int \{\n    return TAG_A\n}") == 0, "an export with no line end after its brace is not read")
+    check(found("@export(\"__saw_rt_x\")\nfunc f() -> Int \{\n    return TAG_A\n") == 0, "an export never closed is not read")
+    // Each export is its own.
+    let two = "@export(\"__saw_rt_a\")\nfunc a() -> Int \{\n    return 0\n}\n@export(\"__saw_rt_b\")\nfunc b() -> Int \{\n    return TAG_B\n}\n"
+    let said = unstamped(&two)
+    check(said.len() == 1 && said[0] == "__saw_rt_b: return TAG_B", "the finding names its export and the line: {said.len()}")
+    // The line is stripped as Python strips a string: of white space that is
+    // no space as well.
+    check(is_bare(&"\u{A0}return TAG_A\u{2003}"), "a line with a no-break space is read")
+    check(is_bare(&"return\u{3000}-1"), "an ideographic space between the words is white space")
+    check(not is_bare(&"retur TAG_A"), "a word that is not `return` is not read")
+}

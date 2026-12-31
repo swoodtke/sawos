@@ -1,0 +1,106 @@
+// A read that fails is refused by the path it was about: a file that is not
+// there, one that is not UTF-8, a TOML that does not parse, a directory that
+// is missing, a compiler that cannot be run.
+
+import sostools.clang.{Clang, clang_program}
+import sostools.commands.{execute}
+import sostools.files.{read_raw, write_file}
+import std.directory.{Directory}
+import std.file.{File}
+import std.path.{Path}
+import support.fixtures.*
+
+/// The clean fixture's tree, made again in the scratch directory `name`.
+func clean(name: String) -> String {
+    let recipe = read_recipe("tests/fixtures/libctest", "clean")
+    let tree = scratch(name)
+    materialize(&recipe, tree)
+    return tree
+}
+
+/// What the command says of `tree`: the refusal, which must be one.
+func refusal(tree: String) -> String {
+    let arguments: Vector<String> = ["sostools", "libctest", tree]
+    let outcome = execute(&arguments)
+    check(outcome.status == 1, "the command ended with {outcome.status}, not 1: {outcome.err}")
+    return outcome.err
+}
+
+func remove(path: String) {
+    try! File.remove(Path(s: path))
+}
+
+func main() {
+    let base = clean("libctest-reads")
+    let absent = refusal("{base}/nothing")
+    check(absent.contains("nothing"), "a tree that is not there is refused by name: {absent}")
+
+    // A file that is not there.
+    let files: Vector<String> = ["posix/libc-test/not-run.toml", "posix/libc-test/general.list", "tests/images/general.toml",
+                                 "posix/libc-test/general/Saw.toml", "posix/libc-test/common/Saw.toml",
+                                 "posix/libc-test/upstream/src/common/options.h.in"]
+    for file in files {
+        let tree = clean("libctest-reads-missing")
+        let path = "{tree}/{file}"
+        remove(path)
+        let said = refusal(tree)
+        check(said.starts_with(path), "a missing {file} is refused by its path: {said}")
+    }
+    // A directory that is not there.
+    let directories: Vector<String> = ["tests/cases/gate", "posix/libc-test/upstream/src/functional", "posix/libc-test/upstream/src/api"]
+    for directory in directories {
+        let tree = clean("libctest-reads-directory")
+        let path = "{tree}/{directory}"
+        try! Directory.remove_all(Path(s: path))
+        let said = refusal(tree)
+        check(said.starts_with(path), "a missing {directory} is refused by its path: {said}")
+    }
+    // A file that is not UTF-8.
+    let texts: Vector<String> = ["posix/libc-test/not-run.toml", "posix/libc-test/general.list", "tests/images/general.toml",
+                                 "posix/libc-test/general/Saw.toml", "tests/cases/gate/libc.toml"]
+    for file in texts {
+        let tree = clean("libctest-reads-bytes")
+        let path = "{tree}/{file}"
+        write_bytes(path, [35, 32, 0xFF, 0xFE, 10])
+        let said = refusal(tree)
+        check(said.starts_with(path) && said.contains("not UTF-8"), "{file} that is not UTF-8 is refused by its path: {said}")
+    }
+    // A TOML that does not parse.
+    for file in texts {
+        if file.ends_with(".list") {
+            continue
+        }
+        let tree = clean("libctest-reads-toml")
+        let path = "{tree}/{file}"
+        try! write_file(path, "this is = = not toml\n")
+        let said = refusal(tree)
+        check(said.starts_with(path), "{file} that is not TOML is refused by its path: {said}")
+    }
+    // A file that is a directory cannot be read.
+    for file in texts {
+        let tree = clean("libctest-reads-directory-for-file")
+        let path = "{tree}/{file}"
+        remove(path)
+        try! Directory.create(Path(s: path))
+        let said = refusal(tree)
+        check(said.starts_with(path), "{file} that is a directory is refused by its path: {said}")
+    }
+    // A case that is like one that is not there is refused by the file, the
+    // case and the name it wants.
+    let liked = clean("libctest-reads-like")
+    let cases = "{liked}/tests/cases/gate/libc.toml"
+    let before = try! read_raw(cases)
+    try! write_file(cases, "{before}\n[[case]]\nname = \"lonely\"\nlike = \"nowhere\"\n")
+    let lonely = refusal(liked)
+    check(lonely.starts_with(cases) && lonely.contains("lonely") && lonely.contains("nowhere"),
+          "a case like one that is not there is refused by name: {lonely}")
+    // A compiler that cannot be run is refused by its name.
+    let program = try! clang_program()
+    check(not program.is_empty(), "the compiler is named")
+    let missing = Clang(program: "{base}/no-such-compiler", posix: "{base}/posix")
+    let none = missing.run(&Vector<String>(), None)
+    match none {
+        case Ok(_) -> check(false, "a compiler that is not there is run"),
+        case Err(refusal) -> check(refusal.said().starts_with("{base}/no-such-compiler"), "the refusal names it: {refusal.said()}")
+    }
+}

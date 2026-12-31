@@ -1,0 +1,172 @@
+//! The fixture recipes of `tests/fixtures/NAME/*.fx`, which `tools/shadow.py`
+//! reads too (its header says the format): a tree made in a scratch directory
+//! and what the tool must say of it.
+
+import sostools.files.{list_names, make_directories, read_raw, write_file}
+import std.data.{Data}
+import std.directory.{Directory}
+import std.file.{File}
+import std.path.{Path}
+
+/// One file of a fixture tree.
+public struct Entry {
+    path: String
+    text: String
+}
+
+/// A fixture: its files, and what the tool says of its tree.
+public struct Recipe: NoCopy {
+    files: Vector<Entry>
+    /// The words exactly, or None when `has` lists what they hold.
+    says: String?
+    has: Vector<String>
+}
+
+/// A check that fails by saying what, and ends the program.
+public func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+/// The names of the recipes in `directory`, in byte order.
+public func names(directory: String) -> Vector<String> {
+    var out = Vector<String>()
+    for name in try! list_names(directory) {
+        if name.ends_with(".fx") {
+            try! out.push(name.substring(0, name.len() - 3))
+        }
+    }
+    return move out
+}
+
+func without(files: &Vector<Entry>, path: String) -> Vector<Entry> {
+    var out = Vector<Entry>()
+    for i in 0..files.len() {
+        if files[i].path != path {
+            try! out.push(Entry(path: files[i].path, text: files[i].text))
+        }
+    }
+    return move out
+}
+
+/// The recipe `name` of `directory`, its base first.
+public func read_recipe(directory: String, name: String) -> Recipe {
+    let text = try! read_raw("{directory}/{name}.fx")
+    var files = Vector<Entry>()
+    var says: String? = ""
+    var has = Vector<String>()
+    var heads = Vector<String>()
+    var bodies = Vector<String>()
+    var current = StringBuilder()
+    var open = false
+    var rest = text.substring(0, text.len())
+    while not rest.is_empty() {
+        var line = rest
+        if let end = rest.index_of(10) {
+            line = rest.substring(0, end + 1)
+            rest = rest.substring(end + 1, rest.len())
+        } else {
+            rest = ""
+        }
+        if line.starts_with("== ") {
+            if open {
+                try! bodies.push(current.build())
+                current = StringBuilder()
+            }
+            try! heads.push(line.substring(3, line.len() - 1))
+            open = true
+        } else if open {
+            try! current.append(line)
+        }
+    }
+    if open {
+        try! bodies.push(current.build())
+    }
+    for i in 0..heads.len() {
+        let head = heads[i]
+        let space = head.index_of(32) ?? head.len()
+        let kind = head.substring(0, space)
+        let argument = if space < head.len() { head.substring(space + 1, head.len()) } else { "" }
+        if kind == "base" {
+            let base = read_recipe(directory, argument)
+            files = base.files.copy()
+            says = base.says
+            has = base.has.copy()
+        } else if kind == "file" {
+            files = without(&files, argument)
+            try! files.push(Entry(path: argument, text: bodies[i]))
+        } else if kind == "drop" {
+            files = without(&files, argument)
+        } else if kind == "says" {
+            says = bodies[i]
+            has = Vector<String>()
+        } else if kind == "says-has" {
+            says = None
+            has = Vector<String>()
+            for line in bodies[i].lines() {
+                try! has.push(line)
+            }
+        } else {
+            panic("{directory}/{name}.fx: not a section: {head}")
+        }
+    }
+    return Recipe(files: move files, says: says, has: move has)
+}
+
+/// A fresh directory for the test `name`, below `.build/scratch` of the
+/// package, which the test runs in.
+public func scratch(name: String) -> String {
+    let path = ".build/scratch/{name}"
+    if Directory.exists(Path(s: path)) {
+        try! Directory.remove_all(Path(s: path))
+    }
+    try! make_directories(path)
+    return path
+}
+
+/// Writes the files of `recipe` below `root`.
+public func materialize(recipe: &Recipe, root: String) {
+    for i in 0..recipe.files.len() {
+        let path = "{root}/{recipe.files[i].path}"
+        let slash = path.last_index_of("/") ?? 0
+        try! make_directories(path.substring(0, slash))
+        try! write_file(path, recipe.files[i].text)
+    }
+}
+
+/// What is wrong with `said`, the words a tool said of `tree` and how it ended
+/// with `refused`, against what the recipe says; the empty text when nothing.
+public func difference(recipe: &Recipe, tree: String, refused: Bool, said: String) -> String {
+    if let exact = recipe.says {
+        let want = exact.replace("\{tree}", tree)
+        if want.is_empty() && not refused && said.is_empty() {
+            return ""
+        }
+        if not want.is_empty() && refused && said == want {
+            return ""
+        }
+        return "said {said} (refused {refused}), not {want}"
+    }
+    if not refused {
+        return "passed, and the recipe holds {recipe.has.join(" | ")}"
+    }
+    for i in 0..recipe.has.len() {
+        let text = recipe.has[i].replace("\{tree}", tree)
+        if not said.contains(text) {
+            return "said {said}, which does not hold {text}"
+        }
+    }
+    return ""
+}
+
+/// Writes the bytes `bytes` as the whole of the file at `path`.
+public func write_bytes(path: String, bytes: Vector<UInt8>) {
+    var data = Data()
+    for b in bytes {
+        try! data.push(b)
+    }
+    let file = try! File.create(Path(s: path))
+    let _ = try! file.write(data)
+}

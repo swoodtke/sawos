@@ -1,0 +1,51 @@
+// A read that fails is refused by the path it was about, and what Python lets
+// pass because it reads nothing is the same here.
+
+import sostools.seam_tags.{scan}
+import sostools.files.{make_directories, write_file}
+import std.file.{File}
+import std.path.{Path}
+import support.fixtures.*
+
+func main() {
+    let root = scratch("seam-tags-reads")
+    // A tree with none of the served directories has nothing to read.
+    let none = try! scan(root)
+    check(none.report.is_clean() && none.files == 0 && none.exports == 0, "a tree with no runtime reads nothing and passes")
+    // A file that is not UTF-8 is refused by its path and the byte.
+    try! make_directories("{root}/rt/stdport/src")
+    let path = "{root}/rt/stdport/src/bad.saw"
+    write_bytes(path, [64, 101, 0xFF, 10])
+    match scan(root) {
+        case Ok(_) -> check(false, "a file that is not UTF-8 is read"),
+        case Err(refusal) -> {
+            check(refusal.said().starts_with(path), "the refusal names the file: {refusal.said()}")
+            check(refusal.said().contains("not UTF-8"), "the refusal says why: {refusal.said()}")
+        }
+    }
+    // A file that cannot be read is refused by its path.
+    try! File.remove(Path(s: path))
+    let locked = "{root}/rt/stdport/src/locked.saw"
+    try! write_file(locked, "@export(\"__saw_rt_x\")\nfunc f() -> Int \{\n    return 0\n}\n")
+    try! File.set_mode(Path(s: locked), mode: 0, follow_links: true)
+    match scan(root) {
+        case Ok(_) -> check(false, "a file that cannot be read is read"),
+        case Err(refusal) -> check(refusal.said().starts_with(locked), "the refusal names the file: {refusal.said()}")
+    }
+    try! File.set_mode(Path(s: locked), mode: 0o644, follow_links: true)
+    // A file with Windows line ends is read as Python reads a text: each
+    // `\r\n` is a line end.
+    let crlf = "{root}/rt/stdport/src/crlf.saw"
+    try! write_file(crlf, "@export(\"__saw_rt_x\")\r\nfunc f() -> Int \{\r\n    return TAG_A\r\n}\r\n")
+    let windows = try! scan(root)
+    check(windows.report.count() == 1, "an export with Windows line ends is read: {windows.report.count()}")
+    try! File.remove(Path(s: crlf))
+    // A link to a directory is not entered, which also keeps a loop of links
+    // from being one.
+    try! File.create_symbolic_link(Path(s: "."), Path(s: "{root}/rt/stdport/src/loop.saw"))
+    let linked = try! scan(root)
+    check(linked.files == 1, "a link to a directory is not entered: {linked.files}")
+    // What is read is counted.
+    let counted = try! scan(root)
+    check(counted.files == 1 && counted.exports == 1, "one file of one export: {counted.files}, {counted.exports}")
+}

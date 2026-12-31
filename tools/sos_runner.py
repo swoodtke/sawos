@@ -123,6 +123,7 @@ import posixsuite
 import sawtests
 import radiolink
 import seamtags
+import shadow
 import toolchain
 import verdicts
 
@@ -5196,6 +5197,36 @@ def _test_hosted_mutants(blade_bin, names, jobs):
                 "hosted mutants")
 
 
+def _shadow_call(call, *args, **kw):
+    """`call` of `tools/shadow.py`, its refusal a ToolError."""
+    try:
+        return call(*args, **kw)
+    except shadow.ShadowError as e:
+        raise ToolError(f"the shadow run: {e}")
+
+
+def _shadow_tools():
+    """The environment and the way to run a command of the shadow run: as a
+    hosted test is, with its time and memory."""
+    env = _environ()
+    env["SAWC"] = tc().sawc_env_value()
+    return env, functools.partial(
+        _run_no_stdin, timeout=HOSTED_TEST_TIMEOUT_S,
+        memory=HOSTED_TEST_MEMORY_BYTES)
+
+
+def _check_shadow(blade_bin, jobs, red=False, binary=None):
+    """The build and test tools in Saw beside the Python they replace
+    (`tools/shadow.py`): every row on the tree and on its fixtures, or with
+    `red` the run's own red cases. The time of both sides is printed, and
+    asserted nowhere."""
+    env, run = _shadow_tools()
+    for line in _shadow_call(shadow.check, REPO_ROOT, blade_bin, env, run,
+                             _split_sawc_clang(), jobs, _libctest_shards,
+                             red=red, binary=binary):
+        print(f"time: {line}", flush=True)
+
+
 def _test_hosted(blade_bin, packager, jobs):
     """`blade test` the image builder's own tests (its description readers'
     refusals, the region table's bytes and the in-place check) and each
@@ -5210,9 +5241,15 @@ def _test_hosted(blade_bin, packager, jobs):
         _blade_test(blade_bin, package, env, check=True)
 
     _pristine_tree()
+    # Built before the tests, which run in the same directory.
+    binary = _shadow_call(shadow.build, REPO_ROOT, blade_bin, *_shadow_tools())
     units = [(os.path.relpath(package, REPO_ROOT),
               functools.partial(test, package))
              for package in [SOSIMAGE_DIR, *HOSTED_TESTS]]
+    units.append(("the shadow run", functools.partial(
+        _check_shadow, blade_bin, jobs, binary=binary)))
+    units.append(("the shadow run's red cases", functools.partial(
+        _check_shadow, blade_bin, jobs, red=True)))
     if _STORE is not None:
         units += [("the build store", _check_build_store),
                   ("the build store, broken", _check_build_store_red),
@@ -8365,20 +8402,25 @@ def _check_case_files():
         raise ToolError("the case files' reader: " + "; ".join(wrong))
 
 
+def _libctest_shards():
+    """The list and the image description of each shard of libc-test the gate
+    boots, each once."""
+    return list(dict.fromkeys(
+        (case["suite"]["list"],
+         os.path.join(TESTS_DIR, "images", case["image_file"]["arm64"]))
+        for case in _gate_cases()
+        if case.get("suite", {}).get("expected") == LIBCTEST_EXPECTED
+        and "expect_red" not in case))
+
+
 def _check_libctest(jobs):
     """`tools/libctest.py`: every test of the vendored libc-test is in a shard
     or says why not, a shard's list, its program's sources and its image's
     links are the same tests, none that runs does nothing, and its header tests
     compile; and each of those comparisons refuses what it is for."""
-    shards = [(case["suite"]["list"],
-               os.path.join(TESTS_DIR, "images", case["image_file"]["arm64"]))
-              for case in _gate_cases()
-              if case.get("suite", {}).get("expected") == LIBCTEST_EXPECTED
-              and "expect_red" not in case]
     try:
         libctest.check_red()
-        libctest.check(_split_sawc_clang(), POSIX_DIR,
-                       list(dict.fromkeys(shards)),
+        libctest.check(_split_sawc_clang(), POSIX_DIR, _libctest_shards(),
                        os.path.join(REPO_ROOT, ".build", "libctest"), jobs)
     except (libctest.LibctestError, posixsuite.SuiteError) as e:
         raise ToolError(f"libc-test: {e}")
@@ -19566,6 +19608,9 @@ def main():
                              "lists and header tests, `zone_file` that of "
                              "the seam suite's time zone, `seam_tags` that of "
                              "the runtime's exports answering failures with a raw code, "
+                             "`shadow` and `shadow_red` the Saw tools "
+                             "beside the Python they replace and its red "
+                             "cases, "
                              "`build_store` "
                              "the build store's checks, `suite_lock` "
                              "those of `tools/suite_lock.sh`, "
@@ -20328,7 +20373,8 @@ def main():
                                "signal_reaches_children",
                                "signal_reaches_children_red", "build_keys",
                                "product_beside", "product_beside_red",
-                               "smoke_order", "smoke_order_red")]
+                               "smoke_order", "smoke_order_red", "shadow",
+                               "shadow_red")]
             if "all" in wanted:
                 checks = ["layouts", "layouts_mutant", "regcomp_alloc",
                           "regcomp_alloc_mutant", "vendored_musl",
@@ -20341,7 +20387,8 @@ def main():
                           "bounds_given_red", "signal_reaches_children",
                           "signal_reaches_children_red", "build_keys",
                           "product_beside", "product_beside_red",
-                          "smoke_order", "smoke_order_red"]
+                          "smoke_order", "smoke_order_red", "shadow",
+                          "shadow_red"]
             if "suite_lock" in checks:
                 _check_suite_lock()
                 _check_suite_lock_red()
@@ -20399,6 +20446,10 @@ def main():
                 _check_vendored_libctest(blade_bin)
             if "libctest" in checks:
                 _check_libctest(args.jobs)
+            if "shadow" in checks:
+                _check_shadow(blade_bin, args.jobs)
+            if "shadow_red" in checks:
+                _check_shadow(blade_bin, args.jobs, red=True)
             if "build_store" in checks and _STORE is not None:
                 _check_blade_dir()
                 _check_build_sharing()

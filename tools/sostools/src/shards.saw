@@ -1,0 +1,379 @@
+//! The parts of a libc-test shard: the list of its tests, the C sources of its
+//! program's `Saw.toml` and the links of its image's archive, held to be the
+//! same tests, each once.
+
+import sostools.files.{parse_toml}
+import sostools.report.{Refusal}
+import sostools.text.{bytes_of, count_of, is_word_byte, python_list_repr, sorted_set}
+import toml.{TomlArray, TomlTable}
+
+/// The directories of libc-test's tests a shard runs.
+public func test_dirs() -> Vector<String> {
+    ["functional", "math", "regression"]
+}
+
+/// Where an image links the tests, each at `DIR/NAME` below.
+public func top() -> String {
+    "/libc-test/"
+}
+
+/// What the archive of an image holds of libc-test.
+public struct ImageProgram: NoCopy {
+    /// The directory of its program under `posix/libc-test`.
+    program: String
+    /// The tests it links to that program, one entry a link.
+    links: Vector<String>
+    /// Those it links to anything else.
+    astray: Vector<String>
+    /// The file its `/etc/posixrun.list` is, when it has one.
+    list: String?
+}
+
+/// What an image description (its text, from `path`) holds of libc-test.
+public func image_program(path: String, text: String) -> Result<ImageProgram, Refusal> {
+    let doc = try parse_toml(path, text)
+    borrow let root = doc.root() {
+        if let archive = root.table("archive") {
+            return try archive_program(&archive, path)
+        }
+    }
+    return Refusal(text: "{path}: has no [archive]")
+}
+
+func archive_program(archive: &TomlTable, path: String) -> Result<ImageProgram, Refusal> {
+    if let files = archive.array("files") {
+        return try files_program(&files, path)
+    }
+    return Refusal(text: "{path}: [archive] has no `files`")
+}
+
+func files_program(files: &TomlArray, path: String) -> Result<ImageProgram, Refusal> {
+    var packages = Vector<String>()
+    var held_path = ""
+    var program = ""
+    var links = Vector<String>()
+    var astray = Vector<String>()
+    var list: String? = None
+    var found_list = false
+    let prefix = "sawos:posix/libc-test/"
+    for i in 0..files.len() {
+        if let named = try entry_string(&files, i, "package", path) {
+            if named.starts_with(prefix) {
+                try! packages.push(named)
+                held_path = try entry_string(&files, i, "path", path) ?? ""
+                program = named.substring(prefix.len(), named.len())
+            }
+        }
+    }
+    if packages.len() != 1 {
+        return Refusal(text: "an image of libc-test holds one of its programs, not {python_list_repr(&packages)}")
+    }
+    for i in 0..files.len() {
+        guard let at = try entry_string(&files, i, "path", path) else {
+            return Refusal(text: "{path}: archive file {i} has no `path`")
+        }
+        if at.starts_with(top()) {
+            let name = at.substring(top().len(), at.len())
+            if let target = try entry_string(&files, i, "link", path) {
+                if target == held_path {
+                    try! links.push(name)
+                } else {
+                    try! astray.push(name)
+                }
+            } else {
+                try! astray.push(name)
+            }
+        }
+        if at == "/etc/posixrun.list" && not found_list {
+            found_list = true
+            list = try entry_string(&files, i, "file", path)
+        }
+    }
+    return ImageProgram(program: program, links: move links, astray: move astray, list: list)
+}
+
+/// The string at `key` of the `index`th file of the archive: None when the
+/// entry has no such key; a value that is no string is refused.
+func entry_string(files: &TomlArray, index: Int, key: String, path: String) -> Result<String?, Refusal> {
+    if let entry = files.table(index) {
+        if not entry.contains(key) {
+            return None
+        }
+        let value = try entry.string(key) catch {
+            return Refusal(text: "{path}: archive file {index}: {error}")
+        }
+        return value
+    }
+    return Refusal(text: "{path}: archive file {index} is not a table")
+}
+
+/// The tests a program's `Saw.toml` (its text, from `path`) compiles, one
+/// entry a source.
+public struct ProgramSources: NoCopy {
+    /// `DIR/NAME` of each source that is a test of `test_dirs()`.
+    tests: Vector<String>
+    /// `src/DIR/NAME.c` of each file of `upstream/` it compiles as it is.
+    plain: Vector<String>
+}
+
+/// Whether the bytes of `text` from `from` to `to` are one or more word
+/// characters, as `\w+` matches them.
+func is_word_run(text: &String, from: Int, to: Int) -> Bool {
+    if to <= from {
+        return false
+    }
+    for i in from..to {
+        if not is_word_byte(text.byte_at(i)) {
+            return false
+        }
+    }
+    return true
+}
+
+/// `../upstream/src/DIR/NAME.c` or `../patched/...`: its tree, the path from
+/// `src`, its directory and the file's name without `.c`; None when `source` is
+/// of another form: a `fullmatch` of Python's
+/// `\.\./(upstream|patched)/(src/(\w+)/([^/]+)\.c)`.
+func source_parts(source: &String) -> (tree: String, rest: String, dir: String, name: String)? {
+    var tree = ""
+    var after = 0
+    if source.starts_with("../upstream/") {
+        tree = "upstream"
+        after = 12
+    } else if source.starts_with("../patched/") {
+        tree = "patched"
+        after = 11
+    } else {
+        return None
+    }
+    let rest = source.substring(after, source.len())
+    if not rest.starts_with("src/") || not rest.ends_with(".c") {
+        return None
+    }
+    let middle = rest.substring(4, rest.len())
+    guard let slash = middle.index_of("/") else {
+        return None
+    }
+    if not is_word_run(&middle, 0, slash) {
+        return None
+    }
+    let file = middle.substring(slash + 1, middle.len())
+    if file.contains("/") || file.len() <= 2 {
+        return None
+    }
+    return (tree: tree, rest: rest, dir: middle.substring(0, slash), name: file.substring(0, file.len() - 2))
+}
+
+/// The tests the program manifest `text` (from `path`) compiles.
+public func program_sources(path: String, text: String) -> Result<ProgramSources, Refusal> {
+    let doc = try parse_toml(path, text)
+    borrow let root = doc.root() {
+        if let native = root.table("native") {
+            if let target = native.table("aarch64-unknown-none-elf") {
+                return try target_sources(&target, path)
+            }
+            return Refusal(text: "{path}: [native] has no aarch64-unknown-none-elf")
+        }
+    }
+    return Refusal(text: "{path}: has no [native]")
+}
+
+func target_sources(target: &TomlTable, path: String) -> Result<ProgramSources, Refusal> {
+    if let list = target.array("c-sources") {
+        return try sources_of(&list, path)
+    }
+    return Refusal(text: "{path}: [native.aarch64-unknown-none-elf] has no `c-sources`")
+}
+
+func sources_of(list: &TomlArray, path: String) -> Result<ProgramSources, Refusal> {
+    var tests = Vector<String>()
+    var plain = Vector<String>()
+    for i in 0..list.len() {
+        let source = try list.string(i) catch {
+            return Refusal(text: "{path}: c-sources: {error}")
+        }
+        if let found = source_parts(&source) {
+            if found.tree == "upstream" {
+                try! plain.push(found.rest)
+            }
+            if test_dirs().contains(&found.dir) {
+                try! tests.push("{found.dir}/{found.name}")
+            }
+        }
+    }
+    return ProgramSources(tests: move tests, plain: move plain)
+}
+
+/// How a shard's list, its program's sources and its image's links are not the
+/// same tests, each once.
+public func part_problems(shard: String, listed: &Vector<String>, sources: &Vector<String>, links: &Vector<String>, astray: &Vector<String>) -> Vector<String> {
+    var out = Vector<String>()
+    var strays = astray.copy()
+    strays.sort()
+    for test in strays {
+        try! out.push("{shard}: {test} is linked in the image to something that is not the shard's program")
+    }
+    let names: Vector<String> = ["the list", "the program's sources", "the image's links"]
+    var parts = Vector<Vector<String>>()
+    try! parts.push(listed.copy())
+    try! parts.push(sources.copy())
+    try! parts.push(links.copy())
+    for part in 0..3 {
+        var twice = Vector<String>()
+        for test in parts[part] {
+            if count_of(&parts[part], &test) > 1 {
+                try! twice.push(test)
+            }
+        }
+        for test in sorted_set(&twice) {
+            try! out.push("{shard}: {test} is twice in {names[part]}")
+        }
+    }
+    var order = Vector<String>()
+    var groups = Vector<Vector<String>>()
+    for test in sorted_set(&sources) {
+        let name = test.substring((test.last_index_of("/") ?? -1) + 1, test.len())
+        var at = -1
+        for i in 0..order.len() {
+            if order[i] == name {
+                at = i
+            }
+        }
+        if at < 0 {
+            try! order.push(name)
+            var fresh = Vector<String>()
+            try! fresh.push(test)
+            try! groups.push(move fresh)
+        } else {
+            try! groups[at].push(test)
+        }
+    }
+    for i in 0..groups.len() {
+        if groups[i].len() > 1 {
+            try! out.push("{shard}: {groups[i].join(" and ")} have one file name, by which the program knows a test")
+        }
+    }
+    var all = Vector<String>()
+    try! all.append(&listed)
+    try! all.append(&sources)
+    try! all.append(&links)
+    for test in sorted_set(&all) {
+        var lost = Vector<String>()
+        var has = Vector<String>()
+        for part in 0..3 {
+            if parts[part].contains(&test) {
+                try! has.push(names[part])
+            } else {
+                try! lost.push(names[part])
+            }
+        }
+        if not lost.is_empty() {
+            try! out.push("{shard}: {test} is in {has.join(" and ")} and not in {lost.join(" or ")}")
+        }
+    }
+    return move out
+}
+
+/// Whether `name` is matched by `pattern` as Python's `fnmatch.fnmatchcase`
+/// reads it: `*` is any run, `?` any one character, `[seq]` and `[!seq]` a set.
+public func fnmatch(name: &String, pattern: &String) -> Bool {
+    return glob_at(&bytes_of(&name), 0, &bytes_of(&pattern), 0)
+}
+
+func glob_at(name: &Vector<Int>, at: Int, pattern: &Vector<Int>, from: Int) -> Bool {
+    var n = at
+    var p = from
+    while p < pattern.len() {
+        let c = pattern[p]
+        if c == 42 {
+            while p < pattern.len() && pattern[p] == 42 {
+                p += 1
+            }
+            if p == pattern.len() {
+                return true
+            }
+            for start in n..name.len() + 1 {
+                if glob_at(&name, start, &pattern, p) {
+                    return true
+                }
+            }
+            return false
+        }
+        if n >= name.len() {
+            return false
+        }
+        if c == 63 {
+            n += 1
+            p += 1
+        } else if c == 91 {
+            var close = p + 1
+            if close < pattern.len() && pattern[close] == 33 {
+                close += 1
+            }
+            if close < pattern.len() && pattern[close] == 93 {
+                close += 1
+            }
+            while close < pattern.len() && pattern[close] != 93 {
+                close += 1
+            }
+            if close >= pattern.len() {
+                if name[n] != 91 {
+                    return false
+                }
+                n += 1
+                p += 1
+            } else {
+                var negate = false
+                var q = p + 1
+                if pattern[q] == 33 {
+                    negate = true
+                    q += 1
+                }
+                var inside = false
+                while q < close {
+                    if q + 2 < close && pattern[q + 1] == 45 {
+                        if name[n] >= pattern[q] && name[n] <= pattern[q + 2] {
+                            inside = true
+                        }
+                        q += 3
+                    } else {
+                        if name[n] == pattern[q] {
+                            inside = true
+                        }
+                        q += 1
+                    }
+                }
+                if inside == negate {
+                    return false
+                }
+                n += 1
+                p = close + 1
+            }
+        } else {
+            if name[n] != c {
+                return false
+            }
+            n += 1
+            p += 1
+        }
+    }
+    return n == name.len()
+}
+
+/// The files of `patched` that `program` compiles as upstream has them, named
+/// in its sources or matched by a `*` there.
+public func unpatched_problems(program: String, plain: &Vector<String>, patched: &Vector<String>) -> Vector<String> {
+    var out = Vector<String>()
+    for file in sorted_set(&patched) {
+        var hit = false
+        for pattern in plain {
+            if fnmatch(&file, &pattern) {
+                hit = true
+            }
+        }
+        if hit {
+            try! out.push("{program}/Saw.toml compiles {file} as upstream has it, and patched/{file} is there")
+        }
+    }
+    return move out
+}

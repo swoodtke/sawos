@@ -1,0 +1,105 @@
+//! A shard's list (`posix/libc-test/general.list`): the directives of
+//! `shard`, `guard`, `streams` and `test` that the single-boot runner is
+//! given, read as `tools/posixsuite.py` reads them.
+
+import sostools.files.{read_text}
+import sostools.report.{Refusal}
+import sostools.text.{fields, file_lines, is_digits, python_repr, strip}
+
+/// The most words a test's command line has: the guest's.
+public func args_max() -> Int {
+    16
+}
+
+/// One `test NAME ARGV...` line.
+public struct ListedTest: NoCopy {
+    name: String
+    argv: Vector<String>
+}
+
+/// What a list says.
+public struct SuiteList: NoCopy {
+    shard: String
+    guard_seconds: Int
+    tests: Vector<ListedTest>
+}
+
+/// The list at `path`; a line that is no directive, a test twice, a name that
+/// is not one path component, a command line too long, a list with no shard or
+/// no guard, are refused by the path and the line.
+public func read_list(path: String) -> Result<SuiteList, Refusal> {
+    let text = try read_text(path)
+    var shard: String? = None
+    var guard_seconds = 0
+    var tests = Vector<ListedTest>()
+    let lines = file_lines(&text)
+    for n in 0..lines.len() {
+        let line = lines[n]
+        let words = fields(&line)
+        if words.is_empty() || words[0].starts_with("#") {
+            continue
+        }
+        let where_ = "{path}:{n + 1}"
+        if words[0] == "shard" && words.len() == 2 {
+            shard = words[1]
+        } else if words[0] == "guard" && words.len() == 2 && is_digits(&words[1]) {
+            guard_seconds = words[1].to_int() ?? 0
+        } else if words[0] == "streams" && words.len() == 2 && words[1] == "separate" {
+            // Held by `separate_streams` of the suite's judge, not here.
+        } else if words[0] == "test" && words.len() >= 3 {
+            let name = words[1]
+            for i in 0..tests.len() {
+                if tests[i].name == name {
+                    return Refusal(text: "{where_}: test {python_repr(&name)} twice")
+                }
+            }
+            if name.contains("/") || name == "." || name == ".." || name == "*" {
+                return Refusal(text: "{where_}: {python_repr(&name)} is not a test name: one path component, and not `.`, `..` or `*`")
+            }
+            if words.len() - 2 > args_max() {
+                return Refusal(text: "{where_}: test {python_repr(&name)} has {words.len() - 2} argv entries, more than the guest's {args_max()}")
+            }
+            var argv = Vector<String>()
+            for i in 2..words.len() {
+                try! argv.push(words[i])
+            }
+            try! tests.push(ListedTest(name: name, argv: move argv))
+        } else {
+            return Refusal(text: "{where_}: not a directive: {python_repr(&strip(&line))}")
+        }
+    }
+    guard let named = shard else {
+        return Refusal(text: "{path}: a list names its `shard`")
+    }
+    if guard_seconds == 0 {
+        return Refusal(text: "{path}: a list has a nonzero `guard`")
+    }
+    return SuiteList(shard: named, guard_seconds: guard_seconds, tests: move tests)
+}
+
+/// The test `test` of the list at `path` as `DIR/NAME`: its program is the
+/// test's own path in the archive, `top` and then that.
+func test_path(path: String, test: &ListedTest, top: String) -> Result<String, Refusal> {
+    let relative = if test.argv[0].starts_with(top) {
+        test.argv[0].substring(top.len(), test.argv[0].len())
+    } else {
+        test.argv[0]
+    }
+    if test.argv.len() != 1 || test.name != relative.replace("/", ".") {
+        return Refusal(text: "{path}: the test {test.name} is run as {test.argv.join(" ")}, not as /libc-test/DIR/NAME")
+    }
+    return relative
+}
+
+/// The tests the lists at `paths` run, by `DIR/NAME`.
+public func listed_tests(paths: &Vector<String>, top: String) -> Result<Vector<String>, Refusal> {
+    var out = Vector<String>()
+    for path in paths {
+        let list = try read_list(path)
+        for i in 0..list.tests.len() {
+            let relative = try test_path(path, &list.tests[i], top)
+            try! out.push(relative)
+        }
+    }
+    return move out
+}

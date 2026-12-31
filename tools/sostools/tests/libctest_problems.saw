@@ -1,0 +1,140 @@
+// Each comparison of the libc-test checks refuses what it is for, over tables
+// made here, and passes tables that agree. The rows are the Python check's own,
+// and the shard's parts' too.
+
+import sostools.libctest.{api_problems, cover_problems, empty_problems}
+import sostools.not_run.{ApiEntry, NotRun}
+import sostools.shards.{fnmatch, part_problems, unpatched_problems}
+import support.fixtures.*
+
+/// Whether `problems` say `need` (some line holds it), or say nothing when
+/// `need` is empty.
+func says(problems: &Vector<String>, need: String) -> Bool {
+    if need.is_empty() {
+        return problems.is_empty()
+    }
+    return problems.join("\n").contains(need)
+}
+
+func expect(what: String, problems: Vector<String>, need: String) {
+    let shown = problems.join(" | ")
+    check(says(&problems, need), "{what}: the check says {shown}, not {need}")
+}
+
+func strings(items: Vector<String>) -> Vector<String> {
+    return move items
+}
+
+func api() -> NotRun {
+    var apis = Vector<ApiEntry>()
+    try! apis.push(ApiEntry(name: "x", says: ["_SC_X"]))
+    return NotRun(tests: Vector<String>(), apis: move apis)
+}
+
+func main() {
+    let sources = strings(["functional/a", "math/b", "math/c"])
+    let math_c = strings(["math/c"])
+    let no_tests = Vector<String>()
+    expect("a whole suite", cover_problems(&sources, &strings(["functional/a", "math/b"]), &math_c), "")
+    expect("a test in no shard", cover_problems(&sources, &strings(["math/b"]), &math_c), "functional/a is in no shard")
+    expect("a test in two shards", cover_problems(&sources, &strings(["functional/a", "functional/a", "math/b"]), &math_c),
+           "functional/a is listed 2 times")
+    expect("a test run and said not to be", cover_problems(&sources, &sources, &math_c), "math/c is listed 2 times")
+    expect("a test upstream does not have", cover_problems(&sources, &strings(["functional/a", "math/b", "math/c", "math/z"]), &no_tests),
+           "math/z is listed, and upstream has no such test")
+    expect("a test no shard and no entry names", cover_problems(&sources, &no_tests, &no_tests),
+           "math/b is in no shard, and not-run.toml does not say why")
+    expect("rows as they are", empty_problems(&math_c, &strings(["math/b"]), &math_c), "")
+    expect("a test that does nothing and that a shard runs", empty_problems(&strings(["functional/a"]), &strings(["functional/a", "math/b"]), &no_tests),
+           "functional/a does nothing")
+    expect("a test with rows that no shard runs", empty_problems(&no_tests, &strings(["math/b"]), &math_c), "math/c has rows")
+    expect("a test that is not math, said not to run, has no rows to speak of",
+           empty_problems(&no_tests, &strings(["math/b"]), &strings(["functional/dso"])), "")
+    let said = "x.c:3:1: error: use of undeclared identifier '_SC_X'\n"
+    let names = strings(["x", "y"])
+    let want = api()
+    expect("header tests as they are", api_problems(&names, &strings([said, ""]), &want), "")
+    expect("a header test that does not compile", api_problems(&names, &strings([said, said]), &want), "the header test y does not compile")
+    expect("one that compiles now", api_problems(&names, &strings(["", ""]), &want), "the header test x compiles now")
+    expect("one that fails otherwise as well", api_problems(&strings(["x"]), &strings(["{said}x.c:4:1: error: other\n"]), &want),
+           "fails otherwise")
+    expect("an entry for no header test", api_problems(&no_tests, &no_tests, &want), "the header test x, which upstream does not have")
+    let other = api_problems(&strings(["x"]), &strings(["{said}x.c:4:1: error: other\n"]), &want)
+    check(other.join("").contains("['x.c:4:1: error: other']"), "the lines that are other are said as a list: {other.join("")}")
+    // The errors are cut into lines as Python cuts text, at the separators of
+    // Unicode too.
+    let split = api_problems(&strings(["x"]), &strings(["x.c:3:1: error: _SC_X\u{2028}x.c:4:1: error: other\n"]), &want)
+    check(split.join("").contains("['x.c:4:1: error: other']"), "a line separator that is not a line end ends a line: {split.join("")}")
+    let lost = api_problems(&strings(["x"]), &strings(["x.c:3:1: error: another\n"]), &want)
+    check(lost.join("").contains("says: ['_SC_X']"), "what the entry says that the compiler does not is said: {lost.join("")}")
+
+    // The parts of a shard: a list, a program's sources and an image's links.
+    let both = strings(["functional/a", "math/b"])
+    let only_b = strings(["math/b"])
+    let nothing = Vector<String>()
+    let lst = "the list"
+    let src = "the program's sources"
+    let lnk = "the image's links"
+    expect("a shard whose parts agree", part_problems("t", &both, &both, &both, &nothing), "")
+    expect("a test the list lacks", part_problems("t", &only_b, &both, &both, &nothing),
+           "functional/a is in {src} and {lnk} and not in {lst}")
+    expect("a test the program lacks", part_problems("t", &both, &only_b, &both, &nothing),
+           "functional/a is in {lst} and {lnk} and not in {src}")
+    expect("a test the image lacks", part_problems("t", &both, &both, &only_b, &nothing),
+           "functional/a is in {lst} and {src} and not in {lnk}")
+    expect("a test only the list has", part_problems("t", &both, &only_b, &only_b, &nothing),
+           "functional/a is in {lst} and not in {src} or {lnk}")
+    expect("a test only the program has", part_problems("t", &only_b, &both, &only_b, &nothing),
+           "functional/a is in {src} and not in {lst} or {lnk}")
+    expect("a test only the image has", part_problems("t", &only_b, &only_b, &both, &nothing),
+           "functional/a is in {lnk} and not in {lst} or {src}")
+    expect("a source twice", part_problems("t", &both, &strings(["functional/a", "functional/a", "math/b"]), &both, &nothing),
+           "functional/a is twice in {src}")
+    expect("a list that holds a test twice", part_problems("t", &strings(["functional/a", "functional/a", "math/b"]), &both, &both, &nothing),
+           "functional/a is twice in {lst}")
+    expect("links that hold a test twice", part_problems("t", &both, &both, &strings(["functional/a", "functional/a", "math/b"]), &nothing),
+           "functional/a is twice in {lnk}")
+    let same_name = strings(["functional/a", "math/a"])
+    expect("two tests of one file name", part_problems("t", &same_name, &same_name, &same_name, &nothing),
+           "functional/a and math/a have one file name")
+    expect("a link to another program", part_problems("t", &both, &both, &both, &strings(["functional/a"])),
+           "functional/a is linked in the image to something")
+
+    // A link astray that stands twice is said twice, as `sorted(astray)` does.
+    let astray = part_problems("t", &both, &both, &both, &strings(["functional/a", "functional/a"]))
+    var said_astray = 0
+    for line in astray {
+        if line.contains("is linked in the image to something") {
+            said_astray += 1
+        }
+    }
+    check(said_astray == 2, "a link astray twice is said twice: {said_astray}")
+
+    // What a program compiles as upstream has it, where a patched form is
+    // there.
+    let plain = strings(["src/common/c.c", "src/functional/a.c"])
+    expect("programs that compile what is patched", unpatched_problems("t", &plain, &strings(["src/math/b.c"])), "")
+    expect("a program that compiles a test unpatched", unpatched_problems("t", &plain, &strings(["src/functional/a.c"])),
+           "t/Saw.toml compiles src/functional/a.c as upstream has it, and patched/src/functional/a.c is there")
+    expect("a program that compiles a helper unpatched", unpatched_problems("t", &plain, &strings(["src/common/c.c"])),
+           "compiles src/common/c.c as upstream has it")
+    expect("a program that compiles one unpatched by a pattern", unpatched_problems("t", &strings(["src/common/*.c"]), &strings(["src/common/c.c"])),
+           "compiles src/common/c.c as upstream has it")
+    let sorted = unpatched_problems("t", &strings(["src/*.c"]), &strings(["src/b.c", "src/a.c"]))
+    check(sorted.len() == 2 && sorted[0].contains("src/a.c") && sorted[1].contains("src/b.c"), "the patched files are said in byte order")
+
+    // fnmatch, as Python's reads a pattern.
+    check(fnmatch(&"src/a.c", &"src/*.c"), "a star")
+    check(fnmatch(&"src/x/a.c", &"src/*.c"), "a star crosses a slash")
+    check(not fnmatch(&"src/a.h", &"src/*.c"), "a star ends at the suffix")
+    check(fnmatch(&"a.c", &"?.c"), "a question mark")
+    check(not fnmatch(&"ab.c", &"?.c"), "a question mark is one character")
+    check(fnmatch(&"b.c", &"[a-c].c"), "a range")
+    check(not fnmatch(&"d.c", &"[a-c].c"), "outside a range")
+    check(fnmatch(&"d.c", &"[!a-c].c"), "a negated range")
+    check(fnmatch(&"[.c", &"[.c"), "a bracket that closes nothing is itself")
+    check(fnmatch(&"", &"*"), "a star holds nothing")
+    check(not fnmatch(&"", &"?"), "a question mark holds one")
+    check(fnmatch(&"abc", &"a*b*c"), "two stars")
+    check(not fnmatch(&"ab", &"a*b*c"), "two stars and a missing last")
+}

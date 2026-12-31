@@ -1,0 +1,133 @@
+// What the checks read of preprocessed tests, lists, `not-run.toml`, images
+// and manifests, over texts made here: the Python's own rows, and the corners
+// where a reading by hand must read as Python's regular expressions do.
+
+import sostools.clang.{has_empty_main, has_no_rows}
+import sostools.not_run.{read_not_run}
+import sostools.shards.{image_program, program_sources}
+import sostools.suite_list.{listed_tests, read_list}
+import sostools.text.{python_repr}
+import sostools.files.{write_file}
+import support.fixtures.*
+
+func main() {
+    // A table with no rows, and one with rows.
+    check(has_no_rows(&"static struct l_l t[] = \{\n};\n"), "an empty table has no rows")
+    check(not has_no_rows(&"static struct d_d t[] = \{\n\{\"a.h\", 1, 0, 1.0},\n};\n"), "a table of a row has one")
+    check(has_no_rows(&"t [ ] = \{ }"), "white space inside is white space")
+    check(not has_no_rows(&"at[] = \{}"), "a name that ends in `t` is no `t`")
+    check(not has_no_rows(&"t[] = \{ 1 }"), "a table of a number has a row")
+    check(not has_no_rows(&"t[3] = \{}"), "a table of a size is not read")
+
+    // A `main` that does nothing, and one that does something.
+    check(has_empty_main(&"int main(void)\n\{\n return 0;\n}\n"), "a main that returns 0")
+    check(has_empty_main(&"int main() \{}\n"), "a main of nothing")
+    check(not has_empty_main(&"int main(void)\n\{\n return f();\n}\n"), "a main that returns a call")
+    check(not has_empty_main(&"int main(void)\n\{\n g();\n return 0;\n}\n"), "a main that calls")
+    check(not has_empty_main(&"int main(void)\n\{\n return 1;\n}\n"), "a main that returns 1")
+    check(has_empty_main(&"int  main ( void ) \{ return  0 ; }"), "white space everywhere")
+    check(has_empty_main(&"int main(int argc, char **argv)\n\{\n}\n"), "arguments are read to the first bracket")
+    check(not has_empty_main(&"print main(void) \{}"), "a word that ends in `int` is no `int`")
+    check(has_empty_main(&"static void f(void);\nint main(void) \{}\n"), "a main after other text")
+    check(not has_empty_main(&"int main(void) \{ return 0; return 1; }"), "a main that returns twice")
+    check(not has_empty_main(&"int main(void)"), "a main with no body")
+    check(not has_empty_main(&"intmain(void) \{}"), "`int` and `main` are two words")
+    check(not has_empty_main(&"int main(void) \{ return0; }"), "`return` and its number are two words")
+
+    // A string as Python's `repr` writes it: what does not print is an escape.
+    check(python_repr(&"a\u{2003}b") == "'a\\u2003b'", "a space of the em: {python_repr(&"a\u{2003}b")}")
+    check(python_repr(&"\u{85}") == "'\\x85'", "a control of Latin-1")
+    check(python_repr(&"\u{FEFF}") == "'\\ufeff'", "a mark of byte order")
+    check(python_repr(&"x\u{E0001}y") == "'x\\U000e0001y'", "a tag of the plane 14")
+    check(python_repr(&"\u{1}") == "'\\x01'", "a control of one digit")
+    check(python_repr(&"\u{AD}") == "'\\xad'", "a soft hyphen")
+    check(python_repr(&"\u{E000}") == "'\\ue000'", "a private use")
+    check(python_repr(&"\u{E9}") == "'\u{E9}'", "a letter that prints stands")
+    check(python_repr(&"it's") == "\"it's\"", "a single quote takes double quotes")
+    check(python_repr(&"say \"hi\" it's") == "'say \"hi\" it\\'s'", "both quotes")
+    check(python_repr(&"\u{7F}\t\n") == "'\\x7f\\t\\n'", "a delete and the usual escapes")
+
+    // A list.
+    let root = scratch("libctest-rows")
+    let list = "{root}/ok.list"
+    try! write_file(list, "# a list\n\nshard s\nguard 007\nstreams separate\ntest a.b /libc-test/a/b\n")
+    let read = try! read_list(list)
+    check(read.shard == "s" && read.guard_seconds == 7 && read.tests.len() == 1, "a list is read: {read.guard_seconds}")
+    var paths = Vector<String>()
+    try! paths.push(list)
+    let tests = try! listed_tests(&paths, "/libc-test/")
+    check(tests.len() == 1 && tests[0] == "a/b", "a test is DIR/NAME")
+    let bad: Vector<String> = ["shard s\nguard 1\ntest a x\ntest a y\n", "shard s\nguard 1\nguard\n", "shard s\nguard x\n",
+                               "shard s a\nguard 1\n", "shard s\nguard 1\nstreams other\n", "shard s\nguard 1\ntest a\n",
+                               "shard s\ntest a x\n", "shard s\nguard 0\ntest a x\n",
+                               "shard s\nguard 1\ntest a 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17\n", "shard s\nguard 1\ntest . x\n", "shard s\nguard 1\ntest .. x\n", "shard s\nguard 1\ntest * x\n"]
+    for text in bad {
+        try! write_file(list, text)
+        match read_list(list) {
+            case Ok(_) -> check(false, "a list is read that should not be: {text}"),
+            case Err(refusal) -> check(refusal.said().contains(list), "the refusal names the list: {refusal.said()}")
+        }
+    }
+    try! write_file(list, "shard s\nguard 1\ntest a.b /libc-test/q/b\n")
+    match listed_tests(&paths, "/libc-test/") {
+        case Ok(_) -> check(false, "a test whose name is not its path is listed"),
+        case Err(refusal) -> check(refusal.said().contains("not as /libc-test/DIR/NAME"), "the refusal says why: {refusal.said()}")
+    }
+    try! write_file(list, "shard s\nguard 1\ntest a /libc-test/a/b x\n")
+    match listed_tests(&paths, "/libc-test/") {
+        case Ok(_) -> check(false, "a test with arguments is listed"),
+        case Err(refusal) -> check(refusal.said().contains("is run as /libc-test/a/b x"), "the refusal says how it is run: {refusal.said()}")
+    }
+    try! write_file(list, "shard s\nguard 1\ntest a x\ntest b y\n")
+    let two = try! read_list(list)
+    check(two.tests.len() == 2 && two.tests[1].name == "b", "a list of two")
+
+    // `not-run.toml`.
+    let not_run = "{root}/not-run.toml"
+    try! write_file(not_run, "[[test]]\nname = \"a/b\"\nreason = \"r\"\n[[api]]\nname = \"h\"\nsays = [\"x\", \"y\"]\nreason = \"r\"\n")
+    let held = try! read_not_run(not_run)
+    check(held.tests.len() == 1 && held.has_test(&"a/b") && held.apis.len() == 1 && held.apis[0].says.len() == 2, "a file is read")
+    try! write_file(not_run, "")
+    let empty = try! read_not_run(not_run)
+    check(empty.tests.is_empty() && empty.apis.is_empty(), "an empty file holds nothing")
+    let wrong: Vector<String> = ["[[test]]\nname = \"a\"\n", "[[test]]\nreason = \"r\"\n", "[[test]]\nname = \"a\"\nreason = \"\"\n",
+                                 "[[test]]\nname = \"a\"\nreason = \"r\"\nsays = []\n", "[[test]]\nname = \"a\"\nreason = \"r\"\n[[test]]\nname = \"a\"\nreason = \"r\"\n",
+                                 "[[api]]\nname = \"a\"\nreason = \"r\"\n", "[other]\nx = 1\n", "x = 1\n", "[[test]]\nname = 3\nreason = \"r\"\n",
+                                 "[[api]]\nname = \"a\"\nreason = \"r\"\nsays = [1]\n"]
+    for text in wrong {
+        try! write_file(not_run, text)
+        match read_not_run(not_run) {
+            case Ok(_) -> check(false, "a file is read that should not be: {text}"),
+            case Err(refusal) -> check(refusal.said().contains(not_run), "the refusal names the file: {refusal.said()}")
+        }
+    }
+
+    // An image and a manifest.
+    let image_lines: Vector<String> = ["[archive]", "files = [",
+        "  \{ path = \"/bin/t\", package = \"sawos:posix/libc-test/p\" },",
+        "  \{ path = \"/libc-test/a/b\", link = \"/bin/t\" },",
+        "  \{ path = \"/libc-test/a/c\", link = \"/bin/x\" },",
+        "  \{ path = \"/etc/posixrun.list\", file = \"sawos:posix/libc-test/p.list\" },", "]"]
+    let image = image_lines.join("\n")
+    let found = try! image_program("i.toml", image)
+    check(found.program == "p" && found.links.len() == 1 && found.links[0] == "a/b" && found.astray.len() == 1 && found.astray[0] == "a/c",
+          "an image is read: {found.program}")
+    check(found.list == "sawos:posix/libc-test/p.list", "the list the image names")
+    let two_lines: Vector<String> = ["[archive]", "files = [",
+        "  \{ path = \"/bin/t\", package = \"sawos:posix/libc-test/p\" },",
+        "  \{ path = \"/bin/u\", package = \"sawos:posix/libc-test/q\" },", "]"]
+    let two_programs = two_lines.join("\n")
+    match image_program("i.toml", two_programs) {
+        case Ok(_) -> check(false, "an image of two programs is read"),
+        case Err(refusal) -> check(refusal.said().contains("holds one of its programs"), "the refusal says why: {refusal.said()}")
+    }
+    let manifest_lines: Vector<String> = ["[native.aarch64-unknown-none-elf]",
+        "c-sources = [\"../upstream/src/functional/a.c\", \"../patched/src/math/b.c\", \"../upstream/src/common/c.c\", \"main.c\",",
+        "  \"../upstream/src/other/d.c\", \"../upstream/src/functional/e.h\", \"../upstream/src/functional/f/g.c\",",
+        "  \"../upstream/src/.c\", \"../upstream/functional/h.c\", \"../upstream/src/functional/.c.c\"]"]
+    let manifest = manifest_lines.join("\n")
+    let sources = try! program_sources("m.toml", manifest)
+    check(sources.tests.len() == 3 && sources.tests[0] == "functional/a" && sources.tests[1] == "math/b" && sources.tests[2] == "functional/.c",
+          "a program's tests: {sources.tests.join(" ")}")
+    check(sources.plain.len() == 4 && sources.plain[0] == "src/functional/a.c", "a program's plain files: {sources.plain.join(" ")}")
+}

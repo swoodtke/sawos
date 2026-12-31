@@ -1,0 +1,354 @@
+//! Text cut as the Python tools cut it, so that a command names the same
+//! lines and says the same words: white space as `str.isspace` knows it, the
+//! lines of a file opened as text, `strip` and `split()`.
+
+/// Whether `value`, a code point, is white space as Python's `str.isspace`
+/// says.
+public func is_space(value: Int) -> Bool {
+    if value >= 0x09 && value <= 0x0D {
+        return true
+    }
+    if value >= 0x1C && value <= 0x20 {
+        return true
+    }
+    if value >= 0x2000 && value <= 0x200A {
+        return true
+    }
+    return value == 0x85 || value == 0xA0 || value == 0x1680 || value == 0x2028 ||
+        value == 0x2029 || value == 0x202F || value == 0x205F || value == 0x3000
+}
+
+// The bytes a code point takes in UTF-8.
+func width(value: Int) -> Int {
+    if value < 0x80 {
+        return 1
+    }
+    if value < 0x800 {
+        return 2
+    }
+    if value < 0x1_0000 {
+        return 3
+    }
+    return 4
+}
+
+/// `text` as Python reads a file opened as text: `\r\n` and a lone `\r` are
+/// each one `\n`.
+public func universal_newlines(text: &String) -> String {
+    if text.index_of(13) == None {
+        return text.substring(0, text.len())
+    }
+    var out = StringBuilder()
+    let n = text.len()
+    var at = 0
+    var start = 0
+    while at < n {
+        if text.byte_at(at) == 13 {
+            try! out.append(text.substring(start, at))
+            try! out.append("\n")
+            if at + 1 < n && text.byte_at(at + 1) == 10 {
+                at += 1
+            }
+            start = at + 1
+        }
+        at += 1
+    }
+    try! out.append(text.substring(start, n))
+    return out.build()
+}
+
+/// The lines of text already read as `universal_newlines` has it, as
+/// iterating a Python file gives them: each without its `\n`, the last one
+/// whether or not it ends in one, and no empty one after a final `\n`.
+public func file_lines(text: &String) -> Vector<String> {
+    var lines = Vector<String>()
+    let n = text.len()
+    var start = 0
+    var at = 0
+    while at < n {
+        if text.byte_at(at) == 10 {
+            try! lines.push(text.substring(start, at))
+            start = at + 1
+        }
+        at += 1
+    }
+    if start < n {
+        try! lines.push(text.substring(start, n))
+    }
+    return move lines
+}
+
+/// `text` without the white space at both ends, as `str.strip()` cuts it.
+public func strip(text: &String) -> String {
+    var at = 0
+    var first = -1
+    var after = 0
+    for scalar in text.scalars() {
+        let size = width(scalar.value())
+        if not is_space(scalar.value()) {
+            if first < 0 {
+                first = at
+            }
+            after = at + size
+        }
+        at += size
+    }
+    if first < 0 {
+        return ""
+    }
+    return text.substring(first, after)
+}
+
+/// The pieces of `text` between runs of white space, as `str.split()` finds
+/// them.
+public func fields(text: &String) -> Vector<String> {
+    var pieces = Vector<String>()
+    var at = 0
+    var start = -1
+    for scalar in text.scalars() {
+        let size = width(scalar.value())
+        if is_space(scalar.value()) {
+            if start >= 0 {
+                try! pieces.push(text.substring(start, at))
+                start = -1
+            }
+        } else if start < 0 {
+            start = at
+        }
+        at += size
+    }
+    if start >= 0 {
+        try! pieces.push(text.substring(start, at))
+    }
+    return move pieces
+}
+
+/// Whether `text` is one or more ASCII digits.
+public func is_digits(text: &String) -> Bool {
+    if text.is_empty() {
+        return false
+    }
+    for b in text.bytes() {
+        if b < 48 || b > 57 {
+            return false
+        }
+    }
+    return true
+}
+
+/// The first and last code point of each run that `str.isprintable` refuses
+/// among the categories std has no table for: the controls, the spaces but the
+/// plain one, the format characters and the private use. The unassigned code
+/// points (category Cn), which Python writes as escapes too and whose set
+/// grows with each release of Unicode, are not here: they stand as they are.
+func unprinted() -> [Int; 56] {
+    [0x0, 0x1F, 0x7F, 0xA0, 0xAD, 0xAD, 0x600, 0x605, 0x61C, 0x61C, 0x6DD, 0x6DD, 0x70F, 0x70F, 0x890, 0x891,
+     0x8E2, 0x8E2, 0x1680, 0x1680, 0x180E, 0x180E, 0x2000, 0x200F, 0x2028, 0x202F, 0x205F, 0x2064, 0x2066, 0x206F,
+     0x3000, 0x3000, 0xD800, 0xDFFF, 0xE000, 0xF8FF, 0xFEFF, 0xFEFF, 0xFFF9, 0xFFFB, 0x110BD, 0x110BD, 0x110CD,
+     0x110CD, 0x13430, 0x1343F, 0x1BCA0, 0x1BCA3, 0x1D173, 0x1D17A, 0xE0001, 0xE0001, 0xE0020, 0xE007F,
+     0xF0000, 0x10FFFD]
+}
+
+/// Whether Python's `str.isprintable` holds of the code point `value`, but for
+/// the unassigned ones (see `unprinted`).
+public func is_printable(value: Int) -> Bool {
+    let runs = unprinted()
+    var i = 0
+    while i < runs.len() {
+        if value >= runs[i] && value <= runs[i + 1] {
+            return false
+        }
+        i += 2
+    }
+    return true
+}
+
+/// `value` in lower case hexadecimal, `digits` of them at least.
+func hex(value: Int, digits: Int) -> String {
+    var text = value.to_string(radix: 16)
+    while text.len() < digits {
+        text = "0{text}"
+    }
+    return text
+}
+
+/// `text` quoted as Python's `repr` writes a string: in single quotes, or in
+/// double quotes when it holds a single quote and no double one, with the
+/// backslash, the quote and what does not print escaped (`\n`, `\x85`,
+/// `\u2003`, `\U000e0001`).
+public func python_repr(text: &String) -> String {
+    let single = text.contains("'")
+    let double = text.contains("\"")
+    let quote = if single && not double { "\"" } else { "'" }
+    var out = StringBuilder()
+    try! out.append(quote)
+    for scalar in text.scalars() {
+        let value = scalar.value()
+        if value == 0x5C {
+            try! out.append("\\\\")
+        } else if value == 0x0A {
+            try! out.append("\\n")
+        } else if value == 0x0D {
+            try! out.append("\\r")
+        } else if value == 0x09 {
+            try! out.append("\\t")
+        } else if scalar == try! Scalar(character: quote) {
+            try! out.append("\\")
+            try! out.append(scalar)
+        } else if not is_printable(value) {
+            if value < 0x100 {
+                try! out.append("\\x{hex(value, 2)}")
+            } else if value < 0x1_0000 {
+                try! out.append("\\u{hex(value, 4)}")
+            } else {
+                try! out.append("\\U{hex(value, 8)}")
+            }
+        } else {
+            try! out.append(scalar)
+        }
+    }
+    try! out.append(quote)
+    return out.build()
+}
+
+/// Whether the bytes of `literal` stand in `text` at byte `at`.
+public func matches_at(text: &String, at: Int, literal: String) -> Bool {
+    let n = literal.len()
+    if at + n > text.len() {
+        return false
+    }
+    for i in 0..n {
+        if text.byte_at(at + i) != literal.byte_at(i) {
+            return false
+        }
+    }
+    return true
+}
+
+/// How many bytes of white space (as `\s` and `str.isspace` know it) begin
+/// at byte `at` of `text`: 0 when none does.
+public func space_width_at(text: &String, at: Int) -> Int {
+    let n = text.len()
+    let b = text.byte_at(at)
+    if b < 0x80 {
+        return if is_space(b as Int) { 1 } else { 0 }
+    }
+    if b == 0xC2 && at + 1 < n {
+        let c = text.byte_at(at + 1)
+        return if c == 0x85 || c == 0xA0 { 2 } else { 0 }
+    }
+    if at + 2 >= n {
+        return 0
+    }
+    let c = text.byte_at(at + 1) as Int
+    let d = text.byte_at(at + 2) as Int
+    let value = ((b as Int) & 0x0F) << 12 | (c & 0x3F) << 6 | (d & 0x3F)
+    if (b as Int) >= 0xE0 && (b as Int) < 0xF0 && is_space(value) {
+        return 3
+    }
+    return 0
+}
+
+/// Whether the byte `b` is part of a word, as `\w` has it: a letter, a
+/// digit or `_`. Every byte of a character past ASCII counts as one.
+public func is_word_byte(b: Byte) -> Bool {
+    let v = b as Int
+    return (v >= 48 && v <= 57) || (v >= 65 && v <= 90) || (v >= 97 && v <= 122) ||
+        v == 95 || v >= 0x80
+}
+
+/// `items` as Python's `repr` writes a list of strings: `['a', 'b']`.
+public func python_list_repr(items: &Vector<String>) -> String {
+    var out = StringBuilder()
+    try! out.append("[")
+    for i in 0..items.len() {
+        if i > 0 {
+            try! out.append(", ")
+        }
+        try! out.append(python_repr(&items[i]))
+    }
+    try! out.append("]")
+    return out.build()
+}
+
+/// The lines of `text` as `str.splitlines()` cuts them: at `\n`, `\r\n`, `\r`,
+/// the vertical tab, the form feed, the separators U+001C to U+001E, U+0085,
+/// U+2028 and U+2029. No ending is kept, and no empty line follows a last
+/// ending.
+public func python_lines(text: &String) -> Vector<String> {
+    var lines = Vector<String>()
+    let n = text.len()
+    var start = 0
+    var at = 0
+    while at < n {
+        let b = text.byte_at(at)
+        var skip = 0
+        if b == 0x0A || b == 0x0B || b == 0x0C || b == 0x1C || b == 0x1D || b == 0x1E {
+            skip = 1
+        } else if b == 0x0D {
+            skip = if at + 1 < n && text.byte_at(at + 1) == 0x0A { 2 } else { 1 }
+        } else if b == 0xC2 && at + 1 < n && text.byte_at(at + 1) == 0x85 {
+            skip = 2
+        } else if b == 0xE2 && at + 2 < n && text.byte_at(at + 1) == 0x80 &&
+            (text.byte_at(at + 2) == 0xA8 || text.byte_at(at + 2) == 0xA9) {
+            skip = 3
+        }
+        if skip == 0 {
+            at += 1
+        } else {
+            try! lines.push(text.substring(start, at))
+            at += skip
+            start = at
+        }
+    }
+    if start < n {
+        try! lines.push(text.substring(start, n))
+    }
+    return move lines
+}
+
+/// `items` in the byte order of their text, none twice: Python's
+/// `sorted(set(items))`.
+public func sorted_set(items: &Vector<String>) -> Vector<String> {
+    var out = Vector<String>()
+    for item in items {
+        if not out.contains(&item) {
+            try! out.push(item)
+        }
+    }
+    out.sort()
+    return move out
+}
+
+/// How many times `item` is in `items`.
+public func count_of(items: &Vector<String>, item: &String) -> Int {
+    var count = 0
+    for held in items {
+        if held == item {
+            count += 1
+        }
+    }
+    return count
+}
+
+/// Whether `a` and `b` hold the same strings in the same order.
+public func same_strings(a: &Vector<String>, b: &Vector<String>) -> Bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+/// The bytes of `text`, each as an integer.
+public func bytes_of(text: &String) -> Vector<Int> {
+    var out = Vector<Int>()
+    for b in text.bytes() {
+        try! out.push(b as Int)
+    }
+    return move out
+}

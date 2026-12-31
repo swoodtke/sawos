@@ -1,0 +1,175 @@
+//! The shards of libc-test the gate boots: the cases of `tests/cases/gate/`
+//! that run a list against libc-test's `expected.toml`, each with its list and
+//! the image it is built from, and no case that is meant to be red.
+//!
+//! Only what this needs of a case is read: its `like` (a case is what it is
+//! like, less what it is `without`, then its own keys), its `suite`, its
+//! `image-file` and whether it has a `red-by`.
+
+import sostools.files.{join, list_names, read_toml}
+import sostools.report.{Refusal}
+import sostools.tomlkit.{optional_text, string_array}
+import toml.{TomlKind, TomlTable}
+
+/// A shard: the list of its tests and the image description that boots them.
+public struct Shard {
+    list: String
+    image: String
+}
+
+/// What a case says of itself: the keys that matter here, as the case writes
+/// them, with None for a key it does not write.
+struct RawCase: NoCopy {
+    file: String
+    name: String
+    like: String?
+    list: String?
+    expected: String?
+    image: String?
+    red_by: Bool
+    without: Vector<String>
+}
+
+/// What a case is once what it is like has been taken in.
+struct Resolved {
+    list: String?
+    expected: String?
+    image: String?
+    red_by: Bool
+}
+
+func raw_case(entry: &TomlTable, path: String) -> Result<RawCase, Refusal> {
+    let name = try entry.string("name") catch {
+        return Refusal(text: "{path}: a case: {error}")
+    }
+    let what = "[[case]] {name}"
+    let like = try optional_text(&entry, "like", path, what)
+    var list: String? = None
+    var expected: String? = None
+    if entry.contains("suite") {
+        if entry.kind("suite") != TomlKind.Table {
+            return Refusal(text: "{path}: {what}: `suite` is not a table")
+        }
+        if let suite = entry.table("suite") {
+            list = try optional_text(&suite, "list", path, "{what} suite")
+            expected = try optional_text(&suite, "expected", path, "{what} suite")
+        }
+    }
+    var image: String? = None
+    if entry.contains("image-file") {
+        if entry.kind("image-file") != TomlKind.Table {
+            return Refusal(text: "{path}: {what}: `image-file` is not a table")
+        }
+        if let files = entry.table("image-file") {
+            image = try optional_text(&files, "arm64", path, "{what} image-file")
+        }
+    }
+    var without = Vector<String>()
+    if entry.contains("without") {
+        without = try string_array(&entry, "without", path, what)
+    }
+    return RawCase(file: path, name: name, like: like, list: list, expected: expected, image: image, red_by: entry.contains("red-by"),
+                   without: move without)
+}
+
+func find_case(cases: &Vector<RawCase>, name: &String) -> Int {
+    for i in 0..cases.len() {
+        if cases[i].name == name {
+            return i
+        }
+    }
+    return -1
+}
+
+func resolve(cases: &Vector<RawCase>, at: Int, depth: Int) -> Result<Resolved, Refusal> {
+    if depth > 64 {
+        return Refusal(text: "the case {cases[at].name} is like itself")
+    }
+    var out = Resolved(list: None, expected: None, image: None, red_by: false)
+    if let base = cases[at].like {
+        let of = find_case(&cases, &base)
+        if of < 0 {
+            return Refusal(text: "{cases[at].file}: [[case]] {cases[at].name}: `like` names {base}, which is no case of the gate")
+        }
+        out = try resolve(&cases, of, depth + 1)
+    }
+    for key in cases[at].without {
+        if key == "suite" {
+            out.list = None
+            out.expected = None
+        } else if key == "image-file" {
+            out.image = None
+        }
+    }
+    if cases[at].expected != None || cases[at].list != None {
+        out.list = cases[at].list
+        out.expected = cases[at].expected
+    }
+    if cases[at].image != None {
+        out.image = cases[at].image
+    }
+    if cases[at].red_by {
+        out.red_by = true
+    }
+    return out
+}
+
+/// The cases of the gate's files, in the order of the files' names and then of
+/// each file.
+func gate_cases(tree: String) -> Result<Vector<RawCase>, Refusal> {
+    let directory = join(join(join(tree, "tests"), "cases"), "gate")
+    var cases = Vector<RawCase>()
+    for file in try list_names(directory) {
+        if not file.ends_with(".toml") {
+            continue
+        }
+        let path = join(directory, file)
+        let doc = try read_toml(path)
+        borrow let root = doc.root() {
+            if root.contains("case") {
+                if let list = root.array("case") {
+                    for i in 0..list.len() {
+                        if let entry = list.table(i) {
+                            try! cases.push(try raw_case(&entry, path))
+                        } else {
+                            return Refusal(text: "{path}: case {i} is not a table")
+                        }
+                    }
+                } else {
+                    return Refusal(text: "{path}: `case` is not an array of tables")
+                }
+            }
+        }
+    }
+    return move cases
+}
+
+/// The shards the gate boots against `expected`, each once: the lists below
+/// `tree` and the images of the arm64 board, in the order of their cases.
+public func shards(tree: String, expected: String) -> Result<Vector<Shard>, Refusal> {
+    let cases = try gate_cases(tree)
+    var out = Vector<Shard>()
+    for at in 0..cases.len() {
+        let made = try resolve(&cases, at, 0)
+        if made.expected != expected || made.red_by {
+            continue
+        }
+        guard let list = made.list else {
+            return Refusal(text: "the case {cases[at].name} has a `suite` with no `list`")
+        }
+        guard let image = made.image else {
+            return Refusal(text: "the case {cases[at].name} has no arm64 `image-file`")
+        }
+        let shard = Shard(list: join(tree, list), image: join(join(join(tree, "tests"), "images"), image))
+        var seen = false
+        for held in out {
+            if held.list == shard.list && held.image == shard.image {
+                seen = true
+            }
+        }
+        if not seen {
+            try! out.push(shard)
+        }
+    }
+    return move out
+}

@@ -1,0 +1,118 @@
+//! `not-run.toml` of the vendored libc-test: what no shard runs. A `[[test]]`
+//! entry names a test (`DIR/NAME`) and its `reason`. An `[[api]]` entry names a
+//! header test of `src/api`, which is compiled and never run, that does not
+//! compile against musl's headers: its `reason`, and `says`, texts the
+//! compiler's errors must hold, so that an entry never covers a failure of
+//! another kind.
+
+import sostools.files.{read_toml}
+import sostools.report.{Refusal}
+import sostools.text.{python_list_repr, python_repr, same_strings, strip}
+import sostools.tomlkit.{sorted_keys, string_array}
+import toml.{TomlKind, TomlTable}
+
+/// A header test that does not compile, and the texts its errors hold.
+public struct ApiEntry: NoCopy {
+    name: String
+    says: Vector<String>
+}
+
+/// What the file says.
+public struct NotRun: NoCopy {
+    /// The tests no shard runs, in the file's order.
+    tests: Vector<String>
+    /// The header tests that do not compile.
+    apis: Vector<ApiEntry>
+}
+
+extension NotRun {
+    /// Whether `test` is one of `tests`.
+    public func has_test(&self, test: &String) -> Bool {
+        self.tests.contains(&test)
+    }
+}
+
+/// How an entry's `name` is written in a refusal: as Python's `repr` writes
+/// the value, None when the entry has none.
+func name_repr(entry: &TomlTable) -> String {
+    if not entry.contains("name") {
+        return "None"
+    }
+    if entry.kind("name") == TomlKind.Text {
+        let name = try! entry.string("name")
+        return python_repr(&name)
+    }
+    if entry.kind("name") == TomlKind.Integer {
+        return "{try! entry.integer("name")}"
+    }
+    return "?"
+}
+
+/// `not-run.toml` at `path`.
+public func read_not_run(path: String) -> Result<NotRun, Refusal> {
+    let doc = try read_toml(path)
+    var tests = Vector<String>()
+    var apis = Vector<ApiEntry>()
+    borrow let root = doc.root() {
+        let top = sorted_keys(&root)
+        var extra = false
+        for key in top {
+            if key != "test" && key != "api" {
+                extra = true
+            }
+        }
+        if extra {
+            return Refusal(text: "{path}: only `[[test]]` and `[[api]]` entries are known, not {python_list_repr(&top)}")
+        }
+        let kinds: Vector<String> = ["test", "api"]
+        for kind in kinds {
+            let wanted: Vector<String> = if kind == "test" { ["name", "reason"] } else { ["name", "reason", "says"] }
+            if not root.contains(kind) {
+                continue
+            }
+            if root.kind(kind) != TomlKind.Array {
+                return Refusal(text: "{path}: `{kind}` is not an array of entries")
+            }
+            if let list = root.array(kind) {
+                for i in 0..list.len() {
+                    if list.kind(i) != TomlKind.Table {
+                        return Refusal(text: "{path}: {kind} entry {i} is not a table")
+                    }
+                    if let entry = list.table(i) {
+                        let name = name_repr(&entry)
+                        let held = sorted_keys(&entry)
+                        var reason_says = false
+                        if entry.kind("reason") == TomlKind.Text {
+                            let reason = try! entry.string("reason")
+                            reason_says = not strip(&reason).is_empty()
+                        } else {
+                            reason_says = entry.contains("reason")
+                        }
+                        if not same_strings(&held, &wanted) || not reason_says {
+                            return Refusal(text: "{path}: {kind} {name}: an entry has {python_list_repr(&wanted)}, not {python_list_repr(&held)}, and a reason that says something")
+                        }
+                        if entry.kind("name") != TomlKind.Text {
+                            return Refusal(text: "{path}: {kind} {name}: the name is not a string")
+                        }
+                        let text = try! entry.string("name")
+                        if kind == "test" {
+                            if tests.contains(&text) {
+                                return Refusal(text: "{path}: {kind} {name} is named twice")
+                            }
+                            try! tests.push(text)
+                        } else {
+                            for j in 0..apis.len() {
+                                if apis[j].name == text {
+                                    return Refusal(text: "{path}: {kind} {name} is named twice")
+                                }
+                            }
+                            let says = try string_array(&entry, "says", path, "{kind} {name}")
+                            try! apis.push(ApiEntry(name: text, says: move says))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return NotRun(tests: move tests, apis: move apis)
+}

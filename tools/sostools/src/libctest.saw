@@ -1,0 +1,326 @@
+//! The host's checks of the vendored libc-test (`posix/libc-test`): that every
+//! test upstream has is run or says why not, that a test that runs is in its
+//! program and in its image, and that the header tests compile.
+//!
+//! `check` holds these:
+//!   - each C file of `src/functional`, `src/math` and `src/regression` is in
+//!     exactly one of the shards' lists or in `not-run.toml`, and each entry of
+//!     either is one of those files;
+//!   - the tests of a shard's list, the C sources of its program's `Saw.toml`
+//!     and the links of its image to that program are the same tests, each
+//!     once, and the image's `/etc/posixrun.list` is that list. No two tests of
+//!     a program have one file name;
+//!   - a program compiles the patched form of each file that has one;
+//!   - no test that a shard runs does nothing on this target: a math test whose
+//!     table of rows is empty, or a test whose `main` is empty. A math test is
+//!     in `not-run.toml` for no other reason;
+//!   - each header test compiles, but for the `[[api]]` entries, which do not.
+
+import sostools.case_shards.{Shard, shards}
+import sostools.clang.{Clang, api_errors, does_nothing, write_options}
+import sostools.files.{join, list_names, make_directories, read_text, walk_files}
+import sostools.not_run.{NotRun, read_not_run}
+import sostools.report.{Refusal, Report}
+import sostools.shards.{image_program, part_problems, program_sources, test_dirs, top, unpatched_problems}
+import sostools.suite_list.{listed_tests}
+import sostools.text.{count_of, python_lines, python_list_repr, sorted_set}
+
+/// The `expected.toml` of libc-test, as a case names it.
+public func expected_file() -> String {
+    "posix/libc-test/expected.toml"
+}
+
+/// How the tests of the shards (`listed`, one entry a test and shard) and
+/// `not_run` together are not `sources`, each once.
+public func cover_problems(sources: &Vector<String>, listed: &Vector<String>, not_run: &Vector<String>) -> Vector<String> {
+    var out = Vector<String>()
+    var all = Vector<String>()
+    try! all.append(&listed)
+    try! all.append(&not_run)
+    try! all.append(&sources)
+    for test in sorted_set(&all) {
+        let times = count_of(&listed, &test) + (if not_run.contains(&test) { 1 } else { 0 })
+        if not sources.contains(&test) {
+            try! out.push("{test} is listed, and upstream has no such test")
+        } else if times == 0 {
+            try! out.push("{test} is in no shard, and not-run.toml does not say why")
+        } else if times > 1 {
+            try! out.push("{test} is listed {times} times, in the shards and not-run.toml together")
+        }
+    }
+    return move out
+}
+
+/// How `not_run` is wrong about the tests that do nothing on this target,
+/// `empty`: one that a shard runs, and a math test said not to run that has
+/// rows.
+public func empty_problems(empty: &Vector<String>, listed: &Vector<String>, not_run: &Vector<String>) -> Vector<String> {
+    var out = Vector<String>()
+    for test in sorted_set(&empty) {
+        if listed.contains(&test) {
+            try! out.push("{test} does nothing on this target, so it passes whatever the C library does: it goes in not-run.toml")
+        }
+    }
+    for test in sorted_set(&not_run) {
+        if test.starts_with("math/") && not empty.contains(&test) {
+            try! out.push("{test} has rows for this target: it goes in a shard")
+        }
+    }
+    return move out
+}
+
+/// How the header tests' compiles (`said`, the compiler's errors or "" for each
+/// of `names`) are not as `not_run` says.
+public func api_problems(names: &Vector<String>, said: &Vector<String>, not_run: &NotRun) -> Vector<String> {
+    var out = Vector<String>()
+    var all = Vector<String>()
+    try! all.append(&names)
+    for i in 0..not_run.apis.len() {
+        try! all.push(not_run.apis[i].name)
+    }
+    for name in sorted_set(&all) {
+        var at = -1
+        for i in 0..names.len() {
+            if names[i] == name {
+                at = i
+            }
+        }
+        var expected = -1
+        for i in 0..not_run.apis.len() {
+            if not_run.apis[i].name == name {
+                expected = i
+            }
+        }
+        if at < 0 {
+            try! out.push("not-run.toml names the header test {name}, which upstream does not have")
+        } else if expected < 0 {
+            if not said[at].is_empty() {
+                try! out.push("the header test {name} does not compile:\n{said[at]}")
+            }
+        } else if said[at].is_empty() {
+            try! out.push("the header test {name} compiles now: its entry in not-run.toml must go")
+        } else {
+            var lost = Vector<String>()
+            for line in not_run.apis[expected].says {
+                if not said[at].contains(line) {
+                    try! lost.push(line)
+                }
+            }
+            var other = Vector<String>()
+            for line in python_lines(&said[at]) {
+                if line.contains(" error: ") {
+                    var named = false
+                    for text in not_run.apis[expected].says {
+                        if line.contains(text) {
+                            named = true
+                        }
+                    }
+                    if not named {
+                        try! other.push(line)
+                    }
+                }
+            }
+            if not lost.is_empty() || not other.is_empty() {
+                let shown = if lost.is_empty() { python_list_repr(&other) } else { python_list_repr(&lost) }
+                try! out.push("the header test {name} fails otherwise than not-run.toml says: {shown}")
+            }
+        }
+    }
+    return move out
+}
+
+/// The names of the C files (without `.c`) in the directory `sub` of
+/// libc-test's upstream sources, in byte order.
+func test_names(posix: String, sub: String) -> Result<Vector<String>, Refusal> {
+    let path = join(join(join(join(posix, "libc-test"), "upstream"), "src"), sub)
+    var out = Vector<String>()
+    for name in try list_names(path) {
+        if name.ends_with(".c") {
+            try! out.push(name.substring(0, name.len() - 2))
+        }
+    }
+    return move out
+}
+
+/// How the parts of the shards, a list file and an image description each, do
+/// not agree with one another, and what a program compiles unpatched.
+func shard_problems(posix: String, all: &Vector<Shard>) -> Result<Vector<String>, Refusal> {
+    let libc = join(posix, "libc-test")
+    var out = Vector<String>()
+    let patched = try walk_files(join(libc, "patched"))
+    var programs: Vector<String> = ["common"]
+    for shard in all {
+        let name = basename(shard.list)
+        let image = try read_text(shard.image)
+        let found = try image_program(shard.image, image)
+        if not programs.contains(&found.program) {
+            try! programs.push(found.program)
+        }
+        let held = if let held = found.list { held } else { "None" }
+        if found.list == None || held != "sawos:posix/libc-test/{name}" {
+            try! out.push("{basename(shard.image)}: /etc/posixrun.list is {held}, not the shard's {name}")
+        }
+        let manifest = join(join(libc, found.program), "Saw.toml")
+        let sources = try program_sources(manifest, try read_text(manifest))
+        let lists: Vector<String> = [shard.list]
+        let listed = try listed_tests(&lists, top())
+        try! out.append(&part_problems(name, &listed, &sources.tests, &found.links, &found.astray))
+    }
+    programs.sort()
+    for program in programs {
+        let manifest = join(join(libc, program), "Saw.toml")
+        let sources = try program_sources(manifest, try read_text(manifest))
+        try! out.append(&unpatched_problems(program, &sources.plain, &patched))
+    }
+    return move out
+}
+
+/// The last component of `path`.
+func basename(path: String) -> String {
+    path.substring((path.last_index_of("/") ?? -1) + 1, path.len())
+}
+
+/// What the checks found and what they read.
+public struct Scan: NoCopy {
+    /// The findings, in the order of the checks.
+    report: Report
+    /// How many tests upstream has.
+    tests: Int
+    /// How many shards the gate boots.
+    shards: Int
+    /// How many header tests upstream has.
+    headers: Int
+}
+
+/// Every check of the module's header, over the tree `tree`, with the compiler
+/// `program`, `jobs` of its runs at a time. A failure to read or to run is the
+/// refusal.
+public func check(tree: String, program: String, jobs: Int) -> Result<Scan, Refusal> {
+    let posix = join(tree, "posix")
+    let not_run = try read_not_run(join(join(posix, "libc-test"), "not-run.toml"))
+    let all = try shards(tree, expected_file())
+    var lists = Vector<String>()
+    for shard in all {
+        try! lists.push(shard.list)
+    }
+    let listed = try listed_tests(&lists, top())
+    var sources = Vector<String>()
+    for dir in test_dirs() {
+        for name in try test_names(posix, dir) {
+            try! sources.push("{dir}/{name}")
+        }
+    }
+    let scratch = join(join(join(tree, ".build"), "sostools"), "libctest")
+    try make_directories(scratch)
+    let clang = Clang(program: program, posix: posix)
+    try write_options(clang, scratch)
+    let headers = try test_names(posix, "api")
+    var empty = Vector<String>()
+    let nothing = try does_nothing_all(clang, &sources, jobs)
+    for i in 0..sources.len() {
+        if nothing[i] {
+            try! empty.push(sources[i])
+        }
+    }
+    let said = try api_errors_all(clang, scratch, &headers, jobs)
+    var report = Report()
+    report.extend(&cover_problems(&sources, &listed, &not_run.tests))
+    report.extend(&(try shard_problems(posix, &all)))
+    report.extend(&empty_problems(&empty, &listed, &not_run.tests))
+    report.extend(&api_problems(&headers, &said, &not_run))
+    return Scan(report: move report, tests: sources.len(), shards: all.len(), headers: headers.len())
+}
+
+/// One finished compile: which name it was, what it found, or why it could not
+/// be made.
+struct Done: NoCopy {
+    index: Int
+    empty: Bool
+    said: String
+    failure: String?
+}
+
+/// What a worker of the pool makes of the name at `index`: a test is asked
+/// whether it does nothing (`kind` 0), a header test what the compiler says
+/// of it.
+func make_one(clang: Clang, scratch: String, name: String, index: Int, kind: Int) -> Done {
+    if kind == 0 {
+        match does_nothing(clang, name) {
+            case Ok(empty) -> { return Done(index: index, empty: empty, said: "", failure: None) },
+            case Err(refusal) -> { return Done(index: index, empty: false, said: "", failure: refusal.said()) }
+        }
+    }
+    match api_errors(clang, scratch, name) {
+        case Ok(said) -> { return Done(index: index, empty: false, said: said, failure: None) },
+        case Err(refusal) -> { return Done(index: index, empty: false, said: "", failure: refusal.said()) }
+    }
+}
+
+/// A worker: takes the next name not taken, from the count every worker shares,
+/// until there are none, and answers what it made.
+func work(clang: Clang, scratch: String, names: Arc<Vector<String>>, kind: Int, next: Arc<Atomic<Int>>) -> Vector<Done> {
+    var made = Vector<Done>()
+    while {
+        let index = next.value().fetch_add(1)
+        if index >= names.value().len() {
+            break
+        }
+        let name = names.value()[index]
+        try! made.push(make_one(clang, scratch, name, index, kind))
+    }
+    return move made
+}
+
+/// What each of `names` makes (`make_one`), `jobs` compiles at a time: as one
+/// ends the next starts, so that none waits for the slowest of a group. The
+/// first that cannot be made, in the order of `names`, is the refusal.
+func make_all(clang: Clang, scratch: String, names: &Vector<String>, kind: Int, jobs: Int) -> Result<Vector<Done>, Refusal> {
+    let next = try! Arc(value: Atomic<Int>(value: 0))
+    let shared = try! Arc(value: names.copy())
+    let group = TaskGroup()
+    var handles = Vector<Task<Vector<Done>>>()
+    let workers = if jobs < names.len() { jobs } else { names.len() }
+    for _ in 0..workers {
+        try! handles.push(group.spawn(work(clang, scratch, shared, kind, next)))
+    }
+    var slots = Vector<Done?>()
+    for _ in 0..names.len() {
+        try! slots.push(None)
+    }
+    while let handle = handles.pop() {
+        var finished = handle.join()
+        while let done = finished.pop() {
+            let at = done.index
+            slots[at] = move done
+        }
+    }
+    var out = Vector<Done>()
+    for i in 0..slots.len() {
+        guard let done = slots[i].take() else {
+            return Refusal(text: "internal: {names[i]} was not made")
+        }
+        if let failure = done.failure {
+            return Refusal(text: failure)
+        }
+        try! out.push(move done)
+    }
+    return move out
+}
+
+/// Whether each of `names` does nothing on this target (`does_nothing`).
+func does_nothing_all(clang: Clang, names: &Vector<String>, jobs: Int) -> Result<Vector<Bool>, Refusal> {
+    var out = Vector<Bool>()
+    for done in try make_all(clang, "", &names, 0, jobs) {
+        try! out.push(done.empty)
+    }
+    return move out
+}
+
+/// What the compiler says of each header test of `names` (`api_errors`).
+func api_errors_all(clang: Clang, scratch: String, names: &Vector<String>, jobs: Int) -> Result<Vector<String>, Refusal> {
+    var out = Vector<String>()
+    for done in try make_all(clang, scratch, &names, 1, jobs) {
+        try! out.push(done.said)
+    }
+    return move out
+}

@@ -1,0 +1,254 @@
+//! The C compiler's part of the libc-test checks: which tests do nothing on
+//! this target once preprocessed, what `options.h` the header tests include,
+//! and what the compiler says of each header test.
+
+import sostools.files.{join, read_text, write_file}
+import sostools.report.{Refusal}
+import sostools.text.{strip, fields, is_word_byte, matches_at, space_width_at, universal_newlines}
+import std.data.{Data}
+import std.env.{Env}
+import std.process.{Command}
+
+/// What the compiler printed and whether it succeeded.
+public struct Ran {
+    stdout: String
+    stderr: String
+    success: Bool
+}
+
+/// The compiler and the vendored tree it is run on.
+public struct Clang {
+    /// The program that compiles.
+    program: String
+    /// The `posix` directory of the tree.
+    posix: String
+}
+
+extension Clang {
+    func musl(&self, below: String) -> String {
+        join(join(self.posix, "musl"), below)
+    }
+
+    /// The flags every compile has: the target, no builtin headers, and musl's
+    /// own include directories.
+    func common_arguments(&self) -> Vector<String> {
+        var out: Vector<String> = ["--target=aarch64-unknown-none-elf", "-nostdinc", "-std=c99", "-fno-builtin",
+                                   "-D_POSIX_C_SOURCE=200809L", "-D_FILE_OFFSET_BITS=64"]
+        let dirs: Vector<String> = ["upstream/arch/aarch64", "upstream/arch/generic", "generated", "upstream/include"]
+        for dir in dirs {
+            try! out.push("-I{self.musl(dir)}")
+        }
+        return move out
+    }
+
+    /// Runs the compiler with its common flags and `extra`, feeding `input` to
+    /// its standard input when given.
+    public func run(&self, extra: &Vector<String>, input: String?) -> Result<Ran, Refusal> {
+        var command = Command(program: self.program)
+        try! command.args(self.common_arguments())
+        try! command.args(extra.copy())
+        command.pipe_stderr()
+        let text = input ?? ""
+        let output = try command.output(input: try! text.to_data()) catch {
+            return Refusal(text: "{self.program}: cannot be run: {error}")
+        }
+        let out = universal_newlines(&output.stdout)
+        let err = universal_newlines(&output.stderr)
+        return Ran(stdout: out, stderr: err, success: output.success())
+    }
+}
+
+/// The path of a libc-test directory below the vendored package.
+func upstream(posix: String, below: String) -> String {
+    let top = join(join(posix, "libc-test"), "upstream/src")
+    if below.is_empty() {
+        return "{top}/"
+    }
+    return join(top, below)
+}
+
+/// How many bytes of white space stand at `at`, from there to the next
+/// non-space: the new position.
+func skip_spaces(text: &String, at: Int) -> Int {
+    var here = at
+    while here < text.len() {
+        let step = space_width_at(&text, here)
+        if step == 0 {
+            break
+        }
+        here += step
+    }
+    return here
+}
+
+/// Whether a word begins at `at`: no word character stands before it.
+func at_word_start(text: &String, at: Int) -> Bool {
+    return at == 0 || not is_word_byte(text.byte_at(at - 1))
+}
+
+/// Whether a preprocessed math test's table `t` is empty: `t[] = {}` as
+/// Python's `\bt\s*\[\s*\]\s*=\s*\{\s*\}` reads it.
+public func has_no_rows(text: &String) -> Bool {
+    for at in 0..text.len() {
+        if text.byte_at(at) != 116 || not at_word_start(&text, at) {
+            continue
+        }
+        var here = skip_spaces(&text, at + 1)
+        if not matches_at(&text, here, "[") {
+            continue
+        }
+        here = skip_spaces(&text, here + 1)
+        if not matches_at(&text, here, "]") {
+            continue
+        }
+        here = skip_spaces(&text, here + 1)
+        if not matches_at(&text, here, "=") {
+            continue
+        }
+        here = skip_spaces(&text, here + 1)
+        if not matches_at(&text, here, "\{") {
+            continue
+        }
+        here = skip_spaces(&text, here + 1)
+        if matches_at(&text, here, "\}") {
+            return true
+        }
+    }
+    return false
+}
+
+/// Whether the `main` of a preprocessed test does nothing: Python's
+/// `\bint\s+main\s*\([^)]*\)\s*\{\s*(return\s+0\s*;)?\s*\}`.
+public func has_empty_main(text: &String) -> Bool {
+    for at in 0..text.len() {
+        if not matches_at(&text, at, "int") || not at_word_start(&text, at) {
+            continue
+        }
+        var here = skip_spaces(&text, at + 3)
+        if here == at + 3 || not matches_at(&text, here, "main") {
+            continue
+        }
+        here = skip_spaces(&text, here + 4)
+        if not matches_at(&text, here, "(") {
+            continue
+        }
+        here += 1
+        while here < text.len() && text.byte_at(here) != 41 {
+            here += 1
+        }
+        if here >= text.len() {
+            continue
+        }
+        here = skip_spaces(&text, here + 1)
+        if not matches_at(&text, here, "\{") {
+            continue
+        }
+        here = skip_spaces(&text, here + 1)
+        if matches_at(&text, here, "return") {
+            var after = skip_spaces(&text, here + 6)
+            if after > here + 6 && matches_at(&text, after, "0") {
+                after = skip_spaces(&text, after + 1)
+                if matches_at(&text, after, ";") {
+                    after = skip_spaces(&text, after + 1)
+                    if matches_at(&text, after, "\}") {
+                        return true
+                    }
+                }
+            }
+        }
+        if matches_at(&text, here, "\}") {
+            return true
+        }
+    }
+    return false
+}
+
+/// Whether the test `name` (`DIR/NAME`) does nothing on this target once
+/// preprocessed: its `main` is empty, or it is a math test whose table of rows
+/// is. A test that does not preprocess is refused with the compiler's errors.
+public func does_nothing(clang: Clang, name: String) -> Result<Bool, Refusal> {
+    let top = upstream(clang.posix, "")
+    let absent = join(join(clang.posix, "libc-test"), "absent")
+    let extra: Vector<String> = ["-I{top}common", "-I{top}functional", "-I{absent}", "-E", "-P", "{top}{name}.c"]
+    let ran = try clang.run(&extra, None)
+    if not ran.success {
+        return Refusal(text: "{name} does not preprocess:\n{ran.stderr}")
+    }
+    return has_empty_main(&ran.stdout) || (name.starts_with("math/") && has_no_rows(&ran.stdout))
+}
+
+/// What the header tests include as `options.h`, as libc-test's Makefile makes
+/// it: the names of the options musl's `unistd.h` says it has, each defined as
+/// what it is there. Written to `scratch/options.h`.
+public func write_options(clang: Clang, scratch: String) -> Result<Void, Refusal> {
+    let template = join(upstream(clang.posix, "common"), "options.h.in")
+    let source = try read_text(template)
+    let preprocess: Vector<String> = ["-E", "-P", "-"]
+    let ran = try clang.run(&preprocess, source)
+    let mark = "optiongroups_unistd_end"
+    var words = Vector<String>()
+    if let found = ran.stdout.index_of(mark) {
+        let rest = ran.stdout.substring(found + mark.len(), ran.stdout.len())
+        words = fields(&rest)
+    }
+    if not ran.success || words.is_empty() || words.len() % 2 != 0 {
+        return Refusal(text: "options.h could not be made: {ran.stderr}")
+    }
+    var out = StringBuilder()
+    var i = 0
+    while i < words.len() {
+        try! out.append("#define {words[i]} {words[i + 1]}\n")
+        i += 2
+    }
+    return try write_file("{scratch}/options.h", out.build())
+}
+
+/// What the compiler says of the header test `name` (`src/api/NAME.c`), the
+/// empty text when it compiles.
+///
+/// These are libc-test's own flags for `api`, less the warnings clang has and
+/// the compilers it was written for do not: a definition with no prototype, a
+/// `switch` on a comparison and a type defined in `offsetof`.
+public func api_errors(clang: Clang, scratch: String, name: String) -> Result<String, Refusal> {
+    let common = upstream(clang.posix, "common")
+    let source = join(upstream(clang.posix, "api"), "{name}.c")
+    let extra: Vector<String> = ["-I{scratch}", "-I{common}", "-D_XOPEN_SOURCE=700", "-pedantic-errors", "-Werror",
+                                 "-Wno-unused", "-Wno-strict-prototypes", "-Wno-switch-bool", "-Wno-c23-extensions",
+                                 "-fsyntax-only", source]
+    let ran = try clang.run(&extra, None)
+    return if ran.success { "" } else { ran.stderr }
+}
+
+/// The clang `sawc tools` names, the compiler that builds a program's C as
+/// Blade does. `sawc` is the program the `SAWC` variable names (it may have
+/// arguments of its own, a word each), else the one on the path.
+public func clang_program() -> Result<String, Refusal> {
+    var words: Vector<String> = ["sawc"]
+    let named = try Env.get("SAWC") catch {
+        ""
+    }
+    if not named.is_empty() {
+        words = fields(&named)
+    }
+    var command = Command(program: words[0])
+    for i in 1..words.len() {
+        try! command.arg(words[i])
+    }
+    try! command.arg("tools")
+    command.discard_stdin()
+    let output = try command.output() catch {
+        return Refusal(text: "{words[0]} tools: cannot be run: {error}")
+    }
+    if not output.success() {
+        return Refusal(text: "{words[0]} tools: failed: {output.stdout}")
+    }
+    for line in output.stdout.lines() {
+        let parts = fields(&line)
+        if parts.len() >= 2 && parts[0] == "clang" {
+            let at = line.index_of("clang") ?? 0
+            let rest = line.substring(at + 5, line.len())
+            return strip(&rest)
+        }
+    }
+    return Refusal(text: "`{words[0]} tools` names no clang")
+}

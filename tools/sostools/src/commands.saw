@@ -1,0 +1,111 @@
+//! The command line of `sostools`: which command, its option and its one
+//! argument, and what each says and ends with. A command says nothing and ends
+//! with 0 when its check passes; else it says what is wrong on its standard
+//! error and ends with 1. A command line it cannot read says so, with the
+//! usage, and ends with 2.
+
+import sostools.clang.{clang_program}
+import sostools.libctest
+import sostools.report.{Refusal}
+import sostools.seam_tags
+import std.env.{Env}
+
+/// What a command did: how it ended, and what it printed on each stream.
+public struct Outcome {
+    status: Int
+    out: String
+    err: String
+}
+
+/// A command that passed, and said `out`.
+func passed(out: String) -> Outcome {
+    Outcome(status: 0, out: out, err: "")
+}
+
+/// A command that found `text` wrong.
+func refused(text: String) -> Outcome {
+    Outcome(status: 1, out: "", err: "{text}\n")
+}
+
+/// A command line that is no command: `wrong`, then the usage.
+func malformed(wrong: String) -> Outcome {
+    Outcome(status: 2, out: "", err: "{wrong}\n{usage()}\n")
+}
+
+public func usage() -> String {
+    "usage: sostools COMMAND [--count] TREE
+       sostools --help"
+}
+
+public func help() -> String {
+    "{usage()}
+
+commands:
+  seam-tags TREE   no export of the runtime answers a failure by a bare tag
+  libctest TREE    the vendored libc-test's tests are run or say why not, the
+                   shards' lists, programs and images agree, and the header
+                   tests compile
+
+options:
+  --count   say what was read (and no more than that) when the check passes
+  --help    print this text"
+}
+
+/// The command line `arguments` (the program's name first), run.
+public func execute(arguments: &Vector<String>) -> Outcome {
+    if arguments.len() < 2 {
+        return malformed("sostools: no command given")
+    }
+    let command = arguments[1]
+    if command == "--help" || command == "-h" {
+        return passed("{help()}\n")
+    }
+    if command.starts_with("-") {
+        return malformed("sostools: unknown option: {command}")
+    }
+    if command != "seam-tags" && command != "libctest" {
+        return malformed("sostools: unknown command: {command}")
+    }
+    var count = false
+    var tree: String? = None
+    for i in 2..arguments.len() {
+        let word = arguments[i]
+        if word == "--count" {
+            count = true
+        } else if word.starts_with("-") {
+            return malformed("sostools: {command}: unknown option: {word}")
+        } else if tree != None {
+            return malformed("sostools: {command}: more than one tree: {word}")
+        } else {
+            tree = word
+        }
+    }
+    guard let named = tree else {
+        return malformed("sostools: {command} takes the tree to read")
+    }
+    let outcome = if command == "seam-tags" { run_seam_tags(named, count) } else { run_libctest(named, count) }
+    return match outcome {
+        case Ok(done) -> done,
+        case Err(refusal) -> refused(refusal.said())
+    }
+}
+
+func run_seam_tags(tree: String, count: Bool) -> Result<Outcome, Refusal> {
+    let scan = try seam_tags.scan(tree)
+    if not scan.report.is_clean() {
+        return refused(scan.report.joined("; "))
+    }
+    return passed(if count { "{scan.exports} exports in {scan.files} files\n" } else { "" })
+}
+
+func run_libctest(tree: String, count: Bool) -> Result<Outcome, Refusal> {
+    let scan = try libctest.check(tree, try clang_program(), Env.core_count())
+    if not scan.report.is_clean() {
+        return refused(scan.report.joined("\n"))
+    }
+    return passed(if count {
+        "{scan.tests} tests, {scan.shards} shards, {scan.headers} header tests\n"
+    } else {
+        ""
+    })
+}

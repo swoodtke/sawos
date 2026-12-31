@@ -1,0 +1,194 @@
+//! The runtime's exports held to the ABI's form of a failure.
+//!
+//! A seam that fails answers through `words.answer` or `answer_out`, which
+//! stamp the raw code of the failure (0 when the system gave none) before
+//! they return the tag. No export of the runtime answers a failure by a bare
+//! tag: a `return TAG_...` or a `status_out[0] = TAG_...` in the body of an
+//! export leaves the raw code of an earlier failure in place.
+//!
+//! What `sawc` judges by the groups the runtime names (`runtime = [...]` in
+//! `rt/stdport/Saw.toml`) is not read here.
+
+import sostools.files.{join, read_text, walk_files}
+import sostools.report.{Refusal, Report}
+import sostools.text.{is_word_byte, matches_at, space_width_at, strip}
+
+/// The directories of the tree whose `.saw` files hold the runtime's exports.
+public func served() -> Vector<String> {
+    ["rt/stdport/src", "kernel/sysapi/src", "rt/common/src"]
+}
+
+/// The text an export's header begins with, whose name goes on from there.
+func export_prefix() -> String {
+    "@export(\"__saw_rt_"
+}
+
+/// Whether `b` is a character of an export's name: `[a-z0-9_]`.
+func is_name_byte(b: Byte) -> Bool {
+    let v = b as Int
+    return (v >= 48 && v <= 57) || (v >= 97 && v <= 122) || v == 95
+}
+
+/// How far the white space that begins at `at` reaches: `at` itself when none.
+func skip_spaces(line: &String, at: Int) -> Int {
+    var here = at
+    while here < line.len() {
+        let step = space_width_at(&line, here)
+        if step == 0 {
+            break
+        }
+        here += step
+    }
+    return here
+}
+
+/// Whether `return`, white space and a bare tag (`TAG_` and a word, or `-` and
+/// digits that end a word) begin at `at`.
+func bare_return_at(line: &String, at: Int) -> Bool {
+    if not matches_at(&line, at, "return") {
+        return false
+    }
+    let after = at + 6
+    let start = skip_spaces(&line, after)
+    if start == after {
+        return false
+    }
+    if matches_at(&line, start, "TAG_") {
+        return start + 4 < line.len() && is_word_byte(line.byte_at(start + 4))
+    }
+    if matches_at(&line, start, "-") {
+        var end = start + 1
+        while end < line.len() && line.byte_at(end) >= 48 && line.byte_at(end) <= 57 {
+            end += 1
+        }
+        if end == start + 1 {
+            return false
+        }
+        return end == line.len() || not is_word_byte(line.byte_at(end))
+    }
+    return false
+}
+
+/// Whether `status_out[0]`, `=` and `TAG_` begin at `at`, with white space
+/// allowed on either side of the `=`.
+func bare_store_at(line: &String, at: Int) -> Bool {
+    if not matches_at(&line, at, "status_out[0]") {
+        return false
+    }
+    var here = skip_spaces(&line, at + 13)
+    if not matches_at(&line, here, "=") {
+        return false
+    }
+    here = skip_spaces(&line, here + 1)
+    return matches_at(&line, here, "TAG_")
+}
+
+/// Whether `line` answers a failure by a bare tag: a `return TAG_x`, a
+/// `return -22`, or a `status_out[0] = TAG_x`.
+public func is_bare(line: &String) -> Bool {
+    for at in 0..line.len() {
+        if bare_return_at(&line, at) || bare_store_at(&line, at) {
+            return true
+        }
+    }
+    return false
+}
+
+/// Where the body of the export whose header begins at `at` ends (the byte
+/// after the `}` line that closes it), and its name; None when no export
+/// header begins there or the body is not closed.
+func export_at(text: &String, at: Int) -> (name: String, end: Int)? {
+    if not matches_at(&text, at, export_prefix()) {
+        return None
+    }
+    let name_start = at + 9
+    let prefix_end = at + export_prefix().len()
+    var name_end = prefix_end
+    while name_end < text.len() && is_name_byte(text.byte_at(name_end)) {
+        name_end += 1
+    }
+    if name_end == prefix_end {
+        return None
+    }
+    if not matches_at(&text, name_end, "\")\n") {
+        return None
+    }
+    var close = name_end + 3
+    while close + 3 <= text.len() {
+        if matches_at(&text, close, "\n}\n") {
+            return (name: text.substring(name_start, name_end), end: close + 3)
+        }
+        close += 1
+    }
+    return None
+}
+
+/// One export of a file: its name and its text, from the `@export` line to
+/// the `}` line that closes it.
+struct Export: NoCopy {
+    name: String
+    body: String
+}
+
+/// The exports of `text`, in the order of the text.
+func exports_of(text: &String) -> Vector<Export> {
+    var out = Vector<Export>()
+    var at = 0
+    while at < text.len() {
+        if let found = export_at(&text, at) {
+            try! out.push(Export(name: found.name, body: text.substring(at, found.end)))
+            at = found.end
+        } else {
+            at += 1
+        }
+    }
+    return move out
+}
+
+/// The exports of `text` that answer a failure by a bare tag, as
+/// `seam: line` entries, in the order of the text.
+public func unstamped(text: &String) -> Vector<String> {
+    var out = Vector<String>()
+    for found in exports_of(&text) {
+        for line in found.body.lines() {
+            if is_bare(&line) {
+                try! out.push("{found.name}: {strip(&line)}")
+            }
+        }
+    }
+    return move out
+}
+
+/// What a read of the tree found.
+public struct Scan: NoCopy {
+    /// The findings: one for each export that answers a failure with no raw
+    /// code, by the file's name.
+    report: Report
+    /// How many `.saw` files were read.
+    files: Int
+    /// How many exports they held.
+    exports: Int
+}
+
+/// Reads the tree `tree`.
+public func scan(tree: String) -> Result<Scan, Refusal> {
+    var report = Report()
+    var files = 0
+    var exports = 0
+    for rel in served() {
+        let base = join(tree, rel)
+        for path in try walk_files(base) {
+            if not path.ends_with(".saw") {
+                continue
+            }
+            let text = try read_text(join(base, path))
+            let name = path.substring((path.last_index_of("/") ?? -1) + 1, path.len())
+            files += 1
+            exports += exports_of(&text).len()
+            for bare in unstamped(&text) {
+                report.add("{name}: {bare} answers a failure with no raw code: use words.answer")
+            }
+        }
+    }
+    return Scan(report: move report, files: files, exports: exports)
+}

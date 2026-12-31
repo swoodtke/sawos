@@ -490,6 +490,23 @@ tools/sawsort/     # sorts the programs of sawlang's own tests (the
                    # tests. `tests/sawlang/` holds that list, the expected
                    # failures (each with its reason, and its issue or
                    # `by-design`) and the gate's generated `gate.list`
+tools/sostools/    # the build and test tools in Saw, one hosted package and
+                   # one program, `sostools COMMAND TREE`, with a command for
+                   # each tool (`seam-tags`, `libctest`) and the library they
+                   # share (text cut as Python cuts it, a tree's files read
+                   # with every failure named by its path, one report of
+                   # findings); its tests run over the fixture recipes of
+                   # tests/fixtures/ (`.fx`: a tree made of files, and the
+                   # words the tool must say of it), and its `mutants.toml`
+                   # has a row for each rule of each command
+tools/shadow.py    # the shadow run: ROWS is the one table of a tool's Python
+                   # call and its `sostools` command, each run on the tree
+                   # and on every fixture of its directory, and a difference
+                   # in the exit status or the words fails the run with both
+                   # texts; a Saw tool that does not build is a failure, and
+                   # the time of both sides is printed and asserted nowhere
+                   # (`--mutant shadow,shadow_red`). A tool's Python goes by
+                   # removing its row and its file
 tools/netpeer/     # the network peer a `net` case boots beside QEMU: a hosted
                    # Saw package that answers the guest's frames over a
                    # loopback stream (ARP, ICMP echo, the scripts of
