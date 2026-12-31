@@ -10,7 +10,7 @@
 import sos.{MapAccess, Memory, PipeAreas, PipeHandles, PipeInlet, PipeMsg, SosStatus,
             PIPE_BODY_BYTES}
 import nsproto
-import nsproto.{FileKind, Frame, NsStat, Reply, Request}
+import nsproto.{AT_SYMLINK_NOFOLLOW, FileKind, Frame, NsStat, Reply, Request}
 import sosmain
 
 static_assert(nsproto.BODY_BYTES == PIPE_BODY_BYTES, "the wire's body is the kernel's")
@@ -26,6 +26,9 @@ static OK: Int = 0
 static ENOENT: Int = 2
 static EBADF: Int = 9
 static EEXIST: Int = 17
+static ENOTDIR: Int = 20
+static EINVAL: Int = 22
+static ELOOP: Int = 40
 static EXDEV: Int = 18
 static EACCES: Int = 13
 static ETXTBSY: Int = 26
@@ -316,6 +319,7 @@ func scenario(ns: &PipeInlet) unsafe {
     transfers(&ns)
     named_once(&ns)
     images(&ns)
+    links(&ns)
     counts(&ns)
 }
 
@@ -546,6 +550,170 @@ func images(ns: &PipeInlet) unsafe {
         case Err(_) -> { ended = false },
     }
     say(ended && image_is(&ex, 64, 0x43), "and served again once it ends, with what it wrote")
+}
+
+/// A link a path came to: its words, as the server answered them, or
+/// `link` false.
+struct Seen {
+    status: Int,
+    link: Bool,
+    left: Int,
+    len: Int,
+    inline: Bool,
+}
+
+func seen_of(r: &Result<PipeMsg, SosStatus>) -> Seen {
+    var out = Seen(status: NO_ANSWER, link: false, left: 0, len: 0, inline: false)
+    match r {
+        case Ok(msg) -> {
+            out.status = msg.bytes[0] as Int
+            let f = Frame(len: msg.len, bytes: msg.bytes)
+            if Reply.is_link(&f) {
+                match Reply.link_of(&f) {
+                    case Err(_) -> {},
+                    case Ok(l) -> {
+                        out.link = true
+                        out.left = l.left as Int
+                        out.len = l.len
+                        out.inline = l.inline
+                    },
+                }
+            }
+        },
+        case Err(_) -> {},
+    }
+    out
+}
+
+/// A one-path op, as what it said.
+func asked(ns: &PipeInlet, req: &Request, path: String) unsafe -> Seen {
+    let n = put_text(&var PATH0, path)
+    let f = req.encode()
+    let r = ns.send_reading(&f.bytes, f.len, &PATH0[0..n])
+    seen_of(&r)
+}
+
+/// A `Symlink` of `text` (the bytes of `OUT`, `n` of them, when `n` is above
+/// 0) at `path`: its status.
+func symlink(ns: &PipeInlet, path: String, text: String) unsafe -> Int {
+    two_paths(&ns, &Request.symlink(), path, text)
+}
+
+/// A `Readlink` of `path` into `IN`: the count, or minus the status.
+func readlink(ns: &PipeInlet, path: String) unsafe -> Int {
+    let n = put_text(&var PATH0, path)
+    var areas = PipeAreas.none()
+    areas.lend_read(0, ((&var PATH0) as UnsafePointer<UInt>) as UInt, n as UInt)
+    areas.lend_write(1, ((&var IN) as UnsafePointer<UInt>) as UInt, 4096)
+    var none = PipeHandles.none()
+    let f = Request.readlink().encode()
+    let msg = try ns.send_areas(&f.bytes, f.len, &var none, &areas) catch { return -NO_ANSWER }
+    if msg.bytes[0] != 0 { return -(msg.bytes[0] as Int) }
+    Frame(len: msg.len, bytes: msg.bytes).word(8) as Int
+}
+
+func lstat(ns: &PipeInlet, path: String) unsafe -> NsStat? {
+    let n = put_text(&var PATH0, path)
+    let f = Request.stat(AT_SYMLINK_NOFOLLOW).encode()
+    let msg = try ns.send_reading(&f.bytes, f.len, &PATH0[0..n]) catch { return None }
+    let fr = Frame(len: msg.len, bytes: msg.bytes)
+    let s = try Reply.stat_of(&fr) catch { return None }
+    s
+}
+
+/// The room tmpfs says it has: its free blocks and its free files.
+func room(ns: &PipeInlet) unsafe -> (UInt64, UInt64) {
+    let n = put_text(&var PATH0, "/tmp")
+    let sf = Request.statfs().encode()
+    let r = ns.send_reading(&sf.bytes, sf.len, &PATH0[0..n])
+    match r {
+        case Ok(msg) -> {
+            let fr = Frame(len: msg.len, bytes: msg.bytes)
+            match Reply.statfs_of(&fr) {
+                case Ok(cnt) -> { return (cnt.blocks_free, cnt.files_free) },
+                case Err(_) -> {},
+            }
+        },
+        case Err(_) -> {},
+    }
+    (0, 0)
+}
+
+/// Symbolic links in `/tmp`: made, read back, answered where a path comes to
+/// one, left alone by the ops that are about the name, and given back.
+func links(ns: &PipeInlet) unsafe {
+    let (blocks0, files0) = room(&ns)
+    say(symlink(&ns, "/tmp/ln", "/tmp/a") == OK && readlink(&ns, "/tmp/ln") == 6 &&
+        IN[0] == 0x2F && IN[5] == 0x61 && symlink(&ns, "/tmp/ln", "x") == EEXIST &&
+        symlink(&ns, "/tmp/nodir/x", "x") == ENOENT && symlink(&ns, "/tmp/ln/x", "x") == ELOOP,
+        "a link is made in /tmp and reads back as made; its name there is EEXIST")
+    let through = asked(&ns, &Request.stat(0), "/tmp/ln/x/y")
+    let own = asked(&ns, &Request.stat(0), "/tmp/ln")
+    say(through.link && through.left == 4 && through.len == 6 && through.inline &&
+        own.link && own.left == 0 && asked(&ns, &Request.open(0, 0), "/tmp/ln").link,
+        "a path that comes to it is answered the link, with what is left of the path counted from its end")
+    let st = lstat(&ns, "/tmp/ln")
+    say(st.is_some() && st!.kind == FileKind.Symlink && st!.size == 6 && (st!.mode & 0xFFF) == 0x1FF &&
+        (st!.mode & 0xF000) == 0xA000 && st!.nlink == 1,
+        "lstat is its own record: a link, the text's length, mode 0777")
+    let (blocks1, files1) = room(&ns)
+    say(blocks1 + 1 == blocks0 && files1 + 1 == files0,
+        "it takes a block and a file")
+    var excl = open(&ns, "/tmp/ln", O_CREAT | 0xC0)
+    say(excl.status == EEXIST && mkdir(&ns, "/tmp/ln") == EEXIST &&
+        path_op(&ns, &Request.unlink(0x200), "/tmp/ln") == ENOTDIR &&
+        two_paths(&ns, &Request.link(), "/tmp/ln", "/tmp/ln2") == OK && lstat(&ns, "/tmp/ln2")!.nlink == 2,
+        "O_CREAT | O_EXCL finds the name, a Mkdir does, an rmdir is ENOTDIR, and a hard link is a second name of the link")
+    say(mkdir(&ns, "/tmp/ld") == OK && asked_two_second(&ns, "/tmp/ld", "/tmp/ln/q") &&
+        readlink(&ns, "/tmp/ld") == -EINVAL,
+        "a second path through a link is answered as such; Readlink of a directory is EINVAL")
+    // A path's whole length.
+    var long = 0
+    var i = 0
+    while i < 4096 {
+        OUT[i] = ((i % 26) + 0x61) as UInt8
+        i = i + 1
+    }
+    let big = long_symlink(&ns, "/tmp/lk")
+    long = readlink(&ns, "/tmp/lk")
+    let bl = asked(&ns, &Request.stat(0), "/tmp/lk/k")
+    let ls = lstat(&ns, "/tmp/lk")
+    say(big == OK && long == 4096 && IN[4095] == (((4095 % 26) + 0x61) as UInt8) && bl.link &&
+        bl.len == 4096 && not bl.inline && bl.left == 2 && ls.is_some() && ls!.size == 4096,
+        "a link of a path's whole length is read back whole, and its answer leaves the text to Readlink")
+    say(path_op(&ns, &Request.unlink(0), "/tmp/ln") == OK && path_op(&ns, &Request.unlink(0), "/tmp/ln2") == OK &&
+        path_op(&ns, &Request.unlink(0), "/tmp/lk") == OK &&
+        path_op(&ns, &Request.unlink(0x200), "/tmp/ld") == OK && stat(&ns, "/tmp/d").is_some() &&
+        stat(&ns, "/tmp/ln").is_none(),
+        "an Unlink removes a link, not what it names")
+    let (blocks2, files2) = room(&ns)
+    say(blocks2 == blocks0 && files2 == files0, "and its block and file are free again")
+}
+
+/// A `Symlink` at `path` whose text is the 4096 bytes of `OUT`: its status.
+func long_symlink(ns: &PipeInlet, path: String) unsafe -> Int {
+    let n = put_text(&var PATH0, path)
+    var areas = PipeAreas.none()
+    areas.lend_read(0, ((&var PATH0) as UnsafePointer<UInt>) as UInt, n as UInt)
+    areas.lend_read(1, ((&var OUT) as UnsafePointer<UInt>) as UInt, 4096)
+    var none = PipeHandles.none()
+    let f = Request.symlink().encode()
+    let r = ns.send_areas(&f.bytes, f.len, &var none, &areas)
+    status_of(&r)
+}
+
+/// Whether a `Rename` of `a` to `b` is answered a link on its second path.
+func asked_two_second(ns: &PipeInlet, a: String, b: String) unsafe -> Bool {
+    let n0 = put_text(&var PATH0, a)
+    let n1 = put_text(&var PATH1, b)
+    var areas = PipeAreas.none()
+    areas.lend_read(0, ((&var PATH0) as UnsafePointer<UInt>) as UInt, n0 as UInt)
+    areas.lend_read(1, ((&var PATH1) as UnsafePointer<UInt>) as UInt, n1 as UInt)
+    var none = PipeHandles.none()
+    let f = Request.rename().encode()
+    let r = ns.send_areas(&f.bytes, f.len, &var none, &areas)
+    let seen = seen_of(&r)
+    seen.link && seen.left == 2 && seen.status == ELOOP
 }
 
 func counts(ns: &PipeInlet) unsafe {

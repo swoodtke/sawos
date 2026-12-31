@@ -13,9 +13,9 @@
 import nscore.copy.{copy_bytes, zero_bytes}
 import nscore.path.{Path, Span}
 import nscore.space.{Space, SpaceError, Table}
-import nscore.tree.{Buf, DirChunk, FileId, Found, ImageId, NsTree, Opening}
-import nsproto.{DIRENT_HEAD, FileKind, Frame, NAME_MAX, NsErr, NsOp, NsStat, NsStatfs, Reply,
-                Request}
+import nscore.tree.{Buf, DirChunk, FileId, Found, ImageId, LinkOn, NsTree, Opening}
+import nsproto.{DIRENT_HEAD, FileKind, Frame, MAX_REPLY_INLINE, NAME_MAX, NsErr, NsOp, NsStat,
+                NsStatfs, PATH_MAX, Reply, Request}
 import tmpfs.places.{Places}
 
 /// The space a tree has one inode for, and how many names it has for each.
@@ -48,6 +48,9 @@ static AT_REMOVEDIR: UInt32 = 0x200
 
 static S_IFREG: UInt32 = 0x8000
 static S_IFDIR: UInt32 = 0x4000
+static S_IFLNK: UInt32 = 0xA000
+/// A link's mode: every permission bit, as Linux has it.
+static LINK_MODE: UInt32 = 0x1FF
 static PERM_MASK: UInt32 = 0xFFF
 static EXEC_BITS: UInt32 = 0x49
 
@@ -277,6 +280,10 @@ extension TmpTree {
         id == 0 || self.inodes[id - 1].kind == FileKind.Directory
     }
 
+    func is_link(&self, id: Int) -> Bool {
+        id != 0 && self.inodes[id - 1].kind == FileKind.Symlink
+    }
+
     /// The chain a name of hash `hash` is on.
     func chain_of(&self, hash: UInt32) -> Int { ((hash as UInt) % (self.heads.len() as UInt)) as Int }
 
@@ -300,11 +307,13 @@ extension TmpTree {
         -1
     }
 
-    /// The id the first `n` components of `p` name.
+    /// The id the first `n` components of `p` name. A link before the last of
+    /// them is `ELOOP`: the walk does not go through it.
     func walk(&self, p: &Path, n: Int) -> Result<Int, NsErr> {
         var cur = 0
         var k = 0
         while k < n {
+            if self.is_link(cur) { return NsErr.ELOOP }
             if not self.is_dir(cur) { return NsErr.ENOTDIR }
             let s = p.component(k)
             let e = self.find(cur, &p, s.start, s.len)
@@ -317,9 +326,18 @@ extension TmpTree {
 
     func resolve(&self, p: &Path) -> Result<Int, NsErr> { self.walk(&p, p.count()) }
 
+    /// The id `p` names for `req`, which does not go on to what a link as the
+    /// last name names, when `req` follows it: that is `ELOOP`.
+    func resolve_for(&self, p: &Path, req: &Request) -> Result<Int, NsErr> {
+        let id = try self.resolve(&p) catch { return error }
+        if self.is_link(id) && req.follows_last() { return NsErr.ELOOP }
+        return id
+    }
+
     /// The directory `p`'s last component is in. `p` is not the root.
     func parent_of(&self, p: &Path) -> Result<Int, NsErr> {
         let dir = try self.walk(&p, p.count() - 1) catch { return error }
+        if self.is_link(dir) { return NsErr.ELOOP }
         if not self.is_dir(dir) { return NsErr.ENOTDIR }
         return dir
     }
@@ -503,6 +521,8 @@ extension TmpTree {
         }
         if (flags & O_CREAT) != 0 && (flags & O_EXCL) != 0 { return NsErr.EEXIST }
         let id = self.dirents[e].ino
+        // A link is not opened: the client goes on to what it names.
+        if self.is_link(id) { return NsErr.ELOOP }
         let dirlike = self.is_dir(id)
         if dirlike && ((flags & O_ACCMODE) != 0 || (flags & O_CREAT) != 0 ||
                        (flags & O_TRUNC) != 0) {
@@ -528,6 +548,7 @@ extension TmpTree {
         }
         let i = id - 1
         var kind_bits = S_IFREG
+        if self.inodes[i].kind == FileKind.Symlink { kind_bits = S_IFLNK }
         var links = self.inodes[i].nlink
         var blocks: UInt64 = 0
         if self.inodes[i].kind == FileKind.Directory {
@@ -556,6 +577,59 @@ extension TmpTree {
         let e = self.find(dir, &p, from, n)
         if e < 0 { return NsErr.ENOENT }
         return self.dirents[e].ino
+    }
+
+    /// The inode `name` names in `dir`, for `req`: `ELOOP` for a link that
+    /// `req` follows.
+    func entry_for(&self, dir: Int, p: &Path, from: Int, n: Int,
+                   req: &Request) -> Result<Int, NsErr> {
+        let id = try self.entry_id(dir, &p, from, n) catch { return error }
+        if self.is_link(id) && req.follows_last() { return NsErr.ELOOP }
+        return id
+    }
+
+    /// Makes the link `n` bytes of `p` from `from` in `dir`, whose text is the
+    /// first `len` bytes of `text`: an inode, a name and a block, all there
+    /// before anything is taken.
+    func symlink_in(&var self, dir: Int, p: &Path, from: Int, n: Int,
+                    text: &[UInt8; PATH_MAX], len: Int) -> Result<Void, NsErr> {
+        if len < 1 { return NsErr.ENOENT }
+        if len > BLOCK_BYTES { return NsErr.ENAMETOOLONG }
+        if not self.linked(dir) { return NsErr.ENOENT }
+        let there = self.find(dir, &p, from, n)
+        if there >= 0 { return NsErr.EEXIST }
+        let slot = self.files.first()
+        let entry = self.names.first()
+        if slot < 0 || entry < 0 || self.blocks.first() < 0 { return NsErr.ENOSPC }
+        self.create(slot, entry, dir, &p, from, n, FileKind.Symlink, LINK_MODE)
+        // The text is the link's one block, whose number is the first of its
+        // map's, and its length the link's size.
+        let b = self.take_block()
+        self.maps[slot * NODE_BLOCKS] = (b + 1) as UInt16
+        let at = b * BLOCK_BYTES
+        copy_bytes(&var self.store[at..at + len], &text[0..len])
+        self.inodes[slot].size = len
+        return
+    }
+
+    /// The text of the link `id`, `size` bytes of its block, copied to the
+    /// front of `into`; its length.
+    func link_text(&self, id: Int, into: &var [UInt8; PATH_MAX]) -> Int {
+        let n = self.inodes[id - 1].size
+        let at = (self.block_of(id - 1, 0) - 1) * BLOCK_BYTES
+        copy_bytes(&var into[0..n], &self.store[at..at + n])
+        n
+    }
+
+    /// The link `id` as a walk that met it sees it: where its name ends, its
+    /// length and the head of its text.
+    func link_of(&self, id: Int, end: Int) -> LinkOn {
+        var text: [UInt8; PATH_MAX] = [0; PATH_MAX]
+        let n = self.link_text(id, &var text)
+        var head: [UInt8; MAX_REPLY_INLINE] = [0; MAX_REPLY_INLINE]
+        let m = if n < MAX_REPLY_INLINE { n } else { MAX_REPLY_INLINE }
+        copy_bytes(&var head[0..m], &text[0..m])
+        LinkOn(end: end, len: n, head: head)
     }
 
     func mkdir_in(&var self, dir: Int, p: &Path, from: Int, n: Int,
@@ -830,7 +904,7 @@ extension TmpTree: NsTree {
         let n = name.len - 1
         match req.op {
             case Stat -> {
-                let id = try self.entry_id(d, &name, 1, n) catch { return error }
+                let id = try self.entry_for(d, &name, 1, n, &req) catch { return error }
                 return Reply.stat(&self.stat_of(id))
             },
             case Mkdir -> {
@@ -840,15 +914,15 @@ extension TmpTree: NsTree {
                 try self.unlink_in(d, &name, 1, n, req.a as UInt32) catch { return error }
             },
             case Access -> {
-                let id = try self.entry_id(d, &name, 1, n) catch { return error }
+                let id = try self.entry_for(d, &name, 1, n, &req) catch { return error }
                 try self.access_id(id, req.a as UInt32) catch { return error }
             },
             case Chmod -> {
-                let id = try self.entry_id(d, &name, 1, n) catch { return error }
+                let id = try self.entry_for(d, &name, 1, n, &req) catch { return error }
                 self.chmod_id(id, req.a as UInt32)
             },
             case Utimens -> {
-                let id = try self.entry_id(d, &name, 1, n) catch { return error }
+                let id = try self.entry_for(d, &name, 1, n, &req) catch { return error }
                 try self.utimens_id(id, &req) catch { return error }
             },
             case Link -> {
@@ -873,7 +947,7 @@ extension TmpTree: NsTree {
     func path_op(&var self, req: &Request, a: &Path, b: &Path) -> Result<Frame, NsErr> {
         match req.op {
             case Stat -> {
-                let id = try self.resolve(&a) catch { return error }
+                let id = try self.resolve_for(&a, &req) catch { return error }
                 return Reply.stat(&self.stat_of(id))
             },
             case Statfs -> {
@@ -890,15 +964,15 @@ extension TmpTree: NsTree {
                 try self.do_unlink(&a, req.a as UInt32) catch { return error }
             },
             case Access -> {
-                let id = try self.resolve(&a) catch { return error }
+                let id = try self.resolve_for(&a, &req) catch { return error }
                 try self.access_id(id, req.a as UInt32) catch { return error }
             },
             case Chmod -> {
-                let id = try self.resolve(&a) catch { return error }
+                let id = try self.resolve_for(&a, &req) catch { return error }
                 self.chmod_id(id, req.a as UInt32)
             },
             case Utimens -> {
-                let id = try self.resolve(&a) catch { return error }
+                let id = try self.resolve_for(&a, &req) catch { return error }
                 try self.utimens_id(id, &req) catch { return error }
             },
             case Link -> {
@@ -910,6 +984,61 @@ extension TmpTree: NsTree {
             case _ -> { return NsErr.ENOSYS },
         }
         return Reply.status(NsErr.Ok)
+    }
+
+    func link_on(&self, path: &Path, follow_last: Bool) -> LinkOn? {
+        let n = path.count()
+        var cur = 0
+        var k = 0
+        while k < n {
+            if not self.is_dir(cur) { return None }
+            let s = path.component(k)
+            let e = self.find(cur, &path, s.start, s.len)
+            if e < 0 { return None }
+            let id = self.dirents[e].ino
+            if self.is_link(id) && (k < n - 1 || follow_last) {
+                return self.link_of(id, s.start + s.len)
+            }
+            cur = id
+            k = k + 1
+        }
+        None
+    }
+
+    func link_named(&self, dir: FileId, opened: &Path, name: &Path) -> LinkOn? {
+        let e = self.find(dir.id as Int, &name, 1, name.len - 1)
+        if e < 0 { return None }
+        let id = self.dirents[e].ino
+        if not self.is_link(id) { return None }
+        self.link_of(id, name.len)
+    }
+
+    func read_link(&self, path: &Path, into: &var [UInt8; PATH_MAX]) -> Result<Int, NsErr> {
+        let id = try self.resolve(&path) catch { return error }
+        if not self.is_link(id) { return NsErr.EINVAL }
+        return self.link_text(id, &var into)
+    }
+
+    func read_link_named(&self, dir: FileId, opened: &Path, name: &Path,
+                      into: &var [UInt8; PATH_MAX]) -> Result<Int, NsErr> {
+        if not self.is_dir(dir.id as Int) { return NsErr.ENOTDIR }
+        let id = try self.entry_id(dir.id as Int, &name, 1, name.len - 1) catch { return error }
+        if not self.is_link(id) { return NsErr.EINVAL }
+        return self.link_text(id, &var into)
+    }
+
+    func make_link(&var self, path: &Path, text: &[UInt8; PATH_MAX], len: Int) -> Result<Void, NsErr> {
+        if path.is_root() { return NsErr.EEXIST }
+        let dir = try self.parent_of(&path) catch { return error }
+        let s = path.component(path.count() - 1)
+        return self.symlink_in(dir, &path, s.start, s.len, &text, len)
+    }
+
+    func make_link_named(&var self, dir: FileId, opened: &Path, name: &Path,
+                      text: &[UInt8; PATH_MAX], len: Int) -> Result<Void, NsErr> {
+        let d = dir.id as Int
+        if not self.is_dir(d) { return NsErr.ENOTDIR }
+        return self.symlink_in(d, &name, 1, name.len - 1, &text, len)
     }
 
     func size(&self, file: FileId) -> UInt64 {

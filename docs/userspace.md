@@ -240,6 +240,30 @@ which one at its start and ends. A pipe is two of `piped`'s `pipes` row, and its
 bytes are in the pool `rings`, which has 64 KiB for each; a pool too short is
 named in the same way.
 
+#### Symbolic links
+
+imagefs and tmpfs have symbolic links; devfs, `/net` and `ttyd` have none and
+refuse to make one as they refuse a file. A link is a file of its own kind
+whose bytes are its text, 1 to 4096 of them, any bytes but read by nothing
+that holds them: the archive's `symlink = "TEXT"` entry (`docs/formats.md`) is
+one, and a client of tmpfs makes one with `Symlink`. In tmpfs a link takes an
+inode, a name and the block its text is in, and gives them back with the
+name; `statfs` counts them with the rest.
+
+No server follows a link. A path that comes to one in the middle, or as the
+last name of a call that goes on to what the name is, is answered with the
+link's words (`nsproto`, "Symbolic links"): its text, or its length when the
+text is too long to ride the answer, and how much of the client's path is
+left after the link's name, counted from the path's end whichever servers
+forwarded it. The client makes the new path from the text (a relative text is
+from the directory the link is in) and asks again from the top, through
+`namespaced` as ever, so a link may lead into another server's tree, down into
+a mount or up out of one. The calls that are about the name itself do not
+follow it: `lstat`, `unlink`, `rename`, `link`, `readlink`, `symlink`, an
+`mkdir` of the name and an exclusive create. A client that does not know the
+answer takes it for `ELOOP`, which is the error a path with too many links in it
+has: no file, no wait, no end of the program.
+
 ### The terminal and the console
 
 A UART driver is given its device's window and interrupt line, and knows bytes

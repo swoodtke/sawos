@@ -1,0 +1,341 @@
+// Symbolic links in the tree, through the core: a link is an inode of kind
+// `Symlink` (mode 0777, size the text's length) whose text is its one block; a
+// path that comes to one is answered with its words; the ops that are about the
+// name act on the link; the tables give back what a link took, whether the call
+// that made it succeeded or not; and the same by a name in a directory's
+// description.
+
+import nscore.areas.{Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{check, open_at, serve}
+import nsproto.{AREA_BYTES, AT_SYMLINK_NOFOLLOW, DIRENT_HEAD, FileKind, LinkAnswer, NsErr, Reply,
+                Request}
+import tmpfs.harness.{Rig, TEST_SPACE}
+import tmpfs.tree.{BLOCK_BYTES, MAX_FILE}
+
+static CREATE: UInt32 = 0x42
+static EXCL: UInt32 = 0xC2
+
+func main() {
+    making()
+    answers()
+    by_the_name()
+    tables()
+    by_a_directory()
+    texts()
+}
+
+/// A `Symlink` of `text` at `path`: its status.
+func symlink(r: &var Rig, path: String, text: String) -> NsErr {
+    let e = r.net.call(0, Source.Ns, &Request.symlink(), 7, Lent.text(path), Lent.text(text))
+    serve(&var r.net, 0, &var r.core, &var r.tree)
+    let st = r.net.status(e)
+    r.net.release(e)
+    st
+}
+
+/// A `Readlink` of `path`: the status, and the text as bytes' sum and length
+/// in the answer.
+func readlink(r: &var Rig, path: String) -> (NsErr, Int) {
+    let e = r.net.call(0, Source.Ns, &Request.readlink(), 7, Lent.text(path), Lent.sink(AREA_BYTES))
+    serve(&var r.net, 0, &var r.core, &var r.tree)
+    let st = r.net.status(e)
+    var n = 0
+    if st == NsErr.Ok { n = r.net.reply(e).word(8) as Int }
+    r.net.release(e)
+    (st, n)
+}
+
+/// The text a `Readlink` of `path` answers.
+func text_of(r: &var Rig, path: String) -> String {
+    let e = r.net.call(0, Source.Ns, &Request.readlink(), 7, Lent.text(path), Lent.sink(AREA_BYTES))
+    serve(&var r.net, 0, &var r.core, &var r.tree)
+    check(r.net.status(e) == NsErr.Ok, "Readlink of {path}")
+    let n = r.net.reply(e).word(8) as Int
+    var b = StringBuilder()
+    for i in 0..n { try! b.append(Byte(r.net.byte(e, 1, i))) }
+    r.net.release(e)
+    b.build()
+}
+
+/// What a `Stat` of `path` does with the flags `flags`: the link it answered,
+/// or the stat of what it is, by a status.
+func stat_link(r: &var Rig, path: String, flags: UInt32) -> LinkAnswer {
+    let e = r.net.call(0, Source.Ns, &Request.stat(flags), 7, Lent.text(path), Lent.absent())
+    serve(&var r.net, 0, &var r.core, &var r.tree)
+    let f = r.net.reply(e)
+    check(r.net.status(e) == NsErr.ELOOP && Reply.is_link(&f), "{path} is answered as a link")
+    r.net.release(e)
+    try! Reply.link_of(&f)
+}
+
+func is_text(l: &LinkAnswer, text: String) -> Bool {
+    if l.len != text.len() || not l.inline { return false }
+    for i in 0..l.len {
+        if l.text[i] != text.byte_at(i) { return false }
+    }
+    true
+}
+
+/// A tree of a directory `/d` with a file `/d/f` in it and the links `/a`
+/// (absolute) and `/d/rel` (relative).
+func rig() -> Rig {
+    var r = Rig.new(TEST_SPACE)
+    check(r.mkdir("/d") == NsErr.Ok, "a directory")
+    let _ = r.make("/d/f")
+    check(symlink(&var r, "/a", "/d/f") == NsErr.Ok, "a link")
+    check(symlink(&var r, "/d/rel", "f") == NsErr.Ok, "a link in a directory")
+    return move r
+}
+
+/// What a link is: its kind, mode, size, one name, a block.
+func making() {
+    var r = rig()
+    let st = r.stat_at_nofollow("/a")
+    check(st.kind == FileKind.Symlink && (st.mode & 0xF000) == 0xA000 && (st.mode & 0xFFF) == 0x1FF,
+          "a link's kind and mode")
+    check(st.size == 4 && st.nlink == 1 && st.blocks == 8, "its size is the text's, with a block")
+    check(st.ino != r.ino("/d/f") && st.ino != r.ino("/d"), "a serial number of its own")
+    let t1 = text_of(&var r, "/a")
+    let t2 = text_of(&var r, "/d/rel")
+    check(t1.equals("/d/f") && t2.equals("f"), "the text reads back")
+    let (st2, n) = readlink(&var r, "/d/f")
+    check(st2 == NsErr.EINVAL && n == 0, "Readlink of a file is EINVAL")
+    let (st3, _) = readlink(&var r, "/d")
+    let (st4, _) = readlink(&var r, "/")
+    check(st3 == NsErr.EINVAL && st4 == NsErr.EINVAL, "and of a directory and the root")
+    let (st5, _) = readlink(&var r, "/nope")
+    check(st5 == NsErr.ENOENT, "of a name that is not there ENOENT")
+    let (st6, _) = readlink(&var r, "/d/f/x")
+    check(st6 == NsErr.ENOTDIR, "through a file ENOTDIR")
+    let x1 = symlink(&var r, "/a", "x")
+    let x2 = symlink(&var r, "/d", "x")
+    let x3 = symlink(&var r, "/d/f", "x")
+    check(x1 == NsErr.EEXIST && x2 == NsErr.EEXIST && x3 == NsErr.EEXIST,
+          "Symlink where the name is: EEXIST")
+    let x4 = symlink(&var r, "/", "x")
+    check(x4 == NsErr.EEXIST, "and at the root")
+    let x5 = symlink(&var r, "/no/dir", "x")
+    check(x5 == NsErr.ENOENT, "in a directory that is not there")
+    let x6 = symlink(&var r, "/d/f/x", "x")
+    check(x6 == NsErr.ENOTDIR, "in a file")
+    check(r.net.violations == 0, "no area op outside what was lent")
+}
+
+/// What a path that comes to a link is answered: the words, with what is
+/// left; and the ops that follow the last name.
+func answers() {
+    var r = rig()
+    let l = stat_link(&var r, "/a", 0)
+    check(is_text(&l, "/d/f") && l.left == 0, "a Stat of a link says the link")
+    let l2 = stat_link(&var r, "/a/x/y", 0)
+    check(is_text(&l2, "/d/f") && l2.left == 4, "through a link in the middle: /x/y is left")
+    let l3 = stat_link(&var r, "/d/rel", 0)
+    check(is_text(&l3, "f") && l3.left == 0, "a link in a directory")
+    let l4 = stat_link(&var r, "/a/x", AT_SYMLINK_NOFOLLOW)
+    check(l4.left == 2, "lstat meets a link in the middle all the same")
+    check(r.stat_at_nofollow("/a").size == 4, "and the last name is the link's own record")
+    // Each op that follows the last name.
+    let follow = [Request.access(4), Request.chmod(0x1A4), Request.utimens(1, 2, 3, 4),
+                  Request.open(0, 0), Request.open(2, 0), Request.open(0x42, 0x1A4),
+                  Request.open(0x4000, 0), Request.open(0x200, 0)]
+    for i in 0..follow.len() {
+        let e = r.net.call(0, Source.Ns, &follow[i], 7, Lent.text("/a"), Lent.absent())
+        serve(&var r.net, 0, &var r.core, &var r.tree)
+        check(r.net.status(e) == NsErr.ELOOP && Reply.is_link(&r.net.reply(e)),
+              "op {i} on a link is answered the link")
+        r.net.release(e)
+    }
+    check(r.core.descs.count() == 0, "a link is never opened")
+    // The same ops, a name that is a link in the middle of the path.
+    let (st, _) = r.open_with("/a/x", 0x42)
+    check(st == NsErr.ELOOP, "an open that would create past a link: the link")
+    // The path of a link that is only a prefix of a longer name is not a link.
+    check(symlink(&var r, "/ab", "x") == NsErr.Ok, "a name that begins as another")
+    check(r.ask_stat("/a/") == NsErr.EINVAL, "a trailing slash is the client's to take off")
+    check(r.net.violations == 0, "no area op outside what was lent")
+}
+
+/// The ops about the name: they act on the link and never on what it names.
+func by_the_name() {
+    var r = rig()
+    // O_CREAT | O_EXCL finds the name there.
+    let (e1, _) = r.open_with("/a", EXCL)
+    check(e1 == NsErr.EEXIST, "O_CREAT | O_EXCL of a link is EEXIST")
+    check(symlink(&var r, "/dang", "/nowhere") == NsErr.Ok, "a link to nothing")
+    let (e2, _) = r.open_with("/dang", EXCL)
+    check(e2 == NsErr.EEXIST, "and of one to nothing")
+    check(r.mkdir("/a") == NsErr.EEXIST, "Mkdir of a link's name is EEXIST")
+    check(r.rmdir("/a") == NsErr.ENOTDIR, "an Unlink of it as a directory is ENOTDIR")
+    // A hard link to a link is a name for the link.
+    let free_names = r.tree.names_free()
+    check(r.link("/a", "/b") == NsErr.Ok, "Link of a link")
+    check(r.tree.names_free() == free_names - 1, "is one name more")
+    check(r.stat_at_nofollow("/b").ino == r.stat_at_nofollow("/a").ino &&
+          r.stat_at_nofollow("/a").nlink == 2, "the same link, two names")
+    check(text_of(&var r, "/b").equals("/d/f"), "with its text")
+    check(r.link("/a/x", "/c") != NsErr.Ok && r.link("/a", "/a/x") != NsErr.Ok,
+          "Link past a link in the middle is the link")
+    // Rename, both names.
+    check(r.rename("/b", "/e") == NsErr.Ok && text_of(&var r, "/e").equals("/d/f"),
+          "Rename of a link moves it")
+    let moved = r.rename("/e", "/d/f")
+    check(moved == NsErr.Ok, "a link renamed onto a file replaces it")
+    check(r.stat_at_nofollow("/d/f").kind == FileKind.Symlink, "the name is the link's")
+    // Unlink removes the link, not what it names.
+    let f = r.make("/target")
+    check(symlink(&var r, "/ln", "/target") == NsErr.Ok, "a link to a file")
+    check(r.unlink("/ln") == NsErr.Ok, "Unlink of a link")
+    check(r.there("/target") && r.ino("/target") == f, "leaves what it names")
+    check(r.stat_at_nofollow_status("/ln") == NsErr.ENOENT, "and the link is gone")
+    check(r.unlink("/dang") == NsErr.Ok && r.unlink("/a") == NsErr.Ok, "and a link to nothing")
+    check(r.net.violations == 0, "no area op outside what was lent")
+}
+
+/// What a link takes, a call that fails does not take, and what a link took
+/// goes back.
+func tables() {
+    var r = rig()
+    let inodes = r.tree.inodes_free()
+    let names = r.tree.names_free()
+    let blocks = r.tree.blocks_free()
+    check(symlink(&var r, "/t1", "abc") == NsErr.Ok, "a link")
+    check(r.tree.inodes_free() == inodes - 1 && r.tree.names_free() == names - 1 &&
+          r.tree.blocks_free() == blocks - 1, "takes an inode, a name and a block")
+    check(r.unlink("/t1") == NsErr.Ok, "removed")
+    check(r.tree.inodes_free() == inodes && r.tree.names_free() == names &&
+          r.tree.blocks_free() == blocks, "gives them back")
+    // A refused call changes nothing.
+    let y1 = symlink(&var r, "/a", "abc")
+    let y2 = symlink(&var r, "/no/x", "abc")
+    check(y1 == NsErr.EEXIST && y2 == NsErr.ENOENT, "refused")
+    check(r.tree.inodes_free() == inodes && r.tree.names_free() == names &&
+          r.tree.blocks_free() == blocks, "and nothing was taken")
+    // No block: a file takes them all.
+    var files = 0
+    while r.tree.blocks_free() > 0 {
+        let d = r.open("/fill{files}", CREATE)
+        var at = 0
+        while at < MAX_FILE / 4 {
+            let n = r.write(d, at, BLOCK_BYTES, 0x33)
+            if n == 0 { break }
+            at = at + n
+        }
+        r.close(d)
+        files = files + 1
+    }
+    check(r.tree.blocks_free() == 0, "no block is free")
+    let i2 = r.tree.inodes_free()
+    let n2 = r.tree.names_free()
+    check(symlink(&var r, "/nospace", "abc") == NsErr.ENOSPC, "a link needs a block: ENOSPC")
+    check(r.tree.inodes_free() == i2 && r.tree.names_free() == n2, "and takes no inode or name")
+    check(r.net.violations == 0, "no area op outside what was lent")
+}
+
+/// By a name in a directory a description holds.
+func by_a_directory() {
+    var r = rig()
+    let dir = r.open("/d", 0)
+    let e = r.net.call(0, Source.Desc(dir), &Request.lookup(0, 0), 7, Lent.text("rel"), Lent.absent())
+    serve(&var r.net, 0, &var r.core, &var r.tree)
+    check(r.net.status(e) == NsErr.ELOOP && Reply.is_link(&r.net.reply(e)), "Lookup of a link")
+    let l = try! Reply.link_of(&r.net.reply(e))
+    check(is_text(&l, "f") && l.left == 0, "says it, with nothing left")
+    r.net.release(e)
+    let ex = r.net.call(0, Source.Desc(dir), &Request.lookup(0xC2, 0x1A4), 7, Lent.text("rel"),
+                        Lent.absent())
+    serve(&var r.net, 0, &var r.core, &var r.tree)
+    check(r.net.status(ex) == NsErr.EEXIST, "an exclusive create of it is EEXIST")
+    r.net.release(ex)
+    // Symlink, Readlink, lstat, Unlink by the name.
+    let s = r.net.call(0, Source.Desc(dir), &Request.symlink(), 7, Lent.text("new"), Lent.text("to"))
+    serve(&var r.net, 0, &var r.core, &var r.tree)
+    check(r.net.status(s) == NsErr.Ok, "Symlink by a name")
+    r.net.release(s)
+    check(text_of(&var r, "/d/new").equals("to"), "it is in the directory")
+    let rl = r.net.call(0, Source.Desc(dir), &Request.readlink(), 7, Lent.text("rel"),
+                        Lent.sink(AREA_BYTES))
+    serve(&var r.net, 0, &var r.core, &var r.tree)
+    check(r.net.status(rl) == NsErr.Ok && r.net.reply(rl).word(8) == 1 && r.net.byte(rl, 1, 0) == 0x66,
+          "Readlink by a name")
+    r.net.release(rl)
+    let rf = r.net.call(0, Source.Desc(dir), &Request.readlink(), 7, Lent.text("f"),
+                        Lent.sink(AREA_BYTES))
+    serve(&var r.net, 0, &var r.core, &var r.tree)
+    check(r.net.status(rf) == NsErr.EINVAL, "of a file EINVAL")
+    r.net.release(rf)
+    let ls = r.net.call(0, Source.Desc(dir), &Request.stat(AT_SYMLINK_NOFOLLOW), 7,
+                        Lent.text("rel"), Lent.absent())
+    serve(&var r.net, 0, &var r.core, &var r.tree)
+    check(r.net.status(ls) == NsErr.Ok &&
+          (try! Reply.stat_of(&r.net.reply(ls))).kind == FileKind.Symlink, "lstat by a name")
+    r.net.release(ls)
+    for i in 0..4 {
+        var req = Request.stat(0)
+        if i == 1 { req = Request.access(4) }
+        if i == 2 { req = Request.chmod(0x1A4) }
+        if i == 3 { req = Request.utimens(1, 2, 3, 4) }
+        let fo = r.net.call(0, Source.Desc(dir), &req, 7, Lent.text("rel"), Lent.absent())
+        serve(&var r.net, 0, &var r.core, &var r.tree)
+        check(r.net.status(fo) == NsErr.ELOOP && Reply.is_link(&r.net.reply(fo)),
+              "op {i} by a name that is a link follows it: the link")
+        r.net.release(fo)
+    }
+    let ul = r.net.call(0, Source.Desc(dir), &Request.unlink(0), 7, Lent.text("rel"), Lent.absent())
+    serve(&var r.net, 0, &var r.core, &var r.tree)
+    check(r.net.status(ul) == NsErr.Ok, "Unlink by a name removes the link")
+    r.net.release(ul)
+    check(r.there("/d/f"), "and not its target")
+    // Listed as a link.
+    let le = r.net.call(0, Source.Desc(dir), &Request.readdir(0, 4096), 7, Lent.sink(4096),
+                        Lent.absent())
+    serve(&var r.net, 0, &var r.core, &var r.tree)
+    let count = (try! Reply.readdir_of(&r.net.reply(le))).count as Int
+    var at = 0
+    var kinds = 0
+    while at < count {
+        let n = r.net.byte(le, 0, at + 1) as Int
+        if r.net.byte(le, 0, at + DIRENT_HEAD) == 0x6E { kinds = kinds + (r.net.byte(le, 0, at) as Int) }
+        at = at + DIRENT_HEAD + n
+    }
+    check(kinds == 7, "the entry `new` of a listing is of kind 7: a link")
+    r.net.release(le)
+    check(r.net.violations == 0, "no area op outside what was lent")
+}
+
+/// The text's bytes: the shortest and the longest, one that is no UTF-8, with
+/// a NUL and a slash, and the bound.
+func texts() {
+    var r = Rig.new(TEST_SPACE)
+    let z1 = symlink(&var r, "/one", "x")
+    let z2 = text_of(&var r, "/one")
+    check(z1 == NsErr.Ok && z2.equals("x"), "one byte")
+    let e = r.net.call(0, Source.Ns, &Request.symlink(), 7, Lent.text("/odd"), Lent.counting(9, 0xF0))
+    serve(&var r.net, 0, &var r.core, &var r.tree)
+    check(r.net.status(e) == NsErr.Ok, "a text of any bytes")
+    r.net.release(e)
+    let ro = r.net.call(0, Source.Ns, &Request.readlink(), 7, Lent.text("/odd"), Lent.sink(AREA_BYTES))
+    serve(&var r.net, 0, &var r.core, &var r.tree)
+    check(r.net.reply(ro).word(8) == 9 && r.net.byte(ro, 1, 0) == 0xF0 && r.net.byte(ro, 1, 8) == 0xF8,
+          "reads back as put")
+    r.net.release(ro)
+    let eb = r.net.call(0, Source.Ns, &Request.symlink(), 7, Lent.text("/long"),
+                        Lent.counting(AREA_BYTES, 7))
+    serve(&var r.net, 0, &var r.core, &var r.tree)
+    check(r.net.status(eb) == NsErr.Ok, "a text of a path's whole length")
+    r.net.release(eb)
+    let rb = r.net.call(0, Source.Ns, &Request.readlink(), 7, Lent.text("/long"),
+                        Lent.sink(AREA_BYTES))
+    serve(&var r.net, 0, &var r.core, &var r.tree)
+    check(r.net.reply(rb).word(8) == (AREA_BYTES as UInt64) && r.net.byte(rb, 1, 4095) == (((7 + 4095) % 251) as UInt8) &&
+          r.net.byte(rb, 1, 0) == 7, "is read whole")
+    r.net.release(rb)
+    let l = stat_link(&var r, "/long/k", 0)
+    check(l.len == AREA_BYTES && not l.inline && l.left == 2, "its answer says the length and leaves the text")
+    check(r.stat_at_nofollow("/long").size == 4096, "its size is the length")
+    let ez = r.net.call(0, Source.Ns, &Request.symlink(), 7, Lent.text("/none"), Lent.text(""))
+    serve(&var r.net, 0, &var r.core, &var r.tree)
+    check(r.net.status(ez) == NsErr.ENOENT, "no text is ENOENT")
+    r.net.release(ez)
+    check(r.net.violations == 0, "no area op outside what was lent")
+}

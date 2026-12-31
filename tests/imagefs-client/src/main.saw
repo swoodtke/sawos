@@ -9,7 +9,7 @@
 import sos.{MapAccess, Memory, PipeAreas, PipeHandles, PipeInlet, PipeMsg, SosStatus,
             PIPE_BODY_BYTES}
 import nsproto
-import nsproto.{Frame, Reply, Request}
+import nsproto.{AT_SYMLINK_NOFOLLOW, FileKind, Frame, Reply, Request}
 import sosmain
 
 static_assert(nsproto.BODY_BYTES == PIPE_BODY_BYTES, "the wire's body is the kernel's")
@@ -224,6 +224,7 @@ func run(ns: &PipeInlet) unsafe -> Int {
     transfers(&ns)
     read_only(&ns)
     names(&ns)
+    symlinks(&ns)
     images(&ns)
     if FAILS == 0 { EXIT_OK } else { EXIT_FAILED }
 }
@@ -350,6 +351,69 @@ func names(ns: &PipeInlet) {
 }
 
 static O_EXEC: UInt32 = 0x20_0000
+
+/// The link `path` came to, as the server's answer says it: whether it is
+/// one, what is left of the path and the text's length.
+func link_of(ns: &PipeInlet, req: &Request, path: String) -> (Bool, Int, Int, Int) {
+    let r = path_call(&ns, &req, path)
+    match r {
+        case Ok(msg) -> {
+            let f = frame_of(&msg)
+            if not Reply.is_link(&f) { return (false, msg.bytes[0] as Int, 0, 0) }
+            let l = try Reply.link_of(&f) catch { return (false, 0, 0, 0) }
+            return (true, l.left as Int, l.len, l.text[0] as Int)
+        },
+        case Err(_) -> {},
+    }
+    (false, NO_ANSWER, 0, 0)
+}
+
+/// A `Readlink` of `path` into `BUF`: the count, or minus the status.
+func readlink(ns: &PipeInlet, path: String) unsafe -> Int {
+    let n = put_text(&var PATH0, path)
+    var areas = PipeAreas.none()
+    areas.lend_read(0, ((&var PATH0) as UnsafePointer<UInt>) as UInt, n as UInt)
+    areas.lend_write(1, ((&var BUF) as UnsafePointer<UInt>) as UInt, 64)
+    var none = PipeHandles.none()
+    let f = Request.readlink().encode()
+    let msg = try ns.send_areas(&f.bytes, f.len, &var none, &areas) catch { return -NO_ANSWER }
+    if msg.bytes[0] != 0 { return -(msg.bytes[0] as Int) }
+    Frame(len: msg.len, bytes: msg.bytes).word(8) as Int
+}
+
+/// The archive's symbolic links: a path that comes to one is answered with its
+/// words, `lstat` and `Readlink` are its own, and nothing makes one.
+func symlinks(ns: &PipeInlet) unsafe {
+    let (a, left_a, len_a, first_a) = link_of(&ns, &Request.stat(0), "/etc/motd.ln")
+    say(a && left_a == 0 && len_a == 4 && first_a == 0x6D,
+        "a symbolic link of the archive is answered with its text, and nothing left")
+    let (b, left_b, len_b, first_b) = link_of(&ns, &Request.stat(0), "/etc/up/smoke")
+    let (c, _, _, _) = link_of(&ns, &Request.open(0, 0), "/etc/up")
+    say(b && left_b == 6 && len_b == 6 && first_b == 0x2E && c,
+        "through one, what is left is counted from the end of the path: a link to a directory, and an open of a link")
+    let st = path_call(&ns, &Request.stat(AT_SYMLINK_NOFOLLOW), "/etc/motd.ln")
+    var own = false
+    match st {
+        case Ok(msg) -> {
+            let rec = Reply.stat_of(&frame_of(&msg))
+            match rec {
+                case Ok(r) -> { own = r.kind == FileKind.Symlink && r.size == 4 && r.nlink == 1 },
+                case Err(_) -> {},
+            }
+        },
+        case Err(_) -> {},
+    }
+    say(own, "lstat of it is its own record: a link of the text's 4 bytes")
+    say(readlink(&ns, "/etc/motd.ln") == 4 && BUF[0] == 0x6D && BUF[3] == 0x64 &&
+        readlink(&ns, "/etc/motd") == -22 && readlink(&ns, "/etc/zz") == -2,
+        "Readlink gives the text, EINVAL of a file and ENOENT of nothing")
+    say(two_paths(&ns, &Request.symlink(), "/etc/new", "x") == 30 &&
+        two_paths(&ns, &Request.symlink(), "/etc/motd.ln", "x") == 17 &&
+        two_paths(&ns, &Request.symlink(), "/etc/motd/x", "x") == 20 &&
+        path_op(&ns, &Request.unlink(0), "/etc/motd.ln") == 30 &&
+        two_paths(&ns, &Request.rename(), "/etc/motd.ln", "/etc/n") == 30,
+        "the archive makes none: EROFS, EEXIST where the name is, and a link is not removed or renamed")
+}
 
 /// The status of `Image` on `conn`, and the Memory it carried.
 func image_call(conn: &PipeInlet) -> (Int, Memory?) {

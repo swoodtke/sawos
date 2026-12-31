@@ -10,6 +10,7 @@
 import nscore.{NsCore, Source}
 import nscore.fake.{Lent, Net}
 import nscore.harness.{check, open_at, serve, test_core}
+import nscore.notree.{NoTree}
 import nscore.testfs.{TestFs}
 import nsproto.{AREA_BYTES, AT_SYMLINK_NOFOLLOW, FileKind, LinkAnswer, MAX_REPLY_INLINE, NsErr,
                 NsOp, Reply, Request}
@@ -24,6 +25,10 @@ func main() {
     symlink()
     long_texts()
     names_in_a_directory()
+    a_link_above_a_held_directory()
+    an_alias_through_a_link()
+    a_text_that_cannot_land()
+    a_tree_with_no_links()
     no_request_more()
 }
 
@@ -425,6 +430,69 @@ func names_in_a_directory() {
     check(net.status(ez) == NsErr.EINVAL, "a name is one component")
     net.release(ez)
     check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// A directory held open whose path has become a link: a name in it is refused
+/// with the status alone, since that link is not the name's.
+func a_link_above_a_held_directory() {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = test_core(false)
+    let d = fs.add_dir("/d")
+    fs.add_file("/d/f", "data")
+    let dir = open_at(&var net, 0, &var core, &var fs, 7, "/d", 0)
+    fs.rename_node(d, "/e")
+    fs.add_link("/d", "/e")
+    let e = net.call(0, Source.Desc(dir), &Request.access(4), 7, Lent.text("f"), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(net.status(e) == NsErr.ELOOP && not Reply.is_link(&net.reply(e)),
+          "a link above the directory is not said to be the name")
+    net.release(e)
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// An alias whose target passes a link: the client sent another path, so it is
+/// told `ELOOP` with no words, of a link in the middle and of the last name.
+func an_alias_through_a_link() {
+    var (net, fs, core) = small_rig()
+    try! core.declare_alias("/long/alias", "/a/x")
+    try! core.declare_alias("/n", "/d/rel")
+    let names = ["/long/alias", "/n"]
+    let ops = [Request.stat(0), Request.open(0, 0)]
+    for i in 0..2 {
+        for k in 0..2 {
+            let e = ask(&var net, &var core, &var fs, &ops[k], names[i])
+            check(net.status(e) == NsErr.ELOOP && not Reply.is_link(&net.reply(e)),
+                  "a link on the target of {names[i]} has no words, op {k}")
+            net.release(e)
+        }
+    }
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// A `Readlink` into memory that is gone is dropped, not answered with a count.
+func a_text_that_cannot_land() {
+    var (net, fs, core) = small_rig()
+    var sink = Lent.sink(64)
+    sink.broken = true
+    let e = net.call(0, Source.Ns, &Request.readlink(), 7, Lent.text("/a"), sink)
+    serve(&var net, 0, &var core, &var fs)
+    check(net.status(e) == NsErr.EIO && core.dropped == 1, "a text that cannot land is dropped")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+/// A tree that says nothing of links has none and makes none.
+func a_tree_with_no_links() {
+    var net = Net.new()
+    var none = NoTree.new()
+    var core = test_core(false)
+    let s = net.call(0, Source.Ns, &Request.symlink(), 7, Lent.text("/l"), Lent.text("t"))
+    let r = net.call(0, Source.Ns, &Request.readlink(), 7, Lent.text("/l"), Lent.sink(8))
+    serve(&var net, 0, &var core, &var none)
+    check(net.status(s) == NsErr.EROFS, "a link is refused as a file is")
+    check(net.status(r) == NsErr.EINVAL, "and nothing is one")
+    net.release(s)
+    net.release(r)
 }
 
 /// A path without a link costs what it did: the same forwards, the same

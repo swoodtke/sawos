@@ -362,8 +362,8 @@ func refusals() {
     expect_refusal("\{ path = \"/a\\nb\", file = \"f\" \}", "has a control character")
     expect_refusal("\{ path = \"/a\\u007fb\", file = \"f\" \}", "has a control character")
     // What an entry is.
-    expect_refusal("\{ path = \"/a\" \}", "the archive entry `/a` has 0 of `package`, `link`, `dir` and `file`; it has exactly one")
-    expect_refusal("\{ path = \"/a\", file = \"f\", package = \"p\" \}", "has 2 of `package`, `link`, `dir` and `file`")
+    expect_refusal("\{ path = \"/a\" \}", "the archive entry `/a` has 0 of `package`, `link`, `symlink`, `dir` and `file`; it has exactly one")
+    expect_refusal("\{ path = \"/a\", file = \"f\", package = \"p\" \}", "has 2 of `package`, `link`, `symlink`, `dir` and `file`")
     expect_refusal("{ok}, \{ path = \"/d\", dir = false \}", "`dir` of `/d` is false")
     expect_refusal("\{ path = \"/a\", file = \"f\", colour = \"red\" \}", "`colour` is not a key of an [archive] entry")
     expect_refusal("\{ path = \"/a\", file = \"f\", mode = 0o10000 \}", "`mode` of `/a` is 0x1000: the permission bits are at most 0o7777")
@@ -385,7 +385,66 @@ func refusals() {
     assert(refusal("{ok}, \{ path = \"/d/e\", file = \"g\", mode = 0o7777 \}").is_empty(), "the largest mode")
 }
 
+// A symbolic link is an entry of its own: its text is its data, its mode is
+// 0o777, and it has one name.
+func symbolic_links() {
+    let es = entries("\{ path = \"/bin/box\", file = \"f\" \}, \{ path = \"/bin/sh\", symlink = \"box\" \}, \{ path = \"/usr/bin/env\", symlink = \"/bin/box\", time = \"2000-02-29\" \}")
+    assert(es.len() == 3 && (es.get(1)!).kind == ArchiveKind.Symlink &&
+           (es.get(1)!).source.equals("box") && (es.get(1)!).mode == 0x1FF, "a symbolic link: its text and mode")
+    assert((es.get(2)!).timed, "it may state a time")
+    var files = Vector<Data>()
+    try! files.push(text_data("hi"))
+    try! files.push(nothing())
+    try! files.push(nothing())
+    let bytes = try! newc(&archive_nodes(&es, &contents_of(&es, &files), 0))
+    let names = listing(&bytes)
+    let want = "bin:16877:2:1:0 bin/box:33188:1:2:2 bin/sh:41471:1:3:3 usr:16877:2:4:0 usr/bin:16877:2:5:0 usr/bin/env:41471:1:6:8"
+    assert(names.join(" ").equals(want), "a link is written as a link: its own inode, one name, its text the data: {names.join(" ")}")
+    // Its bytes, header by header.
+    let one = entries("\{ path = \"/a\", file = \"f\" \}, \{ path = \"/s\", symlink = \"q\" \}")
+    var one_files = Vector<Data>()
+    try! one_files.push(text_data("hi"))
+    try! one_files.push(nothing())
+    let got = shown(&(try! newc(&archive_nodes(&one, &contents_of(&one, &one_files), 0))))
+    let expected = "{header("00000001", "000081a4", "00000001", "00000002", "00000002")}a.hi..{header("00000002", "0000a1ff", "00000001", "00000001", "00000002")}s.q...{header("00000000", "00000000", "00000001", "00000000", "0000000b")}TRAILER!!!...."
+    if not got.equals(expected) {
+        print("expected: {expected}")
+        print("got:      {got}")
+    }
+    assert(got.equals(expected), "a symbolic link's header and data")
+    // The text is any bytes but a NUL, and as long as a path.
+    var run = StringBuilder()
+    var k = 0
+    while k < 4096 {
+        try! run.append("y")
+        k = k + 1
+    }
+    assert(refusal("\{ path = \"/l\", symlink = \"{run.build()}\" \}").is_empty(), "a text of a path's length")
+}
+
+func symbolic_link_refusals() {
+    let ok = "\{ path = \"/a\", file = \"f\" \}"
+    expect_refusal("\{ path = \"/s\", symlink = \"\" \}", "the symbolic link `/s` has no text")
+    expect_refusal("\{ path = \"/s\", symlink = \"a\\u0000b\" \}", "the text of the symbolic link `/s` has a NUL")
+    var run = StringBuilder()
+    var k = 0
+    while k < 4097 {
+        try! run.append("y")
+        k = k + 1
+    }
+    expect_refusal("\{ path = \"/s\", symlink = \"{run.build()}\" \}", "the text of the symbolic link `/s` is 4097 bytes")
+    expect_refusal("\{ path = \"/s\", symlink = \"a\", mode = 0o777 \}", "the symbolic link `/s` states a `mode`")
+    expect_refusal("\{ path = \"/s\", symlink = \"a\", std = true \}", "`std` of `/s` is on an entry that is not a package")
+    expect_refusal("\{ path = \"/s\", symlink = 5 \}", "string")
+    expect_refusal("{ok}, \{ path = \"/s\", symlink = \"a\", file = \"f\" \}", "has 2 of `package`, `link`, `symlink`, `dir` and `file`")
+    expect_refusal("{ok}, \{ path = \"/s\", symlink = \"a\" \}, \{ path = \"/l\", link = \"/s\" \}", "the link `/l` names `/s`, a symbolic link")
+    expect_refusal("\{ path = \"/s\", symlink = \"a\" \}, \{ path = \"/s/b\", file = \"f\" \}", "the archive path `/s/b` is under `/s`")
+    expect_refusal("\{ path = \"/s\", symlink = \"a\" \}, \{ path = \"/s\", symlink = \"b\" \}", "the archive path `/s` is given twice")
+}
+
 func main() {
+    symbolic_links()
+    symbolic_link_refusals()
     read_ok_and_modes()
     golden_bytes()
     directories_and_order()

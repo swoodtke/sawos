@@ -717,7 +717,7 @@ directory the entries' paths run through is in the archive, whether it is
 listed or not. Every id and device number in it is 0, a directory has two
 links and a file as many as it has names; a file's names follow each other and
 only the last carries the data, as `cpio` writes hard links. The time of every
-file, directory and link is the `time` its entry states, else the archive's
+file, directory and link (a hard link has its file's) is the `time` its entry states, else the archive's
 `time`, else 0 (1970-01-01): an image that states none comes out as it always
 has, and an image comes out the same from the same tree, since no file takes
 the time it was built at. The file server answers it as the modification,
@@ -744,27 +744,33 @@ change and access time, with 0 nanoseconds.
 
 ### `[archive] files`
 
-One entry of `files`. Exactly one of `package`, `link`, `dir` and `file`.
+One entry of `files`. Exactly one of `package`, `link`, `symlink`, `dir` and
+`file`.
 
 - `path` -- path, required. The entry's canonical absolute path in the
   archive (no `.`, `..`, empty component or trailing `/`, each component at
   most 255 bytes, the whole at most 4096). A path appears once, and nothing
   lies under a file.
 - `time` -- string, optional. The entry's time, written as `[archive]`'s `time`
-  is: a file, a package or a directory. A directory the paths run through has
-  the archive's time. Not on a `link`, which is its file and has the file's.
+  is: a file, a package, a directory or a `symlink`. A directory the paths run
+  through has the archive's time. Not on a `link`, which is its file and has the
+  file's.
 - `package` -- path, optional. A package, in the form of a process's
   `package`, which the builder builds and whose image is the entry's bytes.
   Mode 0o755.
 - `link` -- path, optional. The `path` of a `package` or `file` entry, which
   this entry is a hard link to. It takes that entry's mode, and a link to a
-  link or a directory is refused.
+  link, a symbolic link or a directory is refused.
+- `symlink` -- string, optional. A symbolic link whose text is this value: 1 to
+  4096 bytes, none a NUL. Nothing reads the text at build time, so it may name
+  what the archive does not hold. Mode 0o777, one name, its own time, and no
+  `mode`. Nothing lies under it.
 - `dir` -- boolean, optional. `true` for a directory. Mode 0o755. A mount
   point is one.
 - `file` -- path, optional. A host file, in the form of a process's `package`,
   whose bytes are the entry's. Mode 0o644.
 - `mode` -- integer, optional. The permission bits, at most 0o7777. Not on a
-  `link`.
+  `link` or a `symlink`.
 - `std` -- boolean, optional, only on a `package`. `true` builds the package as
   an ordinary Saw program over the standard library, as `procd` runs it: the
   package is the one a Mac builds with `blade build`, with no `[sos]` table, no

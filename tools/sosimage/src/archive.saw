@@ -2,11 +2,12 @@
 //! "newc" bytes the builder writes from it, which the stock root hands to the
 //! image's file server as a read-only `Memory` (a `blob` record).
 //!
-//! An entry is one of four things, each at an absolute canonical path
+//! An entry is one of five things, each at an absolute canonical path
 //! (`sosimage.rules.namespace_path_fault`): a built package's sosimg
 //! (`package`, mode 0o755 unless it states one), a host file (`file`, 0o644),
-//! a directory (`dir = true`, 0o755) or a hard link to one of the first two
-//! (`link`, which names that entry's path and takes its mode). `mode` is the
+//! a directory (`dir = true`, 0o755), a hard link to one of the first two
+//! (`link`, which names that entry's path and takes its mode) or a symbolic
+//! link (`symlink`, whose text is the entry's data, mode 0o777). `mode` is the
 //! permission bits, at most 0o7777. A directory the archive's paths run
 //! through is in the archive whether it is stated or not, so a stated one only
 //! sets its mode and makes an empty one, as a mount point is.
@@ -27,6 +28,11 @@
 //! description lists the entries in, a file's links following the file. After
 //! the last entry comes the trailer, `TRAILER!!!`.
 //!
+//! A symbolic link's text is any 1 to 4096 bytes but a NUL (a TOML string, so
+//! UTF-8 here), which nothing reads or follows at build time: it may name
+//! what the archive does not hold, as it may in any file system. It has one
+//! name, its own inode and its own time, and nothing lies under it.
+//!
 //! A `package` entry may say `std = true`: the package is an ordinary Saw
 //! program, with no `[sos]` table and no word of this system, and the builder
 //! builds it over the runtime of `rt/stdport` (`sosimage.package.build_std`).
@@ -37,9 +43,10 @@
 //!
 //! Refused by name: a path that is not canonical and absolute, or is `/`; a
 //! path two entries give; an entry that is not exactly one of `package`,
-//! `link`, `dir` and `file`, a `dir` that is not `true`, a `mode` past 0o7777
-//! or on a link; a link whose target is no entry, is a directory or is a link
-//! itself; a file or package with an entry under its path; a `time` that is
+//! `link`, `symlink`, `dir` and `file`, a `dir` that is not `true`, a `mode`
+//! past 0o7777 or on a link or a symbolic link; a symbolic link of no text, of
+//! more than a path's bytes or with a NUL in it; a link whose target is no
+//! entry, is a directory, a symbolic link or is a link itself; a file or package with an entry under its path; a `time` that is
 //! none of the two forms, names a day or a second that does not exist, or is
 //! before 1970 or past what 32 bits hold; a `time` on a link.
 
@@ -56,6 +63,8 @@ public enum ArchiveKind {
     case Package,
     /// A hard link to a package or a file.
     case Link,
+    /// A symbolic link: its text is the entry's `source`.
+    case Symlink,
     /// A directory.
     case Dir,
     /// A host file's bytes.
@@ -71,8 +80,8 @@ public struct ArchiveEntry {
     path: String
     kind: ArchiveKind
     /// The package or the host file, as the image writes it (`sawos:PATH`, or
-    /// a path from the product's root), or the path a link names; empty for a
-    /// directory.
+    /// a path from the product's root), or the path a link names, or the text a
+    /// symbolic link has; empty for a directory.
     source: String
     /// The permission bits.
     mode: UInt32
@@ -98,6 +107,8 @@ public struct ArchiveNode {
     /// The permission bits.
     mode: UInt32
     dir: Bool
+    /// Whether the name is a symbolic link, whose `data` is its text.
+    symlink: Bool
     ino: Int
     nlink: Int
     /// The modification time in seconds.
@@ -120,6 +131,10 @@ static DIR_MODE: UInt32 = 0x1ED
 static PACKAGE_MODE: UInt32 = 0x1ED
 static FILE_MODE: UInt32 = 0x1A4
 static MODE_MAX: UInt64 = 0xFFF
+/// A symbolic link's permission bits: all of them, as Linux has it.
+static SYMLINK_MODE: UInt32 = 0x1FF
+/// The most bytes of a symbolic link's text: a path's.
+static SYMLINK_MAX: Int = 4096
 
 /// A std program's main stack when its entry states none: 1 MiB, which a
 /// program that runs on a Mac with room to spare also runs in here.
@@ -135,6 +150,7 @@ public static STACK_GRAIN: UInt64 = 4096
 /// The file-type bits of a directory and of a regular file.
 static TYPE_DIR: UInt64 = 0x4000
 static TYPE_FILE: UInt64 = 0x8000
+static TYPE_LINK: UInt64 = 0xA000
 
 /// The keys of `[archive]`.
 public func archive_table_keys() -> Vector<String> {
@@ -143,7 +159,7 @@ public func archive_table_keys() -> Vector<String> {
 
 /// The keys of one `[archive] files` entry.
 public func archive_entry_keys() -> Vector<String> {
-    ["path", "package", "link", "dir", "file", "mode", "std", "stack", "time"]
+    ["path", "package", "link", "symlink", "dir", "file", "mode", "std", "stack", "time"]
 }
 
 /// Reads `[archive]`: its `files`, in file order, each held to the rules above.
@@ -215,6 +231,28 @@ func read_entry(e: &TomlTable, file: String) -> Result<ArchiveEntry, BuildError>
                            "the link target `{source}` of `{path}` {target_fault}: a link names its file by its canonical absolute path")
         }
     }
+    if e.contains("symlink") {
+        stated = stated + 1
+        kind = ArchiveKind.Symlink
+        source = try text(&e, "symlink", file)
+        mode = SYMLINK_MODE
+        if source.is_empty() {
+            return refused(file, where_is(&e, "symlink"),
+                           "the symbolic link `{path}` has no text: a link names something")
+        }
+        if source.len() > SYMLINK_MAX {
+            return refused(file, where_is(&e, "symlink"),
+                           "the text of the symbolic link `{path}` is {source.len()} bytes: a path is at most {SYMLINK_MAX}")
+        }
+        var b = 0
+        while b < source.len() {
+            if source.byte_at(b) == 0 {
+                return refused(file, where_is(&e, "symlink"),
+                               "the text of the symbolic link `{path}` has a NUL: a path's bytes end there")
+            }
+            b = b + 1
+        }
+    }
     if e.contains("dir") {
         stated = stated + 1
         kind = ArchiveKind.Dir
@@ -231,12 +269,16 @@ func read_entry(e: &TomlTable, file: String) -> Result<ArchiveEntry, BuildError>
     }
     if stated != 1 {
         return refused(file, at,
-                       "the archive entry `{path}` has {stated} of `package`, `link`, `dir` and `file`; it has exactly one")
+                       "the archive entry `{path}` has {stated} of `package`, `link`, `symlink`, `dir` and `file`; it has exactly one")
     }
     if e.contains("mode") {
         if kind == ArchiveKind.Link {
             return refused(file, where_is(&e, "mode"),
                            "the link `{path}` states a `mode`: a hard link is its file, and has the file's")
+        }
+        if kind == ArchiveKind.Symlink {
+            return refused(file, where_is(&e, "mode"),
+                           "the symbolic link `{path}` states a `mode`: a link's is 0o777")
         }
         let word = try size(&e, "mode", 4, file, "an [archive] entry")
         if word > MODE_MAX {
@@ -474,6 +516,10 @@ public func check_entries_skipping(entries: &Vector<ArchiveEntry>, file: String,
                 return refused_entry(file, &entry,
                                      "the link `{entry.path}` names `{entry.source}`, a directory: a hard link is to a file")
             }
+            if target.kind == ArchiveKind.Symlink {
+                return refused_entry(file, &entry,
+                                     "the link `{entry.path}` names `{entry.source}`, a symbolic link: a hard link is to a file")
+            }
         }
         i = i + 1
     }
@@ -490,7 +536,7 @@ public func check_entries_skipping(entries: &Vector<ArchiveEntry>, file: String,
             j = j + 1
             if other.path.starts_with("{entry.path}/") {
                 return refused_entry(file, &other,
-                                     "the archive path `{other.path}` is under `{entry.path}`, at {entry_place(file, &entry)}, which is a file")
+                                     "the archive path `{other.path}` is under `{entry.path}`, at {entry_place(file, &entry)}, which is a file or a link")
             }
         }
     }
@@ -612,7 +658,16 @@ public func archive_nodes(entries: &Vector<ArchiveEntry>, contents: &Vector<Data
     var i = 0
     while i < entries.len() {
         let entry = entries.get(i)!
-        let data = contents.get(i) ?? empty()
+        var data = contents.get(i) ?? empty()
+        // A symbolic link's bytes are its text, whatever the contents say.
+        if entry.kind == ArchiveKind.Symlink {
+            data = empty()
+            var t = 0
+            while t < entry.source.len() {
+                try! data.push(entry.source.byte_at(t))
+                t = t + 1
+            }
+        }
         i = i + 1
         if entry.kind == ArchiveKind.Link {
             continue
@@ -646,7 +701,8 @@ public func archive_nodes(entries: &Vector<ArchiveEntry>, contents: &Vector<Data
             let name = names.get(n) ?? ""
             let last = n + 1 == names.len()
             try! out.push(ArchiveNode(name: name.substring(1, name.len()), mode: entry.mode,
-                                      dir: false, ino: number, nlink: names.len(),
+                                      dir: false, symlink: entry.kind == ArchiveKind.Symlink,
+                                      ino: number, nlink: names.len(),
                                       time: if entry.timed { entry.time } else { time },
                                       data: if last { data } else { empty() }))
             n = n + 1
@@ -674,7 +730,7 @@ func put_dir(out: &var Vector<ArchiveNode>, written: &var Vector<String>, inode:
     }
     try! written.push(path)
     try! out.push(ArchiveNode(name: path.substring(1, path.len()), mode: dir_mode(&entries, path),
-                              dir: true, ino: inode, nlink: 2, time: dir_time(&entries, path, time),
+                              dir: true, symlink: false, ino: inode, nlink: 2, time: dir_time(&entries, path, time),
                               data: empty()))
     inode = inode + 1
 }
@@ -744,7 +800,9 @@ public func newc(nodes: &Vector<ArchiveNode>) -> Result<Data, BuildError> {
         if node.data.len() > 0xFFFF_FFFF {
             return BuildError(message: "the archive file /{node.name} is {node.data.len()} bytes, past what a newc header's size holds")
         }
-        let type_bits = if node.dir { TYPE_DIR } else { TYPE_FILE }
+        var type_bits = TYPE_FILE
+        if node.dir { type_bits = TYPE_DIR }
+        if node.symlink { type_bits = TYPE_LINK }
         put_entry(&var out, node.name, type_bits | (node.mode as UInt64), node.ino, node.nlink,
                   node.time, &node.data)
     }
