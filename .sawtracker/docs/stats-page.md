@@ -157,6 +157,14 @@ On the ESP32-S3 the raw counter at level `threads` is the system timer's; `CCOUN
 is one instruction, but 32 bits (18 s at 240 MHz) and each core's own, so it would
 serve for a stint between ticks alone. That is for the day somebody needs it.
 
+**The label has an op of its own** (added on Dec 31 by the lead while SO-487 was
+begun; not a ruling of the owner's). Section 3.7 gives it to `ProcessCreate` as an
+optional buffer, and that op has no argument left: the image, the memory and the
+source of the ceilings are the three a call carries. So `ProcessOp.Label` gives it,
+once, before the process starts. What Section 3.7 decides stands: the creator names
+the process before it runs, in at most fifteen bytes, and a label gives no
+authority. Root names its children and `procd` its programs in the same unit.
+
 ## 1. What I ran, read and supposed
 
 **(ran)**: I built it or ran it here. **(read)**: it is in the source or in a
