@@ -8,23 +8,34 @@
 //! body is gone.
 //!
 //! This module names `kcore.mem` (the alignment arithmetic), `kcore.diag` (the
-//! kernel-bug report) and the HAL, and is named by the trap path, the stats op,
+//! kernel-bug report), the HAL and the build's `kstats` module (the stats key
+//! and the rows an image sized the page to), and is named by the trap path, the stats op,
 //! the process reset and the map op. Everything that writes a column is above
 //! it and nothing it calls can reach back, the same test `mem` and `diag` pass.
 //! That is why it sits down beside them rather than inside `pslot` (tables, no
 //! work) or `dispatch` (at the top, which would make the loader's boot-time
 //! publish an upward reach).
 //!
+//! # The key
+//!
+//! `kstats.STATS_KEPT` is the build's stats key. At `off` no part of this
+//! module exists in the kernel: every function below is empty, the storage is
+//! referenced by none, and the two ops that read the page answer `NoResource`.
+//! Quotas and the pool's pinned bytes are kept elsewhere (the process's ledger
+//! and `Memory.pinned_bytes`); the `pinned` column is a copy for readers of the
+//! page, so nothing else needs it.
+//!
 //! # Capacity
 //!
-//! The region has `PROT_DOMAIN_SLOTS` rows, keyed by body. A region sized to
-//! the compiled floor would silently stop counting donated bodies, since a body
-//! with no row has nowhere to count. `alloc_process` scans the bodies to
-//! `process_slots_usable()` =
-//! `min(processes().capacity(), hal.PROT_DOMAIN_SLOTS)`, so `PROT_DOMAIN_SLOTS`
-//! is a ceiling on the body index the machine can ever hand out (donation
-//! raises the capacity, not that). A region with that many rows therefore has a
-//! row for every live process that can ever exist on this build.
+//! The region has `kstats.STATS_PROCESSES` rows, keyed by body: the bodies an
+//! image raises its limits to when the builder sized the page, and otherwise
+//! `PROT_DOMAIN_SLOTS`, the ceiling on the body index the machine can ever hand
+//! out (`alloc_process` scans the bodies to `process_slots_usable()` =
+//! `min(processes().capacity(), hal.PROT_DOMAIN_SLOTS)`; donation raises the
+//! capacity, not that). A body past the rows, which a donation at run time can
+//! reach, is charged to one spare row after them, which every such body shares
+//! and whose numbers belong to no one in particular, so that no trap has
+//! nowhere to count.
 //!
 //! The cost is `.bss` only: an all-zero static is zerofill, so the image
 //! carries none of it.
@@ -36,6 +47,8 @@ import sosabi.{StatsRow, StatsRegionHeader, STATS_REGION_VERSION,
                PROCESS_STATS_INTERRUPTS_SLOT, PROCESS_STATS_FAULTS_SLOT,
                PROCESS_STATS_PID_SLOT,
                PROCESS_STATS_PINNED_SLOT}
+
+import kstats.{STATS_KEPT, STATS_PROCESSES}
 
 import kcore.limits.{BodyIndex}
 import kcore.mem.{align_up}
@@ -80,39 +93,38 @@ static ROW_DOUBLEWORDS: Int = PROCESS_STATS_RECORD_DOUBLEWORDS
 static_assert(sizeof<StatsRow>() == ROW_DOUBLEWORDS * DOUBLEWORD_BYTES,
               "a row's doubleword count must match the struct sosabi publishes")
 
+/// Whether this build keeps the page: the stats key's level.
+public(package) static STATS_ON: Bool = STATS_KEPT == 1
+
 /// How many rows the region publishes: one per process body this build can ever
-/// hand out. See the capacity argument in the module header.
-public(package) static STATS_ROWS: Int = hal.PROT_DOMAIN_SLOTS
+/// hand out, or none at `off`. See the capacity argument in the module header.
+public(package) static STATS_ROWS: Int = STATS_KEPT * STATS_PROCESSES
 
-/// The alignment and granularity the region is placed and sized at when it is
-/// mapped, as a compile-time bound.
-///
-/// It is the coarsest `PROT_GRAIN` any target in this tree publishes, and a
-/// constant because a storage size has to fold. The runtime arithmetic below
-/// aligns to `hal.PROT_GRAIN`, so the region a caller maps is exactly as tight
-/// as the hardware allows. This constant sizes the slack the static carries so
-/// that an aligned base exists inside it at all; the assert below keeps it true
-/// as targets are added.
-static REGION_ALIGN: Int = 4096
+/// Rows the storage holds: the published ones and the spare that bodies past
+/// them share.
+static STORED_ROWS: Int = STATS_KEPT * (STATS_PROCESSES + 1)
 
-static_assert(hal.PROT_GRAIN <= 4096,
-              "the stats region's compiled slack must cover this profile's protection grain")
+/// The alignment the region is placed and sized at when it is mapped: the
+/// protection grain of the target, so the storage carries exactly the slack an
+/// aligned base needs.
+static REGION_ALIGN: Int = hal.PROT_GRAIN as Int
 
-static_assert((REGION_ALIGN % DOUBLEWORD_BYTES) == 0,
-              "the region's alignment must be a whole number of doublewords")
+static_assert((REGION_ALIGN % DOUBLEWORD_BYTES) == 0
+              || (DOUBLEWORD_BYTES % REGION_ALIGN) == 0,
+              "the region's alignment and a doubleword must divide one another")
 
-/// The published region's own size — header plus every row.
-static LIVE_DOUBLEWORDS: Int = HEADER_DOUBLEWORDS + STATS_ROWS * ROW_DOUBLEWORDS
+/// The region's own size, header and every stored row, or none at `off`.
+static LIVE_DOUBLEWORDS: Int = STATS_KEPT * HEADER_DOUBLEWORDS + STORED_ROWS * ROW_DOUBLEWORDS
 static LIVE_BYTES: Int = LIVE_DOUBLEWORDS * DOUBLEWORD_BYTES
 
-/// The static's size: the mapped span rounded up to the coarsest grain, plus
-/// one more grain so an aligned base is reachable wherever the linker lands the
-/// array. A caller never sees a byte the kernel did not mean to publish: the
-/// tail of the last granule is the region's own storage, so rounding the span
-/// up leaks nothing. Written on one line because a `static` initializer may not
-/// wrap after the `=`.
-static STORAGE_BYTES: Int = ((LIVE_BYTES + REGION_ALIGN - 1) / REGION_ALIGN) * REGION_ALIGN + REGION_ALIGN
-static STORAGE_DOUBLEWORDS: Int = STORAGE_BYTES / DOUBLEWORD_BYTES
+/// The static's size: the mapped span rounded up to the grain, plus one more
+/// grain so an aligned base is reachable wherever the linker lands the array.
+/// A caller never sees a byte the kernel did not mean to publish: the tail of
+/// the last granule is the region's own storage, so rounding the span up leaks
+/// nothing. One doubleword at `off`, which nothing refers to. Written on one
+/// line because a `static` initializer may not wrap after the `=`.
+static STORAGE_BYTES: Int = STATS_KEPT * (((LIVE_BYTES + REGION_ALIGN - 1) / REGION_ALIGN) * REGION_ALIGN + REGION_ALIGN) + (1 - STATS_KEPT) * DOUBLEWORD_BYTES
+static STORAGE_DOUBLEWORDS: Int = (STORAGE_BYTES + DOUBLEWORD_BYTES - 1) / DOUBLEWORD_BYTES
 
 /// The region itself. An `unsafe static var` rather than a `Once` or an
 /// `Atomic`: it is compound state mutated throughout, its consistency spans
@@ -170,6 +182,9 @@ func stats_region_base() unsafe -> UInt {
 /// mapping. `hal.virt_to_phys` is the identity where the two coincide, so this
 /// is one spelling everywhere.
 public(package) func stats_region_phys() -> UInt {
+    if not STATS_ON {
+        return 0
+    }
     hal.virt_to_phys(stats_region_base())
 }
 
@@ -189,28 +204,52 @@ func column_at(first: Int, row: BodyIndex, column: Int) -> Int {
     first + HEADER_DOUBLEWORDS + row * ROW_DOUBLEWORDS + column
 }
 
-/// Is there a row for this body? Structurally always (see the module header's
-/// capacity argument), so `false` is the kernel disagreeing with its own wall:
-/// a kernel bug, reported as one rather than absorbed. `fatal_kernel` stops the
-/// machine and is not declared `-> Never`, so every caller exits its own scope
-/// after it.
+/// Is this a body the machine can hand out? Structurally always (see the module
+/// header's capacity argument), so `false` is the kernel disagreeing with its
+/// own wall: a kernel bug, reported as one rather than absorbed.
+/// `fatal_kernel` stops the machine and is not declared `-> Never`, so every
+/// caller exits its own scope after it.
 func row_ok(row: BodyIndex) -> Bool {
-    if row < 0 || row >= STATS_ROWS {
+    if row < 0 || row >= hal.PROT_DOMAIN_SLOTS {
         return false
     }
     true
+}
+
+/// The row a body is counted in: its own, or the spare one after the
+/// published rows for a body an image's rows do not reach.
+func counted_row(row: BodyIndex) -> BodyIndex {
+    if row < STATS_ROWS {
+        return row
+    }
+    BodyIndex(STATS_ROWS)
+}
+
+/// Whether `row`'s body has a row of its own in the page: false at `off`, and
+/// for a body past the published rows, which counts in the spare row.
+public(package) func stats_counted(row: BodyIndex) -> Bool {
+    STATS_ON && row < STATS_ROWS
 }
 
 /// Which doubleword of the storage `row`'s first column sits at, for a trap
 /// to charge: the trap path asks once per entry and adds the column's slot to
 /// it for each count (`stats_bump_at`).
 public(package) func stats_row_at(row: BodyIndex) -> Int {
+    if not STATS_ON {
+        return 0
+    }
     if not row_ok(row) {
         fatal_kernel("a trap was charged to a process body with no stats row",
                      row as UInt)
         return 0
     }
-    column_at(stats_first(), row, 0)
+    let counted = counted_row(row)
+    if counted > STATS_ROWS {
+        fatal_kernel("a trap was charged beyond the stats page's spare row",
+                     row as UInt)
+        return 0
+    }
+    column_at(stats_first(), counted, 0)
 }
 
 /// Add one to the doubleword `at` of the storage, a column of the row
@@ -219,33 +258,48 @@ public(package) func stats_row_at(row: BodyIndex) -> Int {
 /// One load and one store, which is why the write side does not go through a
 /// typed overlay (see the section header above).
 public(package) func stats_bump_at(at: Int) unsafe {
+    if not STATS_ON {
+        return
+    }
     STATS_STORAGE[at] = STATS_STORAGE[at] + 1
 }
 
 /// Read `row`'s five columns out of the region: what `ProcessOp.Stats` answers
-/// with, from the one storage rather than from a copy of it.
+/// with, from the one storage rather than from a copy of it. Zeros at `off`,
+/// where the op that asks does not answer.
 public(package) func stats_read(row: BodyIndex) unsafe -> StatsRow {
+    let none = StatsRow(syscalls: 0, interrupts: 0, faults: 0, pid: 0,
+                        pinned: 0)
+    if not STATS_ON {
+        return none
+    }
     if not row_ok(row) {
         fatal_kernel("stats were asked for a process body with no row", row as UInt)
-        return StatsRow(syscalls: 0, interrupts: 0, faults: 0, pid: 0,
-                        pinned: 0)
+        return none
     }
     let first = stats_first()
-    StatsRow(syscalls: STATS_STORAGE[column_at(first, row, PROCESS_STATS_SYSCALLS_SLOT)],
-             interrupts: STATS_STORAGE[column_at(first, row, PROCESS_STATS_INTERRUPTS_SLOT)],
-             faults: STATS_STORAGE[column_at(first, row,
+    let counted = counted_row(row)
+    StatsRow(syscalls: STATS_STORAGE[column_at(first, counted, PROCESS_STATS_SYSCALLS_SLOT)],
+             interrupts: STATS_STORAGE[column_at(first, counted, PROCESS_STATS_INTERRUPTS_SLOT)],
+             faults: STATS_STORAGE[column_at(first, counted,
                                              PROCESS_STATS_FAULTS_SLOT)],
-             pid: STATS_STORAGE[column_at(first, row, PROCESS_STATS_PID_SLOT)],
-             pinned: STATS_STORAGE[column_at(first, row,
+             pid: STATS_STORAGE[column_at(first, counted, PROCESS_STATS_PID_SLOT)],
+             pinned: STATS_STORAGE[column_at(first, counted,
                                              PROCESS_STATS_PINNED_SLOT)])
 }
 
 /// Zero `row`'s columns. A process create does this so a reused body never
 /// inherits its predecessor's traffic (the rule `sosabi`'s record block
-/// states).
+/// states). The spare row is shared and is left as it is.
 public(package) func stats_clear(row: BodyIndex) unsafe {
+    if not STATS_ON {
+        return
+    }
     if not row_ok(row) {
         fatal_kernel("stats were cleared for a process body with no row", row as UInt)
+        return
+    }
+    if row >= STATS_ROWS {
         return
     }
     let first = stats_first()
@@ -258,12 +312,15 @@ public(package) func stats_clear(row: BodyIndex) unsafe {
 /// Raise `row`'s `pinned` column by `bytes`: a `Pin` by the process in the
 /// body.
 public(package) func stats_pin_raise(row: BodyIndex, bytes: UInt) unsafe {
+    if not STATS_ON {
+        return
+    }
     if not row_ok(row) {
         fatal_kernel("a pin was charged to a process body with no stats row",
                      row as UInt)
         return
     }
-    let at = column_at(stats_first(), row, PROCESS_STATS_PINNED_SLOT)
+    let at = column_at(stats_first(), counted_row(row), PROCESS_STATS_PINNED_SLOT)
     STATS_STORAGE[at] = STATS_STORAGE[at] + (bytes as UInt64)
 }
 
@@ -271,12 +328,15 @@ public(package) func stats_pin_raise(row: BodyIndex, bytes: UInt) unsafe {
 /// process in the body pinned. The column only ever holds what its own pins
 /// raised, so a lowering past zero is the kernel disagreeing with itself.
 public(package) func stats_pin_lower(row: BodyIndex, bytes: UInt) unsafe {
+    if not STATS_ON {
+        return
+    }
     if not row_ok(row) {
         fatal_kernel("an unpin was charged to a process body with no stats row",
                      row as UInt)
         return
     }
-    let at = column_at(stats_first(), row, PROCESS_STATS_PINNED_SLOT)
+    let at = column_at(stats_first(), counted_row(row), PROCESS_STATS_PINNED_SLOT)
     if STATS_STORAGE[at] < (bytes as UInt64) {
         fatal_kernel("an unpin lowered a pinned column below zero", row as UInt)
         return
@@ -286,10 +346,17 @@ public(package) func stats_pin_lower(row: BodyIndex, bytes: UInt) unsafe {
 
 /// Write `pid` into `row`'s pid column: the process now occupying the body.
 /// A create does this after `stats_clear`, and the death leaves it in place.
+/// The spare row is shared and names no one.
 public(package) func stats_name(row: BodyIndex, pid: UInt64) unsafe {
+    if not STATS_ON {
+        return
+    }
     if not row_ok(row) {
         fatal_kernel("a pid was written to a process body with no stats row",
                      row as UInt)
+        return
+    }
+    if row >= STATS_ROWS {
         return
     }
     STATS_STORAGE[column_at(stats_first(), row, PROCESS_STATS_PID_SLOT)] = pid
@@ -306,6 +373,9 @@ public(package) func stats_name(row: BodyIndex, pid: UInt64) unsafe {
 /// move the whole region, every row of it, out of `.bss` and into the image.
 /// A few stores at boot buy that back.
 public(package) func stats_publish() unsafe {
+    if not STATS_ON {
+        return
+    }
     let first = stats_first()
     STATS_STORAGE[first + HEADER_VERSION_SLOT] = STATS_REGION_VERSION
     STATS_STORAGE[first + HEADER_ROWS_SLOT] = STATS_ROWS as UInt64

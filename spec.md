@@ -2793,6 +2793,21 @@ another process's counters. Three things about the region:
   nothing that owns it — a Memory onto kernel storage could be given, mapped
   elsewhere and donated. The row permits read only, so by §2.2's buffer
   rule it is a legal source and never a destination.
+- **The build keeps the page, or not.** The build key `stats` has the levels
+  `off` and `rows`. At `off` the kernel has no page, no counter and no store
+  at a trap or a create, and `ProcessOp.Stats` and `SystemOp.StatsRegionMap`
+  answer `NoResource`; the pinned bytes of a pool (§2.5) and every quota are
+  kept without it. At `rows` the page has a row for each process body an
+  image raises its limits to, or for each the board can hold when the image
+  states no total of bodies; a body past them, which a donation at run time
+  can reach, is counted in one spare row they share, which no process owns:
+  `ProcessOp.Stats` answers `NoResource` for that process, alive and after its
+  end (its record keeps that it had no row), and `StatsRegion.mine()` answers
+  `NoResource` for its own row. A process's pid is no statistic and does not
+  wait for the page: `ProcessOp.Death` answers a process that has not died with
+  the `Running` word and its pid at every level, and `Process.pid()` reads it
+  from that, with `ProcessRight.Death`, which the handle `ProcessSelf` mints
+  carries unless a Process ceiling takes it away.
 - **`rows` is a capacity, not a census.** There is a row for every body the
   build can hand out, not for every record. A row for an unoccupied body reads
   whatever its last occupant left until a create zeroes it, and v1 publishes no

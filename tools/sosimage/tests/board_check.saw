@@ -17,7 +17,7 @@ import sosimage.boardcheck.{CacheFacts, HalFacts, check_board, check_board_cache
 import sosimage.build.{build_kernel, ensure_directory}
 import sosimage.kernel.{KernelFacts}
 import sosimage.imagefile.{ImageFile}
-import sosimage.product.{image_limits, key_line, keyed_profile, rooted_profile}
+import sosimage.product.{image_limits, key_line, keyed_profile, rooted_profile, sized_profile, stated_bodies}
 import sosimage.board.{LimitsSpec, NamedCount}
 import sosimage.profile.{Profile}
 import sosimage.tool.{read_text, write_lines}
@@ -52,7 +52,7 @@ func sawc_argv() -> String {
 }
 
 func virt_modules() -> String {
-    "\"kcore=../../kernel/core\", \"hal=../../hal/riscv32/kernel\", \"imgformat=../../.sawlang/libs/imgformat/src\", \"sosrt=../../rt/common/src\", \"sosabi=../../kernel/abi/src\", \"rv32core=../../hal/riscv32-common/kernel\""
+    "\"kcore=../../kernel/core\", \"hal=../../hal/riscv32/kernel\", \"imgformat=../../.sawlang/libs/imgformat/src\", \"sosrt=../../rt/common/src\", \"sosabi=../../kernel/abi/src\", \"rv32core=../../hal/riscv32-common/kernel\", \"kstats=../../kernel/keys/stats-rows\""
 }
 
 func virt_profile(cc_args: String, modules: String, extra: String) -> Profile {
@@ -113,7 +113,7 @@ func s3_args() -> String {
 }
 
 func s3_modules(clock: String) -> String {
-    "\"kcore=../../kernel/core\", \"hal=../../hal/xtensa-esp32s3/kernel\", \"xtcore=../../hal/xtensa-common/kernel\", \"s3clock=../../hal/xtensa-esp32s3/keys/{clock}\", \"s3flash=../../hal/xtensa-esp32s3/keys/flash-rom\", \"s3stall=../../hal/xtensa-esp32s3/keys/stall-off\", \"xtprof=../../hal/xtensa-common/keys/prof-off\", \"s3console=../../hal/xtensa-esp32s3/keys/console-rom\", \"s3clockkit=../../hal/xtensa-esp32s3/keys/clock-common\", \"s3flashkit=../../hal/xtensa-esp32s3/keys/flash-common\", \"s3consolekit=../../hal/xtensa-esp32s3/keys/console-common\", \"s3dbias=../../hal/xtensa-esp32s3/dbias/src\", \"s3root=../../hal/xtensa-esp32s3/rootregion\""
+    "\"kcore=../../kernel/core\", \"hal=../../hal/xtensa-esp32s3/kernel\", \"xtcore=../../hal/xtensa-common/kernel\", \"s3clock=../../hal/xtensa-esp32s3/keys/{clock}\", \"s3flash=../../hal/xtensa-esp32s3/keys/flash-rom\", \"s3stall=../../hal/xtensa-esp32s3/keys/stall-off\", \"xtprof=../../hal/xtensa-common/keys/prof-off\", \"kstats=../../kernel/keys/stats-off\", \"s3console=../../hal/xtensa-esp32s3/keys/console-rom\", \"s3clockkit=../../hal/xtensa-esp32s3/keys/clock-common\", \"s3flashkit=../../hal/xtensa-esp32s3/keys/flash-common\", \"s3consolekit=../../hal/xtensa-esp32s3/keys/console-common\", \"s3dbias=../../hal/xtensa-esp32s3/dbias/src\", \"s3root=../../hal/xtensa-esp32s3/rootregion\""
 }
 
 func s3_flash(bytes: String, ibus: String, dbus: String, window: String) -> String {
@@ -380,6 +380,40 @@ func main() {
                               "the unmapped module's message: {e.message}")
     }
 
+    // The stats key's module: a profile at `rows` is given a module that sizes
+    // the page to the bodies the image raises its limits to, a profile at
+    // `off` or an image that raises none is left as it is, and nothing is
+    // written for them.
+    let page_dir = ".build/stats-page-test"
+    let at_rows = s3_profile(s3_modules("clock-rom").replace("kernel/keys/stats-off", "kernel/keys/stats-rows"), layout)
+    let sized = try! sized_profile(&at_rows, 5, page_dir)
+    assert(sized.module_paths.join(" ").equals(
+               at_rows.module_paths.join(" ").replace("kstats=../../kernel/keys/stats-rows", "kstats={page_dir}")),
+           "the stats module mapped to the written directory")
+    let sized_text = try! read_text("{page_dir}/lib.saw")
+    assert(sized_text.contains("public static STATS_PROCESSES: Int = 5"),
+           "the module sizes the page to the image's bodies: {sized_text}")
+    assert(sized_text.contains("public static STATS_KEPT: Int = 1"), "the module keeps the page")
+    let none_dir = ".build/stats-page-none"
+    let at_off = s3_profile(s3_modules("clock-rom"), layout)
+    let still_off = try! sized_profile(&at_off, 5, none_dir)
+    assert(still_off.module_paths.join(" ").equals(at_off.module_paths.join(" ")),
+           "a profile at off is left as it is")
+    let still_whole = try! sized_profile(&at_rows, 0, none_dir)
+    assert(still_whole.module_paths.join(" ").equals(at_rows.module_paths.join(" ")),
+           "an image that raises no bodies keeps the page of the whole board")
+    var raised = Vector<LimitsSpec>()
+    assert(stated_bodies(&raised) == 0, "no limits state no bodies")
+    var board_default = LimitsSpec(totals: Vector<NamedCount>(), quota: Vector<NamedCount>())
+    try! board_default.totals.push(NamedCount(name: "waiters", value: 8))
+    try! board_default.totals.push(NamedCount(name: "processes", value: 8))
+    try! raised.push(move board_default)
+    assert(stated_bodies(&raised) == 8, "the board's total")
+    var five = LimitsSpec(totals: Vector<NamedCount>(), quota: Vector<NamedCount>())
+    try! five.totals.push(NamedCount(name: "processes", value: 5))
+    try! raised.push(move five)
+    assert(stated_bodies(&raised) == 5, "the image's total over the board's")
+
     // An image's build keys: each it states maps its module to the value's
     // directory, and the rest stay the profile's.
     let rom_profile = s3_profile(s3_modules("clock-rom"), layout)
@@ -639,7 +673,7 @@ func main() {
         case Ok(_) -> "",
         case Err(e) -> e.message
     }
-    assert(limits_v1.equals("the kernel object {staging}/limits_v1.o: `sos_image_limits` is version 1; this builder reads version 4"),
+    assert(limits_v1.equals("the kernel object {staging}/limits_v1.o: `sos_image_limits` is version 1; this builder reads version 5"),
            "a limits record of another version: {limits_v1}")
 
     // An image's limits over a board's defaults: totals become raises above
@@ -650,7 +684,7 @@ func main() {
         try! floors.push(4)
         k = k + 1
     }
-    let kernel = KernelFacts(word: 4, capacity: 255, thread_slab: 4095, extents: 4, records_per_body: 4, handles: 32,
+    let kernel = KernelFacts(word: 4, capacity: 255, thread_slab: 4095, stats_rows: 0, extents: 4, records_per_body: 4, handles: 32,
                              image_rows: 4, budget: 8, domains: 256, stride: 0, inflight: 16, handle_block: 16, table_blocks: 6, boot_set: 64,
                              floors: move floors, defaults: Vector<Int>(), units: Vector<Int>(),
                              aligns: Vector<Int>())

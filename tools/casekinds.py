@@ -542,6 +542,7 @@ SAME_AS_HOST_KEYS = {
 # The gate's keys, in the groups `docs/formats.md` lists them in.
 CASE_KEYS = {
     # what is built
+    "stats": text,
     "src": or_none(path),
     "root-pkg": path,
     "children": listed(path),
@@ -805,6 +806,7 @@ XTENSA_KEYS = {
     "sampler-pc-in": tuple_of(text, text, text),
     "symbols-present": listed(text),
     "symbols-absent": listed(text),
+    "symbol-size-at-most": listed(tuple_of(text, count)),
     "iram-hot": yes,
     # the runner's checks that boot nothing
     "iram-mutant": text,

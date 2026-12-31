@@ -1008,6 +1008,16 @@ directory the profile maps. An image's `[keys]` table has no fixed names, so
 it has no key list here: each key is one of its board's build keys, and each
 value one of that key's.
 
+Every board has the `stats` key, whose module `kstats` is a directory of
+`kernel/keys/`: at `off` the kernel keeps no stats page and `ProcessOp.Stats`
+and `SystemOp.StatsRegionMap` answer `NoResource`; at `rows` it keeps the page
+of the process table (`kernel/core/stats.saw`), with a row for each process
+body the image raises its limits to (the `processes` total of its `[limits]`,
+or the board's `[limits.default]`), and for each the board can hold when none
+states one. The runner's profiles keep `rows` on the arm64 and riscv32 boards
+and `off` on the ESP32-S3, its R8 and the ESP32; an image on those that reads
+the page states `stats = "rows"`.
+
 A board with `[hot]` also has the `hot` key, which chooses groups of kernel
 functions for the board's fast memory: `none`, `all`, or group names joined by
 `-` in the order the board's regions list them.
@@ -1525,6 +1535,11 @@ What is built:
 
 - `src` -- path, or `"none"`. Default: `kernel/main.saw`. The kernel's entry.
   `"none"` is a case that compiles no kernel.
+- `stats` -- string, optional. Default: `"rows"` on the arm64 and riscv32 boards
+  and `"off"` on the Xtensa ones. The kernel's stats key, which a case that
+  reads `ProcessOp.Stats` or the stats page states for a board whose default is
+  `off`; on the arm64 and riscv32 boards only `"rows"` is built (a case that
+  wants `off` there is an image whose `[keys]` says so).
 - `root-pkg` -- path, optional. The package of the root image.
 - `children` -- list of paths, optional. The packages of the child images, in
   the order of their rows.
@@ -2027,6 +2042,9 @@ What the linked image must show:
   spins in and the deepest that one calls: the sampler's `pc` lies in them.
 - `symbols-present` -- list of strings, optional. Symbols the kernel has.
 - `symbols-absent` -- list of strings, optional. Texts no symbol of it holds.
+- `symbol-size-at-most` -- list of arrays of a text and a count, optional. For
+  each, every symbol of the kernel that holds the text is at most that many
+  bytes, and one at least exists.
 - `iram-hot` -- flag, optional. The hot path's code lies in IRAM.
 
 The runner's checks that boot nothing:

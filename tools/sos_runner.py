@@ -204,6 +204,19 @@ SOSABI_MODULE = f"sosabi={SOSABI_DIR}"
 
 RT_COMMON_C_DIR = os.path.join(REPO_ROOT, "rt", "common_c")
 
+# The stats key's module, `kstats`, one directory for each level
+# (`kernel/keys/stats-*`). The isolated and flat gate boards keep the page of
+# the process table by default and the small boards keep none, as their
+# `board.toml`s' images may state otherwise through `[keys]`.
+KSTATS_KEYS_DIR = os.path.join(KERNEL_DIR, "keys")
+KSTATS_DEFAULT = "rows"
+
+
+def _kstats_module(level=KSTATS_DEFAULT):
+    """The `--module-path` of the stats key at `level`."""
+    return f"kstats={os.path.join(KSTATS_KEYS_DIR, 'stats-' + level)}"
+
+
 # The shared riscv32 HAL (`hal/riscv32-common`): `kernel/sink.c`,
 # `user/syscall.c` and the architectural half of `kernel/lib.saw` (trap frame,
 # cause decoding, syscall accessors, PMP staging, payload/region seams) exist in
@@ -1221,6 +1234,12 @@ def _resolve_case(case, arch, packager, trees=True):
     case's `input_env` is the environment of that build alone.
     """
     name = case["name"]
+    if (case.get("stats", KSTATS_DEFAULT) != KSTATS_DEFAULT
+            and not arch["triple"].startswith("xtensa")):
+        raise ToolError(
+            f"case {name!r}: `stats` is {case['stats']!r}, and the "
+            f"{arch['name']} board builds the level {KSTATS_DEFAULT!r}: a "
+            "kernel at another level is an image whose `[keys]` states it")
     if (case.get("suite") or {}).get("programs"):
         # The shard's packages are made before the build's key is asked for,
         # which holds their bytes.
@@ -4255,7 +4274,8 @@ def _build_elf(case, arch, shared_objs, lld, clang):
             "--module-path", f"hal={dirs['hal_kernel']}",
             "--module-path", tc().module_path_arg("imgformat"),
             "--module-path", SOSRT_MODULE,
-            "--module-path", SOSABI_MODULE]
+            "--module-path", SOSABI_MODULE,
+            "--module-path", _kstats_module()]
     # A riscv32 board's `hal` module re-exports the shared `rv32core`, so that
     # module has to be on the path beside it. arm64 brings none and this adds
     # nothing there.
@@ -5823,7 +5843,7 @@ def _gate_profile(arch, clang, lld, blade, build=None):
                    os.path.join(build, "support.o")))
     module_paths = [CORE_MODULE, f"hal={dirs['hal_kernel']}",
                     tc().module_path_arg("imgformat"), SOSRT_MODULE,
-                    SOSABI_MODULE, *arch["hal_modules"]]
+                    SOSABI_MODULE, _kstats_module(), *arch["hal_modules"]]
     path = os.path.join(build, "sosimage.profile.json")
     _write_json(path, _profile_description(
         arch, clang, lld, native,
@@ -5994,19 +6014,27 @@ def _case_kernel_key(case):
     case (`mutate`) the entry's path and the case's name, since its kernel is
     compiled from a changed copy of the core. Cases that make the same edits
     may share one kernel, compiled once, by naming it in `mutant_kernel`
-    (`_kernel_entries` refuses a name two different edits share)."""
+    (`_kernel_entries` refuses a name two different edits share). A case that a
+    description also states (`FROM_FILES`) has a kernel of its own, whose
+    stats page is of the size the image states (`_sized_profile`)."""
     if _kernel_mutate(case):
         return f"{case['src']}#{case.get('mutant_kernel', case['name'])}"
+    if case.get("_stats_page"):
+        return f"{case['src']}#sized-{case['name']}"
     return case["src"]
 
 
 def _kernel_object(arch, key):
     """Where one kernel entry's object goes: a path of its own per profile and
     entry (`key` is `_case_kernel_key`'s), since two compiles must never write
-    one output."""
+    one output. A sized kernel's is in a directory of its own under the name
+    the entry's has, since the image it is linked into holds that name."""
     src, _, mutant = key.partition("#")
     rel = os.path.relpath(src, REPO_ROOT)
     stem = os.path.splitext(rel)[0].replace(os.sep, "-")
+    if mutant.startswith("sized-"):
+        return os.path.join(arch_dirs(arch)["build"], "kernels", mutant,
+                            f"{stem}.o")
     if mutant:
         stem = f"{stem}-mutant-{mutant}"
     return os.path.join(arch_dirs(arch)["build"], "kernels", f"{stem}.o")
@@ -6060,6 +6088,24 @@ def _mutant_profile(arch, profile, case):
         if m.partition("=")[0] in copies else m
         for m in description["module_paths"]]
     out = os.path.join(base, "sosimage.profile.json")
+    _write_json(out, description)
+    return out
+
+
+def _sized_profile(arch, profile, case):
+    """A copy of `profile` whose `kstats` is the module the image builder wrote
+    for the case's description (`_place_from_files`), which has a row for each
+    process body the image states. The kernel compiled from it is the one the
+    builder compiles for the image."""
+    page = case["_stats_page"].get(arch["name"])
+    if page is None:
+        return profile
+    with open(profile) as f:
+        description = json.load(f)
+    description["module_paths"] = [
+        f"kstats={page}" if m.startswith("kstats=") else m
+        for m in description["module_paths"]]
+    out = os.path.join(os.path.dirname(page), "sized.profile.json")
     _write_json(out, description)
     return out
 
@@ -6267,7 +6313,8 @@ def _build_kernel_sets(builder, sets, jobs):
             with _unit("kernel compiles"):
                 use = profile
                 if "#" in key:
-                    use = _mutant_profile(arch, profile, case)
+                    use = (_mutant_profile if _kernel_mutate(case)
+                           else _sized_profile)(arch, profile, case)
                 _run_sosimage(builder, ["kernel", use, src, out])
             return None
         except ToolError as e:
@@ -11947,7 +11994,8 @@ def _run_arch(arch, qemu, lld, clang, blade_bin, builder, packager,
     # from the description first, and the case takes the images the builder
     # made and the regions it placed them in. The two share those images and
     # their placements, so what the comparison after the case holds is the
-    # rest of the image: the region table's rows, the limits and the link.
+    # rest of the image: the kernel, the region table's rows, the limits and
+    # the link.
     from_files = {}
     for case in cases:
         image = FROM_FILES.get((arch["name"], case["name"]))
@@ -12394,6 +12442,9 @@ def _place_from_files(packager, profile, arch, case, image, env):
     except ToolError as e:
         return {"error": ToolError(f"tests/images/{image}: {e}")}
     placed = PLACED_PROCESS.findall(printed)
+    if os.path.isdir(os.path.join(out, "stats.page")):
+        case.setdefault("_stats_page", {})[arch["name"]] = \
+            os.path.join(out, "stats.page")
     case.setdefault("_root_image", {})[arch["name"]] = \
         os.path.join(out, "root.sosimg")
     case.setdefault("_child_images", {})[arch["name"]] = \
@@ -12495,7 +12546,7 @@ def _build_image_file(packager, profile, arch, case, env, board=False):
                                         case["image_file"][arch["name"]]),
                            tree)
     named = [k for k in ("clock", "flash_key", "console", "console_stall",
-                         "prof", "hot")
+                         "prof", "hot", "stats")
              if k in case]
     if named:
         with open(description, "rb") as f:
@@ -12750,6 +12801,24 @@ def _elf32_symbol_names(path):
     return {name for name, *_rest in _elf32_symbols(data, sections)}
 
 
+def _elf32_symbol_sizes(path):
+    """Every symbol of the ELF32 at `path` that has a size, as (name, size)."""
+    with open(path, "rb") as f:
+        data = f.read()
+    out = []
+    sections = _elf32_sections(data)
+    for _name, kind, _flags, offset, size, link, entsize in sections:
+        if kind != 2:                           # SHT_SYMTAB
+            continue
+        strtab = sections[link][3]
+        for at in range(offset, offset + size, entsize):
+            st_name, _value, length, _info, _other, _shndx = \
+                struct.unpack_from("<IIIBBH", data, at)
+            name = data[strtab + st_name:data.index(b"\0", strtab + st_name)]
+            out.append((name.decode(), length))
+    return out
+
+
 def _check_case_symbols(case, elf):
     """Hold a case's linked kernel `elf` to its symbol claims: a name that
     contains each `symbols_present` text, and none that contains a
@@ -12765,6 +12834,17 @@ def _check_case_symbols(case, elf):
         if found:
             raise ToolError(f"{case['name']}: the kernel has symbols "
                             f"containing {text!r}: {', '.join(found)}")
+    sizes = _elf32_symbol_sizes(elf) if case.get("symbol_size_at_most") else ()
+    for text, most in case.get("symbol_size_at_most", ()):
+        found = [(name, size) for name, size in sizes if text in name]
+        if not found:
+            raise ToolError(f"{case['name']}: the kernel has no symbol "
+                            f"containing {text!r} to hold to {most} bytes")
+        for name, size in found:
+            if size > most:
+                raise ToolError(f"{case['name']}: the kernel's {name} is "
+                                f"{size} bytes, more than the {most} the "
+                                "case allows")
 
 
 # Where a spin's call tree is not followed: the failure path, which ends the
@@ -13682,6 +13762,13 @@ def _key_hot(key):
     states none and the board's default stands."""
     return key[7] if len(key) > 7 else None
 
+
+def _key_stats(key):
+    """The `stats` key's value a set of build keys states, a ninth, or `off`,
+    which these boards keep when an image states none: only a case that
+    reads the page asks for `rows`."""
+    return key[8] if len(key) > 8 else "off"
+
 # The `xtal40` clock line as the emulator prints it, in two parts around
 # its two measured speeds, which follow host time and are not asserted.
 # The emulator answers SYSCLK_CONF with one fixed word whatever is
@@ -13799,6 +13886,7 @@ def _esp32s3_module_paths(key):
             f"s3consolekit={os.path.join(keys_dir, 'console-common')}",
             f"s3dbias={os.path.join(s3_hal, 'dbias', 'src')}",
             f"s3root={os.path.join(s3_hal, 'rootregion')}",
+            _kstats_module(_key_stats(key)),
             "s3stall=" + os.path.join(
                 keys_dir, "stall-diag" if stall == "diag" else
                 "stall-on" if stall else "stall-off"),
@@ -13908,7 +13996,8 @@ def _esp32_module_paths(key):
             f"e32clockkit={os.path.join(keys_dir, 'clock-common')}",
             f"e32console={os.path.join(keys_dir, 'console-' + key[5])}",
             "xtprof=" + os.path.join(XTENSA_COMMON_DIR, "keys",
-                                     "prof-" + key[6])]
+                                     "prof-" + key[6]),
+            _kstats_module(_key_stats(key))]
 
 
 def _esp32_native(build):
@@ -15226,6 +15315,7 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
     default_clock = ESP32_DEFAULT_KEYS[0] if esp32 else ESP32S3_DEFAULT_KEYS[0]
     console_keys = _board_key_values(hal_name, "console")
     prof_keys = _board_key_values(hal_name, "prof")
+    stats_keys = _board_key_values(hal_name, "stats")
     # The LDO settings from the eFuse, for every image: plain Saw that only
     # an image whose source imports it compiles.
     s3_dbias_dir = os.path.join(board_hal, "dbias", "src")
@@ -15237,9 +15327,10 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         its board is `esp32s3-r8` (`board`, `"r8"`), its flash key
         (`flash_key`, `rom` unless a case says otherwise) and its console
         key (`console`, `rom` unless a case says otherwise), its profile key
-        (`prof`, `off`) and its hot key (`hot`: None, the board's default,
+        (`prof`, `off`), its hot key (`hot`: None, the board's default,
         for a kernel that is the shipping one or boots like it, and `none` for
-        a harness kernel, which does not hold the functions the lists name)."""
+        a harness kernel, which does not hold the functions the lists name)
+        and its stats key (`stats`, `off`)."""
         hot = case.get("hot")
         if hot is None and os.path.basename(case.get("src", "")) not in (
                 "main.saw", "stack_peak.saw", "psram_stress.saw",
@@ -15248,23 +15339,24 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         return (case.get("clock", default_clock), case.get("console_stall") or False,
                 bool(case.get("psram_fault")), case.get("board") == "r8",
                 case.get("flash_key", "rom"), case.get("console", "rom"),
-                case.get("prof", "off"), hot)
+                case.get("prof", "off"), hot, case.get("stats", "off"))
 
     def variant_arch(key):
         """The arch entry an image at these keys builds under: its board's,
         with a build directory of the keys' own unless they are the
         board's defaults."""
-        clock, stall, fault, r8, flash, console, prof, hot = key
+        clock, stall, fault, r8, flash, console, prof, hot, stats = key
         board = ESP32S3_R8_ARCH if r8 else arch
-        if (clock, stall, fault, flash, console, prof, hot) == (
-                default_clock, False, False, "rom", "rom", "off", None):
+        if (clock, stall, fault, flash, console, prof, hot, stats) == (
+                default_clock, False, False, "rom", "rom", "off", None, "off"):
             return board
         tag = (f"{board['build_tag']}-{clock}" + ("-stalldiag" if stall == "diag" else "-stall" if stall else "")
                + ("-fault" if fault else "")
                + (f"-flash-{flash}" if flash != "rom" else "")
                + (f"-console-{console}" if console != "rom" else "")
                + (f"-prof-{prof}" if prof != "off" else "")
-               + (f"-hot-{hot}" if hot is not None else ""))
+               + (f"-hot-{hot}" if hot is not None else "")
+               + (f"-stats-{stats}" if stats != "off" else ""))
         return dict(board, build_tag=tag)
 
     def case_arch(case):
@@ -15766,6 +15858,11 @@ def _xtensa_smoke(target, wanted, emit=None, emit_out=None, emit_clock=None,
         if variant(case)[6] not in prof_keys:
             print(f"{RED}{case['name']}: unknown profile key "
                   f"{variant(case)[6]!r}; known: {', '.join(prof_keys)}"
+                  f"{RESET}", file=sys.stderr)
+            return 2
+        if variant(case)[8] not in stats_keys:
+            print(f"{RED}{case['name']}: unknown stats key "
+                  f"{variant(case)[8]!r}; known: {', '.join(stats_keys)}"
                   f"{RESET}", file=sys.stderr)
             return 2
     # A smoke run builds nothing for a board-only case; its row says why.
@@ -20004,7 +20101,8 @@ def main():
                                 "--module-path",
                                 tc().module_path_arg("imgformat"),
                                 "--module-path", SOSRT_MODULE,
-                                "--module-path", SOSABI_MODULE])
+                                "--module-path", SOSABI_MODULE,
+                                "--module-path", _kstats_module()])
         except ToolError as e:
             if "atomics.target" not in str(e):
                 raise
@@ -20034,7 +20132,7 @@ def main():
             "module_paths": [CORE_MODULE,
                              f"hal={os.path.join(C3_HAL, 'kernel')}",
                              RV32_CORE_MODULE, tc().module_path_arg("imgformat"),
-                             SOSRT_MODULE, SOSABI_MODULE],
+                             SOSRT_MODULE, SOSABI_MODULE, _kstats_module()],
             "linker_script": os.path.join(C3_HAL, "kernel", "esp32c3.ld"),
             "blade": blade_bin})
         c3_env = _blade_env(clang)

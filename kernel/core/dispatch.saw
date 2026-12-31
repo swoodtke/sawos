@@ -309,8 +309,9 @@ import kcore.diag.{ExitCode, console, console_claim, console_claimed, console_he
 import kcore.prof.{Stamp, TickStamp, SysStamp, report as report_prof, stamp,
                    tick_stamp, sys_stamp, sys_confirm}
 import kcore.stackdepth.{report_stack_peak}
-import kcore.stats.{stats_bump_at, stats_row_at, stats_clear, stats_name, stats_read,
-                    stats_pin_raise, stats_pin_lower, stats_region_phys, stats_region_len}
+import kcore.stats.{STATS_ON, stats_bump_at, stats_row_at, stats_clear, stats_name,
+                    stats_read, stats_counted, stats_pin_raise, stats_pin_lower,
+                    stats_region_phys, stats_region_len}
 import kcore.refs.{PipeMsgPrefix, PipeTakePrefix, areas_refusal, deliver_attachment, end_park,
                    look_at_timers,
                    lent_areas, no_lent, stage_areas,
@@ -761,6 +762,9 @@ func process_by_pid(p: ProcessIndex, at: UserAddr) -> SyscallResult {
 /// published size and a buffer outside the caller's writable memory are caller
 /// mistakes and both terminate it, as in `process_stats`.
 func stats_region_map(p: ProcessIndex, dst: UserAddr, cap: UInt) unsafe -> SyscallResult {
+    if not STATS_ON {
+        return op_status(SosStatus.NoResource)
+    }
     if cap < (stats_region_map_record_bytes() as UInt) {
         fault_process(p, FaultReason.BadArg)
     }
@@ -1802,6 +1806,7 @@ func process_create(p: ProcessIndex, image_handle: UInt, memory_handle: UInt,
         // with the rest.
         record.final_stats = StatsRow(syscalls: 0, interrupts: 0, faults: 0,
                                       pid: 0, pinned: 0)
+        record.final_counted = false
     }
     // The columns open at zero. The body may be a reused one, and this is the
     // line that keeps a child from inheriting its predecessor's traffic and
@@ -2174,11 +2179,26 @@ func boot_handle_next(p: ProcessIndex, dst: UserAddr, cap: UInt) unsafe -> Sysca
 /// calls therefore counts the second call itself.
 func process_stats(p: ProcessIndex, target: ProcessIndex, dst: UserAddr,
                    cap: UInt) unsafe -> SyscallResult {
+    // A build with no page has no counters to read, and `NoResource` is the
+    // answer a caller already meets for a thing the machine has none of.
+    if not STATS_ON {
+        return op_status(SosStatus.NoResource)
+    }
     // A capacity below the record's size is outside the argument's domain and
     // the size is published, so the caller could have checked. Same rule and
     // diagnostic as `Clock.Now`.
     if cap < (process_stats_record_bytes() as UInt) {
         fault_process(p, FaultReason.BadArg)
+    }
+    // A process whose body has no row of its own was counted in the spare
+    // row, which is no process's numbers: it has none to answer.
+    let counted = if has_body(target) {
+        stats_counted(body_of(target))
+    } else {
+        process_records().at(target).final_counted
+    }
+    if not counted {
+        return op_status(SosStatus.NoResource)
     }
     var rec = if has_body(target) {
         stats_read(body_of(target))
@@ -7008,7 +7028,7 @@ enum TrapKind {
 /// column that means "interrupts taken while this process was current", since
 /// at both of those sites no process was.
 func count_trap(e: &Entry, kind: TrapKind) {
-    if e.thread == NO_THREAD {
+    if not STATS_ON || e.thread == NO_THREAD {
         return
     }
     // The column is the body's row of the published region: `kcore.stats` owns
@@ -7184,7 +7204,7 @@ func enter(me: Int) -> Result<Entry, UInt> {
         (b.canary_at, b.stats_at)
     }
     var stats_at = known
-    if stats_at == 0 {
+    if STATS_ON && stats_at == 0 {
         stats_at = stats_row_at(body)
         processes().at(body).stats_at = stats_at
     }

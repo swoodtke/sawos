@@ -1,0 +1,70 @@
+// A kernel with no stats page (the build key `stats` at `off`).
+//
+//   SOS statsoff: process stats: no room for what was asked
+//   SOS statsoff: stats region: no room for what was asked
+//   SOS statsoff: pool pinned 4096
+//   SOS statsoff: pool pinned 0
+//   SOS statsoff: done
+//
+// The two ops that read the page answer `NoResource`, as for any object the
+// machine has none of, and neither faults the caller. What the page's `pinned`
+// column copies is kept without it: a pin and an unpin still run, and the
+// pool counts the bytes pinned.
+
+import sos.{System, Process, Pool, SosStatus}
+
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+
+/// A status no arm of this case can produce honestly.
+static BUG: SosStatus = SosStatus.BadImage
+
+/// A page: a whole number of grains on every profile.
+static PAGE: UInt = 0x1000
+
+@export("_start")
+func _start(boot_handle: UInt) {
+    let system = System(boot_handle: boot_handle)
+
+    let proc = try system.process_self() catch {
+        let _ = system.debug_print("SOS statsoff: no process handle\n")
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    try run(&system, &proc) catch {
+        print("SOS statsoff: refused: {}\n", error)
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    let _ = system.debug_print("SOS statsoff: done\n")
+    let _ = system.shutdown(EXIT_OK)
+}
+
+func run(system: &System, proc: &Process) -> Result<Void, SosStatus> {
+    // The rows the image's one child makes: its image, its destination, and
+    // the pool this program pins from.
+    var image_rec = try proc.boot_handle_next()
+    var dests_rec = try proc.boot_handle_next()
+    var pool_rec = try proc.boot_handle_next()
+    guard let image = image_rec.take_memory() else { return BUG }
+    guard let dests = dests_rec.take_memory() else { return BUG }
+    guard let pool = pool_rec.take_pool() else { return BUG }
+    let _ = move image
+    let _ = move dests
+
+    match proc.stats() {
+        case Ok(_) -> { return BUG },
+        case Err(why) -> { print("SOS statsoff: process stats: {}\n", why) },
+    }
+    match system.stats_region_map() {
+        case Ok(_) -> { return BUG },
+        case Err(why) -> { print("SOS statsoff: stats region: {}\n", why) },
+    }
+
+    let page = try pool.allocate(len: PAGE, contiguous: true)
+    let _ = try page.pin()
+    print("SOS statsoff: pool pinned {}\n", (try pool.available()).pinned)
+    try page.unpin()
+    print("SOS statsoff: pool pinned {}\n", (try pool.available()).pinned)
+    return
+}

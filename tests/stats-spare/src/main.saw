@@ -1,0 +1,171 @@
+// A process past the rows of the stats page is told no numbers that are not
+// its own.
+//
+//   SOS statsspare: rows 3
+//   SOS statsspare: floor, the third child is refused: no room for what was asked
+//   SOS statsspare: donated a region of process bodies
+//   SOS statsspare: first two children, pids 2 and 3, have their rows
+//   SOS statsspare: the third child has no row: no room for what was asked
+//   SOS statsspare: the fourth child has no row: no room for what was asked
+//   SOS statsspare: root's own row reads
+//   SOS statsreader: my row 4
+//   SOS statsreader: own row refused: no room for what was asked
+//   SOS statsspare: the children ended
+//   SOS statsspare: the first two read after their ends, pids 2 and 3
+//   SOS statsspare: the third and the fourth are gone with no row: ...
+//   SOS statsspare: done
+//
+// The image states `processes = 3`, so the kernel's page has three rows: root's
+// and the first two children's. Root donates room for more bodies and makes a
+// third and a fourth child, which run in bodies the page has no row for. Their
+// traps are counted in one spare row that belongs to none of them, so
+// `ProcessOp.Stats` answers `NoResource` for them, alive and after their ends,
+// and answers the first two their own numbers. The fourth child
+// (`tests/stats-reader`) maps the page and is refused its own row. Root's own `mine()` is one of
+// the rows.
+
+import sos.{System, Process, Memory, Pool, SlabKind, SystemRight, Waiter,
+            WaitResult, SosStatus}
+
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+
+/// A status no arm of this case can produce honestly.
+static BUG: SosStatus = SosStatus.Revoked
+
+/// The donation: room for the two bodies past the page on every board.
+static GIFT: UInt = 0x8000
+
+static TAG_BOOT: UInt = 61
+
+static KEY_BASE: UInt = 71
+
+static CHILD_SYSTEM: UInt32 = (SystemRight.Debug | SystemRight.ProcessSelf
+                               | SystemRight.Transfer)
+
+/// The fourth child's System rights: it maps the page and asks for its own row.
+static READER_SYSTEM: UInt32 = (SystemRight.Debug | SystemRight.ProcessSelf
+                                | SystemRight.Transfer | SystemRight.StatsRegionMap)
+
+@export("_start")
+func _start(boot_handle: UInt) {
+    let system = System(boot_handle: boot_handle)
+    let proc = try system.process_self() catch {
+        let _ = system.debug_print("SOS statsspare: no process handle\n")
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    try run(&system, &proc) catch {
+        print("SOS statsspare: refused: {}\n", error)
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    let _ = system.debug_print("SOS statsspare: done\n")
+    let _ = proc.exit(EXIT_OK)
+    let _ = system.shutdown(EXIT_FAILED)
+}
+
+/// The next boot record as a Memory.
+func memory(proc: &Process) -> Result<Memory, SosStatus> {
+    var rec = try proc.boot_handle_next()
+    guard let m = rec.take_memory() else { return BUG }
+    return move m
+}
+
+/// What `Process.stats()` answers a child with, as its pid or its refusal.
+func pid_of(child: &Process) -> Result<UInt64, SosStatus> {
+    let s = try child.stats()
+    return s.pid
+}
+
+func run(system: &System, proc: &Process) -> Result<Void, SosStatus> {
+    let img0 = try memory(&proc)
+    let img1 = try memory(&proc)
+    let img2 = try memory(&proc)
+    let img3 = try memory(&proc)
+    let dst0 = try memory(&proc)
+    let dst1 = try memory(&proc)
+    let dst2 = try memory(&proc)
+    let dst3 = try memory(&proc)
+    var pool_rec = try proc.boot_handle_next()
+    guard let pool = pool_rec.take_pool() else { return BUG }
+
+    let region = try system.stats_region_map()
+    print("SOS statsspare: rows {}\n", region.row_count())
+
+    let c0 = try system.process_create(image: &img0, memory: &dst0)
+    let c1 = try system.process_create(image: &img1, memory: &dst1)
+    match system.process_create(image: &img2, memory: &dst2) {
+        case Ok(_) -> { return BUG },
+        case Err(why) -> print("SOS statsspare: floor, the third child is refused: {}\n", why),
+    }
+    let gift = try pool.allocate(len: GIFT)
+    try system.slab_donate(kind: SlabKind.Processes, memory: move gift) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    let _ = system.debug_print("SOS statsspare: donated a region of process bodies\n")
+    let c2 = try system.process_create(image: &img2, memory: &dst2)
+    let c3 = try system.process_create(image: &img3, memory: &dst3)
+
+    let p0 = try pid_of(&c0)
+    let p1 = try pid_of(&c1)
+    print("SOS statsspare: first two children, pids {} and {}, have their rows\n", p0, p1)
+    match pid_of(&c2) {
+        case Ok(_) -> { return BUG },
+        case Err(why) -> print("SOS statsspare: the third child has no row: {}\n", why),
+    }
+    match pid_of(&c3) {
+        case Ok(_) -> { return BUG },
+        case Err(why) -> print("SOS statsspare: the fourth child has no row: {}\n", why),
+    }
+    let own = try region.mine()
+    if own.pid != 1 {
+        return BUG
+    }
+    let _ = system.debug_print("SOS statsspare: root's own row reads\n")
+
+    try furnish_and_start(&system, &c0, CHILD_SYSTEM)
+    try furnish_and_start(&system, &c1, CHILD_SYSTEM)
+    try furnish_and_start(&system, &c2, CHILD_SYSTEM)
+    try furnish_and_start(&system, &c3, READER_SYSTEM)
+    let waiter = try proc.waiter_create()
+    try reap(&waiter, &c0, KEY_BASE)
+    try reap(&waiter, &c1, KEY_BASE)
+    try reap(&waiter, &c2, KEY_BASE)
+    try reap(&waiter, &c3, KEY_BASE)
+    let _ = system.debug_print("SOS statsspare: the children ended\n")
+
+    let q0 = try pid_of(&c0)
+    let q1 = try pid_of(&c1)
+    print("SOS statsspare: the first two read after their ends, pids {} and {}\n", q0, q1)
+    match pid_of(&c2) {
+        case Ok(_) -> { return BUG },
+        case Err(why) -> print("SOS statsspare: the third is gone with no row: {}\n", why),
+    }
+    match pid_of(&c3) {
+        case Ok(_) -> { return BUG },
+        case Err(why) -> print("SOS statsspare: the fourth is gone with no row: {}\n", why),
+    }
+    return
+}
+
+func furnish_and_start(system: &System, child: &Process,
+                       rights: UInt32) -> Result<Void, SosStatus> {
+    let sib = try system.mint(rights: rights)
+    try child.give(system: move sib, tag: TAG_BOOT) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    return child.start(boot_tag: TAG_BOOT)
+}
+
+func reap(waiter: &Waiter, child: &Process, key: UInt) -> Result<Void, SosStatus> {
+    try waiter.add(process: &child, key: key)
+    let gone = try waiter.wait()
+    let _ = move gone
+    try waiter.remove(key)
+    return
+}
