@@ -2363,7 +2363,7 @@ of the process or its record.
 `EventCreate`, `WaiterCreate` and `PipeCreate`, then `ThreadSelf`, `Exit`,
 `GetStatus` (on `Stats`), `Death` (§8), `Start`, `BootHandleNext` (on
 `BootHandles`), `Give`, `Kill` (§8), `Stats`, `RestrictRights` and `Ceiling` (on
-`Stats`; both below). `QuotaSet` sets, and `QuotaGet` and `QuotaPeak` (on
+`Stats`; both below), and `Suspend` and `Resume` (on `Kill`, §8). `QuotaSet` sets, and `QuotaGet` and `QuotaPeak` (on
 `Stats`) read, the named process's quota rows (below). `BandMap` sets its band
 map and `Cores` its cores (§7). `ProcessRight.Map` is the target-side right
 `MemoryOp.Map` and `IoMemoryOp.Map` spend (§2.5). Creating a process is not an
@@ -5076,7 +5076,8 @@ arm their own.
   level switches to it on the way out of the trap that readied it: at the
   syscall's return, at the interrupt's return, or, for a wake made at a
   preemption point, when the operation that polled returns. A wake at or
-  below the running level never preempts.
+  below the running level never preempts. A wake of a thread whose process
+  is suspended (§8) readies nothing: the thread is `Suspended`, on no list.
 - **Bands, not levels.** A process names its threads' priorities by band,
   `enum Priority { Background, Low, Normal, High, Rt0, Rt1, Rt2, Rt3 }` in
   the `sos` module, wire tags 0 to 7. `ThreadOp.Start` carries the band, and
@@ -6199,6 +6200,58 @@ death, its notification and its teardown holds for it.
   interrupt latency for the whole machine. It counts as one syscall in the
   caller's `Stats`, and nothing is charged to the target once its teardown
   has begun (§2.7).
+
+**Suspend.** `ProcessOp.Suspend` and `ProcessOp.Resume`, gated by
+`ProcessRight.Kill` on the handle used: whoever may end a process may hold it
+still, and no right of their own is added. `Suspend` holds every thread of the
+process off the processors, wherever each is; `Resume` lets them go on. The
+answers are `Kill`'s, in its order: the right (`AccessDenied`), a handle
+naming the caller's own process (the `NotSelf` fault), a `Created` target (the
+`BadState` fault, nothing changed), and a `Gone` target or one owed an end
+(*An end across cores*, above), which answer `Revoked`. A `Suspend` of a
+process already suspended answers `Ok`, as does a `Resume` of one that is not.
+
+- **What is held.** The process's record carries the flag. Every wake and
+  every thread start goes through one function, which does not link a thread
+  of a suspended process on a ready list: it marks the thread `Suspended`, with
+  the answer its waker wrote already in its frame and buffer. `Suspend` takes
+  the process's ready threads off every core's lists and marks them, and a
+  thread another core is running leaves that core at its next return to user
+  mode, where the scheduler marks it instead of putting it back. A thread
+  parked on a Waiter, in a join, in a lock, in a wakeable park or in a call
+  stays parked: it is not touched, and its wake, when it comes, leaves it
+  `Suspended`. `Resume` clears the flag and readies each `Suspended` thread of
+  the process at the level it has then, in the order of the thread table.
+- **When it answers.** `Suspend` answers `Ok` once no other core runs the
+  process: while one does, the call tells that core to switch, waits without
+  the kernel lock and is made again, as a kill's is (§9b). From then until
+  `Resume` or the process's end no instruction of it runs and no call of it is
+  begun. A syscall of a thread of a suspended process is not made: its thread
+  leaves the processor with its registers as they are, and makes the call when
+  the process is resumed, as a call that waits for another core is made again.
+  Without this, two processes on two cores that suspend each other would each
+  wait for a call the other had begun. `Resume` does not wait.
+- **What it owes.** A suspended process owes what it owed and is owed what it
+  was: a request it holds open stays open, and its client waits for the reply
+  until `Resume` or the server's end, which answers the client `PeerClosed`;
+  a call it made is answered when the server replies, the answer waiting in
+  its buffer; a Timer keeps running and its expiry waits; an Event signalled,
+  a message delivered and an interrupt delivered wait. A thread started into
+  it, through a thread handle another process holds, is `Suspended` as it
+  starts. Nothing is lost, and nothing runs. A call whose room a full pipe made
+  it wait for is staged when another thread frees the room, as it would be if
+  its caller were parked, so it can go out while its caller is suspended.
+- **Kill works on it.** A suspended process runs on no core, so a kill finds
+  it as it finds a process whose threads are all parked, and tears it down at
+  once: a `Suspended` thread is invalidated with the rest, the calls into and
+  out of it end as at any death, and its watchers are woken.
+- **Locks.** A lock is in one process (§7), so its holder and every thread
+  waiting for it are of the suspended process and all are held; nothing outside
+  is raised or held back through it.
+- **Cost.** The wake and the switch away from a running thread each read the
+  thread's own copy of the flag, which its slot carries beside its level, and
+  every trap reads the record's. A board whose processes nothing suspends pays
+  those and no server.
 
 ## 9. Interrupt delivery
 

@@ -133,8 +133,8 @@ public(package) func frame_slot(index: ThreadIndex) unsafe -> UInt {
 
 /// What a thread slot is doing (spec §8, §2.10).
 ///
-/// `Created`, `Runnable`, `Running` and `Blocked` are a thread that has not
-/// exited: its slot is what it runs in, so losing its last handle does not
+/// `Created`, `Runnable`, `Running`, `Blocked` and `Suspended` are a thread
+/// that has not exited: its slot is what it runs in, so losing its last handle does not
 /// free it. `Exited` is a state a slot stays in while a handle names it,
 /// because a join arriving after the exit must still find the exit code, even
 /// after the thread's process is `Gone`. `Invalid` is a thread whose process
@@ -156,6 +156,12 @@ public(package) enum ThreadState: UInt8 {
     case Blocked = 4,
     case Exited = 5,
     case Invalid = 6,
+    /// A thread whose process is suspended (`ProcessOp.Suspend`) and that is
+    /// ready to run, or would be if it were not: on no list. It is what a
+    /// `Runnable` thread becomes when its process is suspended, and what a
+    /// wake leaves a parked thread in, with the answer already written,
+    /// while its process is. `Resume` readies it.
+    case Suspended = 7,
 }
 
 /// One thread (spec §2 table row).
@@ -335,6 +341,17 @@ public(package) struct ThreadSlot {
     /// thread's retry releases it and answers, and a teardown of the thread
     /// releases it.
     removal: Int,
+    /// Whether the thread's last syscall was held back, not begun, because its
+    /// process was suspended when the call arrived (spec §8). The call is made
+    /// from its frame when the thread next returns to user mode, as a retry is
+    /// (`kcore.sched.current_doomed`).
+    call_held: Bool,
+    /// Whether the thread's process is suspended (`ProcessRecord.suspended`),
+    /// kept here as well so that `ready_push` and the scheduler, which read
+    /// the slot already, test it without a lookup of the record. `Suspend` and
+    /// `Resume` set and clear it for every thread of the process, whatever its
+    /// state, and a thread made in a suspended process starts with it set.
+    held: Bool,
 }
 
 /// The thread table: an extent chain, reached only by a `ThreadIndex`, with
@@ -390,7 +407,8 @@ unsafe static var THREADS: ThreadTable = ThreadTable(slab: Slab<ThreadSlot, MAX_
                         wake_latched: false, section_at: 0,
                         section_va: NO_USER_ADDR, park_wakeable: false,
                         park_deadline: UInt64.max, refs: 0, generation: 0,
-                        kill_doom: 0, removal: 0); MAX_THREADS],
+                        kill_doom: 0, removal: 0, call_held: false, held: false);
+             MAX_THREADS],
     ext_base: [0; MAX_SLAB_EXTENTS],
     ext_slots: [0; MAX_SLAB_EXTENTS],
     ext_side: [0; MAX_SLAB_EXTENTS],
@@ -466,6 +484,10 @@ public(package) struct Entry {
     body: BodyIndex,
     canary_at: UInt,
     stats_at: Int,
+    /// Whether the thread's process was suspended when the entry began
+    /// (`ProcessRecord.suspended`): a syscall of it is not begun
+    /// (`kcore.dispatch.hold_call`).
+    held: Bool,
 }
 
 /// The ready lists (spec §7): per core, one FIFO of runnable threads per
@@ -632,11 +654,21 @@ func level_bit(level: Int) -> UInt8 {
 /// such a thread never runs. A flag raised for it would outlive it and take
 /// the processor from the thread that ended the process, in favour of one
 /// at that thread's own level.
+///
+/// Nor does a wake of a thread whose process is suspended (spec §8) link it:
+/// the thread is marked `Suspended` and goes on no list, with the answer the
+/// waker wrote already in its frame and buffer, and `Resume` readies it. Every
+/// wake and every start comes through here, which is why this is the one
+/// place the hold is made for them.
 public(package) func ready_push(slot: ThreadIndex) unsafe {
-    let (c, level) = borrow var thread = threads().at(slot) {
+    let (c, level, held) = borrow var thread = threads().at(slot) {
         thread.link = 0
         thread.park_wakeable = false
-        (thread.core as Int, thread.level as Int)
+        (thread.core as Int, thread.level as Int, thread.held)
+    }
+    if held {
+        threads().at(slot).state = ThreadState.Suspended
+        return
     }
     if READY_TAIL[c][level] == 0 {
         READY_HEAD[c][level] = slot + 1
@@ -966,6 +998,93 @@ func ready_remove_process_on(p: ProcessIndex, c: Int) unsafe {
 }
 
 // -----------------------------------------------------------------------------
+// Suspending a process (spec §8)
+// -----------------------------------------------------------------------------
+
+/// Hold every thread of process `p` off the processors (`ProcessOp.Suspend`):
+/// the record's flag is set, so from here every wake and start of one of its
+/// threads leaves it `Suspended` (`ready_push`) and a syscall of one is not
+/// begun (`kcore.dispatch.enter`); each thread ready on any core's lists is
+/// taken off them and marked `Suspended`; and every other core that is running
+/// one is told to switch at its next return to user mode, where `pick_next`
+/// marks it. Threads parked on a Waiter, a join, a lock or an exchange stay
+/// where they are: their wake is what marks them.
+///
+/// Whether another core still runs `p`'s user code is the caller's to ask
+/// (`running_elsewhere`) and to wait for, since the call is made again. A core
+/// that holds one of its threads inside the kernel is told too: it would
+/// otherwise return the thread to user mode at the end of the entry it is
+/// waiting for the lock to make.
+///
+/// `p` must be a live process the caller does not run in. A walk of the thread
+/// slab beside `ready_remove_process`'s, bounded and with no preemption point.
+public(package) func hold_process(p: ProcessIndex) unsafe {
+    process_records().at(p).suspended = true
+    ready_remove_process(p)
+    let me = this_core()
+    var c = 0
+    while c < hal.CORES {
+        let t = CURRENT_THREAD[c]
+        if c != me && t != NO_THREAD && running_on(c) &&
+           threads().at(t).process == p {
+            wake_core(c)
+        }
+        c = c + 1
+    }
+    var i = ThreadIndex(0)
+    while i < threads().capacity() {
+        borrow var thread = threads().at(i) {
+            if thread.process == p {
+                match thread.state {
+                    case Runnable -> {
+                        thread.state = ThreadState.Suspended
+                        thread.held = true
+                    },
+                    case Free -> {},
+                    case Exited -> {},
+                    case Invalid -> {},
+                    case _ -> { thread.held = true },
+                }
+            }
+        }
+        i = ThreadIndex(i + 1)
+    }
+}
+
+/// Let process `p` go on (`ProcessOp.Resume`): clear the flag and ready each
+/// `Suspended` thread of it, in slot order, at the level it has now. A thread
+/// that was not marked yet (one running on another core when the process was
+/// suspended and resumed before that core switched) is `Running` or ready and
+/// needs nothing.
+///
+/// A walk of the thread slab, bounded, with no preemption point; each push
+/// asks for a switch as any wake does.
+public(package) func release_process(p: ProcessIndex) unsafe {
+    process_records().at(p).suspended = false
+    var i = ThreadIndex(0)
+    while i < threads().capacity() {
+        let held = borrow var thread = threads().at(i) {
+            if thread.process == p {
+                thread.held = false
+                match thread.state {
+                    case Suspended -> {
+                        thread.state = ThreadState.Runnable
+                        true
+                    },
+                    case _ -> false,
+                }
+            } else {
+                false
+            }
+        }
+        if held {
+            ready_push(i)
+        }
+        i = ThreadIndex(i + 1)
+    }
+}
+
+// -----------------------------------------------------------------------------
 // Band maps (spec §7)
 // -----------------------------------------------------------------------------
 //
@@ -1061,7 +1180,7 @@ public(package) func free_thread_slot(t: ThreadIndex) {
                             section_va: NO_USER_ADDR, park_wakeable: false,
                             park_deadline: UInt64.max, refs: 0,
                             generation: next as UInt32, kill_doom: 0,
-                            removal: 0)
+                            removal: 0, call_held: false, held: false)
     }
 }
 

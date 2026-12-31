@@ -1,0 +1,399 @@
+# `ProcessOp.Suspend` and `Resume` (spec §8): a process held off the
+# processors by another and let go, each state a thread of it can be in, and the
+# ends that race it. `tests/suspendkit` holds every round and its child
+# (`tests/suspend-child`), whose role says what it does; each root calls one
+# round from `main`.
+#
+# The cases that boot one core's worth run on every profile, and the ones that
+# need both cores on riscv32 and arm64 alone. No case asserts a time: a round
+# that waits waits on a count the child moves or a mark it writes, and one that
+# asserts that nothing runs yields a fixed number of times and looks, which a
+# stalled host can only make pass. The kernels arm no tick, so every switch
+# on one core is one a thread makes.
+format = 1
+
+[[case]]
+name = "suspend_states"
+# Each row of a thread's states, on a child that counts into a page the
+# launcher shares: a thread that is ready, one parked on a Waiter whose Event is
+# signalled while the process is suspended, one parked on a Timer that expires
+# meanwhile, a call whose reply lands meanwhile, a lock's holder and its waiter,
+# and a thread started into the process through a handle another holds. Each is
+# held while the process is suspended, with whatever it was owed written and
+# waiting, and runs after `Resume`. A second `Suspend` and a second `Resume`
+# answer `Ok`, so does a `Resume` of a process never suspended.
+root-pkg = "tests/suspend-states"
+children = ["tests/suspend-child"]
+heap-pools = [8192]
+expect-out = [
+  "{banner}",
+  "SOS suspend: ready: a Resume of a process never suspended is Ok\n",
+  "SOS suspend: ready: Suspend answered Ok\n",
+  "SOS suspend: ready: a second Suspend answered Ok\n",
+  "SOS suspend: ready: the count did not move while the process was suspended\n",
+  "SOS suspend: ready: Resume answered Ok\n",
+  "SOS suspend: ready: a second Resume answered Ok\n",
+  "SOS suspend: ready: the count moves again after Resume\n",
+  "SOS suspend: waiter: the thread parked on the Waiter did not run when its Event was signalled\n",
+  "SOS suspend: waiter: after Resume it ran and saw the wake\n",
+  "SOS suspend: timer: the thread whose Timer expired did not run\n",
+  "SOS suspend: timer: after Resume it ran and saw the expiry\n",
+  "SOS suspend: reply: the client did not run when the reply landed\n",
+  "SOS suspend: reply: after Resume the client found its reply, answered\n",
+  "SOS suspend: lock: neither the holder nor its waiter ran\n",
+  "SOS suspend: lock: after Resume the holder gave the lock and the waiter took it\n",
+  "SOS suspend: start: the thread started into the suspended process did not run\n",
+  "SOS suspend: start: after Resume the thread ran\n",
+  "SOS suspend: made-before: the thread made before the suspend and started during it did not run\n",
+  "SOS suspend: made-before: after Resume the thread ran\n",
+  "SOS suspend: done\n",
+]
+expect-absent = ["SOS suspend: BROKEN"]
+
+[[case]]
+name = "suspend_states_mutant_no_hold"
+# A wake of a thread of a suspended process links it on a ready list, so the
+# thread whose Event was signalled runs in a process that is held.
+like = "suspend_states"
+red-by = ["SOS suspend: waiter: the thread parked on the Waiter did not run when its Event was signalled"]
+
+[[case.mutate]]
+file = "threads.saw"
+old = "    if held {\n        threads().at(slot).state = ThreadState.Suspended\n        return\n    }\n"
+new = "    if false {\n        threads().at(slot).state = ThreadState.Suspended\n        return\n    }\n"
+
+[[case]]
+name = "suspend_states_mutant_listed"
+# `Suspend` leaves the ready threads on their lists, marked and still
+# scheduled: the count moves in a suspended process.
+like = "suspend_states"
+red-by = ["SOS suspend: ready: the count did not move while the process was suspended"]
+
+[[case.mutate]]
+file = "threads.saw"
+old = "    process_records().at(p).suspended = true\n    ready_remove_process(p)\n"
+new = "    process_records().at(p).suspended = true\n"
+
+[[case]]
+name = "suspend_states_mutant_start_unheld"
+# A thread made in a suspended process does not carry its process's hold, so
+# its start links it and it runs.
+like = "suspend_states"
+red-by = ["SOS suspend: start: the thread started into the suspended process did not run"]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "held: process_records().at(owner).suspended)"
+new = "held: false)"
+
+[[case]]
+name = "suspend_states_mutant_made_before"
+# `Suspend` does not mark a thread that was made and not started, so one
+# started during the suspend is linked and runs.
+like = "suspend_states"
+red-by = ["SOS suspend: BROKEN: made-before: the thread made before the suspend and started during it did not run"]
+
+[[case.mutate]]
+file = "threads.saw"
+old = "                    case Free -> {},\n                    case Exited -> {},\n                    case Invalid -> {},\n                    case _ -> { thread.held = true },"
+new = "                    case Created -> {},\n                    case Free -> {},\n                    case Exited -> {},\n                    case Invalid -> {},\n                    case _ -> { thread.held = true },"
+
+[[case]]
+name = "suspend_states_mutant_no_push"
+# `Resume` readies nothing, so the threads it was to release stay held and the
+# launcher, which waits on the child's count, never sees it move.
+like = "suspend_states"
+timeout-s = 20
+timeout-red = "the rule is that a resumed thread runs; without the push nothing the child does is left for the launcher to see, and the launcher waits on the child's count, a wait that is not bounded by the clock"
+red-by = ["QEMU hung"]
+
+[[case.mutate]]
+file = "threads.saw"
+old = "        if held {\n            ready_push(i)\n        }\n"
+new = "        if held {\n            let _ = i\n        }\n"
+
+[[case]]
+name = "suspend_server"
+# A server with a request open, suspended: its client stays parked while the
+# server holds the request, and is told `PeerClosed` when the server is killed.
+# `Suspend` and `Resume` of the dead server answer `Revoked`. The client says
+# how its call ended by the code it exits with.
+root-pkg = "tests/suspend-server"
+children = ["tests/suspend-child", "tests/suspend-child"]
+expect-out = [
+  "{banner}",
+  "SOS suspend: server: Suspend answered Ok\n",
+  "SOS suspend: server: the client waits while its server holds the request, suspended\n",
+  "SOS suspend: server: the kill answered Ok\n",
+  "SOS suspend: server: the client was told PeerClosed\n",
+  "SOS suspend: server: Suspend of the dead server answered Revoked\n",
+  "SOS suspend: server: Resume of the dead server answered Revoked\n",
+  "SOS suspend: server: done\n",
+]
+expect-absent = ["SOS suspend: BROKEN"]
+
+[[case]]
+name = "suspend_kill"
+# A kill of a suspended process that has a thread in each state: one ready, one
+# parked on a Waiter whose Event is signalled after the suspend (so it is held
+# with its answer written), one parked on a Timer, and one in a call whose server
+# holds the request. The kill answers `Ok`, the teardown takes all four threads
+# (its line says so), the watcher is woken with `Killed`, the server's reply to
+# the parked call is told `PeerClosed`, and `Suspend` and `Resume` of the dead
+# process answer `Revoked`.
+root-pkg = "tests/suspend-kill"
+children = ["tests/suspend-child"]
+heap-pools = [8192]
+expect-out = [
+  "{banner}",
+  "SOS suspend: kill: Suspend answered Ok\n",
+  "SOS suspend: kill: no thread of the suspended process ran, the signalled one included\n",
+  "SOS: process teardown handles=",
+  "SOS suspend: kill: the kill answered Ok\n",
+  "SOS suspend: kill: the watcher was woken, status=196650\n",
+  "SOS suspend: kill: the reply to the call that was parked answered PeerClosed\n",
+  "SOS suspend: kill: Suspend of the dead process answered Revoked\n",
+  "SOS suspend: kill: Resume of the dead process answered Revoked\n",
+  "SOS suspend: kill: done\n",
+]
+expect-regex = ['SOS: process teardown handles=0x[0-9a-f]+ threads=0x0*4 ']
+expect-absent = ["SOS suspend: BROKEN"]
+
+[[case]]
+name = "suspend_kill_mutant_skips"
+# The teardown passes over a `Suspended` thread, which is then neither
+# invalidated nor counted.
+like = "suspend_kill"
+red-by = ["threads=0x0*4 "]
+
+[[case.mutate]]
+file = "sched.saw"
+old = "                case _ -> {\n                    invalidate_thread(t, p)\n"
+new = "                case Suspended -> {},\n                case _ -> {\n                    invalidate_thread(t, p)\n"
+
+[[case]]
+name = "suspend_refused"
+# Each refusal ends the child that makes it, as a kill's do (spec §8): through
+# a handle naming the caller (`NotSelf`, 131076), through one without the right
+# (`AccessDenied`, 131075) and on a process never started (`BadState`, 131077),
+# for `Suspend` and for `Resume`.
+root-pkg = "tests/suspend-refused"
+children = ["tests/suspend-child", "tests/suspend-child"]
+expect-out = [
+  "{banner}",
+  "SOS: process fault: not the caller",
+  "SOS suspend: refused: Suspend through a handle naming the caller: status=131076\n",
+  "SOS: process fault: not the caller",
+  "SOS suspend: refused: Resume through a handle naming the caller: status=131076\n",
+  "SOS: process fault: access denied",
+  "SOS suspend: refused: Suspend through a handle without the right: status=131075\n",
+  "SOS: process fault: access denied",
+  "SOS suspend: refused: Resume through a handle without the right: status=131075\n",
+  "SOS: process fault: object in the wrong state",
+  "SOS suspend: refused: Suspend of a process not yet started: status=131077\n",
+  "SOS: process fault: object in the wrong state",
+  "SOS suspend: refused: Resume of a process not yet started: status=131077\n",
+  "SOS suspend: done\n",
+]
+
+[[case]]
+name = "suspend_refused_mutant_right"
+# `Suspend` does not check the right, so the handle without it reaches the
+# check of its target, which names the caller.
+like = "suspend_refused"
+red-by = ["SOS suspend: refused: Suspend through a handle without the right: status=131075"]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "        case Suspend -> {\n            if not obj.allows(ProcessRight.Kill) {\n                fault_process(p, FaultReason.AccessDenied)\n            }\n"
+new = "        case Suspend -> {\n"
+
+[[case]]
+name = "suspend_refused_mutant_created"
+# `Suspend` of a process never started is answered, not refused: the child
+# ends by its own code, not by the fault.
+like = "suspend_refused"
+red-by = ["SOS suspend: refused: Suspend of a process not yet started: status=131077"]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "                case Created -> { fault_process(p, FaultReason.BadState) },\n                case _ -> {},\n            }\n            if doomed(target) {\n                return op_status(SosStatus.Revoked)\n            }\n            if not process_suspended(target) {"
+new = "                case Created -> {},\n                case _ -> {},\n            }\n            if doomed(target) {\n                return op_status(SosStatus.Revoked)\n            }\n            if not process_suspended(target) {"
+
+[[case]]
+name = "core_suspend"
+# A child on {1} spinning on a counter in user mode, suspended from core 0 and
+# resumed sixty-four times: each `Suspend` answers `Ok`, the counter does not
+# move while core 0 yields, so the thread came off core 1, and it moves after
+# each `Resume`. Nothing but the suspend's interrupt brings core 1 into the
+# kernel.
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/core-suspend"
+children = ["tests/suspend-child"]
+heap-pools = [8192]
+expect-out = [
+  "{banner}",
+  "SOS coresuspend: 64 suspends answered Ok and the counter held after each\n",
+  "SOS coresuspend: the counter moves again after Resume\n",
+]
+expect-absent = ["SOS coresuspend: BROKEN"]
+
+[[case]]
+name = "core_suspend_mutant_no_wait"
+# `Suspend` answers `Ok` at once, and the other core is never told to leave
+# the process, so its thread runs on: the counter moves after the answer.
+like = "core_suspend"
+red-by = ["SOS coresuspend: BROKEN: Suspend answered Ok, the counter moved"]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "            if running_elsewhere(target) >= 0 {\n                set_retry_process(target)\n                return op_retry()\n            }\n            op_ok()\n        },\n        // The other half"
+new = "            op_ok()\n        },\n        // The other half"
+
+[[case.mutate]]
+file = "threads.saw"
+old = "            wake_core(c)\n        }\n        c = c + 1\n    }\n    var i = ThreadIndex(0)"
+new = "            let _ = c\n        }\n        c = c + 1\n    }\n    var i = ThreadIndex(0)"
+
+[[case]]
+name = "core_suspend_above"
+# `core_suspend` with a thread of the launcher on core 1, above the child's
+# level, that is woken just before each `Suspend`: the core has a ready thread
+# above the one it leaves, and puts the child's back at the head of its list
+# unless the process is held. That wake brings the core into the kernel by
+# itself, which is why the wait of `Suspend` is `core_suspend`'s to hold.
+like = "core_suspend"
+root-pkg = "tests/core-suspend-above"
+
+[[case]]
+name = "core_suspend_above_mutant_pick_next"
+# The switch does not mark a running thread of a suspended process: the core
+# that the launcher's thread above the child took into the kernel puts the
+# child's thread back at the head of its list, where the push that holds a wake
+# is not made, and the child runs on.
+like = "core_suspend_above"
+red-by = ["SOS coresuspend: BROKEN: Suspend answered Ok, the counter moved"]
+
+[[case.mutate]]
+file = "sched.saw"
+old = "            if threads().at(cur).held {"
+new = "            if false {"
+
+[[case]]
+name = "core_suspend_calls"
+# A child on {1} whose thread yields in a loop, suspended from core 0 and
+# resumed sixty-four times, with no thread of the launcher above it: the
+# suspend often finds the child's call arriving, which is held and made again,
+# once, when the process goes on. The counter does not move while it is
+# suspended and moves after each `Resume`.
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/core-suspend-calls"
+children = ["tests/suspend-child"]
+heap-pools = [8192]
+expect-out = [
+  "{banner}",
+  "SOS coresuspend: 64 suspends answered Ok and the counter held after each\n",
+  "SOS coresuspend: the counter moves again after Resume\n",
+]
+expect-absent = ["SOS coresuspend: BROKEN"]
+
+[[case]]
+name = "core_suspend_calls_mutant_held_kept"
+# A held call is never forgotten: its thread is sent to make the call again
+# every time it returns to user mode, and never gets there, so the counter that
+# the launcher waits on after the first `Resume` never moves.
+like = "core_suspend_calls"
+timeout-s = 20
+timeout-red = "the rule is that a held call is made again once; if it is held again each time, the thread never returns to user mode, the counter the launcher waits on never moves, and that wait is on the child's progress, which the clock does not bound"
+red-by = ["QEMU hung"]
+
+[[case.mutate]]
+file = "sched.saw"
+old = "        if held {\n            thread.call_held = false\n        }\n"
+new = ""
+
+[[case]]
+name = "core_suspend_kill"
+# A suspend from core 0 and a kill from core 1 of one child, made at once,
+# sixteen times over, the child's two threads yielding one on each core: every
+# child ends `Killed`, the kill answers `Ok`, and the suspend answers `Ok` or
+# `Revoked`, whichever came first.
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/core-suspend-kill"
+children = ["tests/suspend-child"]
+heap-pools = [8192]
+expect-out = [
+  "{banner}",
+  "SOS coresuspendkill: 16 of 16 kills answered Ok and ended the child Killed\n",
+  "SOS coresuspendkill: 0 suspends answered neither Ok nor Revoked\n",
+]
+
+[[case]]
+name = "core_suspend_each"
+# Two processes on two cores that hold each other's handle and act on each
+# other at once, thirty-two pairs for each of three pairings: both suspend, one
+# suspends while the other kills, and the same the other way round. A call of
+# a suspended process is not begun, so of two that suspend each other one goes
+# on and the other is held for its launcher's `Resume`, and every pair ends.
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/core-suspend-each"
+children = ["tests/suspend-child", "tests/suspend-child"]
+expect-out = [
+  "{banner}",
+  "SOS suspendeach: both suspend: 32 of 32 pairs had one go on while the other waited\n",
+  "SOS suspendeach: one suspends, the other kills: 64 pairs ended\n",
+  "SOS suspendeach: 0 calls answered neither Ok nor Revoked\n",
+  "SOS suspendeach: done\n",
+]
+
+[[case]]
+name = "core_suspend_each_mutant_begun"
+# Whether the two calls meet in the kernel is up to the cores' timing, which the
+# riscv32 emulator's threads do not always give; arm64's do.
+# A call of a suspended process is begun after all, so two that suspend each
+# other can each be held by a call the other had begun, and neither ends.
+like = "core_suspend_each"
+arches = ["arm64"]
+timeout-s = 30
+timeout-red = "the rule is that a call of a suspended process is not begun; when both calls of a pair are begun both processes are held, no end follows and root waits for one, a wait that is not bounded by the clock"
+red-by = ["QEMU hung"]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "    if e.held {\n        return hold_call(&e, frame_addr)\n    }\n"
+new = ""
+
+[[case]]
+name = "core_suspend_each_mutant_held_lost"
+# A call held while its process is suspended is lost when the process goes on:
+# the thread goes on behind the call with its argument for the answer, which a
+# pair's exit code says. arm64 alone: the other targets' call instruction is
+# made again where it is.
+like = "core_suspend_each"
+arches = ["arm64"]
+red-by = ["SOS suspendeach: 0 calls answered neither Ok nor Revoked"]
+
+[[case.mutate]]
+file = "sched.saw"
+old = "    if held {\n        return true\n    }\n    if not doomed(p) {"
+new = "    if held {\n        return false\n    }\n    if not doomed(p) {"
+
+# What no case makes visible, and why:
+#
+# - The check of `e.held` in `ktrap_retry`: a retry that finds its process
+#   suspended is only reached by a thread whose first try waited for another
+#   core, and the thread that waited is then held at its next entry by the same
+#   check in `ktrap` or by the switch; with it gone the call is made once more,
+#   under a flag that the pick that follows honours. A held call is itself made
+#   by a retry, so a second `Suspend` between the thread's return and that retry
+#   is found there too, with the same end.
+# - The two checks in `resumes` (the first floating-point use and the stale
+#   domain): the interrupt that took the core into the kernel is pending
+#   anyway, so the thread is held at the next instruction whichever answer the
+#   check gives.
+# - `Suspend` without its wait but with the interrupt: the other core has
+#   always trapped before the walk of the threads is over, so no case sees the
+#   answer come early; `core_suspend_mutant_no_wait` takes the interrupt out as
+#   well, and is the honest edit.
+# - `Revoked` for a process owed an end: the end is paid at the next entry, and
+#   no case is made to arrive between the doom and the pay.

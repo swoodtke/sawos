@@ -1,0 +1,1227 @@
+//! The suspend cases (spec §8): a process held off the processors by another
+//! with `ProcessOp.Suspend` and let go with `Resume`, each state a thread of it
+//! can be in, and the ends that race it.
+//!
+//! Each root is a `main` that calls one round here; `suspend-child` is the
+//! child they launch, whose role (the bits of an Event under `TAG_ROLE`) says
+//! what `child_main` does. The launcher and the child share one page: the
+//! child's threads write counts and marks into it, and the launcher reads them
+//! through its own row of the same memory.
+//!
+//! No round asserts a time. Where a round waits it waits on what a thread of
+//! the child does (a count that moves, a mark it writes), and where it asserts
+//! that nothing happens it yields a fixed number of times and looks, which a
+//! stalled host can only make pass. The kernels these cases boot arm no tick,
+//! so a thread that spins keeps its core and every switch on one core is one a
+//! thread makes: a child that is to share its core with its launcher yields in
+//! its loop.
+
+import sos.{BootSet, Event, Lock, MapAccess, Memory, PipeInlet, PipeOutlet, Pool,
+            Priority, Process, ProcessRight, SosStatus, SystemRight, Thread, Waiter,
+            PIPE_BODY_BYTES}
+import sosmain
+
+// =============================================================================
+// The boot set and the child's records
+// =============================================================================
+
+/// A root with one child: its image and its RAM, then the pool.
+static TAG_IMAGE: UInt = 0
+static TAG_RAM: UInt = 1
+static TAG_POOL_ONE: UInt = 2
+
+/// A root with two children: both images, then both RAMs, then the pool.
+static TAG_TWO_IMAGE: UInt = 0
+static TAG_TWO_IMAGE_SECOND: UInt = 1
+static TAG_TWO_RAM: UInt = 2
+static TAG_TWO_RAM_SECOND: UInt = 3
+static TAG_POOL_TWO: UInt = 4
+
+/// The tags a refusing child's two memories travel under, which are its own.
+static TAG_IMAGE_TWO: UInt = 50
+static TAG_RAM_TWO: UInt = 51
+
+static TAG_BOOT: UInt = 31
+static TAG_ROLE: UInt = 40
+static TAG_READY: UInt = 41
+static TAG_GO: UInt = 42
+static TAG_ROW: UInt = 43
+static TAG_INLET: UInt = 44
+static TAG_OUTLET: UInt = 45
+static TAG_TARGET: UInt = 47
+static TAG_TIMER: UInt = 48
+
+static KEY_DEATH: UInt = 6
+static KEY_READY: UInt = 7
+static KEY_GO: UInt = 8
+static KEY_OUTLET: UInt = 9
+static KEY_TIMER: UInt = 10
+static KEY_WORKER: UInt = 11
+
+static ROLE_COUNT: UInt = 1
+static ROLE_WAIT: UInt = 2
+static ROLE_TIMER: UInt = 3
+static ROLE_CALL: UInt = 4
+static ROLE_SERVE: UInt = 5
+static ROLE_LOCK: UInt = 6
+static ROLE_PUBLISH: UInt = 7
+static ROLE_ALL: UInt = 8
+static ROLE_SPIN: UInt = 9
+static ROLE_YIELDS: UInt = 10
+static ROLE_SERVE_ALONE: UInt = 11
+static ROLE_CALL_ALONE: UInt = 12
+/// The roles that make one refused call and are ended by it: the call through
+/// the handle naming the caller, through one without the right, and on a
+/// process not yet started; each for `Suspend` and for `Resume`.
+static ROLE_MUTUAL_SUSPEND: UInt = 30
+static ROLE_MUTUAL_KILL: UInt = 31
+static ROLE_SELF_SUSPEND: UInt = 20
+static ROLE_SELF_RESUME: UInt = 21
+static ROLE_DENIED_SUSPEND: UInt = 22
+static ROLE_DENIED_RESUME: UInt = 23
+static ROLE_CREATED_SUSPEND: UInt = 24
+static ROLE_CREATED_RESUME: UInt = 25
+
+static CHILD_SYSTEM: UInt32 = (SystemRight.Debug | SystemRight.ProcessSelf
+                               | SystemRight.ClockGet | SystemRight.ProcessCreate
+                               | SystemRight.Transfer)
+
+/// What a handle that may look and may not suspend carries.
+static WEAK: UInt32 = ProcessRight.Stats | ProcessRight.Exit
+
+static RW: UInt32 = MapAccess.Read | MapAccess.Write
+
+/// The code a kill passes: the status word's low half reads it.
+static KILL_CODE: UInt = 0x2A
+
+/// What a status word reads after a kill with that code: `Killed` (3) over it.
+static KILLED_WORD: UInt = (3 << 16) | 0x2A
+
+/// How many times a launcher yields to let a suspended child show it runs.
+static HELD_YIELDS: Int = 200
+
+/// How long the child's Timer is armed for, and how long the launcher's, which
+/// is longer, since it is armed later and must pass the child's first.
+static CHILD_TIMER_NS: UInt64 = 2_000_000
+static ROOT_TIMER_NS: UInt64 = 6_000_000
+
+/// A Timer nothing in a case waits for.
+static HOUR_NS: UInt64 = 3_600_000_000_000
+
+// The words of the shared page, by index.
+static W_COUNT: Int = 0
+static W_MARK: Int = 1
+static W_AUX: Int = 2
+static W_ENTRY: Int = 3
+static W_STACK: Int = 4
+static W_RELEASE: Int = 5
+static W_SECOND: Int = 6
+static WORDS: Int = 8
+
+/// What `W_AUX` says of a call's end: it was answered, it was told
+/// `PeerClosed`, or it was refused another way.
+static CALL_OK: UInt = 1
+static CALL_PEER_CLOSED: UInt = 2
+static CALL_OTHER: UInt = 3
+
+// =============================================================================
+// Stacks, the page and a lock
+// =============================================================================
+
+static STACK_WORDS: Int = 1024
+static STACKS: Int = 5
+unsafe static var STACK: [UInt; STACK_WORDS * STACKS] = (
+    [0; STACK_WORDS * STACKS])
+
+/// The top of stack `i`.
+func top(i: Int) unsafe -> UInt {
+    let base = ((&var STACK) as UnsafePointer<UInt>) as UInt
+    base + ((i + 1) * STACK_WORDS) as UInt * (sizeof<UInt>() as UInt)
+}
+
+/// The child's address of the shared page, read once at its start.
+unsafe static var PAGE: UInt = 0
+
+static LOCK: Lock
+
+/// The launcher's rounds of two root threads: the child's handle by address,
+/// the start flag and the answers.
+unsafe static var TARGET: UInt = 0
+static GO: Atomic<Int>
+static KILL_ANSWER: Atomic<Int>
+
+func get(base: UInt, i: Int) unsafe -> UInt {
+    UnsafeMemory<UInt, Device>(base + (i * sizeof<UInt>()) as UInt).read()
+}
+
+func put(base: UInt, i: Int, v: UInt) unsafe {
+    UnsafeMemory<UInt, Device>(base + (i * sizeof<UInt>()) as UInt).write(v)
+}
+
+/// Add one to word `i` of the page. Each word has one writer.
+func bump(base: UInt, i: Int) unsafe {
+    put(base, i, get(base, i) + 1)
+}
+
+func clear_page(base: UInt) unsafe {
+    var i = 0
+    while i < WORDS {
+        put(base, i, 0)
+        i = i + 1
+    }
+}
+
+// =============================================================================
+// The launcher's steps
+// =============================================================================
+
+func take_memory(set: &var BootSet, tag: UInt) -> Memory {
+    guard var record = set.take(tag) else {
+        panic("SOS suspend: no record under tag {}", tag)
+    }
+    guard let memory = record.take_memory() else {
+        panic("SOS suspend: the record under tag {} is no Memory", tag)
+    }
+    move memory
+}
+
+func take_pool(set: &var BootSet, tag: UInt) -> Pool {
+    guard var record = set.take(tag) else {
+        panic("SOS suspend: no record under tag {}", tag)
+    }
+    guard let pool = record.take_pool() else {
+        panic("SOS suspend: the record under tag {} is no Pool", tag)
+    }
+    move pool
+}
+
+func take_event(set: &var BootSet, tag: UInt) -> Event {
+    guard var record = set.take(tag) else {
+        panic("SOS suspend: no record under tag {}", tag)
+    }
+    guard let event = record.take_event() else {
+        panic("SOS suspend: the record under tag {} is no Event", tag)
+    }
+    move event
+}
+
+func take_inlet(set: &var BootSet, tag: UInt) -> PipeInlet {
+    guard var record = set.take(tag) else {
+        panic("SOS suspend: no record under tag {}", tag)
+    }
+    guard let inlet = record.take_inlet() else {
+        panic("SOS suspend: the record under tag {} is no inlet", tag)
+    }
+    move inlet
+}
+
+func take_outlet(set: &var BootSet, tag: UInt) -> PipeOutlet {
+    guard var record = set.take(tag) else {
+        panic("SOS suspend: no record under tag {}", tag)
+    }
+    guard let outlet = record.take_outlet() else {
+        panic("SOS suspend: the record under tag {} is no outlet", tag)
+    }
+    move outlet
+}
+
+func give_event(child: &Process, event: Event,
+                tag: UInt) -> Result<Void, SosStatus> {
+    try child.give(event: move event, tag: tag) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    return
+}
+
+func give_inlet(child: &Process, inlet: PipeInlet,
+                tag: UInt) -> Result<Void, SosStatus> {
+    try child.give(inlet: move inlet, tag: tag) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    return
+}
+
+func give_outlet(child: &Process, outlet: PipeOutlet,
+                 tag: UInt) -> Result<Void, SosStatus> {
+    try child.give(outlet: move outlet, tag: tag) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    return
+}
+
+/// A child on the cores `mask`, its main thread on `main`, in `role`, with
+/// the shared page mapped into it and its address given under `TAG_ROW`.
+func launch(img: &Memory, ram: &Memory, page: &Memory, mask: UInt8, main: Int,
+            role: UInt) -> Result<Process, SosStatus> {
+    let c = try sosmain.context().system().process_create(image: &img,
+                                                         memory: &ram)
+    try c.cores(mask: mask, main: main)
+    let row = try c.map(memory: &page, access: RW)
+    let at = try sosmain.context().process().event_create()
+    try at.signal(bits: try row.base())
+    try give_event(&c, move at, TAG_ROW)
+    let ev = try sosmain.context().process().event_create()
+    try ev.signal(bits: role)
+    try give_event(&c, move ev, TAG_ROLE)
+    return move c
+}
+
+/// Give `child` a System under `TAG_BOOT` and start it on it.
+func start(child: &Process) -> Result<Void, SosStatus> {
+    let boot = try sosmain.context().system().mint(rights: CHILD_SYSTEM)
+    try child.give(system: move boot, tag: TAG_BOOT) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    try child.start(boot_tag: TAG_BOOT)
+    return
+}
+
+/// Give `child` an Event under `TAG_READY`, start it, and wait for its signal
+/// on that Event.
+func start_and_wait_ready(child: &Process) -> Result<Void, SosStatus> {
+    let ready = try sosmain.context().process().event_create()
+    let waiter = try sosmain.context().process().waiter_create()
+    try waiter.add(event: &ready, key: KEY_READY)
+    try give_event(&child, try ready.mint(), TAG_READY)
+    try start(&child)
+    let _ = try waiter.wait()
+    return
+}
+
+/// Wait for `child`'s death and answer its status word.
+func ended(child: &Process) -> Result<UInt, SosStatus> {
+    let waiter = try sosmain.context().process().waiter_create()
+    try waiter.add(process: &child, key: KEY_DEATH)
+    let _ = try waiter.wait()
+    child.get_status()
+}
+
+/// How a call came back, for a line.
+func answer(r: Result<Void, SosStatus>) -> String {
+    match r {
+        case Ok(_) -> "Ok",
+        case Err(e) -> {
+            if e == SosStatus.Revoked {
+                "Revoked"
+            } else if e == SosStatus.PeerClosed {
+                "PeerClosed"
+            } else {
+                e.describe()
+            }
+        },
+    }
+}
+
+/// Yield `n` times: each lets every other ready thread of this core run.
+func yields(me: &Thread, n: Int) -> Result<Void, SosStatus> {
+    var i = 0
+    while i < n {
+        try me.yield_now()
+        i = i + 1
+    }
+    return
+}
+
+/// Yield until word `i` of the page differs from `from`, and answer it. The
+/// wait is on what the child does; that it ends at all is the harness's.
+func until_ne(me: &Thread, base: UInt, i: Int,
+              from: UInt) unsafe -> Result<UInt, SosStatus> {
+    while {
+        let v = get(base, i)
+        if v != from {
+            return v
+        }
+        try me.yield_now()
+    }
+}
+
+/// Kill `child` and wait for its end, so its memory comes back.
+func finish(child: &Process) -> Result<Void, SosStatus> {
+    try child.kill(code: KILL_CODE)
+    let _ = try ended(&child)
+    return
+}
+
+/// One line about a word that stayed where it was.
+func said(held: Bool, what: String) {
+    if held {
+        print("SOS suspend: {}", what)
+    } else {
+        print("SOS suspend: BROKEN: {}", what)
+    }
+}
+
+// =============================================================================
+// The rounds of one core
+// =============================================================================
+
+/// The rounds each state a thread can be in (spec §8): a thread that counts
+/// into the shared page, held while its process is suspended and going again
+/// after `Resume`. `img`, `ram` and the pool come from the boot set of a root
+/// with two children.
+public func states() unsafe -> Result<Void, SosStatus> {
+    var set = sosmain.take_boot_set()
+    let img = take_memory(&var set, TAG_IMAGE)
+    let ram = take_memory(&var set, TAG_RAM)
+    let pool = take_pool(&var set, TAG_POOL_ONE)
+    let page = try pool.allocate(len: try step_for(&pool))
+    let base = try map_own(&page)
+    let _ = move pool
+    let me = try sosmain.context().process().thread_self()
+
+    try round_ready(&img, &ram, &page, base, &me)
+    try round_waiter(&img, &ram, &page, base, &me)
+    try round_timer(&img, &ram, &page, base, &me)
+    try round_reply(&img, &ram, &page, base, &me)
+    try round_lock(&img, &ram, &page, base, &me)
+    try round_start(&img, &ram, &page, base, &me, false)
+    try round_start(&img, &ram, &page, base, &me, true)
+    print("SOS suspend: done")
+    return
+}
+
+/// Map `page` into this process and answer its address here. The mapping's
+/// handle is let go: the row stays, and the launcher's table keeps its room.
+func map_own(page: &Memory) -> Result<UInt, SosStatus> {
+    let mine = try sosmain.context().process().map(memory: &page, access: RW)
+    return try mine.base()
+}
+
+/// The pool's grain: the finest length it serves, the lowest set bit of the
+/// granularities it accepts, or the page's length when that is more.
+func step_for(pool: &Pool) -> Result<UInt, SosStatus> {
+    let available = try pool.available()
+    let grain = available.granularities & (0 &- available.granularities)
+    return if grain > 0x40 { grain } else { 0x40 }
+}
+
+/// A thread that is ready: the count does not move while the parent yields a
+/// fixed number of times, and moves once the parent resumes and waits on it.
+/// Suspending twice and resuming twice, and resuming a process that was never
+/// suspended, answer `Ok`.
+func round_ready(img: &Memory, ram: &Memory, page: &Memory, base: UInt,
+                 me: &Thread) unsafe -> Result<Void, SosStatus> {
+    clear_page(base)
+    let c = try launch(&img, &ram, &page, 1, 0, ROLE_COUNT)
+    try start_and_wait_ready(&c)
+    print("SOS suspend: ready: a Resume of a process never suspended is {}",
+          answer(c.resume()))
+    let _ = try until_ne(&me, base, W_COUNT, 0)
+    print("SOS suspend: ready: Suspend answered {}", answer(c.suspend()))
+    print("SOS suspend: ready: a second Suspend answered {}",
+          answer(c.suspend()))
+    let held = get(base, W_COUNT)
+    try yields(&me, HELD_YIELDS)
+    said(get(base, W_COUNT) == held,
+         "ready: the count did not move while the process was suspended")
+    print("SOS suspend: ready: Resume answered {}", answer(c.resume()))
+    print("SOS suspend: ready: a second Resume answered {}",
+          answer(c.resume()))
+    let _ = try until_ne(&me, base, W_COUNT, held)
+    print("SOS suspend: ready: the count moves again after Resume")
+    try finish(&c)
+    return
+}
+
+/// A thread parked on a Waiter whose Event the parent signals while the process
+/// is suspended: it does not run, and after `Resume` it does and sees the wake.
+func round_waiter(img: &Memory, ram: &Memory, page: &Memory, base: UInt,
+                  me: &Thread) unsafe -> Result<Void, SosStatus> {
+    clear_page(base)
+    let c = try launch(&img, &ram, &page, 1, 0, ROLE_WAIT)
+    let go = try sosmain.context().process().event_create()
+    try give_event(&c, try go.mint(), TAG_GO)
+    try start_and_wait_ready(&c)
+    try c.suspend()
+    try go.signal(bits: 1)
+    try yields(&me, HELD_YIELDS)
+    said(get(base, W_MARK) == 0,
+         "waiter: the thread parked on the Waiter did not run when its Event was signalled")
+    try c.resume()
+    let _ = try until_ne(&me, base, W_MARK, 0)
+    print("SOS suspend: waiter: after Resume it ran and saw the wake")
+    try finish(&c)
+    return
+}
+
+/// A thread parked on a Timer that expires while the process is suspended. The
+/// launcher makes the child's Timer and gives it a sibling, which the child
+/// attaches and parks on; it arms the Timer only once the child is suspended,
+/// and then waits for a Timer of its own armed after it, for longer: by the
+/// time that fires the child's has, whatever the host's speed.
+func round_timer(img: &Memory, ram: &Memory, page: &Memory, base: UInt,
+                 me: &Thread) unsafe -> Result<Void, SosStatus> {
+    clear_page(base)
+    let c = try launch(&img, &ram, &page, 1, 0, ROLE_TIMER)
+    let clock = try sosmain.context().system().clock_get()
+    let theirs = try clock.timer_create()
+    try c.give(timer: try theirs.mint(), tag: TAG_TIMER) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    try start_and_wait_ready(&c)
+    try c.suspend()
+    let timer = try clock.timer_create()
+    let waiter = try sosmain.context().process().waiter_create()
+    try waiter.add(timer: &timer, key: KEY_TIMER)
+    try theirs.arm(after_ns: CHILD_TIMER_NS)
+    try timer.arm(after_ns: ROOT_TIMER_NS)
+    let _ = try waiter.wait()
+    said(get(base, W_MARK) == 0,
+         "timer: the thread whose Timer expired did not run")
+    try c.resume()
+    let _ = try until_ne(&me, base, W_MARK, 0)
+    print("SOS suspend: timer: after Resume it ran and saw the expiry")
+    try finish(&c)
+    return
+}
+
+/// A call whose reply lands while the client is suspended: the launcher serves,
+/// suspends the client with its request open, and replies. The reply is
+/// written and the client waits, with the answer in its frame, until `Resume`.
+func round_reply(img: &Memory, ram: &Memory, page: &Memory, base: UInt,
+                 me: &Thread) unsafe -> Result<Void, SosStatus> {
+    clear_page(base)
+    let c = try launch(&img, &ram, &page, 1, 0, ROLE_CALL)
+    let (inlet, outlet) = try sosmain.context().process().pipe_create()
+    try give_inlet(&c, move inlet, TAG_INLET)
+    let waiter = try sosmain.context().process().waiter_create()
+    try waiter.add(outlet: &outlet, key: KEY_OUTLET)
+    try start(&c)
+    let _ = try waiter.wait()
+    let (_, request) = try outlet.take()
+    try c.suspend()
+    var body: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+    body[0] = 9
+    try (move request).reply(body: &body, len: 1)
+    try yields(&me, HELD_YIELDS)
+    said(get(base, W_MARK) == 0,
+         "reply: the client did not run when the reply landed")
+    try c.resume()
+    let _ = try until_ne(&me, base, W_MARK, 0)
+    let seen = get(base, W_AUX)
+    print("SOS suspend: reply: after Resume the client found its reply, {}",
+          if seen == CALL_OK { "answered" } else { "NOT answered" })
+    try finish(&c)
+    return
+}
+
+/// A lock holder and its waiter, both suspended: neither runs, and after
+/// `Resume` the holder gives the lock and the waiter takes it.
+func round_lock(img: &Memory, ram: &Memory, page: &Memory, base: UInt,
+                me: &Thread) unsafe -> Result<Void, SosStatus> {
+    clear_page(base)
+    let c = try launch(&img, &ram, &page, 1, 0, ROLE_LOCK)
+    try start_and_wait_ready(&c)
+    let _ = try until_ne(&me, base, W_COUNT, 0)
+    try c.suspend()
+    let held = get(base, W_COUNT)
+    put(base, W_RELEASE, 1)
+    try yields(&me, HELD_YIELDS)
+    said(get(base, W_MARK) == 0 && get(base, W_COUNT) == held,
+         "lock: neither the holder nor its waiter ran")
+    try c.resume()
+    let _ = try until_ne(&me, base, W_MARK, 0)
+    print("SOS suspend: lock: after Resume the holder gave the lock and the waiter took it")
+    try finish(&c)
+    return
+}
+
+/// A thread started into a suspended process, through a thread handle the
+/// launcher made on it, is held as it starts and runs after `Resume`: made
+/// after the suspend (`before` false), where the make marks it, and made before
+/// it and started during it (`before` true), where the suspend does.
+func round_start(img: &Memory, ram: &Memory, page: &Memory, base: UInt,
+                 me: &Thread, before: Bool) unsafe -> Result<Void, SosStatus> {
+    clear_page(base)
+    let c = try launch(&img, &ram, &page, 1, 0, ROLE_PUBLISH)
+    try start_and_wait_ready(&c)
+    let entry = get(base, W_ENTRY)
+    let stack = get(base, W_STACK)
+    if before {
+        let t = try c.thread_create(entry: entry, stack_top: stack, arg: 0)
+        try c.suspend()
+        try started_held(&c, &t, base, &me, true)
+    } else {
+        try c.suspend()
+        let t = try c.thread_create(entry: entry, stack_top: stack, arg: 0)
+        try started_held(&c, &t, base, &me, false)
+    }
+    try finish(&c)
+    return
+}
+
+/// The rest of `round_start`: the thread is started, does not run, and runs
+/// once the process is resumed.
+func started_held(c: &Process, t: &Thread, base: UInt, me: &Thread,
+                  before: Bool) unsafe -> Result<Void, SosStatus> {
+    try t.start()
+    try yields(&me, HELD_YIELDS)
+    if before {
+        said(get(base, W_AUX) == 0,
+             "made-before: the thread made before the suspend and started during it did not run")
+    } else {
+        said(get(base, W_AUX) == 0,
+             "start: the thread started into the suspended process did not run")
+    }
+    try c.resume()
+    let _ = try until_ne(&me, base, W_AUX, 0)
+    if before {
+        print("SOS suspend: made-before: after Resume the thread ran")
+    } else {
+        print("SOS suspend: start: after Resume the thread ran")
+    }
+    return
+}
+
+// =============================================================================
+// The server round
+// =============================================================================
+
+/// A server with a request open, suspended: its client stays parked, and is
+/// told `PeerClosed` when the server is killed. Two children and no page: the
+/// client says how its call ended by the code it exits with.
+public func server() -> Result<Void, SosStatus> {
+    var set = sosmain.take_boot_set()
+    let img = take_memory(&var set, TAG_TWO_IMAGE)
+    let img2 = take_memory(&var set, TAG_TWO_IMAGE_SECOND)
+    let ram = take_memory(&var set, TAG_TWO_RAM)
+    let ram2 = take_memory(&var set, TAG_TWO_RAM_SECOND)
+    let me = try sosmain.context().process().thread_self()
+    let s = try alone(&img, &ram, ROLE_SERVE_ALONE)
+    let client = try alone(&img2, &ram2, ROLE_CALL_ALONE)
+    let (inlet, outlet) = try sosmain.context().process().pipe_create()
+    try give_inlet(&client, move inlet, TAG_INLET)
+    try give_outlet(&s, move outlet, TAG_OUTLET)
+    try start(&client)
+    try start_and_wait_ready(&s)
+    print("SOS suspend: server: Suspend answered {}", answer(s.suspend()))
+    try yields(&me, HELD_YIELDS)
+    said(try client.get_status() == 0,
+         "server: the client waits while its server holds the request, suspended")
+    print("SOS suspend: server: the kill answered {}",
+          answer(s.kill(code: KILL_CODE)))
+    let status = try ended(&client)
+    print("SOS suspend: server: the client was told {}",
+          if status == CLIENT_PEER_CLOSED { "PeerClosed" } else { "something else" })
+    print("SOS suspend: server: Suspend of the dead server answered {}",
+          answer(s.suspend()))
+    print("SOS suspend: server: Resume of the dead server answered {}",
+          answer(s.resume()))
+    print("SOS suspend: server: done")
+    return
+}
+
+/// A child with a role and no page.
+func alone(img: &Memory, ram: &Memory, role: UInt) -> Result<Process, SosStatus> {
+    let c = try sosmain.context().system().process_create(image: &img,
+                                                         memory: &ram)
+    let ev = try sosmain.context().process().event_create()
+    try ev.signal(bits: role)
+    try give_event(&c, move ev, TAG_ROLE)
+    return move c
+}
+
+/// What the client of `server` exits with when its call is told `PeerClosed`,
+/// as a status word: `Exited` over the code.
+static CLIENT_PEER_CLOSED: UInt = (1 << 16) | 11
+
+// =============================================================================
+// The kill round
+// =============================================================================
+
+/// A kill of a suspended process with a thread in each state: one ready, one
+/// parked on a Waiter whose Event is signalled after the suspend, one parked on
+/// a Timer, and one parked in a call. The teardown takes every one, the call's
+/// server is told `PeerClosed` when it replies, and the watcher is woken.
+public func kill_states() unsafe -> Result<Void, SosStatus> {
+    var set = sosmain.take_boot_set()
+    let img = take_memory(&var set, TAG_IMAGE)
+    let ram = take_memory(&var set, TAG_RAM)
+    let pool = take_pool(&var set, TAG_POOL_ONE)
+    let page = try pool.allocate(len: try step_for(&pool))
+    let base = try map_own(&page)
+    let _ = move pool
+    let me = try sosmain.context().process().thread_self()
+    clear_page(base)
+    let c = try launch(&img, &ram, &page, 1, 0, ROLE_ALL)
+    let go = try sosmain.context().process().event_create()
+    try give_event(&c, try go.mint(), TAG_GO)
+    let (inlet, outlet) = try sosmain.context().process().pipe_create()
+    try give_inlet(&c, move inlet, TAG_INLET)
+    let waiter = try sosmain.context().process().waiter_create()
+    try waiter.add(outlet: &outlet, key: KEY_OUTLET)
+    let ready = try sosmain.context().process().event_create()
+    try waiter.add(event: &ready, key: KEY_READY)
+    try give_event(&c, try ready.mint(), TAG_READY)
+    try start(&c)
+    // Nothing of the launch is wanted again: the table's room is for the
+    // handles the rest of the round makes.
+    let _ = move img
+    let _ = move ram
+    let _ = move page
+    let _ = try waiter.wait()
+    let _ = try waiter.wait()
+    let (_, request) = try outlet.take()
+    print("SOS suspend: kill: Suspend answered {}", answer(c.suspend()))
+    try go.signal(bits: 1)
+    let held = get(base, W_COUNT)
+    try yields(&me, HELD_YIELDS)
+    said(get(base, W_COUNT) == held && get(base, W_MARK) == 0,
+         "kill: no thread of the suspended process ran, the signalled one included")
+    print("SOS suspend: kill: the kill answered {}",
+          answer(c.kill(code: KILL_CODE)))
+    let status = try ended(&c)
+    print("SOS suspend: kill: the watcher was woken, status={}", status)
+    var body: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+    print("SOS suspend: kill: the reply to the call that was parked answered {}",
+          answer((move request).reply(body: &body, len: 1)))
+    print("SOS suspend: kill: Suspend of the dead process answered {}",
+          answer(c.suspend()))
+    print("SOS suspend: kill: Resume of the dead process answered {}",
+          answer(c.resume()))
+    print("SOS suspend: kill: done")
+    return
+}
+
+// =============================================================================
+// The rounds of two cores
+// =============================================================================
+
+/// `core_suspend`: a child on {1} that spins on a counter in user mode is
+/// suspended from core 0, and resumed, again and again. When `Suspend` has
+/// answered, the counter does not move while core 0 yields: the thread came off
+/// core 1, and nothing of the process runs.
+public func core_suspend() unsafe -> Result<Void, SosStatus> {
+    core_rounds(false, ROLE_SPIN)
+}
+
+/// `core_suspend_above`: the same with a thread of the launcher on core 1, above
+/// the child's level, that is woken just before each suspend. Core 1 then has a
+/// ready thread above the one it leaves, and puts the child's back at the head
+/// of its list unless the process is held. It is a round of its own, since that
+/// wake brings core 1 into the kernel whether or not the suspend tells it to.
+public func core_suspend_above() unsafe -> Result<Void, SosStatus> {
+    core_rounds(true, ROLE_SPIN)
+}
+
+/// `core_suspend_calls`: the same with a child whose thread yields in a loop
+/// on core 1, so that a suspend finds it in or at a call, and no thread of the
+/// launcher above it: a call held when the process is suspended is made again
+/// when it goes on, once.
+public func core_suspend_calls() unsafe -> Result<Void, SosStatus> {
+    core_rounds(false, ROLE_COUNT)
+}
+
+func core_rounds(with_above: Bool, role: UInt) unsafe -> Result<Void, SosStatus> {
+    var set = sosmain.take_boot_set()
+    let img = take_memory(&var set, TAG_IMAGE)
+    let ram = take_memory(&var set, TAG_RAM)
+    let pool = take_pool(&var set, TAG_POOL_ONE)
+    let page = try pool.allocate(len: try step_for(&pool))
+    let base = try map_own(&page)
+    let _ = move pool
+    let me = try sosmain.context().process().thread_self()
+    clear_page(base)
+    let c = try launch(&img, &ram, &page, 2, 1, role)
+    let bell = try sosmain.context().process().event_create()
+    BELL = ((&bell) as UnsafeConstPointer<Event>) as UInt
+    if with_above {
+        let above = try sosmain.context().process().thread_create(
+            run: woken_above, arg: 0, stack_top: top(0))
+        try above.start(band: Priority.High, core: 1)
+    }
+    try start_and_wait_ready(&c)
+    var round = 0
+    while round < CORE_ROUNDS {
+        let _ = try until_ne(&me, base, W_COUNT, get(base, W_COUNT))
+        if with_above {
+            try bell.signal(bits: 1)
+        }
+        let answered = answer(c.suspend())
+        let held = get(base, W_COUNT)
+        try yields(&me, CORE_YIELDS)
+        let moved = get(base, W_COUNT) != held
+        if answered != "Ok" || moved {
+            print("SOS coresuspend: BROKEN: Suspend answered {}, the counter {}",
+                  answered, if moved { "moved" } else { "held" })
+            try finish(&c)
+            return
+        }
+        try c.resume()
+        round = round + 1
+    }
+    let _ = try until_ne(&me, base, W_COUNT, get(base, W_COUNT))
+    print("SOS coresuspend: {} suspends answered Ok and the counter held after each",
+          CORE_ROUNDS)
+    print("SOS coresuspend: the counter moves again after Resume")
+    try finish(&c)
+    return
+}
+
+static CORE_ROUNDS: Int = 64
+static CORE_YIELDS: Int = 20
+
+/// `core_suspend_kill`: a suspend from core 0 and a kill from core 1 of one
+/// child, made at once, `KILL_ROUNDS` times over. The child ends `Killed`
+/// whichever came first, the kill answers `Ok`, and the suspend answers `Ok`
+/// or `Revoked`.
+public func core_suspend_kill() unsafe -> Result<Void, SosStatus> {
+    var set = sosmain.take_boot_set()
+    let img = take_memory(&var set, TAG_IMAGE)
+    let ram = take_memory(&var set, TAG_RAM)
+    let pool = take_pool(&var set, TAG_POOL_ONE)
+    let page = try pool.allocate(len: try step_for(&pool))
+    let base = try map_own(&page)
+    let _ = move pool
+    let me = try sosmain.context().process().thread_self()
+    var round = 0
+    var killed = 0
+    var suspend_odd = 0
+    while round < KILL_ROUNDS {
+        clear_page(base)
+        let c = try launch(&img, &ram, &page, 3, 0, ROLE_YIELDS)
+        try start_and_wait_ready(&c)
+        let _ = try until_ne(&me, base, W_COUNT, 0)
+        let _ = try until_ne(&me, base, W_SECOND, 0)
+        TARGET = ((&c) as UnsafeConstPointer<Process>) as UInt
+        GO.store(0)
+        KILL_ANSWER.store(0)
+        let b = try sosmain.context().process().thread_create(
+            run: killer, arg: 0, stack_top: top(0))
+        try b.start(core: 1)
+        GO.store(1)
+        let suspended = c.suspend()
+        let _ = try b.join()
+        let status = try ended(&c)
+        if KILL_ANSWER.load() == 1 && status == KILLED_WORD {
+            killed = killed + 1
+        }
+        match suspended {
+            case Ok(_) -> {},
+            case Err(e) -> {
+                if e != SosStatus.Revoked {
+                    suspend_odd = suspend_odd + 1
+                }
+            },
+        }
+        round = round + 1
+    }
+    print("SOS coresuspendkill: {} of {} kills answered Ok and ended the child Killed",
+          killed, KILL_ROUNDS)
+    print("SOS coresuspendkill: {} suspends answered neither Ok nor Revoked",
+          suspend_odd)
+    return
+}
+
+static KILL_ROUNDS: Int = 16
+
+unsafe static var BELL: UInt = 0
+
+/// A thread of the launcher on core 1, above the child: it parks, is woken, and parks again.
+func woken_above(_arg: UInt) unsafe sync -> UInt {
+    let bell = BELL as UnsafeConstPointer<Event>
+    let waiter = try sosmain.context().process().waiter_create() catch { return 1 }
+    try waiter.add(event: &bell[0], key: KEY_GO) catch { return 1 }
+    while {
+        let _ = try waiter.wait() catch { return 1 }
+    }
+}
+
+/// The kill, made from a thread of the launcher's on core 1 once the suspend's
+/// thread says go.
+func killer(_arg: UInt) unsafe sync -> UInt {
+    let c = TARGET as UnsafeConstPointer<Process>
+    while GO.load() == 0 {
+    }
+    match c[0].kill(code: KILL_CODE) {
+        case Ok(_) -> { KILL_ANSWER.store(1) },
+        case Err(_) -> { KILL_ANSWER.store(2) },
+    }
+    0
+}
+
+// =============================================================================
+// The child
+// =============================================================================
+
+/// The child's main: take its role and the shared page's address, and act.
+public func child_main() unsafe -> Result<Int, SosStatus> {
+    var set = sosmain.take_boot_set()
+    let role = try take_event(&var set, TAG_ROLE).receive()
+    if role == ROLE_MUTUAL_SUSPEND || role == ROLE_MUTUAL_KILL {
+        return try mutual(&var set, role)
+    }
+    if role >= ROLE_SELF_SUSPEND {
+        return try refuse(&var set, role)
+    }
+    if role == ROLE_SERVE_ALONE || role == ROLE_CALL_ALONE {
+        return try plain(&var set, role)
+    }
+    PAGE = try take_event(&var set, TAG_ROW).receive()
+    let me = try sosmain.context().process().thread_self()
+    if role == ROLE_COUNT {
+        try take_event(&var set, TAG_READY).signal(bits: 1)
+        count_forever(&me)
+    }
+    if role == ROLE_WAIT {
+        let go = take_event(&var set, TAG_GO)
+        let waiter = try sosmain.context().process().waiter_create()
+        try waiter.add(event: &go, key: KEY_GO)
+        try take_event(&var set, TAG_READY).signal(bits: 1)
+        let _ = try waiter.wait()
+        put(PAGE, W_MARK, 1)
+        count_forever(&me)
+    }
+    if role == ROLE_TIMER {
+        guard var timer_rec = set.take(TAG_TIMER) else {
+            panic("SOS suspendchild: no Timer")
+        }
+        guard let timer = timer_rec.take_timer() else {
+            panic("SOS suspendchild: the record is no Timer")
+        }
+        let waiter = try sosmain.context().process().waiter_create()
+        try waiter.add(timer: &timer, key: KEY_TIMER)
+        try take_event(&var set, TAG_READY).signal(bits: 1)
+        let _ = try waiter.wait()
+        put(PAGE, W_MARK, 1)
+        count_forever(&me)
+    }
+    if role == ROLE_CALL {
+        let inlet = take_inlet(&var set, TAG_INLET)
+        var body: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+        body[0] = 7
+        match inlet.send(body: &body, len: 1) {
+            case Ok(_) -> { put(PAGE, W_AUX, CALL_OK) },
+            case Err(e) -> {
+                if e == SosStatus.PeerClosed {
+                    put(PAGE, W_AUX, CALL_PEER_CLOSED)
+                } else {
+                    put(PAGE, W_AUX, CALL_OTHER)
+                }
+            },
+        }
+        put(PAGE, W_MARK, 1)
+        count_forever(&me)
+    }
+    if role == ROLE_SERVE {
+        let outlet = take_outlet(&var set, TAG_OUTLET)
+        let waiter = try sosmain.context().process().waiter_create()
+        try waiter.add(outlet: &outlet, key: KEY_OUTLET)
+        let _ = try waiter.wait()
+        let got = try outlet.take()
+        let (_, request) = move got
+        try take_event(&var set, TAG_READY).signal(bits: 1)
+        count_forever(&me)
+        let _ = move request
+    }
+    if role == ROLE_LOCK {
+        try LOCK.take()
+        let t = try sosmain.context().process().thread_create(
+            run: lock_waiter, arg: 0, stack_top: top(0))
+        try t.start()
+        try me.yield_now()
+        try take_event(&var set, TAG_READY).signal(bits: 1)
+        var released = false
+        while {
+            bump(PAGE, W_COUNT)
+            if not released && get(PAGE, W_RELEASE) != 0 {
+                LOCK.give()
+                released = true
+            }
+            try me.yield_now()
+        }
+    }
+    if role == ROLE_PUBLISH {
+        let entry: FuncPointer<(UInt) sync -> Never> = late
+        put(PAGE, W_ENTRY, entry.address())
+        put(PAGE, W_STACK, top(0))
+        try take_event(&var set, TAG_READY).signal(bits: 1)
+        count_forever(&me)
+    }
+    if role == ROLE_ALL {
+        return try all_threads(&var set, &me)
+    }
+    if role == ROLE_SPIN {
+        try take_event(&var set, TAG_READY).signal(bits: 1)
+        while {
+            bump(PAGE, W_COUNT)
+        }
+    }
+    if role == ROLE_YIELDS {
+        let t = try sosmain.context().process().thread_create(
+            run: yields_forever, arg: 0, stack_top: top(0))
+        try t.start(core: 1)
+        try take_event(&var set, TAG_READY).signal(bits: 1)
+        while {
+            bump(PAGE, W_COUNT)
+            try me.yield_now()
+        }
+    }
+    print("SOS suspendchild: no role {}", role)
+    return 1
+}
+
+/// Count into the page and yield, for good.
+func count_forever(me: &Thread) unsafe -> Never {
+    while {
+        bump(PAGE, W_COUNT)
+        let _ = me.yield_now()
+    }
+}
+
+/// The second thread of `ROLE_YIELDS`, on core 1.
+func yields_forever(_arg: UInt) unsafe sync -> UInt {
+    let me = try sosmain.context().process().thread_self() catch {
+        return 1
+    }
+    while {
+        bump(PAGE, W_SECOND)
+        let _ = me.yield_now()
+    }
+}
+
+/// The thread of `ROLE_LOCK` that waits for the lock its main thread holds,
+/// takes it once it is given, and says so.
+func lock_waiter(_arg: UInt) unsafe sync -> UInt {
+    try LOCK.take() catch {
+        return 1
+    }
+    put(PAGE, W_MARK, 1)
+    LOCK.give()
+    0
+}
+
+/// The thread a launcher starts in a suspended child (`ROLE_PUBLISH`): it says
+/// it ran, then yields for good.
+func late(_arg: UInt) unsafe sync -> Never {
+    put(PAGE, W_AUX, 1)
+    let me = try sosmain.context().process().thread_self() catch {
+        while { }
+    }
+    while {
+        let _ = me.yield_now()
+    }
+}
+
+/// `ROLE_ALL`: this thread counts and yields; one parks on a Waiter whose
+/// Event the launcher signals, one on a Timer for an hour, and one in a call on
+/// the launcher. That is the four threads its Thread quota allows.
+func all_threads(set: &var BootSet, me: &Thread) unsafe -> Result<Int, SosStatus> {
+    let go = take_event(&var set, TAG_GO)
+    let inlet = take_inlet(&var set, TAG_INLET)
+    GO_EVENT = ((&go) as UnsafeConstPointer<Event>) as UInt
+    INLET = ((&inlet) as UnsafeConstPointer<PipeInlet>) as UInt
+    let w = try sosmain.context().process().thread_create(
+        run: all_waiter, arg: 0, stack_top: top(0))
+    let t = try sosmain.context().process().thread_create(
+        run: all_timer, arg: 0, stack_top: top(1))
+    let k = try sosmain.context().process().thread_create(
+        run: all_caller, arg: 0, stack_top: top(2))
+    try w.start()
+    try t.start()
+    try k.start()
+    try me.yield_now()
+    try take_event(&var set, TAG_READY).signal(bits: 1)
+    count_forever(&me)
+}
+
+unsafe static var GO_EVENT: UInt = 0
+unsafe static var INLET: UInt = 0
+
+func all_waiter(_arg: UInt) unsafe sync -> UInt {
+    let go = GO_EVENT as UnsafeConstPointer<Event>
+    let waiter = try sosmain.context().process().waiter_create() catch {
+        return 1
+    }
+    try waiter.add(event: &go[0], key: KEY_GO) catch {
+        return 1
+    }
+    let _ = try waiter.wait() catch {
+        return 1
+    }
+    put(PAGE, W_MARK, 1)
+    0
+}
+
+func all_timer(_arg: UInt) unsafe sync -> UInt {
+    let clock = try sosmain.context().system().clock_get() catch {
+        return 1
+    }
+    let timer = try clock.timer_create() catch {
+        return 1
+    }
+    let waiter = try sosmain.context().process().waiter_create() catch {
+        return 1
+    }
+    try waiter.add(timer: &timer, key: KEY_TIMER) catch {
+        return 1
+    }
+    try timer.arm(after_ns: HOUR_NS) catch {
+        return 1
+    }
+    let _ = try waiter.wait() catch {
+        return 1
+    }
+    put(PAGE, W_MARK, 1)
+    0
+}
+
+func all_caller(_arg: UInt) unsafe sync -> UInt {
+    let inlet = INLET as UnsafeConstPointer<PipeInlet>
+    var body: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+    body[0] = 5
+    let _ = inlet[0].send(body: &body, len: 1)
+    put(PAGE, W_MARK, 1)
+    0
+}
+
+/// One call the kernel refuses with a fault, which ends this process: the
+/// launcher reads the fault in the status word. A call that is answered ends
+/// the process with a code of its own, which no refusal produces.
+func refuse(set: &var BootSet, role: UInt) -> Result<Int, SosStatus> {
+    let resume = (role == ROLE_SELF_RESUME || role == ROLE_DENIED_RESUME ||
+                  role == ROLE_CREATED_RESUME)
+    if role == ROLE_SELF_SUSPEND || role == ROLE_SELF_RESUME {
+        let own = try sosmain.context().system().process_self()
+        if resume {
+            let _ = own.resume()
+        } else {
+            let _ = own.suspend()
+        }
+    }
+    if role == ROLE_DENIED_SUSPEND || role == ROLE_DENIED_RESUME {
+        let weak = try sosmain.context().system().process_self(keep: WEAK)
+        if resume {
+            let _ = weak.resume()
+        } else {
+            let _ = weak.suspend()
+        }
+    }
+    if role == ROLE_CREATED_SUSPEND || role == ROLE_CREATED_RESUME {
+        let img = take_memory(&var set, TAG_IMAGE_TWO)
+        let ram = take_memory(&var set, TAG_RAM_TWO)
+        let made = try sosmain.context().system().process_create(image: &img,
+                                                                 memory: &ram)
+        if resume {
+            let _ = made.resume()
+        } else {
+            let _ = made.suspend()
+        }
+    }
+    return ANSWERED
+}
+
+/// What a refusing child ends with when its call was answered.
+static ANSWERED: Int = 70
+
+/// `suspend_refused`: each refusal, made by a child of the launcher, ends the
+/// child with the fault the kernel reads it: through a handle naming the caller
+/// (`NotSelf`, 131076), through one without the right (`AccessDenied`, 131075)
+/// and on a process not yet started (`BadState`, 131077), for `Suspend` and for
+/// `Resume`. The launcher reads each status word.
+public func refused() -> Result<Void, SosStatus> {
+    var set = sosmain.take_boot_set()
+    let img = take_memory(&var set, TAG_TWO_IMAGE)
+    let img2 = take_memory(&var set, TAG_TWO_IMAGE_SECOND)
+    let ram = take_memory(&var set, TAG_TWO_RAM)
+    let ram2 = take_memory(&var set, TAG_TWO_RAM_SECOND)
+    try refusal(&img, &ram, &img2, &ram2, ROLE_SELF_SUSPEND,
+                "Suspend through a handle naming the caller")
+    try refusal(&img, &ram, &img2, &ram2, ROLE_SELF_RESUME,
+                "Resume through a handle naming the caller")
+    try refusal(&img, &ram, &img2, &ram2, ROLE_DENIED_SUSPEND,
+                "Suspend through a handle without the right")
+    try refusal(&img, &ram, &img2, &ram2, ROLE_DENIED_RESUME,
+                "Resume through a handle without the right")
+    try refusal(&img, &ram, &img2, &ram2, ROLE_CREATED_SUSPEND,
+                "Suspend of a process not yet started")
+    try refusal(&img, &ram, &img2, &ram2, ROLE_CREATED_RESUME,
+                "Resume of a process not yet started")
+    print("SOS suspend: done")
+    return
+}
+
+func refusal(img: &Memory, ram: &Memory, img2: &Memory, ram2: &Memory,
+             role: UInt, what: String) -> Result<Void, SosStatus> {
+    let c = try sosmain.context().system().process_create(image: &img,
+                                                         memory: &ram)
+    let ev = try sosmain.context().process().event_create()
+    try ev.signal(bits: role)
+    try give_event(&c, move ev, TAG_ROLE)
+    if role >= ROLE_CREATED_SUSPEND {
+        try c.give(memory: try img2.mint(), tag: TAG_IMAGE_TWO) catch {
+            let (why, back) = move error
+            let _ = move back
+            return why
+        }
+        try c.give(memory: try ram2.mint(), tag: TAG_RAM_TWO) catch {
+            let (why, back) = move error
+            let _ = move back
+            return why
+        }
+    }
+    try start(&c)
+    print("SOS suspend: refused: {}: status={}", what, try ended(&c))
+    return
+}
+
+/// One of a pair that hold each other's handles (`core-suspend-each`): wait
+/// for the launcher's go, make one call on the other, whatever it answers, and
+/// end. A call of a suspended process is not begun, so of two that suspend each
+/// other one goes on and the other waits, held, for its launcher's `Resume`.
+func mutual(set: &var BootSet, role: UInt) -> Result<Int, SosStatus> {
+    guard var record = set.take(TAG_TARGET) else {
+        panic("SOS suspend: no target")
+    }
+    guard let other = record.take_process() else {
+        panic("SOS suspend: the target is no Process")
+    }
+    let go = take_event(&var set, TAG_GO)
+    let waiter = try sosmain.context().process().waiter_create()
+    try waiter.add(event: &go, key: KEY_GO)
+    let _ = try waiter.wait()
+    let r = if role == ROLE_MUTUAL_SUSPEND { other.suspend() } else { other.kill(code: KILL_CODE) }
+    return match r { case Ok(_) -> 0, case Err(e) -> { if e == SosStatus.Revoked { 1 } else { 2 } } }
+}
+
+/// The two roles of `server`, which share no page: a server that takes a
+/// request, says so and holds it for good, and a client whose call's end is its
+/// exit code.
+func plain(set: &var BootSet, role: UInt) unsafe -> Result<Int, SosStatus> {
+    let me = try sosmain.context().process().thread_self()
+    if role == ROLE_SERVE_ALONE {
+        let outlet = take_outlet(&var set, TAG_OUTLET)
+        let waiter = try sosmain.context().process().waiter_create()
+        try waiter.add(outlet: &outlet, key: KEY_OUTLET)
+        let _ = try waiter.wait()
+        let got = try outlet.take()
+        let (_, request) = move got
+        try take_event(&var set, TAG_READY).signal(bits: 1)
+        while {
+            try me.yield_now()
+        }
+        let _ = move request
+    }
+    let inlet = take_inlet(&var set, TAG_INLET)
+    var body: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
+    body[0] = 7
+    match inlet.send(body: &body, len: 1) {
+        case Ok(_) -> { return 10 },
+        case Err(e) -> {
+            if e == SosStatus.PeerClosed {
+                return 11
+            }
+            return 12
+        },
+    }
+}

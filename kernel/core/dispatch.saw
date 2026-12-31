@@ -343,6 +343,8 @@ import kcore.threads.{
     thread_id,
     ready_push,
     section_held,
+    hold_process,
+    release_process,
 }
 import kcore.time.{
     CLOCKS,
@@ -442,6 +444,7 @@ import kcore.sched.{
     lock_hand_off,
     lock_next_holder,
     pick_next,
+    process_suspended,
     stamp_interrupt_latency,
 }
 import kcore.mem.{word_bytes}
@@ -964,6 +967,68 @@ func process_op_decoded(e: &Entry, op: ProcessOp, obj: &ProcessObject,
                     }
                     kill_process(target, arg0)
                 },
+            }
+            op_ok()
+        },
+        // Holds every thread of the process the handle names off the
+        // processors until `Resume` or its end (§8). It is gated by `Kill`'s
+        // right, and its answers are decided in `Kill`'s order: the caller's
+        // own process is a `NotSelf` fault, a `Created` one a `BadState`
+        // fault that changes nothing, a `Gone` one or one owed an end is
+        // `Revoked`, and a process that is suspended already answers `Ok`.
+        //
+        // A target whose user code another core is running waits as `Kill`
+        // does: its cores are told to switch (`hold_process`), and the call
+        // waits without the kernel lock until none runs it and is made again
+        // (`op_retry`). The retry finds the flag set and asks only that. It
+        // answers `Ok` once no core runs the target and none begins a call of
+        // it, which `enter` sees to, so a process holding the other's handle
+        // and suspending it while it suspends the first waits for nothing: the
+        // core that waited was told to switch, and its call is not begun.
+        case Suspend -> {
+            if not obj.allows(ProcessRight.Kill) {
+                fault_process(p, FaultReason.AccessDenied)
+            }
+            if target == p {
+                fault_process(p, FaultReason.NotSelf)
+            }
+            match process_records().at(target).state {
+                case Gone -> { return op_status(SosStatus.Revoked) },
+                case Created -> { fault_process(p, FaultReason.BadState) },
+                case _ -> {},
+            }
+            if doomed(target) {
+                return op_status(SosStatus.Revoked)
+            }
+            if not process_suspended(target) {
+                hold_process(target)
+            }
+            if running_elsewhere(target) >= 0 {
+                set_retry_process(target)
+                return op_retry()
+            }
+            op_ok()
+        },
+        // The other half: clears the flag and readies each thread `Suspend`
+        // held. A process that is not suspended answers `Ok`, so a `Resume`
+        // after a `Suspend` that was killed or never made harms nothing.
+        case Resume -> {
+            if not obj.allows(ProcessRight.Kill) {
+                fault_process(p, FaultReason.AccessDenied)
+            }
+            if target == p {
+                fault_process(p, FaultReason.NotSelf)
+            }
+            match process_records().at(target).state {
+                case Gone -> { return op_status(SosStatus.Revoked) },
+                case Created -> { fault_process(p, FaultReason.BadState) },
+                case _ -> {},
+            }
+            if doomed(target) {
+                return op_status(SosStatus.Revoked)
+            }
+            if process_suspended(target) {
+                release_process(target)
             }
             op_ok()
         },
@@ -1947,7 +2012,8 @@ func process_start(e: &Entry, caller: ProcessIndex, child: ProcessIndex,
                                     park_wakeable: false,
                                     park_deadline: UInt64.max, refs: 0,
                                     generation: slot_generation(slot),
-                                    kill_doom: 0, removal: 0)
+                                    kill_doom: 0, removal: 0,
+                                    call_held: false, held: false)
     quota_charge(child, QuotaKind.Thread)
     ready_push(slot)
     process_records().at(child).state = ProcessState.Running
@@ -2431,7 +2497,9 @@ func thread_create(p: ProcessIndex, owner: ProcessIndex, entry: UInt, stack_top:
                                     park_wakeable: false,
                                     park_deadline: UInt64.max, refs: 1,
                                     generation: slot_generation(slot),
-                                    kill_doom: 0, removal: 0)
+                                    kill_doom: 0, removal: 0,
+                                    call_held: false,
+                                    held: process_records().at(owner).suspended)
     quota_charge(owner, QuotaKind.Thread)
     op_value(handle)
 }
@@ -2768,6 +2836,7 @@ func thread_named(p: ProcessIndex, id: UInt, line: Bool) -> ThreadIndex {
         case Runnable -> live_thread_named(p, q, t, line),
         case Running -> live_thread_named(p, q, t, line),
         case Blocked -> live_thread_named(p, q, t, line),
+        case Suspended -> live_thread_named(p, q, t, line),
         case Exited -> {
             if q != p && q != NO_PROCESS {
                 thread_elsewhere(p, q, line)
@@ -7128,7 +7197,7 @@ public func ktrap(frame_addr: UInt, cause: UInt, tval: UInt) -> UInt { if hal.PR
         if console_line() {
             console().write_str("SOS: fp first use\n")
         }
-        return frame_addr
+        return resumes(&e, frame_addr)
     }
 
     if not hal.is_syscall(cause) {
@@ -7137,7 +7206,7 @@ public func ktrap(frame_addr: UInt, cause: UInt, tval: UInt) -> UInt { if hal.PR
         // Nothing is charged; a fault the fresh domain still takes is the
         // process's.
         if refresh_domain(me) {
-            return frame_addr
+            return resumes(&e, frame_addr)
         }
         // Charged before the report, because the report does not return: the
         // process is ended by `fault_trap` and its slot lives on as `Gone` for
@@ -7159,7 +7228,38 @@ public func ktrap(frame_addr: UInt, cause: UInt, tval: UInt) -> UInt { if hal.PR
         sys_confirm(hal.syscall_handle(frame_addr), hal.syscall_op(frame_addr))
         sys_stamp(SysStamp.Counted)
     }
+    if e.held {
+        return hold_call(&e, frame_addr)
+    }
     syscall(&e, frame_addr)
+}
+
+/// The frame a trap that did nothing but fix its cause answers (a thread's
+/// first floating-point instruction, a domain another core edited): the
+/// thread's own, resumed at the instruction that trapped, unless its process
+/// is suspended, whose thread leaves the processor as at any entry.
+func resumes(e: &Entry, frame: UInt) unsafe -> UInt {
+    if e.held {
+        return finish(&e, frame)
+    }
+    frame
+}
+
+/// A syscall of a thread whose process is suspended is not begun (spec §8):
+/// the thread is marked, so that it makes the call from its frame when it next
+/// returns to user mode (`kcore.sched.current_doomed`), and leaves the
+/// processor, where `pick_next` marks it `Suspended`. Without this a process
+/// suspended while one of its threads waited for the kernel lock would have
+/// that thread's call take effect after the suspend answered, and two
+/// processes that suspend each other on two cores would each be held by a call
+/// the other had already begun.
+///
+/// The trap was counted at its first try and is not counted again by the
+/// retry.
+func hold_call(e: &Entry, frame: UInt) unsafe -> UInt {
+    threads().at(e.thread).call_held = true
+    NEED_RESCHED[e.core] = true
+    finish(&e, frame)
 }
 
 /// The head every entry that makes a thread's trap or its retry shares:
@@ -7177,7 +7277,7 @@ func enter(me: Int) -> Result<Entry, UInt> {
     let t = thread_on(me)
     if t == NO_THREAD {
         return Entry(core: me, thread: NO_THREAD, process: ProcessIndex(0),
-                     body: NO_BODY, canary_at: 0, stats_at: 0)
+                     body: NO_BODY, canary_at: 0, stats_at: 0, held: false)
     }
     let (torn, owner) = borrow var thread = threads().at(t) {
         let torn = match thread.state {
@@ -7189,8 +7289,8 @@ func enter(me: Int) -> Result<Entry, UInt> {
     if torn {
         return after_current_died(me, t)
     }
-    let (owed, link) = borrow var record = process_records().at(owner) {
-        (record.doom.kind != 0, record.body_link)
+    let (owed, link, held) = borrow var record = process_records().at(owner) {
+        (record.doom.kind != 0, record.body_link, record.suspended)
     }
     if owed && settle_owed(owner) {
         return RETRY_ANSWER
@@ -7209,7 +7309,7 @@ func enter(me: Int) -> Result<Entry, UInt> {
         processes().at(body).stats_at = stats_at
     }
     Entry(core: me, thread: t, process: owner, body: body,
-          canary_at: canary_at, stats_at: stats_at)
+          canary_at: canary_at, stats_at: stats_at, held: held)
 }
 
 /// The body of the process entry `e` runs for, whose grant record the op's
@@ -7325,6 +7425,9 @@ public func ktrap_retry(frame_addr: UInt) -> UInt {
     let me = this_core()
     let e = try enter(me) catch { return error }
     let frame = frame_slot(e.thread)
+    if e.held {
+        return hold_call(&e, frame)
+    }
     if complete_removal(frame) {
         return leave(me, pick_next(me, frame))
     }

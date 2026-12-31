@@ -320,21 +320,32 @@ public(package) func pick_next(me: Int, current_frame: UInt) unsafe -> UInt { if
     //
     // A thread inside its section stays on the processor instead when the
     // thread the pick would take is a sibling (`section_keeps`).
+    //
+    // A thread whose process was suspended while it ran (`ProcessOp.Suspend`)
+    // is not put back: it is `Suspended`, on no list, and `Resume` readies it.
+    // The push that requeues a thread holds it too, so this arm is for the two
+    // ways round that push: a thread inside its section, which a sibling's
+    // readiness keeps on the processor (`section_keeps`), and one a higher
+    // level took the processor from (`ready_push_head`).
     match threads().at(cur).state {
         case Running -> {
-            if section_keeps(cur) {
-                NEED_RESCHED[me] = false
-                SLICE_ENDED[me] = false
-                return current_frame
-            }
-            let level = borrow var thread = threads().at(cur) {
-                thread.state = ThreadState.Runnable
-                thread.level
-            }
-            if ready_above(level) {
-                ready_push_head(cur)
+            if threads().at(cur).held {
+                threads().at(cur).state = ThreadState.Suspended
             } else {
-                ready_push(cur)
+                if section_keeps(cur) {
+                    NEED_RESCHED[me] = false
+                    SLICE_ENDED[me] = false
+                    return current_frame
+                }
+                let level = borrow var thread = threads().at(cur) {
+                    thread.state = ThreadState.Runnable
+                    thread.level
+                }
+                if ready_above(level) {
+                    ready_push_head(cur)
+                } else {
+                    ready_push(cur)
+                }
             }
         },
         case _ -> {},
@@ -355,6 +366,11 @@ public(package) func pick_next(me: Int, current_frame: UInt) unsafe -> UInt { if
         return IDLE_ANSWER
     }
     switch_to(me, next)
+}
+
+/// Whether process `p` is suspended (`ProcessOp.Suspend`).
+public(package) func process_suspended(p: ProcessIndex) -> Bool {
+    process_records().at(p).suspended
 }
 
 /// Make `next`, a thread just taken off this core's ready lists, the running
@@ -904,7 +920,7 @@ func invalidate_thread(t: ThreadIndex, p: ProcessIndex) {
                             section_va: NO_USER_ADDR, park_wakeable: false,
                             park_deadline: UInt64.max, refs: refs,
                             generation: thread.generation, kill_doom: 0,
-                            removal: 0)
+                            removal: 0, call_held: false, held: false)
     }
 }
 
@@ -1226,6 +1242,7 @@ func teardown_process(p: ProcessIndex, kind: ProcessStatusKind, code: UInt,
     // pending must not outlive the record it was written on.
     borrow var record = process_records().at(p) {
         record.doom = NO_DOOM
+        record.suspended = false
         record.state = ProcessState.Gone
         record.exit_kind = kind
         record.exit_code = code
@@ -2036,11 +2053,25 @@ func pay_or_defer(r: ProcessIndex) unsafe {
 /// retry set on the process); otherwise the end is made here, and this never
 /// returns. On one core no process is doomed at either point: every doom is
 /// paid at the switch it is raised before.
+///
+/// A thread whose syscall was held back while its process was suspended
+/// (`ThreadSlot.call_held`) answers yes too, once, with the retry set on no
+/// process: the trap path waits for nothing and makes the call from the frame
+/// (`ktrap_retry`).
 public(package) func current_doomed(t: ThreadIndex) -> Bool {
     if t == NO_THREAD {
         return false
     }
-    let p = ProcessIndex(threads().at(t).process)
+    let (p, held) = borrow var thread = threads().at(t) {
+        let held = thread.call_held
+        if held {
+            thread.call_held = false
+        }
+        (ProcessIndex(thread.process), held)
+    }
+    if held {
+        return true
+    }
     if not doomed(p) {
         return false
     }

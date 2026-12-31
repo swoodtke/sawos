@@ -1,0 +1,290 @@
+// The root of core_suspend_each: two processes on two cores that hold each
+// other's Process handle and act on each other at once, `ROUNDS` times for each
+// of the three pairings: both suspend, one suspends while the other kills, and
+// the same the other way round (spec §8).
+//
+// A call of a suspended process is not begun, so of two that suspend each other
+// one goes on and the other is held, its call waiting for its launcher's
+// `Resume`; and a kill against a suspend ends the target whichever call came
+// first. Root waits only on what the pair does: it yields until a pair's first
+// end, and then until both ends, resuming both between turns. A pair that held
+// each other suspended for good, which a call begun after its process was
+// suspended could make, ends nothing, and the case times out.
+//
+//   SOS suspendeach: both suspend: 32 of 32 pairs had one go on, the other waited
+//   SOS suspendeach: ...
+
+import sos.{System, SystemRight, sos_system_process_self,
+            sos_system_process_create, sos_process_boot_handle_next,
+            sos_process_get_status, sos_process_thread_self, sos_process_start,
+            sos_process_give, sos_process_event_create, sos_process_cores,
+            sos_process_resume, sos_handle_mint, sos_event_signal,
+            sos_thread_yield, sos_handle_release}
+
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+
+static TAG_BOOT: UInt = 31
+static TAG_ROLE: UInt = 40
+static TAG_GO: UInt = 42
+static TAG_TARGET: UInt = 47
+
+static ROLE_MUTUAL_SUSPEND: UInt = 30
+static ROLE_MUTUAL_KILL: UInt = 31
+
+static KEEP_ALL: UInt = 0xFFFF_FFFF
+
+static CHILD_SYSTEM: UInt = ((SystemRight.Debug | SystemRight.ProcessSelf
+                              | SystemRight.Transfer) as UInt)
+
+static STATUS_OK: UInt = 0
+static TAG_PRESENT: UInt = 1
+static RECORD_WORDS: Int = 3
+static RECORD_HANDLE_WORD: Int = 2
+static NO_WORD: UInt = 0
+static NO_STATUS: UInt = 0xFFFF_FFFF
+
+/// A status word that is `Running`.
+static RUNNING: UInt = 0
+
+/// How many pairs each pairing makes.
+static ROUNDS: Int = 32
+
+/// How many turns root yields after the first end of a pair, for the other to
+/// show that it waits.
+static HELD_TURNS: Int = 200
+
+func ask_process(system: UInt) unsafe -> UInt {
+    var out: UInt = 0
+    let status = sos_system_process_self(system, KEEP_ALL,
+                                         (&var out) as UnsafePointer<UInt>)
+    if status != STATUS_OK {
+        return NO_WORD
+    }
+    out
+}
+
+/// The handle word of the next boot record, or `NO_WORD` when the set is
+/// drained.
+func next_word(process: UInt) unsafe -> UInt {
+    var buf: [UInt; RECORD_WORDS] = [0; RECORD_WORDS]
+    let bytes = (RECORD_WORDS * sizeof<UInt>()) as UInt
+    let status = sos_process_boot_handle_next(process,
+                                              (&var buf) as UnsafePointer<UInt>,
+                                              bytes)
+    if status != STATUS_OK {
+        return NO_WORD
+    }
+    buf[RECORD_HANDLE_WORD]
+}
+
+/// A child made from `image` and `ram`, placed on `core` alone.
+func create_child(system: UInt, image: UInt, ram: UInt, core: UInt) unsafe -> UInt {
+    var out: UInt = 0
+    let status = sos_system_process_create(system, image, ram, NO_WORD,
+                                           (&var out) as UnsafePointer<UInt>)
+    if status != STATUS_OK {
+        return NO_WORD
+    }
+    if sos_process_cores(out, (1 as UInt) << (core as Int), core) != STATUS_OK {
+        return NO_WORD
+    }
+    out
+}
+
+func new_event(process: UInt) unsafe -> UInt {
+    var out: UInt = 0
+    let status = sos_process_event_create(process, 0,
+                                          (&var out) as UnsafePointer<UInt>)
+    if status != STATUS_OK {
+        return NO_WORD
+    }
+    out
+}
+
+/// A sibling of `handle` carrying every right.
+func sibling(handle: UInt) unsafe -> UInt {
+    var out: UInt = 0
+    let status = sos_handle_mint(handle, KEEP_ALL,
+                                 (&var out) as UnsafePointer<UInt>)
+    if status != STATUS_OK {
+        return NO_WORD
+    }
+    out
+}
+
+/// Give `child` a sibling of `handle` under `tag`.
+func give_sibling(child: UInt, handle: UInt, tag: UInt) unsafe -> Bool {
+    let word = sibling(handle)
+    if word == NO_WORD {
+        return false
+    }
+    sos_process_give(child, word, tag, KEEP_ALL) == STATUS_OK
+}
+
+/// Give `child` a masked System as its boot handle, and start it with it.
+func start_with_system(system: UInt, child: UInt) unsafe -> Bool {
+    var word: UInt = 0
+    if sos_handle_mint(system, CHILD_SYSTEM,
+                       (&var word) as UnsafePointer<UInt>) != STATUS_OK {
+        return false
+    }
+    if sos_process_give(child, word, TAG_BOOT, KEEP_ALL) != STATUS_OK {
+        return false
+    }
+    sos_process_start(child, TAG_PRESENT, TAG_BOOT) == STATUS_OK
+}
+
+/// The §8 status word of `process`.
+func status_of(process: UInt) unsafe -> UInt {
+    var out: UInt = 0
+    let status = sos_process_get_status(process,
+                                        (&var out) as UnsafePointer<UInt>)
+    if status != STATUS_OK {
+        return NO_STATUS
+    }
+    out
+}
+
+func own_thread(process: UInt) unsafe -> UInt {
+    var out: UInt = 0
+    let status = sos_process_thread_self(process,
+                                         (&var out) as UnsafePointer<UInt>)
+    if status != STATUS_OK {
+        return NO_WORD
+    }
+    out
+}
+
+func fail(system: &System, why: String) {
+    let _ = system.debug_print(why)
+    let _ = system.shutdown(EXIT_FAILED)
+}
+
+/// One pair: `x` on core 1 and `y` on core 0 hold each other's handle, and each
+/// makes the call its role names when its Event is signalled, one just after the
+/// other. Root yields until one of them has ended, then a fixed number of turns
+/// more, and answers whether exactly one had ended by then; then it resumes both
+/// until both have ended.
+func pair(system: UInt, me: UInt, thread: UInt, image: UInt, image_y: UInt,
+          ram_x: UInt, ram_y: UInt, role_x: UInt, role_y: UInt) unsafe -> Bool {
+    let x = create_child(system, image, ram_x, 1)
+    let y = create_child(system, image_y, ram_y, 0)
+    let go_x = new_event(me)
+    let go_y = new_event(me)
+    let role_event_x = new_event(me)
+    let role_event_y = new_event(me)
+    if x == NO_WORD || y == NO_WORD || go_x == NO_WORD || go_y == NO_WORD ||
+       role_event_x == NO_WORD || role_event_y == NO_WORD {
+        fail_with("SOS suspendeach: a pair was not made\n")
+        return false
+    }
+    let _ = sos_event_signal(role_event_x, role_x)
+    let _ = sos_event_signal(role_event_y, role_y)
+    let furnished = (give_sibling(x, y, TAG_TARGET) &&
+                     give_sibling(y, x, TAG_TARGET) &&
+                     give_sibling(x, go_x, TAG_GO) &&
+                     give_sibling(y, go_y, TAG_GO) &&
+                     give_sibling(x, role_event_x, TAG_ROLE) &&
+                     give_sibling(y, role_event_y, TAG_ROLE))
+    if not furnished {
+        fail_with("SOS suspendeach: a pair was not furnished\n")
+        return false
+    }
+    if not start_with_system(system, x) || not start_with_system(system, y) {
+        fail_with("SOS suspendeach: a pair was not started\n")
+        return false
+    }
+    // Both are parked on their Events by the time root next runs: x on core 1
+    // runs as soon as it is started and y runs when root yields.
+    let _ = sos_thread_yield(thread)
+    // y shares root's core and runs when root next yields, x on core 1 runs at
+    // once: y's go first brings their calls as near as it can.
+    let _ = sos_event_signal(go_y, 1)
+    let _ = sos_event_signal(go_x, 1)
+    while status_of(x) == RUNNING && status_of(y) == RUNNING {
+        let _ = sos_thread_yield(thread)
+    }
+    var turns = 0
+    while turns < HELD_TURNS {
+        let _ = sos_thread_yield(thread)
+        turns = turns + 1
+    }
+    let one = (status_of(x) == RUNNING) != (status_of(y) == RUNNING)
+    while status_of(x) == RUNNING || status_of(y) == RUNNING {
+        let _ = sos_process_resume(x)
+        let _ = sos_process_resume(y)
+        let _ = sos_thread_yield(thread)
+    }
+    if odd_end(status_of(x)) || odd_end(status_of(y)) { ODD = ODD + 1 }
+    // The pair's handles go, so that many pairs hold the table no longer than
+    // one does.
+    let _ = sos_handle_release(x)
+    let _ = sos_handle_release(y)
+    let _ = sos_handle_release(go_x)
+    let _ = sos_handle_release(go_y)
+    let _ = sos_handle_release(role_event_x)
+    let _ = sos_handle_release(role_event_y)
+    one
+}
+
+unsafe static var ODD: Int = 0
+
+/// Whether a status word is an exit with a code that no answer of `Ok` or `Revoked` makes.
+func odd_end(word: UInt) -> Bool {
+    (word >> 16) == 1 && (word & 0xFFFF) > 1
+}
+
+func fail_with(why: String) {
+    print("{}", why)
+}
+
+@export("_start")
+func _start(boot_handle: UInt) unsafe {
+    let system = System(boot_handle: boot_handle)
+    let me = ask_process(boot_handle)
+    if me == NO_WORD {
+        fail(&system, "SOS suspendeach: no process handle\n")
+        return
+    }
+    // Two children of one image: both images, then both RAMs.
+    let image = next_word(me)
+    let image_y = next_word(me)
+    let ram_x = next_word(me)
+    let ram_y = next_word(me)
+    if ram_y == NO_WORD {
+        fail(&system, "SOS suspendeach: boot regions missing\n")
+        return
+    }
+    let thread = own_thread(me)
+    if thread == NO_WORD {
+        fail(&system, "SOS suspendeach: no thread handle\n")
+        return
+    }
+
+    var round = 0
+    var one = 0
+    while round < ROUNDS {
+        if pair(boot_handle, me, thread, image, image_y, ram_x, ram_y,
+                ROLE_MUTUAL_SUSPEND, ROLE_MUTUAL_SUSPEND) {
+            one = one + 1
+        }
+        round = round + 1
+    }
+    print("SOS suspendeach: both suspend: {} of {} pairs had one go on while the other waited\n",
+          one, ROUNDS)
+    round = 0
+    var ended = 0
+    while round < ROUNDS {
+        let _ = pair(boot_handle, me, thread, image, image_y, ram_x, ram_y,
+                     ROLE_MUTUAL_SUSPEND, ROLE_MUTUAL_KILL)
+        let _ = pair(boot_handle, me, thread, image, image_y, ram_x, ram_y,
+                     ROLE_MUTUAL_KILL, ROLE_MUTUAL_SUSPEND)
+        ended = ended + 2
+        round = round + 1
+    }
+    print("SOS suspendeach: one suspends, the other kills: {} pairs ended\n", ended)
+    print("SOS suspendeach: {} calls answered neither Ok nor Revoked\n", ODD)
+    let _ = system.debug_print("SOS suspendeach: done\n")
+    let _ = system.shutdown(EXIT_OK)
+}
