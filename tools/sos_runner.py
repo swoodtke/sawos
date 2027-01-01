@@ -2349,6 +2349,10 @@ NET_STALL_ENV_MS = int(os.environ.get("SOS_NET_STALL_MS", "0"))
 # report on (`tests/stack_peak.saw`). The peak is printed and never matched.
 STACK_PEAK_PREFIX = "SOS: kernel stack peak="
 
+# What a server says of its worker's stack when it peaked past its bound
+# (`nsport`'s `Stack`, `svc-net`): any case that prints it is red.
+STACK_OVER_TEXT = "the stack peaked at"
+
 
 INSTALL_HINTS = {
     "qemu-system-riscv32": "brew install qemu   (macOS)  |  apt install qemu-system-misc   (Debian/Ubuntu)",
@@ -11611,6 +11615,14 @@ def _check(case, arch, status, out, timed_out):
                            + "; ".join(problems))
         if problems:
             return False, "\n".join(problems)
+    # A server that says its worker's stack peaked over its bound fails every
+    # case that prints it: the line is the one place a stack too small is
+    # found, so that no case has to expect its absence. A case made to print
+    # it (`red-by` naming it) is red by this.
+    for line in out.splitlines():
+        if STACK_OVER_TEXT in line:
+            return False, (f"a server's stack peaked over its bound: "
+                           f"{line.strip()!r} (got {out!r})")
     # The stack lines are the runner's, taken out before the case's text is
     # matched; a failure still reports the console as the machine wrote it.
     judged_out, stack_figures = _take_stack_peaks(out)

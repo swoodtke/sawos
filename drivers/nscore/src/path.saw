@@ -18,13 +18,16 @@
 //!
 //! A refused shape is `EINVAL`, a component too long `ENAMETOOLONG`.
 
-import nsproto.{NAME_MAX, NsErr, PATH_MAX}
+import nsproto.{MAX_INLINE_DATA, NAME_MAX, NsErr, PATH_MAX}
 
 /// A canonical path relative to a server's root.
 public struct Path {
     bytes: [UInt8; PATH_MAX],
     len: Int,
 }
+
+/// The root, for a request that names no path.
+public static NO_PATH: Path = Path(bytes: [0; PATH_MAX], len: 0)
 
 static SLASH: UInt8 = 0x2F
 static DOT: UInt8 = 0x2E
@@ -49,16 +52,40 @@ extension Path {
     /// of the client's path the chain consumed before this server. A refused
     /// shape answers the status for it.
     public static func canonical(bytes: &[UInt8; PATH_MAX], len: Int, skipped: Bool) -> Result<Path, NsErr> {
-        if len > PATH_MAX { return NsErr.ENAMETOOLONG }
         var p = Path.root()
+        try p.read(&bytes, len, skipped) catch { return error }
+        p
+    }
+
+    /// Makes this path the canonical reading of the first `len` bytes of
+    /// `bytes`, as `canonical` does, and leaves it as it was when the shape is
+    /// refused.
+    public func read(&var self, bytes: &[UInt8; PATH_MAX], len: Int,
+                     skipped: Bool) -> Result<Void, NsErr> {
+        try Path.check(&bytes, len, skipped) catch { return error }
+        var j = 0
+        while j < len {
+            self.bytes[j] = bytes[j]
+            j = j + 1
+        }
+        self.len = len
+        if len == 1 { self.len = 0 }
+        return
+    }
+
+    /// Holds the first `len` bytes of `bytes` to the canonical shape. `/`
+    /// alone is the root, which a path of no bytes is too when `skipped`.
+    public static func check(bytes: &[UInt8; PATH_MAX], len: Int,
+                             skipped: Bool) -> Result<Void, NsErr> {
+        if len > PATH_MAX { return NsErr.ENAMETOOLONG }
         if len == 0 {
-            if skipped { return p }
+            if skipped { return }
             return NsErr.EINVAL
         }
         if bytes[0] != SLASH { return NsErr.EINVAL }
         if len == 1 {
             if skipped { return NsErr.EINVAL }
-            return p
+            return
         }
         if bytes[len - 1] == SLASH { return NsErr.EINVAL }
         var start = 1
@@ -78,14 +105,11 @@ extension Path {
             }
             i = i + 1
         }
-        var j = 0
-        while j < len {
-            p.bytes[j] = bytes[j]
-            j = j + 1
-        }
-        p.len = len
-        return p
+        return
     }
+
+    /// Makes this path the root.
+    public func clear(&var self) { self.len = 0 }
 
     public func is_root(&self) -> Bool { self.len == 0 }
 
@@ -151,51 +175,59 @@ extension Path {
         true
     }
 
-    /// The path with its first `n` bytes taken off, which end on a component
-    /// boundary: `/dev/null` less 4 is `/null`, and `/dev` less 4 is the
-    /// root.
-    public func after(&self, n: Int) -> Path {
-        var p = Path.root()
-        var i = n
-        while i < self.len {
-            p.bytes[i - n] = self.bytes[i]
+    /// Makes this path `other`.
+    public func assign(&var self, other: &Path) {
+        var i = 0
+        while i < other.len {
+            self.bytes[i] = other.bytes[i]
             i = i + 1
         }
-        p.len = self.len - n
-        p
+        self.len = other.len
+    }
+
+    /// Takes this path's last component off; the root's is the root.
+    public func cut_parent(&var self) {
+        var n = self.len
+        while n > 0 && self.bytes[n - 1] != SLASH { n = n - 1 }
+        if n > 0 { n = n - 1 }
+        self.len = n
     }
 
     /// The path with its last component taken off; the root's is the root.
     public func parent(&self) -> Path {
-        var n = self.len
-        while n > 0 && self.bytes[n - 1] != SLASH { n = n - 1 }
-        if n > 0 { n = n - 1 }
         var p = Path.root()
-        var i = 0
-        while i < n {
-            p.bytes[i] = self.bytes[i]
-            i = i + 1
-        }
-        p.len = n
+        p.assign(&self)
+        p.cut_parent()
         p
     }
 
-    /// This path and `name` as one component more.
-    public func child(&self, name: &Path, from: Int, n: Int) -> Path {
-        var p = Path.root()
-        var i = 0
-        while i < self.len {
-            p.bytes[i] = self.bytes[i]
-            i = i + 1
-        }
-        p.bytes[self.len] = SLASH
+    /// Puts `n` bytes of `name` from `from` after this path as one component
+    /// more. They fit: the caller has held the sum to `PATH_MAX`.
+    public func push_name(&var self, name: &Path, from: Int, n: Int) {
+        self.bytes[self.len] = SLASH
         var j = 0
         while j < n {
-            p.bytes[self.len + 1 + j] = name.bytes[from + j]
+            self.bytes[self.len + 1 + j] = name.bytes[from + j]
             j = j + 1
         }
-        p.len = self.len + 1 + n
-        p
+        self.len = self.len + 1 + n
+    }
+
+    /// Writes the path less its first `from` bytes, which end on a component
+    /// boundary, into `into` as an inline path (`/` alone when nothing is
+    /// left), and answers its length: `/dev/null` less 4 is `/null`.
+    public func after_bytes(&self, from: Int, into: &var [UInt8; MAX_INLINE_DATA]) -> Int {
+        let n = self.len - from
+        if n == 0 {
+            into[0] = SLASH
+            return 1
+        }
+        var i = 0
+        while i < n {
+            into[i] = self.bytes[from + i]
+            i = i + 1
+        }
+        n
     }
 }
 

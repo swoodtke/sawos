@@ -12,6 +12,7 @@
 //! description's offset moves (copy before commit), which a tree method never
 //! sees.
 
+import nscore.point.{Point}
 import nscore.path.{Path}
 import nsproto.{DIRENT_HEAD, DIRENT_INO_AT, DIRENT_NEXT_AT, FileKind, Frame, MAX_REPLY_INLINE,
                 NsErr, NsStat, PATH_MAX, PIECE_BYTES, Request}
@@ -148,11 +149,14 @@ public trait NsTree {
     // A directory removed while a description holds it has no name left: a tree
     // that can remove one answers `ENOENT` to every name in it.
 
-    /// The path of the directory `dir` as it is now, or none when it is longer
-    /// than a mount point can be, so that none lies below it. `opened` is the
-    /// path it was opened by, when `known`.
-    func dir_path(&self, dir: FileId, opened: &Path, known: Bool) -> Path? {
-        if known { opened } else { None }
+    /// Writes the path of the directory `dir` as it is now into `into` and
+    /// says so, or says none when it is longer than a mount point can be, so
+    /// that none lies below it. `opened` is the path it was opened by, when
+    /// `known`.
+    func dir_path(&self, dir: FileId, opened: &Point, known: Bool, into: &var Point) -> Bool {
+        if not known { return false }
+        into.assign(&opened)
+        true
     }
 
     /// The directory that holds `dir` now, or `EXDEV` for the root, whose
@@ -160,20 +164,27 @@ public trait NsTree {
     func parent_dir(&self, dir: FileId) -> Result<Found, NsErr> { NsErr.EXDEV }
 
     /// The file named `name` (one component, `/name`) in the directory `dir`,
-    /// which a `Stat` of it takes the lock of.
-    func file_in(&self, dir: FileId, opened: &Path, name: &Path) -> Found? {
-        let p = opened.child(&name, 1, name.len - 1)
-        self.file_at(&p)
+    /// which a `Stat` of it takes the lock of. `joined` is a path the tree may
+    /// build the whole path in.
+    func file_in(&self, dir: FileId, opened: &Point, name: &Path, joined: &var Path) -> Found? {
+        joined.set_point_child(&opened, &name)
+        self.file_at(&joined)
     }
 
     /// A path op on `name` in the directory `dir`, and for `Rename` and `Link`
     /// the second name in `dir2`. `opened` and `opened2` are the paths they
-    /// were opened by.
-    func path_op_at(&var self, req: &Request, dir: FileId, opened: &Path, name: &Path,
-                    dir2: FileId, opened2: &Path, name2: &Path) -> Result<Frame, NsErr> {
-        let a = opened.child(&name, 1, name.len - 1)
-        let b = if name2.len > 1 { opened2.child(&name2, 1, name2.len - 1) } else { Path.root() }
-        self.path_op(&req, &a, &b)
+    /// were opened by. `joined` and `joined2` are paths the tree may build the
+    /// whole paths in.
+    func path_op_at(&var self, req: &Request, dir: FileId, opened: &Point, name: &Path,
+                    dir2: FileId, opened2: &Point, name2: &Path, joined: &var Path,
+                    joined2: &var Path) -> Result<Frame, NsErr> {
+        joined.set_point_child(&opened, &name)
+        if name2.len > 1 {
+            joined2.set_point_child(&opened2, &name2)
+        } else {
+            joined2.len = 0
+        }
+        self.path_op(&req, &joined, &joined2)
     }
 
     // Symbolic links. A tree that has none keeps these bodies. A tree that has
@@ -191,11 +202,12 @@ public trait NsTree {
 
     /// The link that the name `name` in the directory `dir` is, if it is one:
     /// `end` is the name's length.
-    func link_named(&self, dir: FileId, opened: &Path, name: &Path) -> LinkOn? {
-        let p = opened.child(&name, 1, name.len - 1)
-        let l = self.link_on(&p, true)
+    func link_named(&self, dir: FileId, opened: &Point, name: &Path,
+                    joined: &var Path) -> LinkOn? {
+        joined.set_point_child(&opened, &name)
+        let l = self.link_on(&joined, true)
         if let found = l {
-            if found.end == p.len {
+            if found.end == joined.len {
                 return LinkOn(end: name.len, len: found.len, head: found.head)
             }
         }
@@ -210,10 +222,10 @@ public trait NsTree {
     }
 
     /// The same for the name `name` in the directory `dir`.
-    func read_link_named(&self, dir: FileId, opened: &Path, name: &Path,
+    func read_link_named(&self, dir: FileId, opened: &Point, name: &Path, joined: &var Path,
                       into: &var [UInt8; PATH_MAX]) -> Result<Int, NsErr> {
-        let p = opened.child(&name, 1, name.len - 1)
-        self.read_link(&p, &var into)
+        joined.set_point_child(&opened, &name)
+        self.read_link(&joined, &var into)
     }
 
     /// Makes `path` a link whose text is the first `len` bytes of `text`, 1 to
@@ -225,10 +237,10 @@ public trait NsTree {
     }
 
     /// The same for the name `name` in the directory `dir`.
-    func make_link_named(&var self, dir: FileId, opened: &Path, name: &Path,
+    func make_link_named(&var self, dir: FileId, opened: &Point, name: &Path, joined: &var Path,
                       text: &[UInt8; PATH_MAX], len: Int) -> Result<Void, NsErr> {
-        let p = opened.child(&name, 1, name.len - 1)
-        self.make_link(&p, &text, len)
+        joined.set_point_child(&opened, &name)
+        self.make_link(&joined, &text, len)
     }
 
     /// The file's size.

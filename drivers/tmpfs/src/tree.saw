@@ -11,6 +11,7 @@
 //! only while it is.
 
 import nscore.copy.{copy_bytes, zero_bytes}
+import nscore.mounts.{POINT_MAX, Point}
 import nscore.path.{Path, Span}
 import nscore.space.{Space, SpaceError, Table}
 import nscore.tree.{Buf, DirChunk, FileId, Found, ImageId, LinkOn, NsTree, Opening}
@@ -38,6 +39,7 @@ static_assert(SPACE_MAX / FILE_SPAN * FILE_NAMES < 1 << 16, "and so has a name")
 
 /// The longest path `dir_path` answers: a mount point's longest.
 static POINT_PATH: Int = 256
+static_assert(POINT_PATH == POINT_MAX, "a directory's path is a mount point's length")
 
 static O_CREAT: UInt32 = 0x40
 static O_EXCL: UInt32 = 0x80
@@ -624,11 +626,11 @@ extension TmpTree {
     /// The link `id` as a walk that met it sees it: where its name ends, its
     /// length and the head of its text.
     func link_of(&self, id: Int, end: Int) -> LinkOn {
-        var text: [UInt8; PATH_MAX] = [0; PATH_MAX]
-        let n = self.link_text(id, &var text)
+        let n = self.inodes[id - 1].size
+        let at = (self.block_of(id - 1, 0) - 1) * BLOCK_BYTES
         var head: [UInt8; MAX_REPLY_INLINE] = [0; MAX_REPLY_INLINE]
         let m = if n < MAX_REPLY_INLINE { n } else { MAX_REPLY_INLINE }
-        copy_bytes(&var head[0..m], &text[0..m])
+        copy_bytes(&var head[0..m], &self.store[at..at + m])
         LinkOn(end: end, len: n, head: head)
     }
 
@@ -844,14 +846,14 @@ extension TmpTree: NsTree {
         self.found(id)
     }
 
-    /// The path of `dir` from the root, by its parents and the names that
-    /// lead to it, or none when it is longer than a mount point.
-    func dir_path(&self, dir: FileId, opened: &Path, known: Bool) -> Path? {
+    /// Writes the path of `dir` from the root into `into`, by its parents and
+    /// the names that lead to it, or says none when it is longer than a mount
+    /// point.
+    func dir_path(&self, dir: FileId, opened: &Point, known: Bool, into: &var Point) -> Bool {
         var at = dir.id as Int
-        var rev = Path.root()
         var len = 0
         while at != 0 {
-            if not self.linked(at) { return None }
+            if not self.linked(at) { return false }
             let up = self.inodes[at - 1].parent
             // The name that leads to `at` from its parent.
             var e = -1
@@ -862,27 +864,28 @@ extension TmpTree: NsTree {
                 }
                 k = k + 1
             }
-            if e < 0 { return None }
+            if e < 0 { return false }
             let n = self.dirents[e].name_len
-            if len + n + 1 > POINT_PATH { return None }
+            if len + n + 1 > POINT_PATH { return false }
             // The path is built from its end, name by name, reversed below.
             var j = 0
             while j < n {
-                rev.bytes[len + j] = self.dirents[e].name[n - 1 - j]
+                into.bytes[len + j] = self.dirents[e].name[n - 1 - j]
                 j = j + 1
             }
-            rev.bytes[len + n] = 0x2F
+            into.bytes[len + n] = 0x2F
             len = len + n + 1
             at = up
         }
-        var p = Path.root()
         var i = 0
-        while i < len {
-            p.bytes[i] = rev.bytes[len - 1 - i]
+        while i < len - 1 - i {
+            let low = into.bytes[i]
+            into.bytes[i] = into.bytes[len - 1 - i]
+            into.bytes[len - 1 - i] = low
             i = i + 1
         }
-        p.len = len
-        p
+        into.len = len
+        true
     }
 
     func parent_dir(&self, dir: FileId) -> Result<Found, NsErr> {
@@ -892,13 +895,14 @@ extension TmpTree: NsTree {
         return self.found(self.inodes[at - 1].parent)
     }
 
-    func file_in(&self, dir: FileId, opened: &Path, name: &Path) -> Found? {
+    func file_in(&self, dir: FileId, opened: &Point, name: &Path, joined: &var Path) -> Found? {
         let id = try self.entry_id(dir.id as Int, &name, 1, name.len - 1) catch { return None }
         self.found(id)
     }
 
-    func path_op_at(&var self, req: &Request, dir: FileId, opened: &Path, name: &Path,
-                    dir2: FileId, opened2: &Path, name2: &Path) -> Result<Frame, NsErr> {
+    func path_op_at(&var self, req: &Request, dir: FileId, opened: &Point, name: &Path,
+                    dir2: FileId, opened2: &Point, name2: &Path, joined: &var Path,
+                    joined2: &var Path) -> Result<Frame, NsErr> {
         let d = dir.id as Int
         if not self.is_dir(d) { return NsErr.ENOTDIR }
         let n = name.len - 1
@@ -1005,7 +1009,8 @@ extension TmpTree: NsTree {
         None
     }
 
-    func link_named(&self, dir: FileId, opened: &Path, name: &Path) -> LinkOn? {
+    func link_named(&self, dir: FileId, opened: &Point, name: &Path,
+                    joined: &var Path) -> LinkOn? {
         let e = self.find(dir.id as Int, &name, 1, name.len - 1)
         if e < 0 { return None }
         let id = self.dirents[e].ino
@@ -1019,7 +1024,7 @@ extension TmpTree: NsTree {
         return self.link_text(id, &var into)
     }
 
-    func read_link_named(&self, dir: FileId, opened: &Path, name: &Path,
+    func read_link_named(&self, dir: FileId, opened: &Point, name: &Path, joined: &var Path,
                       into: &var [UInt8; PATH_MAX]) -> Result<Int, NsErr> {
         if not self.is_dir(dir.id as Int) { return NsErr.ENOTDIR }
         let id = try self.entry_id(dir.id as Int, &name, 1, name.len - 1) catch { return error }
@@ -1034,7 +1039,7 @@ extension TmpTree: NsTree {
         return self.symlink_in(dir, &path, s.start, s.len, &text, len)
     }
 
-    func make_link_named(&var self, dir: FileId, opened: &Path, name: &Path,
+    func make_link_named(&var self, dir: FileId, opened: &Point, name: &Path, joined: &var Path,
                       text: &[UInt8; PATH_MAX], len: Int) -> Result<Void, NsErr> {
         let d = dir.id as Int
         if not self.is_dir(d) { return NsErr.ENOTDIR }

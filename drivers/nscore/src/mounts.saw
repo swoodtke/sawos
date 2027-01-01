@@ -16,13 +16,11 @@
 
 import nscore.path.{Path}
 import nscore.port.{Chunk, Link}
+public import nscore.point.{POINT_MAX, Point}
 import nsproto.{NsErr}
 
 /// How many points a server hosts.
 public static MAX_MOUNTS: Int = 8
-
-/// The most bytes of a mount point.
-public static POINT_MAX: Int = 256
 
 /// How many names a server keeps covered.
 public static MAX_COVERED: Int = 8
@@ -38,56 +36,6 @@ public enum MountState {
 
 @synthesize
 extension MountState: Equatable {}
-
-public struct Point {
-    bytes: [UInt8; POINT_MAX],
-    len: Int,
-}
-
-extension Point {
-    public static func of(text: String) -> Point {
-        var p = Point(bytes: [0; POINT_MAX], len: 0)
-        var i = 0
-        while i < text.len() && i < POINT_MAX {
-            p.bytes[i] = text.byte_at(i)
-            i = i + 1
-        }
-        p.len = i
-        p
-    }
-
-    /// Whether `path` is at or below this point, on whole components.
-    public func prefixes(&self, path: &Path) -> Bool {
-        if path.len < self.len { return false }
-        var i = 0
-        while i < self.len {
-            if path.bytes[i] != self.bytes[i] { return false }
-            i = i + 1
-        }
-        path.len == self.len || path.bytes[self.len] == 0x2F || self.len == 0
-    }
-
-    /// Whether this point is at or below `above`, on whole components.
-    public func below(&self, above: &Point) -> Bool {
-        if self.len < above.len { return false }
-        var i = 0
-        while i < above.len {
-            if self.bytes[i] != above.bytes[i] { return false }
-            i = i + 1
-        }
-        self.len == above.len || self.bytes[above.len] == 0x2F || above.len == 0
-    }
-
-    public func same(&self, other: &Point) -> Bool {
-        if self.len != other.len { return false }
-        var i = 0
-        while i < self.len {
-            if self.bytes[i] != other.bytes[i] { return false }
-            i = i + 1
-        }
-        true
-    }
-}
 
 public struct Mount {
     used: Bool,
@@ -105,15 +53,19 @@ public struct MountMatch {
     prefix: Int,
 }
 
-public struct Mounts {
-    items: [Mount; MAX_MOUNTS],
+/// The table is on the heap: its points are most of the core, which is moved
+/// about by value where it is made.
+public struct Mounts: NoCopy {
+    items: Vector<Mount>,
 }
 
 extension Mounts {
-    public static func empty() -> Mounts {
+    public static func empty() -> Result<Mounts, AllocError> {
         let blank = Mount(used: false, point: Point.of(""), state: MountState.Declared,
                           link: Link(id: -1), covers_sent: false)
-        Mounts(items: [blank; MAX_MOUNTS])
+        var items = try Vector<Mount>(capacity: MAX_MOUNTS)
+        for _i in 0..MAX_MOUNTS { try items.push(blank) }
+        Mounts(items: move items)
     }
 
     /// Declares a mount point; its index is the mount handle's number.
@@ -137,6 +89,16 @@ extension Mounts {
         return free
     }
 
+    /// Whether a point prefixes the path `at` followed by `name` (`/name`).
+    public func holds_joined(&self, at: &Point, name: &Path) -> Bool {
+        var i = 0
+        while i < MAX_MOUNTS {
+            if self.items[i].used && self.items[i].point.prefixes_joined(&at, &name) { return true }
+            i = i + 1
+        }
+        false
+    }
+
     /// The longest point that prefixes `path`, if any.
     public func best(&self, path: &Path) -> MountMatch? {
         var at = -1
@@ -158,14 +120,16 @@ extension Mounts {
 
 /// The names mounted over a server's own tree, each a canonical path
 /// relative to its root.
-public struct Covered {
+public struct Covered: NoCopy {
     used: [Bool; MAX_COVERED],
-    names: [Point; MAX_COVERED],
+    names: Vector<Point>,
 }
 
 extension Covered {
-    public static func empty() -> Covered {
-        Covered(used: [false; MAX_COVERED], names: [Point.of(""); MAX_COVERED])
+    public static func empty() -> Result<Covered, AllocError> {
+        var names = try Vector<Point>(capacity: MAX_COVERED)
+        for _i in 0..MAX_COVERED { try names.push(Point.of("")) }
+        Covered(used: [false; MAX_COVERED], names: move names)
     }
 
     public func add(&var self, p: Point) -> Result<Void, NsErr> {
@@ -223,6 +187,16 @@ extension Covered {
         false
     }
 
+    /// Whether the path `at` followed by `name` (`/name`) is a covered name.
+    public func has_joined(&self, at: &Point, name: &Path) -> Bool {
+        var i = 0
+        while i < MAX_COVERED {
+            if self.used[i] && self.names[i].is_joined(&at, &name) { return true }
+            i = i + 1
+        }
+        false
+    }
+
     public func count(&self) -> Int {
         var n = 0
         var i = 0
@@ -235,43 +209,9 @@ extension Covered {
 }
 
 extension Point {
-    /// The point that is `p`.
-    public static func of_path(p: &Path) -> Point {
-        var q = Point.of("")
-        var i = 0
-        while i < p.len && i < POINT_MAX {
-            q.bytes[i] = p.bytes[i]
-            i = i + 1
-        }
-        q.len = i
-        q
-    }
-
-    /// This point followed by `name`, which begins with `/`.
-    public func child_path(&self, name: &Path) -> Path {
-        var p = Path.root()
-        var i = 0
-        while i < self.len {
-            p.bytes[i] = self.bytes[i]
-            i = i + 1
-        }
-        var j = 0
-        while j < name.len {
-            p.bytes[self.len + j] = name.bytes[j]
-            j = j + 1
-        }
-        p.len = self.len + name.len
-        p
-    }
-
-    /// How many bytes `p`'s name below `strip` bytes of its parent takes in
-    /// a `Covers` answer: a length byte and the name, which has no leading
-    /// slash.
-    public static func name_bytes(p: Point, strip: Int) -> Int { p.len - strip }
-
     /// Writes `p`'s name below `strip` bytes of its parent at `at`, and
     /// answers the bytes written.
-    public static func put_name(chunk: &var Chunk, at: Int, p: Point, strip: Int) -> Int {
+    public static func put_name(chunk: &var Chunk, at: Int, p: &Point, strip: Int) -> Int {
         let n = p.len - strip - 1
         chunk.bytes[at] = n as UInt8
         var i = 0
@@ -280,20 +220,6 @@ extension Point {
             i = i + 1
         }
         n + 1
-    }
-}
-
-extension Path {
-    /// The path of a mount point.
-    public static func of_point(p: Point) -> Path {
-        var q = Path.root()
-        var i = 0
-        while i < p.len {
-            q.bytes[i] = p.bytes[i]
-            i = i + 1
-        }
-        q.len = p.len
-        q
     }
 }
 

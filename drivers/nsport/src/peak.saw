@@ -1,0 +1,81 @@
+//! The most a server's worker stack was used, found by painting.
+//!
+//! The stack is painted from its far end up to the frame that paints, before
+//! the worker runs; what a run touched is what no longer holds the paint, so
+//! the stack less the words still painted, counted from its end, is the
+//! peak. A server counts it as it serves (`note`) and when its worker ends
+//! (`report`), and says so in one line, once, when the peak is past its bound,
+//! and serves on: with a quarter of the stack left nothing is wrong yet, and a
+//! server's end can stop the machine. The line is what a case is held to, so
+//! that a stack that is too small is found by a case and not by a fault.
+
+/// The word the stack is painted with.
+static PAINT: UInt = 0xA5A5_A5A5
+
+/// How many deliveries were noted, and whether the line has been said. The
+/// count goes round: a server that is up for weeks has more than 32 bits of
+/// them, and the peak is counted once more then. The worker is one thread.
+unsafe static var TURNS: UInt32 = 0
+unsafe static var SAID: Bool = false
+
+/// The words below the frame that paints, left as they are.
+static SPARE_WORDS: Int = 256
+
+/// A stack of `words` words that begins at `base` and grows down from its
+/// end.
+public struct Stack {
+    base: UnsafePointer<UInt>,
+    words: Int,
+}
+
+extension Stack {
+    /// The stack of `words` words at `base`.
+    public static func at(base: UnsafePointer<UInt>, words: Int) unsafe -> Stack {
+        Stack(base: base, words: words)
+    }
+
+    /// The most words a run may touch: three quarters of the stack.
+    public func limit(&self) -> Int { (self.words / 4) * 3 }
+
+    /// Paints the stack from its far end up to the frame this runs in. It is
+    /// called by the first function of the worker, before anything else runs
+    /// on the stack.
+    @inline(never)
+    public func paint(&self) unsafe {
+        var probe: UInt = 0
+        let here = ((&var probe) as UnsafePointer<UInt>) as UInt
+        let words = ((here - (self.base as UInt)) / (sizeof<UInt>() as UInt)) as Int - SPARE_WORDS
+        var i = 0
+        while i < words {
+            self.base[i] = PAINT
+            i = i + 1
+        }
+    }
+
+    /// Called once for each delivery a server serves: at the first, the second,
+    /// the fourth, the eighth and so on it counts the peak (`report`), so that a
+    /// server that the image ends when its client does is held to its bound
+    /// too.
+    public func note(&self, name: String) unsafe {
+        TURNS = TURNS &+ 1
+        if (TURNS & (TURNS &- 1)) != 0 { return }
+        self.report(name)
+    }
+
+    /// Counts the peak, and says once that it is past the bound.
+    public func report(&self, name: String) unsafe {
+        if SAID { return }
+        let used = self.used()
+        if used <= self.limit() { return }
+        SAID = true
+        print("SOS {}: the stack peaked at {} words, over its bound of {} of {}", name, used,
+              self.limit(), self.words)
+    }
+
+    /// How many words from the end of the stack a run touched.
+    public func used(&self) unsafe -> Int {
+        var i = 0
+        while i < self.words && self.base[i] == PAINT { i = i + 1 }
+        self.words - i
+    }
+}

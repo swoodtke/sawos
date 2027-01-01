@@ -1,0 +1,200 @@
+//! A mount point: a canonical path relative to a server's root, at most
+//! `POINT_MAX` bytes, kept by value where a table holds one.
+
+import nscore.path.{Path}
+
+/// The most bytes of a mount point.
+public static POINT_MAX: Int = 256
+
+public struct Point {
+    bytes: [UInt8; POINT_MAX],
+    len: Int,
+}
+
+/// The root, for a directory that is kept by no path.
+public static NO_POINT: Point = Point(bytes: [0; POINT_MAX], len: 0)
+
+extension Point {
+    public static func of(text: String) -> Point {
+        var p = Point(bytes: [0; POINT_MAX], len: 0)
+        var i = 0
+        while i < text.len() && i < POINT_MAX {
+            p.bytes[i] = text.byte_at(i)
+            i = i + 1
+        }
+        p.len = i
+        p
+    }
+
+    /// Makes this point `other`.
+    public func assign(&var self, other: &Point) {
+        var i = 0
+        while i < other.len {
+            self.bytes[i] = other.bytes[i]
+            i = i + 1
+        }
+        self.len = other.len
+    }
+
+    /// Whether the point is `text`.
+    public func is_text(&self, text: String) -> Bool {
+        if self.len != text.len() { return false }
+        var i = 0
+        while i < self.len {
+            if self.bytes[i] != text.byte_at(i) { return false }
+            i = i + 1
+        }
+        true
+    }
+
+    /// Makes this point the root.
+    public func clear(&var self) { self.len = 0 }
+
+    /// Takes this point's last component off; the root's is the root.
+    public func cut_parent(&var self) {
+        var n = self.len
+        while n > 0 && self.bytes[n - 1] != 0x2F { n = n - 1 }
+        if n > 0 { n = n - 1 }
+        self.len = n
+    }
+
+    /// Puts `n` bytes of `name` from `from` after this point as one component
+    /// more. They fit: the caller has held the sum to `POINT_MAX`.
+    public func push_name(&var self, name: &Path, from: Int, n: Int) {
+        self.bytes[self.len] = 0x2F
+        var j = 0
+        while j < n {
+            self.bytes[self.len + 1 + j] = name.bytes[from + j]
+            j = j + 1
+        }
+        self.len = self.len + 1 + n
+    }
+
+    /// Byte `i` of this point followed by `name` (`/name`), a path of
+    /// `self.len + name.len` bytes that is never built.
+    public func joined_byte(&self, name: &Path, i: Int) -> UInt8 {
+        if i < self.len { self.bytes[i] } else { name.bytes[i - self.len] }
+    }
+
+    /// Whether `path` is at or below this point, on whole components.
+    public func prefixes(&self, path: &Path) -> Bool {
+        if path.len < self.len { return false }
+        var i = 0
+        while i < self.len {
+            if path.bytes[i] != self.bytes[i] { return false }
+            i = i + 1
+        }
+        path.len == self.len || path.bytes[self.len] == 0x2F || self.len == 0
+    }
+
+    /// Whether this point is the path `at` followed by `name` (`/name`), which
+    /// is never built: a name of a directory is asked of the tables by its two
+    /// parts.
+    public func is_joined(&self, at: &Point, name: &Path) -> Bool {
+        if self.len != at.len + name.len { return false }
+        var i = 0
+        while i < self.len {
+            if self.bytes[i] != at.joined_byte(&name, i) { return false }
+            i = i + 1
+        }
+        true
+    }
+
+    /// Whether this point is a prefix of the path `at` followed by `name`, on
+    /// whole components.
+    public func prefixes_joined(&self, at: &Point, name: &Path) -> Bool {
+        let total = at.len + name.len
+        if total < self.len { return false }
+        var i = 0
+        while i < self.len {
+            if at.joined_byte(&name, i) != self.bytes[i] { return false }
+            i = i + 1
+        }
+        total == self.len || at.joined_byte(&name, self.len) == 0x2F || self.len == 0
+    }
+
+    /// Whether this point is at or below `above`, on whole components.
+    public func below(&self, above: &Point) -> Bool {
+        if self.len < above.len { return false }
+        var i = 0
+        while i < above.len {
+            if self.bytes[i] != above.bytes[i] { return false }
+            i = i + 1
+        }
+        self.len == above.len || self.bytes[above.len] == 0x2F || above.len == 0
+    }
+
+    public func same(&self, other: &Point) -> Bool {
+        if self.len != other.len { return false }
+        var i = 0
+        while i < self.len {
+            if self.bytes[i] != other.bytes[i] { return false }
+            i = i + 1
+        }
+        true
+    }
+}
+
+extension Point {
+    /// The point that is `p`.
+    public static func of_path(p: &Path) -> Point {
+        var q = Point.of("")
+        var i = 0
+        while i < p.len && i < POINT_MAX {
+            q.bytes[i] = p.bytes[i]
+            i = i + 1
+        }
+        q.len = i
+        q
+    }
+
+    /// This point followed by `name`, which begins with `/`.
+    public func child_path(&self, name: &Path) -> Path {
+        var p = Path.root()
+        var i = 0
+        while i < self.len {
+            p.bytes[i] = self.bytes[i]
+            i = i + 1
+        }
+        var j = 0
+        while j < name.len {
+            p.bytes[self.len + j] = name.bytes[j]
+            j = j + 1
+        }
+        p.len = self.len + name.len
+        p
+    }
+
+    /// How many bytes `p`'s name below `strip` bytes of its parent takes in
+    /// a `Covers` answer: a length byte and the name, which has no leading
+    /// slash.
+    public static func name_bytes(p: &Point, strip: Int) -> Int { p.len - strip }
+
+}
+
+extension Path {
+    /// Makes this path the path of the mount point `p`.
+    public func set_point(&var self, p: &Point) {
+        var i = 0
+        while i < p.len {
+            self.bytes[i] = p.bytes[i]
+            i = i + 1
+        }
+        self.len = p.len
+    }
+
+    /// Makes this path the mount point `dir` and the one component `name`
+    /// (`/name`) more.
+    public func set_point_child(&var self, dir: &Point, name: &Path) {
+        self.set_point(&dir)
+        self.push_name(&name, 1, name.len - 1)
+    }
+
+    /// The path of a mount point.
+    public static func of_point(p: Point) -> Path {
+        var q = Path.root()
+        q.set_point(&p)
+        q
+    }
+}
+

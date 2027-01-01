@@ -1,0 +1,65 @@
+// A name in a directory is asked of the mounts, the aliases and the covered
+// names by the directory's path and the name, which are never joined into one
+// path: the answer is the one a path of their length would have, at the
+// bounds. A mount point as long as one can be is a name of exactly that
+// length, a name a byte longer is not it, and a mount above the directory
+// holds every name below it, however long.
+
+import nscore.{NsCore, Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{check, open_at, serve, test_core}
+import nscore.mounts.{POINT_MAX}
+import nscore.testfs.{TestFs}
+import nsproto.{NsErr, Request}
+
+/// A `Stat` of `name` in directory `slot`, served: its status.
+func stat_in(net: &var Net, core: &var NsCore, fs: &var TestFs, slot: Int, name: String) -> NsErr {
+    let e = net.call(0, Source.Desc(slot), &Request.stat(0), 7, Lent.text(name), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    check(net.answered(e), "the Stat of a name of {name.len()} bytes was answered")
+    let st = net.status(e)
+    net.release(e)
+    st
+}
+
+func rig() -> (Net, TestFs, NsCore) {
+    var fs = TestFs.new()
+    let _ = fs.add_dir("/d")
+    (Net.new(), move fs, test_core(true))
+}
+
+func main() {
+    exact_length()
+    one_byte_longer()
+    mount_above()
+}
+
+func exact_length() {
+    var (net, fs, core) = rig()
+    let name = try! "x".repeat(count: POINT_MAX - 3)
+    let _ = try! core.declare("/d/{name}")
+    let dir = open_at(&var net, 0, &var core, &var fs, 7, "/d", 0)
+    check(stat_in(&var net, &var core, &var fs, dir, name) == NsErr.EXDEV,
+          "a mount point of POINT_MAX bytes is a name of that length")
+}
+
+func one_byte_longer() {
+    var (net, fs, core) = rig()
+    let name = try! "x".repeat(count: POINT_MAX - 3)
+    let _ = try! core.declare("/d/{name}")
+    let dir = open_at(&var net, 0, &var core, &var fs, 7, "/d", 0)
+    let longer = try! "x".repeat(count: POINT_MAX - 2)
+    check(stat_in(&var net, &var core, &var fs, dir, longer) == NsErr.ENOENT,
+          "a name a byte longer is no mount point of POINT_MAX bytes, nor below it")
+}
+
+func mount_above() {
+    var (net, fs, core) = rig()
+    let dir = open_at(&var net, 0, &var core, &var fs, 7, "/d", 0)
+    let _ = try! core.declare("/d")
+    let name = try! "x".repeat(count: POINT_MAX - 2)
+    check(stat_in(&var net, &var core, &var fs, dir, name) == NsErr.EXDEV,
+          "a name longer than a mount point, below a mount, is held by it")
+    check(stat_in(&var net, &var core, &var fs, dir, "y") == NsErr.EXDEV,
+          "and so is a short one")
+}

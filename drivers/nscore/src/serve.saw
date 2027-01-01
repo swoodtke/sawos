@@ -115,6 +115,14 @@
 //! offset moves only after the area copy that delivers or takes the bytes
 //! has succeeded.
 //!
+//! # What a request is served in
+//!
+//! The paths of a request, the directories' paths and the area copy they are
+//! read through are the core's buffers (`Work`), held on the heap and taken
+//! out of the core for as long as a request runs. An op builds a path where
+//! the caller says and none is returned by value, so what is on the stack is
+//! the ops' own words and the bytes a read or a write moves.
+//!
 //! # A path is read once
 //!
 //! A client's memory is its own while its request is served, so its path can
@@ -152,22 +160,23 @@
 //! never from inside the transfer that ended, so the stack a server needs does
 //! not grow with the number of transfers queued on one file.
 //!
-//! An op that has a path or a request's bytes in its frame is never inlined
+//! An op that has the bytes a request moves in its frame is never inlined
 //! (`@inline(never)`): the stack is then what the deepest op takes, and not
 //! what all of them do together.
 
 import nscore.aliases.{Aliases, MAX_ALIASES}
 import nscore.areas.{Fail, Incoming, Source, gather, lent_bytes, path_lent, read_path, scatter}
-import nscore.copy.{copy_bytes}
 import nscore.descs.{Desc, Descs, LockHeld, O_ACCMODE, O_APPEND, O_CREAT, O_NONBLOCK, O_TRUNC}
 import nscore.held.{Held, HeldKind, HeldReq}
 import nscore.flock
 import nscore.locks
 import nscore.mounts.{Covered, MAX_MOUNTS, MountMatch, MountState, Mounts, POINT_MAX, Point}
-import nscore.path.{Path}
+import nscore.path.{NO_PATH, Path}
+import nscore.point.{NO_POINT}
 import nscore.port.{AreaAccess, AreaDir, Chunk, Conn, Ob, Passed, Port}
 import nscore.share.{Limits}
 import nscore.tree.{Buf, FileId, Found, NsTree, Opening}
+import nscore.work.{Work}
 import nsproto.{AREA_BYTES, DeviceNumber, DirRead, FileKind, Frame, LOCK_EX, LOCK_SH, LOCK_UN,
                 MAX_INLINE_DATA, MAX_REPLY_INLINE, NAME_MAX, NsErr, NsOp, OpClass, OpenedFile,
                 PATH_MAX, PIECE_BYTES, Reply, Request}
@@ -191,6 +200,9 @@ public struct NsCore {
     refused: Int,
     /// The server's own number, the device of every file a stat of it answers.
     dev: DeviceNumber,
+    /// The buffers a request is served in, which the request has while it
+    /// runs: none then.
+    work: Work?,
 }
 
 extension NsCore: NoCopy {}
@@ -204,9 +216,27 @@ extension NsCore {
                            limits: &Limits) -> Result<NsCore, AllocError> {
         let descs = try Descs.new(limits.descs)
         let held = try Held.new(limits.held, limits.mounts)
-        return NsCore(hosted: hosted, tree_mounts: tree_mounts, mounts: Mounts.empty(),
-                      covered: Covered.empty(), aliases: Aliases.empty(), descs: move descs,
-                      held: move held, dropped: 0, refused: 0, dev: dev)
+        let work = try Work.new()
+        let mounts = try Mounts.empty()
+        let covered = try Covered.empty()
+        let aliases = try Aliases.empty()
+        return NsCore(hosted: hosted, tree_mounts: tree_mounts, mounts: move mounts,
+                      covered: move covered, aliases: move aliases, descs: move descs,
+                      held: move held, dropped: 0, refused: 0, dev: dev, work: move work)
+    }
+
+    /// The buffers of a request, taken out of the core for as long as it
+    /// runs, which are given back by `put_work`. One request is served at a
+    /// time, and nothing it calls asks for them again.
+    func take_work(&var self) -> Work {
+        guard let w = self.work.take() else {
+            panic("a request was served inside another: its buffers are in use")
+        }
+        return move w
+    }
+
+    func put_work(&var self, w: Work) {
+        self.work = move w
     }
 
     /// Who `inc` is for: the process its forwarder names, where only this
@@ -267,10 +297,11 @@ extension NsCore {
             return
         }
         let class = req.op.class()
+        var w = self.take_work()
         match inc.source {
             case Ns -> {
                 if class == OpClass.Path {
-                    self.path_request(&var port, &var tree, &inc, &req)
+                    self.path_request(&var port, &var tree, &inc, &req, &var w)
                 } else {
                     self.refuse(&var port, inc.ob, NsErr.EINVAL)
                 }
@@ -281,7 +312,7 @@ extension NsCore {
                 } else if not self.descs.live(slot) {
                     self.refuse(&var port, inc.ob, NsErr.EBADF)
                 } else {
-                    self.desc_request(&var port, &var tree, &inc, &req, slot)
+                    self.desc_request(&var port, &var tree, &inc, &req, slot, &var w)
                 }
             },
             case Mount(point) -> {
@@ -289,10 +320,11 @@ extension NsCore {
                    not self.mounts.items[point].used {
                     self.refuse(&var port, inc.ob, NsErr.EINVAL)
                 } else {
-                    self.mount_request(&var port, &var tree, &inc, &req, point)
+                    self.mount_request(&var port, &var tree, &inc, &req, point, &var w)
                 }
             },
         }
+        self.put_work(move w)
     }
 
     // Path ops.
@@ -300,7 +332,7 @@ extension NsCore {
     /// A path op.
     @inline(never)
     func path_request<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T,
-                                         inc: &Incoming, req: &Request) {
+                                         inc: &Incoming, req: &Request, w: &var Work) {
         // A rewritten path carries no skip: there is nothing it counts.
         if req.is_inline() && req.skip != 0 {
             self.refuse(&var port, inc.ob, NsErr.EINVAL)
@@ -335,40 +367,40 @@ extension NsCore {
                 return
             }
         }
-        let a = try read_path(&var port, &inc, &req, 0, l0) catch {
+        try read_path(&var port, &inc, &req, 0, l0, &var w.area.value(),
+                      &var w.first.value()) catch {
             self.fail(&var port, inc.ob, error)
             return
         }
-        var b = Path.root()
         if two {
-            b = try read_path(&var port, &inc, &req, 1, l1) catch {
+            try read_path(&var port, &inc, &req, 1, l1, &var w.area.value(),
+                          &var w.second.value()) catch {
                 self.fail(&var port, inc.ob, error)
                 return
             }
+        } else {
+            w.second.value().clear()
         }
         if not two && req.op.follows_alias() {
-            if let t = self.aliases.target_of(&a) {
-                // The alias's target, sent inline: the client's area holds
-                // the alias's name.
+            // The alias's target replaces the path, and is sent inline: the
+            // client's area holds the alias's name.
+            if self.aliases.retarget(&var w.first.value()) {
                 var bytes: [UInt8; MAX_INLINE_DATA] = [0; MAX_INLINE_DATA]
-                var i = 0
-                while i < t.len {
-                    bytes[i] = t.bytes[i]
-                    i = i + 1
-                }
-                let rewritten = req.skipping(0).with_inline(&bytes, t.len)
-                if let m = self.mounts.best(&t) {
-                    self.through_mount(&var port, &inc, &rewritten, &t, m)
+                let n = w.first.value().after_bytes(0, &var bytes)
+                let rewritten = req.skipping(0).with_inline(&bytes, n)
+                if let m = self.mounts.best(&w.first.value()) {
+                    self.through_mount(&var port, &inc, &rewritten, &w.first.value(), m)
                 } else {
-                    self.path_tail(&var port, &var tree, &inc, &rewritten, &t, &b)
+                    self.path_tail(&var port, &var tree, &inc, &rewritten, &w.first.value(),
+                                   &w.second.value(), &var w.area.value())
                 }
                 return
             }
         }
-        let found = self.mounts.best(&a)
+        let found = self.mounts.best(&w.first.value())
         if two {
             // Two paths that no one mount holds are across mounts.
-            let fb = self.mounts.best(&b)
+            let fb = self.mounts.best(&w.second.value())
             var same = false
             if let ma = found {
                 if let mb = fb { same = ma.index == mb.index }
@@ -381,7 +413,7 @@ extension NsCore {
             }
         }
         if let m = found {
-            self.through_mount(&var port, &inc, &req, &a, m)
+            self.through_mount(&var port, &inc, &req, &w.first.value(), m)
             return
         }
         // The host chose this server by its own reading of the path. A client
@@ -389,25 +421,27 @@ extension NsCore {
         // which the host would have sent elsewhere: this reading is the one
         // the server opens by, and a name it does not send on through a mount
         // of its own is refused here.
-        if self.covered.covers(&a) || (two && self.covered.covers(&b)) {
+        if self.covered.covers(&w.first.value()) || (two && self.covered.covers(&w.second.value())) {
             self.refuse(&var port, inc.ob, NsErr.EXDEV)
             return
         }
-        self.path_tail(&var port, &var tree, &inc, &req, &a, &b)
+        self.path_tail(&var port, &var tree, &inc, &req, &w.first.value(), &w.second.value(),
+                       &var w.area.value())
     }
 
     /// A path op on this server's own tree, once its paths are read. A `Stat`
     /// takes the shared side of its file's lock and an `Open` with `O_TRUNC` the
     /// exclusive side, and one the lock does not admit is held for its file.
     func path_tail<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T,
-                                      inc: &Incoming, req: &Request, a: &Path, b: &Path) {
+                                      inc: &Incoming, req: &Request, a: &Path, b: &Path,
+                                      text: &var Chunk) {
         let client = self.client_of(&inc, &req)
         if req.op == NsOp.Readlink {
-            self.do_readlink(&var port, &tree, &inc, &a)
+            self.do_readlink(&var port, &tree, &inc, &a, &var text)
             return
         }
         if req.op == NsOp.Symlink {
-            self.do_symlink(&var port, &var tree, &inc, &a)
+            self.do_symlink(&var port, &var tree, &inc, &a, &var text)
             return
         }
         if req.op == NsOp.Open {
@@ -423,7 +457,8 @@ extension NsCore {
                 self.queue(&var port, &inc, client, -1, o.found.file, true)
                 return
             }
-            self.finish_open(&var port, &var tree, &inc, client, &o, &req, &a, &a, false)
+            self.finish_open(&var port, &var tree, &inc, client, &o, &req, &a, &Point.of_path(&a), false,
+                             a.len > POINT_MAX)
             return
         }
         if req.op == NsOp.Stat {
@@ -472,9 +507,10 @@ extension NsCore {
     /// Answers a name in a directory the tree refused with `e`: an `ELOOP` is
     /// the name being a link, answered with `left` 0.
     func name_refused<P: Port, T: NsTree>(&var self, port: &var P, tree: &T, ob: Ob, e: NsErr,
-                                          dir: FileId, opened: &Path, name: &Path) {
+                                          dir: FileId, opened: &Point, name: &Path,
+                                          joined: &var Path) {
         if e == NsErr.ELOOP {
-            if let l = tree.link_named(dir, &opened, &name) {
+            if let l = tree.link_named(dir, &opened, &name, &var joined) {
                 port.reply(ob, &Reply.link(&l.head, l.len, 0, false))
                 return
             }
@@ -483,14 +519,13 @@ extension NsCore {
     }
 
     /// `Readlink` of the path `a`: the text of the link it names, written to
-    /// the request's area 1, as many bytes as it holds, and the count.
+    /// the request's area 1, as many bytes as it holds, and the count. `text`
+    /// is where the tree writes it.
     @inline(never)
     func do_readlink<P: Port, T: NsTree>(&var self, port: &var P, tree: &T, inc: &Incoming,
-                                         a: &Path) {
-        var text: [UInt8; PATH_MAX] = [0; PATH_MAX]
-        let n = try tree.read_link(&a, &var text) catch {
-            self.tree_refused(&var port, &tree, inc.ob, error, &Request.readlink(), &a,
-                              &Path.root())
+                                         a: &Path, text: &var Chunk) {
+        let n = try tree.read_link(&a, &var text.bytes) catch {
+            self.tree_refused(&var port, &tree, inc.ob, error, &Request.readlink(), &a, &NO_PATH)
             return
         }
         self.answer_text(&var port, &inc, &text, n)
@@ -499,11 +534,11 @@ extension NsCore {
     /// `Readlink` of the name `name` in the directory `d`.
     @inline(never)
     func do_readlink_named<P: Port, T: NsTree>(&var self, port: &var P, tree: &T, inc: &Incoming,
-                                            d: &Desc, name: &Path) {
-        var text: [UInt8; PATH_MAX] = [0; PATH_MAX]
-        let opened = Path.of_point(d.dir)
-        let n = try tree.read_link_named(d.file, &opened, &name, &var text) catch {
-            self.name_refused(&var port, &tree, inc.ob, error, d.file, &opened, &name)
+                                            d: &Desc, name: &Path, joined: &var Path,
+                                            text: &var Chunk) {
+        let n = try tree.read_link_named(d.file, &d.dir, &name, &var joined,
+                                         &var text.bytes) catch {
+            self.name_refused(&var port, &tree, inc.ob, error, d.file, &d.dir, &name, &var joined)
             return
         }
         self.answer_text(&var port, &inc, &text, n)
@@ -511,8 +546,7 @@ extension NsCore {
 
     /// Writes the first bytes of `text` that the request's area 1 has room for
     /// and answers how many, or says why it cannot.
-    func answer_text<P: Port>(&var self, port: &var P, inc: &Incoming, text: &[UInt8; PATH_MAX],
-                              n: Int) {
+    func answer_text<P: Port>(&var self, port: &var P, inc: &Incoming, text: &Chunk, n: Int) {
         var room = 0
         if not inc.forwarded {
             if inc.areas[1].access == AreaAccess.Write { room = inc.areas[1].len }
@@ -528,27 +562,24 @@ extension NsCore {
         }
         var m = n
         if m > room { m = room }
-        var chunk = Chunk.empty()
-        copy_bytes(&var chunk.bytes[0..m], &text[0..m])
-        try port.write_area(inc.ob, 1, 0, m, &chunk) catch {
+        try port.write_area(inc.ob, 1, 0, m, &text) catch {
             self.drop(&var port, inc.ob)
             return
         }
         port.reply(inc.ob, &Reply.count(m as UInt64))
     }
 
-    /// `Symlink` at the path `a`: the text is the request's area 1.
+    /// `Symlink` at the path `a`: the text is the request's area 1, which is
+    /// read into `text`.
     @inline(never)
     func do_symlink<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T, inc: &Incoming,
-                                        a: &Path) {
-        var chunk = Chunk.empty()
-        let n = try self.take_text(&var port, &inc, &var chunk) catch {
+                                        a: &Path, text: &var Chunk) {
+        let n = try self.take_text(&var port, &inc, &var text) catch {
             self.fail(&var port, inc.ob, error)
             return
         }
-        try tree.make_link(&a, &chunk.bytes, n) catch {
-            self.tree_refused(&var port, &tree, inc.ob, error, &Request.symlink(), &a,
-                              &Path.root())
+        try tree.make_link(&a, &text.bytes, n) catch {
+            self.tree_refused(&var port, &tree, inc.ob, error, &Request.symlink(), &a, &NO_PATH)
             return
         }
         port.reply(inc.ob, &Reply.status(NsErr.Ok))
@@ -557,15 +588,14 @@ extension NsCore {
     /// `Symlink` of the name `name` in the directory `d`.
     @inline(never)
     func do_symlink_named<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T, inc: &Incoming,
-                                           d: &Desc, name: &Path) {
-        var chunk = Chunk.empty()
-        let n = try self.take_text(&var port, &inc, &var chunk) catch {
+                                           d: &Desc, name: &Path, joined: &var Path,
+                                           text: &var Chunk) {
+        let n = try self.take_text(&var port, &inc, &var text) catch {
             self.fail(&var port, inc.ob, error)
             return
         }
-        let opened = Path.of_point(d.dir)
-        try tree.make_link_named(d.file, &opened, &name, &chunk.bytes, n) catch {
-            self.name_refused(&var port, &tree, inc.ob, error, d.file, &opened, &name)
+        try tree.make_link_named(d.file, &d.dir, &name, &var joined, &text.bytes, n) catch {
+            self.name_refused(&var port, &tree, inc.ob, error, d.file, &d.dir, &name, &var joined)
             return
         }
         port.reply(inc.ob, &Reply.status(NsErr.Ok))
@@ -676,8 +706,8 @@ extension NsCore {
             return
         }
         let o = Opening.of(Found(file: file, kind: FileKind.Regular, size: tree.size(file)))
-        let root = Path.root()
-        self.finish_open(&var port, &var tree, &inc, client, &o, &req, &root, &root, false)
+        self.finish_open(&var port, &var tree, &inc, client, &o, &req, &NO_PATH, &NO_POINT, false,
+                         false)
     }
 
     /// Holds a request whose side of `file`'s lock is not free, in the file's
@@ -695,11 +725,13 @@ extension NsCore {
     /// among the descriptions already granted: makes the connection, then has
     /// the tree make or empty the file, and answers with the connection.
     /// `path` is the one `o` was found by, asked for a file to be made, and
-    /// `full` the file's own, asked for a directory. A server that has no
-    /// descriptions refuses here.
+    /// `full` the directory's own, asked for a directory, which `too_long` says
+    /// is longer than a mount point is. A server that has no descriptions
+    /// refuses here.
     func finish_open<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T,
                                          inc: &Incoming, client: UInt32, o: &Opening,
-                                         req: &Request, path: &Path, full: &Path, deep: Bool) {
+                                         req: &Request, path: &Path, full: &Point, deep: Bool,
+                                         too_long: Bool) {
         if self.descs.none() {
             self.refuse(&var port, inc.ob, NsErr.ENFILE)
             return
@@ -709,8 +741,8 @@ extension NsCore {
         if o.found.kind == FileKind.Directory {
             // A path longer than a mount point is not kept: nothing is mounted
             // below such a directory, and the tree knows where it is.
-            if full.len > POINT_MAX { is_deep = true }
-            if not is_deep { dir = Point.of_path(&full) }
+            if too_long { is_deep = true }
+            if not is_deep { dir.assign(&full) }
         }
         if let kind = tree.hands_over(o.found.file) {
             self.hand_over(&var port, &var tree, &inc, client, &o, kind, req.a as UInt32)
@@ -766,19 +798,8 @@ extension NsCore {
         var next = req.skipping(req.skip + (m.prefix as UInt32))
         if req.is_inline() {
             // A rewritten path carries no skip: its remainder is sent whole.
-            let rest = a.after(m.prefix)
             var bytes = req.inline
-            var n = rest.len
-            if n == 0 {
-                bytes[0] = 0x2F
-                n = 1
-            } else {
-                var i = 0
-                while i < n {
-                    bytes[i] = rest.bytes[i]
-                    i = i + 1
-                }
-            }
+            let n = a.after_bytes(m.prefix, &var bytes)
             next = req.with_inline(&bytes, n)
         }
         // The kernel stamps the next message with this process.
@@ -850,16 +871,19 @@ extension NsCore {
     // Mount handles.
 
     func mount_request<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T,
-                                          inc: &Incoming, req: &Request, point: Int) {
+                                          inc: &Incoming, req: &Request, point: Int,
+                                          w: &var Work) {
         match req.op {
-            case Mount -> self.do_mount(&var port, &var tree, &inc, point),
-            case Covers -> self.covers_request(&var port, &inc, point),
+            case Mount -> self.do_mount(&var port, &var tree, &inc, point, &var w.joined.value(),
+                                        &var w.area.value()),
+            case Covers -> self.covers_request(&var port, &inc, point, &var w.area.value()),
             case _ -> self.refuse(&var port, inc.ob, NsErr.ENOSYS),
         }
     }
 
     func do_mount<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T,
-                                      inc: &Incoming, point: Int) {
+                                      inc: &Incoming, point: Int, joined: &var Path,
+                                      area: &var Chunk) {
         guard let link = inc.carried else {
             self.refuse(&var port, inc.ob, NsErr.EINVAL)
             return
@@ -869,8 +893,8 @@ extension NsCore {
             return
         }
         if self.tree_mounts {
-            let p = self.mounts.items[point].point
-            if not tree.dir_exists(&Path.of_point(p)) {
+            joined.set_point(&self.mounts.items[point].point)
+            if not tree.dir_exists(&joined) {
                 self.refuse(&var port, inc.ob, NsErr.ENOTDIR)
                 return
             }
@@ -883,7 +907,7 @@ extension NsCore {
         while self.send_oldest(&var port, point) {}
         self.await_room(&var port, point)
         // A mount below another is a name covered over that mount's tree.
-        self.announce_cover(&var port, point)
+        self.announce_cover(&var port, point, &var area)
     }
 
     /// Forwards the request that has waited longest for the mount at `point`:
@@ -921,7 +945,7 @@ extension NsCore {
 
     /// The names a mount at `point` covers in the tree of the mount above
     /// it, answered to that mount's held `Covers`.
-    func announce_cover<P: Port>(&var self, port: &var P, point: Int) {
+    func announce_cover<P: Port>(&var self, port: &var P, point: Int, area: &var Chunk) {
         let p = self.mounts.items[point].point
         var i = 0
         while i < MAX_MOUNTS {
@@ -932,7 +956,7 @@ extension NsCore {
                     let ob = self.held.items[at].inc.ob
                     let room = self.held.items[at].amount as Int
                     self.held.free(at)
-                    self.answer_cover(&var port, ob, room, above, p)
+                    self.answer_cover(&var port, ob, room, &above, &p, &var area)
                 }
             }
             i = i + 1
@@ -942,15 +966,14 @@ extension NsCore {
     /// Answers a held `Covers` with one name: `p` relative to `above`, if it
     /// fits the area the request lent.
     @inline(never)
-    func answer_cover<P: Port>(&var self, port: &var P, ob: Ob, room: Int, above: Point,
-                               p: Point) {
-        var chunk = Chunk.empty()
-        let n = Point.put_name(&var chunk, 0, p, above.len)
+    func answer_cover<P: Port>(&var self, port: &var P, ob: Ob, room: Int, above: &Point,
+                               p: &Point, area: &var Chunk) {
+        let n = Point.put_name(&var area, 0, &p, above.len)
         if n > room {
             self.refuse(&var port, ob, NsErr.E2BIG)
             return
         }
-        try port.write_area(ob, 0, 0, n, &chunk) catch {
+        try port.write_area(ob, 0, 0, n, &area) catch {
             self.drop(&var port, ob)
             return
         }
@@ -958,7 +981,8 @@ extension NsCore {
     }
 
     @inline(never)
-    func covers_request<P: Port>(&var self, port: &var P, inc: &Incoming, point: Int) {
+    func covers_request<P: Port>(&var self, port: &var P, inc: &Incoming, point: Int,
+                                 area: &var Chunk) {
         // The room the request lent for its names, asked of a forwarded one.
         var room = 0
         if inc.forwarded {
@@ -983,25 +1007,24 @@ extension NsCore {
         // The first `Covers`: every point below this one, declared or
         // mounted, in one `Write` area.
         let here = self.mounts.items[point].point
-        var chunk = Chunk.empty()
         var n = 0
         var i = 0
         while i < MAX_MOUNTS {
             if i != point && self.mounts.items[i].used {
                 let p = self.mounts.items[i].point
                 if p.below(&here) && p.len > here.len {
-                    let need = Point.name_bytes(p, here.len)
+                    let need = Point.name_bytes(&p, here.len)
                     if n + need > room || n + need > AREA_BYTES {
                         self.refuse(&var port, inc.ob, NsErr.E2BIG)
                         return
                     }
-                    n = n + Point.put_name(&var chunk, n, p, here.len)
+                    n = n + Point.put_name(&var area, n, &p, here.len)
                 }
             }
             i = i + 1
         }
         if n > 0 {
-            try port.write_area(inc.ob, 0, 0, n, &chunk) catch {
+            try port.write_area(inc.ob, 0, 0, n, &area) catch {
                 self.drop(&var port, inc.ob)
                 return
             }
@@ -1097,9 +1120,10 @@ func min64(a: UInt64, b: UInt64) -> UInt64 { if a < b { a } else { b } }
 
 extension NsCore {
     func desc_request<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T,
-                                         inc: &Incoming, req: &Request, slot: Int) {
+                                         inc: &Incoming, req: &Request, slot: Int,
+                                         w: &var Work) {
         if req.op.at_dir() {
-            self.do_at(&var port, &var tree, &inc, &req, slot)
+            self.do_at(&var port, &var tree, &inc, &req, slot, &var w)
             return
         }
         // A tree holds files and no sockets: a socket op is one it does not
@@ -1110,7 +1134,7 @@ extension NsCore {
         }
         match req.op {
             case DirRef -> self.do_dir_ref(&var port, &inc, slot),
-            case Lookup -> self.do_lookup(&var port, &var tree, &inc, &req, slot),
+            case Lookup -> self.do_lookup(&var port, &var tree, &inc, &req, slot, &var w),
             case Read -> {
                 if req.has_token() {
                     self.piece(&var port, &var tree, &inc, &req, slot)
@@ -1214,17 +1238,18 @@ extension NsCore {
 
     // Lookup, and the ops by a name in a directory.
 
-    /// The directory description `d`'s path as it is now, or none when it is
-    /// longer than a mount point can be. Nothing mounted, aliased or covered
-    /// asks it of the tree, which may have to look for it: the path it was
-    /// opened by stands, and means nothing to a check there is none of.
-    func where_is<T: NsTree>(&self, tree: &T, d: &Desc) -> Path? {
-        let opened = Path.of_point(d.dir)
+    /// Writes the directory description `d`'s path as it is now into `into`
+    /// and says so, or says none when it is longer than a mount point can be.
+    /// Nothing mounted, aliased or covered asks it of the tree, which may have
+    /// to look for it: the path it was opened by stands, and means nothing to
+    /// a check there is none of.
+    func where_is<T: NsTree>(&self, tree: &T, d: &Desc, into: &var Point) -> Bool {
         if not self.marked() {
-            if d.deep { return None }
-            return opened
+            if d.deep { return false }
+            into.assign(&d.dir)
+            return true
         }
-        tree.dir_path(d.file, &opened, not d.deep)
+        tree.dir_path(d.file, &d.dir, not d.deep, &var into)
     }
 
     /// Whether a name is covered, aliased or mounted over at all: when none
@@ -1244,43 +1269,40 @@ extension NsCore {
         false
     }
 
-    /// Whether `target`, a path of this server, is a mount point, an alias or a
-    /// covered name, which the client is to go by its path for.
-    func is_marked(&self, target: &Path) -> Bool {
-        self.covered.has(&target) || self.aliases.has(&target) ||
-        self.mounts.best(&target).is_some()
-    }
-
-    /// Whether `name` in the directory `d` is such a name.
-    func name_marked<T: NsTree>(&self, tree: &T, d: &Desc, name: &Path) -> Bool {
+    /// Whether `name` in the directory `d` is a mount point, an alias or a
+    /// covered name, which the client is to go by its path for. `at` is where
+    /// the directory's path is worked out: the name is asked of the tables
+    /// after it, and is never joined to it.
+    func name_marked<T: NsTree>(&self, tree: &T, d: &Desc, name: &Path,
+                                at: &var Point) -> Bool {
         if not self.marked() { return false }
         // A directory whose path is longer than any mount point has none below.
-        guard let at = self.where_is(&tree, &d) else { return false }
+        if not self.where_is(&tree, &d, &var at) { return false }
         if at.len + name.len > PATH_MAX { return false }
-        let target = at.child(&name, 1, name.len - 1)
-        self.is_marked(&target)
+        self.covered.has_joined(&at, &name) || self.aliases.has_joined(&at, &name) ||
+        self.mounts.holds_joined(&at, &name)
     }
 
-    /// The name in area `area` of the request, as `/name`, or why it is not one:
-    /// one component that is not `.` or `..`, with no `/` or NUL in it.
-    func read_name<P: Port>(&var self, port: &var P, inc: &Incoming,
-                            area: Int) -> Result<Path, Fail> {
+    /// The name in area `area` of the request, as `/name`, written to `into`, or
+    /// why it is not one: one component that is not `.` or `..`, with no `/` or
+    /// NUL in it. It is read through `chunk`.
+    func read_name<P: Port>(&var self, port: &var P, inc: &Incoming, area: Int,
+                            chunk: &var Chunk, into: &var Path) -> Result<Void, Fail> {
         if inc.areas[area].access != AreaAccess.Read { return Fail.Refuse(NsErr.EINVAL) }
         let n = inc.areas[area].len
         if n == 0 { return Fail.Refuse(NsErr.EINVAL) }
         if n > NAME_MAX { return Fail.Refuse(NsErr.ENAMETOOLONG) }
-        var chunk = Chunk.empty()
         try port.read_area(inc.ob, area, 0, n, &var chunk) catch { return Fail.Drop }
-        var bytes: [UInt8; PATH_MAX] = [0; PATH_MAX]
-        bytes[0] = 0x2F
+        into.bytes[0] = 0x2F
         var i = 0
         while i < n {
             if chunk.bytes[i] == 0x2F || chunk.bytes[i] == 0 { return Fail.Refuse(NsErr.EINVAL) }
-            bytes[1 + i] = chunk.bytes[i]
+            into.bytes[1 + i] = chunk.bytes[i]
             i = i + 1
         }
-        let name = try Path.canonical(&bytes, n + 1, false) catch { return Fail.Refuse(error) }
-        return name
+        try Path.check(&into.bytes, n + 1, false) catch { return Fail.Refuse(error) }
+        into.len = n + 1
+        return
     }
 
     /// `Lookup`. An `O_TRUNC` lookup of a file that is there takes the
@@ -1289,7 +1311,8 @@ extension NsCore {
     /// holds this one now.
     @inline(never)
     func do_lookup<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T,
-                                      inc: &Incoming, req: &Request, slot: Int) {
+                                      inc: &Incoming, req: &Request, slot: Int,
+                                      w: &var Work) {
         let d = self.descs.items[slot]
         if d.kind != FileKind.Directory {
             self.refuse(&var port, inc.ob, NsErr.ENOTDIR)
@@ -1304,29 +1327,29 @@ extension NsCore {
             return
         }
         if inc.areas[0].len == 2 {
-            var two = Chunk.empty()
-            try port.read_area(inc.ob, 0, 0, 2, &var two) catch {
+            try port.read_area(inc.ob, 0, 0, 2, &var w.area.value()) catch {
                 self.drop(&var port, inc.ob)
                 return
             }
-            if two.bytes[0] == 0x2E && two.bytes[1] == 0x2E {
-                self.do_parent(&var port, &var tree, &inc, &req, &d)
+            if w.area.value().bytes[0] == 0x2E && w.area.value().bytes[1] == 0x2E {
+                self.do_parent(&var port, &var tree, &inc, &req, &d, &var w.at.value(),
+                               &var w.full.value())
                 return
             }
         }
-        let name = try self.read_name(&var port, &inc, 0) catch {
+        try self.read_name(&var port, &inc, 0, &var w.area.value(), &var w.first.value()) catch {
             self.fail(&var port, inc.ob, error)
             return
         }
         // A covered name is a mount point of this tree: the client retries
         // it as an absolute path through the namespace.
-        if self.name_marked(&tree, &d, &name) {
+        if self.name_marked(&tree, &d, &w.first.value(), &var w.at.value()) {
             self.refuse(&var port, inc.ob, NsErr.EXDEV)
             return
         }
-        let o = try tree.find_lookup(d.file, &name, req.a as UInt32) catch {
-            let opened = Path.of_point(d.dir)
-            self.name_refused(&var port, &tree, inc.ob, error, d.file, &opened, &name)
+        let o = try tree.find_lookup(d.file, &w.first.value(), req.a as UInt32) catch {
+            self.name_refused(&var port, &tree, inc.ob, error, d.file, &d.dir, &w.first.value(),
+                              &var w.joined.value())
             return
         }
         if self.must_wait(&var port, &var tree, &o, &req) {
@@ -1335,22 +1358,26 @@ extension NsCore {
         }
         // The path of what is opened, when this directory's is known and the
         // whole is short enough to be kept.
-        var full = Path.root()
         var deep = true
-        if let at = self.where_is(&tree, &d) {
-            if at.len + name.len <= POINT_MAX {
-                full = at.child(&name, 1, name.len - 1)
-                deep = false
-            }
+        if self.where_is(&tree, &d, &var w.full.value()) &&
+           w.full.value().len + w.first.value().len <= POINT_MAX {
+            w.full.value().push_name(&w.first.value(), 1, w.first.value().len - 1)
+            deep = false
+        } else {
+            w.full.value().clear()
         }
-        self.finish_open(&var port, &var tree, &inc, inc.pid, &o, &req, &name, &full, deep)
+        self.finish_open(&var port, &var tree, &inc, inc.pid, &o, &req, &w.first.value(),
+                         &w.full.value(), deep, false)
     }
 
     /// `Lookup` of `..`: the directory that holds `d` now, as a description of
     /// its own. At the root of this server it is another server's, `EXDEV`, and
-    /// the client goes by the path it opened the directory by.
+    /// the client goes by the path it opened the directory by. `here` is where
+    /// the path of `d` as it is now is worked out, and `full` is where the path
+    /// of the result is.
     func do_parent<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T, inc: &Incoming,
-                                       req: &Request, d: &Desc) {
+                                       req: &Request, d: &Desc, here: &var Point,
+                                       full: &var Point) {
         // Only the directory is opened, to read.
         if ((req.a as UInt32) & (O_ACCMODE | O_CREAT | O_TRUNC)) != 0 {
             self.refuse(&var port, inc.ob, NsErr.EISDIR)
@@ -1361,30 +1388,31 @@ extension NsCore {
             return
         }
         let o = Opening.of(found)
-        var full = Path.root()
+        full.clear()
         var deep = true
         if not self.marked() {
             if not d.deep {
-                full = Path.of_point(d.dir).parent()
+                full.assign(&d.dir)
+                full.cut_parent()
                 deep = false
             }
-        } else if let here = self.where_is(&tree, &d) {
+        } else if self.where_is(&tree, &d, &var here) {
             // Where it was opened less its last name, which a tree that does not
             // change keeps for its answer.
-            let up = here.parent()
-            if let at = tree.dir_path(found.file, &up, true) {
-                if at.len <= POINT_MAX {
-                    full = at
-                    deep = false
-                }
-            }
-        } else if let at = tree.dir_path(found.file, &full, false) {
-            if at.len <= POINT_MAX {
-                full = at
+            here.cut_parent()
+            if tree.dir_path(found.file, &here, true, &var full) &&
+               full.len <= POINT_MAX {
                 deep = false
+            } else {
+                full.clear()
             }
+        } else if tree.dir_path(found.file, &Point.of(""), false, &var full) &&
+                  full.len <= POINT_MAX {
+            deep = false
+        } else {
+            full.clear()
         }
-        self.finish_open(&var port, &var tree, &inc, inc.pid, &o, &req, &full, &full, deep)
+        self.finish_open(&var port, &var tree, &inc, inc.pid, &o, &req, &NO_PATH, &full, deep, false)
     }
 
     /// `DirRef`: the server's device and the word that names this description:
@@ -1424,7 +1452,7 @@ extension NsCore {
     /// when it is 0). The directory is the description's, wherever it is now.
     @inline(never)
     func do_at<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T, inc: &Incoming,
-                                  req: &Request, slot: Int) {
+                                  req: &Request, slot: Int, w: &var Work) {
         let d = self.descs.items[slot]
         if d.kind != FileKind.Directory {
             self.refuse(&var port, inc.ob, NsErr.ENOTDIR)
@@ -1442,33 +1470,37 @@ extension NsCore {
                 return
             }
         }
-        let name = try self.read_name(&var port, &inc, 0) catch {
+        try self.read_name(&var port, &inc, 0, &var w.area.value(), &var w.first.value()) catch {
             self.fail(&var port, inc.ob, error)
             return
         }
-        var name2 = Path.root()
         if two {
-            name2 = try self.read_name(&var port, &inc, 1) catch {
+            try self.read_name(&var port, &inc, 1, &var w.area.value(),
+                               &var w.second.value()) catch {
                 self.fail(&var port, inc.ob, error)
                 return
             }
+        } else {
+            w.second.value().clear()
         }
         let d2 = self.descs.items[other]
-        if self.name_marked(&tree, &d, &name) || (two && self.name_marked(&tree, &d2, &name2)) {
+        if self.name_marked(&tree, &d, &w.first.value(), &var w.at.value()) ||
+           (two && self.name_marked(&tree, &d2, &w.second.value(), &var w.at2.value())) {
             self.refuse(&var port, inc.ob, NsErr.EXDEV)
             return
         }
-        let opened = Path.of_point(d.dir)
         if req.op == NsOp.Readlink {
-            self.do_readlink_named(&var port, &tree, &inc, &d, &name)
+            self.do_readlink_named(&var port, &tree, &inc, &d, &w.first.value(),
+                                   &var w.joined.value(), &var w.area.value())
             return
         }
         if req.op == NsOp.Symlink {
-            self.do_symlink_named(&var port, &var tree, &inc, &d, &name)
+            self.do_symlink_named(&var port, &var tree, &inc, &d, &w.first.value(),
+                                  &var w.joined.value(), &var w.area.value())
             return
         }
         if req.op == NsOp.Stat {
-            if let there = tree.file_in(d.file, &opened, &name) {
+            if let there = tree.file_in(d.file, &d.dir, &w.first.value(), &var w.joined.value()) {
                 // A regular file a writer is in the middle of is waited for.
                 if there.kind == FileKind.Regular {
                     let free = self.arrives(&var port, &var tree, there.file, false)
@@ -1479,10 +1511,11 @@ extension NsCore {
                 }
             }
         }
-        let opened2 = Path.of_point(d2.dir)
-        var reply = try tree.path_op_at(&req, d.file, &opened, &name, d2.file, &opened2,
-                                        &name2) catch {
-            self.name_refused(&var port, &tree, inc.ob, error, d.file, &opened, &name)
+        var reply = try tree.path_op_at(&req, d.file, &d.dir, &w.first.value(), d2.file, &d2.dir,
+                                        &w.second.value(), &var w.joined.value(),
+                                        &var w.joined2.value()) catch {
+            self.name_refused(&var port, &tree, inc.ob, error, d.file, &d.dir, &w.first.value(),
+                              &var w.joined.value())
             return
         }
         self.answer_path_op(&var port, &var tree, &inc, &req, &var reply)
