@@ -1,0 +1,165 @@
+// VSUSP: `^Z` is echoed, flushes nothing and raises SIGTSTP for a front that
+// is not home, and SIGSTOP while the last answer for this front said a member
+// runs; at home, with ISIG off or with the character disabled it is a byte.
+
+import ttycore.{ISIG, SIGINT, SIGQUIT, SIGSTOP, SIGTSTP, TOSTOP, Termios, VSUSP, Tty}
+import ttycore.fake.{FakeUart, reads, shows, type_byte, type_text}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func bit(sig: Int) -> UInt32 { 1u32 << (sig as UInt32) }
+
+func job() -> Tty<64, 128> {
+    var t = Tty<64, 128>.new()
+    let _ = t.set_front(2)
+    t
+}
+
+func linux_numbers() {
+    check(VSUSP == 10 && SIGSTOP == 19 && SIGTSTP == 20, "Linux's index and numbers")
+    check(Termios.standard().cc[10] == 26, "^Z is the default character, where TCGETS puts it")
+    check(TOSTOP == 0x100, "Linux's TOSTOP")
+}
+
+func in_front() {
+    var t = job()
+    var uart = FakeUart.new()
+    type_text(&var t, "one\ntw")
+    type_byte(&var t, 26)
+    check(shows(&var t, &var uart, "one\r\ntw^Z"), "the character is echoed as ^Z")
+    check(t.take_signals() == bit(SIGTSTP), "SIGTSTP is raised")
+    check(t.take_signals() == 0, "and taken once")
+    type_text(&var t, "o\n")
+    check(reads(&var t, 64, "one\n"), "the completed line is kept")
+    check(reads(&var t, 64, "two\n"), "and so is the line being edited")
+}
+
+func at_home() {
+    var t = Tty<64, 128>.new()
+    type_byte(&var t, 26)
+    type_text(&var t, "\n")
+    check(t.take_signals() == 0, "no signal for the home group")
+    check(reads(&var t, 64, "\u{1a}\n"), "the character is data")
+    let _ = t.set_front(2)
+    let _ = t.set_front(1)
+    type_byte(&var t, 26)
+    check(t.take_signals() == 0, "a front that came home is home")
+    t.set_home(2)
+    let _ = t.set_front(2)
+    type_byte(&var t, 26)
+    check(t.take_signals() == 0, "a home that was named is home")
+    let _ = t.set_front(1)
+    type_byte(&var t, 26)
+    check(t.take_signals() == bit(SIGTSTP), "and the old home is a job")
+}
+
+func without_isig() {
+    var t = job()
+    var tm = t.termios
+    tm.lflag = tm.lflag & ~ISIG
+    t.set_termios(&tm)
+    type_byte(&var t, 26)
+    check(t.take_signals() == 0, "no signal with ISIG off")
+    type_text(&var t, "\n")
+    check(reads(&var t, 64, "\u{1a}\n"), "the character is data")
+}
+
+func disabled() {
+    var t = job()
+    var tm = t.termios
+    tm.cc[VSUSP] = 0
+    t.set_termios(&tm)
+    type_byte(&var t, 26)
+    check(t.take_signals() == 0, "a disabled character raises nothing")
+}
+
+func another_character() {
+    var t = job()
+    var tm = t.termios
+    tm.cc[VSUSP] = 25
+    t.set_termios(&tm)
+    type_byte(&var t, 26)
+    check(t.take_signals() == 0, "^Z is not the character any more")
+    type_byte(&var t, 25)
+    check(t.take_signals() == bit(SIGTSTP), "the one that is, is")
+}
+
+func second_stops() {
+    var t = job()
+    type_byte(&var t, 26)
+    check(t.take_signals() == bit(SIGTSTP), "the first is SIGTSTP")
+    t.answered(t.epoch(), SIGTSTP, 1)
+    type_byte(&var t, 26)
+    check(t.take_signals() == bit(SIGSTOP), "a member that runs makes the next SIGSTOP")
+    t.answered(t.epoch(), SIGSTOP, 1)
+    type_byte(&var t, 26)
+    check(t.take_signals() == bit(SIGSTOP), "and it stays SIGSTOP while one runs")
+    t.answered(t.epoch(), SIGSTOP, 0)
+    type_byte(&var t, 26)
+    check(t.take_signals() == bit(SIGTSTP), "until none does")
+}
+
+func answered_none_running() {
+    var t = job()
+    type_byte(&var t, 26)
+    let _ = t.take_signals()
+    t.answered(t.epoch(), SIGTSTP, 0)
+    type_byte(&var t, 26)
+    check(t.take_signals() == bit(SIGTSTP), "a group that stopped is sent SIGTSTP again")
+}
+
+func counted_not_guessed() {
+    var t = job()
+    type_byte(&var t, 26)
+    type_byte(&var t, 26)
+    check(t.take_signals() == bit(SIGTSTP), "with no answer yet, both are SIGTSTP")
+}
+
+func late_answer() {
+    var t = job()
+    let old = t.epoch()
+    let _ = t.set_front(3)
+    t.answered(old, SIGTSTP, 1)
+    type_byte(&var t, 26)
+    check(t.take_signals() == bit(SIGTSTP), "an answer about a front that is gone is dropped")
+}
+
+func front_clears() {
+    var t = job()
+    t.answered(t.epoch(), SIGTSTP, 1)
+    let _ = t.set_front(3)
+    type_byte(&var t, 26)
+    check(t.take_signals() == bit(SIGTSTP), "a new front starts with nothing counted")
+    t.answered(t.epoch(), SIGTSTP, 1)
+    check(not t.set_front(3), "the same front is no change")
+    type_byte(&var t, 26)
+    check(t.take_signals() == bit(SIGSTOP), "and keeps what was counted")
+}
+
+func other_answers() {
+    var t = job()
+    t.answered(t.epoch(), SIGINT, 2)
+    t.answered(t.epoch(), SIGQUIT, 2)
+    type_byte(&var t, 26)
+    check(t.take_signals() == bit(SIGTSTP), "an answer about another signal counts for nothing")
+}
+
+func main() {
+    linux_numbers()
+    in_front()
+    at_home()
+    without_isig()
+    disabled()
+    another_character()
+    second_stops()
+    answered_none_running()
+    counted_not_guessed()
+    late_answer()
+    front_clears()
+    other_answers()
+}

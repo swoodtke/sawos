@@ -1,0 +1,176 @@
+// A held mode follows the front: it is in force while its group is in front,
+// put aside (the settings from before it come back) when the front moves
+// elsewhere, and in force again, over whatever is set then, when its group
+// returns.
+
+import ttycore.{ECHO, HoldError, ICANON, Termios, Tty}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func raw() -> Termios {
+    var t = Termios.standard()
+    t.lflag = t.lflag & ~(ICANON | ECHO)
+    t
+}
+
+func noecho() -> Termios {
+    var t = Termios.standard()
+    t.lflag = t.lflag & ~ECHO
+    t
+}
+
+func busy(r: Result<Void, HoldError>) -> Bool {
+    match r {
+        case Ok(_) -> false,
+        case Err(_) -> true,
+    }
+}
+
+func is_raw(t: &Tty<64, 128>) -> Bool {
+    not t.termios.local(ICANON) && not t.termios.local(ECHO)
+}
+
+func is_standard(t: &Tty<64, 128>) -> Bool {
+    let s = Termios.standard()
+    t.termios.lflag == s.lflag && t.termios.iflag == s.iflag && t.termios.oflag == s.oflag
+}
+
+func job_is_stopped() {
+    var t = Tty<64, 128>.new()
+    let _ = t.set_front(2)
+    let mode = raw()
+    check(not busy(t.hold_termios(7, &mode)), "the job in front holds a raw mode")
+    check(is_raw(&t), "it is in force")
+    check(t.set_front(1), "the shell takes the terminal")
+    check(is_standard(&t), "what was there before the job's mode is back")
+    check(t.set_front(2), "fg gives it back")
+    check(is_raw(&t), "the job's mode is in force again")
+    check(t.release(7), "its end puts the settings back")
+    check(is_standard(&t), "to what they were")
+}
+
+func shell_edits_meanwhile() {
+    var t = Tty<64, 128>.new()
+    let _ = t.set_front(2)
+    let job = raw()
+    let _ = t.hold_termios(7, &job)
+    let _ = t.set_front(1)
+    let edit = noecho()
+    check(not busy(t.hold_termios(8, &edit)), "the shell's editor holds while the job is aside")
+    check(t.termios.local(ICANON) && not t.termios.local(ECHO), "its mode is in force")
+    let _ = t.set_front(2)
+    check(is_raw(&t), "fg puts the job's mode over the shell's")
+    let _ = t.set_front(1)
+    check(t.termios.local(ICANON) && not t.termios.local(ECHO), "and the shell's comes back with the front")
+    check(t.release(8), "the editor's end")
+    check(is_standard(&t), "puts back what the job left")
+    let _ = t.set_front(2)
+    check(is_raw(&t), "the job's mode waits for fg")
+}
+
+func aside_end_changes_nothing() {
+    var t = Tty<64, 128>.new()
+    let _ = t.set_front(2)
+    let job = raw()
+    let _ = t.hold_termios(7, &job)
+    let _ = t.set_front(1)
+    let edit = noecho()
+    t.set_termios(&edit)
+    check(not t.release(7), "the end of a job whose mode is aside puts nothing back")
+    check(t.termios.local(ICANON) && not t.termios.local(ECHO), "the settings stand")
+    let _ = t.set_front(2)
+    check(t.termios.local(ICANON) && not t.termios.local(ECHO), "and the job has nothing to give back")
+}
+
+func ordinary_set_is_not_followed() {
+    var t = Tty<64, 128>.new()
+    let _ = t.set_front(2)
+    let mode = raw()
+    t.set_termios(&mode)
+    let _ = t.set_front(1)
+    check(is_raw(&t), "a mode that is not held stays as it is")
+}
+
+func while_aside_an_ordinary_set() {
+    var t = Tty<64, 128>.new()
+    let _ = t.set_front(2)
+    let job = raw()
+    let _ = t.hold_termios(7, &job)
+    let _ = t.set_front(1)
+    let other = noecho()
+    t.set_termios(&other)
+    let _ = t.set_front(2)
+    check(is_raw(&t), "the job's mode replaces it on return")
+    let _ = t.set_front(1)
+    check(t.termios.local(ICANON) && not t.termios.local(ECHO), "and what comes back is what was set then")
+}
+
+func background_holder() {
+    var t = Tty<64, 128>.new()
+    let _ = t.set_front(2)
+    let mode = raw()
+    check(not busy(t.hold_termios_in(7, 5, &mode)), "a program of another group may hold")
+    check(is_raw(&t), "it is in force")
+    let _ = t.set_front(3)
+    check(is_standard(&t), "the next move of the front undoes it")
+    let _ = t.set_front(5)
+    check(is_raw(&t), "and its own group's front restores it")
+    let _ = t.set_front(3)
+    check(not busy(t.hold_termios(8, &mode)), "another may hold meanwhile")
+}
+
+func busy_against_the_one_in_force() {
+    var t = Tty<64, 128>.new()
+    let _ = t.set_front(2)
+    let mode = raw()
+    let _ = t.hold_termios(7, &mode)
+    check(busy(t.hold_termios(8, &mode)), "a second description is refused")
+    check(not busy(t.hold_termios(7, &mode)), "the holder is not")
+    check(not t.release(8), "the refused one's end changes nothing")
+    check(is_raw(&t), "the mode stands")
+}
+
+func holder_again_keeps_before() {
+    var t = Tty<64, 128>.new()
+    let _ = t.set_front(2)
+    let first = raw()
+    let second = noecho()
+    let _ = t.hold_termios(7, &first)
+    let _ = t.hold_termios(7, &second)
+    let _ = t.set_front(1)
+    check(is_standard(&t), "what comes back is what was before the first")
+    let _ = t.set_front(2)
+    check(t.termios.local(ICANON) && not t.termios.local(ECHO), "and the last mode returns")
+}
+
+func table_full() {
+    var t = Tty<64, 128>.new()
+    let mode = raw()
+    var i = 0
+    while i < 16 {
+        let _ = t.set_front(10 + i)
+        check(not busy(t.hold_termios(100 + i, &mode)), "a hold has a place")
+        i = i + 1
+    }
+    let _ = t.set_front(50)
+    check(busy(t.hold_termios(200, &mode)), "a table with none is busy")
+    check(not t.release(100), "a place is freed by an end")
+    check(not busy(t.hold_termios(200, &mode)), "and taken again")
+}
+
+func main() {
+    job_is_stopped()
+    shell_edits_meanwhile()
+    aside_end_changes_nothing()
+    ordinary_set_is_not_followed()
+    while_aside_an_ordinary_set()
+    background_holder()
+    busy_against_the_one_in_force()
+    holder_again_keeps_before()
+    table_full()
+}

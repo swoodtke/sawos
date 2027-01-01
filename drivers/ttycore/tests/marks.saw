@@ -1,0 +1,102 @@
+// A read, poll or write is checked with a stamp; a signal character typed
+// and a change of the front make every stamp stale, and a read with a stale
+// stamp is given nothing, a completed line included.
+
+import ttycore.{Gate, TOSTOP, Tty}
+import ttycore.fake.{type_byte, type_text}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+/// -2 marked, -1 hold, else the bytes a read takes.
+func outcome(g: &Gate) -> Int {
+    match g {
+        case Marked -> -2,
+        case Open(r) -> match r {
+            case Ready(n) -> n,
+            case _ -> -1,
+        },
+    }
+}
+
+func seen(t: &Tty<64, 128>, stamp: UInt64) -> Int {
+    outcome(&t.gate(64, stamp, false))
+}
+
+func fresh() {
+    var t = Tty<64, 128>.new()
+    let s = t.stamp()
+    check(not t.stale(s), "a stamp is current when taken")
+    check(seen(&t, s) == -1, "a read with nothing typed holds")
+    type_text(&var t, "ab\n")
+    check(seen(&t, s) == 3, "and takes its line")
+    type_text(&var t, "c")
+    check(not t.stale(s), "a byte marks nothing")
+    check(t.tostop() == false, "TOSTOP is off")
+}
+
+func signal_chars_mark() {
+    var bytes: [UInt8; 3] = [3, 28, 26]
+    var i = 0
+    while i < 3 {
+        var t = Tty<64, 128>.new()
+        let _ = t.set_front(2)
+        let s = t.stamp()
+        type_text(&var t, "x\n")
+        check(seen(&t, s) == 2, "a line is there")
+        type_byte(&var t, bytes[i])
+        check(t.stale(s), "a signal character marks")
+        type_text(&var t, "y\n")
+        check(seen(&t, s) == -2, "a marked read is given nothing, a line typed after it included")
+        check(seen(&t, t.stamp()) >= 0, "a read checked after it is")
+        i = i + 1
+    }
+}
+
+func byte_at_home_marks_nothing() {
+    var t = Tty<64, 128>.new()
+    let s = t.stamp()
+    type_byte(&var t, 26)
+    check(not t.stale(s), "a ^Z that is a byte marks nothing")
+}
+
+func front_marks() {
+    var t = Tty<64, 128>.new()
+    let s = t.stamp()
+    check(not t.set_front(1) && not t.stale(s), "no change, no mark")
+    check(t.set_front(2) && t.stale(s), "a change of the front marks")
+    let s2 = t.stamp()
+    let _ = t.set_front(1)
+    check(t.stale(s2), "and so does the fall home")
+}
+
+func posted_before_is_stale() {
+    var t = Tty<64, 128>.new()
+    let _ = t.set_front(2)
+    let posted = t.stamp()
+    type_byte(&var t, 26)
+    let answered = t.stamp()
+    check(t.stale(posted), "a check posted before the ^Z is stale when its answer comes")
+    check(not t.stale(answered), "the stamp taken at the answer would not have been")
+}
+
+func tostop_flag() {
+    var t = Tty<64, 128>.new()
+    var tm = t.termios
+    tm.lflag = tm.lflag | TOSTOP
+    t.set_termios(&tm)
+    check(t.tostop(), "TOSTOP is read from the settings")
+}
+
+func main() {
+    fresh()
+    signal_chars_mark()
+    byte_at_home_marks_nothing()
+    front_marks()
+    posted_before_is_stale()
+    tostop_flag()
+}

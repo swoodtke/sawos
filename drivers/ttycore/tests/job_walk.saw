@@ -1,0 +1,974 @@
+// A random walk of every event a terminal with job control has, beside a model
+// that is kept apart from the code: bytes typed, ^Z, ^C, ISIG and TOSTOP
+// switched, reads and writes asked, checked by a process server that works
+// its queue in its own turns, answered, abandoned and checked again, a mode
+// held and given back, the front moved, a group continued or started anew,
+// and a count that comes for a front that is gone.
+//
+// The walk holds, after every step, that the settings, the bytes waiting, the
+// front and what is marked are the model's, and at every line given to a
+// reader that the line is the model's oldest, that the reader's check is
+// current, that its group is in front and has not been stopped, and that a
+// reader whose claim is gone takes nothing. Every ordered pair of events
+// must have come one after the other at least once, or the walk fails.
+
+import ttycore.{ECHO, ECHOE, ECHOK, Gate, ISIG, Link, SIGINT, SIGQUIT, SIGSTOP, SIGTSTP, TOSTOP,
+                Termios, Tty}
+import ttycore.fake.{FakeArea}
+
+static READERS: Int = 6
+static POSTS: Int = 16
+static ANSWERS: Int = 16
+static LINE_LIMIT: Int = 40
+static LINES_LIMIT: Int = 10
+
+static EV_BYTE: Int = 0
+static EV_NL: Int = 1
+static EV_CTRLZ: Int = 2
+static EV_ZBYTE: Int = 3
+static EV_CTRLC: Int = 4
+static EV_CBYTE: Int = 5
+static EV_ISIG_OFF: Int = 6
+static EV_ISIG_ON: Int = 7
+static EV_TOSTOP: Int = 8
+static EV_ASK_READ: Int = 9
+static EV_ASK_WRITE: Int = 10
+static EV_WRITE_FREE: Int = 11
+static EV_PROCD_CHECK: Int = 12
+static EV_PROCD_KILL: Int = 13
+static EV_ANS_CHECK: Int = 14
+static EV_ANS_COUNT: Int = 15
+static EV_ANS_LATE: Int = 16
+static EV_ABANDON: Int = 17
+static EV_GIVE: Int = 18
+static EV_RECHECK: Int = 19
+static EV_TICK: Int = 20
+static EV_HOLD: Int = 21
+static EV_HOLD_BUSY: Int = 22
+static EV_RELEASE: Int = 23
+static EV_MOVE: Int = 24
+static EV_CONT: Int = 25
+static EV_SPAWN: Int = 26
+static EVENTS: Int = 27
+static RECENT: Int = 8
+static ACTIONS: Int = 18
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func event_name(k: Int) -> String {
+    match k {
+        case 0 -> "byte",
+        case 1 -> "newline",
+        case 2 -> "^Z",
+        case 3 -> "^Z as a byte",
+        case 4 -> "^C",
+        case 5 -> "^C as a byte",
+        case 6 -> "ISIG off",
+        case 7 -> "ISIG on",
+        case 8 -> "TOSTOP switched",
+        case 9 -> "read asked",
+        case 10 -> "write asked",
+        case 11 -> "write unchecked",
+        case 12 -> "procd takes a check",
+        case 13 -> "procd takes a kill",
+        case 14 -> "a check answered",
+        case 15 -> "a count answered",
+        case 16 -> "a late count",
+        case 17 -> "a read abandoned",
+        case 18 -> "a line given",
+        case 19 -> "a read checked again",
+        case 20 -> "a tick",
+        case 21 -> "a mode held",
+        case 22 -> "a mode refused",
+        case 23 -> "a mode given back",
+        case 24 -> "the front moved",
+        case 25 -> "a group continued",
+        case 26 -> "a group started anew",
+        case _ -> "?",
+    }
+}
+
+/// Where the terminal's output goes.
+struct Nowhere {
+    taken: Int,
+}
+
+extension Nowhere: Link {
+    func accept(&var self, b: UInt8) -> Bool {
+        self.taken = self.taken + 1
+        true
+    }
+}
+
+/// A read or a write the terminal waits on. `checking` says its check is out;
+/// a read that is not checking is held, with the stamp its last check had.
+struct Reader {
+    live: Bool,
+    write: Bool,
+    serial: Int,
+    group: Int,
+    inc: Int,
+    checking: Bool,
+    stamp: UInt64,
+    marked: Bool,
+}
+
+/// What the terminal posted to the process server: a check of a reader, or a
+/// `KillGroup`.
+struct Post {
+    kill: Bool,
+    serial: Int,
+    write: Bool,
+    group: Int,
+    inc: Int,
+    front: Int,
+    sig: Int,
+    epoch: Int,
+}
+
+struct Answer {
+    kill: Bool,
+    serial: Int,
+    /// 0 allowed, 1 stopped, 2 refused.
+    verdict: Int,
+    front_asked: Int,
+    front: Int,
+    sig: Int,
+    epoch: Int,
+    running: Int,
+    esrch: Bool,
+}
+
+/// What the model keeps of a held mode.
+struct Mode {
+    held: Bool,
+    /// The place in the terminal's table, which is where ties are broken.
+    slot: Int,
+    active: Bool,
+    group: Int,
+    mode: UInt32,
+    before: UInt32,
+}
+
+struct World {
+    t: Tty<64, 128>,
+    out: Nowhere,
+    rng: UInt64,
+    readers: [Reader; READERS],
+    next_serial: Int,
+    posts: [Post; POSTS],
+    post_head: Int,
+    post_count: Int,
+    answers: [Answer; ANSWERS],
+    answer_head: Int,
+    answer_count: Int,
+    // The groups, 1 the shell's (which ignores what would stop it and never
+    // ends), 2 a program that takes the defaults, 3 one that ignores SIGTSTP.
+    stopped: [Bool; 4],
+    dead: [Bool; 4],
+    inc: [Int; 4],
+    // The model of the terminal.
+    done: [UInt8; 64],
+    done_len: Int,
+    lens: [Int; 16],
+    lines: Int,
+    edit: [UInt8; 64],
+    edit_len: Int,
+    cur: UInt32,
+    modes: [Mode; 3],
+    front: Int,
+    epoch: Int,
+    running: Bool,
+    // What the walk counts.
+    recent: [Int; RECENT],
+    pairs: [Int; 729],
+    counts: [Int; EVENTS],
+    written: Int,
+    given: Int,
+    /// The lines given and the checks posted since the last event was noted.
+    gave: Int,
+    rechecked: Int,
+}
+
+func quiet() -> Mode {
+    Mode(held: false, slot: 0, active: false, group: 0, mode: 0, before: 0)
+}
+
+func new_world(seed: UInt64) -> World {
+    var w = World(
+        t: Tty<64, 128>.new(), out: Nowhere(taken: 0), rng: seed,
+        readers: [Reader(live: false, write: false, serial: 0, group: 0, inc: 0,
+                         checking: false, stamp: 0, marked: false); READERS],
+        next_serial: 1,
+        posts: [Post(kill: false, serial: 0, write: false, group: 0, inc: 0, front: 0,
+                     sig: 0, epoch: 0); POSTS],
+        post_head: 0, post_count: 0,
+        answers: [Answer(kill: false, serial: 0, verdict: 0, front_asked: 0, front: 0,
+                         sig: 0, epoch: 0, running: 0, esrch: false); ANSWERS],
+        answer_head: 0, answer_count: 0,
+        stopped: [false; 4], dead: [false; 4], inc: [0; 4],
+        done: [0; 64], done_len: 0, lens: [0; 16], lines: 0, edit: [0; 64], edit_len: 0,
+        cur: Termios.standard().lflag, modes: [quiet(); 3],
+        front: 1, epoch: 0, running: false,
+        recent: [-1; RECENT], pairs: [0; 729], counts: [0; EVENTS], written: 0, given: 0, gave: 0, rechecked: 0)
+    w
+}
+
+func rand(w: &var World, n: Int) -> Int {
+    var x = w.rng
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    w.rng = x
+    ((x >> 11) % (n as UInt64)) as Int
+}
+
+/// Counts an event as coming after each of the events before it, as far back as
+/// `RECENT`: a pair has crossed when one came that soon after the other, whatever
+/// was between. A line given and a check posted take several events from the
+/// key that made them.
+func note(w: &var World, kind: Int) {
+    var k = 0
+    while k < RECENT {
+        if w.recent[k] >= 0 {
+            w.pairs[w.recent[k] * EVENTS + kind] += 1
+        }
+        k = k + 1
+    }
+    w.counts[kind] += 1
+    k = RECENT - 1
+    while k > 0 {
+        w.recent[k] = w.recent[k - 1]
+        k = k - 1
+    }
+    w.recent[0] = kind
+}
+
+func bit(sig: Int) -> UInt32 { 1u32 << (sig as UInt32) }
+
+// The model.
+
+func mode_of(owner: Int) -> UInt32 {
+    let base = Termios.standard().lflag
+    if owner == 0 { return base & ~ECHO }
+    if owner == 1 { return base & ~ECHOE }
+    base & ~ECHOK
+}
+
+func typed_total(w: &World) -> Int { w.done_len + w.edit_len }
+
+func mark_all(w: &var World) {
+    var i = 0
+    while i < READERS {
+        w.readers[i].marked = true
+        i = i + 1
+    }
+}
+
+func pop_line(w: &var World) {
+    let n = w.lens[0]
+    var i = 0
+    while i + n < w.done_len {
+        w.done[i] = w.done[i + n]
+        i = i + 1
+    }
+    w.done_len = w.done_len - n
+    i = 0
+    while i + 1 < w.lines {
+        w.lens[i] = w.lens[i + 1]
+        i = i + 1
+    }
+    w.lines = w.lines - 1
+}
+
+/// The model of the front moving to `g`, which the terminal was told of.
+func model_front(w: &var World, g: Int) {
+    w.front = g
+    w.epoch = w.epoch + 1
+    w.running = false
+    mark_all(&var w)
+    var i = 0
+    var act = -1
+    while i < 3 {
+        if w.modes[i].active { act = i }
+        i = i + 1
+    }
+    if act >= 0 && w.modes[act].group != g {
+        w.modes[act].active = false
+        w.cur = w.modes[act].before
+    }
+    act = -1
+    i = 0
+    while i < 3 {
+        if w.modes[i].active { act = i }
+        i = i + 1
+    }
+    if act < 0 {
+        var s = 0
+        while s < 3 {
+            i = 0
+            while i < 3 {
+                if w.modes[i].held && w.modes[i].slot == s && w.modes[i].group == g {
+                    w.modes[i].before = w.cur
+                    w.modes[i].active = true
+                    w.cur = w.modes[i].mode
+                    return
+                }
+                i = i + 1
+            }
+            s = s + 1
+        }
+    }
+}
+
+func move_front(w: &var World, g: Int) {
+    check(w.t.set_front(g), "a change of the front is told")
+    model_front(&var w, g)
+}
+
+func set_cur(w: &var World, lflag: UInt32) {
+    var tm = w.t.termios
+    tm.lflag = lflag
+    w.t.set_termios(&tm)
+    w.cur = lflag
+}
+
+// The process server's side.
+
+func group_gone(w: &World, group: Int, inc: Int) -> Bool {
+    w.dead[group] || w.inc[group] != inc
+}
+
+func push_post(w: &var World, p: Post) -> Bool {
+    if w.post_count >= POSTS { return false }
+    var at = w.post_head + w.post_count
+    if at >= POSTS { at = at - POSTS }
+    w.posts[at] = p
+    w.post_count = w.post_count + 1
+    true
+}
+
+func push_answer(w: &var World, a: Answer) {
+    check(w.answer_count < ANSWERS, "the answers' room is the posts'")
+    var at = w.answer_head + w.answer_count
+    if at >= ANSWERS { at = at - ANSWERS }
+    w.answers[at] = a
+    w.answer_count = w.answer_count + 1
+}
+
+/// Posts a check of reader slot `i` with the terminal's stamp now.
+func post_check(w: &var World, i: Int) -> Bool {
+    let r = w.readers[i]
+    let p = Post(kill: false, serial: r.serial, write: r.write, group: r.group, inc: r.inc,
+                 front: w.t.front(), sig: 0, epoch: 0)
+    if not push_post(&var w, p) { return false }
+    w.readers[i].checking = true
+    w.readers[i].stamp = w.t.stamp()
+    w.readers[i].marked = false
+    true
+}
+
+func post_kill(w: &var World, sig: Int) {
+    let p = Post(kill: true, serial: 0, write: false, group: w.t.front(), inc: 0,
+                 front: w.t.front(), sig: sig, epoch: w.t.epoch())
+    // A post that finds no room is dropped, as the terminal's is.
+    let _ = push_post(&var w, p)
+}
+
+func procd_check(w: &var World, p: Post) {
+    var front = p.front
+    if w.dead[front] { front = 1 }
+    var verdict = 0
+    // A program that is stopped is answered stopped, in front or not: its
+    // read was held before the stop, and what is typed now is not for it.
+    if not group_gone(&w, p.group, p.inc) && w.stopped[p.group] {
+        verdict = 1
+    } else if not group_gone(&w, p.group, p.inc) && p.group != front {
+        if p.group == 1 {
+            // The shell ignores the stop; a write goes on, a read is refused.
+            verdict = if p.write { 0 } else { 2 }
+        } else {
+            w.stopped[p.group] = true
+            verdict = 1
+        }
+    }
+    push_answer(&var w, Answer(kill: false, serial: p.serial, verdict: verdict,
+                               front_asked: p.front, front: front, sig: 0, epoch: 0,
+                               running: 0, esrch: false))
+}
+
+func procd_kill(w: &var World, p: Post) {
+    let g = p.group
+    var running = 0
+    var esrch = false
+    if g != 1 && w.dead[g] {
+        esrch = true
+    } else if p.sig == SIGTSTP {
+        if g == 3 {
+            running = 1
+        } else if g != 1 {
+            w.stopped[g] = true
+        }
+    } else if p.sig == SIGSTOP {
+        if g == 1 {
+            running = 1
+        } else {
+            w.stopped[g] = true
+        }
+    } else if g != 1 && not w.stopped[g] {
+        w.dead[g] = true
+    }
+    push_answer(&var w, Answer(kill: true, serial: 0, verdict: 0, front_asked: p.front,
+                               front: 0, sig: p.sig, epoch: p.epoch, running: running,
+                               esrch: esrch))
+}
+
+func find_serial(w: &World, serial: Int) -> Int {
+    var i = 0
+    while i < READERS {
+        if w.readers[i].live && w.readers[i].serial == serial { return i }
+        i = i + 1
+    }
+    -1
+}
+
+/// The oldest reader with a serial of `from` or more, or -1.
+func next_reader(w: &World, from: Int) -> Int {
+    var best = -1
+    var i = 0
+    while i < READERS {
+        if w.readers[i].live && w.readers[i].serial >= from {
+            if best < 0 || w.readers[i].serial < w.readers[best].serial { best = i }
+        }
+        i = i + 1
+    }
+    best
+}
+
+/// -2 marked, -1 holds, else the bytes a read takes.
+func outcome(g: &Gate) -> Int {
+    match g {
+        case Marked -> -2,
+        case Open(r) -> match r {
+            case Ready(n) -> n,
+            case _ -> -1,
+        },
+    }
+}
+
+/// Gives the line to the reader in slot `i`, as the terminal does: the bytes
+/// are looked at, and taken only if the reply lands.
+func deliver(w: &var World, i: Int, n: Int) {
+    let r = w.readers[i]
+    check(w.lines > 0 && w.lens[0] == n, "a line is there, and it is the oldest")
+    var area = FakeArea.new()
+    let got = try w.t.peek_into(64, false, &var area) catch {
+        check(false, "the bytes are there to look at")
+        return
+    }
+    check(got == n, "what is looked at is the line")
+    var k = 0
+    while k < n {
+        check(area.bytes[k] == w.done[k], "the line is the model's bytes")
+        k = k + 1
+    }
+    check(not r.marked, "no line goes to a read that is marked for a check")
+    let gone = group_gone(&w, r.group, r.inc)
+    if not gone {
+        check(not w.stopped[r.group], "no line goes to a group that was stopped")
+        check(r.group == w.t.front(), "a line goes to the front's reader")
+        w.t.commit_read(n)
+        pop_line(&var w)
+        w.given = w.given + n
+    }
+    w.readers[i].live = false
+}
+
+/// What the terminal does after a change: every read it holds is looked at, in
+/// the order they came. Answers 1 when it gave a line, 2 when it posted a check.
+func retry_pass(w: &var World) -> Int {
+    var res = 0
+    var from = 0
+    while from < w.next_serial {
+        let i = next_reader(&w, from)
+        if i < 0 { break }
+        from = w.readers[i].serial + 1
+        if w.readers[i].checking { continue }
+        let o = outcome(&w.t.gate(64, w.readers[i].stamp, false))
+        check((o == -2) == w.readers[i].marked, "the mark is the model's")
+        if o == -2 {
+            if post_check(&var w, i) {
+                res = res | 2
+                w.rechecked = w.rechecked + 1
+            }
+        } else if o >= 0 {
+            deliver(&var w, i, o)
+            res = res | 1
+            w.gave = w.gave + 1
+        }
+    }
+    let _ = w.t.drain(&var w.out)
+    res
+}
+
+// The events.
+
+func type_one(w: &var World, b: UInt8) {
+    w.t.input(b)
+    let _ = w.t.drain(&var w.out)
+    let _ = retry_pass(&var w)
+}
+
+func do_byte(w: &var World) -> Int {
+    if typed_total(&w) >= LINE_LIMIT { return -1 }
+    let b = 97 + rand(&var w, 3)
+    w.edit[w.edit_len] = b as UInt8
+    w.edit_len = w.edit_len + 1
+    type_one(&var w, b as UInt8)
+    EV_BYTE
+}
+
+func do_newline(w: &var World) -> Int {
+    if typed_total(&w) >= LINE_LIMIT || w.lines >= LINES_LIMIT { return -1 }
+    w.edit[w.edit_len] = 10
+    w.edit_len = w.edit_len + 1
+    var k = 0
+    while k < w.edit_len {
+        w.done[w.done_len + k] = w.edit[k]
+        k = k + 1
+    }
+    w.done_len = w.done_len + w.edit_len
+    w.lens[w.lines] = w.edit_len
+    w.lines = w.lines + 1
+    w.edit_len = 0
+    type_one(&var w, 10)
+    EV_NL
+}
+
+func isig(w: &World) -> Bool { (w.cur & ISIG) != 0 }
+
+func do_ctrl_z(w: &var World) -> Int {
+    let signal = isig(&w) && w.front != 1
+    if (not signal) && typed_total(&w) >= LINE_LIMIT { return -1 }
+    w.t.input(26)
+    let sigs = w.t.take_signals()
+    if signal {
+        let sig = if w.running { SIGSTOP } else { SIGTSTP }
+        check(sigs == bit(sig), "^Z raises SIGTSTP, or SIGSTOP while a member runs")
+        mark_all(&var w)
+        post_kill(&var w, sig)
+        let _ = w.t.drain(&var w.out)
+        let _ = retry_pass(&var w)
+        return EV_CTRLZ
+    }
+    check(sigs == 0, "a ^Z that is a byte raises nothing")
+    w.edit[w.edit_len] = 26
+    w.edit_len = w.edit_len + 1
+    let _ = w.t.drain(&var w.out)
+    let _ = retry_pass(&var w)
+    EV_ZBYTE
+}
+
+func do_ctrl_c(w: &var World) -> Int {
+    if isig(&w) {
+        w.t.input(3)
+        check(w.t.take_signals() == bit(SIGINT), "^C raises SIGINT")
+        w.done_len = 0
+        w.lines = 0
+        w.edit_len = 0
+        mark_all(&var w)
+        post_kill(&var w, SIGINT)
+        let _ = w.t.drain(&var w.out)
+        let _ = retry_pass(&var w)
+        return EV_CTRLC
+    }
+    if typed_total(&w) >= LINE_LIMIT { return -1 }
+    w.t.input(3)
+    check(w.t.take_signals() == 0, "a ^C that is a byte raises nothing")
+    w.edit[w.edit_len] = 3
+    w.edit_len = w.edit_len + 1
+    let _ = w.t.drain(&var w.out)
+    let _ = retry_pass(&var w)
+    EV_CBYTE
+}
+
+func do_isig(w: &var World, on: Bool) -> Int {
+    if isig(&w) == on { return -1 }
+    let next = w.cur ^ ISIG
+    set_cur(&var w, next)
+    let _ = retry_pass(&var w)
+    if on { EV_ISIG_ON } else { EV_ISIG_OFF }
+}
+
+func do_tostop(w: &var World) -> Int {
+    let next = w.cur ^ TOSTOP
+    set_cur(&var w, next)
+    let _ = retry_pass(&var w)
+    EV_TOSTOP
+}
+
+func free_slot(w: &World) -> Int {
+    var i = 0
+    while i < READERS {
+        if not w.readers[i].live { return i }
+        i = i + 1
+    }
+    -1
+}
+
+/// A group that can ask: its program runs.
+func asker(w: &var World) -> Int {
+    let g = 1 + rand(&var w, 3)
+    if w.dead[g] || w.stopped[g] { return -1 }
+    g
+}
+
+func start_reader(w: &var World, write: Bool) -> Int {
+    let g = asker(&var w)
+    let slot = free_slot(&w)
+    if g < 0 || slot < 0 { return -1 }
+    w.readers[slot] = Reader(live: true, write: write, serial: w.next_serial, group: g,
+                             inc: w.inc[g], checking: false, stamp: 0, marked: false)
+    w.next_serial = w.next_serial + 1
+    if not post_check(&var w, slot) {
+        w.readers[slot].live = false
+        return -1
+    }
+    g
+}
+
+func do_ask_read(w: &var World) -> Int {
+    if start_reader(&var w, false) < 0 { return -1 }
+    EV_ASK_READ
+}
+
+func do_ask_write(w: &var World) -> Int {
+    check(w.t.tostop() == ((w.cur & TOSTOP) != 0), "TOSTOP is the settings'")
+    if not w.t.tostop() {
+        let g = asker(&var w)
+        if g < 0 { return -1 }
+        let _ = w.t.write_out(65)
+        let _ = w.t.drain(&var w.out)
+        w.written = w.written + 1
+        return EV_WRITE_FREE
+    }
+    if start_reader(&var w, true) < 0 { return -1 }
+    EV_ASK_WRITE
+}
+
+func do_procd(w: &var World) -> Int {
+    if w.post_count == 0 || w.answer_count >= ANSWERS { return -1 }
+    let p = w.posts[w.post_head]
+    w.post_head = w.post_head + 1
+    if w.post_head >= POSTS { w.post_head = 0 }
+    w.post_count = w.post_count - 1
+    if p.kill {
+        procd_kill(&var w, p)
+        return EV_PROCD_KILL
+    }
+    procd_check(&var w, p)
+    EV_PROCD_CHECK
+}
+
+func do_answer(w: &var World) -> Int {
+    if w.answer_count == 0 { return -1 }
+    let a = w.answers[w.answer_head]
+    w.answer_head = w.answer_head + 1
+    if w.answer_head >= ANSWERS { w.answer_head = 0 }
+    w.answer_count = w.answer_count - 1
+    var ev = EV_ANS_CHECK
+    if a.kill {
+        if a.epoch != w.epoch {
+            ev = EV_ANS_LATE
+            w.t.answered(a.epoch, a.sig, a.running)
+        } else {
+            ev = EV_ANS_COUNT
+            w.t.answered(a.epoch, a.sig, a.running)
+            if a.esrch {
+                if w.front != 1 { move_front(&var w, 1) }
+            } else if a.sig == SIGTSTP || a.sig == SIGSTOP {
+                w.running = a.running > 0
+            }
+        }
+    } else {
+        // A front that had no member is home, and the terminal says so.
+        if a.front != a.front_asked && w.t.front() == a.front_asked {
+            move_front(&var w, a.front)
+        }
+        let i = find_serial(&w, a.serial)
+        if i >= 0 {
+            check(w.readers[i].checking, "an answer is for a check that is out")
+            w.readers[i].checking = false
+            if a.verdict == 0 {
+                if w.readers[i].write {
+                    check(w.t.stale(w.readers[i].stamp) == w.readers[i].marked,
+                          "a write's mark is the model's")
+                    if w.readers[i].marked {
+                        // Its answer is about a front that is gone: checked again.
+                        if not post_check(&var w, i) { w.readers[i].live = false }
+                    } else {
+                        let g = w.readers[i].group
+                        if not group_gone(&w, g, w.readers[i].inc) {
+                            check(not w.stopped[g], "no write goes out from a group that was stopped")
+                            check(g == w.t.front() || g == 1, "a write goes out from the front or the shell")
+                        }
+                        let _ = w.t.write_out(66)
+                        w.written = w.written + 1
+                        w.readers[i].live = false
+                    }
+                }
+            } else {
+                w.readers[i].live = false
+            }
+        }
+    }
+    let _ = retry_pass(&var w)
+    ev
+}
+
+func do_abandon(w: &var World) -> Int {
+    let i = rand(&var w, READERS)
+    if not w.readers[i].live { return -1 }
+    let r = w.readers[i]
+    if not group_gone(&w, r.group, r.inc) && w.stopped[r.group] { return -1 }
+    w.readers[i].live = false
+    EV_ABANDON
+}
+
+func do_retry(w: &var World) -> Int {
+    let _ = retry_pass(&var w)
+    EV_TICK
+}
+
+/// The lowest place of the terminal's table that no mode holds.
+func first_free_slot(w: &World) -> Int {
+    var s = 0
+    while s < 3 {
+        var used = false
+        var i = 0
+        while i < 3 {
+            if w.modes[i].held && w.modes[i].slot == s { used = true }
+            i = i + 1
+        }
+        if not used { return s }
+        s = s + 1
+    }
+    -1
+}
+
+func do_hold(w: &var World) -> Int {
+    let o = rand(&var w, 3)
+    let g = 1 + rand(&var w, 3)
+    var tm = Termios.standard()
+    tm.lflag = mode_of(o)
+    var other = false
+    var i = 0
+    while i < 3 {
+        if i != o && w.modes[i].active { other = true }
+        i = i + 1
+    }
+    let r = w.t.hold_termios_in(10 + o, g, &tm)
+    let refused = match r {
+        case Ok(_) -> false,
+        case Err(_) -> true,
+    }
+    check(refused == other, "a mode is refused exactly while another is in force")
+    if other { return EV_HOLD_BUSY }
+    if not w.modes[o].held {
+        w.modes[o].slot = first_free_slot(&w)
+    }
+    w.modes[o].held = true
+    if not w.modes[o].active {
+        w.modes[o].before = w.cur
+        w.modes[o].active = true
+    }
+    w.modes[o].group = g
+    w.modes[o].mode = mode_of(o)
+    w.cur = mode_of(o)
+    let _ = retry_pass(&var w)
+    EV_HOLD
+}
+
+func do_release(w: &var World) -> Int {
+    let o = rand(&var w, 3)
+    if not w.modes[o].held { return -1 }
+    let was = w.modes[o].active
+    check(w.t.release(10 + o) == was, "a mode put back says so, one aside does not")
+    w.modes[o].held = false
+    w.modes[o].active = false
+    if was { w.cur = w.modes[o].before }
+    let _ = retry_pass(&var w)
+    EV_RELEASE
+}
+
+func do_move(w: &var World) -> Int {
+    let g = 1 + rand(&var w, 3)
+    if g == w.front { return -1 }
+    move_front(&var w, g)
+    let _ = retry_pass(&var w)
+    EV_MOVE
+}
+
+func do_cont(w: &var World) -> Int {
+    let g = 2 + rand(&var w, 2)
+    if not w.stopped[g] || w.dead[g] { return -1 }
+    w.stopped[g] = false
+    EV_CONT
+}
+
+func do_spawn(w: &var World) -> Int {
+    let g = 2 + rand(&var w, 2)
+    if not w.dead[g] { return -1 }
+    w.dead[g] = false
+    w.stopped[g] = false
+    w.inc[g] = w.inc[g] + 1
+    EV_SPAWN
+}
+
+func act(w: &var World, action: Int) -> Int {
+    match action {
+        case 0 -> do_byte(&var w),
+        case 1 -> do_newline(&var w),
+        case 2 -> do_ctrl_z(&var w),
+        case 3 -> do_ctrl_c(&var w),
+        case 4 -> do_isig(&var w, false),
+        case 5 -> do_isig(&var w, true),
+        case 6 -> do_tostop(&var w),
+        case 7 -> do_ask_read(&var w),
+        case 8 -> do_ask_write(&var w),
+        case 9 -> do_procd(&var w),
+        case 10 -> do_answer(&var w),
+        case 11 -> do_abandon(&var w),
+        case 12 -> do_retry(&var w),
+        case 13 -> do_hold(&var w),
+        case 14 -> do_release(&var w),
+        case 15 -> do_move(&var w),
+        case 16 -> do_cont(&var w),
+        case _ -> do_spawn(&var w),
+    }
+}
+
+/// What holds after every step.
+func invariants(w: &World) {
+    check(w.t.termios.lflag == w.cur, "the settings are the model's")
+    check(w.t.readable() == w.done_len, "the bytes waiting are the model's")
+    check(w.t.front() == w.front, "the front is the model's")
+    check(w.t.epoch() == w.epoch, "the epoch is the model's")
+    var i = 0
+    while i < READERS {
+        if w.readers[i].live {
+            check(w.t.stale(w.readers[i].stamp) == w.readers[i].marked, "a stamp is stale when marked")
+        }
+        i = i + 1
+    }
+}
+
+/// How often each action is tried: the ones that mark every read are rare
+/// beside the ones that let a read through, or no line would ever be given.
+func weight(action: Int) -> Int {
+    match action {
+        case 0 -> 8,
+        case 1 -> 8,
+        case 2 -> 2,
+        case 3 -> 1,
+        case 4 -> 1,
+        case 5 -> 1,
+        case 6 -> 1,
+        case 7 -> 8,
+        case 8 -> 3,
+        case 9 -> 12,
+        case 10 -> 12,
+        case 11 -> 2,
+        case 12 -> 3,
+        case 13 -> 2,
+        case 14 -> 2,
+        case 15 -> 1,
+        case 16 -> 3,
+        case _ -> 3,
+    }
+}
+
+func choose(w: &var World) -> Int {
+    var total = 0
+    var a = 0
+    while a < ACTIONS {
+        total = total + weight(a)
+        a = a + 1
+    }
+    var r = rand(&var w, total)
+    a = 0
+    while a < ACTIONS {
+        if r < weight(a) { return a }
+        r = r - weight(a)
+        a = a + 1
+    }
+    0
+}
+
+func walk(w: &var World, steps: Int) {
+    var n = 0
+    while n < steps {
+        var ev = -1
+        while ev < 0 {
+            let action = choose(&var w)
+            ev = act(&var w, action)
+        }
+        note(&var w, ev)
+        if w.gave > 0 { note(&var w, EV_GIVE) }
+        if w.rechecked > 0 { note(&var w, EV_RECHECK) }
+        w.gave = 0
+        w.rechecked = 0
+        invariants(&w)
+        n = n + 1
+    }
+}
+
+func main() {
+    var all: [Int; 729] = [0; 729]
+    var given = 0
+    var total: [Int; EVENTS] = [0; EVENTS]
+    var seed: UInt64 = 88172645463325252
+    var run = 0
+    while run < 4 {
+        var w = new_world(seed)
+        walk(&var w, 150000)
+        var i = 0
+        while i < 729 {
+            all[i] += w.pairs[i]
+            i = i + 1
+        }
+        given = given + w.given
+        i = 0
+        while i < EVENTS {
+            total[i] += w.counts[i]
+            i = i + 1
+        }
+        seed = seed &* 6364136223846793005 &+ 1442695040888963407
+        run = run + 1
+    }
+    var missing = 0
+    var a = 0
+    while a < EVENTS {
+        print("events of {event_name(a)}: {total[a]}")
+        a = a + 1
+    }
+    a = 0
+    while a < EVENTS {
+        var b = 0
+        while b < EVENTS {
+            if all[a * EVENTS + b] == 0 {
+                print("no crossing: {event_name(a)}, then {event_name(b)}")
+                missing = missing + 1
+            }
+            b = b + 1
+        }
+        a = a + 1
+    }
+    check(missing == 0, "every pair of events crossed")
+    check(given > 0, "lines were given")
+}

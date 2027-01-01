@@ -25,6 +25,27 @@
 //! its memory while the read was held) answers `NoArea` and leaves the line
 //! where it was for the next reader.
 //!
+//! # Job control
+//!
+//! The terminal keeps the foreground group (`set_front`) and the home group
+//! (`set_home`), which is never stopped from the keyboard: a `^Z` typed while
+//! the front is home is an ordinary byte, as it is with `ISIG` off or `VSUSP`
+//! disabled. Elsewhere `^Z` is echoed, flushes nothing and raises `SIGTSTP`,
+//! or `SIGSTOP` when the last `answered` for this front said a member still
+//! runs. A change of the front clears that, and `answered` for a front that
+//! has gone changes nothing.
+//!
+//! Each signal character typed and each change of the front marks every read,
+//! poll and write that is waiting for its check: a check is posted with the
+//! `stamp` of that moment, and `gate` gives a read nothing while the stamp is
+//! stale, so what is typed after a `^Z` reaches only a reader whose check was
+//! posted after it.
+//!
+//! A held mode (`hold_termios_in`) belongs to a group. It is in force while
+//! its group is in front, is put aside, with the settings from before it
+//! coming back, when the front moves elsewhere, and goes in force again when
+//! its group returns.
+//!
 //! # Output
 //!
 //! `write_out` runs a byte through `OPOST` and `ONLCR` into the output ring,
@@ -32,8 +53,8 @@
 //! long as it takes them.
 
 import ttycore.termios.{ECHO, ECHOCTL, ECHOE, ECHOK, ECHONL, ICANON, ICRNL, ISIG, IUTF8,
-                        NOFLSH, ONLCR, OPOST, SIGINT, SIGQUIT, Termios, VEOF,
-                        VERASE, VINTR, VKILL, VMIN, VQUIT, VTIME}
+                        NOFLSH, ONLCR, OPOST, SIGINT, SIGQUIT, SIGSTOP, SIGTSTP, TOSTOP,
+                        Termios, VEOF, VERASE, VINTR, VKILL, VMIN, VQUIT, VSUSP, VTIME}
 
 /// Where `drain` sends the bytes the terminal owes the console.
 public trait Link {
@@ -65,8 +86,14 @@ public enum HoldError {
     case Busy,
 }
 
-/// The holder of no mode.
-public static NO_HOLDER: Int = -1
+/// What a held read, poll or checked write may be given now.
+public enum Gate {
+    /// A signal character was typed or the front moved since its last check
+    /// was posted: it is checked again first, and is given nothing meanwhile.
+    case Marked,
+    /// It is current: this is what a read of it does.
+    case Open(r: Readiness),
+}
 
 public enum ReadError {
     /// The read is not ready.
@@ -77,6 +104,9 @@ public enum ReadError {
 
 /// Completed lines the input queue holds.
 static LINES_MAX: Int = 16
+
+/// Descriptions that hold a mode at once, the ones put aside included.
+static HOLDS_MAX: Int = 16
 
 /// The backspace, space, backspace that erases a character on the screen.
 static BS: UInt8 = 8
@@ -90,6 +120,9 @@ static DEL: UInt8 = 127
 static TAB_STOP: Int = 8
 
 func lesser(a: Int, b: Int) -> Int { if a < b { a } else { b } }
+
+/// The group the terminal starts with in front, and at home.
+static HOME: Int = 1
 
 /// The column count is kept below this: past it, half of it is taken off,
 /// which is a multiple of the tab stop, so a tab's width and whether the
@@ -116,6 +149,18 @@ func column_after(column: Int, b: UInt8, utf8: Bool) -> Int {
     if b == BS { return if column > 0 { column - 1 } else { 0 } }
     if b < SP || b == DEL { return column }
     column + 1
+}
+
+/// A mode a description holds: what `hold_termios` was last given, the group
+/// it is held for, and, while it is in force, the settings that come back
+/// when it is put aside.
+public struct Hold {
+    used: Bool,
+    active: Bool,
+    owner: Int,
+    group: Int,
+    mode: Termios,
+    before: Termios,
 }
 
 /// The terminal. `N` is the size of the input ring and of the line being
@@ -146,11 +191,21 @@ public struct Tty<const N: Int, const O: Int> {
     /// and echo bytes dropped for the same.
     dropped: Int,
     echo_dropped: Int,
-    /// The description whose mode is held (`hold_termios`), or `NO_HOLDER`,
-    /// and the settings that were in force when it first held one, which
-    /// come back when it lets go.
-    holder: Int,
-    before: Termios,
+    /// The modes held (`hold_termios`). At most one is in force; the rest
+    /// are aside, for their groups to be in front again.
+    holds: [Hold; HOLDS_MAX],
+    /// The foreground group and the home group, whose `^Z` is a byte, as the
+    /// terminal's server last told them.
+    front: Int,
+    home: Int,
+    /// Counts the fronts, and so tells an answer about the one that is gone.
+    epoch: Int,
+    /// Whether the last answer for this front said that a member still runs,
+    /// which makes the next `^Z` a `SIGSTOP`.
+    running: Bool,
+    /// Counts what marks every read held: a signal character typed, and a
+    /// change of the front.
+    stamp: UInt64,
 }
 
 extension Tty<N, O> {
@@ -160,8 +215,11 @@ extension Tty<N, O> {
         Tty<N, O>(termios: Termios.standard(), ring: [0; N], head: 0, count: 0,
                   lens: [0; LINES_MAX], lhead: 0, lcount: 0, edit: [0; N], elen: 0,
                   out: [0; O], ohead: 0, ocount: 0, column: 0, line_column: 0,
-                  sigs: 0, dropped: 0, echo_dropped: 0, holder: NO_HOLDER,
-                  before: Termios.standard())
+                  sigs: 0, dropped: 0, echo_dropped: 0,
+                  holds: [Hold(used: false, active: false, owner: 0, group: 0,
+                               mode: Termios.standard(), before: Termios.standard());
+                          HOLDS_MAX],
+                  front: HOME, home: HOME, epoch: 0, running: false, stamp: 0)
     }
 
     // The settings.
@@ -194,35 +252,163 @@ extension Tty<N, O> {
         }
     }
 
-    /// Sets the settings to `t` for as long as the description `owner` lives:
-    /// the first call keeps the settings now in force for `release` to put
-    /// back, and the holder asking again replaces its mode and keeps what it
-    /// kept. A mode held by another description is `Busy`, and nothing
-    /// changes. The settings are set as `set_termios` sets them.
+    /// Sets the settings to `t` for as long as the description `owner` lives,
+    /// as a mode of the group now in front (`hold_termios_in`).
     public func hold_termios(&var self, owner: Int, t: &Termios) -> Result<Void, HoldError> {
-        if self.holder != NO_HOLDER && self.holder != owner {
+        self.hold_termios_in(owner, self.front, &t)
+    }
+
+    /// Sets the settings to `t` for as long as the description `owner` lives,
+    /// as a mode of `group`: the first call keeps the settings now in force
+    /// for `release` to put back, and the holder asking again replaces its
+    /// mode and keeps what it kept. A mode in force that another description
+    /// holds makes it `Busy`, and so does a table with no room; one put aside
+    /// does not. The settings are set as `set_termios` sets them.
+    public func hold_termios_in(&var self, owner: Int, group: Int,
+                                t: &Termios) -> Result<Void, HoldError> {
+        let act = self.active_hold()
+        if act >= 0 && self.holds[act].owner != owner {
             return HoldError.Busy
         }
-        if self.holder == NO_HOLDER {
-            self.before = self.termios
-            self.holder = owner
+        var i = self.find_hold(owner)
+        if i < 0 {
+            i = self.free_hold()
+            if i < 0 { return HoldError.Busy }
+            self.holds[i].used = true
+            self.holds[i].active = false
+            self.holds[i].owner = owner
         }
+        if not self.holds[i].active {
+            self.holds[i].before = self.termios
+            self.holds[i].active = true
+        }
+        self.holds[i].group = group
+        self.holds[i].mode = t
         self.set_termios(&t)
         return
     }
 
-    /// The description `owner` has gone: when it held a mode, the settings
-    /// from before it held it are set, as `set_termios` sets them, and the
+    /// The description `owner` has gone: when its mode was in force, the
+    /// settings from before it are set, as `set_termios` sets them, and the
     /// answer is true. Whatever other descriptions set meanwhile is replaced.
+    /// A mode that was aside is dropped and the settings stay.
     public func release(&var self, owner: Int) -> Bool {
-        if self.holder == NO_HOLDER || self.holder != owner {
-            return false
-        }
-        self.holder = NO_HOLDER
-        let back = self.before
+        let i = self.find_hold(owner)
+        if i < 0 { return false }
+        let was = self.holds[i].active
+        let back = self.holds[i].before
+        self.holds[i].used = false
+        self.holds[i].active = false
+        if not was { return false }
         self.set_termios(&back)
         true
     }
+
+    /// Whether a held mode is in force.
+    public func holds(&self) -> Bool { self.active_hold() >= 0 }
+
+    func find_hold(&self, owner: Int) -> Int {
+        var i = 0
+        while i < HOLDS_MAX {
+            if self.holds[i].used && self.holds[i].owner == owner { return i }
+            i = i + 1
+        }
+        -1
+    }
+
+    func free_hold(&self) -> Int {
+        var i = 0
+        while i < HOLDS_MAX {
+            if not self.holds[i].used { return i }
+            i = i + 1
+        }
+        -1
+    }
+
+    func active_hold(&self) -> Int {
+        var i = 0
+        while i < HOLDS_MAX {
+            if self.holds[i].used && self.holds[i].active { return i }
+            i = i + 1
+        }
+        -1
+    }
+
+    // The front.
+
+    /// The group in front.
+    public func front(&self) -> Int { self.front }
+
+    /// Names the home group, whose `^Z` is a byte.
+    public func set_home(&var self, group: Int) {
+        self.home = group
+    }
+
+    /// The front is `group`. When that is a change, every read held is marked,
+    /// what was counted of the old front is gone, and the modes follow: the
+    /// mode in force that is not the new front's is put aside and the
+    /// settings from before it come back, and a mode aside for the new front
+    /// goes in force over what is set then. Answers whether the front changed.
+    public func set_front(&var self, group: Int) -> Bool {
+        if group == self.front { return false }
+        self.front = group
+        self.epoch = self.epoch + 1
+        self.running = false
+        self.stamp = self.stamp + 1
+        let act = self.active_hold()
+        if act >= 0 && self.holds[act].group != group {
+            let back = self.holds[act].before
+            self.holds[act].active = false
+            self.set_termios(&back)
+        }
+        if self.active_hold() < 0 {
+            var i = 0
+            while i < HOLDS_MAX {
+                if self.holds[i].used && self.holds[i].group == group {
+                    let mode = self.holds[i].mode
+                    self.holds[i].before = self.termios
+                    self.holds[i].active = true
+                    self.set_termios(&mode)
+                    break
+                }
+                i = i + 1
+            }
+        }
+        true
+    }
+
+    /// Names the front an answer is about, for `answered`.
+    public func epoch(&self) -> Int { self.epoch }
+
+    /// The answer to a `KillGroupRuns` of `sig` made for the front of `epoch`:
+    /// `running` members of the group were not stopped. It decides whether
+    /// the next `^Z` is `SIGSTOP`. An answer about a front that has gone, or
+    /// about a signal other than the two `^Z` sends, changes nothing.
+    public func answered(&var self, epoch: Int, sig: Int, running: Int) {
+        if epoch != self.epoch { return }
+        if sig != SIGTSTP && sig != SIGSTOP { return }
+        self.running = running > 0
+    }
+
+    // The checks.
+
+    /// What a check posted now is stamped with. A read, poll or write is
+    /// current while `stale` says no of the stamp it was posted with.
+    public func stamp(&self) -> UInt64 { self.stamp }
+
+    /// Whether a signal character was typed or the front moved since `stamp`.
+    public func stale(&self, stamp: UInt64) -> Bool { stamp != self.stamp }
+
+    /// What a read of up to `want` bytes checked at `stamp` does now: it is
+    /// `Marked` while the stamp is stale, whatever is typed, and otherwise
+    /// `poll_read`'s answer. A poll asks for one byte.
+    public func gate(&self, want: Int, stamp: UInt64, expired: Bool) -> Gate {
+        if self.stale(stamp) { return Gate.Marked }
+        Gate.Open(self.decide(want, expired))
+    }
+
+    /// Whether a write from a group that is not in front is checked.
+    public func tostop(&self) -> Bool { self.termios.local(TOSTOP) }
 
     /// Discards the input waiting, the line being edited included
     /// (`TCSETSF`, and a signal character without `NOFLSH`).
@@ -249,6 +435,10 @@ extension Tty<N, O> {
             }
             if self.is_char(b, VQUIT) {
                 self.signal(SIGQUIT, b)
+                return
+            }
+            if self.front != self.home && self.is_char(b, VSUSP) {
+                self.suspend_key(b)
                 return
             }
         }
@@ -381,13 +571,25 @@ extension Tty<N, O> {
         c
     }
 
-    /// A signal character: echoed, the input flushed unless `NOFLSH`, and the
-    /// signal left for `take_signals`.
+    /// A signal character: echoed, the input flushed unless `NOFLSH`, every
+    /// read held marked, and the signal left for `take_signals`.
     func signal(&var self, sig: Int, b: UInt8) {
         self.echo_char(b)
         if not self.termios.local(NOFLSH) {
             self.flush_input()
         }
+        self.raise(sig)
+    }
+
+    /// `^Z`: echoed, nothing flushed, and `SIGSTOP` in place of `SIGTSTP`
+    /// while the last answer for this front said a member runs.
+    func suspend_key(&var self, b: UInt8) {
+        self.echo_char(b)
+        self.raise(if self.running { SIGSTOP } else { SIGTSTP })
+    }
+
+    func raise(&var self, sig: Int) {
+        self.stamp = self.stamp + 1
         self.sigs = self.sigs | (1u32 << (sig as UInt32))
     }
 
