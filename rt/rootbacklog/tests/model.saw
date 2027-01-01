@@ -1,0 +1,203 @@
+// Root's backlog positions against a plain model: the bytes kept, the messages
+// posted and which of them were answered, in every order of three lines kept,
+// posted, answered (the oldest and the next) and two `Sync`s asked, on a
+// backlog of eight bytes that the three lines overrun. The model counts
+// positions from zero in an `Int` of 64 bits; the backlog's start is near the
+// end of the greatest `Int` of a 32-bit machine, and, once its answered end
+// passes one backlog, its positions move back. After every step the backlog's
+// differences, its indexes, the bytes at its indexes and the ends of its
+// messages are the model's.
+
+import rootbacklog.{Backlog, Post, SLOTS}
+
+static LEN: Int = 8
+static MOST: Int = 0x7FFF_FFFF
+static LINE: Int = 5
+static LIMIT: Int = 4
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+/// The byte at the model's position `pos`.
+func byte_at(pos: Int) -> UInt8 { ((pos * 7 + 3) % 251) as UInt8 }
+
+/// A message the model holds: where its bytes end, from zero.
+struct Mp {
+    end: Int,
+    sync: Bool,
+    answered: Bool,
+}
+
+struct World {
+    b: Backlog,
+    ring: [UInt8; 8],
+    /// Where the backlog began, so that an index is `(start + model) % LEN`.
+    start: Int,
+    done: Int,
+    sent: Int,
+    tail: Int,
+    synced: Int,
+    sync_wanted: Bool,
+    held: [Mp; 4],
+    /// The model's slot of each of the backlog's, by the backlog's slot.
+    slots: [Int; 4],
+    held_len: Int,
+}
+
+struct Seen {
+    nodes: Int,
+    rebased: Int,
+    rebased_posted: Int,
+    rebased_unposted: Int,
+    rebased_synced: Int,
+    dropped: Int,
+}
+
+func world(start: Int) -> World {
+    var b = Backlog.new(LEN, MOST)
+    b.done = start
+    b.sent = start
+    b.tail = start
+    World(b: b, ring: [0; 8], start: start, done: 0, sent: 0, tail: 0, synced: -1,
+          sync_wanted: false, held: [Mp(end: 0, sync: false, answered: false); 4],
+          slots: [0; 4], held_len: 0)
+}
+
+func agrees(w: &World) {
+    let b = w.b
+    check(b.tail - b.done == w.tail - w.done && b.sent - b.done == w.sent - w.done,
+          "the differences between positions are the model's")
+    check(b.index(b.done) == (w.start + w.done) % LEN && b.index(b.sent) == (w.start + w.sent) % LEN
+          && b.index(b.tail) == (w.start + w.tail) % LEN, "each position is at the model's index")
+    check(b.done >= 0 && b.tail <= MOST, "positions stay inside the machine's Int")
+    check(b.count == w.held_len, "the messages held")
+    var i = 0
+    while i < b.count {
+        let slot = (b.first + i) % SLOTS
+        check(b.posted[slot].end - b.done == w.held[i].end - w.done, "a posted end is the model's")
+        i = i + 1
+    }
+    check((b.synced == b.tail) == (w.synced == w.tail), "the last answered Sync covers the tail as in the model")
+    if b.synced >= 0 {
+        check(b.tail - b.synced == w.tail - w.synced, "the Sync's end is the model's")
+    }
+    var j = 0
+    while j < b.tail - b.done {
+        check(w.ring[b.index(b.done + j)] == byte_at(w.done + j), "a byte is at its index")
+        j = j + 1
+    }
+    check(b.unanswered() == (w.tail != w.done || w.held_len > 0 || w.sync_wanted), "unanswered")
+}
+
+func keep(w: &var World, seen: &var Seen) {
+    if not w.b.fits(LINE) {
+        seen.dropped = seen.dropped + 1
+        return
+    }
+    let before = w.b.done
+    let had = w.b.count
+    let unposted = w.b.sent < w.b.tail
+    let synced = w.b.synced
+    let at = w.b.keep(LINE)
+    if w.b.done < before {
+        seen.rebased = seen.rebased + 1
+        if had > 0 { seen.rebased_posted = seen.rebased_posted + 1 }
+        if unposted { seen.rebased_unposted = seen.rebased_unposted + 1 }
+        if synced >= 0 { seen.rebased_synced = seen.rebased_synced + 1 }
+    }
+    var i = 0
+    while i < LINE {
+        w.ring[(at + i) % LEN] = byte_at(w.tail + i)
+        i = i + 1
+    }
+    w.tail = w.tail + LINE
+}
+
+func post(w: &var World) -> Bool {
+    let p = w.b.next_post(LIMIT)
+    if not p.ready { return false }
+    check(p.sync == (w.sent == w.tail), "a Sync goes when every byte is posted")
+    check(p.n == 0 || p.at == (w.start + w.sent) % LEN, "the post begins at the first unposted byte")
+    var i = 0
+    while i < p.n {
+        check(w.ring[(p.at + i) % LEN] == byte_at(w.sent + i), "a posted byte is the model's")
+        i = i + 1
+    }
+    let slot = w.b.posted_as(&p)
+    check(slot == (w.b.first + w.b.count - 1) % SLOTS, "the slot is the last held")
+    w.sent = w.sent + p.n
+    w.held[w.held_len] = Mp(end: w.sent, sync: p.sync, answered: false)
+    w.held_len = w.held_len + 1
+    if p.sync { w.sync_wanted = false }
+    true
+}
+
+func answer(w: &var World, k: Int) -> Bool {
+    if w.held_len <= k || w.held[k].answered { return false }
+    let slot = (w.b.first + k) % SLOTS
+    check(w.b.is_sync(slot) == w.held[k].sync, "a message is a Sync as in the model")
+    w.b.answered(slot)
+    w.held[k].answered = true
+    while w.held_len > 0 && w.held[0].answered {
+        w.done = w.held[0].end
+        if w.held[0].sync { w.synced = w.done }
+        var i = 1
+        while i < w.held_len {
+            w.held[i - 1] = w.held[i]
+            i = i + 1
+        }
+        w.held_len = w.held_len - 1
+    }
+    true
+}
+
+func sync(w: &var World) -> Bool {
+    let want = w.synced != w.tail
+    let got = w.b.sync_needed()
+    check(got == want, "a Sync is asked for unless one answered covers the tail")
+    if got {
+        w.b.want_sync()
+        w.sync_wanted = true
+    }
+    got
+}
+
+func walk(w: World, keeps: Int, syncs: Int, seen: &var Seen) {
+    seen.nodes = seen.nodes + 1
+    agrees(&w)
+    if keeps > 0 {
+        var c = w
+        keep(&var c, &var seen)
+        walk(c, keeps - 1, syncs, &var seen)
+    }
+    var p = w
+    if post(&var p) { walk(p, keeps, syncs, &var seen) }
+    var k = 0
+    while k < 2 {
+        var a = w
+        if answer(&var a, k) { walk(a, keeps, syncs, &var seen) }
+        k = k + 1
+    }
+    if syncs > 0 {
+        var s = w
+        if sync(&var s) { walk(s, keeps, syncs - 1, &var seen) }
+    }
+}
+
+func main() {
+    let starts = [0, MOST - 20, MOST - 16 - 3]
+    for i in 0..starts.len() {
+        var seen = Seen(nodes: 0, rebased: 0, rebased_posted: 0, rebased_unposted: 0,
+                        rebased_synced: 0, dropped: 0)
+        walk(world(starts[i]), 3, 2, &var seen)
+        check(seen.rebased > 0, "a backlog was moved back")
+        check(seen.rebased_posted > 0, "one was moved back with a message outstanding")
+        check(seen.rebased_unposted > 0, "one was moved back with bytes not posted")
+        check(seen.rebased_synced > 0, "one was moved back after a Sync was answered")
+        check(seen.dropped > 0, "a line found no room")
+    }
+}

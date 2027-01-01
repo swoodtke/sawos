@@ -91,6 +91,7 @@ import bootplan.{Plan, Child, Record, Setup, SetupOp, QuotaName, RightName,
                  ROW_WINDOW_WORDS, SIMPLE_BANDS, CONSOLE_WRITER_HANDLES,
                  CONSOLE_WRITER_ATTACHMENTS}
 import imageplan
+import rootbacklog.{Backlog, SLOTS}
 import sosmain
 import std.spinlock.{SpinLock}
 
@@ -939,6 +940,7 @@ func named(name: String) -> Line {
 
 /// The most lines root has posted and not seen answered.
 static ROOT_CONSOLE_OUTSTANDING: Int = 4
+static_assert(ROOT_CONSOLE_OUTSTANDING == SLOTS, "the backlog's messages are root's outstanding")
 
 // What the builder counts root's console handles as: the Process sibling, the
 // kick, the watchdog's Thread, its own handle, its Waiter, Clock and Timer,
@@ -1093,35 +1095,13 @@ enum Mode {
 @synthesize
 extension Mode: Equatable {}
 
-/// A message posted and not yet answered: where its bytes end in the backlog,
-/// whether its answer came, and whether it is a `Sync`, which carries none.
-struct Posted {
-    end: Int
-    answered: Bool
-    sync: Bool
-}
-
 /// Root's console writer (see the section's comment).
 struct Out {
     mode: Mode
-    /// The posted messages, oldest first, from `first` in a ring of
-    /// `ROOT_CONSOLE_OUTSTANDING`.
-    posted: [Posted; ROOT_CONSOLE_OUTSTANDING]
-    first: Int
-    count: Int
-    /// Backlog positions: the first unanswered byte, the first byte not
-    /// posted, and the end.
-    done: Int
-    sent: Int
-    tail: Int
+    /// The backlog's positions and the messages posted from it.
+    log: Backlog
     room_armed: Bool
     dropped: Int
-    /// A `Sync` to post once every byte is: it waits behind the backlog's
-    /// end at `sync_at`. `synced` is the end of the last one answered, -1
-    /// before any.
-    sync_wanted: Bool
-    sync_at: Int
-    synced: Int
     /// The watchdog, started at the first `Claimed`.
     watchdog: Thread?
     /// The address of `supervise`'s `Watch`, which the watchdog is given.
@@ -1145,16 +1125,14 @@ static CONSOLE_ABANDONED: UInt = 0x5B
 extension Out {
     /// A writer that prints through the debug print.
     static func direct(watch_at: UInt) -> Out {
-        Out(mode: Mode.Direct,
-            posted: [Posted(end: 0, answered: false, sync: false); ROOT_CONSOLE_OUTSTANDING],
-            first: 0, count: 0, done: 0, sent: 0, tail: 0, room_armed: false, dropped: 0,
-            sync_wanted: false, sync_at: 0, synced: -1, watchdog: None, watch_at: watch_at)
+        Out(mode: Mode.Direct, log: Backlog.new(ROOT_CONSOLE_BACKLOG, Int.max),
+            room_armed: false, dropped: 0, watchdog: None, watch_at: watch_at)
     }
 
     /// Whether root holds a message the driver has not answered: a line, or
     /// a `Sync` wanted or posted.
     func unanswered(&self) -> Bool {
-        self.tail != self.done || self.count > 0 || self.sync_wanted
+        self.log.unanswered()
     }
 
     /// Writes `line` and a line break: through the debug print, until it
@@ -1181,7 +1159,7 @@ extension Out {
                 return
             }
             if watch.inlet == None {
-                self.dropped = self.dropped + 1
+                self.dropped = self.dropped.saturating_add(1)
                 return
             }
             try self.start_watchdog()
@@ -1210,17 +1188,17 @@ extension Out {
     /// counts it when it does not fit.
     func keep(&var self, line: &Line, from: Int) unsafe {
         let n = line.len - from
-        if self.tail - self.done + n > ROOT_CONSOLE_BACKLOG {
-            self.dropped = self.dropped + 1
+        if not self.log.fits(n) {
+            self.dropped = self.dropped.saturating_add(1)
             return
         }
+        self.wake()
+        let at = self.log.keep(n)
         var i = 0
         while i < n {
-            BACKLOG[(self.tail + i) % ROOT_CONSOLE_BACKLOG] = line.bytes[from + i]
+            BACKLOG[self.log.index(at + i)] = line.bytes[from + i]
             i = i + 1
         }
-        self.wake()
-        self.tail = self.tail + n
     }
 
     /// The first unanswered message wakes the watchdog, before anything is
@@ -1239,12 +1217,11 @@ extension Out {
     /// one wanted and posted, unless one was answered after every byte root
     /// has now. Through the debug print there is nothing to wait for.
     func sync(&var self, waiter: &Waiter, watch: &var Watch) -> Result<Bool, SosStatus> {
-        if self.mode != Mode.Driver || self.synced == self.tail {
+        if self.mode != Mode.Driver || not self.log.sync_needed() {
             return false
         }
         self.wake()
-        self.sync_wanted = true
-        self.sync_at = self.tail
+        self.log.want_sync()
         try self.pump(&waiter, &var watch)
         return true
     }
@@ -1259,22 +1236,20 @@ extension Out {
         if self.mode != Mode.Driver {
             return
         }
-        while self.count < ROOT_CONSOLE_OUTSTANDING &&
-              (self.sent < self.tail || self.sync_wanted) {
+        while {
+            let post = self.log.next_post(WRITE_PAYLOAD)
+            if not post.ready {
+                break
+            }
             var body: [UInt8; PIPE_BODY_BYTES] = [0; PIPE_BODY_BYTES]
-            var n = 0
-            let sync = self.sent == self.tail
-            if sync {
+            let n = post.n
+            if post.sync {
                 body[0] = UartOp.Sync as UInt8
             } else {
-                n = self.tail - self.sent
-                if n > WRITE_PAYLOAD {
-                    n = WRITE_PAYLOAD
-                }
                 body[0] = UartOp.Write as UInt8
                 var i = 0
                 while i < n {
-                    body[1 + i] = BACKLOG[(self.sent + i) % ROOT_CONSOLE_BACKLOG]
+                    body[1 + i] = BACKLOG[self.log.index(post.at + i)]
                     i = i + 1
                 }
             }
@@ -1286,7 +1261,7 @@ extension Out {
                    error != SosStatus.NoResource {
                     return error
                 }
-                if self.count == 0 {
+                if self.log.count == 0 {
                     let taken = try watch.inlet().taken()
                     REFUSED_TAKEN.store(Int.from(truncating: taken))
                     REFUSED.store(1)
@@ -1298,13 +1273,7 @@ extension Out {
                 return
             }
             REFUSED.store(0)
-            let slot = (self.first + self.count) % ROOT_CONSOLE_OUTSTANDING
-            self.posted[slot] = Posted(end: self.sent + n, answered: false, sync: sync)
-            self.count = self.count + 1
-            self.sent = self.sent + n
-            if sync {
-                self.sync_wanted = false
-            }
+            let slot = self.log.posted_as(&post)
             Section.enter()
             borrow var writes = CLAIMS.lock() {
                 watch.claims[slot] = move claim
@@ -1322,24 +1291,16 @@ extension Out {
     func answered(&var self, waiter: &Waiter, watch: &var Watch, slot: UInt,
                   arrived: Bool) -> Result<Void, SosStatus> {
         let s = slot as Int
-        self.posted[s].answered = true
         Section.enter()
         borrow var writes = CLAIMS.lock() {
             watch.claims[s] = None
             writes = writes &+ 1
         }
         Section.leave()
-        if not arrived && not self.posted[s].sync {
-            self.dropped = self.dropped + 1
+        if not arrived && not self.log.is_sync(s) {
+            self.dropped = self.dropped.saturating_add(1)
         }
-        while self.count > 0 && self.posted[self.first].answered {
-            self.done = self.posted[self.first].end
-            if self.posted[self.first].sync {
-                self.synced = self.done
-            }
-            self.first = (self.first + 1) % ROOT_CONSOLE_OUTSTANDING
-            self.count = self.count - 1
-        }
+        self.log.answered(s)
         if not self.unanswered() {
             PENDING.store(0)
         }
@@ -1374,10 +1335,9 @@ extension Out {
             line.text("root: console stalled, killed\n")
             let _ = self.direct(&line, 0)
         }
-        while self.count > 0 {
-            let _ = waiter.remove(KEY_LINE + (self.first as UInt))
-            self.first = (self.first + 1) % ROOT_CONSOLE_OUTSTANDING
-            self.count = self.count - 1
+        while self.log.count > 0 {
+            let _ = waiter.remove(KEY_LINE + (self.log.first as UInt))
+            self.log.drop_first()
         }
         Section.enter()
         borrow var writes = CLAIMS.lock() {
@@ -1393,15 +1353,12 @@ extension Out {
             let _ = waiter.remove(KEY_ROOM)
             self.room_armed = false
         }
-        var at = self.done
-        while at < self.tail {
-            let _ = sosmain.context().system().debug_print_byte(
-                BACKLOG[at % ROOT_CONSOLE_BACKLOG])
+        var at = self.log.done
+        while at < self.log.tail {
+            let _ = sosmain.context().system().debug_print_byte(BACKLOG[self.log.index(at)])
             at = at + 1
         }
-        self.done = self.tail
-        self.sent = self.tail
-        self.sync_wanted = false
+        self.log.flushed()
         PENDING.store(0)
         REFUSED.store(0)
         self.mode = Mode.Direct

@@ -1,0 +1,167 @@
+//! The positions of root's console backlog.
+//!
+//! Root keeps its lines in a ring of `len` bytes, each byte at its position
+//! modulo `len`. `done` is the first byte no driver has answered, `sent` the
+//! first not posted and `tail` the end; `Posted` ends are positions too. The
+//! positions only rise, so once `done` has passed a whole backlog they all move
+//! back by the same whole number of backlogs: a byte stays at its index and
+//! every difference between two positions stays, and none reaches `most`, the
+//! greatest `Int` of the machine the ring is on.
+
+/// The messages root has outstanding at most.
+public static SLOTS: Int = 4
+
+/// A message posted and not yet answered: where its bytes end, whether its
+/// answer came, and whether it is a `Sync`, which carries none.
+public struct Posted {
+    end: Int,
+    answered: Bool,
+    sync: Bool,
+}
+
+/// What the next post carries.
+public struct Post {
+    /// Whether there is one to make now.
+    ready: Bool,
+    sync: Bool,
+    /// The index of its first byte in the ring, and how many it has.
+    at: Int,
+    n: Int,
+}
+
+public struct Backlog {
+    len: Int,
+    most: Int,
+    /// The posted messages, oldest first, from `first`.
+    posted: [Posted; SLOTS],
+    first: Int,
+    count: Int,
+    done: Int,
+    sent: Int,
+    tail: Int,
+    /// A `Sync` is to be posted once every byte is. `synced` is the end of the
+    /// last one answered, -1 before any.
+    sync_wanted: Bool,
+    synced: Int,
+}
+
+extension Backlog {
+    /// An empty backlog of `len` bytes on a machine whose greatest `Int` is
+    /// `most`.
+    public static func new(len: Int, most: Int) -> Backlog {
+        assert(len > 0 && most > 2 * len, "a backlog is shorter than half the greatest Int")
+        Backlog(len: len, most: most,
+                posted: [Posted(end: 0, answered: false, sync: false); SLOTS],
+                first: 0, count: 0, done: 0, sent: 0, tail: 0, sync_wanted: false, synced: -1)
+    }
+
+    /// Whether root holds a message the driver has not answered: a byte, a
+    /// message posted, or a `Sync` wanted.
+    public func unanswered(&self) -> Bool {
+        self.tail != self.done || self.count > 0 || self.sync_wanted
+    }
+
+    /// Where position `pos` is in the ring.
+    public func index(&self, pos: Int) -> Int { pos % self.len }
+
+    /// Whether `n` more bytes fit.
+    public func fits(&self, n: Int) -> Bool { self.tail - self.done + n <= self.len }
+
+    /// `pos` risen by `by`, which the machine's `Int` holds.
+    func rise(&self, pos: Int, by: Int) -> Int {
+        assert(by <= self.most - pos, "a backlog position passes the greatest Int")
+        pos + by
+    }
+
+    /// Takes `n` bytes, which `fits`: the index of the first.
+    public func keep(&var self, n: Int) -> Int {
+        assert(self.fits(n), "the bytes kept fit the backlog")
+        if self.done >= self.len {
+            self.rebase()
+        }
+        let at = self.index(self.tail)
+        self.tail = self.rise(self.tail, n)
+        at
+    }
+
+    /// Moves every position back by as many whole backlogs as `done` has
+    /// passed. `synced` goes to -1 when it is less than the move: no tail
+    /// equals it, as none did.
+    func rebase(&var self) {
+        let by = (self.done / self.len) * self.len
+        self.tail = self.tail - by
+        self.sent = self.sent - by
+        self.done = self.done - by
+        self.synced = if self.synced >= by { self.synced - by } else { -1 }
+        var i = 0
+        while i < self.count {
+            let slot = (self.first + i) % SLOTS
+            self.posted[slot].end = self.posted[slot].end - by
+            i = i + 1
+        }
+    }
+
+    /// Whether a `Sync` is still to be asked for: none answered covers every
+    /// byte root has now.
+    public func sync_needed(&self) -> Bool { self.synced != self.tail }
+
+    /// A `Sync` is to be posted once every byte is.
+    public func want_sync(&var self) { self.sync_wanted = true }
+
+    /// The next message to post, of at most `limit` bytes: the unposted bytes,
+    /// or the wanted `Sync` once they are all posted; none while `SLOTS` are
+    /// outstanding.
+    public func next_post(&self, limit: Int) -> Post {
+        let none = Post(ready: false, sync: false, at: 0, n: 0)
+        if self.count >= SLOTS || not (self.sent < self.tail || self.sync_wanted) {
+            return none
+        }
+        if self.sent == self.tail {
+            return Post(ready: true, sync: true, at: 0, n: 0)
+        }
+        let left = self.tail - self.sent
+        Post(ready: true, sync: false, at: self.index(self.sent),
+             n: if left > limit { limit } else { left })
+    }
+
+    /// The post `next_post` named was made: its slot.
+    public func posted_as(&var self, post: &Post) -> Int {
+        let slot = (self.first + self.count) % SLOTS
+        self.sent = self.rise(self.sent, post.n)
+        self.posted[slot] = Posted(end: self.sent, answered: false, sync: post.sync)
+        self.count = self.count + 1
+        if post.sync {
+            self.sync_wanted = false
+        }
+        slot
+    }
+
+    /// Whether the message in `slot` is a `Sync`.
+    public func is_sync(&self, slot: Int) -> Bool { self.posted[slot].sync }
+
+    /// The message in `slot` was answered: the answered ones at the front
+    /// leave the backlog.
+    public func answered(&var self, slot: Int) {
+        self.posted[slot].answered = true
+        while self.count > 0 && self.posted[self.first].answered {
+            self.done = self.posted[self.first].end
+            if self.posted[self.first].sync {
+                self.synced = self.done
+            }
+            self.drop_first()
+        }
+    }
+
+    /// Forgets the oldest posted message.
+    public func drop_first(&var self) {
+        self.first = (self.first + 1) % SLOTS
+        self.count = self.count - 1
+    }
+
+    /// Every byte was written another way, and no message is outstanding.
+    public func flushed(&var self) {
+        self.done = self.tail
+        self.sent = self.tail
+        self.sync_wanted = false
+    }
+}
