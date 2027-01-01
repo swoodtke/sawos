@@ -133,6 +133,8 @@ unsafe static var INJECT_AT: Int = -1
 unsafe static var INJECT_SLOT: Int = 0
 unsafe static var INJECT_E: Int = -1
 unsafe static var INJECT_HELD: Bool = false
+/// Whether the first client (process 1) is suspended as that write arrives.
+unsafe static var INJECT_SUSPENDS: Bool = false
 /// The connections the core released.
 unsafe static var CLOSED_N: Int = 0
 unsafe static var CLOSED_LAST: Int = -1
@@ -309,6 +311,7 @@ func fake_call(conn: Int, call: UInt) unsafe sync -> Int {
 /// core's.
 func inject(net: UnsafePointer<Net>, core: UnsafePointer<NsCore>,
             fs: UnsafePointer<TestFs>) unsafe {
+    if INJECT_SUSPENDS { net[0].suspend_client(1) }
     INJECT_E = net[0].call(0, Source.Desc(INJECT_SLOT), &Request.write(100), 2,
                            Lent.filled(100, 0x5A), Lent.absent())
     while let inc = net[0].take(0) {
@@ -514,6 +517,7 @@ func rig(net: &var Net, core: &var NsCore, fs: &var TestFs) unsafe {
     INJECT_AT = -1
     INJECT_E = -1
     INJECT_HELD = false
+    INJECT_SUSPENDS = false
     var i = 0
     while i < 128 {
         SLOT_OF[i] = -1
@@ -1271,6 +1275,31 @@ func held() unsafe {
           "and the file takes a second client's write at once")
     check(fs3.size_of(cut) == 8292, "the piece placed stays")
     check(net3.violations == 0, "no area op outside what was lent")
+
+    // A transfer the server ended, for its client is suspended and a second
+    // client's write waits behind it, answers the bytes it moved: the next
+    // piece is refused, and the claim is let go.
+    var net4 = Net.new()
+    var core4 = test_core(false)
+    var fs4 = TestFs.new()
+    rig(&var net4, &var core4, &var fs4)
+    let ended = fs4.add_file("/s", "")
+    let d = try! open_at(Dir.Cwd, cstr(0, "/s"), rw, Mode(bits: 0))
+    let b4 = server_open(&var net4, 0, &var core4, &var fs4, 2, "/s", 1 | O_APPEND)
+    SEEN_N = 1
+    fill_data(20_000, 5)
+    INJECT_SLOT = b4
+    INJECT_AT = 2
+    INJECT_SUSPENDS = true
+    check(count_of(write(Fd(number: d), buf_in(20_000))) == 8192,
+          "a transfer the server ended answers the bytes it moved")
+    INJECT_SUSPENDS = false
+    check(not INJECT_HELD && net4.answered(INJECT_E),
+          "the second client's write was served as the transfer ended")
+    check(DROPPED_N == 1 && CLAIM_E == -1, "and the claim was let go")
+    check(fs4.size_of(ended) == 8292 && file_is_data(&fs4, ended, 0, 8192, 5),
+          "the piece placed stays, and the other's write follows it")
+    check(net4.violations == 0, "no area op outside what was lent")
 }
 
 func count_of_reply(net: &Net, e: Int) -> UInt64 {

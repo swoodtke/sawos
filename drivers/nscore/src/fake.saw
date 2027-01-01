@@ -144,6 +144,10 @@ public struct Net {
     /// Pids whose requests' areas answer `Gone`.
     ended: [UInt32; 8],
     ended_count: Int,
+    /// Pids that are suspended, and how often a server asked of one.
+    suspended: [UInt32; 8],
+    suspended_count: Int,
+    suspend_asks: Int,
     /// Server ops outside what was lent: each is a test failure.
     violations: Int,
     /// The connections open, by number, and how many were ever made.
@@ -189,7 +193,8 @@ extension Net {
         Net(exch: move exch, inbox: [blank_inc; 64], head: [0; MAX_SERVERS],
             count: [0; MAX_SERVERS], dead: [false; MAX_SERVERS],
             room_watched: [false; MAX_SERVERS], room_asks: 0, room_refused: false, ended: [0; 8],
-            ended_count: 0, violations: 0, conn_used: [false; MAX_CONNS], conns_made: 0,
+            ended_count: 0, suspended: [0; 8], suspended_count: 0, suspend_asks: 0,
+            violations: 0, conn_used: [false; MAX_CONNS], conns_made: 0,
             conns_closed: 0,
             conn_room: -1, area_ops: 0, forwards: 0, len_queries: 0, copied: 0,
             images: [blank_img; MAX_IMAGES], image_seq: 0, image_builds: 0, image_mints: 0,
@@ -385,6 +390,40 @@ extension Net {
         }
     }
 
+    /// The client `pid` is suspended, until `resume_client`.
+    public func suspend_client(&var self, pid: UInt32) {
+        if self.client_suspended(pid) { return }
+        if self.suspended_count < 8 {
+            self.suspended[self.suspended_count] = pid
+            self.suspended_count = self.suspended_count + 1
+        }
+    }
+
+    /// The client `pid` goes on.
+    public func resume_client(&var self, pid: UInt32) {
+        var i = 0
+        while i < self.suspended_count {
+            if self.suspended[i] == pid {
+                self.suspended_count = self.suspended_count - 1
+                self.suspended[i] = self.suspended[self.suspended_count]
+                return
+            }
+            i = i + 1
+        }
+    }
+
+    public func client_suspended(&self, pid: UInt32) -> Bool {
+        var i = 0
+        while i < self.suspended_count {
+            if self.suspended[i] == pid { return true }
+            i = i + 1
+        }
+        false
+    }
+
+    /// How many times a server asked whether a client was suspended.
+    public func suspended_asks(&self) -> Int { self.suspend_asks }
+
     public func client_ended(&self, pid: UInt32) -> Bool {
         var i = 0
         while i < self.ended_count {
@@ -505,6 +544,11 @@ extension Net: Port {
         }
         self.exch[ob.id].answered = true
         self.exch[ob.id].reply = f
+    }
+
+    func caller_suspended(&var self, ob: Ob) -> Bool {
+        self.suspend_asks = self.suspend_asks + 1
+        self.live(ob) && not self.gone(ob) && self.client_suspended(self.exch[ob.id].pid)
     }
 
     func reply_landed(&var self, ob: Ob, f: &Frame) -> Bool {

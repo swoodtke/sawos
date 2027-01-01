@@ -146,7 +146,8 @@
 //! and moves nothing; one whose transfer is queued waits with it.
 //!
 //! A transfer releases its side and its key at its last piece, at a piece
-//! that answers short, and when its client abandons it (`abandoned`); the
+//! that answers short, when its client abandons it (`abandoned`), and when a
+//! request would wait behind it while its client is suspended (`arrives`); the
 //! bytes a dying writer placed stay. What that admits is run by a loop and
 //! never from inside the transfer that ended, so the stack a server needs does
 //! not grow with the number of transfers queued on one file.
@@ -418,7 +419,7 @@ extension NsCore {
                 self.tree_refused(&var port, &tree, inc.ob, error, &req, &a, &b)
                 return
             }
-            if self.must_wait(&o, &req) {
+            if self.must_wait(&var port, &var tree, &o, &req) {
                 self.queue(&var port, &inc, client, -1, o.found.file, true)
                 return
             }
@@ -427,7 +428,7 @@ extension NsCore {
         }
         if req.op == NsOp.Stat {
             if let there = tree.file_at(&a) {
-                if there.kind == FileKind.Regular && not self.held.admit_arrival(there.file, false) {
+                if there.kind == FileKind.Regular && not self.arrives(&var port, &var tree, there.file, false) {
                     self.queue(&var port, &inc, client, -1, there.file, false)
                     return
                 }
@@ -606,9 +607,35 @@ extension NsCore {
     }
 
     /// Whether the open of `o` empties a file whose lock does not admit it now.
-    func must_wait(&self, o: &Opening, req: &Request) -> Bool {
+    func must_wait<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T, o: &Opening,
+                                      req: &Request) -> Bool {
         ((req.a as UInt32) & O_TRUNC) != 0 && not o.creates &&
-            o.found.kind == FileKind.Regular && not self.held.admit_arrival(o.found.file, true)
+            o.found.kind == FileKind.Regular && not self.arrives(&var port, &var tree, o.found.file, true)
+    }
+
+    /// Whether a request for a side of `file`'s lock is admitted as it arrives.
+    /// One that would wait behind an admitted transfer first asks whether that
+    /// transfer's client is suspended, which holds the file until it is resumed
+    /// or ends: such a transfer that has moved bytes ends there, answered with
+    /// the count it moved, and the client goes on with the rest in a transfer
+    /// of its own when it runs again. A running client's transfer is waited
+    /// for, as is one that has moved nothing, and a read whose description has
+    /// been read past its range, which nobody could go on with.
+    func arrives<P: Port, T: NsTree>(&var self, port: &var P, tree: &var T, file: FileId,
+                                    exclusive: Bool) -> Bool {
+        if self.held.admit_arrival(file, exclusive) { return true }
+        var ended = false
+        var x = 0
+        while x < self.held.end {
+            let blocks = self.held.blocks(x, file, exclusive) && self.can_put_back(x)
+            if blocks && port.caller_suspended(self.held.items[x].inc.ob) {
+                self.end_xfer(&var port, x)
+                ended = true
+            }
+            x = x + 1
+        }
+        if ended { self.drain(&var port, &var tree, file) }
+        self.held.admit_arrival(file, exclusive)
     }
 
     /// Answers a stat of `file` from the tree, with this server's number as the
@@ -1302,7 +1329,7 @@ extension NsCore {
             self.name_refused(&var port, &tree, inc.ob, error, d.file, &opened, &name)
             return
         }
-        if self.must_wait(&o, &req) {
+        if self.must_wait(&var port, &var tree, &o, &req) {
             self.queue(&var port, &inc, inc.pid, slot, o.found.file, true)
             return
         }
@@ -1444,7 +1471,7 @@ extension NsCore {
             if let there = tree.file_in(d.file, &opened, &name) {
                 // A regular file a writer is in the middle of is waited for.
                 if there.kind == FileKind.Regular {
-                    let free = self.held.admit_arrival(there.file, false)
+                    let free = self.arrives(&var port, &var tree, there.file, false)
                     if not free {
                         self.queue(&var port, &inc, inc.pid, slot, there.file, false)
                         return
@@ -1495,7 +1522,7 @@ extension NsCore {
             },
             case _ -> {},
         }
-        if d.kind == FileKind.Regular && not self.held.admit_arrival(d.file, exclusive) {
+        if d.kind == FileKind.Regular && not self.arrives(&var port, &var tree, d.file, exclusive) {
             // A flagged request is answered, never queued: nothing of it stays.
             if req.is_nowait() {
                 self.refuse(&var port, inc.ob, NsErr.EAGAIN)
@@ -1716,7 +1743,7 @@ extension NsCore {
         h.explicit = req.explicit_offset()
         h.start = req.b
         // Asked before it is in the queue itself.
-        let now = self.held.admit_arrival(d.file, write)
+        let now = self.arrives(&var port, &var tree, d.file, write)
         try self.held.hold(&h) catch {
             self.refuse(&var port, inc.ob, error)
             return
@@ -1858,10 +1885,22 @@ extension NsCore {
         port.reply(t.inc.ob, &Reply.count(t.placed))
     }
 
-    /// The offset a write transfer moved by its whole total moves back to what
-    /// was placed.
+    /// The offset a transfer moved by its whole range moves back to what was
+    /// placed, a read's only while it is still at the end of that range: reads
+    /// run together, and one that came after on the same description went on from
+    /// there.
     func put_back(&var self, t: &HeldReq) {
-        if t.exclusive && not t.explicit { self.descs.items[t.desc].offset = t.start + t.placed }
+        if t.explicit { return }
+        if t.exclusive || self.descs.items[t.desc].offset == t.start + t.len {
+            self.descs.items[t.desc].offset = t.start + t.placed
+        }
+    }
+
+    /// Whether what transfer `x` has not moved is still to be read or written
+    /// after it ends here.
+    func can_put_back(&self, x: Int) -> Bool {
+        let t = self.held.items[x]
+        t.explicit || t.exclusive || self.descs.items[t.desc].offset == t.start + t.len
     }
 
     /// Admits from the head of `file`'s queue while its side is free.

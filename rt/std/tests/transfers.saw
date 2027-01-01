@@ -14,6 +14,8 @@ func main() {
     refused_begin()
     small_requests_are_not_transfers()
     cut_transfers()
+    given_way_transfers()
+    given_way_reads()
     lying_counts()
     lost_claims()
 }
@@ -122,6 +124,40 @@ func cut_transfers() {
     again.kernel.set_gone_after(1)
     check(code_of(&again.read(fd2, &var buf[..])) == 5, "a transfer cut at once is the error")
     check(again.kernel.dropped() == 1, "with its claim let go")
+}
+
+func given_way_transfers() {
+    // The server ends a transfer whose client is suspended, once a request of
+    // another process waits behind it: its `Begin` is answered with the bytes
+    // that moved and the next piece is refused. The write answers the count so
+    // far, as a short one, and the file holds what the first piece put.
+    let core = core_for(tree())
+    let path = bytes("/big")
+    let fd = try! core.open(&path[..], OpenFlags.of(Access.ReadWrite), 0)
+    let data = filled(20000, 0x33)
+    core.kernel.set_cut_after(2)
+    check(try! core.write(fd, &data[..]) == 8192, "a transfer the server ended answers what moved")
+    check(core.kernel.file_byte(0, 8191) == 0x33, "the bytes moved stay")
+    check(core.kernel.file_byte(0, 8192) == 0x5A, "and nothing past them was written")
+    // The description goes on with a transfer of its own.
+    let rest = filled(10000, 0x44)
+    check(try! core.write(fd, &rest[..]) == 10000, "the rest is a new transfer")
+}
+
+func given_way_reads() {
+    // A read that gives way is a short one, and the next read goes on where it
+    // stopped: nothing of the file is passed over.
+    let core = core_for(tree())
+    let path = bytes("/big")
+    let fd = try! core.open(&path[..], OpenFlags.of(Access.ReadWrite), 0)
+    let second = filled(8192, 0x22)
+    check(try! core.write_at(fd, &second[..], 8192) == 8192, "the second piece is its own")
+    var into = filled(20000, 0)
+    core.kernel.set_cut_after(2)
+    check(try! core.read(fd, &var into[..]) == 8192, "a read the server ended answers what moved")
+    check(core.kernel.file_byte(0, 0) == 0x77, "the write it gave way to was served")
+    check(try! core.read(fd, &var into[..]) == 20000, "the next read is whole")
+    check(all_are(&into, 0, 8192, 0x22), "and goes on where the first stopped")
 }
 
 func lying_counts() {

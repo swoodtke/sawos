@@ -378,6 +378,68 @@ file = "sched.saw"
 old = "    if held {\n        return true\n    }\n    if not doomed(p) {"
 new = "    if held {\n        return false\n    }\n    if not doomed(p) {"
 
+[[case]]
+name = "suspend_file"
+# A file server gives way to a suspended client's transfer (`PipeRequestOp.
+# CallerSuspended`). The root is the server, `nscore` over `nsport` on an
+# in-memory tree, and the launcher of two clients of `/f`. A begins a write
+# transfer of two pieces and sends the first; in the first scene the launcher
+# suspends A and only then starts B, whose write of its own 100 bytes waits
+# behind A's transfer: the server asks whether A is suspended, ends A's
+# transfer where it is and serves B, which reads the file back. Resumed, A
+# finds its second piece refused (`EINVAL`, 22) and its `Begin` counted 8192.
+# In the second scene A runs: the server says B's write is held, which it
+# does only for a request it keeps for later, and only then is A told to go on;
+# A's transfer is counted whole, 16384, and nothing is ended under it.
+# Every step waits on what a client or the server has done.
+image-file = { riscv32 = "suspend_file.toml", riscv32-flat = "suspend_file_flat.toml", arm64 = "suspend_file_arm64.toml" }
+expect-out = [
+  "{banner}",
+  "SOS suspendfile: A has sent its first piece\n",
+  "SOS suspendfile: A is suspended: Ok\n",
+  "SOS suspendfs: B: wrote 100 and the file holds B's bytes and then A's: true\n",
+  "SOS suspendfile: B was served while A was suspended, status=65536\n",
+  "SOS suspendfile: A is resumed: Ok\n",
+  "SOS suspendfs: A: the second piece answered status 22 and the transfer counted 8192\n",
+  "SOS suspendfile: A ended, status=65536\n",
+  "SOS suspendfile: second scene: A has sent its first piece\n",
+  "SOS suspendfile: second scene: B is about to write\n",
+  "SOS suspendfile: B's write waits behind A's transfer, A running\n",
+  "SOS suspendfile: A and B ended, A status=65536 B status=65536\n",
+  "SOS suspendfile: done\n",
+]
+expect-groups = [
+  ["SOS suspendfs: A: the second piece answered status 0 and the transfer counted 16384\n"],
+]
+expect-absent = ["FAILED"]
+
+[[case]]
+name = "suspend_file_mutant_never"
+# The port never says a client is suspended, so B's write waits behind the
+# transfer of a client that is held, nothing is left to end it, and the machine
+# stops with every thread blocked.
+like = "suspend_file"
+red-by = ["SOS suspendfs: B: wrote 100"]
+
+[[case.mutate]]
+package = "drivers/nsport"
+file = "src/port.saw"
+old = "        try self.requests[ob.id]!.caller_suspended() catch { false }\n"
+new = "        false\n"
+
+[[case]]
+name = "suspend_file_mutant_always"
+# The port says every client is suspended, so the transfer of a client that
+# runs is ended under it by the first request that waits.
+like = "suspend_file"
+red-by = ["SOS suspendfile: B's write waits behind A's transfer, A running"]
+
+[[case.mutate]]
+package = "drivers/nsport"
+file = "src/port.saw"
+old = "        try self.requests[ob.id]!.caller_suspended() catch { false }\n"
+new = "        true\n"
+
 # What no case makes visible, and why:
 #
 # - The check of `e.held` in `ktrap_retry`: a retry that finds its process

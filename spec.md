@@ -269,8 +269,9 @@ and `post` carry no Optionals, and a genuine poller declares itself with a
 their own right (`PipeReplyRight.Resolve`, `PipeRequestRight.Reply`) and each
 destroy the caller's handle entry, a wakeable `Resolve` only at the end that
 answers it and never at an early end (below). `PipeInletOp.Call`,
-`PipeRequestOp.ReplyWait`, `PipeReplyOp.Ready`, `PipeRequestOp.Sender` and the
-two area ops, `PipeRequestOp.ReadArea` and `WriteArea`, are described below.
+`PipeRequestOp.ReplyWait`, `PipeReplyOp.Ready`, `PipeRequestOp.Sender`,
+`PipeRequestOp.CallerSuspended` and the two area ops,
+`PipeRequestOp.ReadArea` and `WriteArea`, are described below.
 
 **The taken count.** A connection counts the messages its server has taken:
 the kernel adds one each time a staged message is handed over, by a `Take` or
@@ -790,6 +791,13 @@ capability moves, so no System right is asked for.
 - **It leaves the exchange alone.** The obligation is not consumed and the
   reply is still owed; the exchange's state, its columns and its abandoned
   level are unchanged.
+- **Whether the sender is suspended.** `PipeRequestOp.CallerSuspended`, gated
+  by the same `PipeRequestRight.Sender`, takes no argument and answers `Ok`
+  with 1 in the value register when the sender is suspended (§8) and 0 when it
+  is not, and `Revoked` when it has died, by the rule above. It mints nothing
+  and leaves the exchange alone. A server that would keep others waiting
+  behind a transfer of one client's asks it of the obligation of the
+  transfer's request, and gives way when the answer is 1.
 - **Who can withhold it.** `PipeRequestRight.Sender` and
   `PipeRequestRight.Area` are in `pipe_request_rights()`, and an obligation
   minted at a take or a delivery is capped by the taker's ceiling for the

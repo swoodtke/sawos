@@ -1,0 +1,138 @@
+// A suspended client's transfer that gives way loses nothing of its own: what
+// a read had not moved is still to be read, from where the read stopped, and a
+// request that would wait behind a queued one that waits for the transfer is
+// served too.
+// Driven step by step and ordered by what each side does, never by time.
+
+import nscore.{NsCore, Ob, Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{check, count_of, open_at, send_begin, send_read_piece, serve, sink_is, test_core}
+import nscore.testfs.{TestFs}
+import nsproto.{Request}
+
+func main() {
+    let goes_on = read_goes_on()
+    check(goes_on == "", "read_goes_on: {goes_on}")
+    let shared = shared_description()
+    check(shared == "", "shared_description: {shared}")
+    let ended = ended_reader()
+    check(ended == "", "ended_reader: {ended}")
+    let behind = read_behind_a_queued_write()
+    check(behind == "", "read_behind_a_queued_write: {behind}")
+}
+
+/// `/f` of three blocks of 8 KiB, filled 1, 2 and 3.
+func blocks(net: &var Net, core: &var NsCore, fs: &var TestFs) -> Int {
+    let _f = fs.add_filled("/f", 24_576, 1)
+    let w = open_at(&var net, 0, &var core, &var fs, 9, "/f", 1)
+    for i in 2..6 {
+        let at = (i * 4096) as UInt64
+        let e = net.call(0, Source.Desc(w), &Request.write_at(4096, at), 9,
+                         Lent.filled(4096, (i / 2 + 1) as UInt8), Lent.absent())
+        serve(&var net, 0, &var core, &var fs)
+        check(count_of(&net, e) == 4096, "a block was filled")
+    }
+    w
+}
+
+/// A read whose client is suspended after its first piece ends at a write that
+/// arrives. What the client reads next follows what it has.
+func read_goes_on() -> String {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = test_core(false)
+    let w = blocks(&var net, &var core, &var fs)
+    let r = open_at(&var net, 0, &var core, &var fs, 1, "/f", 0)
+    let b = send_begin(&var net, 0, r, 100, 0, false, 24_576)
+    let p1 = send_read_piece(&var net, 0, r, 100, 0, 8192)
+    serve(&var net, 0, &var core, &var fs)
+    if not sink_is(&net, p1, 8192, 1) { return "the first piece is the first block" }
+    net.suspend_client(100)
+    let q = net.call(0, Source.Desc(w), &Request.write_at(4, 0), 200, Lent.filled(4, 9), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    if not net.answered(q) { return "the write was served" }
+    if count_of(&net, b) != 8192 { return "the read counted its first piece" }
+    net.resume_client(100)
+    let next = net.call(0, Source.Desc(r), &Request.read(4096), 100, Lent.sink(4096), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    let n = count_of(&net, next)
+    let first = net.byte(next, 0, 0)
+    if n != 4096 || first != 2 { return "the next read got {n} bytes of block {first}, not of block 2" }
+    ""
+}
+
+/// Two processes read one description; the second has read on past the first's
+/// range, so the first's cannot be given back: its transfer is waited for.
+func shared_description() -> String {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = test_core(false)
+    let w = blocks(&var net, &var core, &var fs)
+    let r = open_at(&var net, 0, &var core, &var fs, 1, "/f", 0)
+    let b = send_begin(&var net, 0, r, 100, 0, false, 16_384)
+    let _p1 = send_read_piece(&var net, 0, r, 100, 0, 8192)
+    let other = net.call(0, Source.Desc(r), &Request.read(4096), 200, Lent.sink(4096), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    if net.byte(other, 0, 0) != 3 { return "the second reader reads on past the first's range" }
+    net.suspend_client(100)
+    let q = net.call(0, Source.Desc(w), &Request.write_at(4, 0), 300, Lent.filled(4, 9), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    if net.answered(q) || net.answered(b) {
+        let n = count_of(&net, b)
+        return "the read ended at {n} of 16384 and nobody can read the rest in order"
+    }
+    net.resume_client(100)
+    let p2 = send_read_piece(&var net, 0, r, 100, 0, 8192)
+    serve(&var net, 0, &var core, &var fs)
+    if not sink_is(&net, p2, 8192, 2) || count_of(&net, b) != 16_384 { return "the first reader has its whole range" }
+    if not net.answered(q) { return "and the write is served at its end" }
+    let next = net.call(0, Source.Desc(r), &Request.read(8192), 200, Lent.sink(8192), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    if count_of(&net, next) != 4096 { return "the description stays where the second reader left it" }
+    ""
+}
+
+/// A reader that ends in the middle of its transfer leaves the description
+/// where it stopped, for whoever shares it.
+func ended_reader() -> String {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = test_core(false)
+    let _w = blocks(&var net, &var core, &var fs)
+    let r = open_at(&var net, 0, &var core, &var fs, 1, "/f", 0)
+    let b = send_begin(&var net, 0, r, 100, 0, false, 24_576)
+    let _p1 = send_read_piece(&var net, 0, r, 100, 0, 8192)
+    serve(&var net, 0, &var core, &var fs)
+    net.end_client(100)
+    core.abandoned(&var net, &var fs, Ob(id: b))
+    let next = net.call(0, Source.Desc(r), &Request.read(4096), 200, Lent.sink(4096), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    if count_of(&net, next) != 4096 || net.byte(next, 0, 0) != 2 { return "the next reader goes on at block 2" }
+    ""
+}
+
+/// A reads and runs, W's write is queued behind it, and only then A is
+/// suspended. R's read, which arrives now, would wait behind W, and W behind A.
+func read_behind_a_queued_write() -> String {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = test_core(false)
+    let w = blocks(&var net, &var core, &var fs)
+    let r = open_at(&var net, 0, &var core, &var fs, 1, "/f", 0)
+    let r2 = open_at(&var net, 0, &var core, &var fs, 2, "/f", 0)
+    let b = send_begin(&var net, 0, r, 100, 0, false, 24_576)
+    let _p1 = send_read_piece(&var net, 0, r, 100, 0, 8192)
+    serve(&var net, 0, &var core, &var fs)
+    let q = net.call(0, Source.Desc(w), &Request.write_at(4, 0), 200, Lent.filled(4, 9), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    if net.answered(q) { return "the write waits for the running reader" }
+    net.suspend_client(100)
+    let late = net.call(0, Source.Desc(r2), &Request.read(4), 300, Lent.sink(4), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    if not net.answered(late) {
+        return "the read waits behind a write that waits for a suspended client"
+    }
+    if not net.answered(q) || not net.answered(b) { return "the write went first and the transfer ended" }
+    if net.byte(late, 0, 0) != 9 { return "the read sees the write that was ahead of it" }
+    ""
+}

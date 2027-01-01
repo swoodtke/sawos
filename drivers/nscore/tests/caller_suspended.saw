@@ -1,0 +1,129 @@
+// A request that would wait behind a transfer asks whether the transfer's
+// client is suspended, and a transfer whose client is ends there, answered with
+// the count it moved: the file is not held for as long as the suspend lasts.
+// A running client's transfer is waited for as before, and so is one that has
+// moved nothing.
+// Driven step by step and ordered by what each side does, never by time.
+
+import nscore.{NsCore, Ob, Source}
+import nscore.fake.{Lent, Net}
+import nscore.harness.{check, count_of, open_at, send_begin, send_write_piece, serve, test_core}
+import nscore.locks
+import nscore.testfs.{TestFs}
+import nsproto.{Request}
+
+func main() {
+    let running = running_client()
+    check(running == "", "running_client: {running}")
+    let suspended = suspended_client()
+    check(suspended == "", "suspended_client: {suspended}")
+    let nothing = nothing_moved()
+    check(nothing == "", "nothing_moved: {nothing}")
+    let resumed = resumed_client()
+    check(resumed == "", "resumed_client: {resumed}")
+    let gone = ended_client()
+    check(gone == "", "ended_client: {gone}")
+}
+
+/// A transfer of a client that runs holds the file: the read behind it waits,
+/// and the server asked.
+func running_client() -> String {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = test_core(false)
+    let _f = fs.add_file("/f", "")
+    let w = open_at(&var net, 0, &var core, &var fs, 1, "/f", 1)
+    let r = open_at(&var net, 0, &var core, &var fs, 2, "/f", 0)
+    let b = send_begin(&var net, 0, w, 100, 0, true, 16_384)
+    let _p = send_write_piece(&var net, 0, w, 100, 0, 8192, 0x41)
+    serve(&var net, 0, &var core, &var fs)
+    let q = net.call(0, Source.Desc(r), &Request.read_at(4, 0), 200, Lent.sink(4), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    if net.answered(q) || net.answered(b) { return "the read waits for the running client's transfer" }
+    if net.suspended_asks() == 0 { return "the server asked whether the client is suspended" }
+    if core.held.xfers_of(w) != 1 { return "the transfer is still open" }
+    ""
+}
+
+/// A transfer of a client that is suspended ends where it is: the begin is
+/// answered with what moved, and the read behind it is served.
+func suspended_client() -> String {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = test_core(false)
+    let f = fs.add_file("/f", "")
+    let w = open_at(&var net, 0, &var core, &var fs, 1, "/f", 1)
+    let r = open_at(&var net, 0, &var core, &var fs, 2, "/f", 0)
+    let b = send_begin(&var net, 0, w, 100, 0, true, 16_384)
+    let _p = send_write_piece(&var net, 0, w, 100, 0, 8192, 0x41)
+    serve(&var net, 0, &var core, &var fs)
+    net.suspend_client(100)
+    let q = net.call(0, Source.Desc(r), &Request.read_at(4, 0), 200, Lent.sink(4), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    if not net.answered(b) { return "the suspended client's transfer ended" }
+    if count_of(&net, b) != 8192 { return "its begin says how many bytes moved" }
+    if not net.answered(q) { return "the read was served" }
+    if net.byte(q, 0, 0) != 0x41 { return "and sees what the transfer placed" }
+    if core.held.xfers_of(w) != 0 { return "the transfer's key is free" }
+    if not fs.all(f, 0, 8192, 0x41) { return "the bytes it placed stay" }
+    ""
+}
+
+/// A transfer that moved nothing is waited for: ending it would answer a read
+/// of 0, which says the end of the file.
+func nothing_moved() -> String {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = test_core(false)
+    let _f = fs.add_file("/f", "")
+    let w = open_at(&var net, 0, &var core, &var fs, 1, "/f", 1)
+    let r = open_at(&var net, 0, &var core, &var fs, 2, "/f", 0)
+    let b = send_begin(&var net, 0, w, 100, 0, true, 16_384)
+    serve(&var net, 0, &var core, &var fs)
+    net.suspend_client(100)
+    let q = net.call(0, Source.Desc(r), &Request.read_at(4, 0), 200, Lent.sink(4), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    if net.answered(b) || net.answered(q) { return "the read waits for a transfer that moved nothing" }
+    ""
+}
+
+/// A client that was suspended and goes on holds the file again: a read that
+/// arrives after waits.
+func resumed_client() -> String {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = test_core(false)
+    let _f = fs.add_file("/f", "")
+    let w = open_at(&var net, 0, &var core, &var fs, 1, "/f", 1)
+    let r = open_at(&var net, 0, &var core, &var fs, 2, "/f", 0)
+    let b = send_begin(&var net, 0, w, 100, 0, true, 16_384)
+    let _p = send_write_piece(&var net, 0, w, 100, 0, 8192, 0x41)
+    serve(&var net, 0, &var core, &var fs)
+    net.suspend_client(100)
+    net.resume_client(100)
+    let q = net.call(0, Source.Desc(r), &Request.read_at(4, 0), 200, Lent.sink(4), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    if net.answered(b) || net.answered(q) { return "the read waits for the client that went on" }
+    ""
+}
+
+/// A client that has ended is not asked of as suspended: its transfer is
+/// released by its abandonment, as before.
+func ended_client() -> String {
+    var net = Net.new()
+    var fs = TestFs.new()
+    var core = test_core(false)
+    let _f = fs.add_file("/f", "")
+    let w = open_at(&var net, 0, &var core, &var fs, 1, "/f", 1)
+    let r = open_at(&var net, 0, &var core, &var fs, 2, "/f", 0)
+    let b = send_begin(&var net, 0, w, 100, 0, true, 16_384)
+    let _p = send_write_piece(&var net, 0, w, 100, 0, 8192, 0x41)
+    serve(&var net, 0, &var core, &var fs)
+    net.suspend_client(100)
+    net.end_client(100)
+    let q = net.call(0, Source.Desc(r), &Request.read_at(4, 0), 200, Lent.sink(4), Lent.absent())
+    serve(&var net, 0, &var core, &var fs)
+    if net.answered(q) { return "the read waits: an ended client is no suspended one" }
+    let _ = b
+    ""
+}

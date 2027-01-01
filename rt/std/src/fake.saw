@@ -10,6 +10,7 @@
 
 import nscore.areas.{Source}
 import nscore.fake.{Lent, Net}
+import nscore.locks
 import nscore.harness.{test_core}
 import nscore.path.{Path}
 import nscore.port.{Conn as ServerConn, Ob}
@@ -59,6 +60,9 @@ public struct World: NoCopy {
     claim_over: UInt64,
     /// Calls that are served before the server is gone, or -1.
     gone_after: Int,
+    /// Calls that are served before another process's request on the same
+    /// description arrives while this client is suspended, or -1.
+    cut_after: Int,
     /// How the server misanswers: an `Open` (1: a refusal with a connection
     /// carried, 2: a record too short to read) and a `Readdir` (1: a name of no
     /// bytes, 2: a name past the end of the answer, 3: an answer that leaves
@@ -105,7 +109,7 @@ extension FakeKernel {
                                              tree: tree, slot_of: [-1; CONNS], next: 0,
                                              released: 0, open: 0, calls: 0, begins: 0,
                                              dropped: 0, open_flags: 0, open_mode: 0, words: [0; 4], gone: false,
-                                             absent: false, gone_after: -1, over_by: 0, waits: 0, flags: 0, lent: 0, room: 0, claim_over: 0,
+                                             absent: false, gone_after: -1, cut_after: -1, over_by: 0, waits: 0, flags: 0, lent: 0, room: 0, claim_over: 0,
                                              open_fault: 0, dir_fault: 0, again: 0, unread: false, trail: Vector<UInt8>(), poll_words: [0; 2],
                                              poll_events: 4, closings: 0)),
                    entered: try! Channel<Int>(), gate: try! Channel<Int>(), hold: Atomic(0),
@@ -227,6 +231,14 @@ extension FakeKernel {
     /// The server is gone after `calls` more calls.
     public func set_gone_after(&self, calls: Int) {
         borrow var w = self.world.lock() { w.gone_after = calls }
+    }
+
+    /// After `calls` more calls another process's request on the description just
+    /// used arrives while the client is suspended: a server that gives way ends
+    /// the client's transfer there, answering its `Begin` with what moved and
+    /// refusing the next piece.
+    public func set_cut_after(&self, calls: Int) {
+        borrow var w = self.world.lock() { w.cut_after = calls }
     }
 
     /// The server's counts claim `bytes` more than were moved.
@@ -386,7 +398,34 @@ extension World {
         while let inc = self.net.take(0) {
             self.core.request(&var self.net, &var self.tree, &inc)
         }
+        if self.cut_after > 0 {
+            self.cut_after = self.cut_after - 1
+            if self.cut_after == 0 {
+                match to {
+                    case Namespace -> {},
+                    case Description(c) -> { self.cut_in(self.slot_of[c.id]) },
+                }
+            }
+        }
         return e
+    }
+
+    /// The client (process 1) is suspended, and process 2 asks for what must
+    /// wait behind its transfer on the description in `slot`: a read of a file
+    /// that is written, and a write of one that is read.
+    func cut_in(&var self, slot: Int) {
+        self.net.suspend_client(1)
+        var req = Request.write_at(4, 0)
+        var lent = Lent.filled(4, 0x77)
+        if self.core.held.writer_running(self.core.descs.items[slot].file) {
+            req = Request.read_at(4, 0)
+            lent = Lent.sink(4)
+        }
+        let q = self.net.call(0, Source.Desc(slot), &req, 2, lent, Lent.absent())
+        while let inc = self.net.take(0) {
+            self.core.request(&var self.net, &var self.tree, &inc)
+        }
+        if self.net.answered(q) { self.net.release(q) }
     }
 
     /// The answer the test gives a write or a `Poll` in the server's place, or

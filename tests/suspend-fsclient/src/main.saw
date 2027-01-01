@@ -1,0 +1,159 @@
+//! A client of the file server `suspend-file` runs, in the role its Event
+//! names.
+//!
+//!   A  opens `/f`, begins a write transfer of two pieces and sends the first,
+//!      tells its launcher that it has, and waits for the launcher's go. Then
+//!      it sends the second piece and reads what the `Begin` counted, and
+//!      prints what each said.
+//!   B  opens `/f` and writes 100 bytes of its own at its start, in one
+//!      request, which waits behind A's transfer for as long as A's client
+//!      runs. In `B_RUNNING` it tells its launcher it is about to ask first.
+//!      It reads the file back and says whether it holds its 100 bytes and A's
+//!      piece after them.
+//!
+//! Every wait is a call the server answers or an Event the launcher signals.
+
+import sos.{BootSet, Event, PipeInlet, PipeMsg, SosStatus, PIPE_BODY_BYTES}
+import nsproto
+import nsproto.{Frame, Request}
+import sosmain
+
+static_assert(nsproto.BODY_BYTES == PIPE_BODY_BYTES, "the wire's body is the kernel's")
+
+static TAG_NS: UInt = 2
+static TAG_ROLE: UInt = 40
+static TAG_READY: UInt = 41
+static TAG_GO: UInt = 42
+
+static ROLE_A: UInt = 1
+static ROLE_B: UInt = 2
+static ROLE_B_RUNNING: UInt = 3
+
+static KEY_GO: UInt = 8
+
+static O_RDWR: UInt32 = 2
+
+static PATH_BYTES: Int = 16
+static PIECE: Int = 8192
+static TOTAL: Int = 16384
+static OWN_BYTES: Int = 100
+
+unsafe static var PATH: [UInt8; PATH_BYTES] = [0; PATH_BYTES]
+unsafe static var OUT: [UInt8; 8192] = [0; 8192]
+unsafe static var IN: [UInt8; 8192] = [0; 8192]
+
+/// The connection of `/f` opened on `ns`, or `None`.
+func open_file(ns: &PipeInlet) unsafe -> PipeInlet? {
+    PATH[0] = 0x2F
+    PATH[1] = 0x66
+    let f = Request.open(O_RDWR, 0x1A4).encode()
+    var msg = try ns.send_reading(&f.bytes, f.len, &PATH[0..2]) catch { return None }
+    if msg.bytes[0] != 0 { return None }
+    if let h = msg.handles[0].take() {
+        match h {
+            case Inlet(i) -> { return move i },
+            case _ -> {},
+        }
+    }
+    None
+}
+
+func fill(n: Int, b: UInt8) unsafe {
+    var i = 0
+    while i < n {
+        OUT[i] = b
+        i = i + 1
+    }
+}
+
+/// What a request's answer carries: its status byte.
+func status_of(r: &Result<PipeMsg, SosStatus>) -> Int {
+    match r {
+        case Ok(msg) -> msg.bytes[0] as Int,
+        case Err(_) -> 255,
+    }
+}
+
+func word_of(r: &Result<PipeMsg, SosStatus>) -> Int {
+    match r {
+        case Ok(msg) -> {
+            if msg.bytes[0] != 0 { return -1 }
+            Frame(len: msg.len, bytes: msg.bytes).word(8) as Int
+        },
+        case Err(_) -> -1,
+    }
+}
+
+func main() -> Int {
+    var set = sosmain.take_boot_set()
+    guard var role_rec = set.take(TAG_ROLE) else { return 1 }
+    guard let role_ev = role_rec.take_event() else { return 1 }
+    let role = try role_ev.receive() catch { return 1 }
+    guard var ns_rec = set.take(TAG_NS) else { return 1 }
+    guard let ns = ns_rec.take_inlet() else { return 1 }
+    guard var ready_rec = set.take(TAG_READY) else { return 1 }
+    guard let ready = ready_rec.take_event() else { return 1 }
+    guard let file = open_file(&ns) else {
+        print("SOS suspendfs: FAILED: the file did not open")
+        return 1
+    }
+    if role == ROLE_A {
+        return run_a(&file, &ready, &var set)
+    }
+    run_b(&file, &ready, role == ROLE_B_RUNNING)
+}
+
+/// A: the first piece of a two-piece write transfer, then, once the launcher
+/// says go, the second and what the `Begin` counted.
+func run_a(file: &PipeInlet, ready: &Event, set: &var BootSet) unsafe -> Int {
+    guard var go_rec = set.take(TAG_GO) else { return 1 }
+    guard let go = go_rec.take_event() else { return 1 }
+    let waiter = try sosmain.context().process().waiter_create() catch { return 1 }
+    try waiter.add(event: &go, key: KEY_GO) catch { return 1 }
+    let begin = Request.begin(true, TOTAL as UInt64, 0).encode()
+    let claim = try file.post(&begin.bytes, begin.len) catch { return 1 }
+    fill(PIECE, 0x41)
+    let f = Request.write_piece(PIECE as UInt32, 0).encode()
+    let first = file.send_reading(&f.bytes, f.len, &OUT[0..PIECE])
+    if status_of(&first) != 0 { return 1 }
+    try ready.signal(bits: 1) catch { return 1 }
+    let _ = try waiter.wait() catch { return 1 }
+    let second = file.send_reading(&f.bytes, f.len, &OUT[0..PIECE])
+    let said = status_of(&second)
+    var counted = -1
+    let c = move claim
+    match (move c).resolve() {
+        case Ok(msg) -> {
+            if msg.bytes[0] == 0 {
+                counted = Frame(len: msg.len, bytes: msg.bytes).word(8) as Int
+            }
+        },
+        case Err(_) -> {},
+    }
+    print("SOS suspendfs: A: the second piece answered status {} and the transfer counted {}",
+          said, counted)
+    0
+}
+
+/// B: its own bytes at the start of the file, then the file read back.
+func run_b(file: &PipeInlet, ready: &Event, running: Bool) unsafe -> Int {
+    if running {
+        try ready.signal(bits: 1) catch { return 1 }
+    }
+    fill(OWN_BYTES, 0x42)
+    let w = Request.write_at(OWN_BYTES as UInt32, 0).encode()
+    let wr = file.send_reading(&w.bytes, w.len, &OUT[0..OWN_BYTES])
+    let wrote = word_of(&wr)
+    let rd = Request.read_at(PIECE as UInt32, 0).encode()
+    let rr = file.send_writing(&rd.bytes, rd.len, &var IN[0..PIECE])
+    let got = word_of(&rr)
+    var holds = got == PIECE
+    var i = 0
+    while i < PIECE && holds {
+        let want: UInt8 = if i < OWN_BYTES { 0x42 } else { 0x41 }
+        if IN[i] != want { holds = false }
+        i = i + 1
+    }
+    print("SOS suspendfs: B: wrote {} and the file holds B's bytes and then A's: {}", wrote, holds)
+    if wrote == OWN_BYTES && holds { 0 } else { 1 }
+}

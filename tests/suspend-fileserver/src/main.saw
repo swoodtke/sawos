@@ -1,0 +1,182 @@
+//! The file server of suspend_file: `nscore` over `nsport`'s port and
+//! `nscore.testfs`, serving `/f` on the namespace connection its launcher gave
+//! it, for as long as the machine runs.
+//!
+//! The launcher tells it, by an Event, the pid of the client whose next request
+//! on a description it wants to know of, and the server tells the launcher by
+//! another Event once that request has been taken and, if it must wait, held.
+
+import sos.{AttachMode, Event, SosStatus, WaitResult}
+import nscore.{Conn, Limits, NsCore, Source}
+import nscore.testfs.{TestFs}
+import nsport
+import nsport.{SosPort}
+import sosmain
+
+static TAG_NS: UInt = 2
+static TAG_PID: UInt = 3
+static TAG_HIT: UInt = 4
+static TAG_MISS: UInt = 5
+
+static KEY_NS: UInt = 1
+static KEY_PID: UInt = 2
+static KEY_CONN: UInt = 32
+
+static KIND_MESSAGE: Int = 0
+static KIND_GONE: Int = 1
+static KIND_OTHER: Int = 2
+
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+
+struct Shell {
+    port: SosPort,
+    core: NsCore,
+    fs: TestFs,
+    /// The pid whose next request on a description is reported, and the Event
+    /// it is reported on.
+    watch: UInt32,
+    hit: Event,
+    miss: Event,
+}
+
+extension Shell: NoCopy {}
+
+func kind_of(r: &WaitResult) -> Int {
+    match r.what {
+        case Message(_, _) -> KIND_MESSAGE,
+        case Readable(state) -> match state {
+            case PeerGone -> KIND_GONE,
+            case Msg -> KIND_OTHER,
+        },
+        case _ -> KIND_OTHER,
+    }
+}
+
+extension Shell {
+    func ns_message(&var self, wake: WaitResult) {
+        let w = move wake
+        let (_, what) = (move w).open()
+        match what {
+            case Message(m, r) -> {
+                guard let adm = self.port.admit(Source.Ns, move m, move r) else { return }
+                self.core.request(&var self.port, &var self.fs, &adm.inc)
+                nsport.watch_held(&var self.port, &var self.core, &var self.fs, adm.inc.ob)
+            },
+            case _ -> {},
+        }
+    }
+
+    func conn(&var self, c: Int, wake: WaitResult) {
+        let slot = self.core.descs.slot_of(Conn(id: c))
+        if kind_of(&wake) == KIND_GONE {
+            self.core.desc_closed(&var self.port, &var self.fs, slot)
+            return
+        }
+        let w = move wake
+        let (_, what) = (move w).open()
+        match what {
+            case Message(m, r) -> {
+                guard let adm = self.port.admit(Source.Desc(slot), move m, move r) else { return }
+                self.core.request(&var self.port, &var self.fs, &adm.inc)
+                nsport.watch_held(&var self.port, &var self.core, &var self.fs, adm.inc.ob)
+                if adm.inc.pid == self.watch {
+                    // The request is held when the core keeps it for later: it
+                    // waits behind another's transfer. `hit` says so, and
+                    // `miss` that it was answered or ended another.
+                    self.watch = 0
+                    if self.core.held.has(adm.inc.ob) {
+                        let _ = self.hit.signal(bits: 1)
+                    } else {
+                        let _ = self.miss.signal(bits: 1)
+                    }
+                }
+            },
+            case _ -> {},
+        }
+    }
+
+}
+
+static WORK_STACK_WORDS: Int = 262_144
+unsafe static var WORK_STACK: [UInt; WORK_STACK_WORDS] = [0; WORK_STACK_WORDS]
+
+func work_stack_top() unsafe -> UInt {
+    let base = ((&var WORK_STACK) as UnsafePointer<UInt>) as UInt
+    base + (WORK_STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
+}
+
+/// The server runs on a stack of its own, which holds the tree, which is too
+/// large for the process's.
+func main() -> Int {
+    let worker = try sosmain.context().process().thread_create(run: work, arg: 0,
+                                                             stack_top: work_stack_top()) catch {
+        print("SOS suspendfileserver: FAILED: the worker")
+        return EXIT_FAILED as Int
+    }
+    try worker.start() catch { return EXIT_FAILED as Int }
+    let code = try worker.join() catch { return EXIT_FAILED as Int }
+    code as Int
+}
+
+func work(_arg: UInt) sync -> UInt {
+    let code = run()
+    try sosmain.context().process().exit(code) catch { return EXIT_FAILED }
+    code
+}
+
+func failed(what: String) -> UInt {
+    print("SOS suspendfileserver: FAILED: {}", what)
+    EXIT_FAILED
+}
+
+func run() -> UInt {
+    var set = sosmain.take_boot_set()
+    guard var ns_rec = set.take(TAG_NS) else { return failed("no namespace connection") }
+    guard let ns = ns_rec.take_outlet() else { return failed("no namespace connection") }
+    guard var pid_rec = set.take(TAG_PID) else { return failed("no pid Event") }
+    guard let pid_ev = pid_rec.take_event() else { return failed("no pid Event") }
+    guard var hit_rec = set.take(TAG_HIT) else { return failed("no hit Event") }
+    guard let hit_ev = hit_rec.take_event() else { return failed("no hit Event") }
+    guard var miss_rec = set.take(TAG_MISS) else { return failed("no miss Event") }
+    guard let miss_ev = miss_rec.take_event() else { return failed("no miss Event") }
+    let waiter = try sosmain.context().process().waiter_create() catch { return failed("the Waiter") }
+    let limits = Limits(descs: 2, held: 4, mounts: 0)
+    let port = try SosPort.new(move waiter, KEY_CONN, &limits) catch {
+        return failed("the port's tables")
+    }
+    let dev = try nsport.own_device() catch { return failed("its device number") }
+    let core = try NsCore.new(true, true, dev, &limits) catch { return failed("the core's tables") }
+    var shell = Shell(port: move port, core: move core, fs: TestFs.new(), watch: 0, hit: move hit_ev, miss: move miss_ev)
+    let _f = shell.fs.add_file("/f", "")
+    try shell.port.waiter.give(outlet: move ns, key: KEY_NS, mode: AttachMode.Persistent) catch {
+        let (_, back) = move error
+        let _ = move back
+        return failed("the namespace connection's attach")
+    }
+    try shell.port.waiter.add(event: &pid_ev, key: KEY_PID) catch { return failed("the pid Event") }
+    while {
+        let wake = try shell.port.next() catch { return failed("wait") }
+        let key = wake.key
+        if key == KEY_NS {
+            // The launcher's inlet is gone: nothing more will be asked.
+            if kind_of(&wake) == KIND_GONE { return EXIT_OK }
+            shell.ns_message(move wake)
+        } else if key == KEY_PID {
+            // The wait took the Event's word, which is the pid, into its record.
+            let w = move wake
+            let (_, what) = (move w).open()
+            match what {
+                case Event(word) -> { shell.watch = word as UInt32 },
+                case _ -> {},
+            }
+        } else if shell.port.is_watch(key) {
+            nsport.abandoned(&var shell.port, &var shell.core, &var shell.fs, key)
+        } else {
+            let c = shell.port.conn_of(key)
+            if c >= 0 {
+                shell.conn(c, move wake)
+            }
+        }
+    }
+}

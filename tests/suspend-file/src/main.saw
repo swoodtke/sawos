@@ -1,0 +1,220 @@
+//! The root of suspend_file: the launcher of a file server and two clients, A and
+//! B, of its file `/f` (spec §8, `PipeRequestOp.CallerSuspended`).
+//!
+//! The server is `suspend-fileserver`: `nscore` over `nsport` on an in-memory
+//! tree. A begins a write transfer of two pieces and sends the first, then
+//! waits for the go. In the first scene the launcher suspends A before it
+//! starts B, whose write to the same file waits behind A's transfer for as long
+//! as A runs: the server asks whether A is suspended, which it is, ends A's
+//! transfer where it is (a short count for A's `Begin`) and serves B. A,
+//! resumed, finds its next piece refused and its transfer counted short. In the
+//! second scene A runs, and B's write is taken and held before A goes on: A's
+//! transfer is counted whole and nothing is ended under it.
+//!
+//! Every step waits on an Event or an end that a client or the server has made.
+
+import sos.{AttachMode, BootSet, Event, Memory, PipeInlet, Process, SosStatus, SystemRight, Waiter}
+import sosmain
+
+static TAG_IMAGE_S: UInt = 0
+static TAG_IMAGE_A: UInt = 1
+static TAG_IMAGE_B: UInt = 2
+static TAG_RAM_S: UInt = 3
+static TAG_RAM_A: UInt = 4
+static TAG_RAM_B: UInt = 5
+
+/// The tags the server finds its records under, and the clients theirs.
+static TAG_BOOT: UInt = 31
+static TAG_NS: UInt = 2
+static TAG_PID: UInt = 3
+static TAG_HIT: UInt = 4
+static TAG_MISS: UInt = 5
+static TAG_ROLE: UInt = 40
+static TAG_READY: UInt = 41
+static TAG_GO: UInt = 42
+
+static ROLE_A: UInt = 1
+static ROLE_B: UInt = 2
+static ROLE_B_RUNNING: UInt = 3
+
+/// The launcher's Waiter keys.
+static KEY_READY_A: UInt = 1
+static KEY_READY_B: UInt = 2
+static KEY_END_A: UInt = 3
+static KEY_END_B: UInt = 4
+static KEY_HIT: UInt = 5
+/// The second scene's, since the first scene's B never signals and its
+/// attachment under `KEY_READY_B` stays.
+static KEY_READY_A2: UInt = 6
+static KEY_READY_B2: UInt = 7
+static KEY_END_A2: UInt = 8
+static KEY_END_B2: UInt = 9
+
+static CHILD_SYSTEM: UInt32 = (SystemRight.Debug | SystemRight.ProcessSelf
+                               | SystemRight.Transfer)
+
+static EXIT_OK: Int = 0
+static EXIT_FAILED: Int = 1
+
+struct Client {
+    process: Process,
+    ready: Event,
+    go: Event,
+}
+
+extension Client: NoCopy {}
+
+func give_event(to: &Process, event: Event, tag: UInt) -> Result<Void, SosStatus> {
+    try to.give(event: move event, tag: tag) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    return
+}
+
+func start(child: &Process) -> Result<Void, SosStatus> {
+    let boot = try sosmain.context().system().mint(rights: CHILD_SYSTEM)
+    try child.give(system: move boot, tag: TAG_BOOT) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    try child.start(boot_tag: TAG_BOOT)
+    return
+}
+
+func take_memory(set: &var BootSet, tag: UInt) -> Memory {
+    guard var record = set.take(tag) else { panic("SOS suspendfile: no record under tag {}", tag) }
+    guard let memory = record.take_memory() else {
+        panic("SOS suspendfile: the record under tag {} is no Memory", tag)
+    }
+    move memory
+}
+
+/// A client in `role`, not started: given a connection to the server, its role,
+/// its Event to this launcher and the go Event, the first waited for under
+/// `ready_key` and its end under `end_key`.
+func make(waiter: &Waiter, ns: &PipeInlet, img: &Memory, ram: &Memory, role: UInt,
+          ready_key: UInt, end_key: UInt) -> Result<Client, SosStatus> {
+    let c = try sosmain.context().system().process_create(image: &img, memory: &ram)
+    try c.give(inlet: try ns.mint(), tag: TAG_NS) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    let role_ev = try sosmain.context().process().event_create()
+    try role_ev.signal(bits: role)
+    try give_event(&c, move role_ev, TAG_ROLE)
+    let ready = try sosmain.context().process().event_create()
+    try waiter.add(event: &ready, key: ready_key, mode: AttachMode.OneShot)
+    try give_event(&c, try ready.mint(), TAG_READY)
+    let go = try sosmain.context().process().event_create()
+    try give_event(&c, try go.mint(), TAG_GO)
+    try waiter.add(process: &c, key: end_key, mode: AttachMode.OneShot)
+    return Client(process: move c, ready: move ready, go: move go)
+}
+
+func answer(r: Result<Void, SosStatus>) -> String {
+    match r {
+        case Ok(_) -> "Ok",
+        case Err(e) -> e.describe(),
+    }
+}
+
+/// Waits until the delivery under `want`, whatever else came first having come
+/// before it.
+func await_key(waiter: &Waiter, seen: &var UInt, want: UInt) -> Result<Void, SosStatus> {
+    let bit = (1 as UInt) << (want as Int)
+    while (seen & bit) == 0 {
+        let wake = try waiter.wait()
+        seen = seen | ((1 as UInt) << (wake.key as Int))
+    }
+    seen = seen & ~bit
+    return
+}
+
+/// The first scene: A is suspended before B is started.
+func suspended_scene(waiter: &Waiter, ns: &PipeInlet, img_a: &Memory, ram_a: &Memory,
+                     img_b: &Memory, ram_b: &Memory) -> Result<Void, SosStatus> {
+    var seen: UInt = 0
+    let a = try make(&waiter, &ns, &img_a, &ram_a, ROLE_A, KEY_READY_A, KEY_END_A)
+    let b = try make(&waiter, &ns, &img_b, &ram_b, ROLE_B, KEY_READY_B, KEY_END_B)
+    try start(&a.process)
+    try await_key(&waiter, &var seen, KEY_READY_A)
+    print("SOS suspendfile: A has sent its first piece")
+    print("SOS suspendfile: A is suspended: {}", answer(a.process.suspend()))
+    try start(&b.process)
+    try await_key(&waiter, &var seen, KEY_END_B)
+    print("SOS suspendfile: B was served while A was suspended, status={}",
+          try b.process.get_status())
+    print("SOS suspendfile: A is resumed: {}", answer(a.process.resume()))
+    try a.go.signal(bits: 1)
+    try await_key(&waiter, &var seen, KEY_END_A)
+    print("SOS suspendfile: A ended, status={}", try a.process.get_status())
+    return
+}
+
+/// The second scene: A runs, and B's write waits for A's transfer.
+func running_scene(waiter: &Waiter, ns: &PipeInlet, pid_ev: &Event, img_a: &Memory,
+                   ram_a: &Memory, img_b: &Memory, ram_b: &Memory) -> Result<Void, SosStatus> {
+    var seen: UInt = 0
+    let a = try make(&waiter, &ns, &img_a, &ram_a, ROLE_A, KEY_READY_A2, KEY_END_A2)
+    let b = try make(&waiter, &ns, &img_b, &ram_b, ROLE_B_RUNNING, KEY_READY_B2, KEY_END_B2)
+    try start(&a.process)
+    try await_key(&waiter, &var seen, KEY_READY_A2)
+    print("SOS suspendfile: second scene: A has sent its first piece")
+    let stats = try b.process.stats()
+    try pid_ev.signal(bits: stats.pid as UInt)
+    try start(&b.process)
+    // B says it is about to write; the server then tells that the write has
+    // been taken, and held behind A's transfer, before A is told to go on.
+    try await_key(&waiter, &var seen, KEY_READY_B2)
+    print("SOS suspendfile: second scene: B is about to write")
+    try await_key(&waiter, &var seen, KEY_HIT)
+    print("SOS suspendfile: B's write waits behind A's transfer, A running")
+    try a.go.signal(bits: 1)
+    try await_key(&waiter, &var seen, KEY_END_A2)
+    try await_key(&waiter, &var seen, KEY_END_B2)
+    print("SOS suspendfile: A and B ended, A status={} B status={}",
+          try a.process.get_status(), try b.process.get_status())
+    return
+}
+
+func main() -> Int {
+    var set = sosmain.take_boot_set()
+    let img_s = take_memory(&var set, TAG_IMAGE_S)
+    let img_a = take_memory(&var set, TAG_IMAGE_A)
+    let img_b = take_memory(&var set, TAG_IMAGE_B)
+    let ram_s = take_memory(&var set, TAG_RAM_S)
+    let ram_a = take_memory(&var set, TAG_RAM_A)
+    let ram_b = take_memory(&var set, TAG_RAM_B)
+    try run(&img_s, &ram_s, &img_a, &ram_a, &img_b, &ram_b) catch {
+        print("SOS suspendfile: FAILED: {}", error)
+        return EXIT_FAILED
+    }
+    EXIT_OK
+}
+
+func run(img_s: &Memory, ram_s: &Memory, img_a: &Memory, ram_a: &Memory, img_b: &Memory,
+         ram_b: &Memory) -> Result<Void, SosStatus> {
+    let waiter = try sosmain.context().process().waiter_create()
+    let (ns, ns_outlet) = try sosmain.context().process().pipe_create()
+    let pid_ev = try sosmain.context().process().event_create()
+    let hit = try sosmain.context().process().event_create()
+    try waiter.add(event: &hit, key: KEY_HIT, mode: AttachMode.OneShot)
+    let server = try sosmain.context().system().process_create(image: &img_s, memory: &ram_s)
+    try server.give(outlet: move ns_outlet, tag: TAG_NS) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    try give_event(&server, try pid_ev.mint(), TAG_PID)
+    try give_event(&server, try hit.mint(), TAG_HIT)
+    try give_event(&server, try sosmain.context().process().event_create(), TAG_MISS)
+    try start(&server)
+    try suspended_scene(&waiter, &ns, &img_a, &ram_a, &img_b, &ram_b)
+    try running_scene(&waiter, &ns, &pid_ev, &img_a, &ram_a, &img_b, &ram_b)
+    print("SOS suspendfile: done")
+    return
+}
