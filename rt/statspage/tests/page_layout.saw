@@ -1,0 +1,239 @@
+// The header and the directory, read as a reader that takes sizes and places
+// from them: a page of another version is an error naming it and not a panic,
+// a header that is too short or a directory that is too long is refused, a
+// table the directory lacks has no rows, and the rows of a table are as far
+// apart as its own `row_bytes` says, whatever this build's rows are, with the
+// fields its rows are too short for read as 0.
+
+import sosstatspage.{Header, HEADER_BYTES, HEADER_CARRY, HEADER_DIRECTORY, HEADER_HEADER_BYTES,
+                     HEADER_TABLES, HEADER_VERSION, ENTRY_BYTES, ENTRY_KIND,
+                     ENTRY_ROW_BYTES, ENTRY_ROWS, ENTRY_LIVE, ENTRY_OFFSET,
+                     KIND_CORES, KIND_PROCESSES, KIND_THREADS, PROCESS_ROW_BYTES,
+                     ROW_INTERRUPTS, ROW_PID, ROW_SEQ, ROW_SYSCALLS, ROW_PINNED, ROW_MAPPED, VERSION,
+                     PageError, ProcessRow, Table, THREAD_ROW_BYTES, bump_split, find_table,
+                     get32, get64, put32, put64, read_header, read_process_row,
+                     store_counter}
+
+static WORDS: Int = 128
+unsafe static var PAGE: [UInt64; WORDS] = [0; WORDS]
+
+/// The bytes the page is mapped over.
+static PAGE_BYTES: UInt = 1024
+static_assert(WORDS * 8 == 1024, "the page is `PAGE_BYTES` long")
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func base() unsafe -> UInt {
+    ((&var PAGE) as UnsafePointer<UInt64>) as UInt
+}
+
+/// A page with a header of the version `version`, `tables` entries, the
+/// process table `row_bytes` apart at `HEADER_BYTES`, and the rows' fields
+/// each the row's index and a field number, so that a row read from the wrong
+/// place says so.
+func lay(version: UInt64, tables: Int, row_bytes: Int) unsafe {
+    var w = 0
+    while w < WORDS {
+        PAGE[w] = 0
+        w = w + 1
+    }
+    let b = base()
+    put64(b + HEADER_VERSION, version, false)
+    put64(b + HEADER_HEADER_BYTES, HEADER_BYTES as UInt64, false)
+    put32(b + HEADER_TABLES, tables as UInt32)
+    let entry = b + HEADER_DIRECTORY
+    put32(entry + ENTRY_KIND, KIND_CORES)
+    put32(entry + ENTRY_ROW_BYTES, 16)
+    put32(entry + ENTRY_ROWS, 0)
+    let process = entry + ENTRY_BYTES
+    put32(process + ENTRY_KIND, KIND_PROCESSES)
+    put32(process + ENTRY_ROW_BYTES, row_bytes as UInt32)
+    put32(process + ENTRY_ROWS, 3)
+    put32(process + ENTRY_LIVE, 2)
+    put64(process + ENTRY_OFFSET, HEADER_BYTES as UInt64, false)
+    let threads = process + ENTRY_BYTES
+    put32(threads + ENTRY_KIND, KIND_THREADS)
+    put32(threads + ENTRY_ROW_BYTES, THREAD_ROW_BYTES as UInt32)
+    var i = 0
+    while i < 3 {
+        let row = b + HEADER_BYTES + (i as UInt) * (row_bytes as UInt)
+        put64(row + ROW_SYSCALLS, (100 + i) as UInt64, false)
+        put64(row + ROW_INTERRUPTS, (500 + i) as UInt64, false)
+        put64(row + ROW_PID, (200 + i) as UInt64, false)
+        put64(row + ROW_PINNED, (300 + i) as UInt64, false)
+        put64(row + ROW_MAPPED, (400 + i) as UInt64, false)
+        i = i + 1
+    }
+}
+
+func version_of(r: Result<Header, PageError>) -> UInt64 {
+    match r {
+        case Ok(_) -> 0,
+        case Err(e) -> match e {
+            case Version(found) -> found,
+            case _ -> 1,
+        }
+    }
+}
+
+/// Whether a directory's lookup of `kind` is refused as a layout.
+func refused(h: &Header, kind: UInt32, len: UInt) unsafe -> Bool {
+    match find_table(base(), len, &h, kind, false) {
+        case Ok(_) -> false,
+        case Err(e) -> match e { case Layout -> true, case _ -> false },
+    }
+}
+
+/// The directory entry of `kind` set to what a lying page says.
+func say(entry: UInt, row_bytes: UInt32, rows: UInt32, offset: UInt64) unsafe {
+    put32(base() + HEADER_DIRECTORY + entry * ENTRY_BYTES + ENTRY_ROW_BYTES, row_bytes)
+    put32(base() + HEADER_DIRECTORY + entry * ENTRY_BYTES + ENTRY_ROWS, rows)
+    put64(base() + HEADER_DIRECTORY + entry * ENTRY_BYTES + ENTRY_OFFSET, offset, false)
+}
+
+func main() unsafe {
+    let full = PROCESS_ROW_BYTES as Int
+    // The page this build writes reads clean, split or not.
+    lay(VERSION, 3, full)
+    let h = try! read_header(base(), PAGE_BYTES, false)
+    check(h.tables == 3 && h.version == 3, "the header's own fields")
+    let table = try! find_table(base(), PAGE_BYTES, &h, KIND_PROCESSES, false)
+    check(table.rows == 3 && table.row_bytes == PROCESS_ROW_BYTES && table.live == 2,
+          "the process table's entry")
+    // A word past what a 32-bit `Int` holds is compared before it is one.
+    put32(base() + HEADER_DIRECTORY + ENTRY_BYTES + ENTRY_LIVE, 0xFFFF_FFFF)
+    let bound = try! find_table(base(), PAGE_BYTES, &h, KIND_PROCESSES, false)
+    check(bound.live == 3, "no more rows were used than there are")
+    let none = try! find_table(base(), PAGE_BYTES, &h, KIND_THREADS, false)
+    check(none.rows == 0 && none.offset == 0, "a kind the directory lacks has no rows")
+    let core = try! find_table(base(), PAGE_BYTES, &h, KIND_CORES, false)
+    check(core.rows == 0 && core.row_bytes == 16, "a table of no rows still has its size")
+    let split = try! read_header(base(), PAGE_BYTES, true)
+    check(split.tables == 3, "the header read as two words")
+    let row = try! read_process_row(base(), &table, 2, false, 4)
+    check(row.syscalls == 102 && row.pid == 202 && row.pinned == 302 && row.mapped == 402,
+          "row 2 holds its own fields")
+    let row_split = try! read_process_row(base(), &table, 1, true, 4)
+    check(row_split.pid == 201 && row_split.syscalls == 101, "row 1 read as two words")
+
+    // A counter whose low word wraps goes on in the high one, and `carry` says
+    // so once.
+    let counter = base() + HEADER_BYTES + ROW_SYSCALLS
+    put64(counter, 0xFFFF_FFFE, true)
+    var n = 0
+    while n < 3 {
+        bump_split(base() + HEADER_CARRY, counter)
+        n = n + 1
+    }
+    check(get64(counter, true) == 0x1_0000_0001 && get32(base() + HEADER_CARRY) == 2,
+          "three counts across the wrap")
+    // A level that keeps its high word is one store and no change of `carry`;
+    // one that changes it is `carry`'s twice, up or down.
+    store_counter(base() + HEADER_CARRY, counter, 0x1_0000_0009)
+    check(get64(counter, true) == 0x1_0000_0009 && get32(base() + HEADER_CARRY) == 2,
+          "a level with the same high word leaves carry alone")
+    store_counter(base() + HEADER_CARRY, counter, 0x2_0000_0003)
+    check(get64(counter, true) == 0x2_0000_0003 && get32(base() + HEADER_CARRY) == 4,
+          "a level with another high word changes carry around it")
+    store_counter(base() + HEADER_CARRY, counter, 5)
+    check(get64(counter, true) == 5 && get32(base() + HEADER_CARRY) == 6,
+          "and so does one that falls back below the wrap")
+
+    // Another version is an error naming it, the first thing read.
+    lay(4, 3, full)
+    check(version_of(read_header(base(), PAGE_BYTES, false)) == 4, "a version of 4 is an error naming 4")
+    lay(2, 3, full)
+    check(version_of(read_header(base(), PAGE_BYTES, true)) == 2, "so is a version of 2")
+
+    // A header shorter than this build's, a directory with too many entries
+    // and a mapping too short for the header are refused as a layout.
+    lay(VERSION, 3, full)
+    put64(base() + HEADER_HEADER_BYTES, 128, false)
+    check(version_of(read_header(base(), PAGE_BYTES, false)) == 1, "a short header is refused")
+    lay(VERSION, 7, full)
+    check(version_of(read_header(base(), PAGE_BYTES, false)) == 1, "seven entries are refused")
+    lay(VERSION, 3, full)
+    check(version_of(read_header(base(), 200, false)) == 1, "a mapping shorter than the header is refused")
+    put64(base() + HEADER_HEADER_BYTES, 2048, false)
+    check(version_of(read_header(base(), PAGE_BYTES, false)) == 1, "a header longer than the mapping is refused")
+
+    // A table that lies about itself is refused by the directory, whatever it
+    // says, before any row is read.
+    lay(VERSION, 3, full)
+    let ok = try! read_header(base(), PAGE_BYTES, false)
+    check(not refused(&ok, KIND_PROCESSES, PAGE_BYTES), "the table as laid out is taken")
+    check(refused(&ok, KIND_PROCESSES, 400), "rows that end past a shorter mapping are refused")
+    say(1, PROCESS_ROW_BYTES as UInt32, 8, HEADER_BYTES as UInt64)
+    check(not refused(&ok, KIND_PROCESSES, PAGE_BYTES), "rows that end exactly at the mapping's end are taken")
+    say(1, PROCESS_ROW_BYTES as UInt32, 9, HEADER_BYTES as UInt64)
+    check(refused(&ok, KIND_PROCESSES, PAGE_BYTES), "one row more is refused")
+    say(1, PROCESS_ROW_BYTES as UInt32, 0xFFFF_FFFF, HEADER_BYTES as UInt64)
+    check(refused(&ok, KIND_PROCESSES, PAGE_BYTES), "a count that overflows is refused")
+    say(1, PROCESS_ROW_BYTES as UInt32, 2, 0xFFFF_FFFF_FFFF_FF00)
+    check(refused(&ok, KIND_PROCESSES, PAGE_BYTES), "an offset past the mapping is refused")
+    say(1, PROCESS_ROW_BYTES as UInt32, 2, (HEADER_BYTES as UInt64) + 4)
+    check(refused(&ok, KIND_PROCESSES, PAGE_BYTES), "an offset off an 8-byte boundary is refused")
+    say(1, PROCESS_ROW_BYTES as UInt32, 2, 128)
+    check(refused(&ok, KIND_PROCESSES, PAGE_BYTES), "a table inside the header is refused")
+    say(1, 56, 2, HEADER_BYTES as UInt64)
+    check(refused(&ok, KIND_PROCESSES, PAGE_BYTES), "rows too short to hold their seq are refused")
+    say(1, 0, 2, HEADER_BYTES as UInt64)
+    check(refused(&ok, KIND_PROCESSES, PAGE_BYTES), "rows of no bytes are refused")
+    say(1, 100, 2, HEADER_BYTES as UInt64)
+    check(refused(&ok, KIND_PROCESSES, PAGE_BYTES), "rows that are not whole words are refused")
+    say(1, 0, 0, 0xFFFF_FFFF_FFFF_FFF1)
+    check(not refused(&ok, KIND_PROCESSES, PAGE_BYTES), "a table of no rows is taken whatever else it says")
+    say(2, 32, 2, HEADER_BYTES as UInt64)
+    check(refused(&ok, KIND_THREADS, PAGE_BYTES), "thread rows too short to hold their seq are refused")
+    say(2, THREAD_ROW_BYTES as UInt32, 2, HEADER_BYTES as UInt64)
+    check(not refused(&ok, KIND_THREADS, PAGE_BYTES), "thread rows as laid out are taken")
+
+    // A table whose rows are longer than this build's: the rows are as far
+    // apart as the table says, and the fields this build knows are read in
+    // place.
+    lay(VERSION, 3, 112)
+    let wide_header = try! read_header(base(), PAGE_BYTES, false)
+    let wide = try! find_table(base(), PAGE_BYTES, &wide_header, KIND_PROCESSES, false)
+    check(wide.row_bytes == 112, "the table's own row size")
+    let wide_row = try! read_process_row(base(), &wide, 2, false, 4)
+    check(wide_row.pid == 202 && wide_row.mapped == 402,
+          "row 2 of a table of rows of 112 bytes is where the table puts it")
+
+    // A table whose rows are shorter, but hold their seq: the fields they lack
+    // read as 0.
+    lay(VERSION, 3, 64)
+    let short_header = try! read_header(base(), PAGE_BYTES, false)
+    let short = try! find_table(base(), PAGE_BYTES, &short_header, KIND_PROCESSES, false)
+    let short_row = try! read_process_row(base(), &short, 1, false, 4)
+    check(short_row.pid == 201 && short_row.pinned == 301 && short_row.mapped == 401,
+          "the fields a short row has")
+    check(short_row.started == 0 && short_row.label[0] == 0,
+          "the fields it lacks read as 0")
+
+    // A writer that stopped with a row odd, or with `carry` odd, ends the
+    // reader's tries with an error and does not hold it.
+    lay(VERSION, 3, full)
+    let h2 = try! read_header(base(), PAGE_BYTES, false)
+    let t2 = try! find_table(base(), PAGE_BYTES, &h2, KIND_PROCESSES, false)
+    put32(base() + HEADER_BYTES + ROW_SEQ, 7)
+    let busy = match read_process_row(base(), &t2, 0, false, 5) {
+        case Ok(_) -> false,
+        case Err(e) -> match e { case Busy -> true, case _ -> false },
+    }
+    check(busy, "a row left odd ends the tries with Busy")
+    put32(base() + HEADER_BYTES + ROW_SEQ, 8)
+    put32(base() + HEADER_CARRY, 3)
+    let busy_carry = match read_process_row(base(), &t2, 0, false, 5) {
+        case Ok(_) -> false,
+        case Err(e) -> match e { case Busy -> true, case _ -> false },
+    }
+    check(busy_carry, "a carry left odd ends the tries with Busy")
+    put32(base() + HEADER_CARRY, 4)
+    let fine = try! read_process_row(base(), &t2, 0, false, 5)
+    check(fine.seq == 8 && fine.pid == 200, "even words are taken")
+}

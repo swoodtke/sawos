@@ -203,6 +203,12 @@ SOSRT_MODULE = f"sosrt={SOSRT_DIR}"
 SOSABI_DIR = os.path.join(KERNEL_DIR, "abi", "src")
 SOSABI_MODULE = f"sosabi={SOSABI_DIR}"
 
+# The stats page's layout and the rule its writer and its readers keep
+# (`rt/statspage`): the kernel writes the page by it and the `sos` library
+# reads it by it.
+SOSSTATSPAGE_DIR = os.path.join(REPO_ROOT, "rt", "statspage", "src")
+SOSSTATSPAGE_MODULE = f"sosstatspage={SOSSTATSPAGE_DIR}"
+
 RT_COMMON_C_DIR = os.path.join(REPO_ROOT, "rt", "common_c")
 
 # The stats key's module, `kstats`, one directory for each level
@@ -4276,6 +4282,7 @@ def _build_elf(case, arch, shared_objs, lld, clang):
             "--module-path", tc().module_path_arg("imgformat"),
             "--module-path", SOSRT_MODULE,
             "--module-path", SOSABI_MODULE,
+            "--module-path", SOSSTATSPAGE_MODULE,
             "--module-path", _kstats_module()]
     # A riscv32 board's `hal` module re-exports the shared `rv32core`, so that
     # module has to be on the path beside it. arm64 brings none and this adds
@@ -5880,7 +5887,8 @@ def _gate_profile(arch, clang, lld, blade, build=None):
                    os.path.join(build, "support.o")))
     module_paths = [CORE_MODULE, f"hal={dirs['hal_kernel']}",
                     tc().module_path_arg("imgformat"), SOSRT_MODULE,
-                    SOSABI_MODULE, _kstats_module(), *arch["hal_modules"]]
+                    SOSABI_MODULE, SOSSTATSPAGE_MODULE, _kstats_module(),
+                    *arch["hal_modules"]]
     path = os.path.join(build, "sosimage.profile.json")
     _write_json(path, _profile_description(
         arch, clang, lld, native,
@@ -6100,6 +6108,8 @@ def _mutant_profile(arch, profile, case):
                 source = arch_dirs(arch)["hal_kernel"]
             elif module == "sosabi":
                 source = SOSABI_DIR
+            elif module == "sosstatspage":
+                source = SOSSTATSPAGE_DIR
             else:
                 raise ToolError(f"mutant {case['name']}: no module {module!r}")
             copies[module] = os.path.join(base, module)
@@ -13919,7 +13929,7 @@ def _esp32s3_module_paths(key):
     return [CORE_MODULE, *hal,
             f"xtcore={os.path.join(XTENSA_COMMON_DIR, 'kernel')}",
             tc().module_path_arg("imgformat"), SOSRT_MODULE,
-            SOSABI_MODULE,
+            SOSABI_MODULE, SOSSTATSPAGE_MODULE,
             f"s3clock={os.path.join(keys_dir, 'clock-' + clock)}",
             f"s3flash={os.path.join(keys_dir, 'flash-' + flash)}",
             f"s3clockkit={os.path.join(keys_dir, 'clock-common')}",
@@ -14034,6 +14044,7 @@ def _esp32_module_paths(key):
               else []),
             f"xtcore={os.path.join(XTENSA_COMMON_DIR, 'kernel')}",
             tc().module_path_arg("imgformat"), SOSRT_MODULE, SOSABI_MODULE,
+            SOSSTATSPAGE_MODULE,
             f"e32clock={os.path.join(keys_dir, 'clock-' + key[0])}",
             f"e32clockkit={os.path.join(keys_dir, 'clock-common')}",
             f"e32console={os.path.join(keys_dir, 'console-' + key[5])}",
@@ -20154,6 +20165,7 @@ def main():
                                 tc().module_path_arg("imgformat"),
                                 "--module-path", SOSRT_MODULE,
                                 "--module-path", SOSABI_MODULE,
+                                "--module-path", SOSSTATSPAGE_MODULE,
                                 "--module-path", _kstats_module()])
         except ToolError as e:
             if "atomics.target" not in str(e):
@@ -20184,7 +20196,8 @@ def main():
             "module_paths": [CORE_MODULE,
                              f"hal={os.path.join(C3_HAL, 'kernel')}",
                              RV32_CORE_MODULE, tc().module_path_arg("imgformat"),
-                             SOSRT_MODULE, SOSABI_MODULE, _kstats_module()],
+                             SOSRT_MODULE, SOSABI_MODULE, SOSSTATSPAGE_MODULE,
+                             _kstats_module()],
             "linker_script": os.path.join(C3_HAL, "kernel", "esp32c3.ld"),
             "blade": blade_bin})
         c3_env = _blade_env(clang)

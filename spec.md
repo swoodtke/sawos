@@ -2808,22 +2808,52 @@ another process's counters. Three things about the region:
   the `Running` word and its pid at every level, and `Process.pid()` reads it
   from that, with `ProcessRight.Death`, which the handle `ProcessSelf` mints
   carries unless a Process ceiling takes it away.
+- **The page is self-describing, and versioned.** It begins with a header of
+  256 bytes: `version` (3), `revision`, `header_bytes`, `accounting`, the rate
+  of the counter the page's run and start columns are in (`counter_hz`, 0 where
+  none is kept), `carry`, and a directory of up to six tables, each by `kind`
+  (1 cores, 2 processes, 3 threads), `row_bytes`, `rows`, `live` and `offset`.
+  A reader takes sizes and places from the directory, reads the fields it knows
+  (those below the table's `row_bytes`) and ignores the rest. A row gets a field
+  at its end, a table a new kind, the header a new field at its end, each with
+  a larger `revision`; `version` changes only for a break, and a reader that
+  finds another refuses it with the error `SosStatus.Version`, never a panic.
+  A reader holds the directory to the length it mapped: a table whose rows end
+  past it, that begins inside the header or off an 8-byte boundary, or whose
+  rows are too short to hold the word a reader checks (`seq`) is refused with
+  the same error, so a page that lies about itself cannot make a reader fault.
+  `live` is an upper bound on the rows ever used, at most `rows`, and a build
+  that does not follow it says `rows`. The tables of cores and of threads are
+  in the directory with no rows until the build that keeps them. Every field is little-endian and aligned to its
+  size, every table begins at an 8-byte boundary, and a 64-bit field is two
+  words, the low first, on a 32-bit board. `rt/statspage` holds the layout, and
+  the kernel and the `sos` reader take every offset from it.
+- **A reader copies a row by a rule.** A process row's `seq` is odd while the
+  row changes hands, and the header's `carry` is odd while a 64-bit counter's
+  low word wraps on a 32-bit board. The writer, the kernel under its lock,
+  adds one to the word, fences, stores the fields, fences, and adds one again;
+  a trap's count is one store of the low word and touches neither word except
+  once in 2^32 counts. A reader loads `carry` and `seq`, fences, copies the
+  fields, fences, and loads both again: the copy is the row as it stood between
+  two writes when both words are even and unchanged, and is otherwise tried
+  again, a bounded number of times, after which `System.stats_region_map`'s
+  `StatsRegion.row` answers `WouldBlock`. So a reader never pairs one owner's
+  pid with another's counts, and never reads a counter that fell.
 - **`rows` is a capacity, not a census.** There is a row for every body the
   build can hand out, not for every record. A row for an unoccupied body reads
-  whatever its last occupant left until a create zeroes it, and v1 publishes no
-  liveness column.
-- **A row names its process by pid.** A row is the stats record's own layout
-  (five doublewords, 40 bytes, `row_bytes` in the header), so its fourth column
-  is the pid of the process occupying the body, written by the create that
-  zeroes the row and left in place at the death, and zero for a
+  whatever its last occupant left until a create zeroes it, and the page
+  publishes no liveness column.
+- **A row names its process by pid.** A process row is 96 bytes (`row_bytes`
+  in the directory); its first five fields are the `Stats` record's, and its
+  fourth is the pid of the process occupying the body, written by the create
+  that zeroes the row and left in place at the death, and zero for a
   body no process has occupied. The op answers the caller's own row index; a
   general `top` finds any other process's row by matching the pid that
   process's handle reads through `Stats`. A row whose process has died keeps
   its pid until a create reuses the body, so a matching pid says whose counters
-  a row holds and not that the process is alive. A create can reuse a body
-  between two of a reader's loads, so a reader that must not pair one
-  process's counters with another's pid reads the pid before and after the
-  counters and discards a row whose pid changed.
+  a row holds and not that the process is alive. A create changes the row hands
+  under its `seq`, so a copy that is taken pairs a pid with the counters of the
+  same owner.
 
 **Capacity.** Two tables, two floors, and a create needs room in both.
 
@@ -4273,7 +4303,9 @@ a second claimant, §2.8, §9a), `Unseeded` (15: the kernel's generator has no
 seed yet, answering a `RandomFill`, §2.8), `NoArea` (16: the request no
 longer lends its areas, because its sender can no longer end the lend or is
 owed an end, §2.1) and `AlreadyAttached` (17: an attach of an object a Waiter
-already watches, which another holder may have attached, §2.2) — with
+already watches, which another holder may have attached, §2.2) and
+`Version` (18: the `sos` library's own answer, never the kernel's, when the
+stats page it maps is of a layout it cannot read, §2.7) — with
 `Unknown` the userspace mapping artifact.
 A dynamic resource condition answers with a status; broken code faults.
 `TimedOut` and `Woken` are statuses because the clock or another thread

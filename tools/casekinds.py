@@ -444,7 +444,7 @@ SLAB_BLOCK_KEYS = {
     "count": count, "magic": count,
     "header-only": flag, "tail": count}
 
-EDIT_KEYS = {"package": text, "module": spelled("hal", "sosabi"),
+EDIT_KEYS = {"package": text, "module": spelled("hal", "sosabi", "sosstatspage"),
              "file": must(text), "old": text, "new": any_text, "whole": path}
 
 

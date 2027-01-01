@@ -1,0 +1,287 @@
+// The kernel's writer of the stats page held to the reader's rule across two
+// cores.
+//
+//   SOS statswrap: 24 children, one after another, beside a reader
+//   SOS statswrap: no row was torn
+//
+// Core 0 makes and ends processes. Each one's row is opened (its columns
+// zeroed and its pid written), counted into by its traps, and left behind when
+// it ends; the next one takes the body and the row over. Core 1 reads every row
+// of the page over and over by the rule (`sosstatspage`), and holds each copy
+// to what the writer promises:
+//
+// - A counter a pid has had does not fall: a row with the same pid reads at
+//   least what it read before. A new owner's counter is brought just short of
+//   the wrap of its low word at the open (the case's `mutate`), and the
+//   child's first traps take it through, so on a 32-bit board a copy that took
+//   the new low word with the old high word, or the old with the new, shows as
+//   a fall.
+// - A row has one owner's numbers. Children alternate: the even ones leave a
+//   page pinned when they end, and the odd ones pin one and give it back, so
+//   the second kind has a `pinned` column only once it runs. Root says so
+//   (`PINNING`) just before it starts such a child, and until then a copy of
+//   that pid's row must read nothing pinned: a copy that did is a new owner's
+//   pid with its predecessor's numbers.
+//
+// Two threads need not meet in a write, so root also looks at the words that
+// guard one, which no speed of the host changes: each new owner has moved its
+// row's `seq`, and each child whose counter wrapped has moved `carry` on a
+// 32-bit board.
+//
+// A pid is the one after the last, which the program checks as it makes each
+// child, so it knows a child's kind before the kernel opens its row. Nothing
+// here counts how often the reader copied or how often it found a row still
+// changing: it asserts that no copy was torn, and a reader that tried a bound
+// of times without a still row fails the case.
+
+import sos.{System, Process, Pool, Memory, PoolRight, SosStatus, SystemRight}
+import sosstatspage.{HEADER_CARRY, KIND_PROCESSES, Table, find_table, get32, read_header,
+                     read_process_row}
+
+static KEY_DEATH: UInt = 6
+static TAG_BOOT: UInt = 31
+static TAG_ROLE: UInt = 32
+static TAG_POOL: UInt = 33
+
+/// The roles `child-pin-leg` knows: a page pinned and kept, and one pinned and
+/// given back.
+static ROLE_STAY: UInt = 1
+static ROLE_RETURN: UInt = 2
+
+static CHILD_SYSTEM: UInt32 = (SystemRight.Transfer | SystemRight.ProcessSelf
+                               | SystemRight.Debug)
+
+static CHILD_POOL: UInt32 = (PoolRight.Allocate | PoolRight.Map
+                             | PoolRight.MapWrite | PoolRight.Physical)
+
+/// The child's destination: the whole of its region, as long on every profile.
+static REGION_LEN: UInt = 0x4_0000
+
+/// How many children core 0 makes, one after another.
+static CHILDREN: Int = 24
+
+/// Tries a copy has before it is `Busy`, which fails the case: the kernel
+/// never stops with a row part-way.
+static TRIES: Int = 50_000_000
+
+/// Rows the reader keeps a memory of, and so reads: the page may have more.
+static TRACKED: Int = 64
+
+static STACK_WORDS: Int = 1024
+unsafe static var STACK: [UInt; STACK_WORDS] = [0; STACK_WORDS]
+
+/// The page's address in this process, once root has mapped it.
+static BASE: Atomic<UInt> = Atomic(0)
+/// The page's length, which is stored before `BASE`.
+static LEN: Atomic<UInt> = Atomic(0)
+/// Bit `pid` is set for each pid whose child gives its page back, before the
+/// child is made.
+static GIVES_BACK: Atomic<Int> = Atomic(0)
+/// Bit `pid` is set for such a pid once its child is about to run, and from
+/// then on it may have a page pinned.
+static PINNING: Atomic<Int> = Atomic(0)
+static STOP: Atomic<Int> = Atomic(0)
+static FAILED: Atomic<Int> = Atomic(0)
+
+func top() unsafe -> UInt {
+    let base = ((&var STACK) as UnsafePointer<UInt>) as UInt
+    base + (STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
+}
+
+/// What the reader found wrong, as the kind it was (1 a counter that fell,
+/// 2 a pinned column another owner left, 3 a row that never stayed still, 4 a
+/// page it could not read, 5 a row whose `seq` its new owner did not move, 6 a
+/// `carry` that a wrap did not move), the row and the pid. Root finds 5 and 6. Root says it after the reader
+/// has ended: a line the reader printed itself could land inside a line of the
+/// kernel's, printed from the other core.
+static WHY: Atomic<UInt> = Atomic(0)
+static WHY_ROW: Atomic<UInt> = Atomic(0)
+static WHY_PID: Atomic<UInt> = Atomic(0)
+
+func complain(kind: UInt, row: Int, pid: UInt64) {
+    if FAILED.load() == 0 {
+        WHY.store(kind)
+        WHY_ROW.store(row as UInt)
+        WHY_PID.store(UInt.from(truncating: pid))
+        FAILED.store(1)
+    }
+}
+
+/// Core 1: copy every row of the page again and again until root says stop.
+func watch(_arg: UInt) sync -> UInt {
+    while BASE.load() == 0 {
+    }
+    let split = sizeof<UInt>() == 4
+    let base = BASE.load()
+    let header = try read_header(base, LEN.load(), split) catch {
+        complain(4, 0, 0)
+        return 1
+    }
+    let table = try find_table(base, LEN.load(), &header, KIND_PROCESSES, split) catch {
+        complain(4, 0, 0)
+        return 1
+    }
+    let rows = if table.rows < TRACKED { table.rows } else { TRACKED }
+    var pids: [UInt64; TRACKED] = [0; TRACKED]
+    var calls: [UInt64; TRACKED] = [0; TRACKED]
+    while STOP.load() == 0 && FAILED.load() == 0 {
+        var i = 0
+        while i < rows {
+            let row = try read_process_row(base, &table, i, split, TRIES) catch {
+                complain(3, i, 0)
+                return 1
+            }
+            if row.pid != 0 {
+                if pids[i] == row.pid && row.syscalls < calls[i] {
+                    complain(1, i, row.pid)
+                }
+                let bit = 1 << (row.pid as Int)
+                let unstarted = (GIVES_BACK.load() & bit) != 0 && (PINNING.load() & bit) == 0
+                if row.pid < 62 && unstarted && row.pinned != 0 {
+                    complain(2, i, row.pid)
+                }
+                pids[i] = row.pid
+                calls[i] = row.syscalls
+            }
+            i = i + 1
+        }
+    }
+    0
+}
+
+func create(system: &System, proc: &Process, image: &Memory, dests: &Pool,
+            pool: &Pool, role: UInt) -> Result<Process, SosStatus> {
+    let dst = try dests.allocate(len: REGION_LEN)
+    let child = try system.process_create(image: &image, memory: &dst)
+    let _ = move dst
+    let ev = try proc.event_create()
+    try ev.signal(bits: role)
+    try child.give(event: move ev, tag: TAG_ROLE) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    let boot = try system.mint(rights: CHILD_SYSTEM)
+    try child.give(system: move boot, tag: TAG_BOOT) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    let sibling = try pool.mint()
+    try child.give(pool: move sibling, tag: TAG_POOL, keep: CHILD_POOL) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    return move child
+}
+
+/// The process table, as root reads it.
+func table_of(base: UInt, len: UInt) -> Result<Table, SosStatus> {
+    let split = sizeof<UInt>() == 4
+    let header = try read_header(base, len, split) catch { return SosStatus.Version }
+    let table = try find_table(base, len, &header, KIND_PROCESSES, split) catch {
+        return SosStatus.Version
+    }
+    return table
+}
+
+/// Remembers each row's `seq`, and holds the row that `pid` has just taken to
+/// have moved its own since the last look (`first` only remembers).
+func owner_moved(base: UInt, table: &Table, seqs: &var [UInt32; TRACKED], pid: UInt64,
+                 first: Bool) {
+    let split = sizeof<UInt>() == 4
+    var found = false
+    var i = 0
+    while i < table.rows && i < TRACKED {
+        let row = try read_process_row(base, &table, i, split, TRIES) catch {
+            complain(3, i, pid)
+            return
+        }
+        if row.pid == pid && not first {
+            found = true
+            if (row.seq &- seqs[i]) < 2 { complain(5, i, pid) }
+        }
+        seqs[i] = row.seq
+        i = i + 1
+    }
+    if not found && not first { complain(4, 0, pid) }
+}
+
+func outlive(proc: &Process, child: &Process) -> Result<Void, SosStatus> {
+    let waiter = try proc.waiter_create()
+    try waiter.add(process: &child, key: KEY_DEATH)
+    try child.start(boot_tag: TAG_BOOT)
+    let _ = try waiter.wait()
+    return
+}
+
+@export("_start")
+func _start(boot_handle: UInt) {
+    let system = System(boot_handle: boot_handle)
+    let proc = try system.process_self() catch {
+        let _ = system.shutdown(1)
+        return
+    }
+    try run(&system, &proc) catch {
+        print("SOS statswrap: refused: {}", error)
+        let _ = system.shutdown(1)
+        return
+    }
+    let _ = system.shutdown(0)
+}
+
+func run(system: &System, proc: &Process) -> Result<Void, SosStatus> {
+    var image_rec = try proc.boot_handle_next()
+    var dests_rec = try proc.boot_handle_next()
+    var pool_rec = try proc.boot_handle_next()
+    guard let image = image_rec.take_memory() else { return SosStatus.BadImage }
+    guard let dests = dests_rec.take_pool() else { return SosStatus.BadImage }
+    guard let pool = pool_rec.take_pool() else { return SosStatus.BadImage }
+    let region = try system.stats_region_map()
+    LEN.store(region.len())
+    BASE.store(region.base)
+    let reader = try proc.thread_create(run: watch, arg: 0, stack_top: top())
+    try reader.start(core: 1)
+    let table = try table_of(region.base, region.len())
+    var seqs: [UInt32; TRACKED] = [0; TRACKED]
+    owner_moved(region.base, &table, &var seqs, 0, true)
+
+    var next = (try proc.stats()).pid + 1
+    var made = 0
+    while made < CHILDREN && FAILED.load() == 0 {
+        let gives_back = made % 2 == 1
+        if gives_back {
+            GIVES_BACK.store(GIVES_BACK.load() | (1 << (next as Int)))
+        }
+        let role = if gives_back { ROLE_RETURN } else { ROLE_STAY }
+        let child = try create(&system, &proc, &image, &dests, &pool, role)
+        let pid = (try child.stats()).pid
+        if pid != next {
+            print("SOS statswrap: child {} has pid {}, not {}", made, pid, next)
+            FAILED.store(1)
+        }
+        if gives_back {
+            PINNING.store(PINNING.load() | (1 << (next as Int)))
+        }
+        owner_moved(region.base, &table, &var seqs, pid, false)
+        let carry = get32(region.base + HEADER_CARRY)
+        try outlive(&proc, &child)
+        if sizeof<UInt>() == 4 && (get32(region.base + HEADER_CARRY) &- carry) < 2 {
+            complain(6, 0, pid)
+        }
+        next = next + 1
+        made = made + 1
+    }
+    STOP.store(1)
+    let _ = try reader.join()
+    print("SOS statswrap: {} children, one after another, beside a reader", made)
+    if FAILED.load() == 0 {
+        print("SOS statswrap: no row was torn")
+    } else {
+        print("SOS statswrap: torn: kind {}, row {}, pid {}", WHY.load(), WHY_ROW.load(),
+              WHY_PID.load())
+    }
+    let _ = try region.unmap()
+    return
+}

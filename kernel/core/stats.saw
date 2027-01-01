@@ -42,11 +42,17 @@
 
 import hal
 
-import sosabi.{StatsRow, StatsRegionHeader, STATS_REGION_VERSION,
-               PROCESS_STATS_RECORD_DOUBLEWORDS, PROCESS_STATS_SYSCALLS_SLOT,
+import sosabi.{StatsRow, PROCESS_STATS_SYSCALLS_SLOT,
                PROCESS_STATS_INTERRUPTS_SLOT, PROCESS_STATS_FAULTS_SLOT,
-               PROCESS_STATS_PID_SLOT,
-               PROCESS_STATS_PINNED_SLOT}
+               PROCESS_STATS_PID_SLOT, PROCESS_STATS_PINNED_SLOT}
+import sosstatspage.{VERSION, HEADER_BYTES, HEADER_VERSION, HEADER_HEADER_BYTES,
+                     HEADER_TABLES, HEADER_DIRECTORY, HEADER_CARRY, ENTRY_BYTES,
+                     ENTRY_KIND, ENTRY_ROW_BYTES, ENTRY_ROWS, ENTRY_LIVE,
+                     ENTRY_OFFSET, KIND_CORES, KIND_PROCESSES, KIND_THREADS,
+                     CORE_ROW_BYTES, THREAD_ROW_BYTES, PROCESS_ROW_BYTES,
+                     ROW_SYSCALLS, ROW_INTERRUPTS, ROW_FAULTS, ROW_PID,
+                     ROW_PINNED, ROW_SEQ, row_begin, row_end, bump_low,
+                     bump_split, store_counter, put32, put64}
 
 import kstats.{STATS_KEPT, STATS_PROCESSES}
 
@@ -58,9 +64,9 @@ import kcore.diag.{fatal_kernel}
 // The shape, in doublewords
 // =============================================================================
 //
-// The backing is raw doublewords and the ABI is typed structs, pinned to each
-// other by the asserts below. A reader overlays `sosabi`'s `StatsRegionHeader`
-// / `StatsRow` and reads by field name, while the writer is the trap path,
+// The backing is raw doublewords and the layout is `sosstatspage`'s, pinned to
+// the copy-out record `sosabi` publishes by the asserts below. A reader reads
+// the page by that package's offsets and rule, while the writer is the trap path,
 // which must touch one doubleword per trap: a typed read-modify-write of a
 // whole row would be four loads and four stores where one of each will do, on
 // the hottest path in the kernel. So the write side indexes by the slot
@@ -75,23 +81,25 @@ static_assert(sizeof<UInt64>() == DOUBLEWORD_BYTES,
               "a doubleword must be eight bytes for the region arithmetic")
 
 /// Doublewords in the published header.
-static HEADER_DOUBLEWORDS: Int = 4
+static HEADER_DOUBLEWORDS: Int = (HEADER_BYTES as Int) / DOUBLEWORD_BYTES
 
-static_assert(sizeof<StatsRegionHeader>() == HEADER_DOUBLEWORDS * DOUBLEWORD_BYTES,
-              "the header's doubleword count must match the struct sosabi publishes")
+/// Doublewords in one row of the process table.
+static ROW_DOUBLEWORDS: Int = (PROCESS_ROW_BYTES as Int) / DOUBLEWORD_BYTES
 
-/// Where each header field sits, in doublewords from the region's base. The
-/// order is `StatsRegionHeader`'s declaration order, which is its layout.
-static HEADER_VERSION_SLOT: Int = 0
-static HEADER_ROWS_SLOT: Int = 1
-static HEADER_ROW_BYTES_SLOT: Int = 2
-static HEADER_ROWS_OFFSET_SLOT: Int = 3
+// The write side indexes a row by the slot constants `sosabi` publishes for
+// the copy-out record, which are the first five fields of a process row.
+static_assert(PROCESS_STATS_SYSCALLS_SLOT * DOUBLEWORD_BYTES == (ROW_SYSCALLS as Int)
+              && PROCESS_STATS_INTERRUPTS_SLOT * DOUBLEWORD_BYTES == (ROW_INTERRUPTS as Int)
+              && PROCESS_STATS_FAULTS_SLOT * DOUBLEWORD_BYTES == (ROW_FAULTS as Int)
+              && PROCESS_STATS_PID_SLOT * DOUBLEWORD_BYTES == (ROW_PID as Int)
+              && PROCESS_STATS_PINNED_SLOT * DOUBLEWORD_BYTES == (ROW_PINNED as Int),
+              "the copy-out record's slots are the process row's first fields")
+static_assert(sizeof<StatsRow>() == (ROW_PINNED as Int) + DOUBLEWORD_BYTES,
+              "the copy-out record is the first five fields of a row")
 
-/// Doublewords in one row — `sosabi`'s own number, not a second one.
-static ROW_DOUBLEWORDS: Int = PROCESS_STATS_RECORD_DOUBLEWORDS
-
-static_assert(sizeof<StatsRow>() == ROW_DOUBLEWORDS * DOUBLEWORD_BYTES,
-              "a row's doubleword count must match the struct sosabi publishes")
+/// Whether a 64-bit counter is two words on this target, and so is written by
+/// the carry rule (`sosstatspage`); a 64-bit target stores it whole.
+static SPLIT: Bool = sizeof<UInt>() == 4
 
 /// Whether this build keeps the page: the stats key's level.
 public(package) static STATS_ON: Bool = STATS_KEPT == 1
@@ -252,21 +260,53 @@ public(package) func stats_row_at(row: BodyIndex) -> Int {
     column_at(stats_first(), counted, 0)
 }
 
+/// The address of doubleword `index` of the storage.
+func word_at(index: Int) unsafe -> UInt {
+    ((&var STATS_STORAGE[index]) as UnsafePointer<UInt64>) as UInt
+}
+
+/// The address of the header's `carry`, which a counter's low word wrapping
+/// brackets (`sosstatspage`'s rule).
+func carry_addr() unsafe -> UInt {
+    word_at(stats_first()) + HEADER_CARRY
+}
+
 /// Add one to the doubleword `at` of the storage, a column of the row
 /// `stats_row_at` named. The trap path's whole contact with the region.
 ///
 /// One load and one store, which is why the write side does not go through a
-/// typed overlay (see the section header above).
+/// typed overlay (see the section header above). Where a counter is two words
+/// the store is the low word's, and the high word and `carry` are touched once
+/// in 2^32 counts (`sosstatspage.bump_split`).
 public(package) func stats_bump_at(at: Int) unsafe {
     if not STATS_ON {
+        return
+    }
+    if SPLIT {
+        let counter = word_at(at)
+        if not bump_low(counter) {
+            bump_split(carry_addr(), counter)
+        }
         return
     }
     STATS_STORAGE[at] = STATS_STORAGE[at] + 1
 }
 
+/// Store a level into the doubleword `index` of the storage, by the carry
+/// rule where it is two words.
+func put_level(index: Int, value: UInt64) unsafe {
+    if SPLIT {
+        store_counter(carry_addr(), word_at(index), value)
+        return
+    }
+    STATS_STORAGE[index] = value
+}
+
 /// Read `row`'s five columns out of the region: what `ProcessOp.Stats` answers
 /// with, from the one storage rather than from a copy of it. Zeros at `off`,
-/// where the op that asks does not answer.
+/// where the op that asks does not answer. The kernel is the page's only
+/// writer and reads it under the lock the writes are made under, so it reads
+/// without the reader's rule.
 public(package) func stats_read(row: BodyIndex) unsafe -> StatsRow {
     let none = StatsRow(syscalls: 0, interrupts: 0, faults: 0, pid: 0,
                         pinned: 0)
@@ -288,25 +328,44 @@ public(package) func stats_read(row: BodyIndex) unsafe -> StatsRow {
                                              PROCESS_STATS_PINNED_SLOT)])
 }
 
-/// Zero `row`'s columns. A process create does this so a reused body never
-/// inherits its predecessor's traffic (the rule `sosabi`'s record block
-/// states). The spare row is shared and is left as it is.
-public(package) func stats_clear(row: BodyIndex) unsafe {
+/// Hand `row` to the process `pid` that now occupies its body: every column
+/// opens at zero, so that a reused body never inherits its predecessor's
+/// traffic (the rule `sosabi`'s record block states), and the pid is written
+/// with them. The row's `seq` is odd while this runs, so a reader that is
+/// copying the row takes it whole before or after and never the new pid with
+/// the old counts. The death leaves the row as it is. The spare row is shared
+/// and is left as it is.
+public(package) func stats_open(row: BodyIndex, pid: UInt64) unsafe {
     if not STATS_ON {
         return
     }
     if not row_ok(row) {
-        fatal_kernel("stats were cleared for a process body with no row", row as UInt)
+        fatal_kernel("a process was opened in a body with no stats row",
+                     row as UInt)
         return
     }
     if row >= STATS_ROWS {
         return
     }
-    let first = stats_first()
-    STATS_STORAGE[column_at(first, row, PROCESS_STATS_SYSCALLS_SLOT)] = 0
-    STATS_STORAGE[column_at(first, row, PROCESS_STATS_INTERRUPTS_SLOT)] = 0
-    STATS_STORAGE[column_at(first, row, PROCESS_STATS_FAULTS_SLOT)] = 0
-    STATS_STORAGE[column_at(first, row, PROCESS_STATS_PINNED_SLOT)] = 0
+    let at = column_at(stats_first(), row, 0)
+    let seq = word_at(at) + ROW_SEQ
+    row_begin(seq)
+    put64(word_at(at + PROCESS_STATS_SYSCALLS_SLOT), 0, SPLIT)
+    put64(word_at(at + PROCESS_STATS_INTERRUPTS_SLOT), 0, SPLIT)
+    put64(word_at(at + PROCESS_STATS_FAULTS_SLOT), 0, SPLIT)
+    put64(word_at(at + PROCESS_STATS_PID_SLOT), pid, SPLIT)
+    put64(word_at(at + PROCESS_STATS_PINNED_SLOT), 0, SPLIT)
+    // The fields after the five: mapped and run_ended, then the word of `seq`
+    // and `life`, `threads` and `status`, `started` and the label.
+    var d = PROCESS_STATS_PINNED_SLOT + 1
+    while d < ROW_DOUBLEWORDS {
+        if (d * DOUBLEWORD_BYTES) as UInt != ROW_SEQ {
+            put64(word_at(at + d), 0, SPLIT)
+        }
+        d = d + 1
+    }
+    put32(seq + 4, 0)
+    row_end(seq)
 }
 
 /// Raise `row`'s `pinned` column by `bytes`: a `Pin` by the process in the
@@ -321,7 +380,7 @@ public(package) func stats_pin_raise(row: BodyIndex, bytes: UInt) unsafe {
         return
     }
     let at = column_at(stats_first(), counted_row(row), PROCESS_STATS_PINNED_SLOT)
-    STATS_STORAGE[at] = STATS_STORAGE[at] + (bytes as UInt64)
+    put_level(at, STATS_STORAGE[at] + (bytes as UInt64))
 }
 
 /// Lower `row`'s `pinned` column by `bytes`: an `Unpin` of an allocation the
@@ -341,46 +400,39 @@ public(package) func stats_pin_lower(row: BodyIndex, bytes: UInt) unsafe {
         fatal_kernel("an unpin lowered a pinned column below zero", row as UInt)
         return
     }
-    STATS_STORAGE[at] = STATS_STORAGE[at] - (bytes as UInt64)
-}
-
-/// Write `pid` into `row`'s pid column: the process now occupying the body.
-/// A create does this after `stats_clear`, and the death leaves it in place.
-/// The spare row is shared and names no one.
-public(package) func stats_name(row: BodyIndex, pid: UInt64) unsafe {
-    if not STATS_ON {
-        return
-    }
-    if not row_ok(row) {
-        fatal_kernel("a pid was written to a process body with no stats row",
-                     row as UInt)
-        return
-    }
-    if row >= STATS_ROWS {
-        return
-    }
-    STATS_STORAGE[column_at(stats_first(), row, PROCESS_STATS_PID_SLOT)] = pid
+    put_level(at, STATS_STORAGE[at] - (bytes as UInt64))
 }
 
 // =============================================================================
 // Publishing
 // =============================================================================
 
-/// Write the header, once, before anything can count.
+/// Write the header and the directory, once, before anything can count.
 ///
 /// A boot-time write rather than a static initializer, because an all-zero
 /// static is zerofill and a non-zero one is not: declaring the version would
 /// move the whole region, every row of it, out of `.bss` and into the image.
-/// A few stores at boot buy that back.
+/// A few stores at boot buy that back. The directory names the three kinds of
+/// table the layout has; the process table has the rows, and the others have
+/// none yet.
 public(package) func stats_publish() unsafe {
     if not STATS_ON {
         return
     }
-    let first = stats_first()
-    STATS_STORAGE[first + HEADER_VERSION_SLOT] = STATS_REGION_VERSION
-    STATS_STORAGE[first + HEADER_ROWS_SLOT] = STATS_ROWS as UInt64
-    let row_bytes = ROW_DOUBLEWORDS * DOUBLEWORD_BYTES
-    let rows_offset = HEADER_DOUBLEWORDS * DOUBLEWORD_BYTES
-    STATS_STORAGE[first + HEADER_ROW_BYTES_SLOT] = row_bytes as UInt64
-    STATS_STORAGE[first + HEADER_ROWS_OFFSET_SLOT] = rows_offset as UInt64
+    let page = word_at(stats_first())
+    put64(page + HEADER_VERSION, VERSION, SPLIT)
+    put64(page + HEADER_HEADER_BYTES, HEADER_BYTES as UInt64, SPLIT)
+    put32(page + HEADER_TABLES, 3)
+    let cores = page + HEADER_DIRECTORY
+    put32(cores + ENTRY_KIND, KIND_CORES)
+    put32(cores + ENTRY_ROW_BYTES, CORE_ROW_BYTES as UInt32)
+    let processes = cores + ENTRY_BYTES
+    put32(processes + ENTRY_KIND, KIND_PROCESSES)
+    put32(processes + ENTRY_ROW_BYTES, PROCESS_ROW_BYTES as UInt32)
+    put32(processes + ENTRY_ROWS, STATS_ROWS as UInt32)
+    put32(processes + ENTRY_LIVE, STATS_ROWS as UInt32)
+    put64(processes + ENTRY_OFFSET, HEADER_BYTES as UInt64, SPLIT)
+    let threads = processes + ENTRY_BYTES
+    put32(threads + ENTRY_KIND, KIND_THREADS)
+    put32(threads + ENTRY_ROW_BYTES, THREAD_ROW_BYTES as UInt32)
 }

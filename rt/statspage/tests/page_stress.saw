@@ -1,0 +1,201 @@
+// The reader's rule against the writer's, on two threads, as they meet on a
+// 32-bit board: every 64-bit field is two words (`split`), and the host's
+// memory is as weak as the board's.
+//
+// The writer makes and replaces a row over and over (`row_begin`, the fields
+// stored one word at a time, `row_end`), and carries a counter through the
+// wrap of its low word over and over (`bump_split`, and `store_counter` to put
+// the counter just short of the next one). The reader copies both rows by the
+// rule as often as it can until the writer is done. A row of the first kind
+// has one value in all its fields, so a copy of two writes shows; a counter
+// only rises, so a copy of a wrap that took the new low word with the old high
+// word, or the other way, shows as a fall. How often the reader copied is the
+// host's business and nothing here asserts it.
+
+
+import std.thread.{Thread}
+import sosstatspage.{HEADER_BYTES, HEADER_CARRY, HEADER_DIRECTORY, HEADER_HEADER_BYTES,
+                     HEADER_TABLES, HEADER_VERSION, ENTRY_BYTES, ENTRY_KIND,
+                     ENTRY_ROW_BYTES, ENTRY_ROWS, ENTRY_OFFSET, KIND_PROCESSES,
+                     PROCESS_ROW_BYTES, ROW_FAULTS, ROW_INTERRUPTS, ROW_LIFE,
+                     ROW_MAPPED, ROW_PID, ROW_PINNED, ROW_RUN_ENDED, ROW_SEQ,
+                     ROW_STARTED, ROW_STATUS, ROW_SYSCALLS, ROW_THREADS, VERSION,
+                     Table, bump_split, find_table, get32, put32, put64, read_header,
+                     read_process_row, row_begin, row_end, store_counter}
+
+static WORDS: Int = 128
+unsafe static var PAGE: [UInt64; WORDS] = [0; WORDS]
+
+/// The bytes the page is mapped over.
+static PAGE_BYTES: UInt = 1024
+static_assert(WORDS * 8 == 1024, "the page is `PAGE_BYTES` long")
+
+/// Row 0 is replaced, row 1 is a counter.
+static REPLACED: Int = 0
+static COUNTER: Int = 1
+
+/// The writer's rounds: each replaces row 0 once and takes the counter one
+/// wrap further.
+static ROUNDS: Int = 1_000_000
+
+/// Tries a read has before it says `Busy`, which this test treats as a
+/// failure: the writer is never stopped.
+static TRIES: Int = 100_000_000
+
+/// The first word below a wrap of the low half, as a counter's low word.
+static NEAR_WRAP: UInt64 = 0xFFFF_FFFE
+
+static DONE: Atomic<Int> = Atomic(0)
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func base() unsafe -> UInt {
+    ((&var PAGE) as UnsafePointer<UInt64>) as UInt
+}
+
+func row_at(index: Int) unsafe -> UInt {
+    base() + HEADER_BYTES + (index as UInt) * PROCESS_ROW_BYTES
+}
+
+func lay() unsafe {
+    let b = base()
+    put64(b + HEADER_VERSION, VERSION, false)
+    put64(b + HEADER_HEADER_BYTES, HEADER_BYTES as UInt64, false)
+    put32(b + HEADER_TABLES, 1)
+    let entry = b + HEADER_DIRECTORY
+    put32(entry + ENTRY_KIND, KIND_PROCESSES)
+    put32(entry + ENTRY_ROW_BYTES, PROCESS_ROW_BYTES as UInt32)
+    put32(entry + ENTRY_ROWS, 2)
+    put64(entry + ENTRY_OFFSET, HEADER_BYTES as UInt64, false)
+}
+
+/// Row 0 as a writer that changes hands makes it: every field one value `v`
+/// away from the others' (the high word of the 64-bit ones too, so that a
+/// copy of two writes differs in both words).
+func replace(v: UInt64) unsafe {
+    let row = row_at(REPLACED)
+    let high = v << 32
+    row_begin(row + ROW_SEQ)
+    put64(row + ROW_SYSCALLS, v | high, true)
+    put64(row + ROW_INTERRUPTS, (v + 1) | high, true)
+    put64(row + ROW_FAULTS, (v + 2) | high, true)
+    put64(row + ROW_PID, (v + 3) | high, true)
+    put64(row + ROW_PINNED, (v + 4) | high, true)
+    put64(row + ROW_MAPPED, (v + 5) | high, true)
+    put64(row + ROW_RUN_ENDED, (v + 6) | high, true)
+    put64(row + ROW_STARTED, (v + 7) | high, true)
+    put32(row + ROW_LIFE, v as UInt32)
+    put32(row + ROW_THREADS, (v + 1) as UInt32)
+    put32(row + ROW_STATUS, (v + 2) as UInt32)
+    row_end(row + ROW_SEQ)
+}
+
+/// The counter of row 1, brought just short of the wrap of `round`'s epoch and
+/// taken through it.
+func wrap(round: Int) unsafe {
+    let row = row_at(COUNTER)
+    let carry = base() + HEADER_CARRY
+    // The level store that changes the high word and lowers the low one (the
+    // counter after the last wrap is 2 into its epoch), then the one that
+    // leaves the high word alone.
+    let epoch = (round as UInt64) * 2
+    store_counter(carry, row + ROW_SYSCALLS, epoch << 32)
+    store_counter(carry, row + ROW_SYSCALLS, (epoch << 32) | NEAR_WRAP)
+    var n = 0
+    while n < 4 {
+        bump_split(carry, row + ROW_SYSCALLS)
+        n = n + 1
+    }
+}
+
+func write(b: UInt) unsafe {
+    var round = 1
+    while round <= ROUNDS {
+        replace(round as UInt64)
+        wrap(round)
+        round = round + 1
+    }
+    DONE.store(1)
+}
+
+/// The reader stops at the first thing it finds wrong and says it; the test
+/// fails on its own thread, after the writer is joined.
+static FAILED: Atomic<Int> = Atomic(0)
+
+func fail(what: String) {
+    print("failed: {what}")
+    FAILED.store(1)
+    DONE.store(1)
+}
+
+func read_loop() unsafe -> Int {
+    let h = try! read_header(base(), PAGE_BYTES, true)
+    let table = try! find_table(base(), PAGE_BYTES, &h, KIND_PROCESSES, true)
+    var seen: UInt64 = 0
+    var reads = 0
+    while DONE.load() == 0 {
+        let r = match read_process_row(base(), &table, REPLACED, true, TRIES) {
+            case Ok(row) -> row,
+            case Err(_) -> {
+                fail("a row of a writer that never stops was Busy")
+                return reads
+            },
+        }
+        let v = r.life as UInt64
+        // One write's row: the low words are one value `v` apart, and so are
+        // the high words, which are the low's.
+        let whole = (r.syscalls & 0xFFFF_FFFF)
+        let ok = (r.syscalls == (whole | (whole << 32))
+                  && r.interrupts == r.syscalls + 1 && r.faults == r.syscalls + 2
+                  && r.pid == r.syscalls + 3 && r.pinned == r.syscalls + 4
+                  && r.mapped == r.syscalls + 5 && r.run_ended == r.syscalls + 6
+                  && r.started == r.syscalls + 7
+                  && r.threads == r.life + 1 && r.status == r.life + 2
+                  && whole == v)
+        if not ok && r.seq != 0 {
+            fail("a torn row: syscalls {r.syscalls} interrupts {r.interrupts} life {r.life} pid {r.pid}")
+            return reads
+        }
+        let c = match read_process_row(base(), &table, COUNTER, true, TRIES) {
+            case Ok(row) -> row,
+            case Err(_) -> {
+                fail("the counter's row was Busy")
+                return reads
+            },
+        }
+        if c.syscalls < seen {
+            fail("a torn counter: {c.syscalls} after {seen}")
+            return reads
+        }
+        seen = c.syscalls
+        reads = reads + 2
+    }
+    reads
+}
+
+func main() unsafe {
+    lay()
+    let b = base()
+    var writer = try! Thread.spawn { [b] in
+        write(b)
+    }
+    let b2 = base()
+    var second = try! Thread.spawn { [b2] in
+        read_loop()
+    }
+    let reads = read_loop()
+    let _ = second.join()
+    let _ = writer.join()
+    check(FAILED.load() == 0, "the reader found a row or a counter torn")
+    check(reads > 0, "the reader read")
+    let header = try! read_header(base(), PAGE_BYTES, true)
+    let table = try! find_table(base(), PAGE_BYTES, &header, KIND_PROCESSES, true)
+    let counter = (try! read_process_row(base(), &table, COUNTER, true, 4)).syscalls
+    check(counter >= (((ROUNDS * 2) as UInt64) << 32), "the counter went through every wrap")
+    check(get32(base() + HEADER_CARRY) % 2 == 0, "the writer left carry even")
+}

@@ -1,0 +1,446 @@
+//! The stats page: its layout, the reader's rule and the writer's.
+//!
+//! The kernel keeps one page of counters that a process maps read-only. All
+//! fields are little-endian and aligned to their size, every table begins at
+//! an 8-byte boundary, and a 64-bit field is two 32-bit words, low first, on a
+//! 32-bit board. Unused bytes are zero.
+//!
+//! # The page
+//!
+//! A header of `HEADER_BYTES` at offset 0, then the tables a directory in the
+//! header names, each by kind, row size, row count and offset from the page's
+//! base. A reader takes sizes and places from the directory, reads the fields
+//! it knows (those below the table's `row_bytes`), and ignores the rest. A
+//! row gets a field at its end and a larger `row_bytes`, a table is added with
+//! a new kind, the header grows at its end, each raises `revision`; `version`
+//! changes only for a break, and a reader that finds another refuses it with
+//! an error.
+//!
+//! # The rule
+//!
+//! The writer is the kernel, one core at a time under its lock, and a reader
+//! is any process on any core. A trap's count is one store of the counter's
+//! low word and nothing else. Two words guard the rest:
+//!
+//! - A row's `seq` is odd while the row changes hands: the writer adds one
+//!   (odd), fences, stores the row's fields, fences, adds one (even). A reader
+//!   takes a row only when `seq` is the same even word before and after it
+//!   copied the fields.
+//! - The header's `carry` is odd while a 64-bit counter's low word wraps on a
+//!   board whose words are 32 bits: the writer adds one (odd), fences, stores
+//!   the low word and the high word, fences, adds one (even). A reader takes a
+//!   row only when `carry` is the same even word before and after too.
+//!
+//! The reader tries a bounded number of times and then answers `Busy`, since
+//! a writer that stopped with a word odd would otherwise hold it for ever.
+//! The order of the words in a store, the fences and the compare are the whole
+//! of the rule. The tests hold each of them but two, which no run on a host has
+//! shown: the reader's second fence, and a `carry` that went once around during
+//! a copy and is even again.
+
+import std.atomic.{fence}
+
+// =============================================================================
+// The layout
+// =============================================================================
+
+/// The layout version this build writes and reads. A reader that finds another
+/// refuses it (`PageError.Version`).
+public static VERSION: UInt64 = 3
+
+/// Bytes in the header, and where the first table may begin.
+public static HEADER_BYTES: UInt = 256
+
+// The header's fields, by byte offset from the page's base.
+public static HEADER_VERSION: UInt = 0
+/// Rises when something is added. A reader may ignore it.
+public static HEADER_REVISION: UInt = 8
+/// The header's own length, at least `HEADER_BYTES`; the first table begins at
+/// or after it.
+public static HEADER_HEADER_BYTES: UInt = 16
+/// 0 none, 1 sampled, 2 exact: how the run columns are kept.
+public static HEADER_ACCOUNTING: UInt = 24
+/// The rate of the counter every run and start column is in, per second, or 0
+/// where nothing is kept in it.
+public static HEADER_COUNTER_HZ: UInt = 32
+/// Even normally; odd while a 64-bit counter's low word wraps (`bump_split`).
+public static HEADER_CARRY: UInt = 40
+/// Entries in the directory, at most `DIRECTORY_MAX`.
+public static HEADER_TABLES: UInt = 44
+/// Threads the page has no row for.
+public static HEADER_THREADS_UNSEEN: UInt = 48
+/// Reserved, 0.
+public static HEADER_NOW_AT_START: UInt = 56
+/// The directory: `DIRECTORY_MAX` entries of `ENTRY_BYTES`.
+public static HEADER_DIRECTORY: UInt = 64
+
+/// Entries the directory has room for.
+public static DIRECTORY_MAX: Int = 6
+/// Bytes in a directory entry.
+public static ENTRY_BYTES: UInt = 32
+
+// A directory entry's fields, by byte offset from the entry.
+public static ENTRY_KIND: UInt = 0
+public static ENTRY_ROW_BYTES: UInt = 4
+public static ENTRY_ROWS: UInt = 8
+/// An upper bound on the rows that have ever been used, at most `rows`. A
+/// build that does not follow which rows were used says `rows`, so a reader
+/// may skip the rows past `live` and must read all of them when it is `rows`:
+/// it is never a count of rows in use (a row of a process that ended is still
+/// a row, and `life` says which).
+public static ENTRY_LIVE: UInt = 12
+/// From the page's base. 0 for a table that has no rows.
+public static ENTRY_OFFSET: UInt = 16
+
+/// A table's kind, as a directory entry says it.
+public static KIND_CORES: UInt32 = 1
+public static KIND_PROCESSES: UInt32 = 2
+public static KIND_THREADS: UInt32 = 3
+
+/// A core row's bytes: `idle` (8) and `stint` (8).
+public static CORE_ROW_BYTES: UInt = 16
+/// A thread row's bytes: `id`, `pid`, `run`, `stint` (8 each), `seq` (4),
+/// `level`, `core` and `flags` (1, 1 and 2).
+public static THREAD_ROW_BYTES: UInt = 40
+/// Where a thread row's `seq` is.
+public static THREAD_ROW_SEQ: UInt = 32
+
+/// A process row's bytes.
+public static PROCESS_ROW_BYTES: UInt = 96
+
+// A process row's fields, by byte offset from the row.
+public static ROW_SYSCALLS: UInt = 0
+public static ROW_INTERRUPTS: UInt = 8
+public static ROW_FAULTS: UInt = 16
+public static ROW_PID: UInt = 24
+/// A level: the bytes this process has pinned.
+public static ROW_PINNED: UInt = 32
+/// A level: the bytes this process has mapped.
+public static ROW_MAPPED: UInt = 40
+/// What the process's ended threads had run, in counter units.
+public static ROW_RUN_ENDED: UInt = 48
+public static ROW_SEQ: UInt = 56
+public static ROW_LIFE: UInt = 60
+/// Live threads.
+public static ROW_THREADS: UInt = 64
+public static ROW_STATUS: UInt = 68
+public static ROW_STARTED: UInt = 72
+public static ROW_LABEL: UInt = 80
+/// Bytes in a process row's label, zero-padded.
+public static LABEL_BYTES: UInt = 16
+
+static_assert(ROW_LABEL + LABEL_BYTES == PROCESS_ROW_BYTES,
+              "a process row ends with its label")
+static_assert(HEADER_DIRECTORY + (DIRECTORY_MAX as UInt) * ENTRY_BYTES <= HEADER_BYTES,
+              "the directory fits the header")
+static_assert(PROCESS_ROW_BYTES % 8 == 0 && HEADER_BYTES % 8 == 0,
+              "every table begins at an 8-byte boundary")
+
+// =============================================================================
+// Words in the page
+// =============================================================================
+//
+// Every access to a word that the other side may change is volatile: the 32-bit
+// words and the halves of a counter are 32-bit accesses, so that the compiler
+// neither merges the two halves of a counter into one 64-bit access (which
+// would hide a tear the rule exists for on a 32-bit board) nor reads a word
+// once that must be read twice; on a board whose words are 64 bits a counter
+// is one 64-bit volatile access, which is a single instruction there and so
+// is never torn. Ordering between the words is the fences'.
+
+/// The 32-bit word at `at`. `at` is an address in the page, 4-byte aligned.
+public func get32(at: UInt) unsafe -> UInt32 {
+    UnsafeMemory<UInt32, Device>(at).read()
+}
+
+/// Store the 32-bit word at `at`.
+public func put32(at: UInt, value: UInt32) unsafe {
+    UnsafeMemory<UInt32, Device>(at).write(value)
+}
+
+/// The 64-bit field at `at`, 8-byte aligned: two words, low first, when
+/// `split` (a board whose words are 32 bits), else one access.
+public func get64(at: UInt, split: Bool) unsafe -> UInt64 {
+    if split {
+        let low = get32(at) as UInt64
+        let high = get32(at + 4) as UInt64
+        return low | (high << 32)
+    }
+    UnsafeMemory<UInt64, Device>(at).read()
+}
+
+/// Store the 64-bit field at `at`, low word first when `split`. Under the
+/// rule the writer brackets a store whose high word changes with `carry`
+/// (`store_counter`); this is the plain store a row's fields get inside the
+/// bracket of the row's `seq`.
+public func put64(at: UInt, value: UInt64, split: Bool) unsafe {
+    if split {
+        put32(at, (value & 0xFFFF_FFFF) as UInt32)
+        put32(at + 4, (value >> 32) as UInt32)
+        return
+    }
+    UnsafeMemory<UInt64, Device>(at).write(value)
+}
+
+// =============================================================================
+// The writer's half
+// =============================================================================
+
+/// A row's `seq` before its fields change hands: odd from here on.
+public func row_begin(seq_at: UInt) unsafe {
+    put32(seq_at, get32(seq_at) &+ 1)
+    fence(order: .Release)
+}
+
+/// A row's `seq` after its fields are stored: even again, and different.
+public func row_end(seq_at: UInt) unsafe {
+    fence(order: .Release)
+    put32(seq_at, get32(seq_at) &+ 1)
+}
+
+/// Store the counter at `at`, 64 bits in two words, so that a reader never
+/// takes a value the counter did not hold: a store that leaves the high word
+/// alone is one store of the low word, and one that changes it is bracketed by
+/// `carry`. `carry_at` is the header's `carry`.
+public func store_counter(carry_at: UInt, at: UInt, value: UInt64) unsafe {
+    let low = (value & 0xFFFF_FFFF) as UInt32
+    let high = (value >> 32) as UInt32
+    if get32(at + 4) == high {
+        put32(at, low)
+        return
+    }
+    row_begin(carry_at)
+    put32(at, low)
+    put32(at + 4, high)
+    row_end(carry_at)
+}
+
+/// Add one to the low word of the counter at `at` and answer true, or leave it
+/// and answer false when it would wrap: one load, one compare and one store,
+/// which is the trap path of a board whose words are 32 bits all but once in
+/// 2^32 counts. The caller then takes `bump_split`, and only there needs the
+/// address of `carry`.
+public func bump_low(at: UInt) unsafe -> Bool {
+    let low = get32(at)
+    if low == 0xFFFF_FFFF {
+        return false
+    }
+    put32(at, low + 1)
+    return true
+}
+
+/// Add one to the counter at `at`, whose low word may wrap, which `carry`
+/// brackets.
+public func bump_split(carry_at: UInt, at: UInt) unsafe {
+    if bump_low(at) {
+        return
+    }
+    row_begin(carry_at)
+    put32(at, 0)
+    put32(at + 4, get32(at + 4) &+ 1)
+    row_end(carry_at)
+}
+
+// =============================================================================
+// The reader's half
+// =============================================================================
+
+/// Why the page could not be read.
+public enum PageError {
+    /// The page is another version than this build reads, the one it found.
+    case Version(found: UInt64),
+    /// The header or a table says what this build cannot take: a header
+    /// shorter than this build's, more directory entries than there is room
+    /// for, a table that begins inside the header, past the mapping, not on an
+    /// 8-byte boundary or whose rows are too short for the fields a reader
+    /// needs of them (`seq`).
+    case Layout,
+    /// A row stayed odd for every try: its writer stopped, or is so slow that
+    /// a try never found it still.
+    case Busy,
+}
+
+/// What the header says, beyond the directory.
+public struct Header {
+    public version: UInt64,
+    public revision: UInt64,
+    public header_bytes: UInt64,
+    public accounting: UInt64,
+    public counter_hz: UInt64,
+    public tables: Int,
+    public threads_unseen: UInt64,
+}
+
+/// A table, as its directory entry describes it.
+public struct Table {
+    public kind: UInt32,
+    public row_bytes: UInt,
+    public rows: Int,
+    public live: Int,
+    /// From the page's base.
+    public offset: UInt,
+}
+
+/// A process row copied out of the page. A field the table's `row_bytes` does
+/// not reach reads 0.
+public struct ProcessRow {
+    public syscalls: UInt64,
+    public interrupts: UInt64,
+    public faults: UInt64,
+    public pid: UInt64,
+    public pinned: UInt64,
+    public mapped: UInt64,
+    public run_ended: UInt64,
+    public seq: UInt32,
+    public life: UInt32,
+    public threads: UInt32,
+    public status: UInt32,
+    public started: UInt64,
+    public label: [UInt8; 16],
+}
+
+/// The header of the page at `base`, which the mapping `len` bytes long holds,
+/// or why it cannot be read. The version is the first word read, so a page of
+/// another layout is refused by its version whatever else it holds, and a
+/// mapping too short for the header is refused before anything is read.
+public func read_header(base: UInt, len: UInt,
+                        split: Bool) unsafe -> Result<Header, PageError> {
+    if len < HEADER_BYTES {
+        return PageError.Layout
+    }
+    let version = get64(base + HEADER_VERSION, split)
+    if version != VERSION {
+        return PageError.Version(found: version)
+    }
+    let header_bytes = get64(base + HEADER_HEADER_BYTES, split)
+    // Compared before it is an `Int`, which may be as short as the word.
+    let tables = get32(base + HEADER_TABLES)
+    let odd = header_bytes < (HEADER_BYTES as UInt64) || header_bytes > (len as UInt64)
+    if odd || tables > (DIRECTORY_MAX as UInt32) {
+        return PageError.Layout
+    }
+    return Header(version: version,
+                  revision: get64(base + HEADER_REVISION, split),
+                  header_bytes: header_bytes,
+                  accounting: get64(base + HEADER_ACCOUNTING, split),
+                  counter_hz: get64(base + HEADER_COUNTER_HZ, split),
+                  tables: tables as Int,
+                  threads_unseen: get64(base + HEADER_THREADS_UNSEEN, split))
+}
+
+/// The least a row of a table of `kind` has to be: what holds the word of its
+/// own that a reader checks (`seq`), or its last field for a kind that has
+/// none. A kind this build does not know has no least.
+func least_row_bytes(kind: UInt32) -> UInt {
+    if kind == KIND_PROCESSES {
+        return ROW_SEQ + 4
+    }
+    if kind == KIND_THREADS {
+        return THREAD_ROW_SEQ + 4
+    }
+    if kind == KIND_CORES {
+        return CORE_ROW_BYTES
+    }
+    return 0
+}
+
+/// The table of `kind` in the directory of the page at `base`, which the
+/// mapping `len` bytes long holds, and whose header is `header`: its entry, or
+/// a table of no rows when the directory has none. A table with rows is
+/// refused (`Layout`) unless every row lies inside the mapping and after the
+/// header, the table is on an 8-byte boundary, and a row is a whole number of
+/// 8-byte words long and long enough to hold the word a reader checks, so that
+/// a page that lies about itself cannot make a reader fault, or take a row
+/// that is always "still".
+public func find_table(base: UInt, len: UInt, header: &Header, kind: UInt32,
+                       split: Bool) unsafe -> Result<Table, PageError> {
+    var i = 0
+    while i < header.tables {
+        let entry = base + HEADER_DIRECTORY + (i as UInt) * ENTRY_BYTES
+        if get32(entry + ENTRY_KIND) == kind {
+            let row_bytes = get32(entry + ENTRY_ROW_BYTES) as UInt
+            let rows = get32(entry + ENTRY_ROWS)
+            let offset = get64(entry + ENTRY_OFFSET, split)
+            if rows > 0 {
+                let first = header.header_bytes
+                if offset < first || offset >= (len as UInt64) || offset % 8 != 0 {
+                    return PageError.Layout
+                }
+                if row_bytes < least_row_bytes(kind) || row_bytes % 8 != 0 {
+                    return PageError.Layout
+                }
+                let room = (len as UInt64) - offset
+                if (rows as UInt64) > room / (row_bytes as UInt64) {
+                    return PageError.Layout
+                }
+            }
+            // No more than `rows`, which the mapping holds.
+            let live = get32(entry + ENTRY_LIVE).min(rows)
+            return Table(kind: kind, row_bytes: row_bytes, rows: rows as Int,
+                         live: live as Int,
+                         offset: offset as UInt)
+        }
+        i = i + 1
+    }
+    return Table(kind: kind, row_bytes: 0, rows: 0, live: 0, offset: 0)
+}
+
+/// The field at `at` of a row whose table has `row_bytes`, 0 where the table's
+/// rows end before it: a reader takes the fields it knows that the table has.
+func field64(row: UInt, row_bytes: UInt, at: UInt, split: Bool) unsafe -> UInt64 {
+    if at + 8 > row_bytes {
+        return 0
+    }
+    get64(row + at, split)
+}
+
+func field32(row: UInt, row_bytes: UInt, at: UInt) unsafe -> UInt32 {
+    if at + 4 > row_bytes {
+        return 0
+    }
+    get32(row + at)
+}
+
+/// A row of the page at `base`, `index` rows into `table`, copied by the rule:
+/// the copy is the row as it stood between two writes, or `Busy` when `tries`
+/// tries did not find it still. `index` is below `table.rows`. A field the
+/// table's rows are too short to hold reads 0.
+public func read_process_row(base: UInt, table: &Table, index: Int, split: Bool,
+                             tries: Int) unsafe -> Result<ProcessRow, PageError> {
+    let row = base + table.offset + (index as UInt) * table.row_bytes
+    var left = tries
+    while left > 0 {
+        left = left - 1
+        let carry_before = get32(base + HEADER_CARRY)
+        let seq_before = field32(row, table.row_bytes, ROW_SEQ)
+        fence(order: .Acquire)
+        var copy = ProcessRow(
+            syscalls: field64(row, table.row_bytes, ROW_SYSCALLS, split),
+            interrupts: field64(row, table.row_bytes, ROW_INTERRUPTS, split),
+            faults: field64(row, table.row_bytes, ROW_FAULTS, split),
+            pid: field64(row, table.row_bytes, ROW_PID, split),
+            pinned: field64(row, table.row_bytes, ROW_PINNED, split),
+            mapped: field64(row, table.row_bytes, ROW_MAPPED, split),
+            run_ended: field64(row, table.row_bytes, ROW_RUN_ENDED, split),
+            seq: seq_before,
+            life: field32(row, table.row_bytes, ROW_LIFE),
+            threads: field32(row, table.row_bytes, ROW_THREADS),
+            status: field32(row, table.row_bytes, ROW_STATUS),
+            started: field64(row, table.row_bytes, ROW_STARTED, split),
+            label: [0; 16])
+        var b: UInt = 0
+        while b < LABEL_BYTES && ROW_LABEL + b < table.row_bytes {
+            copy.label[b as Int] = UnsafeMemory<UInt8, Device>(row + ROW_LABEL + b).read()
+            b = b + 1
+        }
+        fence(order: .Acquire)
+        let seq_after = field32(row, table.row_bytes, ROW_SEQ)
+        let carry_after = get32(base + HEADER_CARRY)
+        let still_seq = seq_before == seq_after && (seq_before & 1) == 0
+        let still_carry = carry_before == carry_after && (carry_before & 1) == 0
+        if still_seq && still_carry {
+            return copy
+        }
+    }
+    return PageError.Busy
+}

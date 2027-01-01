@@ -1883,8 +1883,9 @@ An edit of one file. `old` must match the file once.
   source of the kernel module.
 - `package` -- path, optional. The package that holds the file. The case is
   built in a copy of the tree with the edit in it.
-- `module` -- string, optional, `"hal"` or `"sosabi"`. The kernel module that
-  holds it. With neither `package` nor `module` the file is the kernel's core.
+- `module` -- string, optional, `"hal"`, `"sosabi"` or `"sosstatspage"`. The
+  kernel module that holds it. With neither `package` nor `module` the file is
+  the kernel's core.
 - `old` -- string, required but with `whole`. The text the edit takes out.
 - `new` -- string, required but with `whole`. The text it puts there.
 - `whole` -- path, optional, with `package` and in place of `old` and `new`.
