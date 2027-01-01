@@ -3,6 +3,7 @@
 
 import procproto.{ARG_MAX, Areas, BLOCK_MAX, Errno, FD_ROOM, FLAG_EXEC, FLAG_FOREGROUND, RECORD_FOREGROUND, RECORD_HEADER_BYTES,
                   read_record, FLAG_SETPGROUP, FLAG_SETSID, ProcRequest, Reply}
+import procproto.{BlockBuilder}
 import procserve.bench.{Plan, Rig}
 import procserve.core.{PID_LIMIT}
 
@@ -452,7 +453,58 @@ func a_start_in_the_front_needs_a_group_to_lead() {
     clean(&r, "exec and foreground")
 }
 
+/// A plan whose only argument is `name`.
+func named(name: String) -> Plan {
+    var b = try! BlockBuilder(cwd: "/")
+    try! b.arg(name)
+    Plan.of(&b, &Vector<Int>())
+}
+
+/// A plan of the arguments `first` and then `second`.
+func program_and_argument(first: String, second: String) -> Plan {
+    var b = try! BlockBuilder(cwd: "/")
+    try! b.arg(first)
+    try! b.arg(second)
+    Plan.of(&b, &Vector<Int>())
+}
+
+/// What the child is named by: the last bytes of its program's name after its
+/// last slash, never an argument, as they are, and none for a name of none.
+func a_child_is_labelled_by_its_programs_last_component() {
+    var r = Rig.new()
+    let init_pid = r.boot()
+    let conn = r.conn_of(init_pid)
+    let s = r.spawn(conn, &program_and_argument("/bin/ls", "secret"), 0)
+    check(r.reply(&s) == Reply.with_id(2), "pid 2")
+    let a = r.core.host.made.len() - 1
+    check(r.core.host.made[a].label_len == 2 && r.core.host.made[a].label[0] == 0x6C
+          && r.core.host.made[a].label[1] == 0x73,
+          "a path gives its last component, and no argument is in it")
+    let t = r.spawn(conn, &named("/a/very-long-program-name"), 0)
+    check(r.reply(&t) == Reply.with_id(3), "pid 3")
+    let b = r.core.host.made.len() - 1
+    check(r.core.host.made[b].label_len == 15 && r.core.host.made[b].label[0] == 0x6E
+          && r.core.host.made[b].label[14] == 0x65,
+          "a long name is cut to its last 15 bytes")
+    let u = r.spawn(conn, &named("prog"), 0)
+    check(r.reply(&u) == Reply.with_id(4), "pid 4")
+    let c = r.core.host.made.len() - 1
+    check(r.core.host.made[c].label_len == 4 && r.core.host.made[c].label[3] == 0x67,
+          "a name with no slash is the label as it is")
+    let v = r.spawn(conn, &named("/bin/"), 0)
+    check(r.reply(&v) == Reply.with_id(5), "pid 5")
+    let d = r.core.host.made.len() - 1
+    check(r.core.host.made[d].label_len == 0, "a path that ends in a slash names nothing")
+    let w = r.spawn(conn, &named("/mnt/data/projects/build/output/worker"), 0)
+    check(r.reply(&w) == Reply.with_id(6), "pid 6")
+    let e = r.core.host.made.len() - 1
+    check(r.core.host.made[e].label_len == 6 && r.core.host.made[e].label[0] == 0x77,
+          "a long path gives its last component too")
+    clean(&r, "labels")
+}
+
 func main() {
+    a_child_is_labelled_by_its_programs_last_component()
     the_first_program_is_pid_one()
     the_child_gets_the_state_the_plan_declared()
     the_record_holds_the_header_procd_wrote_and_the_block_as_it_came()
