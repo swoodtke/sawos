@@ -1,0 +1,280 @@
+// What a stop, a continue, an exec and an end do to each other when they cross:
+// the request a process had sent before it was suspended is served after, and
+// the end of any member may leave its group with nobody to continue it. Ordered
+// by the requests the test makes; none of it waits for time.
+
+import procproto.{Errno, FLAG_EXEC, FLAG_SETPGROUP, ProcRequest, TtyAnswer, TtyKind}
+import procserve.bench.{Plan, Rig}
+import procserve.core.{Served}
+import procserve.sigset.{bit}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func call_as(r: &var Rig, pid: Int, req: ProcRequest) -> Served {
+    let c = r.conn_of(pid)
+    r.call(c, req)
+}
+
+func kill_from(r: &var Rig, from: Int, pid: Int, signal: Int) -> Errno {
+    let s = call_as(&var r, from, ProcRequest.Kill(pid, signal))
+    r.errno(&s)
+}
+
+func default_as(r: &var Rig, pid: Int, set: UInt64, stops: UInt64) {
+    let s = call_as(&var r, pid, ProcRequest.Default(set, 0, 0, 0, stops))
+    check(r.is_ok(&s), "Default")
+}
+
+func in_own_group(r: &var Rig, parent: Int) -> Int {
+    let c = r.conn_of(parent)
+    let s = r.spawn(c, &Plan.minimal(), FLAG_SETPGROUP)
+    r.reply(&s).id
+}
+
+func suspended(r: &Rig, pid: Int) -> Bool { r.core.host.is_suspended(r.kpid_of(pid)) }
+
+func finish_exec(r: &var Rig, pid: Int) {
+    let c = r.conn_of(pid)
+    let rest = r.rest(c, &Plan.minimal())
+    let fds = r.fds(c, &Plan.minimal())
+    check(r.is_ok(&rest) && r.is_ok(&fds), "the exec's pieces")
+    let _ = r.go(c, 0)
+}
+
+/// The `SpawnBegin` of an exec was on its way when the process was stopped, and
+/// is served after the stop: the continue must still let the process go on,
+/// which alone can send the rest of the exec.
+func a_continue_reaches_a_process_stopped_just_before_its_exec_began() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = in_own_group(&var r, a)
+    let old = r.kpid_of(b)
+    check(kill_from(&var r, a, b, 19) == Errno.Ok, "SIGSTOP")
+    check(suspended(&r, b), "stopped")
+    let c = r.conn_of(b)
+    let began = r.begin(c, &Plan.minimal(), FLAG_EXEC)
+    check(r.is_ok(&began), "the exec that was on its way begins")
+    check(kill_from(&var r, a, b, 18) == Errno.Ok, "continue")
+    check(not r.core.host.is_suspended(old) && not r.core.process(b)!.stopped, "the process goes on")
+    check(r.core.process(b)!.cont_unreported, "and its parent can be told")
+    finish_exec(&var r, b)
+    check(r.kpid_of(b) != old && not suspended(&r, b), "the new image runs")
+}
+
+/// As above with a second stop, held for the new image, before the continue,
+/// which takes both.
+func a_continue_takes_the_stop_that_was_made_and_the_one_that_is_held() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = in_own_group(&var r, a)
+    check(kill_from(&var r, a, b, 19) == Errno.Ok, "stopped")
+    let c = r.conn_of(b)
+    let began = r.begin(c, &Plan.minimal(), FLAG_EXEC)
+    check(r.is_ok(&began), "the exec begins")
+    check(kill_from(&var r, a, b, 19) == Errno.Ok, "stopped again, held")
+    check(kill_from(&var r, a, b, 18) == Errno.Ok, "continue")
+    check(not suspended(&r, b), "the process goes on")
+    finish_exec(&var r, b)
+    check(not suspended(&r, b), "and so does the new image")
+}
+
+/// The member whose parent counted ends, and the one that is left was given to
+/// pid 1 before: no process that ended was the parent of anyone in the group.
+func the_end_of_the_last_member_whose_parent_counts_orphans_the_group() {
+    var r = Rig.new()
+    let a = r.boot()
+    let s = in_own_group(&var r, a)
+    let j = in_own_group(&var r, s)
+    let k = r.child_of(j)
+    let l = r.child_of(k)
+    r.exit(k, 0)
+    let kl = r.kpid_of(l)
+    check(kill_from(&var r, a, l, 19) == Errno.Ok, "SIGSTOP")
+    check(suspended(&r, l), "the last of them is stopped")
+    check(r.core.host.posts(kl, 1) == 0, "its group has a parent that counts")
+    r.exit(j, 0)
+    check(r.core.host.posts(kl, 1) == 1, "the group is orphaned: SIGHUP")
+    check(not suspended(&r, l), "and SIGCONT")
+}
+
+/// A signal that waited for the continue is judged by what the process holds
+/// then: the `Default` that gave it up was on its way at the stop.
+func a_signal_held_by_a_stop_is_judged_when_the_process_goes_on() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    default_as(&var r, b, bit(15), 0)
+    check(kill_from(&var r, a, b, 19) == Errno.Ok, "stop")
+    check(kill_from(&var r, a, b, 15) == Errno.Ok, "SIGTERM waits")
+    default_as(&var r, b, 0, 0)
+    check(kill_from(&var r, a, b, 18) == Errno.Ok, "continue")
+    check(r.core.host.kills(r.kpid_of(b)) == 0, "SIGTERM is the process's own now")
+    check(r.core.host.posts(r.kpid_of(b), 15) == 1, "and is posted to it")
+}
+
+/// A writer in the background that does not give `SIGTTOU` to procd writes, as
+/// one that ignores it does on Linux; one whose group is orphaned and that
+/// takes the default may not.
+func a_writer_that_holds_or_ignores_sigttou_writes() {
+    var r = Rig.new()
+    let a = r.boot()
+    let j1 = in_own_group(&var r, a)
+    let j2 = in_own_group(&var r, a)
+    let g1 = r.core.process(j1)!.pgid
+    default_as(&var r, j2, 0, bit(21))
+    let k2 = r.kpid_of(j2)
+    let s = call_as(&var r, a, ProcRequest.TtyCheck(k2, g1, TtyKind.Write, 0))
+    check(r.reply(&s).status == (TtyAnswer.Allowed as UInt32), "a writer that holds SIGTTOU is allowed")
+    check(not suspended(&r, j2), "and not stopped")
+}
+
+struct Rng { s: UInt64 }
+extension Rng {
+    func below(&var self, n: Int) -> Int {
+        self.s = self.s ^ (self.s << 13)
+        self.s = self.s ^ (self.s >> 7)
+        self.s = self.s ^ (self.s << 17)
+        ((self.s >> 3) % (n as UInt64)) as Int
+    }
+}
+
+/// A process as the rules see it. `held` is the stop or the continue an exec
+/// keeps for the new image.
+struct One { pid: Int, parent: Int, adopted: Bool, group: Int, live: Bool, stopped: Bool, execing: Bool, held: Int, hups: Int }
+
+func place(m: &Vector<One>, pid: Int) -> Int {
+    for i in 0..m.len() { if m[i].pid == pid && m[i].live { return i } }
+    -1
+}
+
+func orphaned(m: &Vector<One>, group: Int) -> Bool {
+    for i in 0..m.len() {
+        if not m[i].live || m[i].group != group || m[i].adopted { continue }
+        let p = place(&m, m[i].parent)
+        if p >= 0 && m[p].group != group { return false }
+    }
+    true
+}
+
+func stop(m: &var Vector<One>, i: Int) {
+    if m[i].pid == 1 { return }
+    if m[i].execing { m[i].held = 19 } else { m[i].stopped = true }
+}
+
+func go_on(m: &var Vector<One>, i: Int) {
+    m[i].stopped = false
+    if m[i].execing { m[i].held = 18 }
+}
+
+func anyone(g: &var Rng, m: &Vector<One>, first: Int) -> Int {
+    var all: Vector<Int> = []
+    for i in first..m.len() { if m[i].live { try! all.push(i) } }
+    if all.is_empty() { return -1 }
+    all[g.below(all.len())]
+}
+
+/// Stops, continues, execs, spawns and ends in any order, held to the rules
+/// above after each: who is suspended, and how many hang-ups each was sent.
+func in_any_order() {
+    var orphans = 0
+    var crossed = 0
+    for seed in 1..301 {
+        var g = Rng(s: (seed as UInt64) + 0x9E37_79B9_7F4A_7C15)
+        var r = Rig.new()
+        let one = r.boot()
+        var m: Vector<One> = [One(pid: one, parent: 0, adopted: false, group: 1, live: true, stopped: false,
+                                  execing: false, held: 0, hups: 0)]
+        for step in 0..100 {
+            var living = 0
+            for k in 0..m.len() { if m[k].live { living += 1 } }
+            let what = g.below(12)
+            if what < 4 && living < 9 {
+                let i = anyone(&var g, &m, 0)
+                if m[i].stopped || m[i].execing { continue }
+                let own = g.below(2) == 0
+                let child = if own { in_own_group(&var r, m[i].pid) } else { r.child_of(m[i].pid) }
+                try! m.push(One(pid: child, parent: m[i].pid, adopted: false, group: if own { child } else { m[i].group },
+                                live: true, stopped: false, execing: false, held: 0, hups: 0))
+            } else if what < 6 {
+                let i = anyone(&var g, &m, 1)
+                if i < 0 { continue }
+                check(kill_from(&var r, one, m[i].pid, 19) == Errno.Ok, "SIGSTOP")
+                stop(&var m, i)
+            } else if what < 8 {
+                let i = anyone(&var g, &m, 1)
+                if i < 0 { continue }
+                check(kill_from(&var r, one, m[i].pid, 18) == Errno.Ok, "SIGCONT")
+                go_on(&var m, i)
+            } else if what < 10 {
+                let i = anyone(&var g, &m, 1)
+                if i < 0 { continue }
+                if not m[i].execing {
+                    if m[i].stopped { crossed += 1 }
+                    let c = r.conn_of(m[i].pid)
+                    let began = r.begin(c, &Plan.minimal(), FLAG_EXEC)
+                    if not r.is_ok(&began) { continue }
+                    m[i].execing = true
+                    m[i].held = 0
+                } else if not m[i].stopped {
+                    finish_exec(&var r, m[i].pid)
+                    m[i].execing = false
+                    m[i].stopped = m[i].held == 19
+                    m[i].held = 0
+                    m[i].hups = r.core.host.posts(r.kpid_of(m[i].pid), 1)
+                }
+            } else {
+                let i = anyone(&var g, &m, 1)
+                if i < 0 { continue }
+                let pid = m[i].pid
+                var groups: Vector<Int> = []
+                for k in 0..m.len() {
+                    if m[k].live && not orphaned(&m, m[k].group) { try! groups.push(m[k].group) }
+                }
+                r.exit(pid, 0)
+                m[i].live = false
+                for k in 0..m.len() { if m[k].parent == pid && m[k].live { m[k].parent = 1; m[k].adopted = true } }
+                var done: Vector<Int> = []
+                for q in 0..groups.len() {
+                    let group = groups[q]
+                    if done.contains(&group) || not orphaned(&m, group) { continue }
+                    try! done.push(group)
+                    var any = false
+                    for k in 0..m.len() { if m[k].live && m[k].group == group && m[k].stopped { any = true } }
+                    if not any { continue }
+                    orphans += 1
+                    for k in 0..m.len() {
+                        if m[k].live && m[k].group == group {
+                            if not m[k].execing { m[k].hups += 1 }
+                            go_on(&var m, k)
+                        }
+                    }
+                }
+            }
+            for k in 0..m.len() {
+                if not m[k].live { continue }
+                let kpid = r.kpid_of(m[k].pid)
+                check(r.core.host.is_suspended(kpid) == m[k].stopped,
+                      "seed {seed} step {step}: process {m[k].pid} is suspended: {not m[k].stopped}, and should be: {m[k].stopped} (exec half made: {m[k].execing})")
+                if not m[k].execing {
+                    let hups = r.core.host.posts(kpid, 1)
+                    check(hups == m[k].hups, "seed {seed} step {step}: process {m[k].pid} was hung up {hups} times, and should be {m[k].hups}")
+                }
+            }
+        }
+    }
+    check(orphans > 100 && crossed > 100, "the walk went where it should: {orphans} orphaned, {crossed} crossed")
+}
+
+func main() {
+    a_continue_reaches_a_process_stopped_just_before_its_exec_began()
+    a_continue_takes_the_stop_that_was_made_and_the_one_that_is_held()
+    the_end_of_the_last_member_whose_parent_counts_orphans_the_group()
+    a_signal_held_by_a_stop_is_judged_when_the_process_goes_on()
+    a_writer_that_holds_or_ignores_sigttou_writes()
+    in_any_order()
+}

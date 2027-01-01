@@ -1,0 +1,616 @@
+// Job control around the signals: a stop while a spawn or an exec is half
+// built, how many of a group run, the group that its shell leaves stopped, and
+// the terminal's questions. Ordered by the requests the test makes.
+
+import procproto.{Errno, FLAG_EXEC, FLAG_SETPGROUP, FLAG_SETSID, ProcRequest, Reply, TtyAnswer,
+                  TtyKind, WNOHANG, WUNTRACED, status_stopped}
+import procserve.bench.{Plan, Rig}
+import procserve.core.{Served}
+import procserve.death.{DeathRecord}
+import procserve.fake.{Event}
+import procserve.sigset.{bit}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func call_as(r: &var Rig, pid: Int, req: ProcRequest) -> Served {
+    let c = r.conn_of(pid)
+    r.call(c, req)
+}
+
+/// A request from a connection no process owns.
+func call_ext(r: &var Rig, req: ProcRequest) -> Served {
+    let c = r.external()
+    r.call(c, req)
+}
+
+func kill_from(r: &var Rig, from: Int, pid: Int, signal: Int) -> Errno {
+    let s = call_as(&var r, from, ProcRequest.Kill(pid, signal))
+    r.errno(&s)
+}
+
+func default_as(r: &var Rig, pid: Int, set: UInt64, stops: UInt64) {
+    let s = call_as(&var r, pid, ProcRequest.Default(set, 0, 0, 0, stops))
+    check(r.is_ok(&s), "Default")
+}
+
+func spawned(r: &var Rig, parent: Int, flags: UInt32) -> Int {
+    let c = r.conn_of(parent)
+    let s = r.spawn(c, &Plan.minimal(), flags)
+    r.reply(&s).id
+}
+
+func in_own_group(r: &var Rig, parent: Int) -> Int {
+    spawned(&var r, parent, FLAG_SETPGROUP)
+}
+
+func suspended(r: &Rig, pid: Int) -> Bool {
+    r.core.host.is_suspended(r.kpid_of(pid))
+}
+
+/// A group's number, from a member.
+func group_of(r: &var Rig, pid: Int) -> Int {
+    let c = r.external()
+    let s = r.call(c, ProcRequest.GetPgid(pid))
+    r.reply(&s).id
+}
+
+func runs(r: &var Rig, from: Int, pgid: Int, signal: Int) -> Int {
+    let _ = from
+    let s = call_ext(&var r, ProcRequest.KillGroupRuns(pgid, signal))
+    check(r.is_ok(&s), "KillGroupRuns of {pgid} by {signal} is {r.errno(&s).describe()}")
+    r.reply(&s).id
+}
+
+// -- a stop while something is half built -----------------------------------
+
+func a_stop_during_an_exec_is_made_once_the_new_image_has_started() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = in_own_group(&var r, a)
+    let cb = r.conn_of(b)
+    let old = r.kpid_of(b)
+    let began = r.begin(cb, &Plan.minimal(), FLAG_EXEC)
+    check(r.is_ok(&began), "exec begins")
+    check(kill_from(&var r, a, b, 19) == Errno.Ok, "SIGSTOP in the middle of it")
+    check(not r.core.host.is_suspended(old) && r.core.host.suspends(old) == 0, "the old image is not suspended")
+    check(not r.core.process(b)!.stopped, "the row runs")
+    let ga = group_of(&var r, b)
+    check(runs(&var r, a, ga, 0) == 1, "a group counts it as running")
+    let rest = r.rest(cb, &Plan.minimal())
+    let fds = r.fds(cb, &Plan.minimal())
+    let go = r.go(cb, 0)
+    check(r.is_ok(&rest) && r.is_ok(&fds), "the exec goes on")
+    let _ = go
+    let new = r.kpid_of(b)
+    check(new != old, "a new image")
+    check(r.core.host.is_suspended(new), "the new image is the one that is suspended")
+    check(not r.core.host.is_suspended(old), "and not the old")
+    check(r.core.process(b)!.stopped && r.core.process(b)!.stop_unreported, "stopped, to be reported")
+    check(r.core.host.posts(r.kpid_of(a), 17) == 1, "the parent is told once")
+}
+
+func a_continue_that_follows_a_stop_in_an_exec_leaves_it_running() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let cb = r.conn_of(b)
+    let began = r.begin(cb, &Plan.minimal(), FLAG_EXEC)
+    check(r.is_ok(&began), "exec begins")
+    check(kill_from(&var r, a, b, 19) == Errno.Ok, "stop")
+    check(kill_from(&var r, a, b, 18) == Errno.Ok, "continue")
+    let rest = r.rest(cb, &Plan.minimal())
+    let fds = r.fds(cb, &Plan.minimal())
+    let go = r.go(cb, 0)
+    check(r.is_ok(&rest) && r.is_ok(&fds), "the exec goes on")
+    let _ = go
+    check(not r.core.process(b)!.stopped, "it runs")
+    check(r.core.host.suspends(r.kpid_of(b)) == 0, "nothing was suspended")
+    // The other order: a continue, then a stop.
+    let c = r.child_of(a)
+    let cc = r.conn_of(c)
+    let again = r.begin(cc, &Plan.minimal(), FLAG_EXEC)
+    check(r.is_ok(&again), "another exec begins")
+    check(kill_from(&var r, a, c, 18) == Errno.Ok, "continue")
+    check(kill_from(&var r, a, c, 19) == Errno.Ok, "stop")
+    let rest2 = r.rest(cc, &Plan.minimal())
+    let fds2 = r.fds(cc, &Plan.minimal())
+    let go2 = r.go(cc, 0)
+    check(r.is_ok(&rest2) && r.is_ok(&fds2), "it goes on")
+    let _ = go2
+    check(r.core.process(c)!.stopped, "the last of the two is the one that stands")
+}
+
+func a_stop_held_for_an_exec_that_fails_stops_the_old_image() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let cb = r.conn_of(b)
+    let old = r.kpid_of(b)
+    let began = r.begin(cb, &Plan.minimal(), FLAG_EXEC)
+    check(r.is_ok(&began), "exec begins")
+    check(kill_from(&var r, a, b, 19) == Errno.Ok, "stop")
+    let rest = r.rest(cb, &Plan.minimal())
+    let fds = r.fds(cb, &Plan.minimal())
+    check(r.is_ok(&rest) && r.is_ok(&fds), "the pieces")
+    r.core.host.fail_next_create(Errno.EACCES)
+    let go = r.go(cb, 0)
+    check(r.errno(&go) == Errno.EACCES, "the exec fails")
+    check(r.core.host.is_suspended(old) && r.core.process(b)!.stopped, "the process it left is stopped")
+}
+
+func an_exec_forgets_what_the_old_image_took() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let cb = r.conn_of(b)
+    default_as(&var r, b, 0, bit(20))
+    check(r.core.process(b)!.stops == bit(20), "the old image took SIGTSTP")
+    let _ = r.spawn(cb, &Plan.minimal(), FLAG_EXEC)
+    check(r.core.process(b)!.stops == 0, "the new one has taken none")
+    check(kill_from(&var r, a, b, 20) == Errno.Ok, "SIGTSTP")
+    check(not suspended(&r, b) && r.core.host.posts(r.kpid_of(b), 20) == 1, "it is the new image's to take")
+}
+
+func a_stop_of_a_group_reaches_a_child_that_is_half_built() {
+    var r = Rig.new()
+    let a = r.boot()
+    let ca = r.conn_of(a)
+    let began = r.begin(ca, &Plan.minimal(), 0)
+    check(r.is_ok(&began), "a spawn begins in group 1")
+    let g = call_ext(&var r, ProcRequest.KillGroup(1, 19))
+    check(r.is_ok(&g), "SIGSTOP to the group")
+    let rest = r.rest(ca, &Plan.minimal())
+    let fds = r.fds(ca, &Plan.minimal())
+    let go = r.go(ca, 0)
+    check(r.is_ok(&rest) && r.is_ok(&fds), "the spawn goes on")
+    let pid = r.reply(&go).id
+    check(suspended(&r, pid), "the child is stopped as it starts")
+    check(r.core.process(pid)!.stop_unreported, "and says so")
+}
+
+func a_continue_that_follows_in_a_half_built_spawn_leaves_the_child_running() {
+    var r = Rig.new()
+    let a = r.boot()
+    let ca = r.conn_of(a)
+    let began = r.begin(ca, &Plan.minimal(), 0)
+    check(r.is_ok(&began), "a spawn begins")
+    let g = call_ext(&var r, ProcRequest.KillGroup(1, 19))
+    check(r.is_ok(&g), "SIGSTOP")
+    let c = call_ext(&var r, ProcRequest.KillGroup(1, 18))
+    check(r.is_ok(&c), "SIGCONT")
+    let rest = r.rest(ca, &Plan.minimal())
+    let fds = r.fds(ca, &Plan.minimal())
+    let go = r.go(ca, 0)
+    check(r.is_ok(&rest) && r.is_ok(&fds), "the spawn goes on")
+    let pid = r.reply(&go).id
+    check(not suspended(&r, pid), "the child runs")
+}
+
+// -- how many of a group run ---------------------------------------------------
+
+func a_group_answers_how_many_of_its_members_run() {
+    var r = Rig.new()
+    let a = r.boot()
+    let m1 = in_own_group(&var r, a)
+    let g = group_of(&var r, m1)
+    let m2 = spawned(&var r, m1, 0)
+    let m3 = spawned(&var r, m1, 0)
+    default_as(&var r, m1, 0, bit(20))
+    default_as(&var r, m2, 0, bit(20))
+    check(runs(&var r, a, g, 0) == 3, "three run")
+    check(runs(&var r, a, g, 20) == 1, "SIGTSTP stops the two that take the default, the third runs")
+    check(suspended(&r, m1) && suspended(&r, m2) && not suspended(&r, m3), "as told")
+    check(runs(&var r, a, g, 20) == 1, "again, nothing is counted twice")
+    check(runs(&var r, a, g, 19) == 0, "SIGSTOP stops the third")
+    check(r.core.host.suspends(r.kpid_of(m1)) == 1, "each was suspended once")
+}
+
+func a_member_that_cannot_be_stopped_is_a_member_that_runs() {
+    var r = Rig.new()
+    let a = r.boot()
+    let m1 = in_own_group(&var r, a)
+    let g = group_of(&var r, m1)
+    let m2 = spawned(&var r, m1, 0)
+    let m3 = spawned(&var r, m1, 0)
+    r.core.host.refuse_suspends(r.kpid_of(m2))
+    check(runs(&var r, a, g, 19) == 1, "the others are stopped, the one the kernel refuses runs")
+    check(suspended(&r, m1) && suspended(&r, m3) && not suspended(&r, m2), "as told")
+    check(not r.core.process(m2)!.stop_unreported, "and it is no stop to report")
+    let w = call_as(&var r, a, ProcRequest.Wait(-1, WUNTRACED | WNOHANG))
+    check(r.reply(&w) == Reply.waited(m1, status_stopped(19)), "the parent reads the first born's stop")
+}
+
+func an_ended_member_is_not_counted_and_does_not_hold_the_others() {
+    var r = Rig.new()
+    let a = r.boot()
+    let m1 = in_own_group(&var r, a)
+    let g = group_of(&var r, m1)
+    let m2 = spawned(&var r, m1, 0)
+    r.exit(m2, 0)
+    check(runs(&var r, a, g, 19) == 0, "m2 is a zombie, m1 is stopped")
+    check(suspended(&r, m1), "the member that was there is stopped")
+    r.exit(m1, 0)
+    let gone = call_as(&var r, a, ProcRequest.KillGroupRuns(g, 19))
+    check(r.is_ok(&gone), "the group is there while its zombies are")
+    check(r.reply(&gone).id == 0, "with nobody running")
+}
+
+func pid_1_and_a_spawn_that_will_join_run() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    check(runs(&var r, b, 1, 19) == 1, "group 1: pid 1 runs, the other is stopped")
+    check(suspended(&r, b) && not suspended(&r, a), "as told")
+    let ca = r.conn_of(a)
+    let began = r.begin(ca, &Plan.minimal(), 0)
+    check(r.is_ok(&began), "a spawn begins")
+    check(runs(&var r, a, 1, 0) == 2, "and a spawn that will join counts")
+    check(runs(&var r, a, 1, 19) == 1, "unless it is stopped as it starts")
+}
+
+func a_plain_kill_group_still_answers_ok_and_nothing_more() {
+    var r = Rig.new()
+    let a = r.boot()
+    let m = in_own_group(&var r, a)
+    let g = group_of(&var r, m)
+    let k = call_ext(&var r, ProcRequest.KillGroup(g, 19))
+    check(r.reply(&k) == Reply.ok(), "KillGroup answers as it did")
+    check(suspended(&r, m), "and stops")
+}
+
+// -- the group its shell leaves stopped ----------------------------------------------
+
+func the_group_of_a_stopped_job_whose_shell_ends_is_hung_up_and_continued() {
+    var r = Rig.new()
+    let a = r.boot()
+    let s = in_own_group(&var r, a)
+    let j = in_own_group(&var r, s)
+    let kj = r.kpid_of(j)
+    check(kill_from(&var r, a, j, 19) == Errno.Ok, "stop the job")
+    r.exit(s, 0)
+    check(r.core.host.posts(kj, 1) == 1, "the job is sent SIGHUP")
+    check(r.core.host.posts(kj, 18) == 1 && not suspended(&r, j), "and SIGCONT, which lets it go")
+    check(r.core.host.position(Event.Resumed(kj)) >= 0, "the kernel resumed it")
+}
+
+func a_job_that_ends_by_hangup_does_so_after_it_has_been_continued() {
+    var r = Rig.new()
+    let a = r.boot()
+    let s = in_own_group(&var r, a)
+    let j = in_own_group(&var r, s)
+    let kj = r.kpid_of(j)
+    default_as(&var r, j, bit(1), 0)
+    check(kill_from(&var r, a, j, 19) == Errno.Ok, "stop")
+    r.exit(s, 0)
+    check(r.core.host.kills(kj) == 1, "it is ended by a signal")
+    check(r.core.host.position(Event.Resumed(kj)) < r.core.host.position(Event.Killed(kj, 1)),
+          "SIGHUP acted when SIGCONT had let it go")
+    check(r.core.host.posts(kj, 1) == 0, "and was not posted")
+}
+
+func every_member_is_told_and_one_that_runs_is_only_hung_up() {
+    var r = Rig.new()
+    let a = r.boot()
+    let s = in_own_group(&var r, a)
+    let j = in_own_group(&var r, s)
+    let k = spawned(&var r, j, 0)
+    check(kill_from(&var r, a, j, 19) == Errno.Ok, "stop one of the two")
+    r.exit(s, 0)
+    check(r.core.host.posts(r.kpid_of(j), 1) == 1 && r.core.host.posts(r.kpid_of(k), 1) == 1, "both get SIGHUP")
+    check(r.core.host.posts(r.kpid_of(j), 18) == 1 && r.core.host.posts(r.kpid_of(k), 18) == 1, "and SIGCONT")
+}
+
+func a_group_with_nobody_stopped_is_left_alone() {
+    var r = Rig.new()
+    let a = r.boot()
+    let s = in_own_group(&var r, a)
+    let j = in_own_group(&var r, s)
+    r.exit(s, 0)
+    check(r.core.host.posts(r.kpid_of(j), 1) == 0 && r.core.host.posts(r.kpid_of(j), 18) == 0, "a running job is not told")
+}
+
+func a_stopped_job_of_pid_1_itself_is_not_orphaned() {
+    var r = Rig.new()
+    let a = r.boot()
+    let s = in_own_group(&var r, a)
+    let j = in_own_group(&var r, a)
+    check(kill_from(&var r, a, j, 19) == Errno.Ok, "stop pid 1's own job")
+    r.exit(s, 0)
+    check(suspended(&r, j) && r.core.host.posts(r.kpid_of(j), 1) == 0, "another shell's end leaves it stopped")
+}
+
+func pid_1_as_the_one_that_took_the_job_in_does_not_count() {
+    var r = Rig.new()
+    let a = r.boot()
+    let s = in_own_group(&var r, a)
+    let j = in_own_group(&var r, s)
+    check(kill_from(&var r, a, j, 19) == Errno.Ok, "stop")
+    r.exit(s, 0)
+    check(r.core.process(j)!.parent == 1, "pid 1 holds the job now")
+    check(r.core.host.posts(r.kpid_of(j), 1) == 1, "and it was orphaned all the same")
+    // Stopped again, it is stopped by someone's choice and the group is no
+    // news.
+    check(kill_from(&var r, a, j, 19) == Errno.Ok, "stop it again")
+    let other = in_own_group(&var r, a)
+    r.exit(other, 0)
+    check(r.core.host.posts(r.kpid_of(j), 1) == 1, "nothing is said twice")
+}
+
+func when_pid_1_ends_what_it_held_stopped_is_hung_up() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = in_own_group(&var r, a)
+    check(kill_from(&var r, a, b, 19) == Errno.Ok, "stop")
+    let kb = r.kpid_of(b)
+    r.exit(a, 0)
+    check(r.core.host.posts(kb, 1) == 1 && r.core.host.posts(kb, 18) == 1, "no process is left to continue it")
+}
+
+func a_parent_in_the_same_group_is_no_parent_that_counts() {
+    var r = Rig.new()
+    let a = r.boot()
+    let y = in_own_group(&var r, a)
+    let x = in_own_group(&var r, y)
+    let c = spawned(&var r, x, 0)
+    check(kill_from(&var r, a, c, 19) == Errno.Ok, "stop the child that is in its parent's group")
+    check(r.core.host.posts(r.kpid_of(c), 1) == 0, "nothing yet: x's parent y is in another group")
+    r.exit(y, 0)
+    check(r.core.host.posts(r.kpid_of(c), 1) == 1, "y ending leaves the group of x and c with no parent that counts")
+}
+
+func a_group_that_was_orphaned_already_is_not_hung_up_again() {
+    var r = Rig.new()
+    let a = r.boot()
+    let s = in_own_group(&var r, a)
+    let p = in_own_group(&var r, s)
+    let c = spawned(&var r, p, 0)
+    r.exit(s, 0)
+    check(kill_from(&var r, a, c, 19) == Errno.Ok, "stop c, in a group that no parent counts for")
+    r.exit(p, 0)
+    check(r.core.host.posts(r.kpid_of(c), 1) == 0, "no SIGHUP: it was orphaned when s ended and nobody was stopped")
+    check(suspended(&r, c), "it stays stopped")
+}
+
+func a_parent_of_another_session_is_no_parent_that_counts() {
+    var r = Rig.new()
+    let a = r.boot()
+    let p = spawned(&var r, a, 0)
+    let c = in_own_group(&var r, p)
+    let made = call_as(&var r, p, ProcRequest.SetSid)
+    check(r.is_ok(&made), "p leads a session of its own")
+    check(kill_from(&var r, a, c, 19) == Errno.Ok, "stop c, whose parent is in another session now")
+    r.exit(p, 0)
+    check(r.core.host.posts(r.kpid_of(c), 1) == 0, "its group was orphaned already")
+}
+
+// -- the terminal's questions --------------------------------------------------------
+
+/// The answer to the process `pid` asking, by the kernel pid the terminal has.
+func ask(r: &var Rig, pid: Int, front: Int, kind: TtyKind, group: Int) -> (Int, UInt32) {
+    let kpid = r.kpid_of(pid)
+    ask_kpid(&var r, kpid, front, kind, group)
+}
+
+func ask_kpid(r: &var Rig, kpid: Int, front: Int, kind: TtyKind, group: Int) -> (Int, UInt32) {
+    let c = r.external()
+    let s = r.call(c, ProcRequest.TtyCheck(kpid, front, kind, group))
+    let reply = r.reply(&s)
+    check(reply.errno == Errno.Ok, "a TtyCheck is answered Ok")
+    (reply.id, reply.status)
+}
+
+func allowed() -> UInt32 { TtyAnswer.Allowed as UInt32 }
+func stopped() -> UInt32 { TtyAnswer.Stopped as UInt32 }
+func refused() -> UInt32 { TtyAnswer.Refused as UInt32 }
+func ready() -> UInt32 { TtyAnswer.Ready as UInt32 }
+
+func a_reader_in_front_is_allowed_and_one_that_is_not_known_is_too() {
+    var r = Rig.new()
+    let a = r.boot()
+    let j1 = in_own_group(&var r, a)
+    let g1 = group_of(&var r, j1)
+    default_as(&var r, j1, 0, bit(20) | bit(21) | bit(22))
+    let (front, answer) = ask(&var r, j1, g1, TtyKind.Read, 0)
+    check(front == g1 && answer == allowed(), "the front's reader")
+    let (front2, answer2) = ask_kpid(&var r, 99999, g1, TtyKind.Read, 0)
+    check(front2 == g1 && answer2 == allowed(), "a reader procd does not know")
+    check(not suspended(&r, j1), "nothing was stopped")
+}
+
+func a_background_reader_that_takes_the_default_is_stopped_with_its_group() {
+    var r = Rig.new()
+    let a = r.boot()
+    let j1 = in_own_group(&var r, a)
+    let j2 = in_own_group(&var r, a)
+    let w2 = spawned(&var r, j2, 0)
+    let g1 = group_of(&var r, j1)
+    let g2 = group_of(&var r, j2)
+    default_as(&var r, j2, 0, bit(21))
+    default_as(&var r, w2, 0, bit(21))
+    let (front, answer) = ask(&var r, j2, g1, TtyKind.Read, 0)
+    check(front == g1 && answer == stopped(), "the reader is told it was stopped")
+    check(suspended(&r, j2) && suspended(&r, w2), "its group is suspended")
+    check(r.core.host.posts(r.kpid_of(j2), 21) == 0, "SIGTTIN was not posted: procd took the default")
+    check(not suspended(&r, j1) && not suspended(&r, a), "the front && pid 1 are not")
+    check(r.core.host.posts(r.kpid_of(a), 17) >= 1, "its parent is told")
+    let _ = g2
+}
+
+func a_reader_that_ignores_or_holds_the_signal_is_refused_and_not_stopped() {
+    var r = Rig.new()
+    let a = r.boot()
+    let j1 = in_own_group(&var r, a)
+    let j2 = in_own_group(&var r, a)
+    let g1 = group_of(&var r, j1)
+    default_as(&var r, j2, 0, bit(20) | bit(22))
+    let (_, answer) = ask(&var r, j2, g1, TtyKind.Read, 0)
+    check(answer == refused(), "SIGTTIN is not procd's: EIO")
+    check(not suspended(&r, j2), "and nobody is stopped")
+    check(r.core.host.posts(r.kpid_of(j2), 21) == 0, "nothing is posted by a check")
+}
+
+func a_write_is_judged_by_sigttou() {
+    var r = Rig.new()
+    let a = r.boot()
+    let j1 = in_own_group(&var r, a)
+    let j2 = in_own_group(&var r, a)
+    let g1 = group_of(&var r, j1)
+    default_as(&var r, j2, 0, bit(21))
+    let (_, answer) = ask(&var r, j2, g1, TtyKind.Write, 0)
+    check(answer == allowed() && not suspended(&r, j2), "a writer that holds SIGTTOU, or ignores it, writes")
+    default_as(&var r, j2, 0, bit(22))
+    let (_, again) = ask(&var r, j2, g1, TtyKind.Write, 0)
+    check(again == stopped() && suspended(&r, j2), "SIGTTOU does")
+}
+
+func a_poll_is_ready_from_the_background_and_holds_nothing() {
+    var r = Rig.new()
+    let a = r.boot()
+    let j1 = in_own_group(&var r, a)
+    let j2 = in_own_group(&var r, a)
+    let g1 = group_of(&var r, j1)
+    default_as(&var r, j2, 0, bit(21))
+    let (_, answer) = ask(&var r, j2, g1, TtyKind.Poll, 0)
+    check(answer == ready() && not suspended(&r, j2), "ready, && nobody is stopped")
+    let (_, front) = ask(&var r, j1, g1, TtyKind.Poll, 0)
+    check(front == allowed(), "the front's poll is held as it was")
+}
+
+func an_orphaned_group_is_refused_and_not_stopped() {
+    var r = Rig.new()
+    let a = r.boot()
+    let s = in_own_group(&var r, a)
+    let j = in_own_group(&var r, s)
+    let front = in_own_group(&var r, a)
+    default_as(&var r, j, 0, bit(21))
+    r.exit(s, 0)
+    let g = group_of(&var r, front)
+    let (_, answer) = ask(&var r, j, g, TtyKind.Read, 0)
+    check(answer == refused(), "EIO")
+    check(not suspended(&r, j), "and nothing to stop")
+}
+
+func another_session_is_refused_and_its_poll_is_ready() {
+    var r = Rig.new()
+    let a = r.boot()
+    let j1 = in_own_group(&var r, a)
+    let g1 = group_of(&var r, j1)
+    let other = spawned(&var r, a, FLAG_SETSID)
+    default_as(&var r, other, 0, bit(21))
+    let (_, read) = ask(&var r, other, g1, TtyKind.Read, 0)
+    check(read == refused() && not suspended(&r, other), "a read from another session")
+    let (_, write) = ask(&var r, other, g1, TtyKind.Write, 0)
+    check(write == refused(), "a write")
+    let (_, poll) = ask(&var r, other, g1, TtyKind.Poll, 0)
+    check(poll == ready(), "a poll")
+    let go = group_of(&var r, other)
+    let (_, taking) = ask(&var r, other, g1, TtyKind.SetFront, go)
+    check(taking == refused(), "taking the terminal")
+}
+
+func a_front_with_nobody_in_it_falls_to_home() {
+    var r = Rig.new()
+    let a = r.boot()
+    let j = in_own_group(&var r, a)
+    let g = group_of(&var r, j)
+    default_as(&var r, j, 0, bit(21))
+    r.exit(j, 0)
+    let _ = call_as(&var r, a, ProcRequest.Wait(j, 0))
+    let (front, answer) = ask(&var r, a, g, TtyKind.Read, 0)
+    check(front == 1 && answer == allowed(), "pid 1's group is the front that applies")
+    let j2 = in_own_group(&var r, a)
+    default_as(&var r, j2, 0, bit(21))
+    let (front2, answer2) = ask(&var r, j2, g, TtyKind.Read, 0)
+    check(front2 == 1 && answer2 == stopped(), "and a job is in the background of it")
+    let home = group_of(&var r, j2)
+    r.core.set_home(home)
+    let (front3, answer3) = ask(&var r, j2, g, TtyKind.Read, 0)
+    check(front3 == home && answer3 == allowed(), "home is where procd was told")
+}
+
+func pid_1_in_the_background_is_not_stopped() {
+    var r = Rig.new()
+    let a = r.boot()
+    let j1 = in_own_group(&var r, a)
+    let g1 = group_of(&var r, j1)
+    default_as(&var r, a, 0, bit(21))
+    let (_, answer) = ask(&var r, a, g1, TtyKind.Read, 0)
+    check(answer == refused() && not suspended(&r, a), "nothing stops it")
+}
+
+func a_stop_the_kernel_refuses_leaves_the_reader_refused() {
+    var r = Rig.new()
+    let a = r.boot()
+    let j1 = in_own_group(&var r, a)
+    let j2 = in_own_group(&var r, a)
+    let g1 = group_of(&var r, j1)
+    default_as(&var r, j2, 0, bit(21))
+    r.core.host.refuse_suspends(r.kpid_of(j2))
+    let (_, answer) = ask(&var r, j2, g1, TtyKind.Read, 0)
+    check(answer == refused(), "it was not stopped")
+}
+
+func taking_the_terminal() {
+    var r = Rig.new()
+    let a = r.boot()
+    let j1 = in_own_group(&var r, a)
+    let j2 = in_own_group(&var r, a)
+    let g1 = group_of(&var r, j1)
+    let g2 = group_of(&var r, j2)
+    // From the front.
+    let (_, from_front) = ask(&var r, j1, g1, TtyKind.SetFront, g2)
+    check(from_front == allowed(), "from the front, to a group of the session")
+    let (_, nobody) = ask(&var r, j1, g1, TtyKind.SetFront, 424242)
+    check(nobody == refused(), "to a group nobody is in")
+    let other = spawned(&var r, a, FLAG_SETSID)
+    let go = group_of(&var r, other)
+    let (_, elsewhere) = ask(&var r, j1, g1, TtyKind.SetFront, go)
+    check(elsewhere == refused(), "to a group of another session")
+    // From the background, ignoring SIGTTOU (the shell does).
+    let (_, ignoring) = ask(&var r, j2, g1, TtyKind.SetFront, g2)
+    check(ignoring == allowed() && not suspended(&r, j2), "from the background with SIGTTOU ignored")
+    // From the background, with the default.
+    default_as(&var r, j2, 0, bit(22))
+    let (_, background) = ask(&var r, j2, g1, TtyKind.SetFront, g2)
+    check(background == stopped() && suspended(&r, j2), "from the background, stopped by SIGTTOU")
+}
+
+func main() {
+    a_stop_during_an_exec_is_made_once_the_new_image_has_started()
+    a_continue_that_follows_a_stop_in_an_exec_leaves_it_running()
+    a_stop_held_for_an_exec_that_fails_stops_the_old_image()
+    an_exec_forgets_what_the_old_image_took()
+    a_stop_of_a_group_reaches_a_child_that_is_half_built()
+    a_continue_that_follows_in_a_half_built_spawn_leaves_the_child_running()
+    a_group_answers_how_many_of_its_members_run()
+    a_member_that_cannot_be_stopped_is_a_member_that_runs()
+    an_ended_member_is_not_counted_and_does_not_hold_the_others()
+    pid_1_and_a_spawn_that_will_join_run()
+    a_plain_kill_group_still_answers_ok_and_nothing_more()
+    the_group_of_a_stopped_job_whose_shell_ends_is_hung_up_and_continued()
+    a_job_that_ends_by_hangup_does_so_after_it_has_been_continued()
+    every_member_is_told_and_one_that_runs_is_only_hung_up()
+    a_group_with_nobody_stopped_is_left_alone()
+    a_stopped_job_of_pid_1_itself_is_not_orphaned()
+    pid_1_as_the_one_that_took_the_job_in_does_not_count()
+    when_pid_1_ends_what_it_held_stopped_is_hung_up()
+    a_parent_in_the_same_group_is_no_parent_that_counts()
+    a_group_that_was_orphaned_already_is_not_hung_up_again()
+    a_parent_of_another_session_is_no_parent_that_counts()
+    a_reader_in_front_is_allowed_and_one_that_is_not_known_is_too()
+    a_background_reader_that_takes_the_default_is_stopped_with_its_group()
+    a_reader_that_ignores_or_holds_the_signal_is_refused_and_not_stopped()
+    a_write_is_judged_by_sigttou()
+    a_poll_is_ready_from_the_background_and_holds_nothing()
+    an_orphaned_group_is_refused_and_not_stopped()
+    another_session_is_refused_and_its_poll_is_ready()
+    a_front_with_nobody_in_it_falls_to_home()
+    pid_1_in_the_background_is_not_stopped()
+    a_stop_the_kernel_refuses_leaves_the_reader_refused()
+    taking_the_terminal()
+}

@@ -30,7 +30,7 @@ func errno_as(r: &var Rig, pid: Int, req: ProcRequest) -> Errno {
 
 /// `pid` asks for `set` with no guard.
 func default_set(r: &var Rig, pid: Int, set: UInt64) -> Errno {
-    errno_as(&var r, pid, ProcRequest.Default(set, 0, 0, 0))
+    errno_as(&var r, pid, ProcRequest.Default(set, 0, 0, 0, 0))
 }
 
 /// `from` signals `pid` with `signal`.
@@ -65,7 +65,7 @@ func a_signal_of_the_set_ends_the_process_and_is_never_posted() {
 
 /// The signals whose default action is to be dropped, which are carried: the
 /// child's end, the terminal's two, an urgent socket and a window's size. The
-/// three `procd` carries none of are not among the ones tried.
+/// stops and `SIGCONT` are not among the ones tried: `stops` has them.
 func is_dropped(signal: Int) -> Bool {
     signal == 17 || signal == 21 || signal == 22 || signal == 23 || signal == 28
 }
@@ -103,9 +103,6 @@ func sigkill_and_the_stops_are_not_the_sets() {
     let kb = r.kpid_of(b)
     check(default_set(&var r, b, all()) == Errno.Ok, "everything")
     check(r.core.process(b)!.default_set == (all() & ~(bit(9) | bit(19))), "less SIGKILL and SIGSTOP")
-    check(kill(&var r, a, b, 18) == Errno.EINVAL, "SIGCONT is refused as ever")
-    check(kill(&var r, a, b, 19) == Errno.EINVAL, "SIGSTOP")
-    check(kill(&var r, a, b, 20) == Errno.EINVAL, "SIGTSTP")
     check(kill(&var r, a, b, 9) == Errno.Ok, "SIGKILL")
     check(r.core.host.position(Event.Killed(kb, 9)) >= 0, "is the kernel's kill")
 }
@@ -295,16 +292,16 @@ func the_request_is_refused_where_it_means_nothing() {
     let a = r.boot()
     let b = r.child_of(a)
     let outside = r.external()
-    let s = r.call(outside, ProcRequest.Default(bit(2), 0, 0, 0))
+    let s = r.call(outside, ProcRequest.Default(bit(2), 0, 0, 0, 0))
     check(r.errno(&s) == Errno.EINVAL, "a connection no process owns")
-    check(errno_as(&var r, b, ProcRequest.Default(bit(2), 0x2000, 0x1000, 0x1000)) == Errno.EINVAL,
+    check(errno_as(&var r, b, ProcRequest.Default(bit(2), 0x2000, 0x1000, 0x1000, 0)) == Errno.EINVAL,
           "a guard above its stack")
     check(r.core.process(b)!.default_set == 0, "and nothing changed")
-    check(errno_as(&var r, b, ProcRequest.Default(bit(2), 0x1000, 0x1000, 0)) == Errno.Ok, "no guard")
+    check(errno_as(&var r, b, ProcRequest.Default(bit(2), 0x1000, 0x1000, 0, 0)) == Errno.Ok, "no guard")
     let cb = r.conn_of(b)
     let begun = r.begin(cb, &Plan.minimal(), 0)
     check(r.is_ok(&begun), "a spawn half built")
-    check(errno_as(&var r, b, ProcRequest.Default(bit(2), 0, 0, 0)) == Errno.EINVAL, "is misuse")
+    check(errno_as(&var r, b, ProcRequest.Default(bit(2), 0, 0, 0, 0)) == Errno.EINVAL, "is misuse")
 }
 
 /// A plan whose first argument is `name`.
@@ -320,7 +317,7 @@ func guarded(r: &var Rig, a: Int, name: String) -> Int {
     let c = r.conn_of(a)
     let plan = named(name)
     let b = r.spawn_pid(c, &plan)
-    check(errno_as(&var r, b, ProcRequest.Default(0, 0x10000, 0x20000, 0x10_0000)) == Errno.Ok, "told")
+    check(errno_as(&var r, b, ProcRequest.Default(0, 0x10000, 0x20000, 0x10_0000, 0)) == Errno.Ok, "told")
     b
 }
 
@@ -453,10 +450,10 @@ func a_process_with_no_guard_has_no_overflow() {
     let b = r.child_of(a)
     r.end(b, DeathRecord.trap_at(DATA_ABORT, 0x1_8000))
     let c = r.child_of(a)
-    check(errno_as(&var r, c, ProcRequest.Default(bit(2), 0x1000, 0x1000, 0x1000)) == Errno.Ok, "an empty one")
+    check(errno_as(&var r, c, ProcRequest.Default(bit(2), 0x1000, 0x1000, 0x1000, 0)) == Errno.Ok, "an empty one")
     r.end(c, DeathRecord.trap_at(DATA_ABORT, 0x1000))
     let d = guarded(&var r, a, "box")
-    check(errno_as(&var r, d, ProcRequest.Default(0, 0, 0, 0)) == Errno.Ok, "a guard taken back")
+    check(errno_as(&var r, d, ProcRequest.Default(0, 0, 0, 0, 0)) == Errno.Ok, "a guard taken back")
     r.end(d, DeathRecord.trap_at(DATA_ABORT, 0x1_8000))
     check(r.core.host.lines_said() == 0, "none says one")
 }
@@ -483,7 +480,7 @@ func an_exec_ends_the_guard() {
     let cc = r.conn_of(c)
     let _ = r.spawn(cc, &named("next"), FLAG_EXEC)
     check(r.core.process(c)!.execed, "exec")
-    check(errno_as(&var r, c, ProcRequest.Default(0, 0x10000, 0x20000, 0x4_0000)) == Errno.Ok, "it tells again")
+    check(errno_as(&var r, c, ProcRequest.Default(0, 0x10000, 0x20000, 0x4_0000, 0)) == Errno.Ok, "it tells again")
     r.end(c, DeathRecord.trap_at(DATA_ABORT, 0x1_8000))
     check(r.core.host.said_times("next ({c}): stack overflow on the main thread (256 KiB)") == 1,
           "and is called by its new name")
@@ -497,12 +494,12 @@ func an_overflow_says_what_it_is_told_to_say() {
     var bare = try! BlockBuilder(cwd: "/")
     let nameless = Plan.of(&bare, &Vector<Int>())
     let b = r.spawn_pid(c, &nameless)
-    check(errno_as(&var r, b, ProcRequest.Default(0, 0x10000, 0x20000, 0)) == Errno.Ok, "told")
+    check(errno_as(&var r, b, ProcRequest.Default(0, 0x10000, 0x20000, 0, 0)) == Errno.Ok, "told")
     r.end(b, DeathRecord.trap_at(DATA_ABORT, 0x1_8000))
     check(r.core.host.said_times("? ({b}): stack overflow on the main thread (0 KiB)") == 1,
           "no name is ?, and no stack is 0 KiB")
     let d = guarded(&var r, a, "box")
-    check(errno_as(&var r, d, ProcRequest.Default(0, 0x10000, 0x20000, 0x4000_0000)) == Errno.Ok, "told")
+    check(errno_as(&var r, d, ProcRequest.Default(0, 0x10000, 0x20000, 0x4000_0000, 0)) == Errno.Ok, "told")
     r.end(d, DeathRecord.trap_at(DATA_ABORT, 0x1_8000))
     check(r.core.host.said_times("box ({d}): stack overflow on the main thread (1048576 KiB)") == 1,
           "a gibibyte is said whole")

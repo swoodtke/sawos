@@ -18,6 +18,8 @@ public enum Event {
     case Created(kpid: Int, pid: Int),
     case Started(kpid: Int),
     case Killed(kpid: Int, signal: Int),
+    case Suspended(kpid: Int),
+    case Resumed(kpid: Int),
     case Posted(kpid: Int, signal: Int, sender: Int),
     case Fenced(kpid: Int),
     case ConnClosed(conn: Int),
@@ -129,6 +131,10 @@ public struct FakeHost {
     answered: Vector<Int>,
     /// The tickets whose claims are let go.
     let_go: Vector<Int>,
+    /// The kernel pids that are suspended now.
+    suspended: Vector<Int>,
+    /// The kernel pids whose suspend and resume the kernel refuses.
+    refusing: Vector<Int>,
     /// The lines the core said on the console, in order.
     said: Vector<Line>,
 }
@@ -145,7 +151,43 @@ extension FakeHost {
                  next_kpid: 100, events: Vector<Event>(),
                  fail_create: Errno.Ok, fail_start: Errno.Ok, ring_room: true,
                  ring_budget: -1, landed: Vector<Delivery>(), answered: Vector<Int>(),
-                 let_go: Vector<Int>(), said: Vector<Line>())
+                 let_go: Vector<Int>(), suspended: Vector<Int>(), refusing: Vector<Int>(),
+                 said: Vector<Line>())
+    }
+
+    /// The kernel refuses to suspend or resume the process `kpid` from now on:
+    /// the process has ended, as far as the core can tell.
+    public func refuse_suspends(&var self, kpid: Int) {
+        try! self.refusing.push(kpid)
+    }
+
+    /// Whether the process `kpid` is suspended now.
+    public func is_suspended(&self, kpid: Int) -> Bool {
+        holds_int(&self.suspended, kpid)
+    }
+
+    /// How many times the core asked to suspend `kpid`.
+    public func suspends(&self, kpid: Int) -> Int {
+        var n = 0
+        for i in 0..self.events.len() {
+            match self.events[i] {
+                case Suspended(k) -> if k == kpid { n = n + 1 },
+                case _ -> {},
+            }
+        }
+        n
+    }
+
+    /// How many times the core asked to resume `kpid`.
+    public func resumes(&self, kpid: Int) -> Int {
+        var n = 0
+        for i in 0..self.events.len() {
+            match self.events[i] {
+                case Resumed(k) -> if k == kpid { n = n + 1 },
+                case _ -> {},
+            }
+        }
+        n
     }
 
     /// How many lines the core said.
@@ -532,6 +574,28 @@ extension FakeHost: Host {
     /// does until the death is read, so nothing is released here.
     func kill(&var self, kpid: Int, signal: Int) {
         try! self.events.push(Event.Killed(kpid, signal))
+    }
+
+    func suspend(&var self, kpid: Int) -> Bool {
+        if holds_int(&self.refusing, kpid) { return false }
+        try! self.events.push(Event.Suspended(kpid))
+        if not holds_int(&self.suspended, kpid) { try! self.suspended.push(kpid) }
+        true
+    }
+
+    func resume(&var self, kpid: Int) -> Bool {
+        if holds_int(&self.refusing, kpid) { return false }
+        try! self.events.push(Event.Resumed(kpid))
+        var i = 0
+        while i < self.suspended.len() {
+            if self.suspended[i] == kpid {
+                self.suspended.swap(i, self.suspended.len() - 1)
+                let _ = self.suspended.pop()
+            } else {
+                i = i + 1
+            }
+        }
+        true
     }
 
     func post_signal(&var self, kpid: Int, signal: Int, sender: Int) -> Bool {

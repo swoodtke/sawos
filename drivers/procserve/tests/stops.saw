@@ -1,0 +1,408 @@
+// Stops and continues: what each signal does to a process, what a parent is
+// told, and what a `Wait` that asks for them answers. Everything is ordered by
+// the requests the test makes; none of it waits for time.
+
+import procproto.{Errno, FLAG_SETPGROUP, ProcRequest, Reply, STATUS_CONTINUED, WCONTINUED, WNOHANG,
+                  WNOWAIT, WUNTRACED, status_signaled, status_stopped}
+import procserve.bench.{Plan, Rig}
+import procserve.core.{Served}
+import procserve.death.{DeathRecord}
+import procserve.fake.{Event}
+import procserve.sigset.{bit}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func call_as(r: &var Rig, pid: Int, req: ProcRequest) -> Served {
+    let c = r.conn_of(pid)
+    r.call(c, req)
+}
+
+func kill_from(r: &var Rig, from: Int, pid: Int, signal: Int) -> Errno {
+    let s = call_as(&var r, from, ProcRequest.Kill(pid, signal))
+    r.errno(&s)
+}
+
+/// `Default` of `set` and `stops`, as the process.
+func default_as(r: &var Rig, pid: Int, set: UInt64, stops: UInt64) {
+    let s = call_as(&var r, pid, ProcRequest.Default(set, 0, 0, 0, stops))
+    check(r.is_ok(&s), "Default")
+}
+
+func wait_as(r: &var Rig, pid: Int, who: Int, options: UInt32) -> Served {
+    call_as(&var r, pid, ProcRequest.Wait(who, options))
+}
+
+func is_held(s: &Served) -> Bool {
+    match s {
+        case Held -> true,
+        case _ -> false,
+    }
+}
+
+/// A child of `parent` that leads a group of its own.
+func in_own_group(r: &var Rig, parent: Int) -> Int {
+    let c = r.conn_of(parent)
+    let s = r.spawn(c, &Plan.minimal(), FLAG_SETPGROUP)
+    r.reply(&s).id
+}
+
+func suspended(r: &Rig, pid: Int) -> Bool {
+    r.core.host.is_suspended(r.kpid_of(pid))
+}
+
+func sigstop_suspends_a_process_and_is_never_posted() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let kb = r.kpid_of(b)
+    check(kill_from(&var r, a, b, 19) == Errno.Ok, "SIGSTOP")
+    check(suspended(&r, b), "the kernel suspended it")
+    check(r.core.process(b)!.stopped && r.core.process(b)!.stop_signal == 19, "the row says stopped by 19")
+    check(r.core.host.posts(kb, 19) == 0, "SIGSTOP is not posted to its pipe")
+    check(r.core.host.posts(r.kpid_of(a), 17) == 1, "its parent is sent SIGCHLD")
+    check(kill_from(&var r, a, b, 19) == Errno.Ok, "a second SIGSTOP")
+    check(r.core.host.suspends(kb) == 1, "suspends nothing again")
+    check(r.core.host.posts(r.kpid_of(a), 17) == 1, "and tells nobody again")
+}
+
+func nothing_stops_pid_1() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    check(kill_from(&var r, b, a, 19) == Errno.EPERM, "SIGSTOP to pid 1 is refused")
+    check(not suspended(&r, a), "and does nothing")
+    // A signal for a group passes it by.
+    let g = call_as(&var r, a, ProcRequest.KillGroup(1, 19))
+    check(r.is_ok(&g), "SIGSTOP to group 1")
+    check(not suspended(&r, a) && suspended(&r, b), "stops its other member, not pid 1")
+    default_as(&var r, a, 0, bit(20) | bit(21) | bit(22))
+    check(kill_from(&var r, b, a, 20) == Errno.Ok, "SIGTSTP to pid 1 that takes the default")
+    check(not suspended(&r, a) && r.core.host.posts(r.kpid_of(a), 20) == 0, "is dropped")
+}
+
+func sigcont_resumes_and_is_posted_unless_procd_acts() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let kb = r.kpid_of(b)
+    check(kill_from(&var r, a, b, 18) == Errno.Ok, "SIGCONT of a process that runs")
+    check(r.core.host.resumes(kb) == 0, "resumes nothing")
+    check(r.core.host.posts(r.kpid_of(a), 17) == 0, "and tells nobody")
+    check(r.core.host.posts(kb, 18) == 1, "it is posted, for a program that watches it")
+    check(kill_from(&var r, a, b, 19) == Errno.Ok, "stop")
+    check(kill_from(&var r, a, b, 18) == Errno.Ok, "continue")
+    check(not suspended(&r, b) && r.core.host.resumes(kb) == 1, "it runs again")
+    check(not r.core.process(b)!.stopped, "the row says so")
+    check(r.core.host.posts(r.kpid_of(a), 17) == 2, "SIGCHLD for the stop and for the continue")
+    check(r.core.host.posts(kb, 18) == 2, "SIGCONT is posted as well")
+    default_as(&var r, b, bit(18), 0)
+    check(kill_from(&var r, a, b, 19) == Errno.Ok, "again")
+    check(kill_from(&var r, a, b, 18) == Errno.Ok, "again")
+    check(not suspended(&r, b), "it went on")
+    check(r.core.host.posts(kb, 18) == 2, "a process that has handed SIGCONT to procd is not posted it")
+}
+
+func the_three_stops_follow_the_set_stops() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let kb = r.kpid_of(b)
+    for s in 20..23 {
+        check(kill_from(&var r, a, b, s) == Errno.Ok, "signal {s}")
+        check(not suspended(&r, b) && r.core.host.posts(kb, s) == 1, "{s}: with no stops, posted to the pipe")
+    }
+    default_as(&var r, b, 0, bit(21))
+    check(kill_from(&var r, a, b, 20) == Errno.Ok, "SIGTSTP")
+    check(not suspended(&r, b) && r.core.host.posts(kb, 20) == 2, "SIGTSTP is not in the stops: posted")
+    check(kill_from(&var r, a, b, 21) == Errno.Ok, "SIGTTIN")
+    check(suspended(&r, b) && r.core.host.posts(kb, 21) == 1, "SIGTTIN is: suspended, and not posted")
+    check(r.core.process(b)!.stop_signal == 21, "stopped by it")
+    let c = r.child_of(a)
+    default_as(&var r, c, 0, bit(22) | bit(20) | bit(19) | bit(18))
+    check(r.core.process(c)!.stops == (bit(22) | bit(20)), "only the three can be in stops")
+    check(kill_from(&var r, a, c, 22) == Errno.Ok, "SIGTTOU")
+    check(suspended(&r, c), "stops it")
+    default_as(&var r, c, 0, 0)
+    check(r.core.process(c)!.stops == 0, "a Default replaces the stops")
+}
+
+func the_stops_that_were_pending_are_judged_by_a_new_set() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let kb = r.kpid_of(b)
+    r.core.host.ring_room = false
+    check(kill_from(&var r, a, b, 20) == Errno.Ok, "SIGTSTP into a ring that is full")
+    check(r.core.process(b)!.backlog.has(20), "it waits")
+    default_as(&var r, b, 0, bit(20))
+    check(suspended(&r, b), "a Default that makes it a stop acts on it")
+    check(not r.core.process(b)!.backlog.has(20) && r.core.host.posts(kb, 20) == 0, "and it is not posted")
+}
+
+func a_signal_that_would_end_a_stopped_process_waits_for_its_continue() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let kb = r.kpid_of(b)
+    default_as(&var r, b, bit(15), 0)
+    check(kill_from(&var r, a, b, 19) == Errno.Ok, "stop")
+    check(kill_from(&var r, a, b, 15) == Errno.Ok, "SIGTERM")
+    check(r.core.host.kills(kb) == 0 && not r.core.process(b)!.doomed, "a stopped process does not die of it yet")
+    check(kill_from(&var r, a, b, 18) == Errno.Ok, "continue")
+    check(r.core.host.kills(kb) == 1 && r.core.process(b)!.doomed, "it does, once it goes on")
+    check(r.core.host.position(Event.Resumed(kb)) < r.core.host.position(Event.Killed(kb, 15)),
+          "after the kernel has resumed it")
+}
+
+func sigkill_ends_a_stopped_process_at_once() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let kb = r.kpid_of(b)
+    check(kill_from(&var r, a, b, 19) == Errno.Ok, "stop")
+    check(kill_from(&var r, a, b, 9) == Errno.Ok, "SIGKILL")
+    check(r.core.host.kills(kb) == 1 && r.core.host.resumes(kb) == 0, "the kernel's kill, with no resume first")
+    r.end(b, DeathRecord.killed(9))
+    let w = wait_as(&var r, a, b, 0)
+    check(r.reply(&w) == Reply.waited(b, status_signaled(9)), "the parent reads the kill")
+}
+
+func a_stop_is_reported_once_with_wuntraced() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let first = wait_as(&var r, a, -1, WUNTRACED)
+    check(is_held(&first), "held, no child has changed")
+    check(kill_from(&var r, a, b, 19) == Errno.Ok, "stop")
+    let answers = r.core.host.take_answers()
+    check(answers.len() == 1 && answers[0].reply == Reply.waited(b, status_stopped(19)), "the held wait is answered with the stop")
+    let again = wait_as(&var r, a, -1, WUNTRACED)
+    check(is_held(&again), "the stop is not reported twice")
+    let none = wait_as(&var r, a, -1, WUNTRACED | WNOHANG)
+    check(r.reply(&none) == Reply.waited(0, 0), "WNOHANG says nobody has changed")
+    check(not r.core.process(b)!.stop_unreported && r.core.process(b)!.stopped, "reported and still stopped")
+}
+
+func a_wait_without_the_option_does_not_see_a_stop_and_does_not_lose_it() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    check(kill_from(&var r, a, b, 19) == Errno.Ok, "stop")
+    let plain = wait_as(&var r, a, -1, 0)
+    check(is_held(&plain), "a wait without WUNTRACED goes on waiting")
+    let look = wait_as(&var r, a, -1, WNOHANG)
+    check(r.reply(&look) == Reply.waited(0, 0), "and WNOHANG sees nobody")
+    check(r.core.process(b)!.stop_unreported, "the stop is still to report")
+    let seen = wait_as(&var r, a, b, WUNTRACED)
+    check(r.reply(&seen) == Reply.waited(b, status_stopped(19)), "a later wait with the option sees it")
+}
+
+func wnowait_looks_without_clearing() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    check(kill_from(&var r, a, b, 19) == Errno.Ok, "stop")
+    for _ in 0..3 {
+        let look = wait_as(&var r, a, b, WUNTRACED | WNOWAIT)
+        check(r.reply(&look) == Reply.waited(b, status_stopped(19)), "a look")
+    }
+    check(r.core.process(b)!.stop_unreported, "leaves it to report")
+    let real = wait_as(&var r, a, b, WUNTRACED)
+    check(r.reply(&real).id == b, "the wait reports it")
+    let after = wait_as(&var r, a, b, WUNTRACED | WNOWAIT)
+    check(is_held(&after), "once")
+    check(r.core.process(b) != None, "a stopped child is not reaped by it")
+}
+
+func a_continue_is_reported_once_with_wcontinued() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    check(kill_from(&var r, a, b, 19) == Errno.Ok, "stop")
+    let reported = wait_as(&var r, a, b, WUNTRACED)
+    check(r.reply(&reported).status == status_stopped(19), "the stop")
+    let held = wait_as(&var r, a, b, WCONTINUED)
+    check(is_held(&held), "no continue yet")
+    check(kill_from(&var r, a, b, 18) == Errno.Ok, "continue")
+    let answers = r.core.host.take_answers()
+    check(answers.len() == 1 && answers[0].reply == Reply.waited(b, STATUS_CONTINUED), "answered with 0xFFFF")
+    let again = wait_as(&var r, a, b, WCONTINUED | WNOHANG)
+    check(r.reply(&again) == Reply.waited(0, 0), "once")
+    let ignored = wait_as(&var r, a, b, WUNTRACED | WNOHANG)
+    check(r.reply(&ignored) == Reply.waited(0, 0), "WUNTRACED does not see a continue")
+    check(r.core.process(b) != None, "and the child is still its parent's")
+}
+
+func the_last_change_is_the_one_reported() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    check(kill_from(&var r, a, b, 19) == Errno.Ok, "stop, continue")
+    check(kill_from(&var r, a, b, 18) == Errno.Ok, "stop, continue")
+    let stop = wait_as(&var r, a, b, WUNTRACED | WNOHANG)
+    check(r.reply(&stop) == Reply.waited(0, 0), "a stop that went on before it was reported is not")
+    let cont = wait_as(&var r, a, b, WCONTINUED | WNOHANG)
+    check(r.reply(&cont) == Reply.waited(b, STATUS_CONTINUED), "the continue is")
+    check(kill_from(&var r, a, b, 19) == Errno.Ok, "stop, continue")
+    check(kill_from(&var r, a, b, 18) == Errno.Ok, "stop, continue")
+    check(kill_from(&var r, a, b, 19) == Errno.Ok, "stop")
+    let cont2 = wait_as(&var r, a, b, WCONTINUED | WNOHANG)
+    check(r.reply(&cont2) == Reply.waited(0, 0), "a continue that was stopped again is not")
+    let stop2 = wait_as(&var r, a, b, WUNTRACED | WNOHANG)
+    check(r.reply(&stop2) == Reply.waited(b, status_stopped(19)), "the stop is")
+}
+
+func children_are_reported_in_the_order_of_their_pids() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let c = r.child_of(a)
+    let d = r.child_of(a)
+    check(kill_from(&var r, a, d, 19) == Errno.Ok, "d, then c stop")
+    check(kill_from(&var r, a, c, 19) == Errno.Ok, "d, then c stop")
+    r.exit(b, 7)
+    let first = wait_as(&var r, a, -1, WUNTRACED)
+    check(r.reply(&first) == Reply.waited(b, 0x0700), "b, the zombie, is first born")
+    let second = wait_as(&var r, a, -1, WUNTRACED)
+    check(r.reply(&second) == Reply.waited(c, status_stopped(19)), "then c, though d stopped first")
+    let third = wait_as(&var r, a, -1, WUNTRACED)
+    check(r.reply(&third) == Reply.waited(d, status_stopped(19)), "then d")
+    let none = wait_as(&var r, a, -1, WUNTRACED | WNOHANG)
+    check(r.reply(&none) == Reply.waited(0, 0), "and nothing more")
+}
+
+func a_stopped_child_that_dies_leaves_only_its_death() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    check(kill_from(&var r, a, b, 19) == Errno.Ok, "stop")
+    check(kill_from(&var r, a, b, 9) == Errno.Ok, "kill")
+    r.end(b, DeathRecord.killed(9))
+    check(r.core.process(b) == None, "no row")
+    let w = wait_as(&var r, a, -1, WUNTRACED)
+    check(r.reply(&w) == Reply.waited(b, status_signaled(9)), "the wait reads the death")
+    let again = wait_as(&var r, a, -1, WUNTRACED)
+    check(r.errno(&again) == Errno.ECHILD, "and no stop is left behind it")
+}
+
+func a_stop_between_two_waits_is_seen_by_the_second() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let c = r.child_of(a)
+    let first = wait_as(&var r, a, b, WUNTRACED | WNOHANG)
+    check(r.reply(&first) == Reply.waited(0, 0), "nothing yet")
+    check(kill_from(&var r, a, b, 19) == Errno.Ok, "b stops between the waits")
+    let second = wait_as(&var r, a, b, WUNTRACED | WNOHANG)
+    check(r.reply(&second) == Reply.waited(b, status_stopped(19)), "the second sees it")
+    // A wait held across the stop is answered by it, whoever is named.
+    let held_c = wait_as(&var r, a, c, WUNTRACED)
+    check(is_held(&held_c), "c, held")
+    check(kill_from(&var r, a, b, 18) == Errno.Ok, "b goes on and stops")
+    check(kill_from(&var r, a, b, 19) == Errno.Ok, "b goes on and stops")
+    check(r.core.host.take_answers().len() == 0, "that is not c's")
+    check(kill_from(&var r, a, c, 19) == Errno.Ok, "c stops")
+    let answers = r.core.host.take_answers()
+    check(answers.len() == 1 && answers[0].reply == Reply.waited(c, status_stopped(19)), "c's wait is answered")
+}
+
+func sigchld_is_sent_at_each_change_once() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let ka = r.kpid_of(a)
+    check(kill_from(&var r, a, b, 18) == Errno.Ok, "a continue of a process that runs")
+    check(r.core.host.posts(ka, 17) == 0, "is no change")
+    check(kill_from(&var r, a, b, 19) == Errno.Ok, "two stops")
+    check(kill_from(&var r, a, b, 19) == Errno.Ok, "two stops")
+    check(r.core.host.posts(ka, 17) == 1, "one SIGCHLD")
+    check(kill_from(&var r, a, b, 18) == Errno.Ok, "two continues")
+    check(kill_from(&var r, a, b, 18) == Errno.Ok, "two continues")
+    check(r.core.host.posts(ka, 17) == 2, "one more")
+    // A process with no parent has nobody to tell.
+    let outside = r.external()
+    let s = r.spawn(outside, &Plan.minimal(), 0)
+    let orphan = r.reply(&s).id
+    check(kill_from(&var r, a, orphan, 19) == Errno.Ok, "a stop of a process nobody holds")
+    check(suspended(&r, orphan), "stops it")
+}
+
+func a_stop_the_kernel_refuses_is_nothing() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    r.core.host.refuse_suspends(r.kpid_of(b))
+    check(kill_from(&var r, a, b, 19) == Errno.Ok, "SIGSTOP")
+    check(not r.core.process(b)!.stopped && not r.core.process(b)!.stop_unreported, "the row says nothing stopped")
+    check(r.core.host.posts(r.kpid_of(a), 17) == 0, "and nobody is told")
+    let w = wait_as(&var r, a, b, WUNTRACED | WNOHANG)
+    check(r.reply(&w) == Reply.waited(0, 0), "a wait sees no stop")
+}
+
+func a_continue_takes_the_stops_that_were_waiting_for_a_ring_and_a_stop_takes_the_continue() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    let kb = r.kpid_of(b)
+    r.core.host.ring_room = false
+    check(kill_from(&var r, a, b, 20) == Errno.Ok, "SIGTSTP, which the process catches")
+    check(kill_from(&var r, a, b, 21) == Errno.Ok, "SIGTTIN")
+    check(kill_from(&var r, a, b, 18) == Errno.Ok, "SIGCONT")
+    check(not r.core.process(b)!.backlog.has(20) && not r.core.process(b)!.backlog.has(21), "the stops are gone")
+    check(r.core.process(b)!.backlog.has(18), "the continue waits")
+    r.core.host.ring_room = true
+    r.core.ring_has_room(kb)
+    check(r.core.host.posts(kb, 20) == 0 && r.core.host.posts(kb, 21) == 0, "neither stop reaches the program")
+    check(r.core.host.posts(kb, 18) == 1, "the continue does")
+    // And the other way round.
+    let c = r.child_of(a)
+    let kc = r.kpid_of(c)
+    r.core.host.ring_room = false
+    check(kill_from(&var r, a, c, 18) == Errno.Ok, "SIGCONT into a ring that is full")
+    check(kill_from(&var r, a, c, 20) == Errno.Ok, "then SIGTSTP")
+    check(not r.core.process(c)!.backlog.has(18) && r.core.process(c)!.backlog.has(20), "the stop took the continue")
+    r.core.host.ring_room = true
+    r.core.ring_has_room(kc)
+    check(r.core.host.posts(kc, 18) == 0 && r.core.host.posts(kc, 20) == 1, "only the stop is posted")
+}
+
+func a_stop_is_reported_with_the_signal_that_made_it() {
+    var r = Rig.new()
+    let a = r.boot()
+    let b = r.child_of(a)
+    default_as(&var r, b, 0, bit(20) | bit(21))
+    check(kill_from(&var r, a, b, 21) == Errno.Ok, "SIGTTIN")
+    let w = wait_as(&var r, a, b, WUNTRACED | WNOHANG)
+    check(r.reply(&w) == Reply.waited(b, status_stopped(21)), "the status says 21")
+    check(kill_from(&var r, a, b, 18) == Errno.Ok, "continue")
+    check(kill_from(&var r, a, b, 20) == Errno.Ok, "SIGTSTP")
+    let w2 = wait_as(&var r, a, b, WUNTRACED | WNOHANG)
+    check(r.reply(&w2) == Reply.waited(b, status_stopped(20)), "and then 20")
+}
+
+func main() {
+    sigstop_suspends_a_process_and_is_never_posted()
+    nothing_stops_pid_1()
+    sigcont_resumes_and_is_posted_unless_procd_acts()
+    the_three_stops_follow_the_set_stops()
+    the_stops_that_were_pending_are_judged_by_a_new_set()
+    a_signal_that_would_end_a_stopped_process_waits_for_its_continue()
+    sigkill_ends_a_stopped_process_at_once()
+    a_stop_is_reported_once_with_wuntraced()
+    a_wait_without_the_option_does_not_see_a_stop_and_does_not_lose_it()
+    wnowait_looks_without_clearing()
+    a_continue_is_reported_once_with_wcontinued()
+    the_last_change_is_the_one_reported()
+    children_are_reported_in_the_order_of_their_pids()
+    a_stopped_child_that_dies_leaves_only_its_death()
+    a_stop_between_two_waits_is_seen_by_the_second()
+    sigchld_is_sent_at_each_change_once()
+    a_stop_the_kernel_refuses_is_nothing()
+    a_continue_takes_the_stops_that_were_waiting_for_a_ring_and_a_stop_takes_the_continue()
+    a_stop_is_reported_with_the_signal_that_made_it()
+}

@@ -3,9 +3,11 @@
 // the block is lent in.
 
 import procproto.{ARG_MAX, AREA_LEN_MAX, Areas, BLOCK_MAX, BODY_BYTES, Errno, FLAG_EXEC,
-                  FLAG_NOSPAWN, PROCS_KEPT, PROCS_MAX, WAIT_IGNORED, WAITS_HELD_MAX, WNOHANG, WNOWAIT, ZOMBIES_MAX,
-                  ProcBody, ProcOp, ProcRequest, Reply, SPAWN_META_MAX, SPAWN_PIECE,
-                  WireError, piece_len}
+                  FLAG_NOSPAWN, PROCS_KEPT, PROCS_MAX, STATUS_CONTINUED, WAIT_IGNORED, WAITS_HELD_MAX, WCONTINUED,
+                  WNOHANG, WNOWAIT, WUNTRACED, ZOMBIES_MAX,
+                  ProcBody, ProcOp, ProcRequest, Reply, SPAWN_META_MAX, SPAWN_PIECE, TtyAnswer, TtyKind,
+                  WireError, piece_len, status_is_continued, status_is_stopped, status_is_exited, status_stop_signal,
+                  status_stopped}
 
 func check(ok: Bool, what: String) {
     if not ok {
@@ -40,9 +42,13 @@ func every_request_round_trips() {
     check(roundtrip(ProcRequest.KillGroup(1, 2)), "KillGroup")
     check(roundtrip(ProcRequest.ClockOffset), "ClockOffset")
     check(roundtrip(ProcRequest.GetSid(0)), "GetSid")
-    check(roundtrip(ProcRequest.Default(0x0123_4567_89AB_CDEF, 0xFFFF_0000_1000, 0xFFFF_0001_0000, 0x10_0000)),
+    check(roundtrip(ProcRequest.Default(0x0123_4567_89AB_CDEF, 0xFFFF_0000_1000, 0xFFFF_0001_0000, 0x10_0000,
+                                        0x0038_0000)),
           "Default")
-    check(roundtrip(ProcRequest.Default(0, 0, 0, 0)), "Default of nothing")
+    check(roundtrip(ProcRequest.Default(0, 0, 0, 0, 0)), "Default of nothing")
+    check(roundtrip(ProcRequest.TtyCheck(-1, 7, TtyKind.SetFront, 0x7FFF_FFFF)), "TtyCheck")
+    check(roundtrip(ProcRequest.TtyCheck(12, 1, TtyKind.Poll, 0)), "TtyCheck, a poll")
+    check(roundtrip(ProcRequest.KillGroupRuns(3, 19)), "KillGroupRuns")
     check(roundtrip(ProcRequest.GroupRuns(7)), "GroupRuns")
     check(roundtrip(ProcRequest.GetPpid(0)), "GetPpid")
 }
@@ -60,15 +66,32 @@ func the_bytes_are_fixed() {
     check(c == 1 && body.bytes[0] == 11, "a ClockOffset is op 11, one byte")
     let s = ProcRequest.GetSid(7).encode(&var body)
     check(s == 5 && body.bytes[0] == 12 && body.bytes[1] == 7, "a GetSid is op 12, 5 bytes")
-    let d = ProcRequest.Default(0x0102_0304_0506_0708, 0x11, 0x22, 0x33).encode(&var body)
-    check(d == 33 && body.bytes[0] == 13, "a Default is op 13, 33 bytes")
+    let d = ProcRequest.Default(0x0102_0304_0506_0708, 0x11, 0x22, 0x33, 0x44).encode(&var body)
+    check(d == 41 && body.bytes[0] == 13, "a Default is op 13, 41 bytes")
     check(body.bytes[1] == 8 && body.bytes[8] == 1, "its set is eight bytes, little-endian")
     check(body.bytes[9] == 0x11 && body.bytes[17] == 0x22 && body.bytes[25] == 0x33,
           "then the guard, the stack and its length")
+    check(body.bytes[33] == 0x44 && body.bytes[34] == 0, "and the stops, last")
     let gr = ProcRequest.GroupRuns(9).encode(&var body)
     check(gr == 5 && body.bytes[0] == 14 && body.bytes[1] == 9, "a GroupRuns is op 14, 5 bytes")
     let pp = ProcRequest.GetPpid(3).encode(&var body)
     check(pp == 5 && body.bytes[0] == 15 && body.bytes[1] == 3, "a GetPpid is op 15, 5 bytes")
+    let tc = ProcRequest.TtyCheck(0x0102, 0x0304, TtyKind.SetFront, 0x0506).encode(&var body)
+    check(tc == 14 && body.bytes[0] == 16, "a TtyCheck is op 16, 14 bytes")
+    check(body.bytes[1] == 2 && body.bytes[2] == 1 && body.bytes[5] == 4 && body.bytes[6] == 3,
+          "its reader and its front are words")
+    check(body.bytes[9] == 3 && body.bytes[10] == 6 && body.bytes[11] == 5 && body.bytes[13] == 0,
+          "then its kind byte and the group")
+    let kg = ProcRequest.KillGroupRuns(5, 19).encode(&var body)
+    check(kg == 9 && body.bytes[0] == 17 && body.bytes[1] == 5 && body.bytes[5] == 19,
+          "a KillGroupRuns is op 17, a KillGroup's bytes")
+    check(TtyKind.Read as UInt8 == 0 && TtyKind.Write as UInt8 == 1 && TtyKind.Poll as UInt8 == 2
+          && TtyKind.SetFront as UInt8 == 3, "the kinds are 0 to 3")
+    check(TtyAnswer.Allowed as UInt32 == 0 && TtyAnswer.Stopped as UInt32 == 1
+          && TtyAnswer.Refused as UInt32 == 2 && TtyAnswer.Ready as UInt32 == 3, "the answers are 0 to 3")
+    check(ProcOp.TtyCheck as UInt8 == 16 && ProcOp.KillGroupRuns as UInt8 == 17, "the new ops are 16 and 17")
+    check(WUNTRACED == 2 && WCONTINUED == 8, "the wait options are Linux's")
+    check(((WUNTRACED | WCONTINUED) & ~WAIT_IGNORED) == 0, "and a client may pass them")
     check(WNOWAIT == 0x0100_0000 && (WNOWAIT & (WNOHANG | WAIT_IGNORED)) == 0,
           "WNOWAIT is Linux's and no other option's")
     let m = ProcRequest.SpawnArgs(0x0102_0304).encode(&var body)
@@ -279,6 +302,82 @@ func the_flags_and_bounds_are_fixed() {
     check(PROCS_KEPT == 4 && ZOMBIES_MAX == 16_384, "the places kept for pid 1's, and the zombies'")
 }
 
+func an_older_default_means_what_it_meant() {
+    // 33 bytes: the four words of the request before `stops`.
+    var body = ProcBody.empty()
+    let n = ProcRequest.Default(0x1234, 0x11, 0x22, 0x33, 0x80).encode(&var body)
+    check(n == 41, "a Default is written whole")
+    match ProcRequest.decode(&body, 33) {
+        case Ok(r) -> check(r == ProcRequest.Default(0x1234, 0x11, 0x22, 0x33, 0), "the older form has no stops"),
+        case Err(_) -> check(false, "the older Default decodes"),
+    }
+    match ProcRequest.decode(&body, 34) {
+        case Ok(_) -> check(false, "a Default of 34"),
+        case Err(e) -> check(e == WireError.Length(ProcOp.Default, 34), "a Default of 34 bytes is refused"),
+    }
+    match ProcRequest.decode(&body, 41) {
+        case Ok(r) -> check(r == ProcRequest.Default(0x1234, 0x11, 0x22, 0x33, 0x80), "the whole form"),
+        case Err(_) -> check(false, "the whole Default decodes"),
+    }
+    // No other op takes a second length.
+    body.bytes[0] = 6
+    match ProcRequest.decode(&body, 33) {
+        case Ok(_) -> check(false, "a Kill of 33"),
+        case Err(e) -> check(e == WireError.Length(ProcOp.Kill, 33), "a Kill of 33 bytes is refused"),
+    }
+}
+
+func a_tty_check_is_judged_by_its_bytes() {
+    var body = ProcBody.empty()
+    let n = ProcRequest.TtyCheck(1, 2, TtyKind.Read, 3).encode(&var body)
+    body.bytes[9] = 4
+    match ProcRequest.decode(&body, n) {
+        case Ok(_) -> check(false, "kind 4"),
+        case Err(e) -> check(e == WireError.TtyKindByte(4), "a kind that is none"),
+    }
+    body.bytes[9] = 0
+    match ProcRequest.decode(&body, 13) {
+        case Ok(_) -> check(false, "short TtyCheck"),
+        case Err(e) -> check(e == WireError.Length(ProcOp.TtyCheck, 13), "a TtyCheck of 13 bytes"),
+    }
+    var reply = ProcBody.empty()
+    let r = Reply.checked(7, TtyAnswer.Ready).encode(ProcOp.TtyCheck, &var reply)
+    check(r == 9 && reply.bytes[0] == 0 && reply.bytes[1] == 7 && reply.bytes[5] == 3,
+          "an answer is the front and the word")
+    match Reply.decode(ProcOp.TtyCheck, &reply, r) {
+        case Ok(got) -> check(got == Reply.checked(7, TtyAnswer.Ready), "the answer decodes"),
+        case Err(_) -> check(false, "decode"),
+    }
+    reply.bytes[5] = 9
+    match Reply.decode(ProcOp.TtyCheck, &reply, r) {
+        case Ok(_) -> check(false, "answer 9"),
+        case Err(e) -> check(e == WireError.TtyAnswerWord(9), "an answer that is none"),
+    }
+    match Reply.decode(ProcOp.TtyCheck, &reply, 5) {
+        case Ok(_) -> check(false, "short answer"),
+        case Err(e) -> check(e == WireError.Length(ProcOp.TtyCheck, 5), "an answer of 5 bytes"),
+    }
+    var runs = ProcBody.empty()
+    let q = Reply.with_id(3).encode(ProcOp.KillGroupRuns, &var runs)
+    check(q == 5 && runs.bytes[1] == 3, "a KillGroupRuns reply is a word")
+    match Reply.decode(ProcOp.KillGroupRuns, &runs, 1) {
+        case Ok(_) -> check(false, "short KillGroupRuns reply"),
+        case Err(e) -> check(e == WireError.Length(ProcOp.KillGroupRuns, 1), "a reply of 1 byte"),
+    }
+    // A plain KillGroup still answers the errno alone.
+    check(Reply.ok().encode(ProcOp.KillGroup, &var runs) == 1, "KillGroup's reply is as it was")
+}
+
+func the_status_words_are_linuxs() {
+    check(status_stopped(19) == 0x137F && status_stopped(20) == 0x147F, "a stop is the signal then 0x7F")
+    check(status_is_stopped(0x137F) && status_stop_signal(0x137F) == 19, "WIFSTOPPED and WSTOPSIG")
+    check(not status_is_stopped(0x0900) && not status_is_stopped(9) && not status_is_stopped(0xFFFF),
+          "an exit, a kill and a continue are not a stop")
+    check(STATUS_CONTINUED == 0xFFFF && status_is_continued(0xFFFF), "a continue is 0xFFFF")
+    check(not status_is_continued(0x137F) && not status_is_continued(0), "and nothing else is")
+    check(not status_is_exited(status_stopped(19)), "a stop does not say the process exited")
+}
+
 func main() {
     the_flags_and_bounds_are_fixed()
     every_request_round_trips()
@@ -288,4 +387,7 @@ func main() {
     malformed_replies_are_refused()
     a_piece_is_lent_in_one_or_two_areas()
     pieces_cover_a_block()
+    an_older_default_means_what_it_meant()
+    a_tty_check_is_judged_by_its_bytes()
+    the_status_words_are_linuxs()
 }

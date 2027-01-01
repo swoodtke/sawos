@@ -140,6 +140,35 @@
 //! and does what it does; one that never reads the pipe is never ended by a
 //! signal but `SIGKILL`, which is the kernel's kill for pid 1 too.
 //!
+//! # Stops
+//!
+//! `SIGSTOP` suspends a process through the host and is never posted to it;
+//! `SIGCONT` lets it go on and is posted to the pipe too, unless the process
+//! gave it to `procd` in its `Default` set. `SIGTSTP`, `SIGTTIN` and `SIGTTOU`
+//! suspend a process whose `Default` named them in `stops` and are the
+//! process's own otherwise. Nothing stops pid 1, which refuses a `Kill` of
+//! `SIGSTOP` (`EPERM`) and drops the others, and a stop the host refuses is
+//! no stop: nothing is marked, reported or counted. A stop asked of a process
+//! in the middle of an exec is held with its other signals and made once the
+//! new image has started, and one asked of a spawn not yet made is made at its
+//! start; a `SIGCONT` after a stop (or the reverse) undoes it there, in the
+//! backlog of a full ring, and in the signals held for an exec.
+//!
+//! A signal that would end a suspended process waits for its continue, except
+//! `SIGKILL`, which ends it at once. A change of a process, a stop or a
+//! continue that really happens, is a `SIGCHLD` to its parent and a report for
+//! a `Wait` that asks for it with `WUNTRACED` or `WCONTINUED`, once: the last
+//! change is the one a wait answers, a look with `WNOWAIT` leaves it, and a
+//! child that ended has only its end to report. A report is answered with the
+//! zombies in the order of the pids.
+//!
+//! A group is orphaned when no member has a living parent in another group of
+//! its session that started it itself. When the end of a process orphans a
+//! group that has a stopped member, every member is sent `SIGHUP` and then
+//! `SIGCONT`. `TtyCheck` answers the terminal's server whether a reader, a
+//! writer, a poller or one that takes the terminal may go on; a background
+//! reader whose group takes the stop is stopped before the answer is given.
+//!
 //! # The spawn right
 //!
 //! Each process has a bit that says whether it may spawn. A child has its
@@ -160,13 +189,15 @@ import procproto.{ARG_MAX, BlockInfo, Areas, BEGIN_HANDLES, BLOCK_HEADER_BYTES, 
                   FD_RECORD_BYTES, FD_ROOM, FLAG_EXEC, FLAG_NOSPAWN, FLAG_SETPGROUP,
                   FLAG_SETSID, PROCS_KEPT, PROCS_MAX, PROGRAM_NAME_BYTES, ProcRequest,
                   RECORD_EXEC, RECORD_HEADER_BYTES, RECORD_INIT, RECORD_NOSPAWN, RecordHeader, Reply,
-                  SIGNAL_MAX, SPAWN_PENDING_MAX, WAIT_IGNORED, WAITS_HELD_MAX, WNOHANG, WNOWAIT,
-                  ZOMBIES_MAX, piece_len, status_signaled}
+                  SIGNAL_MAX, SPAWN_PENDING_MAX, STATUS_CONTINUED, TtyAnswer, TtyKind, WAIT_IGNORED,
+                  WAITS_HELD_MAX, WCONTINUED, WNOHANG, WNOWAIT, WUNTRACED, ZOMBIES_MAX, piece_len,
+                  status_signaled, status_stopped}
 import nscore.share.{Share, share}
 import procserve.host.{ChildSpec, Handle, HandleKind, Host}
 import procserve.lines.{Line}
 import procserve.launch.{Fate, Launches, ON_SHUTDOWN}
-import procserve.sigset.{SIGCHLD, SIGCONT, SIGKILL, SIGSTOP, SIGTSTP, SigSet, bit, default_ends}
+import procserve.sigset.{SIGCHLD, SIGCONT, SIGHUP, SIGKILL, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU, SigSet, bit,
+                         default_ends, is_job_stop, job_stop_bits}
 import procserve.death.{DeathCause, DeathRecord}
 import procserve.zombies.{Which, Zombie, Zombies}
 
@@ -247,7 +278,26 @@ public struct Proc {
     /// Whether `procd` or pid 1 holds the process because its parent ended;
     /// `GetPpid` says 1 of it either way.
     adopted: Bool,
+    /// The signals of `SIGTSTP`, `SIGTTIN` and `SIGTTOU` whose default action,
+    /// a stop, `procd` takes for the process (`Default`): none until it asks,
+    /// and none again after an exec.
+    stops: UInt64,
+    /// Whether the process is suspended, and the signal that stopped it.
+    stopped: Bool,
+    stop_signal: Int,
+    /// A stop, and a continue, that a `Wait` has not reported yet. A stop
+    /// takes the continue's place, and a continue the stop's: the last change
+    /// is the one reported.
+    stop_unreported: Bool,
+    cont_unreported: Bool,
+    /// The signals whose default action would end the process, that came while
+    /// it was suspended: they act once it goes on.
+    stopped_held: SigSet,
 }
+
+// A row is kept `PROCS_MAX` times and grown by doubling in the process's own
+// pool, which a server in an image with little memory has little of.
+static_assert(sizeof<Proc>() <= 1024, "a process's row is held PROCS_MAX times in procd's pool")
 
 extension Proc {
     /// A row with `pid` and the fields every process starts with; the caller
@@ -258,7 +308,8 @@ extension Proc {
              execed: false, may_spawn: may_spawn, holding: false, held: SigSet.empty(),
              backlog: SigSet.empty(), fence_due: false, default_set: 0, guard_at: 0, stack: 0,
              stack_len: 0, doomed: false, program: [0; PROGRAM_NAME_BYTES], program_len: 0,
-             entry: -1, adopted: false)
+             entry: -1, adopted: false, stops: 0, stopped: false, stop_signal: 0,
+             stop_unreported: false, cont_unreported: false, stopped_held: SigSet.empty())
     }
 }
 
@@ -370,6 +421,9 @@ public struct Procd<H: Host> {
     next_entry: Int,
     /// Starts and ends of entries the clock has not been read for.
     private unsettled_events: Vector<Settle>,
+    /// The group the terminal falls back to when its front group has no member,
+    /// and whose session is the terminal's.
+    home: Int,
 }
 
 /// An entry's start or end, kept until the caller gives a time to act on.
@@ -392,7 +446,7 @@ extension Procd<H: Host> {
         Procd<H>(host: move host, procs: Vector<Proc>(), zombies: Zombies.empty(),
                  conns: Vector<Conn>(), spawns: Vector<Spawn>(), retired: Vector<Int>(),
                  next_pid: 1, seq: 0, table: Launches.none(),
-                 next_entry: -1, unsettled_events: Vector<Settle>())
+                 next_entry: -1, unsettled_events: Vector<Settle>(), home: 1)
     }
 
     // -- connections -----------------------------------------------------
@@ -763,12 +817,14 @@ extension Procd<H: Host> {
             case SetSid -> return self.set_sid(conn),
             case GetPgid(pid) -> return self.get_pgid(conn, pid),
             case GetSid(pid) -> return self.get_sid(conn, pid),
-            case KillGroup(pgid, signal) -> return self.kill_group_op(conn, pgid, signal),
-            case Default(set, guard_at, stack, stack_len) -> {
-                return self.default_op(conn, set, guard_at, stack, stack_len)
+            case KillGroup(pgid, signal) -> return self.kill_group_op(conn, pgid, signal, false),
+            case KillGroupRuns(pgid, signal) -> return self.kill_group_op(conn, pgid, signal, true),
+            case Default(set, guard_at, stack, stack_len, stops) -> {
+                return self.default_op(conn, set, guard_at, stack, stack_len, stops)
             },
             case GroupRuns(pgid) -> return self.group_runs_op(pgid),
             case GetPpid(pid) -> return self.get_ppid(conn, pid),
+            case TtyCheck(kpid, front, kind, group) -> return self.tty_check(kpid, front, kind, group),
             case _ -> return refuse(Errno.EINVAL),
         }
     }
@@ -1226,6 +1282,7 @@ extension Procd<H: Host> {
         // old one's, and the signals held across the exec are judged without
         // them.
         self.procs[caller].default_set = 0
+        self.procs[caller].stops = 0
         self.procs[caller].guard_at = 0
         self.procs[caller].stack = 0
         self.procs[caller].stack_len = 0
@@ -1349,6 +1406,20 @@ extension Procd<H: Host> {
     func answer_wait(&var self, caller: Int, w: &HeldWait) -> Bool {
         let which = self.which(caller, w.who)
         let found = self.zombies.first_born(self.find_pid(caller), &which)
+        // A child that stopped or went on, and whom the wait asks about, is
+        // answered in the order of the pids with the zombies.
+        let changed = self.first_changed(caller, &which, w.options)
+        if changed >= 0 && (found < 0 || self.procs[changed].pid < (self.zombies.at(found).pid as Int)) {
+            let row = self.procs[changed]
+            let status = if row.stop_unreported { status_stopped(row.stop_signal as UInt32) } else { STATUS_CONTINUED }
+            let reply = Reply.waited(row.pid, status)
+            let landed = self.host.answer(w.ticket, &reply)
+            if (w.options & WNOWAIT) == 0 && landed {
+                self.procs[changed].stop_unreported = false
+                self.procs[changed].cont_unreported = false
+            }
+            return true
+        }
         if found >= 0 {
             let child = self.zombies.at(found)
             let reply = Reply.waited(child.pid as Int, child.status as UInt32)
@@ -1373,6 +1444,22 @@ extension Procd<H: Host> {
         let none = if any { Reply.waited(0, 0) } else { Reply.refused(Errno.ECHILD) }
         let _ = self.host.answer(w.ticket, &none)
         true
+    }
+
+    /// The row of the child of `caller` with the lowest pid that `which` names
+    /// and that has a change `options` ask to see: a stop with `WUNTRACED`, a
+    /// continue with `WCONTINUED`. -1 when none has.
+    func first_changed(&self, caller: Int, which: &Which, options: UInt32) -> Int {
+        var found = -1
+        for i in 0..self.procs.len() {
+            let p = self.procs[i]
+            if not p.live || p.parent != caller || not which.names(p.pid, p.pgid) { continue }
+            let stop_seen = p.stop_unreported && (options & WUNTRACED) != 0
+            let cont_seen = p.cont_unreported && (options & WCONTINUED) != 0
+            let seen = stop_seen || cont_seen
+            if seen && (found < 0 || p.pid < self.procs[found].pid) { found = i }
+        }
+        found
     }
 
     func wait_op(&var self, c: Int, ticket: Int, who: Int, options: UInt32) -> Served {
@@ -1426,6 +1513,8 @@ extension Procd<H: Host> {
         let sender = self.conns[c].pid
         let me = self.find_pid(sender)
         if pid == 0 && me < 0 { return refuse(Errno.EINVAL) }
+        // Nothing stops pid 1; a send to everyone or to a group passes it by.
+        if pid == 1 && signal == SIGSTOP && self.find_pid(1) >= 0 { return refuse(Errno.EPERM) }
         var targets = Vector<Int>()
         var i = 0
         while i < self.procs.len() {
@@ -1467,25 +1556,59 @@ extension Procd<H: Host> {
                 hit = group != 0 && self.joining(k) == group
             }
             if hit {
+                // A stop and a continue undo each other, as they do for a
+                // process that has started.
+                if signal == SIGCONT {
+                    self.spawns[k].signalled = self.spawns[k].signalled & ~(bit(SIGSTOP) | job_stop_bits())
+                } else if signal == SIGSTOP || is_job_stop(signal) {
+                    self.spawns[k].signalled = self.spawns[k].signalled & ~bit(SIGCONT)
+                }
                 self.spawns[k].signalled = self.spawns[k].signalled | bit(signal)
                 self.spawns[k].signalled_by = sender
             }
         }
     }
 
-    /// Signals every member of the group `pgid`, 1 to any, whoever asks.
-    func kill_group_op(&var self, c: Int, pgid: Int, signal: Int) -> Served {
+    /// Signals every member of the group `pgid`, 1 to any, whoever asks. With
+    /// `count` the answer says how many members were not stopped once the
+    /// signal had done what it does.
+    func kill_group_op(&var self, c: Int, pgid: Int, signal: Int, count: Bool) -> Served {
         if not is_carried(signal) || pgid < 1 { return refuse(Errno.EINVAL) }
-        var targets = Vector<Int>()
-        for i in 0..self.procs.len() {
-            if self.procs[i].live && self.procs[i].pgid == pgid { try! targets.push(i) }
-        }
+        let targets = self.group_rows(pgid)
         if targets.len() == 0 && not self.zombies.has(&Which.Group(pgid)) {
             return refuse(Errno.ESRCH)
         }
         self.signal_rows(&targets, signal, self.conns[c].pid)
         self.tell_half_built(pgid, false, signal, self.conns[c].pid)
+        if count { return Served.Now(Reply.with_id(self.group_running(pgid))) }
         refuse_ok()
+    }
+
+    /// The rows of the processes in group `pgid` that have not ended.
+    func group_rows(&self, pgid: Int) -> Vector<Int> {
+        var targets = Vector<Int>()
+        for i in 0..self.procs.len() {
+            if self.procs[i].live && self.procs[i].pgid == pgid { try! targets.push(i) }
+        }
+        move targets
+    }
+
+    /// How many members of group `pgid` are not stopped: the living ones that
+    /// are not suspended and not already on their way out, a process holding
+    /// its signals for an exec among them, and the spawns that will join it
+    /// and are not to be stopped at their start.
+    func group_running(&self, pgid: Int) -> Int {
+        var n = 0
+        for i in 0..self.procs.len() {
+            let p = self.procs[i]
+            if p.live && p.pgid == pgid && not p.stopped && not p.doomed { n = n + 1 }
+        }
+        for k in 0..self.spawns.len() {
+            if self.joining(k) == pgid && (self.spawns[k].signalled & (bit(SIGKILL) | bit(SIGSTOP))) == 0 {
+                n = n + 1
+            }
+        }
+        n
     }
 
     /// Sends `signal` from `sender` to the processes in the rows `targets`;
@@ -1508,12 +1631,13 @@ extension Procd<H: Host> {
     /// from here on, in place of the ones it asked for before, and the stack's
     /// guard is where the request says.
     func default_op(&var self, c: Int, set: UInt64, guard_at: UInt64, stack: UInt64,
-                    stack_len: UInt64) -> Served {
+                    stack_len: UInt64, stops: UInt64) -> Served {
         let me = self.find_pid(self.conns[c].pid)
         if me < 0 || guard_at > stack { return refuse(Errno.EINVAL) }
         // Neither of these has a default action a process does not take.
         let uncatchable = bit(SIGKILL) | bit(SIGSTOP)
         self.procs[me].default_set = set & ~uncatchable
+        self.procs[me].stops = stops & job_stop_bits()
         self.procs[me].guard_at = guard_at
         self.procs[me].stack = stack
         self.procs[me].stack_len = stack_len
@@ -1521,9 +1645,10 @@ extension Procd<H: Host> {
         // new set: a signal that is procd's is never posted.
         var signal = 1
         while signal <= SIGNAL_MAX {
-            if self.procs[me].backlog.has(signal) && self.acts_on(me, signal) {
+            if self.procs[me].backlog.has(signal) && (self.acts_on(me, signal) || self.stops_on(me, signal)) {
+                let sender = self.procs[me].backlog.sender(signal)
                 self.procs[me].backlog.remove(signal)
-                self.act_default(me, signal)
+                self.deliver(me, signal, sender)
             }
             signal = signal + 1
         }
@@ -1535,16 +1660,70 @@ extension Procd<H: Host> {
         (self.procs[idx].default_set & bit(signal)) != 0
     }
 
+    /// Whether `signal` is one whose default action, a stop, `procd` takes for
+    /// the process at row `idx`.
+    func stops_on(&self, idx: Int, signal: Int) -> Bool {
+        is_job_stop(signal) && (self.procs[idx].stops & bit(signal)) != 0
+    }
+
     /// What the default action of `signal` does to the process at row `idx`:
     /// ends it by that signal, or nothing. Pid 1 is not ended, as the POSIX
-    /// backend's pid 1 is not: the image ends with it.
-    func act_default(&var self, idx: Int, signal: Int) {
+    /// backend's pid 1 is not: the image ends with it. A suspended process
+    /// is ended once it goes on, and not before; `SIGKILL` is not here.
+    func act_default(&var self, idx: Int, signal: Int, sender: Int) {
         if self.procs[idx].doomed || self.is_init(self.procs[idx].pid) || not default_ends(signal) {
+            return
+        }
+        if self.procs[idx].stopped {
+            self.procs[idx].stopped_held.add(signal, sender)
             return
         }
         self.procs[idx].doomed = true
         self.host.kill(self.procs[idx].kpid, signal)
     }
+
+    /// Suspends the process at row `idx` by `signal`, as its default action
+    /// does: its parent is told, once. Pid 1 and a process that is stopped,
+    /// ending or not to be suspended (the kernel refuses) are left as they are.
+    func stop_process(&var self, idx: Int, signal: Int) {
+        let p = self.procs[idx]
+        if not p.live || p.pid == 1 || p.doomed || p.stopped { return }
+        if not self.host.suspend(p.kpid) { return }
+        self.procs[idx].stopped = true
+        self.procs[idx].stop_signal = signal
+        self.procs[idx].stop_unreported = true
+        self.procs[idx].cont_unreported = false
+        self.tell_parent(idx)
+    }
+
+    /// Lets the process at row `idx` go on if it is suspended: the signals
+    /// that waited for it are judged by what it has asked for since, and its
+    /// parent is told, once.
+    func continue_process(&var self, idx: Int) {
+        let p = self.procs[idx]
+        if not p.live || not p.stopped { return }
+        if not self.host.resume(p.kpid) { return }
+        self.procs[idx].stopped = false
+        self.procs[idx].stop_unreported = false
+        self.procs[idx].cont_unreported = true
+        while let signal = self.procs[idx].stopped_held.first() {
+            let sender = self.procs[idx].stopped_held.sender(signal)
+            self.procs[idx].stopped_held.remove(signal)
+            self.deliver(idx, signal, sender)
+        }
+        self.tell_parent(idx)
+    }
+
+    /// The parent of the process at row `idx` is told of a change of it: a
+    /// `SIGCHLD`, and the waits that may have been waiting for it.
+    func tell_parent(&var self, idx: Int) {
+        let parent = self.procs[idx].parent
+        let p = self.find_pid(parent)
+        if p < 0 { return }
+        self.deliver(p, SIGCHLD, self.procs[idx].pid)
+        self.settle_waits(parent)
+    }
+
 
     /// `GroupRuns`: whether a process that has not ended is in group `pgid`.
     func group_runs_op(&self, pgid: Int) -> Served {
@@ -1567,13 +1746,29 @@ extension Procd<H: Host> {
     /// been able to before.
     func deliver(&var self, idx: Int, signal: Int, sender: Int) {
         if not self.procs[idx].live { return }
+        discard_opposite(&var self.procs[idx].backlog, signal)
         if self.procs[idx].holding {
+            // A stop is made once the new image has started, so it is held
+            // with the rest, and a continue takes the stops held before it. A
+            // process that was stopped before its exec began goes on now: it
+            // alone sends the rest of the exec.
+            if signal == SIGCONT { self.continue_process(idx) }
+            discard_opposite(&var self.procs[idx].held, signal)
             self.procs[idx].held.add(signal, sender)
             if self.procs[idx].fence_due { self.host.watch_room(self.procs[idx].kpid) }
             return
         }
+        if signal == SIGCONT {
+            self.continue_process(idx)
+        } else if signal == SIGSTOP {
+            self.stop_process(idx, signal)
+            return
+        } else if self.stops_on(idx, signal) {
+            self.stop_process(idx, signal)
+            return
+        }
         if self.acts_on(idx, signal) {
-            self.act_default(idx, signal)
+            self.act_default(idx, signal, sender)
             return
         }
         if self.procs[idx].backlog.has(signal) {
@@ -1697,6 +1892,107 @@ extension Procd<H: Host> {
         Served.Now(Reply.with_id(self.procs[idx].sid))
     }
 
+    // -- orphaned groups ---------------------------------------------------------
+
+    /// Whether the group `pgid` is orphaned: no member has a parent that
+    /// counts, which is a living one in another group of the same session that
+    /// started the member itself. Pid 1 that took the member in when its
+    /// parent ended does not count, nor does one that no process holds.
+    func group_orphaned(&self, pgid: Int) -> Bool {
+        for i in 0..self.procs.len() {
+            let m = self.procs[i]
+            if not m.live || m.pgid != pgid || m.adopted { continue }
+            let p = self.find_pid(m.parent)
+            if p >= 0 && self.procs[p].pgid != pgid && self.procs[p].sid == m.sid { return false }
+        }
+        true
+    }
+
+    /// A group has become orphaned: when a member of it is stopped, none of
+    /// them has anyone to continue it, so every member is sent `SIGHUP` and
+    /// then `SIGCONT`.
+    func hang_up_stopped(&var self, pgid: Int) {
+        var members = Vector<Int>()
+        var any_stopped = false
+        for i in 0..self.procs.len() {
+            if self.procs[i].live && self.procs[i].pgid == pgid {
+                try! members.push(i)
+                if self.procs[i].stopped { any_stopped = true }
+            }
+        }
+        if not any_stopped { return }
+        for k in 0..members.len() { self.deliver(members[k], SIGHUP, 0) }
+        for k in 0..members.len() { self.deliver(members[k], SIGCONT, 0) }
+    }
+
+    // -- the terminal ----------------------------------------------------------------
+
+    /// The group the terminal falls back to, and whose session it belongs to.
+    public func set_home(&var self, pgid: Int) {
+        self.home = pgid
+    }
+
+    /// Whether a process that has not ended is in the group, or a spawn is to
+    /// join it.
+    func group_has_member(&self, pgid: Int) -> Bool {
+        for i in 0..self.procs.len() {
+            if self.procs[i].live && self.procs[i].pgid == pgid { return true }
+        }
+        self.spawn_joins(pgid)
+    }
+
+    /// `TtyCheck`: may the process with kernel pid `kpid` do `kind` on a
+    /// terminal whose front group is `front`. See `procproto`'s wire.
+    func tty_check(&var self, kpid: Int, front: Int, kind: TtyKind, group: Int) -> Served {
+        let here = if self.group_has_member(front) { front } else { self.home }
+        let reader = self.find_kpid(kpid)
+        if reader < 0 { return Served.Now(Reply.checked(here, TtyAnswer.Allowed)) }
+        let pgid = self.procs[reader].pgid
+        let sid = self.procs[reader].sid
+        var terminal_sid = -1
+        for i in 0..self.procs.len() {
+            if self.procs[i].live && self.procs[i].pgid == self.home { terminal_sid = self.procs[i].sid }
+        }
+        if terminal_sid >= 0 && sid != terminal_sid {
+            let answer = if kind == TtyKind.Poll { TtyAnswer.Ready } else { TtyAnswer.Refused }
+            return Served.Now(Reply.checked(here, answer))
+        }
+        if kind == TtyKind.Poll {
+            let answer = if pgid == here { TtyAnswer.Allowed } else { TtyAnswer.Ready }
+            return Served.Now(Reply.checked(here, answer))
+        }
+        if kind == TtyKind.SetFront && not self.live_group_in_session(group, sid) {
+            return Served.Now(Reply.checked(here, TtyAnswer.Refused))
+        }
+        if pgid == here { return Served.Now(Reply.checked(here, TtyAnswer.Allowed)) }
+        // In the background. A write is stopped by `SIGTTOU` and so is taking
+        // the terminal; a read by `SIGTTIN`.
+        let signal = if kind == TtyKind.Read { SIGTTIN } else { SIGTTOU }
+        if (self.procs[reader].stops & bit(signal)) == 0 {
+            // It ignores the signal, or holds it itself: a write goes on then,
+            // and so does taking the terminal, as a shell does it; a read is
+            // refused.
+            let answer = if kind == TtyKind.Read { TtyAnswer.Refused } else { TtyAnswer.Allowed }
+            return Served.Now(Reply.checked(here, answer))
+        }
+        if self.group_orphaned(pgid) { return Served.Now(Reply.checked(here, TtyAnswer.Refused)) }
+        let sender = self.procs[reader].pid
+        let targets = self.group_rows(pgid)
+        self.signal_rows(&targets, signal, sender)
+        self.tell_half_built(pgid, false, signal, sender)
+        let answer = if self.procs[reader].stopped { TtyAnswer.Stopped } else { TtyAnswer.Refused }
+        Served.Now(Reply.checked(here, answer))
+    }
+
+    /// Whether a process that has not ended is in the group `pgid` of session
+    /// `sid`.
+    func live_group_in_session(&self, pgid: Int, sid: Int) -> Bool {
+        for i in 0..self.procs.len() {
+            if self.procs[i].live && self.procs[i].pgid == pgid && self.procs[i].sid == sid { return true }
+        }
+        false
+    }
+
     // -- ends ----------------------------------------------------------------
 
     /// A process ended, as the kernel says. An ended image (an exec's old one)
@@ -1744,6 +2040,24 @@ extension Procd<H: Host> {
     func end_process(&var self, idx: Int, status: UInt32) {
         let ended = self.procs[idx]
         let pid = ended.pid
+        // The groups its end may orphan: its own, where its parent may be the
+        // last that counts, and those its children are in, as they stand while
+        // it still counts as a member and as their parent.
+        var groups = Vector<Int>()
+        var were = Vector<Bool>()
+        try! groups.push(ended.pgid)
+        try! were.push(self.group_orphaned(ended.pgid))
+        for j in 0..self.procs.len() {
+            if self.procs[j].live && self.procs[j].parent == pid && j != idx {
+                let g = self.procs[j].pgid
+                var seen = false
+                for k in 0..groups.len() { if groups[k] == g { seen = true } }
+                if not seen {
+                    try! groups.push(g)
+                    try! were.push(self.group_orphaned(g))
+                }
+            }
+        }
         // The row is free before the connection closes, so that a half-built
         // exec abandoned with it posts no signal to a pipe that is gone.
         self.procs[idx].live = false
@@ -1761,6 +2075,9 @@ extension Procd<H: Host> {
                 self.procs[j].adopted = true
             }
             j = j + 1
+        }
+        for k in 0..groups.len() {
+            if not were[k] && self.group_orphaned(groups[k]) { self.hang_up_stopped(groups[k]) }
         }
         if ended.entry >= 0 {
             try! self.unsettled_events.push(
@@ -1780,9 +2097,21 @@ func refuse_ok() -> Served {
 }
 
 /// Whether a request may name `signal`: 0, which only asks whether there is
-/// a process to send to, or a signal `procd` carries. There is no job control,
-/// so the stop signals and `SIGCONT` are not among them.
+/// a process to send to, or any signal there is.
 func is_carried(signal: Int) -> Bool {
-    if signal == SIGCONT || signal == SIGSTOP || signal == SIGTSTP { return false }
     signal >= 0 && signal <= SIGNAL_MAX
+}
+
+/// What generating `signal` throws away of what waits for it: a stop signal
+/// takes a pending `SIGCONT`, and `SIGCONT` the pending stops. `set` is the
+/// set the signal is pending in.
+func discard_opposite(set: &var SigSet, signal: Int) {
+    if signal == SIGCONT {
+        set.remove(SIGSTOP)
+        set.remove(SIGTSTP)
+        set.remove(SIGTTIN)
+        set.remove(SIGTTOU)
+    } else if signal == SIGSTOP || is_job_stop(signal) {
+        set.remove(SIGCONT)
+    }
 }

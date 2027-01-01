@@ -26,9 +26,11 @@
 //! ClockOffset 11 -                                          offset i64
 //! GetSid      12 pid i32                                    sid i32
 //! Default     13 set u64, guard_at u64, stack u64,          -
-//!                stack_len u64
+//!                stack_len u64, stops u64
 //! GroupRuns   14 pgid i32                                   runs i32
 //! GetPpid     15 pid i32                                    ppid i32
+//! TtyCheck    16 kpid i32, front i32, kind u8, group i32    front i32, answer u32
+//! KillGroupRuns 17 pgid i32, signal i32                     running i32
 //! ```
 //!
 //! A `Kill`'s pid is what C's `kill` takes: a pid, 0 for the sender's own
@@ -36,6 +38,13 @@
 //! the group it negates. That has no name for group 1, whose negative is
 //! everyone: a `KillGroup` names a group by its number, 1 among them, and
 //! reaches each member of it, the sender and pid 1 too.
+//!
+//! `Wait`'s `options` may carry `WUNTRACED` and `WCONTINUED`, which make the
+//! wait see a child that stopped or went on. A stop is reported once, as
+//! `status_stopped` says (`(signal << 8) | 0x7F`), and a continue once, as
+//! `STATUS_CONTINUED` (`0xFFFF`, in `status`); neither reaps the child, a report is
+//! answered in the order of the children's pids with the zombies, and a wait
+//! without the option does not see it and does not clear it.
 //!
 //! `Wait`'s `options` may carry `WNOWAIT` beside `WNOHANG`: the reply is the
 //! one a `Wait` without it gives, and the child it names is left as it was, a
@@ -57,14 +66,34 @@
 //! A `Default` hands the signals in `set` (signal n is bit n - 1) to `procd`,
 //! which acts for the process on each as its default action would, and posts
 //! none of them to its signal pipe: one whose default ends a process ends it,
-//! by that signal, and the rest (`SIGCHLD`, `SIGURG`, `SIGWINCH`, the stops
-//! and `SIGCONT`, which `procd` has no job control for) are dropped. `SIGKILL`
-//! and `SIGSTOP` are never in a set. The set replaces the one before it, and
+//! by that signal, and the rest (`SIGCHLD`, `SIGURG`, `SIGWINCH`) are
+//! dropped. `SIGKILL` and `SIGSTOP` are never in a set. `stops` names the
+//! signals of `SIGTSTP`, `SIGTTIN` and `SIGTTOU` whose default action, a stop,
+//! `procd` takes for the process, and posts none of them either: a signal of
+//! the three that is not in `stops` is the process's own to take. `SIGSTOP`
+//! stops a process whatever it holds, and `SIGCONT` always lets it go on and is
+//! posted besides. The 33 bytes an older client sends are a `Default` with an
+//! empty `stops`. The set and `stops` replace the ones before them, and
 //! signals already waiting for room in the signal pipe are judged by the new
 //! set; those already in the pipe are the process's to take. A process that
 //! never sends it is served as ever, a spawned child starts with no set, and
 //! an exec ends it. `pid 1` is never ended by it, as the POSIX backend of pid
 //! 1 drops what would end it.
+//!
+//! A `TtyCheck` asks, for the terminal's server, whether the process whose
+//! kernel pid is `kpid` may do `kind` on a terminal whose front group is
+//! `front`: a read, a write, a poll for input or (`SetFront`) the taking of the
+//! terminal for `group`. The answer's `id` is the front group that applies,
+//! `front` itself or home when `front` has no member, and its `status` is
+//! `TtyAnswer`'s word. A process `procd` does not hold is `Allowed`. When the
+//! answer is `Stopped`, the reader's group has been sent `SIGTTIN` (or
+//! `SIGTTOU` for a write and `SetFront`) and the reader suspended before the
+//! answer is given.
+//!
+//! A `KillGroupRuns` is a `KillGroup` whose answer says how many members of
+//! the group were not stopped when `procd` had made the signal's effect: the
+//! members that run, a process still being built or holding its signals for an
+//! exec among them, and pid 1, which nothing stops.
 //!
 //! `guard_at` is the first address of the main stack's guard and `stack` the
 //! first address of the stack itself: a fault at an address of
@@ -158,11 +187,17 @@ public static FLAG_NOSPAWN: UInt32 = 8
 /// `Wait`'s option: answer at once, with pid 0 when no child has ended.
 public static WNOHANG: UInt32 = 1
 
+/// `Wait`'s option: report a child that stopped.
+public static WUNTRACED: UInt32 = 2
+
+/// `Wait`'s option: report a child that went on after a stop.
+public static WCONTINUED: UInt32 = 8
+
 /// `Wait`'s option: leave the child it names as it was, a zombie.
 public static WNOWAIT: UInt32 = 0x0100_0000
 
-/// The `Wait` options a client may pass beside `WNOHANG` and `WNOWAIT`, which
-/// `procd` accepts and ignores: `WUNTRACED`, `WCONTINUED` and `__WALL`.
+/// The `Wait` options a client may pass beside `WNOHANG` and `WNOWAIT`:
+/// `WUNTRACED`, `WCONTINUED` and `__WALL`, which `procd` accepts and ignores.
 public static WAIT_IGNORED: UInt32 = 0x4000_000A
 
 /// The values a reply's errno byte takes, Linux's numbers.
@@ -208,6 +243,32 @@ extension Errno {
     }
 }
 
+/// What a `TtyCheck` asks about. Raw-backed: it crosses a wire.
+public enum TtyKind: UInt8 {
+    case Read = 0,
+    case Write = 1,
+    case Poll = 2,
+    case SetFront = 3,
+}
+
+@synthesize
+extension TtyKind: Equatable {}
+
+/// What a `TtyCheck` is answered. Raw-backed: it crosses a wire.
+public enum TtyAnswer: UInt32 {
+    /// Go on as the terminal does.
+    case Allowed = 0,
+    /// The reader's group was sent its stop signal and the reader is suspended.
+    case Stopped = 1,
+    /// Not allowed and not stopped: a read is `EIO`, taking the terminal `EPERM`.
+    case Refused = 2,
+    /// A poll from a group that is not in front: answered ready and not held.
+    case Ready = 3,
+}
+
+@synthesize
+extension TtyAnswer: Equatable {}
+
 /// The op byte. Raw-backed because it crosses a wire: each value is stated.
 public enum ProcOp: UInt8 {
     case SpawnBegin = 1,
@@ -225,6 +286,8 @@ public enum ProcOp: UInt8 {
     case Default = 13,
     case GroupRuns = 14,
     case GetPpid = 15,
+    case TtyCheck = 16,
+    case KillGroupRuns = 17,
 }
 
 @synthesize
@@ -246,9 +309,11 @@ extension ProcOp {
             case KillGroup -> 9,
             case ClockOffset -> 1,
             case GetSid -> 5,
-            case Default -> 33,
+            case Default -> 41,
             case GroupRuns -> 5,
             case GetPpid -> 5,
+            case TtyCheck -> 14,
+            case KillGroupRuns -> 9,
         }
     }
 }
@@ -270,9 +335,11 @@ public enum ProcRequest {
     case KillGroup(pgid: Int, signal: Int),
     case ClockOffset,
     case GetSid(pid: Int),
-    case Default(set: UInt64, guard_at: UInt64, stack: UInt64, stack_len: UInt64),
+    case Default(set: UInt64, guard_at: UInt64, stack: UInt64, stack_len: UInt64, stops: UInt64),
     case GroupRuns(pgid: Int),
     case GetPpid(pid: Int),
+    case TtyCheck(kpid: Int, front: Int, kind: TtyKind, group: Int),
+    case KillGroupRuns(pgid: Int, signal: Int),
 }
 
 @synthesize
@@ -292,6 +359,10 @@ public enum WireError {
     case Negative,
     /// An errno byte that names none.
     case UnknownErrno(code: UInt8),
+    /// A `TtyCheck` kind byte that names none.
+    case TtyKindByte(found: UInt8),
+    /// A reply's answer word that names none.
+    case TtyAnswerWord(found: UInt32),
 }
 
 @synthesize
@@ -425,9 +496,11 @@ extension ProcRequest {
             case KillGroup(_, _) -> ProcOp.KillGroup,
             case ClockOffset -> ProcOp.ClockOffset,
             case GetSid(_) -> ProcOp.GetSid,
-            case Default(_, _, _, _) -> ProcOp.Default,
+            case Default(_, _, _, _, _) -> ProcOp.Default,
             case GroupRuns(_) -> ProcOp.GroupRuns,
             case GetPpid(_) -> ProcOp.GetPpid,
+            case TtyCheck(_, _, _, _) -> ProcOp.TtyCheck,
+            case KillGroupRuns(_, _) -> ProcOp.KillGroupRuns,
         }
     }
 
@@ -480,14 +553,25 @@ extension ProcRequest {
             },
             case ClockOffset -> {},
             case GetSid(pid) -> body.put_signed(1, pid),
-            case Default(set, guard_at, stack, stack_len) -> {
+            case Default(set, guard_at, stack, stack_len, stops) -> {
                 body.put(1, set, 8)
                 body.put(9, guard_at, 8)
                 body.put(17, stack, 8)
                 body.put(25, stack_len, 8)
+                body.put(33, stops, 8)
             },
             case GroupRuns(pgid) -> body.put_signed(1, pgid),
             case GetPpid(pid) -> body.put_signed(1, pid),
+            case TtyCheck(kpid, front, kind, group) -> {
+                body.put_signed(1, kpid)
+                body.put_signed(5, front)
+                body.bytes[9] = kind as UInt8
+                body.put_signed(10, group)
+            },
+            case KillGroupRuns(pgid, signal) -> {
+                body.put_signed(1, pgid)
+                body.put_signed(5, signal)
+            },
         }
         op.request_bytes()
     }
@@ -498,7 +582,9 @@ extension ProcRequest {
         guard let op = ProcOp.from(raw: body.bytes[0]) else {
             return WireError.UnknownOp(body.bytes[0])
         }
-        if len != op.request_bytes() { return WireError.Length(op, len) }
+        // The `Default` an older client sends has no `stops` word.
+        let older_default = op == ProcOp.Default && len == 33
+        if len != op.request_bytes() && not older_default { return WireError.Length(op, len) }
         match op {
             case SpawnBegin -> {
                 let length = body.get(45, 4)
@@ -541,10 +627,22 @@ extension ProcRequest {
             case KillGroup -> return ProcRequest.KillGroup(body.get_signed(1), body.get_signed(5)),
             case ClockOffset -> return ProcRequest.ClockOffset,
             case GetSid -> return ProcRequest.GetSid(body.get_signed(1)),
-            case Default -> return ProcRequest.Default(body.get(1, 8), body.get(9, 8),
-                                                       body.get(17, 8), body.get(25, 8)),
+            case Default -> {
+                let stops: UInt64 = if older_default { 0 } else { body.get(33, 8) }
+                return ProcRequest.Default(body.get(1, 8), body.get(9, 8), body.get(17, 8),
+                                           body.get(25, 8), stops)
+            },
             case GroupRuns -> return ProcRequest.GroupRuns(body.get_signed(1)),
             case GetPpid -> return ProcRequest.GetPpid(body.get_signed(1)),
+            case TtyCheck -> {
+                guard let kind = TtyKind.from(raw: body.bytes[9]) else {
+                    return WireError.TtyKindByte(body.bytes[9])
+                }
+                return ProcRequest.TtyCheck(body.get_signed(1), body.get_signed(5), kind,
+                                            body.get_signed(10))
+            },
+            case KillGroupRuns -> return ProcRequest.KillGroupRuns(body.get_signed(1),
+                                                                   body.get_signed(5)),
         }
     }
 }
@@ -582,6 +680,11 @@ extension Reply {
     /// `Ok` and a clock offset.
     public static func clock(offset: Int64) -> Reply {
         Reply(errno: Errno.Ok, id: 0, status: 0, offset: offset)
+    }
+
+    /// `Ok` and a `TtyCheck`'s answer: the front group that applies.
+    public static func checked(front: Int, answer: TtyAnswer) -> Reply {
+        Reply(errno: Errno.Ok, id: front, status: answer as UInt32, offset: 0)
     }
 
     /// A refusal.
@@ -633,6 +736,15 @@ extension Reply {
                 body.put_signed(1, self.id)
                 return 5
             },
+            case KillGroupRuns -> {
+                body.put_signed(1, self.id)
+                return 5
+            },
+            case TtyCheck -> {
+                body.put_signed(1, self.id)
+                body.put(5, self.status as UInt64, 4)
+                return 9
+            },
             case _ -> return 1,
         }
     }
@@ -679,6 +791,18 @@ extension Reply {
             case GetPpid -> {
                 if len != 5 { return WireError.Length(op, len) }
                 return Reply.with_id(body.get_signed(1))
+            },
+            case KillGroupRuns -> {
+                if len != 5 { return WireError.Length(op, len) }
+                return Reply.with_id(body.get_signed(1))
+            },
+            case TtyCheck -> {
+                if len != 9 { return WireError.Length(op, len) }
+                let word = UInt32.from(truncating: body.get(5, 4))
+                guard let answer = TtyAnswer.from(raw: word) else {
+                    return WireError.TtyAnswerWord(word)
+                }
+                return Reply.checked(body.get_signed(1), answer)
             },
             case _ -> {
                 if len != 1 { return WireError.Length(op, len) }

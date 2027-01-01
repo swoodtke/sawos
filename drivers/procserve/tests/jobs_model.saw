@@ -1,0 +1,260 @@
+// Signals, stops, continues, waits and exits in any order, from fixed seeds,
+// held to a small model after each step: which processes are stopped, what a
+// parent has been told of each, what a `Wait` of each option answers, and how
+// many of a group run. The model knows nothing of the core's tables: a process
+// is running or stopped, has a stop or a continue to report, and ends. A signal
+// held by a stop is judged by what the process holds when it goes on.
+
+import procproto.{Errno, FLAG_SETPGROUP, ProcRequest, STATUS_CONTINUED, WCONTINUED, WNOHANG, WNOWAIT,
+                  WUNTRACED, status_signaled, status_stopped}
+import procserve.bench.{Plan, Rig}
+import procserve.death.{DeathRecord}
+import procserve.sigset.{bit}
+
+struct Rng { s: UInt64 }
+extension Rng {
+    func below(&var self, n: Int) -> Int {
+        self.s = self.s ^ (self.s << 13)
+        self.s = self.s ^ (self.s >> 7)
+        self.s = self.s ^ (self.s << 17)
+        ((self.s >> 3) % (n as UInt64)) as Int
+    }
+}
+
+struct M {
+    pid: Int,
+    group: Int,
+    alive: Bool,
+    zombie: Bool,
+    zstatus: UInt32,
+    stopped: Bool,
+    sig: Int,
+    su: Bool,
+    cu: Bool,
+    stops: UInt64,
+    set15: Bool,
+    held15: Bool,
+    doomed: Bool,
+}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func is_stop(m: &M, s: Int) -> Bool {
+    s == 19 || ((s == 20 || s == 21 || s == 22) && (m.stops & bit(s)) != 0)
+}
+
+/// What the signal does to a process, and how many `SIGCHLD` it makes.
+func apply(m: &var M, s: Int) -> Int {
+    if not m.alive || m.doomed { return 0 }
+    if s == 18 {
+        if not m.stopped { return 0 }
+        m.stopped = false
+        m.cu = true
+        m.su = false
+        if m.held15 {
+            m.held15 = false
+            m.doomed = m.set15
+        }
+        return 1
+    }
+    if is_stop(&m, s) {
+        if m.stopped { return 0 }
+        m.stopped = true
+        m.sig = s
+        m.su = true
+        m.cu = false
+        return 1
+    }
+    if s == 15 && m.set15 {
+        if m.stopped { m.held15 = true } else { m.doomed = true }
+    }
+    0
+}
+
+func main() {
+    var stops_seen = 0
+    var conts_seen = 0
+    var waits_seen = 0
+    var kills_seen = 0
+    var held_seen = 0
+    for seed in 1..201 {
+        var g = Rng(s: (seed as UInt64) + 0x9E37_79B9_7F4A_7C15)
+        var r = Rig.new()
+        let a = r.boot()
+        let ka = r.kpid_of(a)
+        let ca = r.conn_of(a)
+        var m: Vector<M> = []
+        var last_group = 0
+        for i in 0..6 {
+            var plan = Plan.minimal()
+            var flags: UInt32 = FLAG_SETPGROUP
+            if i == 1 || i == 3 { plan.pgroup = last_group }
+            let s = r.spawn(ca, &plan, flags)
+            let pid = r.reply(&s).id
+            if not (i == 1 || i == 3) { last_group = pid }
+            try! m.push(M(pid: pid, group: last_group, alive: true, zombie: false, zstatus: 0,
+                          stopped: false, sig: 0, su: false, cu: false, stops: 0, set15: false,
+                          held15: false, doomed: false))
+        }
+        var chld = 0
+        for step in 0..120 {
+            let i = g.below(6)
+            let what = g.below(20)
+            let at = "seed {seed} step {step} child {i} op {what}"
+            if what < 9 {
+                // A signal to one process.
+                let pool = [18, 18, 19, 19, 20, 21, 22, 15, 15, 9, 10]
+                let pick = g.below(11)
+                let s = pool[pick]
+                let pid = m[i].pid
+                let e = r.call(ca, ProcRequest.Kill(pid, s))
+                if not m[i].alive {
+                    check(r.errno(&e) == Errno.Ok || r.errno(&e) == Errno.ESRCH, "{at}: signal to an ended process")
+                } else {
+                    check(r.is_ok(&e), "{at}: kill {s}")
+                    if s == 9 {
+                        r.end(pid, DeathRecord.killed(9))
+                        m[i].alive = false
+                        m[i].zombie = true
+                        m[i].zstatus = status_signaled(9)
+                        chld += 1
+                        kills_seen += 1
+                    } else {
+                        let before = m[i].stopped
+                        chld += apply(&var m[i], s)
+                        if before && not m[i].stopped { conts_seen += 1 }
+                        if not before && m[i].stopped { stops_seen += 1 }
+                        if m[i].held15 { held_seen += 1 }
+                    }
+                }
+            } else if what < 12 {
+                // A signal to a group, and the count of those that run.
+                let signals = [18, 19, 20, 15, 0]
+                let at_pick = g.below(5)
+                let s = signals[at_pick]
+                let group = m[i].group
+                var any = false
+                for j in 0..6 { if m[j].alive && m[j].group == group { any = true } }
+                var zombie_there = false
+                for j in 0..6 { if m[j].zombie && m[j].group == group { zombie_there = true } }
+                let e = r.call(ca, ProcRequest.KillGroupRuns(group, s))
+                if not any && not zombie_there {
+                    check(r.errno(&e) == Errno.ESRCH, "{at}: a group with nobody")
+                } else {
+                    check(r.is_ok(&e), "{at}: group {group} by {s}")
+                    for j in 0..6 {
+                        if m[j].group == group && m[j].alive {
+                            let before = m[j].stopped
+                            chld += apply(&var m[j], s)
+                            if before && not m[j].stopped { conts_seen += 1 }
+                            if not before && m[j].stopped { stops_seen += 1 }
+                        }
+                    }
+                    var running = 0
+                    for j in 0..6 {
+                        if m[j].group == group && m[j].alive && not m[j].stopped && not m[j].doomed {
+                            running += 1
+                        }
+                    }
+                    check(r.reply(&e).id == running, "{at}: {r.reply(&e).id} of group {group} run, not {running}")
+                }
+            } else if what < 14 {
+                // A Default: SIGTERM is procd's or not, and some of the three stops.
+                if not m[i].alive { continue }
+                var set: UInt64 = 0
+                let take = g.below(2) == 0
+                if take { set = bit(15) }
+                var stops: UInt64 = 0
+                for s in 20..23 { if g.below(2) == 0 { stops = stops | bit(s) } }
+                let own = r.conn_of(m[i].pid)
+                let e = r.call(own, ProcRequest.Default(set, 0, 0, 0, stops))
+                check(r.is_ok(&e), "{at}: Default")
+                m[i].set15 = take
+                m[i].stops = stops
+            } else if what < 19 {
+                // A wait, never held: WNOHANG.
+                var options = WNOHANG
+                let pick = g.below(4)
+                if pick == 1 || pick == 3 { options = options | WUNTRACED }
+                if pick == 2 || pick == 3 { options = options | WCONTINUED }
+                let nowait = g.below(3) == 0
+                if nowait { options = options | WNOWAIT }
+                var who = -1
+                if g.below(3) == 0 { who = -m[i].group } else if g.below(3) == 0 { who = m[i].pid }
+                // The model: the lowest pid among the zombies and the changes.
+                var found = -1
+                var any_live = false
+                for j in 0..6 {
+                    let named = who == -1 || (who > 0 && who == m[j].pid) || (who < -1 && -who == m[j].group)
+                    if not named { continue }
+                    if m[j].alive { any_live = true }
+                    let stop_seen = m[j].su && (options & WUNTRACED) != 0
+                    let cont_seen = m[j].cu && (options & WCONTINUED) != 0
+                    let seen = m[j].zombie || (m[j].alive && (stop_seen || cont_seen))
+                    if seen && (found < 0 || m[j].pid < m[found].pid) { found = j }
+                }
+                let e = r.call(ca, ProcRequest.Wait(who, options))
+                if found >= 0 {
+                    waits_seen += 1
+                    var status = m[found].zstatus
+                    if m[found].alive {
+                        status = if m[found].su { status_stopped(m[found].sig as UInt32) } else { STATUS_CONTINUED }
+                    }
+                    let reply = r.reply(&e)
+                    check(reply.errno == Errno.Ok && reply.id == m[found].pid && reply.status == status,
+                          "{at}: the wait says {reply.id} {reply.status}, the model {m[found].pid} {status}")
+                    if not nowait {
+                        if m[found].alive {
+                            m[found].su = false
+                            m[found].cu = false
+                        } else {
+                            m[found].zombie = false
+                        }
+                    }
+                } else if any_live {
+                    let reply = r.reply(&e)
+                    check(reply.errno == Errno.Ok && reply.id == 0, "{at}: nobody has changed")
+                } else {
+                    check(r.errno(&e) == Errno.ECHILD, "{at}: no child to wait for")
+                }
+            } else if m[i].alive && g.below(2) == 0 {
+                r.exit(m[i].pid, 3)
+                m[i].alive = false
+                m[i].zombie = true
+                m[i].zstatus = 0x0300
+                chld += 1
+            }
+            // The kernel finishes what the signals began.
+            for j in 0..6 {
+                if m[j].doomed && m[j].alive {
+                    r.end(m[j].pid, DeathRecord.killed(15))
+                    m[j].alive = false
+                    m[j].zombie = true
+                    m[j].zstatus = status_signaled(15)
+                    chld += 1
+                    kills_seen += 1
+                }
+            }
+            for j in 0..6 {
+                let pid = m[j].pid
+                if m[j].alive {
+                    let row = r.core.process(pid)!
+                    check(row.stopped == m[j].stopped, "{at}: {pid} stopped is {row.stopped}")
+                    check(row.stop_unreported == m[j].su && row.cont_unreported == m[j].cu,
+                          "{at}: {pid} owes {row.stop_unreported} {row.cont_unreported}")
+                    check(r.core.host.is_suspended(row.kpid) == m[j].stopped, "{at}: {pid} is suspended in the kernel")
+                } else {
+                    check(r.core.process(pid) == None, "{at}: {pid} is gone")
+                }
+            }
+            check(r.core.host.posts(ka, 17) == chld, "{at}: SIGCHLD {r.core.host.posts(ka, 17)}, the model {chld}")
+        }
+    }
+    assert(stops_seen > 300 && conts_seen > 150 && waits_seen > 300 && kills_seen > 100 && held_seen > 5,
+           "enough happened: {stops_seen} stops, {conts_seen} continues, {waits_seen} waits, {kills_seen} ends, {held_seen} held")
+}
