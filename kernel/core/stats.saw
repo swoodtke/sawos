@@ -51,8 +51,10 @@ import sosstatspage.{VERSION, HEADER_BYTES, HEADER_VERSION, HEADER_HEADER_BYTES,
                      ENTRY_OFFSET, KIND_CORES, KIND_PROCESSES, KIND_THREADS,
                      CORE_ROW_BYTES, THREAD_ROW_BYTES, PROCESS_ROW_BYTES,
                      ROW_SYSCALLS, ROW_INTERRUPTS, ROW_FAULTS, ROW_PID,
-                     ROW_PINNED, ROW_SEQ, row_begin, row_end, bump_low,
-                     bump_split, store_counter, put32, put64}
+                     ROW_PINNED, ROW_MAPPED, ROW_SEQ, ROW_LIFE, ROW_STATUS,
+                     ROW_STARTED, ROW_LABEL, HEADER_COUNTER_HZ, get32, get64,
+                     row_begin, row_end, bump_low, bump_split, store_counter,
+                     put32, put64}
 
 import kstats.{STATS_KEPT, STATS_PROCESSES}
 
@@ -328,14 +330,24 @@ public(package) func stats_read(row: BodyIndex) unsafe -> StatsRow {
                                              PROCESS_STATS_PINNED_SLOT)])
 }
 
+/// Doubleword of a process row's `mapped` and `started` columns.
+static MAPPED_SLOT: Int = (ROW_MAPPED as Int) / DOUBLEWORD_BYTES
+static STARTED_SLOT: Int = (ROW_STARTED as Int) / DOUBLEWORD_BYTES
+
+/// The rate of the counter `started` is in: the monotonic clock's nanoseconds.
+static COUNTER_HZ: UInt64 = 1_000_000_000
+
 /// Hand `row` to the process `pid` that now occupies its body: every column
 /// opens at zero, so that a reused body never inherits its predecessor's
-/// traffic (the rule `sosabi`'s record block states), and the pid is written
-/// with them. The row's `seq` is odd while this runs, so a reader that is
-/// copying the row takes it whole before or after and never the new pid with
-/// the old counts. The death leaves the row as it is. The spare row is shared
-/// and is left as it is.
-public(package) func stats_open(row: BodyIndex, pid: UInt64) unsafe {
+/// traffic, memory or label (the rule `sosabi`'s record block states), and the
+/// pid is written with them, with the process's `life` (live), the counter's
+/// reading at its start and the bytes it already maps. The row's `seq` is odd
+/// while this runs, so a reader that is copying the row takes it whole before
+/// or after and never the new pid with the old counts or the old label. The
+/// death leaves the row as it is but for what `stats_end` writes. The spare row
+/// is shared and is left as it is.
+public(package) func stats_open(row: BodyIndex, pid: UInt64, started: UInt64,
+                                mapped: UInt64) unsafe {
     if not STATS_ON {
         return
     }
@@ -364,7 +376,124 @@ public(package) func stats_open(row: BodyIndex, pid: UInt64) unsafe {
         }
         d = d + 1
     }
-    put32(seq + 4, 0)
+    put64(word_at(at + MAPPED_SLOT), mapped, SPLIT)
+    put64(word_at(at + STARTED_SLOT), started, SPLIT)
+    put32(seq + (ROW_LIFE - ROW_SEQ), 1)
+    row_end(seq)
+}
+
+/// Whether the process in `row` has a label: some byte of it is not zero. A
+/// body past the published rows has none to give, and none to refuse.
+public(package) func stats_labeled(row: BodyIndex) unsafe -> Bool {
+    if not STATS_ON || not row_ok(row) || row >= STATS_ROWS {
+        return false
+    }
+    let base = word_at(column_at(stats_first(), row, 0))
+    (get32(base + ROW_LABEL) | get32(base + ROW_LABEL + 4)
+     | get32(base + ROW_LABEL + 8) | get32(base + ROW_LABEL + 12)) != 0
+}
+
+/// Write the label of the process in `row`: its sixteen bytes as four
+/// little-endian words, under the row's `seq` so that a reader never takes a
+/// label half old and half new, or one with another process's counts.
+public(package) func stats_label(row: BodyIndex, w0: UInt32, w1: UInt32,
+                                 w2: UInt32, w3: UInt32) unsafe {
+    if not STATS_ON {
+        return
+    }
+    if not row_ok(row) {
+        fatal_kernel("a label was given to a process body with no stats row",
+                     row as UInt)
+        return
+    }
+    if row >= STATS_ROWS {
+        return
+    }
+    let base = word_at(column_at(stats_first(), row, 0))
+    let seq = base + ROW_SEQ
+    row_begin(seq)
+    put32(base + ROW_LABEL, w0)
+    put32(base + ROW_LABEL + 4, w1)
+    put32(base + ROW_LABEL + 8, w2)
+    put32(base + ROW_LABEL + 12, w3)
+    row_end(seq)
+}
+
+/// Raise `row`'s `mapped` column by `bytes`: a grant row of `bytes` was added
+/// to, or made larger in, the process in the body. A body past the published
+/// rows counts nowhere.
+public(package) func stats_mapped_raise(row: BodyIndex, bytes: UInt) unsafe {
+    if not STATS_ON {
+        return
+    }
+    if not row_ok(row) {
+        fatal_kernel("a mapping was charged to a process body with no stats row",
+                     row as UInt)
+        return
+    }
+    if row >= STATS_ROWS {
+        return
+    }
+    let at = column_at(stats_first(), row, MAPPED_SLOT)
+    put_level(at, STATS_STORAGE[at] + (bytes as UInt64))
+}
+
+/// Lower `row`'s `mapped` column by `bytes`: a grant row of the process in the
+/// body went. The column only ever holds what its own rows raised, so a
+/// lowering past zero is the kernel disagreeing with itself.
+public(package) func stats_mapped_lower(row: BodyIndex, bytes: UInt) unsafe {
+    if not STATS_ON {
+        return
+    }
+    if not row_ok(row) {
+        fatal_kernel("an unmap was charged to a process body with no stats row",
+                     row as UInt)
+        return
+    }
+    if row >= STATS_ROWS {
+        return
+    }
+    let at = column_at(stats_first(), row, MAPPED_SLOT)
+    if STATS_STORAGE[at] < (bytes as UInt64) {
+        fatal_kernel("an unmap lowered a mapped column below zero", row as UInt)
+        return
+    }
+    put_level(at, STATS_STORAGE[at] - (bytes as UInt64))
+}
+
+/// The process `pid` in `row` ends with `status` (the spec's status word),
+/// which is written with the row's `life` (ended) under its `seq`. The
+/// teardown calls it while the body is still the process's: a row that names
+/// another pid is the kernel disagreeing with itself. `mapped` is `bytes`, the
+/// sum of the grants the teardown walked, and is held to the level the column
+/// has; the level stays as the process left it.
+public(package) func stats_end(row: BodyIndex, pid: UInt64, status: UInt32,
+                               bytes: UInt64) unsafe {
+    if not STATS_ON {
+        return
+    }
+    if not row_ok(row) {
+        fatal_kernel("a process ended in a body with no stats row", row as UInt)
+        return
+    }
+    if row >= STATS_ROWS {
+        return
+    }
+    let at = column_at(stats_first(), row, 0)
+    let base = word_at(at)
+    if get64(base + ROW_PID, SPLIT) != pid {
+        fatal_kernel("a process ended in a row that names another", row as UInt)
+        return
+    }
+    if get64(base + ROW_MAPPED, SPLIT) != bytes {
+        fatal_kernel("a process's mapped column is not what its grants add up to",
+                     row as UInt)
+        return
+    }
+    let seq = base + ROW_SEQ
+    row_begin(seq)
+    put32(base + ROW_STATUS, status)
+    put32(seq + (ROW_LIFE - ROW_SEQ), 2)
     row_end(seq)
 }
 
@@ -422,6 +551,7 @@ public(package) func stats_publish() unsafe {
     let page = word_at(stats_first())
     put64(page + HEADER_VERSION, VERSION, SPLIT)
     put64(page + HEADER_HEADER_BYTES, HEADER_BYTES as UInt64, SPLIT)
+    put64(page + HEADER_COUNTER_HZ, COUNTER_HZ, SPLIT)
     put32(page + HEADER_TABLES, 3)
     let cores = page + HEADER_DIRECTORY
     put32(cores + ENTRY_KIND, KIND_CORES)

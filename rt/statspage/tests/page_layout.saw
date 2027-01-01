@@ -9,7 +9,8 @@ import sosstatspage.{Header, HEADER_BYTES, HEADER_CARRY, HEADER_DIRECTORY, HEADE
                      HEADER_TABLES, HEADER_VERSION, ENTRY_BYTES, ENTRY_KIND,
                      ENTRY_ROW_BYTES, ENTRY_ROWS, ENTRY_LIVE, ENTRY_OFFSET,
                      KIND_CORES, KIND_PROCESSES, KIND_THREADS, PROCESS_ROW_BYTES,
-                     ROW_INTERRUPTS, ROW_PID, ROW_SEQ, ROW_SYSCALLS, ROW_PINNED, ROW_MAPPED, VERSION,
+                     ROW_INTERRUPTS, ROW_PID, ROW_SEQ, ROW_SYSCALLS, ROW_PINNED, ROW_MAPPED, ROW_LIFE, ROW_STATUS, ROW_STARTED,
+                     ROW_LABEL, HEADER_COUNTER_HZ, VERSION,
                      PageError, ProcessRow, Table, THREAD_ROW_BYTES, bump_split, find_table,
                      get32, get64, put32, put64, read_header, read_process_row,
                      store_counter}
@@ -46,6 +47,7 @@ func lay(version: UInt64, tables: Int, row_bytes: Int) unsafe {
     put64(b + HEADER_VERSION, version, false)
     put64(b + HEADER_HEADER_BYTES, HEADER_BYTES as UInt64, false)
     put32(b + HEADER_TABLES, tables as UInt32)
+    put64(b + HEADER_COUNTER_HZ, 32_768, false)
     let entry = b + HEADER_DIRECTORY
     put32(entry + ENTRY_KIND, KIND_CORES)
     put32(entry + ENTRY_ROW_BYTES, 16)
@@ -67,6 +69,11 @@ func lay(version: UInt64, tables: Int, row_bytes: Int) unsafe {
         put64(row + ROW_PID, (200 + i) as UInt64, false)
         put64(row + ROW_PINNED, (300 + i) as UInt64, false)
         put64(row + ROW_MAPPED, (400 + i) as UInt64, false)
+        put32(row + ROW_LIFE, (1 + i % 2) as UInt32)
+        put32(row + ROW_STATUS, (600 + i) as UInt32)
+        put64(row + ROW_STARTED, (700 + i) as UInt64, false)
+        UnsafeMemory<UInt8, Device>(row + ROW_LABEL).write((0x41 + i) as UInt8)
+        UnsafeMemory<UInt8, Device>(row + ROW_LABEL + 14).write(0x5A)
         i = i + 1
     }
 }
@@ -120,6 +127,19 @@ func main() unsafe {
           "row 2 holds its own fields")
     let row_split = try! read_process_row(base(), &table, 1, true, 4)
     check(row_split.pid == 201 && row_split.syscalls == 101, "row 1 read as two words")
+
+    // The life, status, start and label of a row are its own, and the rate the
+    // start is in is the header's, whatever it is.
+    check(row.life == 1 && row.status == 602 && row.started == 702
+          && row.label[0] == 0x43 && row.label[1] == 0 && row.label[14] == 0x5A
+          && row.label[15] == 0, "row 2's life, status, start and label")
+    check(row_split.life == 2 && row_split.started == 701 && row_split.label[0] == 0x42,
+          "row 1's, read as two words")
+    check(h.counter_hz == 32_768 && split.counter_hz == 32_768,
+          "the rate of the counter is the header's")
+    put64(base() + HEADER_COUNTER_HZ, 24_000_000, true)
+    let faster = try! read_header(base(), PAGE_BYTES, true)
+    check(faster.counter_hz == 24_000_000, "and another rate is read as it is")
 
     // A counter whose low word wraps goes on in the high one, and `carry` says
     // so once.

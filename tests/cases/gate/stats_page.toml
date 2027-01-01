@@ -119,3 +119,199 @@ red-by = ["beyond the stats page"]
 file = "stats.saw"
 old = "    BodyIndex(STATS_ROWS)\n}"
 new = "    row\n}"
+
+[[case]]
+name = "stats_life"
+# The process row's life, label, start and memory: root's row is live, started
+# and maps its image; mapping an allocation raises `mapped` by exactly its
+# length and unmapping it puts it back; a child named before it starts has a
+# live row with its label, and the row of the ended child says `life` ended
+# with the status word its launcher reads, and keeps the name and the bytes it
+# had; the next child takes the same body and its row has none of that
+# (`tests/stats-life`).
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/stats-life"
+children = ["tests/child-bye"]
+pool-destinations = [0]
+pool = true
+pool-bytes = 0x20000
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={three}",
+  "SOS statslife: root's row is live, started, and maps its image",
+  "SOS statslife: a map raised mapped by exactly its length",
+  "SOS statslife: an unmap lowered it by exactly as much",
+  "SOS statslife: a growth raised it too, and the unmap took both away",
+  "SOS statslife: the child's row is live, started, named and maps its image",
+  "SOS statslife: the child ended and its row says how, and keeps its name",
+  "SOS statslife: the next child's row has no name, status or traffic of the first",
+  "SOS statslife: done",
+]
+expect-absent = ["SOS statslife: refused"]
+
+[[case]]
+name = "stats_life_mutant_no_lower"
+# An unmap leaves `mapped` where the map put it: the unmap's line is never
+# printed.
+like = "stats_life"
+red-by = ["SOS statslife: refused"]
+
+[[case.mutate]]
+file = "process.saw"
+old = "    stats_mapped_lower(b, gone.top - gone.base)\n"
+new = ""
+
+[[case]]
+name = "stats_life_mutant_no_status"
+# A death that does not write `status`: the ended child's row reads 0.
+like = "stats_life"
+red-by = ["SOS statslife: refused"]
+
+[[case.mutate]]
+file = "stats.saw"
+old = "    put32(base + ROW_STATUS, status)\n"
+new = ""
+
+[[case]]
+name = "stats_life_mutant_no_end"
+# A death that leaves `life` at 1.
+like = "stats_life"
+red-by = ["SOS statslife: refused"]
+
+[[case.mutate]]
+file = "stats.saw"
+old = "    put32(seq + (ROW_LIFE - ROW_SEQ), 2)\n"
+new = ""
+
+[[case]]
+name = "stats_life_mutant_stale_label"
+# A create that leaves the label of the body's last owner in the row.
+like = "stats_life"
+red-by = ["SOS statslife: refused"]
+
+[[case.mutate]]
+file = "stats.saw"
+old = "    while d < ROW_DOUBLEWORDS {\n"
+new = "    while d < ROW_DOUBLEWORDS - 2 {\n"
+
+[[case]]
+name = "stats_life_mutant_sum"
+# The teardown held to a sum one byte off the level stops the machine, naming
+# the row.
+like = "stats_life"
+red-by = ["not what its grants add up to"]
+
+[[case.mutate]]
+file = "sched.saw"
+old = "                      grants_total(p))"
+new = "                      grants_total(p) + 1)"
+
+[[case]]
+name = "label_faults"
+# What naming a process refuses as a fault (spec §8, Label). Root launches
+# `child-label-leg` once per role, which makes a process and names it wrongly,
+# and prints the status word it ends with: no byte, sixteen of them and bytes
+# that are all zero are `BadArg`, a second label and a process that has started
+# or has ended are `BadState`, and a handle without `Start` is `AccessDenied`. A
+# child whose call returned would end `Exited` with 8, one refused a status with
+# 97. The last names its process rightly and ends, so the process goes unstarted
+# with the last handle on it, and its row has the label whole and says that it
+# ended.
+arches = ["riscv32", "arm64"]
+root-pkg = "tests/label-faults"
+children = ["tests/child-label-leg", "tests/child-bye"]
+expect-out = [
+  "{banner}",
+  "SOS: boot regions={four}",
+  "SOS label: no byte: status=131081",
+  "SOS label: sixteen bytes: status=131081",
+  "SOS label: bytes that are all zero: status=131081",
+  "SOS label: a second label: status=131077",
+  "SOS label: through a handle without Start: status=131075",
+  "SOS label: a process that has started: status=131077",
+  "SOS label: a process that has ended: status=131077",
+  "SOS label: fifteen bytes, a zero among them: status=65543",
+  "SOS label: the row kept all fifteen, and says that its process ended unstarted",
+  "SOS label: done",
+]
+expect-absent = ["SOS label: refused"]
+
+[[case]]
+name = "label_faults_mutant_long"
+# A label of sixteen bytes is taken, and the row's last byte is no longer zero.
+like = "label_faults"
+red-by = ["SOS label: sixteen bytes: status=131081"]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "    if len == 0 || len > (LABEL_MAX as UInt) {\n"
+new = "    if len == 0 || len > 16 {\n"
+
+[[case]]
+name = "label_faults_mutant_zeros"
+# Bytes that say nothing are taken, and a second label can follow them.
+like = "label_faults"
+red-by = ["SOS label: bytes that are all zero: status=131081"]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "    if all == 0 {\n"
+new = "    if false {\n"
+
+[[case]]
+name = "label_faults_mutant_twice"
+# A second label takes the place of the first.
+like = "label_faults"
+red-by = ["SOS label: a second label: status=131077"]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = "    if stats_labeled(b) {\n"
+new = "    if false {\n"
+
+[[case]]
+name = "label_faults_mutant_right"
+# Any handle on a process names it.
+like = "label_faults"
+red-by = ["SOS label: through a handle without Start: status=131075"]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+            let may_start = obj.allows(ProcessRight.Start)
+            if not may_start {
+                fault_process(p, FaultReason.AccessDenied)
+            }
+            process_label('''
+new = "            process_label("
+
+[[case]]
+name = "label_faults_mutant_state"
+# A process that runs is named, or one that has ended.
+like = "label_faults"
+red-by = ["SOS label: a process that has started: status=131077"]
+
+[[case.mutate]]
+file = "dispatch.saw"
+old = '''
+        case Created -> {},
+        case _ -> fault_process(p, FaultReason.BadState),
+    }
+    let span = try processes().at(body_of(p)).grants.checked(src, len, SOURCE,
+                                                             1) catch {'''
+new = '''
+        case _ -> {},
+    }
+    let span = try processes().at(body_of(p)).grants.checked(src, len, SOURCE,
+                                                             1) catch {'''
+
+[[case]]
+name = "stats_life_mutant_no_growth"
+# A mapping that grows leaves `mapped` where the map put it.
+like = "stats_life"
+red-by = ["SOS statslife: refused"]
+
+[[case.mutate]]
+file = "process.saw"
+old = "    stats_mapped_raise(b, len)\n"
+new = ""

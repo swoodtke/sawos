@@ -44,7 +44,7 @@ import sosabi.{SosStatus, SystemOp, ProcessOp, PipeRequestOp, MemoryOp,
                PANIC_TEXT_BYTES, death_record_bytes, empty_death_record}
 
 import sosstatspage.{PageError, Table, KIND_PROCESSES, read_header, find_table,
-                     read_process_row}
+                     read_process_row, ProcessRow}
 
 // The `sosabi.` qualifier, for the one encoding this module names without
 // binding bare: `sosabi.ENTRY_IMAGE`, the sentinel a process passes for its
@@ -62,6 +62,7 @@ import sos.floor.{ALL_RIGHTS, call_value, checked, park_system_handle,
                   sos_handle_release, sos_process_boot_handle_next,
                   sos_process_exit, sos_process_give, sos_process_kill,
                   sos_process_suspend, sos_process_resume,
+                  sos_process_label,
                   sos_process_pipe_create,
                   sos_process_start, sos_process_stats, sos_process_death,
                   sos_process_restrict_rights, ceiling_word,
@@ -752,6 +753,15 @@ func add_from(handle: UInt, words: &[UInt32; FILL_WORDS], len: UInt,
         len, credit)
 }
 
+/// The `unsafe` half of `Process.set_label`: the staged bytes' address never
+/// leaves it.
+func label_from(handle: UInt, words: &[UInt32; 4], len: UInt) unsafe -> UInt {
+    sos_process_label(
+        handle,
+        ((&words[0]) as UnsafeConstPointer<UInt32>) as UnsafeConstPointer<UInt8>,
+        len)
+}
+
 /// The `unsafe` half of `System.process_by_pid`, confined to one small named
 /// helper. The pid's address never leaves it.
 func process_by_pid_into_frame(handle: UInt,
@@ -813,6 +823,20 @@ func read_stats_row(base: UInt, table: &Table,
     }
     ProcessStats(syscalls: raw.syscalls, interrupts: raw.interrupts,
                  faults: raw.faults, pid: raw.pid, pinned: raw.pinned)
+}
+
+/// `read_stats_row` with every column.
+func read_whole_row(base: UInt, table: &Table,
+                    index: Int) unsafe -> Result<ProcessRow, SosStatus> {
+    let raw = try read_process_row(base, &table, index, STATS_SPLIT,
+                                   STATS_TRIES) catch {
+        return match error {
+            case Version(_) -> SosStatus.Version,
+            case Layout -> SosStatus.Version,
+            case Busy -> SosStatus.WouldBlock,
+        }
+    }
+    raw
 }
 
 // =============================================================================
@@ -1211,6 +1235,24 @@ extension Process {
     /// Answers as `suspend` does for a target that has ended or is the caller.
     public func resume(&self) -> Result<Void, SosStatus> {
         checked(sos_process_resume(self.handle))
+    }
+
+    /// Name the process, which must not have started and must have no label:
+    /// `label` is 1 to `LABEL_MAX` bytes, kept as they are, a zero among them
+    /// included, and not all zero. It is what a reader of the stats page sees
+    /// of the process; it is a name and never an argument. Requires
+    /// `ProcessRight.Start`. A length out of bounds, a process that has
+    /// started or ended or has a label already is a caller's bug and ends the
+    /// process, as `Give` does.
+    public func set_label(&self, label: &[UInt8]) -> Result<Void, SosStatus> {
+        var words: [UInt32; 4] = [0; 4]
+        let staged = if label.len() > 16 { 16 } else { label.len() }
+        var i = 0
+        while i < staged {
+            words[i / 4] = words[i / 4] | ((label[i] as UInt32) << (((i % 4) * 8) as UInt32))
+            i += 1
+        }
+        checked(label_from(self.handle, &words, label.len() as UInt))
     }
 
     /// This process's §8 status word: kind in the high bits, code in the low
@@ -2903,6 +2945,22 @@ extension StatsRegion {
                   index, self.table.rows)
         }
         return read_stats_row(self.base, &self.table, index)
+    }
+
+    /// Row `index` with every column the layout has: `life` (0 never used, 1
+    /// live, 2 ended), `status` (the status word of an ended process),
+    /// `mapped` (bytes granted to the process, kept as it ended), `started`
+    /// (the counter at its create, in the header's rate) and `label` (what
+    /// its launcher named it, zero-padded). The row is read by the page's
+    /// rule, so the label is never another owner's.
+    ///
+    /// `WouldBlock` as for `row`; an `index` outside the table panics.
+    public func page_row(&self, index: Int) -> Result<ProcessRow, SosStatus> {
+        if index < 0 || index >= self.table.rows {
+            panic("StatsRegion.page_row: index out of range: {} (rows {})",
+                  index, self.table.rows)
+        }
+        return read_whole_row(self.base, &self.table, index)
     }
 
     /// The bytes the page is mapped over.

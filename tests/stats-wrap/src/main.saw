@@ -91,12 +91,21 @@ func top() unsafe -> UInt {
 /// What the reader found wrong, as the kind it was (1 a counter that fell,
 /// 2 a pinned column another owner left, 3 a row that never stayed still, 4 a
 /// page it could not read, 5 a row whose `seq` its new owner did not move, 6 a
-/// `carry` that a wrap did not move), the row and the pid. Root finds 5 and 6. Root says it after the reader
+/// `carry` that a wrap did not move, 7 a label another pid gave), the row and
+/// the pid. Root finds 5 and 6. Root says it after the reader
 /// has ended: a line the reader printed itself could land inside a line of the
 /// kernel's, printed from the other core.
 static WHY: Atomic<UInt> = Atomic(0)
 static WHY_ROW: Atomic<UInt> = Atomic(0)
 static WHY_PID: Atomic<UInt> = Atomic(0)
+
+/// How many bytes of a label are the letter.
+static LABEL_LETTERS: Int = 8
+
+/// The letter a pid's label is made of.
+func letter(pid: UInt64) -> UInt8 {
+    0x41 + ((pid % 26) as UInt8)
+}
 
 func complain(kind: UInt, row: Int, pid: UInt64) {
     if FAILED.load() == 0 {
@@ -139,6 +148,17 @@ func watch(_arg: UInt) sync -> UInt {
                 let unstarted = (GIVES_BACK.load() & bit) != 0 && (PINNING.load() & bit) == 0
                 if row.pid < 62 && unstarted && row.pinned != 0 {
                     complain(2, i, row.pid)
+                }
+                if row.pid > 1 && row.label[0] != 0 {
+                    let want = letter(row.pid)
+                    var k = 0
+                    while k < 16 {
+                        let w: UInt8 = if k < LABEL_LETTERS { want } else { 0 }
+                        if row.label[k] != w {
+                            complain(7, i, row.pid)
+                        }
+                        k = k + 1
+                    }
                 }
                 pids[i] = row.pid
                 calls[i] = row.syscalls
@@ -265,8 +285,13 @@ func run(system: &System, proc: &Process) -> Result<Void, SosStatus> {
             PINNING.store(PINNING.load() | (1 << (next as Int)))
         }
         owner_moved(region.base, &table, &var seqs, pid, false)
+        // The name comes after the look: it moves the row's `seq` as well.
+        let name: [UInt8; 8] = [letter(pid); 8]
+        try child.set_label(&name[0..LABEL_LETTERS])
         let carry = get32(region.base + HEADER_CARRY)
         try outlive(&proc, &child)
+        // The death moved the row's `seq` too: the next look starts from here.
+        owner_moved(region.base, &table, &var seqs, 0, true)
         if sizeof<UInt>() == 4 && (get32(region.base + HEADER_CARRY) &- carry) < 2 {
             complain(6, 0, pid)
         }

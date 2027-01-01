@@ -1,0 +1,162 @@
+// What naming a process refuses as a fault (spec §8, Label), and what the row
+// of a process that was named and never started says. Root launches
+// `child-label-leg` once per role and prints the §8 word the child ends with:
+// `Faulted` (2) in the high half and the reason in the low.
+//
+//   SOS label: no byte: status=131081                       BadArg
+//   SOS label: sixteen bytes: status=131081
+//   SOS label: bytes that are all zero: status=131081
+//   SOS label: a second label: status=131077                BadState
+//   SOS label: through a handle without Start: status=131075  AccessDenied
+//   SOS label: a process that has started: status=131077
+//   SOS label: a process that has ended: status=131077
+//   SOS label: fifteen bytes, a zero among them: status=65543  Exited, 7
+//   SOS label: the row kept all fifteen, and says that its process ended unstarted
+//   SOS label: done
+//
+// The last child names its process as it may be named and ends, which drops the
+// one handle on a process that never started: the process ends with it, and its
+// row says so.
+
+import sos.{System, Process, Memory, SosStatus, StatsRegion, SystemRight}
+
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+
+/// A status no arm of this case can produce honestly.
+static BUG: SosStatus = SosStatus.BadImage
+
+static TAG_BOOT: UInt = 31
+static TAG_ROLE: UInt = 32
+static TAG_IMAGE: UInt = 33
+static TAG_DEST: UInt = 34
+static KEY_DEATH: UInt = 6
+
+/// The roles `child-label-leg` knows.
+static ROLE_KEPT: UInt = 1
+static ROLE_EMPTY: UInt = 2
+static ROLE_LONG: UInt = 3
+static ROLE_ZEROS: UInt = 4
+static ROLE_TWICE: UInt = 5
+static ROLE_NO_START: UInt = 6
+static ROLE_STARTED: UInt = 7
+static ROLE_ENDED: UInt = 8
+
+static CHILD_SYSTEM: UInt32 = (SystemRight.Transfer | SystemRight.ProcessSelf
+                               | SystemRight.ProcessCreate | SystemRight.Debug)
+
+/// The label `ROLE_KEPT` gives, as the row pads it.
+static KEPT: [UInt8; 16] = [0x61, 0, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x6B, 0x6C, 0x6D, 0x6E, 0]
+
+@export("_start")
+func _start(boot_handle: UInt) {
+    let system = System(boot_handle: boot_handle)
+    let proc = try system.process_self() catch {
+        let _ = system.debug_print("SOS label: no process handle\n")
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    try run(&system, &proc) catch {
+        print("SOS label: refused: {}\n", error)
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    let _ = system.debug_print("SOS label: done\n")
+    let _ = system.shutdown(EXIT_OK)
+}
+
+func memory(proc: &Process) -> Result<Memory, SosStatus> {
+    var rec = try proc.boot_handle_next()
+    guard let m = rec.take_memory() else { return BUG }
+    return move m
+}
+
+func run(system: &System, proc: &Process) -> Result<Void, SosStatus> {
+    // The boot regions come images first and destinations second.
+    let leg_image = try memory(&proc)
+    let image = try memory(&proc)
+    let leg_dest = try memory(&proc)
+    let dest = try memory(&proc)
+
+    try leg(&system, &proc, &leg_image, &leg_dest, &image, &dest, "no byte", ROLE_EMPTY)
+    try leg(&system, &proc, &leg_image, &leg_dest, &image, &dest, "sixteen bytes", ROLE_LONG)
+    try leg(&system, &proc, &leg_image, &leg_dest, &image, &dest, "bytes that are all zero", ROLE_ZEROS)
+    try leg(&system, &proc, &leg_image, &leg_dest, &image, &dest, "a second label", ROLE_TWICE)
+    try leg(&system, &proc, &leg_image, &leg_dest, &image, &dest, "through a handle without Start", ROLE_NO_START)
+    try leg(&system, &proc, &leg_image, &leg_dest, &image, &dest, "a process that has started", ROLE_STARTED)
+    try leg(&system, &proc, &leg_image, &leg_dest, &image, &dest, "a process that has ended", ROLE_ENDED)
+    try leg(&system, &proc, &leg_image, &leg_dest, &image, &dest, "fifteen bytes, a zero among them", ROLE_KEPT)
+
+    let region = try system.stats_region_map()
+    return try kept(&system, &region)
+}
+
+/// Launch the child with `role` and the image and destination of the process it
+/// makes, and print the §8 word it ends with.
+func leg(system: &System, proc: &Process, leg_image: &Memory, leg_dest: &Memory, image: &Memory,
+         dest: &Memory, what: String, role: UInt) -> Result<Void, SosStatus> {
+    let child = try system.process_create(image: &leg_image, memory: &leg_dest)
+    let ev = try proc.event_create()
+    try ev.signal(bits: role)
+    try child.give(event: move ev, tag: TAG_ROLE) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    let an_image = try image.mint()
+    try child.give(memory: move an_image, tag: TAG_IMAGE) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    let a_dest = try dest.mint()
+    try child.give(memory: move a_dest, tag: TAG_DEST) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    let boot = try system.mint(rights: CHILD_SYSTEM)
+    try child.give(system: move boot, tag: TAG_BOOT) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    let waiter = try proc.waiter_create()
+    try waiter.add(process: &child, key: KEY_DEATH)
+    try child.start(boot_tag: TAG_BOOT)
+    let wake = try waiter.wait()
+    let (key, what_woke) = (move wake).open()
+    match what_woke {
+        case Process(status) -> {
+            if key != KEY_DEATH { return BUG }
+            print("SOS label: {}: status={}\n", what, status)
+            return
+        },
+        case _ -> { return BUG },
+    }
+}
+
+/// The row whose label is the one `ROLE_KEPT` gave: there is one, and its
+/// process, which nobody started, has ended.
+func kept(system: &System, region: &StatsRegion) -> Result<Void, SosStatus> {
+    var i = 0
+    while i < region.row_count() {
+        let row = try region.page_row(i)
+        var same = true
+        for k in 0..16 {
+            if row.label[k] != KEPT[k] {
+                same = false
+            }
+        }
+        if same {
+            if row.life != 2 || row.syscalls != 0 {
+                return BUG
+            }
+            let _ = system.debug_print(
+                "SOS label: the row kept all fifteen, and says that its process ended unstarted\n")
+            return
+        }
+        i = i + 1
+    }
+    return BUG
+}

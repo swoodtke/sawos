@@ -56,7 +56,7 @@ import kcore.limits.{
 import kcore.mem.{word_bytes}
 import kcore.diag.{ExitCode, console, fatal_image, fatal_kernel}
 import kcore.stackdepth.{paint, used}
-import kcore.stats.{stats_open}
+import kcore.stats.{STATS_ON, stats_open, stats_mapped_raise, stats_mapped_lower}
 import kcore.time.{start_tick}
 import kcore.span.{DEST, GrantRow, NO_HELD_SPAN, NO_USER_ADDR}
 import kcore.pslot.{
@@ -470,6 +470,7 @@ public(package) func record_grant(p: ProcessIndex, base: UInt, top: UInt, pa: UI
                                              room: room, perms: perms,
                                              device: device, region: region))
     ref_region_row(region)
+    stats_mapped_raise(b, top - base)
     // The hardware learns here, on a tier that keeps a standing image. This is
     // the single funnel every grant row is appended through (the loader's at
     // boot and `install_row`'s from a `map`), so the record and the tables move
@@ -811,6 +812,7 @@ public(package) func remove_grant(p: ProcessIndex,
     // a row that permits nothing.
     hal.prot_update(b as UInt, gone.base, gone.top, gone.pa, 0, gone.device)
     let _ = processes().at(b).grants.remove(row)
+    stats_mapped_lower(b, gone.top - gone.base)
     MemoryIndex(gone.region)
 }
 
@@ -832,6 +834,7 @@ public(package) func remove_grant(p: ProcessIndex,
 public(package) func grow_grant(p: ProcessIndex, row: Int, len: UInt) {
     let b = body_of(p)
     let old = processes().at(b).grants.raise_top(row, len)
+    stats_mapped_raise(b, len)
     let top = old.top + len
     hal.prot_update(b as UInt, old.top, top, old.pa + (old.top - old.base),
                     old.perms, old.device)
@@ -865,6 +868,38 @@ public(package) func domain_changed(p: ProcessIndex) unsafe {
         }
         c = c + 1
     }
+}
+
+/// The bytes `p`'s grant rows add up to: what its row of the stats page says
+/// it maps, which the teardown holds that column to.
+public(package) func grants_total(p: ProcessIndex) -> UInt64 {
+    let b = body_of(p)
+    var total: UInt64 = 0
+    var i = 0
+    let n = processes().at(b).grants.count()
+    while i < n {
+        let row = processes().at(b).grants.row(i)
+        total = total + ((row.top - row.base) as UInt64)
+        i = i + 1
+    }
+    total
+}
+
+/// `grants_total`, or 0 where the build keeps no page: nothing is walked then.
+public(package) func stats_grants(p: ProcessIndex) -> UInt64 {
+    if not STATS_ON {
+        return 0
+    }
+    grants_total(p)
+}
+
+/// The clock a row's `started` is read from, or 0 where the build keeps no
+/// page: the clock is not read then.
+public(package) func stats_clock() -> UInt64 {
+    if not STATS_ON {
+        return 0
+    }
+    hal.timer_now_ns()
 }
 
 /// Forget process `p`'s domain and its rows. Called by the teardown, just
@@ -1421,7 +1456,9 @@ public func start_process(entry: UInt, stack_top: UInt, region_top: UInt,
     // `process_create`, so its body's row of the stats region is cleared here.
     // Boot-door traps a harness kernel takes before this line are unattributed
     // by `ktrap`, so nothing has been counted against root's row yet.
-    stats_open(b, process_records().at(p).pid)
+    // Its grant rows are the loader's, recorded before this line, and the row
+    // opens with the bytes they add up to.
+    stats_open(b, process_records().at(p).pid, stats_clock(), stats_grants(p))
 
     // The ledger opens before the first mint, because `mint_handle` consults
     // the handle row and a record with no limits installed can allocate

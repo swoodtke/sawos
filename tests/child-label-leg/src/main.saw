@@ -1,0 +1,129 @@
+// Test child: makes a process of its own and names it, rightly or wrongly as
+// the role its launcher signalled says, for `label_faults` (spec §8, Label).
+//
+// The launcher gives it a System sibling as its boot tag, an Event carrying
+// the role, an image and a destination. Every role but `ROLE_KEPT` makes one
+// call the kernel answers with a fault, which ends this process there; the
+// launcher reads the reason in the §8 status word. A call that returns instead
+// ends it with `EXIT_SURVIVED`, and a refused set-up step with `EXIT_SETUP`.
+// `ROLE_KEPT` names the process as it may be named and ends with `EXIT_DONE`,
+// which lets go of a process that never started.
+
+import sos.{System, Process, Memory, ProcessRight, SosStatus}
+
+static TAG_ROLE: UInt = 32
+static TAG_IMAGE: UInt = 33
+static TAG_DEST: UInt = 34
+static KEY_DEATH: UInt = 6
+
+/// The roles, as `label-faults` numbers them.
+static ROLE_KEPT: UInt = 1
+static ROLE_EMPTY: UInt = 2
+static ROLE_LONG: UInt = 3
+static ROLE_ZEROS: UInt = 4
+static ROLE_TWICE: UInt = 5
+static ROLE_NO_START: UInt = 6
+static ROLE_STARTED: UInt = 7
+static ROLE_ENDED: UInt = 8
+
+/// How this process ends when `ROLE_KEPT` has run.
+static EXIT_DONE: UInt = 7
+/// The call that should have faulted returned.
+static EXIT_SURVIVED: UInt = 8
+/// Something a role needs was refused with a status.
+static EXIT_SETUP: UInt = 97
+/// The boot set held no role, or a role this program does not know.
+static EXIT_NO_ROLE: UInt = 98
+
+/// Fifteen bytes with a zero among them, and a sixteenth that no label takes.
+static NAME: [UInt8; 16] = [0x61, 0, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x6B, 0x6C, 0x6D, 0x6E, 0x6F]
+static ZEROS: [UInt8; 15] = [0; 15]
+
+/// What the launcher gave, by tag.
+struct Given {
+    role: UInt,
+    image: Memory?,
+    dest: Memory?,
+}
+
+extension Given: NoCopy {}
+
+func drain(proc: &Process) -> Given {
+    var given = Given(role: 0, image: None, dest: None)
+    var going = true
+    while going {
+        var rec = try proc.boot_handle_next() catch {
+            going = false
+            continue
+        }
+        if rec.tag == TAG_ROLE {
+            if let ev = rec.take_event() {
+                given.role = try ev.receive() catch { 0 }
+            }
+        } else if rec.tag == TAG_IMAGE {
+            given.image = rec.take_memory()
+        } else if rec.tag == TAG_DEST {
+            given.dest = rec.take_memory()
+        }
+    }
+    move given
+}
+
+/// Run `role` and answer the code this process ends with, when it is not ended
+/// by the call the role is about.
+func run(system: &System, proc: &Process, given: &var Given) -> Result<UInt, SosStatus> {
+    let role = given.role
+    guard let image = given.image.take() else { return EXIT_SETUP }
+    guard let dest = given.dest.take() else { return EXIT_SETUP }
+    let named = try system.process_create(image: &image, memory: &dest)
+    if role == ROLE_KEPT {
+        try named.set_label(&NAME[0..15])
+        return EXIT_DONE
+    }
+    if role == ROLE_EMPTY {
+        try named.set_label(&NAME[0..0])
+        return EXIT_SURVIVED
+    }
+    if role == ROLE_LONG {
+        try named.set_label(&NAME[0..16])
+        return EXIT_SURVIVED
+    }
+    if role == ROLE_ZEROS {
+        try named.set_label(&ZEROS[0..15])
+        return EXIT_SURVIVED
+    }
+    if role == ROLE_TWICE {
+        try named.set_label(&NAME[0..1])
+        try named.set_label(&NAME[0..1])
+        return EXIT_SURVIVED
+    }
+    if role == ROLE_NO_START {
+        let narrow = try named.mint(rights: ProcessRight.Stats | ProcessRight.Give)
+        try narrow.set_label(&NAME[0..1])
+        return EXIT_SURVIVED
+    }
+    if role == ROLE_STARTED {
+        try named.start()
+        try named.set_label(&NAME[0..1])
+        return EXIT_SURVIVED
+    }
+    if role == ROLE_ENDED {
+        let waiter = try proc.waiter_create()
+        try waiter.add(process: &named, key: KEY_DEATH)
+        try named.start()
+        let wake = try waiter.wait()
+        let _ = move wake
+        try named.set_label(&NAME[0..1])
+        return EXIT_SURVIVED
+    }
+    return EXIT_NO_ROLE
+}
+
+@export("_start")
+func _start(boot_handle: UInt) {
+    let system = System(boot_handle: boot_handle)
+    let proc = try system.process_self() catch { return }
+    var given = drain(&proc)
+    let code = try run(&system, &proc, &var given) catch { EXIT_SETUP }
+    let _ = proc.exit(code)
+}

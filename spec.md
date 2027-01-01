@@ -2849,8 +2849,26 @@ another process's counters. Three things about the region:
   pid with another's counts, and never reads a counter that fell.
 - **`rows` is a capacity, not a census.** There is a row for every body the
   build can hand out, not for every record. A row for an unoccupied body reads
-  whatever its last occupant left until a create zeroes it, and the page
-  publishes no liveness column.
+  whatever its last occupant left until a create zeroes it; its `life` says
+  whether the row was ever used and whether its process has ended.
+- **A row says whether its process lives, and what it maps.** All but `mapped`
+  are written under the row's `seq`, and so is the zero that `mapped` opens
+  with, so a copy of a row has one owner's fields. `life` is 0 for a body no
+  process has occupied, 1 from the create until the death and 2 after it.
+  `status` is the status word of §8 (kind in the high bits, code in the low), 0
+  while the process lives, written with `life` at every way a process ends and
+  before its grants are taken away. `started` is the reading of the counter at
+  the create, in the rate the header gives (`counter_hz`; the monotonic clock's
+  nanoseconds until a build keeps a raw counter, which changes the rate and the
+  unit together). `mapped` is the bytes of every grant row the process holds, a
+  shared region counted for each process that maps it: its image's segments and
+  stack, each mapping, each device window and the stats page's own row. It
+  rises and falls at the three places a process's grant rows change and the
+  teardown holds it to the sum of the rows it takes away, stopping the machine
+  on a difference; an ended row keeps the level it ended with. `label` is 16
+  bytes, zero-padded, that the process's launcher gave it before it started
+  (`ProcessOp.Label`, §8) and is the empty label otherwise; the create clears
+  it.
 - **A row names its process by pid.** A process row is 96 bytes (`row_bytes`
   in the directory); its first five fields are the `Stats` record's, and its
   fourth is the pid of the process occupying the body, written by the create
@@ -3238,15 +3256,18 @@ names its clients through the sender handle (§2.1), which asks no System right.
   exit, restrict or kill the process (kill, §8), nor to read how it died (its
   death record, §8), and neither `Transfer` nor `Mint`. Like any handle naming a
   process, it can serve as a ceiling source to `ProcessCreate`, which only ever
-  restricts (§2.7). The kernel records no name, image, argument or parent for a
-  process, so a `ps` built on these ops shows each process's pid, whether it has
-  ended and how, its counters and, while it lives, its ceilings, and anything
-  else is recorded in userspace (a spawn service keeps its own tree, keyed by
-  pid, §2.7). Everything these ops answer was started, so a status word that
-  reads `Running` through their handle is a process that is running. A handle
-  obtained another way can name a process not yet started, whose status word
-  reads `Running` as a started one's does until it ends (§8): a launcher's own
-  handle onto a child it has not started.
+  restricts (§2.7). The kernel records no image, argument or parent for a
+  process, and the only name it keeps is the label its launcher gave it
+  (`ProcessOp.Label`, §8), up to 15 bytes of whatever the launcher chose, a
+  program's name and never its arguments, which the page shows to every holder
+  of `SystemRight.StatsRegionMap`. A `ps` built on these ops shows each
+  process's pid, whether it has ended and how, its counters and, while it
+  lives, its ceilings, and anything else is recorded in userspace (a spawn
+  service keeps its own tree, keyed by pid, §2.7). Everything these ops answer
+  was started, so a status word that reads `Running` through their handle is a
+  process that is running. A handle obtained another way can name a process
+  not yet started, whose status word reads `Running` as a started one's does
+  until it ends (§8): a launcher's own handle onto a child it has not started.
 - **Cost.** Each call scans the record table, bounded by the record slab's
   capacity, for the smallest pid above the cursor or for the pid asked. A walk
   of every process therefore scans the table once per call, the `Drained` one
@@ -6240,6 +6261,18 @@ death, its notification and its teardown holds for it.
   interrupt latency for the whole machine. It counts as one syscall in the
   caller's `Stats`, and nothing is charged to the target once its teardown
   has begun (§2.7).
+
+**Label.** `ProcessOp.Label(buffer, len)` names a `Created` process for the
+stats page, gated by `ProcessRight.Start` on the handle used: the launcher's
+last steps before the start are one right. The bytes are the launcher's own
+and are kept as they are, a zero inside them included; the kernel never reads
+them as text, and a reader that shows them stops at the first zero. A length of
+0 or above 15 (`LABEL_MAX`; the sixteenth byte is always zero) and bytes that
+are all zero are the `BadArg` fault, a buffer the copy door refuses ends the
+caller as it does there, a process that has started or ended, or already has a
+label, is the `BadState` fault, as for `Give`. Where the build keeps no page the
+op answers `Ok` and keeps nothing. The label is written under the row's `seq`
+(§2.7, the stats region) and is cleared by the next create in the body.
 
 **Suspend.** `ProcessOp.Suspend` and `ProcessOp.Resume`, gated by
 `ProcessRight.Kill` on the handle used: whoever may end a process may hold it
