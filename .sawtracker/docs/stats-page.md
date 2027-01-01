@@ -157,8 +157,7 @@ On the ESP32-S3 the raw counter at level `threads` is the system timer's; `CCOUN
 is one instruction, but 32 bits (18 s at 240 MHz) and each core's own, so it would
 serve for a stint between ticks alone. That is for the day somebody needs it.
 
-**The label has an op of its own** (added on Dec 31 by the lead while SO-487 was
-begun; not a ruling of the owner's). Section 3.7 gives it to `ProcessCreate` as an
+**The label has an op of its own** (the owner's ruling of Jan 1, 2027, SO-487 c12). Section 3.7 gives it to `ProcessCreate` as an
 optional buffer, and that op has no argument left: the image, the memory and the
 source of the ceilings are the three a call carries. So `ProcessOp.Label` gives it,
 once, before the process starts. What Section 3.7 decides stands: the creator names
@@ -741,7 +740,7 @@ reader does not see the new owner's pid with the old owner's numbers). *Rests
 on:* P1.
 
 **P3. Life, the label, the start and the memory.** `life`, `status`,
-`started`, `label` (the optional buffer of `ProcessCreate`), `mapped` at
+`started`, `label` (given by `ProcessOp.Label`), `mapped` at
 `record_grant`, `remove_grant`, `grow_grant`. *Tests:* a process that ends and
 a row read after it; a label read; mapped rises by a map and falls by an unmap
 (exact: it is a byte count). *Red:* an unmap that does not lower it (the
