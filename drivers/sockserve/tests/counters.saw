@@ -1,0 +1,65 @@
+// The counts the socket server keeps for as long as it lives: requests
+// refused, requests dropped, datagrams lost and datagrams never sent. A count at the greatest value
+// stays there, and the request that would have passed it is answered as any
+// other.
+
+import netstack.{Ipv4Addr, SocketAddr}
+import nscore.fake.{Lent}
+import nsproto.{NsErr, Request}
+import sockserve.dgram.{Datagrams}
+import sockserve.harness.{World, addr, check}
+
+static PEER: UInt16 = 7000
+
+func main() {
+    refused_at_the_end()
+    dropped_at_the_end()
+    lost_at_the_end()
+    unsent_at_the_end()
+}
+
+func refused_at_the_end() {
+    var w = World.up(8)
+    let l = w.listener(1, 80, 4)
+    let spare = w.core.spare_of(l)
+    w.core.refused = Int.max
+    let e = w.ask(spare, &Request.fstat(), 1)
+    check(w.says(e, NsErr.EBADF), "a request that reaches the socket set aside is refused")
+    check(w.core.refused == Int.max, "and the count stays at its greatest value")
+}
+
+func dropped_at_the_end() {
+    var w = World.up(8)
+    let p = w.pair(1, PEER)
+    w.core.dropped = Int.max
+    let e = w.call(p.sock, &Request.write(10), 1, Lent.counting(10, 0), Lent.absent())
+    w.net.break_area(e, 0)
+    let _ = w.serve()
+    check(w.net.answered(e) && w.net.status(e) == NsErr.EIO, "a write whose area is gone is dropped")
+    check(w.core.dropped == Int.max, "and the count stays at its greatest value")
+}
+
+func lost_at_the_end() {
+    var pool = try! Datagrams.of(1, 1)
+    pool.lost = Int.max
+    let from = SocketAddr(addr: Ipv4Addr(a: 10, b: 0, c: 0, d: 2), port: 7)
+    let data: [UInt8; 4] = [1, 2, 3, 4]
+    try! pool.put(1, from, &data)
+    var full = false
+    try pool.put(1, from, &data) catch { full = true }
+    check(full, "a datagram that finds no room is refused")
+    check(pool.lost == Int.max, "and the count stays at its greatest value")
+}
+
+// A datagram whose send was answered and that the driver then has no room for.
+func unsent_at_the_end() {
+    var w = World.up(8)
+    let s = w.udp_socket(1)
+    w.pa.limit = 0
+    w.core.unsent = Int.max
+    let e = w.call(s, &Request.send_to(3, 0, &addr(10, 0, 0, 2, PEER)), 1, Lent.counting(3, 0), Lent.absent())
+    let _ = w.serve()
+    w.pump()
+    check(w.says(e, NsErr.Ok), "a datagram the driver has no room for is answered as sent")
+    check(w.core.datagrams_unsent() == Int.max, "and the count stays at its greatest value")
+}

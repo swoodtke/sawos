@@ -36,8 +36,8 @@
 
 import sos.{AttachMode, PipeAreaInfo, PipeHandles, PipeInlet, PipeMsg, PipeRequest, QuotaKind,
             SosStatus, WaitResult, Waiter, PIPE_BODY_BYTES, PIPE_MSG_AREAS}
-import nscore.{AreaAccess, AreaDir, AreaEnd, AreaMeta, Chunk, Conn, Incoming, Limits, Link, Ob,
-               Passed, Port, Source}
+import nscore.{AreaAccess, AreaDir, AreaEnd, AreaMeta, Chunk, Conn, Incoming, Limits, Link, next_turn,
+               Ob, Passed, Port, Source, WatchKeys}
 import nsproto
 import nsport
 import nsport.{Own, RowError, Served, Stack, row_holds, take_serve}
@@ -85,9 +85,11 @@ struct SosPort {
     /// The inlet of each connection made, until its reply carries it.
     inlets: Vector<PipeInlet?>,
     conn_used: Vector<Bool>,
-    /// The last key a held obligation was attached under, at first the one
-    /// before them all.
-    last_key: UInt,
+    /// The keys of the held obligations' watches: a place's key is its own
+    /// (`nscore.WatchKeys`), past the last connection's.
+    watch_keys: WatchKeys,
+    /// How often each place has been watched, round `WATCH_TURNS`.
+    turns: Vector<UInt>,
 }
 
 extension SosPort: NoCopy {}
@@ -99,9 +101,11 @@ extension SosPort {
         let numbers = limits.held + 1
         var requests = try Vector<PipeRequest?>(capacity: numbers)
         var keys = try Vector<UInt>(capacity: numbers)
+        var turns = try Vector<UInt>(capacity: numbers)
         for _i in 0..numbers {
             try requests.push(None)
             try keys.push(0)
+            try turns.push(0)
         }
         var inlets = try Vector<PipeInlet?>(capacity: limits.descs)
         var conn_used = try Vector<Bool>(capacity: limits.descs)
@@ -111,7 +115,8 @@ extension SosPort {
         }
         return SosPort(waiter: move waiter, requests: move requests, keys: move keys,
                        inlets: move inlets, conn_used: move conn_used,
-                       last_key: KEY_CONN + (limits.descs as UInt) - 1)
+                       watch_keys: WatchKeys(KEY_CONN + (limits.descs as UInt), numbers as UInt),
+                       turns: move turns)
     }
 
     /// Which end's connection `key` is, or -1.
@@ -143,8 +148,9 @@ extension SosPort {
     /// Attaches request `ob` for its claim's drop, under a key of its own.
     func watch(&var self, ob: Ob) -> Result<Void, SosStatus> {
         if not self.live(ob) { return }
-        self.last_key = self.last_key + 1
-        let key = self.last_key
+        let turn = next_turn(self.turns[ob.id])
+        let key = self.watch_keys.key(ob.id, turn)
+        self.turns[ob.id] = turn
         try self.waiter.add(request: &self.requests[ob.id]!, key: key, mode: AttachMode.OneShot)
         self.keys[ob.id] = key
         return
@@ -152,10 +158,9 @@ extension SosPort {
 
     /// The number of the obligation attached under `key`, or -1.
     func by_key(&self, key: UInt) -> Int {
-        var i = 0
-        while i < self.requests.len() {
-            if self.keys[i] == key && self.requests[i].is_some() { return i }
-            i = i + 1
+        let place = self.watch_keys.place_of(key)
+        if place >= 0 && self.keys[place] == key && self.requests[place].is_some() {
+            return place
         }
         -1
     }

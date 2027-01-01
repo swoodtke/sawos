@@ -39,15 +39,17 @@
 //! # Held requests
 //!
 //! A request the core holds (a lookup under a point not mounted yet) is
-//! attached to the Waiter for its claim's drop, under a key of its own past the
-//! connections' and the links', never reused: `watch` attaches it and `by_key`
-//! finds it when the client has let go, so the core can forget it.
+//! attached to the Waiter for its claim's drop, under a key past the
+//! connections' and the links' that its place in the table names and its turn
+//! tells from the place's earlier requests (`nscore.WatchKeys`): `watch`
+//! attaches it and `by_key` finds it when the client has let go, so the core
+//! can forget it.
 
 import sos.{AttachMode, MapAccess, Mapping, Memory, MemoryRight, PipeAreaInfo, PipeHandles,
             PipeInlet, PipeMsg, PipeRequest, Pool, SosStatus, Waiter, PIPE_BODY_BYTES,
             PIPE_MSG_AREAS, WaitResult}
 import nscore.{Buf, AreaAccess, AreaDir, AreaEnd, AreaMeta, Chunk, Conn, Incoming, Limits, Link,
-               Links, Ob, Passed, Port, Source}
+               Links, next_turn, Ob, Passed, Port, Source, WatchKeys}
 import nscore
 import nsproto
 import nsproto.{AREAS, Frame, NsErr, Reply}
@@ -88,9 +90,11 @@ public struct SosPort {
     rooms: [Bool; LINK_SLOTS],
     /// The key a held obligation's attachment answers under, by `Ob`, or 0.
     keys: Vector<UInt>,
-    /// The last key a held obligation was watched under, at first the one
-    /// before them all.
-    last_key: UInt,
+    /// The keys of the held obligations' watches: a place's key is its own
+    /// (`nscore.WatchKeys`), past every key of the connections and links.
+    watch_keys: WatchKeys,
+    /// How often each place has been watched, round `WATCH_TURNS`, by `Ob`.
+    turns: Vector<UInt>,
     /// Which links the host holds, as `nscore.Links` decides it: one entry
     /// for each of `links` that holds an inlet.
     book: Links,
@@ -119,9 +123,11 @@ extension SosPort {
         let numbers = limits.held + limits.mounts + 1
         var requests = try Vector<PipeRequest?>(capacity: numbers)
         var keys = try Vector<UInt>(capacity: numbers)
+        var turns = try Vector<UInt>(capacity: numbers)
         for _i in 0..numbers {
             try requests.push(None)
             try keys.push(0)
+            try turns.push(0)
         }
         var inlets = try Vector<PipeInlet?>(capacity: limits.descs)
         var conn_used = try Vector<Bool>(capacity: limits.descs)
@@ -140,7 +146,9 @@ extension SosPort {
         return SosPort(waiter: move waiter, conn_key: conn_key, requests: move requests,
                        inlets: move inlets, conn_used: move conn_used, links: move links,
                        rooms: [false; LINK_SLOTS], keys: move keys,
-                       last_key: conn_key + ((limits.descs + LINK_SLOTS) as UInt),
+                       watch_keys: WatchKeys(conn_key + ((limits.descs + LINK_SLOTS) as UInt) + 1,
+                                             numbers as UInt),
+                       turns: move turns,
                        book: Links.empty(), pool: None,
                        image_mem: move image_mem, image_map: move image_map,
                        image_file: [0; IMAGE_SLOTS], image_gen: [0; IMAGE_SLOTS],
@@ -201,8 +209,9 @@ extension SosPort {
     /// of its own.
     public func watch(&var self, ob: Ob) -> Result<Void, SosStatus> {
         if not self.live(ob) { return }
-        self.last_key = self.last_key + 1
-        let key = self.last_key
+        let turn = next_turn(self.turns[ob.id])
+        let key = self.watch_keys.key(ob.id, turn)
+        self.turns[ob.id] = turn
         try self.waiter.add(request: &self.requests[ob.id]!, key: key,
                             mode: AttachMode.OneShot)
         self.keys[ob.id] = key
@@ -212,10 +221,9 @@ extension SosPort {
     /// The obligation attached under `key`, or -1 when it was answered,
     /// forwarded or dropped since.
     public func by_key(&self, key: UInt) -> Int {
-        var i = 0
-        while i < self.keys.len() {
-            if self.keys[i] == key && self.requests[i].is_some() { return i }
-            i = i + 1
+        let place = self.watch_keys.place_of(key)
+        if place >= 0 && self.keys[place] == key && self.requests[place].is_some() {
+            return place
         }
         -1
     }
