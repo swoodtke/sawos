@@ -38,7 +38,7 @@ import sosposix.core.io.{NAMESPACE, NO_ADOPT, begin_transfer, clear_lends, end_t
                          is_transfer, lend_read, lend_write, moved, partial, piece_req, transact, transact_in,
                          transact_status}
 import sosposix.core.ns.{Dir, NO_PATH, at_asked, built_at, exchange, is_parent, is_plain, lend_path,
-                         path_op, plain_in, resolve, same_directory}
+                         path_op, plain_in, resolve, same_directory, walk}
 import sosposix.core.ops.{finish}
 import sosposix.core.state.{FdEntry, STATE}
 import sosposix.core.work.{DIR_WIRE_AT, DIR_WIRE_BYTES, work_at}
@@ -178,8 +178,12 @@ public(package) func open_new(dir: Dir, path: Path, flags: OpenFlags,
                 found = true
             },
             case Err(e) -> {
-                // A mount point: the server cannot walk into it.
-                if e != Errno.EXDEV {
+                // A mount point: the server cannot walk into it. A link is
+                // walked, by the path, unless it is not to be followed.
+                if e == Errno.ELOOP && flags.nofollow {
+                    return e
+                }
+                if e != Errno.EXDEV && e != Errno.ELOOP {
                     return e
                 }
                 if is_plain(path) {
@@ -191,10 +195,10 @@ public(package) func open_new(dir: Dir, path: Path, flags: OpenFlags,
     var abs_len = 0
     if not found {
         abs_len = try resolve(dir, path, 0)
-        clear_lends()
-        lend_path(0, 0, abs_len)
         let open = Request.open(wire, wire_mode)
-        reply = try exchange(NAMESPACE, &open, conn)
+        let walked = try walk(&open, abs_len, -1, conn, flags.nofollow)
+        reply = walked.reply
+        abs_len = walked.len
     }
     let opened = try Reply.opened_of(&reply) catch {
         drop_conn(conn)
@@ -600,7 +604,7 @@ func stat_fd_checked(fd: Fd) -> Result<Stat, Errno> {
     return try stat_from(&reply)
 }
 
-func stat_from(reply: &Frame) -> Result<Stat, Errno> {
+public(package) func stat_from(reply: &Frame) -> Result<Stat, Errno> {
     let record = try Reply.stat_of(&reply) catch {
         return Errno.EIO
     }
@@ -626,8 +630,8 @@ public(package) func stat_at_checked(dir: Dir, path: Path, follow: Bool) -> Resu
         }
     }
     let len = try resolve(dir, path, 0)
-    let reply = try path_op(&Request.stat(flags), len)
-    return try stat_from(&reply)
+    let walked = try walk(&Request.stat(flags), len, -1, NO_ADOPT, false)
+    return try stat_from(&walked.reply)
 }
 
 /// The access mode and status flags of `fd`'s description, set: only the two

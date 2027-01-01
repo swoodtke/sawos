@@ -13,9 +13,9 @@ import sosposix.core.info.{ClockId, RLimit, TimeSpec, clock_get, clock_set, cpu_
 import sosposix.core.control.{ioctl}
 import sosposix.core.io.{write, write_vec}
 import sosposix.core.memory.{map_anonymous, map_file, program_break, protect, unmap}
-import sosposix.core.names.{UTIME_NOW, access_at, chdir, chdir_fd, chmod_at, chmod_fd, chown_at,
-                           chown_fd, cwd, link_at, make_dir_at, rename_at, statfs_at, times_at,
-                           umask, unlink_at}
+import sosposix.core.names.{UTIME_NOW, access_at, access_at_as, chdir, chdir_fd, chmod_at, chmod_at_as, chmod_fd, chown_at_as,
+                           chown_fd, cwd, link_at_as, make_dir_at, readlink_at, rename_at, statfs_at,
+                           symlink_at, times_at_as, umask, unlink_at}
 import sosposix.core.ns.{Dir}
 import sosposix.core.ops.{exit, thread_id, random_fill}
 import sosposix.core.pipes.{make_pipe}
@@ -219,11 +219,15 @@ func decode(n: Int, a: Int, b: Int, c: Int, d: Int, e: Int, f: Int) -> Int {
             guard let clock = clock_of(a) else { return ret_errno(Errno.EINVAL) }
             ret_void(clock_set(clock, TimeSpec(sec: 0, nsec: 0)))
         },
-        case Symlinkat -> ret_errno(Errno.EPERM),
+        case Symlinkat -> {
+            let target = try path(a) catch { return ret_errno(error) }
+            let p = try path(c) catch { return ret_errno(error) }
+            ret_void(symlink_at(target, dir_of(b), p))
+        },
         case Readlinkat -> {
-            // The name is read, as every name is, and then no name is a link.
-            let _ = try path(b) catch { return ret_errno(error) }
-            ret_errno(Errno.EINVAL)
+            let p = try path(b) catch { return ret_errno(error) }
+            let out = try bytes_mut(c, d) catch { return ret_errno(error) }
+            ret(readlink_at(dir_of(a), p, out))
         },
         case Mknodat -> ret_errno(Errno.EPERM),
         case Fgetxattr -> ret_errno(Errno.ENOTSUP),
@@ -324,7 +328,7 @@ func decode(n: Int, a: Int, b: Int, c: Int, d: Int, e: Int, f: Int) -> Int {
             let old = try path(b) catch { return ret_errno(error) }
             let new = try path(d) catch { return ret_errno(error) }
             if not only(e, AT_SYMLINK_FOLLOW) { return ret_errno(Errno.EINVAL) }
-            ret_void(link_at(dir_of(a), old, dir_of(c), new))
+            ret_void(link_at_as(dir_of(a), old, dir_of(c), new, (e & AT_SYMLINK_FOLLOW) != 0))
         },
         case Renameat -> renameat(a, b, c, d),
         case Renameat2 -> {
@@ -338,7 +342,7 @@ func decode(n: Int, a: Int, b: Int, c: Int, d: Int, e: Int, f: Int) -> Int {
         case Faccessat2 -> {
             let p = try path(b) catch { return ret_errno(error) }
             if not only(d, AT_EACCESS | AT_SYMLINK_NOFOLLOW) { return ret_errno(Errno.EINVAL) }
-            ret_void(access_at(dir_of(a), p, mode_of(c)))
+            ret_void(access_at_as(dir_of(a), p, mode_of(c), (d & AT_SYMLINK_NOFOLLOW) == 0))
         },
         case Fchmod -> ret_void(chmod_fd(fd(a), mode_of(b))),
         case Fchmodat -> {
@@ -348,13 +352,13 @@ func decode(n: Int, a: Int, b: Int, c: Int, d: Int, e: Int, f: Int) -> Int {
         case Fchmodat2 -> {
             let p = try path(b) catch { return ret_errno(error) }
             if not only(d, AT_SYMLINK_NOFOLLOW) { return ret_errno(Errno.EINVAL) }
-            ret_void(chmod_at(dir_of(a), p, mode_of(c)))
+            ret_void(chmod_at_as(dir_of(a), p, mode_of(c), (d & AT_SYMLINK_NOFOLLOW) == 0))
         },
         case Fchown -> ret_void(chown_fd(fd(a), owner_of(b), owner_of(c))),
         case Fchownat -> {
             let p = try path(b) catch { return ret_errno(error) }
             if not only(e, AT_SYMLINK_NOFOLLOW) { return ret_errno(Errno.EINVAL) }
-            ret_void(chown_at(dir_of(a), p, owner_of(c), owner_of(d)))
+            ret_void(chown_at_as(dir_of(a), p, owner_of(c), owner_of(d), (e & AT_SYMLINK_NOFOLLOW) == 0))
         },
         case Utimensat -> utimensat(a, b, c, d),
         case Chdir -> {
@@ -696,7 +700,6 @@ func utimensat(dirfd: Int, path_at: Int, times_word: Int, flags: Int) -> Int {
         return ret_errno(Errno.ENOTSUP)
     }
     let p = try path(path_at) catch { return ret_errno(error) }
-    // `AT_SYMLINK_NOFOLLOW` is a no-op with no symbolic links.
     if not only(flags, AT_SYMLINK_NOFOLLOW) { return ret_errno(Errno.EINVAL) }
     var atime = TimeSpec(sec: 0, nsec: UTIME_NOW)
     var mtime = TimeSpec(sec: 0, nsec: UTIME_NOW)
@@ -705,7 +708,7 @@ func utimensat(dirfd: Int, path_at: Int, times_word: Int, flags: Int) -> Int {
         atime = read_time(pair, 0)
         mtime = read_time(pair, TIMESPEC.size)
     }
-    ret_void(times_at(dir_of(dirfd), p, atime, mtime))
+    ret_void(times_at_as(dir_of(dirfd), p, atime, mtime, (flags & AT_SYMLINK_NOFOLLOW) == 0))
 }
 
 func read_time(from: CBytes, at: Int) -> TimeSpec {

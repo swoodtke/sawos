@@ -176,6 +176,11 @@ static const struct {
 	{ "names_args", names_args },
 	{ "names_deep", names_deep },
 	{ "names_held", names_held },
+	{ "links_made", links_made },
+	{ "links_walk", links_walk },
+	{ "links_names", links_names },
+	{ "links_spawn", links_spawn },
+	{ "links_tree", links_tree },
 	{ "malloc_grow", malloc_grow },
 	{ "malloc_zero", malloc_zero },
 	{ "malloc_exhaust", malloc_exhaust },
@@ -249,6 +254,8 @@ int main(int argc, char **argv)
 
 	/* A script's interpreter is given its line's argument as the mode, or the
 	 * script's path when the line has none. */
+	if (strcmp(mode, "child-argv0") == 0)
+		return argc > 2 && strcmp(argv[0], argv[2]) == 0 ? 0 : 1;
 	if (strcmp(mode, "child-script-exec") == 0) {
 		child_script_exec(argc, argv);
 		return 0;

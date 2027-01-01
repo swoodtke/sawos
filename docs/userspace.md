@@ -509,6 +509,21 @@ structs. What happens next depends on the call:
 `dup`'s fds and a child's inherited ones lead to the same open file, so they
 share its offset, as POSIX has it.
 
+**Symbolic links** are followed by the POSIX core as by a Saw program's
+(below, "Symbolic links"), over its own static buffers: the path sent is in one
+of the two path buffers, and the text of a link, the directory a path is taken
+from and the rest of a path that a text makes are in buffers of the walk's own,
+which no request lends while it is written. A signal's handler runs after a
+core call and never between two requests of one (a request a wake may end is
+a read of a description, which a walk is not), so a handler that opens a file of
+its own finds the buffers free. `readlink`, `symlink`, `lstat`, `O_NOFOLLOW`,
+`AT_SYMLINK_NOFOLLOW` and `AT_SYMLINK_FOLLOW`, `realpath`, `getcwd` and `chdir`
+take links as POSIX has it; `fchmodat`, `faccessat`, `fchownat` and
+`utimensat` that say not to follow are `EOPNOTSUPP` for a name that is a link,
+and work as before on any other. A program started by the path of a link, or
+through a directory that is one, is the file's, and its `argv[0]` is the name it
+was called by.
+
 **A process is spawned, not forked.** There is no `fork`. The parent opens the
 executable, asks its server for its image, works out the child's fds and
 directory, and sends `procd` the image, the arguments and the fds. `procd`

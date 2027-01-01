@@ -48,6 +48,7 @@ static const char *name(int e)
 {
 	switch (e) {
 	case EPERM: return "EPERM";
+	case ENOENT: return "ENOENT";
 	case EINVAL: return "EINVAL";
 	case ENOSYS: return "ENOSYS";
 	case ENOTSUP: return "ENOTSUP";
@@ -147,10 +148,10 @@ int main(void)
 	printf("clock_settime %s\n", name(errno));
 
 	errno = 0;
-	CHECK(36, symlink("a", "/b") == -1 && errno == EPERM);
+	CHECK(36, symlink("", "/b") == -1 && errno == ENOENT);
 	printf("symlink %s\n", name(errno));
 	errno = 0;
-	CHECK(37, readlink("/x", buf, sizeof buf) == -1 && errno == EINVAL);
+	CHECK(37, readlink("", buf, sizeof buf) == -1 && errno == ENOENT);
 	printf("readlink %s\n", name(errno));
 	errno = 0;
 	CHECK(38, mknod("/x", S_IFREG | 0644, 0) == -1 && errno == EPERM);

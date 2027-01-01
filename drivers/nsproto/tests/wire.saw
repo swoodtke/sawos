@@ -10,7 +10,7 @@ import nsproto.{AREAS, AREA_BYTES, BODY_BYTES, CLIENT_AT, DIRENT_HEAD, DIRENT_IN
                 ADDR_BYTES, AF_INET, IP4_BYTES, MSG_PEEK, MSG_WAITALL, RECV_CUT, RESOLVE_MAX, Received,
                 Resolved, SHUT_RDWR, SOCK_PEER, SO_ERROR, SOL_SOCKET, SockAddr,
                 LOCK_EX, LOCK_SH, LOCK_UN, AT_SYMLINK_NOFOLLOW, LINK_INLINE, LINK_LONG,
-                LINK_SECOND, LinkAnswer, PATH_MAX}
+                LINK_SECOND, LinkAnswer, PATH_MAX, HOPS_MAX, dir_end, link_cut, real_dotdot}
 
 /// Holds `ok`, naming what failed when it does not.
 func check(ok: Bool, what: String) {
@@ -122,6 +122,7 @@ func main() {
     socket_replies()
     socket_errors()
     links()
+    walk_rules()
     check(BODY_BYTES == 128 && AREAS == 2 && AREA_BYTES == 4096,
           "the body and the areas are the kernel's")
     check(FLAG_OFFSET == 1 && FLAG_TOKEN == 2 && FLAG_INLINE == 4 && FLAG_WRITE == 8 &&
@@ -844,4 +845,38 @@ func links() {
     check(Reply.link_of(&notlink).is_err(), "no status but ELOOP is a link")
     let one = LinkAnswer(left: 0, len: 1, inline: false, second: false, text: [0; MAX_REPLY_INLINE])
     check(one == one, "an answer is comparable")
+}
+
+func bytes(text: String) -> Vector<UInt8> {
+    var out = Vector<UInt8>()
+    for b in text.bytes() {
+        try! out.push(b)
+    }
+    move out
+}
+
+/// What every client's walk takes from the wire and from the path: where a
+/// server's `left` cuts the path sent, where the directory of a name ends, and
+/// where a `..` takes off a name not looked at.
+func walk_rules() {
+    check(HOPS_MAX == 40, "forty links are followed")
+    let abs = bytes("/a/bc/d")
+    check(link_cut(&abs[..], 0) == 7, "a link at the end of the path")
+    check(link_cut(&abs[..], 2) == 5, "a link before a name")
+    check(link_cut(&abs[..], 5) == 2, "a link at the first name")
+    check(link_cut(&abs[..], 3) == -1, "a cut in the middle of a name")
+    check(link_cut(&abs[..], 6) == -1, "a cut before the first name")
+    check(link_cut(&abs[..], 7) == -1, "a cut at the root")
+    check(link_cut(&abs[..], 8) == -1, "a cut past the path")
+    check(link_cut(&abs[..], 0xFFFF_FFFF) == -1, "a cut of more than a 32-bit Int holds")
+    check(dir_end(&abs[..], 7) == 5, "the directory of the last name")
+    check(dir_end(&abs[..], 2) == 0, "the root's")
+    let plain = bytes("a/../b")
+    check(real_dotdot(&plain[..]) == 2, "a `..` after a name not looked at")
+    let dots = bytes("./../b")
+    check(real_dotdot(&dots[..]) == -1, "a `..` that takes off the directory itself")
+    let twice = bytes("a/b/../../c")
+    check(real_dotdot(&twice[..]) == 4, "the first of them")
+    let none = bytes("a/b/c")
+    check(real_dotdot(&none[..]) == -1, "a path with none")
 }

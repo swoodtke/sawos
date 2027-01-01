@@ -14,7 +14,7 @@ import nscore.port.{Conn, Ob}
 import nscore.serve.{NsCore}
 import nscore.testfs.{TestFs}
 import nscore.tree.{FileId}
-import nsproto.{DirRead, FLAG_OFFSET, FLAG_TOKEN, FLAG_WRITE, FileKind, Frame, NsErr, NsOp, NsStat, Reply,
+import nsproto.{DirRead, FLAG_OFFSET, FLAG_TOKEN, FLAG_WRITE, FileKind, Frame, MAX_REPLY_INLINE, NsErr, NsOp, NsStat, Reply,
                 Request, device_id}
 import sosposix.cabi.views.{CBytes, CBytesMut, Fd, IoVecs, Path, iovecs}
 import sosposix.core.errno.{Errno}
@@ -25,9 +25,10 @@ import sosposix.core.info.{TimeSpec}
 import sosposix.core.io.{CALL_FAILED, CALL_OK, CALL_PEER_CLOSED, CALL_PENDING, IoCall, NAMESPACE,
                          RESOLVE_OR_DROP,
                          write, write_vec}
-import sosposix.core.names.{UTIME_NOW, access_at, chdir, chdir_fd, chmod_at, chmod_fd,
-                            chown_at, chown_fd, cwd, link_at, make_dir_at, rename_at, statfs_at,
-                            times_at, umask, unlink_at}
+import sosposix.core.names.{UTIME_NOW, access_at, access_at_as, chdir, chdir_fd, chmod_at, chmod_at_as,
+                            chmod_fd, chown_at, chown_at_as, chown_fd, cwd, link_at, link_at_as,
+                            make_dir_at, readlink_at, rename_at, statfs_at, symlink_at, times_at,
+                            times_at_as, umask, unlink_at}
 import sosposix.core.ns.{Dir}
 import sosposix.core.port.{Port, install}
 import sosposix.core.state.{DIR_SLOTS, fd_entry, reset}
@@ -587,6 +588,20 @@ func main() {
     stat_records()
     root_and_dot()
     store_overlap()
+    links_followed()
+    links_bound()
+    links_made_and_read()
+    links_open_and_chdir()
+    links_unchanged()
+    links_exdev()
+    links_exdev_sent()
+    links_moved()
+    links_model()
+    links_pair()
+    links_lies()
+    links_each_path()
+    links_to_the_root()
+    dotdot_from_a_directory()
 }
 
 /// A stat of `text` from the working directory, whatever it answers.
@@ -1828,7 +1843,7 @@ func at_names() unsafe {
           "after the directory's EXDEV, the path is held to the descriptor, then goes by the path")
     // A name with a slash is the path's from the start.
     before = SEEN_N
-    let _ = try! stat_at(at, cstr(0, "x/.."), true)
+    let _ = try! stat_at(at, cstr(0, "x/."), true)
     check(SEEN[before].conn == NAMESPACE, "a path of more components is asked by the namespace")
     check(net.violations == 0, "no area op outside what was lent")
 }
@@ -2433,4 +2448,577 @@ func claim_late() unsafe {
 /// No test of this file polls.
 func fake_poll(_call: UInt) sync -> Int {
     panic("a poll was made")
+}
+
+/// Whether the bytes the last `readlink` or `cwd` left in `DATA` are `text`.
+func data_is(text: String) unsafe -> Bool {
+    var i = 0
+    while i < text.len() {
+        if DATA[i] != text.byte_at(i) { return false }
+        i = i + 1
+    }
+    true
+}
+
+/// A path that meets links: each is followed by asking again from the top
+/// with the path its text makes, 40 and no more, and a path with none costs
+/// the one request it always did.
+func links_followed() unsafe {
+    var net = Net.new()
+    var core = test_core(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = fs.add_dir("/d")
+    let _ = fs.add_file("/d/x", "xx")
+    let _ = fs.add_link("/ld", "/d")
+    let _ = fs.add_link("/rel", "d")
+    let _ = fs.add_link("/d/up", "../d/x")
+
+    var before = SEEN_N
+    check(stat("/d/x") && SEEN_N == before + 1, "a path with no link is one request")
+    before = SEEN_N
+    check(stat("/ld/x") && SEEN_N == before + 2, "a link in the middle is a request more")
+    check(last_path_is(&fs, "/d/x"), "the path its text makes")
+    before = SEEN_N
+    check(stat("/rel/x") && SEEN_N == before + 2, "a relative text is taken from the link's directory")
+    check(stat("/d/up") && last_path_is(&fs, "/d/x"), "a text with a .. in it")
+    before = SEEN_N
+    check(stat("/ld/../d/x") && SEEN_N == before + 3 && last_path_is(&fs, "/d/x"),
+          "a .. after a link goes to the directory above what the link leads to")
+    let own = try! stat_at(Dir.Cwd, cstr(0, "/ld"), false)
+    check(own.kind == FileKind.Symlink, "an lstat is of the link itself")
+    let through = try! stat_at(Dir.Cwd, cstr(0, "/ld"), true)
+    check(through.kind == FileKind.Directory, "and a stat of what it leads to")
+    check(fails(stat_at(Dir.Cwd, cstr(0, "/rel/none"), true), Errno.ENOENT), "a name behind a link that is not there")
+}
+
+/// The bound of forty, and a loop that ends.
+func links_bound() unsafe {
+    var net = Net.new()
+    var core = test_core(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = fs.add_link("/la", "/lb")
+    let _ = fs.add_link("/lb", "/la")
+    let before = SEEN_N
+    check(fails(stat_at(Dir.Cwd, cstr(0, "/la/x"), true), Errno.ELOOP), "two links that lead to each other")
+    check(SEEN_N == before + 41, "forty followed and the forty-first refused")
+}
+
+/// `symlink` and `readlink`, and a text as long as a path may be.
+func links_made_and_read() unsafe {
+    var net = Net.new()
+    var core = test_core(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = fs.add_file("/f", "ff")
+    check(symlink_at(cstr(0, "abc"), Dir.Cwd, cstr(1, "/s")).is_ok(), "a link is made")
+    check(count_of(readlink_at(Dir.Cwd, cstr(0, "/s"), buf_mut(10))) == 3 && data_is("abc"), "and read")
+    check(count_of(readlink_at(Dir.Cwd, cstr(0, "/s"), buf_mut(2))) == 2 && data_is("ab"),
+          "as far as the buffer goes")
+    check(fails(readlink_at(Dir.Cwd, cstr(0, "/f"), buf_mut(10)), Errno.EINVAL), "a file holds no text")
+    check(fails(readlink_at(Dir.Cwd, cstr(0, "/none"), buf_mut(10)), Errno.ENOENT), "nor does a name not there")
+    check(fails(readlink_at(Dir.Cwd, cstr(0, "/s"), buf_mut(0)), Errno.EINVAL), "a buffer of none is EINVAL")
+    check(fails(symlink_at(cstr(0, "x"), Dir.Cwd, cstr(1, "/s")), Errno.EEXIST), "a name that is there")
+    check(fails(symlink_at(cstr(0, ""), Dir.Cwd, cstr(1, "/e")), Errno.ENOENT), "an empty text")
+    let long = long_path(0, 200, 0x61)
+    check(symlink_at(long, Dir.Cwd, cstr(1, "/big")).is_ok(), "a text longer than an answer holds")
+    check(count_of(readlink_at(Dir.Cwd, cstr(0, "/big"), buf_mut(300))) == 200, "is read whole")
+    let before = SEEN_N
+    check(fails(stat_at(Dir.Cwd, cstr(0, "/big"), true), Errno.ENOENT), "and followed")
+    check(SEEN_N == before + 3, "by a Readlink of the name, between the two")
+}
+
+/// `O_NOFOLLOW`, and `chdir` through a link.
+func links_open_and_chdir() unsafe {
+    var net = Net.new()
+    var core = test_core(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = fs.add_dir("/d")
+    let _ = fs.add_file("/d/x", "xx")
+    let _ = fs.add_link("/ld", "/d")
+    let _ = fs.add_link("/ln", "/d/x")
+    let fd = try! open_at(Dir.Cwd, cstr(0, "/ln"), flags(Access.ReadOnly), Mode(bits: 0))
+    check(fd >= 0, "a link is opened through")
+    var nofollow = flags(Access.ReadOnly)
+    nofollow.nofollow = true
+    check(fails(open_at(Dir.Cwd, cstr(0, "/ln"), nofollow, Mode(bits: 0)), Errno.ELOOP), "O_NOFOLLOW of a link")
+    check(open_at(Dir.Cwd, cstr(0, "/d/x"), nofollow, Mode(bits: 0)).is_ok(), "and of a file")
+    check(open_at(Dir.Cwd, cstr(0, "/ld/x"), nofollow, Mode(bits: 0)).is_ok(), "a link before the last name is followed")
+    check(chdir(cstr(0, "/ld")).is_ok(), "chdir through a link")
+    check(try! cwd(buf_mut(100)) == 3 && data_is("/d"), "the working directory is the real path")
+    check(stat("x"), "and a name in it")
+}
+
+/// A call that does not follow a link refuses one (`ENOTSUP`), and the file
+/// behind it is never changed.
+func links_unchanged() unsafe {
+    var net = Net.new()
+    var core = test_core(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = fs.add_file("/f", "ff")
+    let _ = fs.add_link("/ln", "/f")
+    let mode = Mode(bits: 0o600)
+    let now = TimeSpec(sec: 1, nsec: 2)
+    check(fails(access_at_as(Dir.Cwd, cstr(0, "/ln"), Mode(bits: 0), false), Errno.ENOTSUP), "access")
+    check(fails(chmod_at_as(Dir.Cwd, cstr(0, "/ln"), mode, false), Errno.ENOTSUP), "chmod")
+    check(fails(times_at_as(Dir.Cwd, cstr(0, "/ln"), now, now, false), Errno.ENOTSUP), "times")
+    check(fails(chown_at_as(Dir.Cwd, cstr(0, "/ln"), 0, 0, false), Errno.ENOTSUP), "chown")
+    check(access_at_as(Dir.Cwd, cstr(0, "/f"), Mode(bits: 0), false).is_ok(), "access of a file")
+    check(chmod_at_as(Dir.Cwd, cstr(0, "/f"), mode, false).is_ok(), "chmod of a file")
+    check(times_at_as(Dir.Cwd, cstr(0, "/f"), now, now, false).is_ok(), "times of a file")
+    check(chown_at_as(Dir.Cwd, cstr(0, "/f"), 0, 0, false).is_ok(), "chown of a file")
+    check(chmod_at_as(Dir.Cwd, cstr(0, "/ln"), mode, true).is_ok(), "chmod through a link")
+    check(link_at_as(Dir.Cwd, cstr(0, "/ln"), Dir.Cwd, cstr(1, "/h"), true).is_ok() && last_path_is(&fs, "/f"),
+          "a link of what a link leads to")
+    check(link_at(Dir.Cwd, cstr(0, "/ln"), Dir.Cwd, cstr(1, "/i")).is_ok() && last_path_is(&fs, "/ln"),
+          "and of the link itself")
+}
+
+/// A rename whose second path leads, by a link, into the server of the first
+/// is `EXDEV` as the paths were sent, and is asked once more with the real
+/// directory of each.
+func links_exdev() unsafe {
+    var net = Net.new()
+    var core = test_core(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = fs.add_dir("/d")
+    let _ = fs.add_dir("/d/m")
+    let _ = fs.add_dir("/e")
+    let _ = fs.add_link("/e/lf", "/d/m")
+    var far = test_core_as(false, TEST_DEV + 1)
+    var far_fs = TestFs.new()
+    let _ = far_fs.add_file("/y", "yy")
+    rig_far("/d/m", &var far, &var far_fs)
+    check(stat("/d/m/y"), "the far file")
+    check(stat("/e/lf/y"), "and by the link")
+    check(rename_at(Dir.Cwd, cstr(0, "/d/m/y"), Dir.Cwd, cstr(1, "/d/m/w")).is_ok(), "a rename in the far server")
+    check(rename_at(Dir.Cwd, cstr(0, "/e/lf/w"), Dir.Cwd, cstr(1, "/d/m/z")).is_ok(), "a link in the first path that leads into the second's server")
+    check(rename_at(Dir.Cwd, cstr(0, "/e/lf/z"), Dir.Cwd, cstr(1, "/e/lf/w")).is_ok(), "both paths by a link")
+    check(rename_at(Dir.Cwd, cstr(0, "/d/m/w"), Dir.Cwd, cstr(1, "/e/lf/z")).is_ok(),
+          "a path that a link brings into the first one's server")
+    let before = SEEN_N
+    check(fails(rename_at(Dir.Cwd, cstr(0, "/d/m/z"), Dir.Cwd, cstr(1, "/e/z")), Errno.EXDEV),
+          "and a path that is in another is EXDEV still")
+    check(SEEN_N == before + 3, "after the one look at each directory, and no other")
+}
+
+/// The paths a server answers `EXDEV` of may have been made again by then, from
+/// a link in each: what is asked once more is the path last sent, whole, and
+/// not the first one's length of it.
+func links_exdev_sent() unsafe {
+    var net = Net.new()
+    var core = test_core(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = fs.add_dir("/t")
+    let _ = fs.add_dir("/m")
+    let _ = fs.add_link("/t/near", "/m/d")
+    let _ = fs.add_link("/t/far", "/m/directory")
+    var far = test_core_as(false, TEST_DEV + 1)
+    var far_fs = TestFs.new()
+    let _ = far_fs.add_dir("/d")
+    let _ = far_fs.add_dir("/directory")
+    let _ = far_fs.add_file("/d/file", "near")
+    let _ = far_fs.add_file("/directory/file", "far")
+    let _ = far_fs.add_link("/d/sub", "/m/directory")
+    let _ = far_fs.add_link("/directory/back", "/t/real")
+    let _ = fs.add_dir("/t/real")
+    let _ = fs.add_file("/t/x", "xx")
+    rig_far("/m", &var far, &var far_fs)
+    check(rename_at(Dir.Cwd, cstr(0, "/t/near/file"), Dir.Cwd, cstr(1, "/t/far/new")).is_ok(), "a rename by two links")
+    check(last_path_is(&far_fs, "/d/file") && far_fs.last_b.is_text("/directory/new"), "of the whole names, a shorter and a longer one")
+    check(link_at(Dir.Cwd, cstr(0, "/t/far/file"), Dir.Cwd, cstr(1, "/t/near/new")).is_ok(), "a link by two links")
+    check(last_path_is(&far_fs, "/directory/file") && far_fs.last_b.is_text("/d/new"), "and the other way about")
+    check(rename_at(Dir.Cwd, cstr(0, "/t/near/sub/file"), Dir.Cwd, cstr(1, "/t/far/new")).is_ok()
+          && last_path_is(&far_fs, "/directory/file") && far_fs.last_b.is_text("/directory/new"), "a second link in the first path, in the other server")
+    check(rename_at(Dir.Cwd, cstr(0, "/t/x"), Dir.Cwd, cstr(1, "/t/far/back/new")).is_ok()
+          && last_path_is(&fs, "/t/x") && fs.last_b.is_text("/t/real/new"), "one in the second, which leads back")
+}
+
+/// A link in a directory that has moved, and whose path another directory has
+/// taken, is made and read in the one that is held, and a call that has to go
+/// by the path is `EXDEV`.
+func links_moved() unsafe {
+    var net = Net.new()
+    var core = test_core(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let old = fs.add_dir("/d")
+    var dirf = flags(Access.ReadOnly)
+    dirf.directory = true
+    let dir = try! open_at(Dir.Cwd, cstr(0, "/d"), dirf, Mode(bits: 0))
+    let at = Dir.Fd(Fd(number: dir))
+    let conn = fd_entry(dir).conn
+    fs.nodes[(old.id as Int) - 1].path = Point.of("/moved")
+    let _ = fs.add_dir("/d")
+    let _ = fs.add_link("/d/l", "x")
+    let _ = fs.add_file("/d/x", "the other one")
+    let _ = fs.add_file("/moved/x", "xx")
+    var before = SEEN_N
+    check(readlink_at(at, cstr(0, "l"), buf_mut(100)).is_ok() && SEEN_N == before + 1 && SEEN[before].conn == conn
+          && SEEN[before].op == NsOp.Readlink, "a link is read by the directory's own server")
+    before = SEEN_N
+    check(symlink_at(cstr(1, "made"), at, cstr(0, "n")).is_ok() && SEEN_N == before + 1 && SEEN[before].conn == conn
+          && SEEN[before].op == NsOp.Symlink && SEEN[before].a1 == 4, "and made by it, with its text")
+    let start = SEEN_N
+    check(fails(link_at_as(Dir.Cwd, cstr(0, "/d/l"), at, cstr(1, "y"), true), Errno.EXDEV), "a link into it of what another link leads to")
+    check(fails(link_at_as(at, cstr(0, "l"), Dir.Cwd, cstr(1, "/h"), true), Errno.EXDEV), "a link of what its link leads to")
+    check(fails(link_at_as(at, cstr(0, "x"), Dir.Cwd, cstr(1, "/h"), true), Errno.EXDEV), "and of its file, by a path")
+    check(fails(link_at(at, cstr(0, "x"), Dir.Cwd, cstr(1, "/h")), Errno.EXDEV), "the link not followed")
+    check(fails(rename_at(at, cstr(0, "x"), Dir.Cwd, cstr(1, "/h")), Errno.EXDEV), "a rename out of it")
+    check(fails(rename_at(Dir.Cwd, cstr(0, "/moved/x"), at, cstr(1, "y")), Errno.EXDEV), "and into it")
+    check(not changed_since(start), "none of them reached the tree to change it")
+    before = SEEN_N
+    check(link_at_as(at, cstr(0, "x"), at, cstr(1, "y"), true).is_ok() && SEEN_N == before + 2 && SEEN[before].conn == conn
+          && SEEN[before + 1].conn == conn && SEEN[before + 1].op == NsOp.Link, "two names of its own are its server's")
+    check(net.violations == 0, "no area op outside what was lent")
+}
+
+// -----------------------------------------------------------------------------
+// A model of the walk
+// -----------------------------------------------------------------------------
+
+/// One name of the model's tree: its kind (0 a file, 1 a directory, 2 a link)
+/// and, for a link, its text.
+struct Node {
+    path: String,
+    kind: Int,
+    text: String,
+}
+
+/// The step of a generator of numbers: the next state, of 31 bits.
+func step(state: Int) -> Int {
+    (state * 1103515245 + 12345) % 2147483648
+}
+
+func node_at(nodes: &Vector<Node>, path: String) -> Int {
+    var i = 0
+    while i < nodes.len() {
+        if nodes[i].path == path {
+            return i
+        }
+        i = i + 1
+    }
+    0 - 1
+}
+
+/// What a `stat` of `start` answers by the rules a walk that follows links
+/// has, made component by component from the model alone: the kind (0, 1 or 2)
+/// or the negated errno. `follow` is whether a link at the end is followed.
+func model_stat(nodes: &Vector<Node>, start: String, follow: Bool) -> Int {
+    var queue = try! start.split("/")
+    var at = 0
+    var cur = ""
+    var hops = 0
+    while true {
+        if at >= queue.len() {
+            return 1
+        }
+        let name = queue[at]
+        at = at + 1
+        if name == "" || name == "." {
+            continue
+        }
+        if name == ".." {
+            var cut = cur.len()
+            while cut > 0 && cur.byte_at(cut - 1) != 0x2F {
+                cut = cut - 1
+            }
+            if cut > 0 {
+                cur = cur.substring(0, cut - 1)
+            }
+            continue
+        }
+        let path = "{cur}/{name}"
+        let found = node_at(&nodes, path)
+        var last = true
+        var k = at
+        while k < queue.len() {
+            if queue[k] != "" && queue[k] != "." {
+                last = false
+            }
+            k = k + 1
+        }
+        if found < 0 {
+            return 0 - (Errno.ENOENT as Int)
+        }
+        let node = nodes[found]
+        if node.kind == 1 {
+            cur = path
+            if last {
+                return 1
+            }
+        } else if node.kind == 0 {
+            if last {
+                return 0
+            }
+            return 0 - (Errno.ENOTDIR as Int)
+        } else {
+            if last && not follow {
+                return 2
+            }
+            hops = hops + 1
+            if hops > 40 {
+                return 0 - (Errno.ELOOP as Int)
+            }
+            var rest = Vector<String>()
+            let parts = try! node.text.split("/")
+            var p = 0
+            while p < parts.len() {
+                try! rest.push(parts[p])
+                p = p + 1
+            }
+            var q = at
+            while q < queue.len() {
+                try! rest.push(queue[q])
+                q = q + 1
+            }
+            if node.text.len() > 0 && node.text.byte_at(0) == 0x2F {
+                cur = ""
+            }
+            queue = move rest
+            at = 0
+        }
+    }
+    0 - 99
+}
+
+/// What `stat_at` answers, as the model does: the kind or the negated errno.
+func core_stat(path: String, follow: Bool) unsafe -> Int {
+    match stat_at(Dir.Cwd, cstr(0, path), follow) {
+        case Ok(s) -> {
+            if s.kind == FileKind.Directory {
+                return 1
+            }
+            if s.kind == FileKind.Symlink {
+                return 2
+            }
+            return 0
+        },
+        case Err(e) -> {
+            return 0 - (e as Int)
+        },
+    }
+}
+
+func name_of(i: Int) -> String {
+    if i == 0 { return "a" }
+    if i == 1 { return "b" }
+    "c"
+}
+
+func text_of(i: Int) -> String {
+    if i == 0 { return "a" }
+    if i == 1 { return "b" }
+    if i == 2 { return "../a" }
+    if i == 3 { return "a/b" }
+    if i == 4 { return "/a" }
+    if i == 5 { return "/a/b" }
+    if i == 6 { return "/b/c" }
+    if i == 7 { return "a/.." }
+    "."
+}
+
+func step_of(i: Int) -> String {
+    if i == 3 { return ".." }
+    if i == 4 { return "." }
+    name_of(i)
+}
+
+/// Random small trees of files, directories and links, and random paths over
+/// them, each one asked of the core and of the model, which agree on the kind
+/// or the error, link at the end followed or not.
+func links_model() unsafe {
+    var state = 7
+    var round = 0
+    while round < 150 {
+        var net = Net.new()
+        var core = test_core(false)
+        var fs = TestFs.new()
+        rig(&var net, &var core, &var fs)
+        var nodes = Vector<Node>()
+        var dirs = Vector<String>()
+        try! dirs.push("")
+        var made = 0
+        while made < 5 {
+            state = step(state)
+            let parent = dirs[(state / 7) % dirs.len()]
+            state = step(state)
+            let name = name_of((state / 7) % 3)
+            let path = "{parent}/{name}"
+            if node_at(&nodes, path) >= 0 {
+                made = made + 1
+                continue
+            }
+            state = step(state)
+            let kind = (state / 7) % 3
+            if kind == 1 {
+                let _ = fs.add_dir(path)
+                try! dirs.push(path)
+                try! nodes.push(Node(path: path, kind: 1, text: ""))
+            } else if kind == 0 {
+                let _ = fs.add_file(path, "x")
+                try! nodes.push(Node(path: path, kind: 0, text: ""))
+            } else {
+                state = step(state)
+                let text = text_of((state / 7) % 9)
+                let _ = fs.add_link(path, text)
+                try! nodes.push(Node(path: path, kind: 2, text: text))
+            }
+            made = made + 1
+        }
+        var ask = 0
+        while ask < 30 {
+            var query = ""
+            state = step(state)
+            let count = 1 + (state / 7) % 4
+            var c = 0
+            while c < count {
+                state = step(state)
+                query = "{query}/{step_of((state / 7) % 5)}"
+                c = c + 1
+            }
+            state = step(state)
+            let follow = (state / 7) % 2 == 0
+            SEEN_N = 0
+            var want = model_stat(&nodes, query, follow)
+            var got = core_stat(query, follow)
+            // The test tree answers `ENOENT` for a name below a file, where
+            // the model says `ENOTDIR`: the two are one answer here.
+            if want == 0 - (Errno.ENOTDIR as Int) {
+                want = 0 - (Errno.ENOENT as Int)
+            }
+            if got == 0 - (Errno.ENOTDIR as Int) {
+                got = 0 - (Errno.ENOENT as Int)
+            }
+            var tree = ""
+            if want != got {
+                var n = 0
+                while n < nodes.len() {
+                    tree = "{tree} [{nodes[n].path} {nodes[n].kind} {nodes[n].text}]"
+                    n = n + 1
+                }
+            }
+            check(want == got, "MODEL {query} follow {follow}: model {want}, core {got}: {tree}")
+            ask = ask + 1
+        }
+        round = round + 1
+    }
+}
+
+/// A link on the second path of a rename or a link is followed as the
+/// second's, and the first path is as it was sent.
+func links_pair() unsafe {
+    var net = Net.new()
+    var core = test_core(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = fs.add_dir("/d")
+    let _ = fs.add_dir("/e")
+    let _ = fs.add_file("/e/q", "q")
+    let _ = fs.add_link("/e/ln", "/d")
+    check(rename_at(Dir.Cwd, cstr(0, "/e/q"), Dir.Cwd, cstr(1, "/e/ln/q2")).is_ok(), "a link in the second path")
+    check(last_path_is(&fs, "/e/q") && fs.last_b.is_text("/d/q2"), "the first as sent, the second the real one")
+    check(link_at(Dir.Cwd, cstr(0, "/e/q"), Dir.Cwd, cstr(1, "/e/ln/q3")).is_ok() && fs.last_b.is_text("/d/q3"),
+          "and for a link")
+}
+
+/// What a server says of a link is checked before it is used: a cut that is not
+/// the end of a name, and a long text that is not the length it was said to be.
+func links_lies() unsafe {
+    var net = Net.new()
+    var core = test_core(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = fs.add_dir("/d")
+    let _ = fs.add_link("/l", "/d")
+    var head: [UInt8; MAX_REPLY_INLINE] = [0; MAX_REPLY_INLINE]
+    head[0] = 0x2F
+    head[1] = 0x64
+    OVER = Reply.link(&head, 2, 1, false)
+    OVER_AT = SEEN_N
+    check(fails(stat_at(Dir.Cwd, cstr(0, "/l/x"), true), Errno.EIO), "a cut in the middle of a name")
+    OVER = Reply.link(&head, 2, 9, false)
+    OVER_AT = SEEN_N
+    check(fails(stat_at(Dir.Cwd, cstr(0, "/l/x"), true), Errno.EIO), "a cut before the path's first name")
+    OVER_AT = -1
+    check(symlink_at(long_path(0, 200, 0x61), Dir.Cwd, cstr(1, "/big")).is_ok(), "a long link")
+    let before = SEEN_N
+    OVER = Reply.count(7)
+    OVER_AT = SEEN_N + 1
+    check(fails(stat_at(Dir.Cwd, cstr(0, "/big"), true), Errno.ENOENT), "a text of another length")
+    OVER_AT = -1
+    check(SEEN_N == before + 5, "is asked for again from the start")
+    OVER = Reply.count(300)
+    OVER_AT = SEEN_N
+    check(fails(readlink_at(Dir.Cwd, cstr(0, "/l"), buf_mut(10)), Errno.EIO), "a count of more than the room lent")
+    OVER_AT = -1
+}
+
+/// A path of `n` names `l`, each a link to its directory, and then `last`.
+func through_links(which: Int, n: Int, last: String) unsafe -> Path {
+    var text = "/d"
+    var i = 0
+    while i < n {
+        text = "{text}/l"
+        i = i + 1
+    }
+    cstr(which, "{text}/{last}")
+}
+
+/// Forty links for each path of a rename, not for the two together, and for a
+/// path of one call forty and no more.
+func links_each_path() unsafe {
+    var net = Net.new()
+    var core = test_core(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = fs.add_dir("/d")
+    let _ = fs.add_link("/d/l", "/d")
+    SEEN_N = 0
+    check(stat_at(Dir.Cwd, through_links(0, 40, "a"), true).is_ok() == false, "a name that is not there, past forty links")
+    SEEN_N = 0
+    check(fails(stat_at(Dir.Cwd, through_links(0, 41, "a"), true), Errno.ELOOP), "forty-one links")
+    SEEN_N = 0
+    check(rename_at(Dir.Cwd, through_links(0, 30, "a"), Dir.Cwd, through_links(1, 30, "b")).is_ok(),
+          "thirty links on each path of a rename")
+    SEEN_N = 0
+    check(fails(rename_at(Dir.Cwd, through_links(0, 30, "a"), Dir.Cwd, through_links(1, 41, "b")), Errno.ELOOP),
+          "and forty-one on one")
+}
+
+/// A link to the root, or to `..` at a level below it, makes a path with one
+/// slash between the root and the name, and none too many anywhere.
+func links_to_the_root() unsafe {
+    var net = Net.new()
+    var core = test_core(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = fs.add_dir("/m")
+    let _ = fs.add_link("/m/r", "/")
+    let _ = fs.add_link("/m/u", "..")
+    let _ = fs.add_file("/x", "x")
+    check(stat("/m/r/x") && last_path_is(&fs, "/x"), "a link to the root")
+    check(stat("/m/u/x") && last_path_is(&fs, "/x"), "a link to the directory above")
+    check(stat("/m/r/m/r/m/u/x") && last_path_is(&fs, "/x"), "and through several")
+    check(link_at(Dir.Cwd, cstr(0, "/x"), Dir.Cwd, cstr(1, "/m/r/y")).is_ok() && fs.last_b.is_text("/y"),
+          "the second path of a link")
+}
+
+/// A `..` after a name in a relative path, from a working directory that is
+/// not the root.
+func dotdot_from_a_directory() unsafe {
+    var net = Net.new()
+    var core = test_core(false)
+    var fs = TestFs.new()
+    rig(&var net, &var core, &var fs)
+    let _ = fs.add_dir("/tmp")
+    let _ = fs.add_dir("/tmp/d")
+    check(chdir(cstr(0, "/tmp")).is_ok(), "chdir")
+    check(chdir(cstr(0, "./d/../d/.")).is_ok(), "chdir of . and .. components")
+    check(try! cwd(buf_mut(100)) == 7 && data_is("/tmp/d"), "the working directory")
 }

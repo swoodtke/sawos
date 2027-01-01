@@ -32,7 +32,7 @@ why = "a name the directory's server holds apart is not asked by its path"
 test = "files"
 file = "src/core/ns.saw"
 old = '''
-            if e == Errno.EXDEV {
+            if e == Errno.EXDEV || e == Errno.ELOOP {
                 try same_directory(dir, conn)
                 return None
             }
@@ -315,12 +315,14 @@ why = "an empty path taken from a file descriptor is ENOTDIR and not ENOENT"
 test = "filenums"
 file = "src/core/ns.saw"
 old = '''
-public func resolve(dir: Dir, rel: Path, which: Int) unsafe -> Result<Int, Errno> {
+func origin(dir: Dir, rel: Path) unsafe -> Result<(UInt, Int), Errno> {
     if rel.len == 0 {
         return Errno.ENOENT
     }
 '''
-new = "public func resolve(dir: Dir, rel: Path, which: Int) unsafe -> Result<Int, Errno> {\n"
+new = '''
+func origin(dir: Dir, rel: Path) unsafe -> Result<(UInt, Int), Errno> {
+'''
 
 [[mutant]]
 name = "posix-path-name-max"
@@ -343,8 +345,15 @@ name = "posix-path-cwd-relative"
 why = "a relative path is taken from the root and not the working directory"
 test = "files"
 file = "src/core/ns.saw"
-old = "        case Cwd -> build(which, STATE.cwd_at, STATE.cwd_len, rel),\n"
-new = "        case Cwd -> build(which, 0, 0, rel),\n"
+old = '''
+        case Cwd -> return (STATE.cwd_at, STATE.cwd_len),
+'''
+new = '''
+        case Cwd -> {
+            let zero: UInt = 0
+            return (zero, 0)
+        },
+'''
 
 [[mutant]]
 name = "posix-dup-drops-conn"
@@ -428,11 +437,13 @@ why = "a Lookup of a mount point is not retried through the namespace"
 test = "files"
 file = "src/core/files.saw"
 old = '''
-                if e != Errno.EXDEV {
+                if e != Errno.EXDEV && e != Errno.ELOOP {
                     return e
                 }
 '''
-new = "                return e\n"
+new = '''
+                return e
+'''
 
 [[mutant]]
 name = "posix-open-dir-path"
@@ -870,8 +881,8 @@ old = '''
     if record.kind != FileKind.Directory {
         return Errno.ENOTDIR
     }
-    let len = try resolve(Dir.Cwd, path, 0)'''
-new = "    let len = try resolve(Dir.Cwd, path, 0)"
+    set_cwd(built_at(0), walked.len)'''
+new = "    set_cwd(built_at(0), walked.len)"
 
 [[mutant]]
 name = "posix-umask-bits"
@@ -1308,8 +1319,8 @@ name = "posix-symlink-arm"
 why = "symlinkat is not EPERM"
 test = "decode"
 file = "src/linux/decode.saw"
-old = "        case Symlinkat -> ret_errno(Errno.EPERM),\n"
-new = "        case Symlinkat -> ret_errno(Errno.ENOSYS),\n"
+old = "            ret_void(symlink_at(target, dir_of(b), p))"
+new = "            ret_errno(Errno.ENOSYS)"
 
 [[mutant]]
 name = "posix-socket-arm"
@@ -1324,8 +1335,14 @@ name = "posix-readlink-path"
 why = "readlinkat does not read its path"
 test = "decode"
 file = "src/linux/decode.saw"
-old = "            let _ = try path(b) catch { return ret_errno(error) }\n"
-new = ""
+old = '''
+            let p = try path(b) catch { return ret_errno(error) }
+            let out = try bytes_mut(c, d) catch { return ret_errno(error) }
+'''
+new = '''
+            let p = try path(a) catch { return ret_errno(error) }
+            let out = try bytes_mut(c, d) catch { return ret_errno(error) }
+'''
 
 [[mutant]]
 name = "posix-eafnosupport"
@@ -2270,8 +2287,8 @@ name = "posix-numflag-path"
 why = "the O_PATH bit is not read"
 test = "filenums"
 file = "src/linux/numbers.saw"
-old = "exec: (flags & O_PATH) != 0)"
-new = "exec: false)"
+old = "exec: (flags & O_PATH) != 0,"
+new = "exec: false,"
 
 [[mutant]]
 name = "posix-numflag-wronly"
@@ -2440,8 +2457,8 @@ name = "posix-linkat-newdir"
 why = "linkat's new directory is its old one"
 test = "filenums"
 file = "src/linux/decode.saw"
-old = "ret_void(link_at(dir_of(a), old, dir_of(c), new))"
-new = "ret_void(link_at(dir_of(a), old, dir_of(a), new))"
+old = "ret_void(link_at_as(dir_of(a), old, dir_of(c), new, (e & AT_SYMLINK_FOLLOW) != 0))"
+new = "ret_void(link_at_as(dir_of(a), old, dir_of(a), new, (e & AT_SYMLINK_FOLLOW) != 0))"
 
 [[mutant]]
 name = "posix-link-old-dir"
@@ -2449,13 +2466,11 @@ why = "a link's old path is taken from the new directory"
 test = "filenums"
 file = "src/core/names.saw"
 old = '''
-    let old_len = try resolve(old_dir, old, 0)
-    let new_len = try resolve(new_dir, new, 1)
-    let _ = try path2_op(&Request.link(), old_len, new_len)'''
+    var old_len = try resolve(old_dir, old, 0)
+    if through {'''
 new = '''
-    let old_len = try resolve(new_dir, old, 0)
-    let new_len = try resolve(new_dir, new, 1)
-    let _ = try path2_op(&Request.link(), old_len, new_len)'''
+    var old_len = try resolve(new_dir, old, 0)
+    if through {'''
 
 [[mutant]]
 name = "posix-pwrite64-offset"
@@ -4923,3 +4938,275 @@ test = "answers"
 file = "src/core/info.saw"
 old = "    let reply = try proc_call(&ProcRequest.GetPpid(0)) catch { return ppid() }\n"
 new = "    let reply = try proc_call(&ProcRequest.GetPpid(0))\n"
+
+[[mutant]]
+name = "posix-walk-hops-bound"
+why = "a walk follows a forty-first link"
+test = "files"
+file = "src/core/ns.saw"
+old = "    if HOPS[which] >= HOPS_MAX {"
+new = "    if HOPS[which] > HOPS_MAX {"
+
+[[mutant]]
+name = "posix-walk-dotdot-lexical"
+why = "a `..` after a name not looked at is taken off as text"
+test = "files"
+file = "src/core/ns.saw"
+old = "        let at = dotdot_at(rest_at, rest_len)\n"
+new = "        let at = 0 - 1\n"
+
+[[mutant]]
+name = "posix-walk-nofollow"
+why = "O_NOFOLLOW goes through a link at the end"
+test = "files"
+file = "src/core/ns.saw"
+old = "        if nofollow && which == buf && l.left == 0 {"
+new = "        if false && which == buf && l.left == 0 {"
+
+[[mutant]]
+name = "posix-walk-second-path"
+why = "a link on the second path of a request is taken for the first's"
+test = "files"
+file = "src/core/ns.saw"
+old = "        if l.second {\n            if second < 0 {"
+new = "        if false {\n            if second < 0 {"
+
+[[mutant]]
+name = "posix-walk-text-long"
+why = "a text too long to ride the answer is taken for one that did"
+test = "files"
+file = "src/core/ns.saw"
+old = "    if l.inline {\n        var i = 0"
+new = "    if true {\n        var i = 0"
+
+[[mutant]]
+name = "posix-walk-text-changed"
+why = "a long text whose length is not the answer's is believed"
+test = "files"
+file = "src/core/ns.saw"
+old = "            if n != (l.len as UInt64) || l.len > PATH_BUFFER {"
+new = "            if l.len > PATH_BUFFER {"
+
+[[mutant]]
+name = "posix-walk-cut-refused"
+why = "a cut that is not the end of a name is believed"
+test = "files"
+file = "src/core/ns.saw"
+old = "    if cut < 0 {\n        return Errno.EIO\n    }\n    try hop(which)"
+new = "    try hop(which)"
+
+[[mutant]]
+name = "posix-walk-head-directory"
+why = "a `..` after a name that is a file goes on"
+test = "files"
+file = "src/core/ns.saw"
+old = "        if record.kind != FileKind.Directory {\n            return Errno.ENOTDIR\n        }\n        let up"
+new = "        let up"
+
+[[mutant]]
+name = "posix-exdev-asked-again"
+why = "an EXDEV that a link made is not asked again with the real directories"
+test = "files"
+file = "src/core/ns.saw"
+old = "            if e != Errno.EXDEV {\n                return e\n            }\n            // The walk may have followed"
+new = "            if true {\n                return e\n            }\n            // The walk may have followed"
+
+[[mutant]]
+name = "posix-exdev-same-paths"
+why = "an EXDEV is asked again when no path has changed"
+test = "files"
+file = "src/core/ns.saw"
+old = "            if a < 0 && b < 0 {\n                return Errno.EXDEV\n            }"
+new = ""
+
+[[mutant]]
+name = "posix-unchanged-link"
+why = "a call that does not follow a link changes what it leads to"
+test = "files"
+file = "src/core/names.saw"
+old = "    if record.kind == FileKind.Symlink {\n        return Errno.ENOTSUP\n    }"
+new = ""
+
+[[mutant]]
+name = "posix-link-follow"
+why = "linkat with AT_SYMLINK_FOLLOW links the link"
+test = "files"
+file = "src/core/names.saw"
+old = "    if through {\n        // The real path of the file, the last name followed."
+new = "    if false {\n        // The real path of the file, the last name followed."
+
+[[mutant]]
+name = "posix-symlink-empty"
+why = "a link with an empty text is made"
+test = "files"
+file = "src/core/names.saw"
+old = "    if target.len == 0 {\n        return Errno.ENOENT\n    }\n    if target.len >= PATH_MAX {"
+new = "    if target.len >= PATH_MAX {"
+
+[[mutant]]
+name = "posix-readlink-room"
+why = "readlink writes more than the buffer has room for"
+test = "files"
+file = "src/core/names.saw"
+old = "    let room = if out.len > PATH_MAX { PATH_MAX } else { out.len }"
+new = "    let room = PATH_MAX"
+
+[[mutant]]
+name = "posix-chdir-real"
+why = "the working directory is the path as it was written"
+test = "files"
+file = "src/core/names.saw"
+old = "    set_cwd(built_at(0), walked.len)\n    return\n}\n\n/// The directory `fd` holds"
+new = "    set_cwd(built_at(0), len)\n    return\n}\n\n/// The directory `fd` holds"
+
+[[mutant]]
+name = "posix-open-nofollow-flag"
+why = "O_NOFOLLOW is not read from the flags word"
+test = "filenums"
+file = "src/linux/numbers.saw"
+old = "              nofollow: (flags & O_NOFOLLOW) != 0)"
+new = "              nofollow: false)"
+
+[[mutant]]
+name = "posix-linkat-follow-flag"
+why = "linkat's AT_SYMLINK_FOLLOW is not read"
+test = "filenums"
+file = "src/linux/decode.saw"
+old = "(e & AT_SYMLINK_FOLLOW) != 0))"
+new = "false))"
+
+[[mutant]]
+name = "posix-fchmodat2-nofollow"
+why = "fchmodat2's AT_SYMLINK_NOFOLLOW is not read"
+test = "filenums"
+file = "src/linux/decode.saw"
+old = "ret_void(chmod_at_as(dir_of(a), p, mode_of(c), (d & AT_SYMLINK_NOFOLLOW) == 0))"
+new = "ret_void(chmod_at_as(dir_of(a), p, mode_of(c), true))"
+
+[[mutant]]
+name = "posix-faccessat2-nofollow"
+why = "faccessat2's AT_SYMLINK_NOFOLLOW is not read"
+test = "filenums"
+file = "src/linux/decode.saw"
+old = "ret_void(access_at_as(dir_of(a), p, mode_of(c), (d & AT_SYMLINK_NOFOLLOW) == 0))"
+new = "ret_void(access_at_as(dir_of(a), p, mode_of(c), true))"
+
+[[mutant]]
+name = "posix-fchownat-nofollow"
+why = "fchownat's AT_SYMLINK_NOFOLLOW is not read"
+test = "filenums"
+file = "src/linux/decode.saw"
+old = "(e & AT_SYMLINK_NOFOLLOW) == 0))"
+new = "true))"
+
+[[mutant]]
+name = "posix-utimensat-nofollow"
+why = "utimensat's AT_SYMLINK_NOFOLLOW is not read"
+test = "filenums"
+file = "src/linux/decode.saw"
+old = "times_at_as(dir_of(dirfd), p, atime, mtime, (flags & AT_SYMLINK_NOFOLLOW) == 0)"
+new = "times_at_as(dir_of(dirfd), p, atime, mtime, true)"
+
+[[mutant]]
+name = "posix-readlinkat-room"
+why = "readlinkat reads into no buffer"
+test = "filenums"
+file = "src/linux/decode.saw"
+old = "            let out = try bytes_mut(c, d) catch { return ret_errno(error) }\n            ret(readlink_at(dir_of(a), p, out))"
+new = "            let out = try bytes_mut(c, 1) catch { return ret_errno(error) }\n            ret(readlink_at(dir_of(a), p, out))"
+
+[[mutant]]
+name = "posix-walk-hops-shared"
+why = "the links of a rename's two paths are counted together"
+test = "files"
+file = "src/core/ns.saw"
+old = "    if HOPS[which] >= HOPS_MAX {\n        return Errno.ELOOP\n    }\n    HOPS[which] = HOPS[which] + 1"
+new = "    if HOPS[0] + HOPS[1] >= HOPS_MAX {\n        return Errno.ELOOP\n    }\n    HOPS[which] = HOPS[which] + 1"
+
+[[mutant]]
+name = "posix-readlink-count"
+why = "a server's count of more bytes than the room lent is believed"
+test = "files"
+file = "src/core/names.saw"
+old = "    if count > (room as UInt64) {\n        return Errno.EIO\n    }\n"
+new = ""
+
+[[mutant]]
+name = "posix-exdev-sent"
+why = "a rename asked again after a link takes the first length of its path"
+test = "files"
+file = "src/core/ns.saw"
+old = "under_real_parent(0, sent_a)"
+new = "under_real_parent(0, len_a)"
+
+[[mutant]]
+name = "posix-exdev-sent-second"
+why = "a rename asked again after a link takes the first length of its second path"
+test = "files"
+file = "src/core/ns.saw"
+old = "under_real_parent(1, sent_b)"
+new = "under_real_parent(1, len_b)"
+
+[[mutant]]
+name = "posix-symlink-held"
+why = "a link made in a held directory goes by the path"
+test = "files"
+file = "src/core/names.saw"
+old = "        if let _ = try at_asked_lent(dir, conn, &Request.symlink(), path, text) { return }\n"
+new = ""
+
+[[mutant]]
+name = "posix-readlink-held"
+why = "a link read in a held directory goes by the path"
+test = "files"
+file = "src/core/names.saw"
+old = "            return try text_count(&held, room)\n"
+new = ""
+
+[[mutant]]
+name = "posix-link-through-moved"
+why = "a link of what a link leads to takes the name of another directory"
+test = "files"
+file = "src/core/names.saw"
+old = "        try by_path(old_dir, try plain_in(old_dir, old))\n"
+new = ""
+
+[[mutant]]
+name = "posix-link-through-into"
+why = "a link of what a link leads to is made in another directory"
+test = "files"
+file = "src/core/names.saw"
+old = "        try by_path(new_dir, try plain_in(new_dir, new))\n"
+new = ""
+
+[[mutant]]
+name = "posix-two-from-moved"
+why = "a rename from a held directory to a path takes the name of another directory"
+test = "files"
+file = "src/core/names.saw"
+old = "        try by_path(old_dir, from)\n"
+new = ""
+
+[[mutant]]
+name = "posix-two-into-moved"
+why = "a rename of a path into a held directory is made in another"
+test = "files"
+file = "src/core/names.saw"
+old = "        try by_path(new_dir, into)\n"
+new = ""
+
+[[mutant]]
+name = "posix-link-follow-plain"
+why = "a link of a file by a call that follows goes by the path"
+test = "files"
+file = "src/core/names.saw"
+old = "        through = record.kind == FileKind.Symlink"
+new = "        through = true"
+
+[[mutant]]
+name = "posix-exdev-kept"
+why = "a rename asked again has the first length of a path that is real already"
+test = "files"
+file = "src/core/ns.saw"
+old = "if a < 0 { sent_a }"
+new = "if a < 0 { len_a }"

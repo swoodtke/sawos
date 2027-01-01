@@ -7,13 +7,14 @@
 //! gives it: `EXDEV` for a `Rename` or `Link` across mounts, `EROFS` for the
 //! archive.
 
-import nsproto.{FileKind, Reply, Request}
+import nsproto.{FileKind, Frame, PATH_MAX, Reply, Request}
 import sosposix.cabi.views.{CBytesMut, Fd, Path}
 import sosposix.core.errno.{Errno}
-import sosposix.core.files.{PERM_BITS, made_mode, stat_at_checked}
+import sosposix.core.files.{PERM_BITS, made_mode, stat_at_checked, stat_from}
 import sosposix.core.info.{TimeSpec}
-import sosposix.core.ns.{Dir, NO_PATH, at_done, at_op, built_at, dir_ref, path2_op, path_op, plain_in,
-                         resolve, same_directory}
+import sosposix.core.io.{NO_ADOPT}
+import sosposix.core.ns.{Dir, Lent, NO_PATH, at_asked_lent, at_done, at_op, built_at, dir_ref, path2_op,
+                         path_op, plain_in, resolve, same_directory, walk, walk_lent}
 import sosposix.core.ops.{finish}
 import sosposix.core.state.{STATE}
 import sosposix.core.table.{Mode, open_entry, set_cwd}
@@ -51,6 +52,8 @@ func two_done(old_dir: Dir, old: Path, new_dir: Dir, new: Path, rename: Bool) un
     let from = try plain_in(old_dir, old)
     let into = try plain_in(new_dir, new)
     if from < 0 || into < 0 {
+        try by_path(old_dir, from)
+        try by_path(new_dir, into)
         return false
     }
     var req = if rename { Request.rename() } else { Request.link() }
@@ -126,26 +129,77 @@ func rename_checked(old_dir: Dir, old: Path, new_dir: Dir, new: Path) -> Result<
 
 /// Make `new`, taken from `new_dir`, another name of the file `old` names.
 public func link_at(old_dir: Dir, old: Path, new_dir: Dir, new: Path) -> Result<Void, Errno> {
-    finish(link_checked(old_dir, old, new_dir, new))
+    finish(link_checked(old_dir, old, new_dir, new, false))
 }
 
-func link_checked(old_dir: Dir, old: Path, new_dir: Dir, new: Path) -> Result<Void, Errno> {
-    if try two_done(old_dir, old, new_dir, new, false) { return }
-    let old_len = try resolve(old_dir, old, 0)
+/// A name taken from `dir` is to be asked for by its path, which it may only
+/// when the path still names the directory on `conn` (-1 when `dir` holds
+/// none that a plain name is taken from).
+func by_path(dir: Dir, conn: Int) -> Result<Void, Errno> {
+    if conn >= 0 {
+        try same_directory(dir, conn)
+    }
+    return
+}
+
+/// `link_at`, which with `follow` makes the new name another name of the file
+/// a link at `old` leads to, and with none of the link itself.
+public func link_at_as(old_dir: Dir, old: Path, new_dir: Dir, new: Path, follow: Bool) -> Result<Void, Errno> {
+    finish(link_checked(old_dir, old, new_dir, new, follow))
+}
+
+func link_checked(old_dir: Dir, old: Path, new_dir: Dir, new: Path, follow: Bool) -> Result<Void, Errno> {
+    var through = false
+    if follow {
+        let record = try stat_at_checked(old_dir, old, false)
+        through = record.kind == FileKind.Symlink
+    }
+    if through {
+        try by_path(old_dir, try plain_in(old_dir, old))
+        try by_path(new_dir, try plain_in(new_dir, new))
+    } else {
+        if try two_done(old_dir, old, new_dir, new, false) { return }
+    }
+    var old_len = try resolve(old_dir, old, 0)
+    if through {
+        // The real path of the file, the last name followed.
+        let walked = try walk(&Request.stat(0), old_len, -1, NO_ADOPT, false)
+        old_len = walked.len
+    }
     let new_len = try resolve(new_dir, new, 1)
     let _ = try path2_op(&Request.link(), old_len, new_len)
+    return
+}
+
+/// A name that a call which does not follow links is asked of: when it is a
+/// link, what the call would change is the link itself, which no server does
+/// yet, and the call is `ENOTSUP` (the file behind a link is never changed
+/// by a call that says not to go through it).
+func not_a_link(dir: Dir, path: Path) -> Result<Void, Errno> {
+    let record = try stat_at_checked(dir, path, false)
+    if record.kind == FileKind.Symlink {
+        return Errno.ENOTSUP
+    }
     return
 }
 
 /// Whether the file `path` names exists and may be accessed as `mode` says,
 /// its bits read 4, write 2 and execute 1 (0 for existence alone).
 public func access_at(dir: Dir, path: Path, mode: Mode) -> Result<Void, Errno> {
-    finish(access_checked(dir, path, mode))
+    finish(access_checked(dir, path, mode, true))
 }
 
-func access_checked(dir: Dir, path: Path, mode: Mode) -> Result<Void, Errno> {
+/// `access_at`, which with no `follow` refuses a link (`ENOTSUP`).
+public func access_at_as(dir: Dir, path: Path, mode: Mode, follow: Bool) -> Result<Void, Errno> {
+    finish(access_checked(dir, path, mode, follow))
+}
+
+func access_checked(dir: Dir, path: Path, mode: Mode, follow: Bool) -> Result<Void, Errno> {
     if (mode.bits & ~7) != 0 {
         return Errno.EINVAL
+    }
+    if not follow {
+        try not_a_link(dir, path)
     }
     let conn = try plain_in(dir, path)
     if conn >= 0 {
@@ -158,10 +212,18 @@ func access_checked(dir: Dir, path: Path, mode: Mode) -> Result<Void, Errno> {
 
 /// Set the permission bits of the file `path` names.
 public func chmod_at(dir: Dir, path: Path, mode: Mode) -> Result<Void, Errno> {
-    finish(chmod_checked(dir, path, mode))
+    finish(chmod_checked(dir, path, mode, true))
 }
 
-func chmod_checked(dir: Dir, path: Path, mode: Mode) -> Result<Void, Errno> {
+/// `chmod_at`, which with no `follow` refuses a link (`ENOTSUP`).
+public func chmod_at_as(dir: Dir, path: Path, mode: Mode, follow: Bool) -> Result<Void, Errno> {
+    finish(chmod_checked(dir, path, mode, follow))
+}
+
+func chmod_checked(dir: Dir, path: Path, mode: Mode, follow: Bool) -> Result<Void, Errno> {
+    if not follow {
+        try not_a_link(dir, path)
+    }
     let conn = try plain_in(dir, path)
     if conn >= 0 {
         if try at_done(dir, conn, &Request.chmod(mode.bits & PERM_BITS), path) { return }
@@ -186,11 +248,20 @@ func chmod_fd_checked(fd: Fd) -> Result<Void, Errno> {
 /// `UTIME_NOW` is the clock's, and one of `UTIME_OMIT` is left as it is.
 public func times_at(dir: Dir, path: Path, atime: TimeSpec,
                      mtime: TimeSpec) -> Result<Void, Errno> {
-    finish(times_checked(dir, path, atime, mtime))
+    finish(times_checked(dir, path, atime, mtime, true))
 }
 
-func times_checked(dir: Dir, path: Path, atime: TimeSpec,
-                   mtime: TimeSpec) -> Result<Void, Errno> {
+/// `times_at`, which with no `follow` refuses a link (`ENOTSUP`).
+public func times_at_as(dir: Dir, path: Path, atime: TimeSpec, mtime: TimeSpec,
+                        follow: Bool) -> Result<Void, Errno> {
+    finish(times_checked(dir, path, atime, mtime, follow))
+}
+
+func times_checked(dir: Dir, path: Path, atime: TimeSpec, mtime: TimeSpec,
+                   follow: Bool) -> Result<Void, Errno> {
+    if not follow {
+        try not_a_link(dir, path)
+    }
     let req = Request.utimens(UInt64.from(truncating: atime.sec), UInt64.from(truncating: atime.nsec),
                               UInt64.from(truncating: mtime.sec), UInt64.from(truncating: mtime.nsec))
     let conn = try plain_in(dir, path)
@@ -218,10 +289,18 @@ func owner_kept(uid: Int?, gid: Int?) -> Bool {
 /// Give the file `path` names the owner `uid` and group `gid`: every file's is
 /// 0, so only that, or no change, is accepted.
 public func chown_at(dir: Dir, path: Path, uid: Int?, gid: Int?) -> Result<Void, Errno> {
-    finish(chown_checked(dir, path, uid, gid))
+    finish(chown_checked(dir, path, uid, gid, true))
 }
 
-func chown_checked(dir: Dir, path: Path, uid: Int?, gid: Int?) -> Result<Void, Errno> {
+/// `chown_at`, which with no `follow` refuses a link (`ENOTSUP`).
+public func chown_at_as(dir: Dir, path: Path, uid: Int?, gid: Int?, follow: Bool) -> Result<Void, Errno> {
+    finish(chown_checked(dir, path, uid, gid, follow))
+}
+
+func chown_checked(dir: Dir, path: Path, uid: Int?, gid: Int?, follow: Bool) -> Result<Void, Errno> {
+    if not follow {
+        try not_a_link(dir, path)
+    }
     let _ = try stat_at_checked(dir, path, true)
     if not owner_kept(uid, gid) {
         return Errno.EPERM
@@ -264,12 +343,14 @@ public func chdir(path: Path) -> Result<Void, Errno> {
 }
 
 func chdir_checked(path: Path) -> Result<Void, Errno> {
-    let record = try stat_at_checked(Dir.Cwd, path, true)
+    let len = try resolve(Dir.Cwd, path, 0)
+    // The working directory is the real path, with every link followed.
+    let walked = try walk(&Request.stat(0), len, -1, NO_ADOPT, false)
+    let record = try stat_from(&walked.reply)
     if record.kind != FileKind.Directory {
         return Errno.ENOTDIR
     }
-    let len = try resolve(Dir.Cwd, path, 0)
-    set_cwd(built_at(0), len)
+    set_cwd(built_at(0), walked.len)
     return
 }
 
@@ -331,4 +412,59 @@ func swap_umask(mask: Mode) unsafe -> Result<UInt32, Errno> {
     let old = STATE.umask
     STATE.umask = mask.bits & 0o777
     return old
+}
+
+/// Make `path`, taken from `dir`, a link that holds the `target` text.
+public func symlink_at(target: Path, dir: Dir, path: Path) -> Result<Void, Errno> {
+    finish(symlink_checked(target, dir, path))
+}
+
+func symlink_checked(target: Path, dir: Dir, path: Path) unsafe -> Result<Void, Errno> {
+    if target.len == 0 {
+        return Errno.ENOENT
+    }
+    if target.len >= PATH_MAX {
+        return Errno.ENAMETOOLONG
+    }
+    let text = Lent(addr: target.addr, len: target.len, write: false)
+    let conn = try plain_in(dir, path)
+    if conn >= 0 {
+        if let _ = try at_asked_lent(dir, conn, &Request.symlink(), path, text) { return }
+    }
+    let len = try resolve(dir, path, 0)
+    let _ = try walk_lent(&Request.symlink(), len, text)
+    return
+}
+
+/// The text of the link `path` names, taken from `dir`, written into `out`
+/// as far as it goes, with no NUL: the bytes written.
+public func readlink_at(dir: Dir, path: Path, out: CBytesMut) -> Result<Int, Errno> {
+    finish(readlink_checked(dir, path, out))
+}
+
+func readlink_checked(dir: Dir, path: Path, out: CBytesMut) unsafe -> Result<Int, Errno> {
+    if out.len < 1 {
+        return Errno.EINVAL
+    }
+    let room = if out.len > PATH_MAX { PATH_MAX } else { out.len }
+    let into = Lent(addr: out.addr, len: room, write: true)
+    let conn = try plain_in(dir, path)
+    if conn >= 0 {
+        if let held = try at_asked_lent(dir, conn, &Request.readlink(), path, into) {
+            return try text_count(&held, room)
+        }
+    }
+    let len = try resolve(dir, path, 0)
+    let walked = try walk_lent(&Request.readlink(), len, into)
+    return try text_count(&walked.reply, room)
+}
+
+/// The bytes of a text a `Readlink` wrote into the `room` lent.
+func text_count(reply: &Frame, room: Int) -> Result<Int, Errno> {
+    let count = try Reply.counted(&reply) catch { return Errno.EIO }
+    // A server writes no more than the room lent, and says no more.
+    if count > (room as UInt64) {
+        return Errno.EIO
+    }
+    return count as Int
 }

@@ -6,19 +6,23 @@
 //! Every server takes a canonical absolute path, so the client makes each path
 //! one before it sends it: a relative path is joined to the working directory
 //! (or to the path the fd table keeps for a directory) and its `.` and `..`
-//! components are resolved lexically, which is sound because no name is a
-//! symbolic link. The result is built in one of two static buffers (two
+//! components are resolved lexically, which is sound where the name a `..`
+//! takes off is no symbolic link: the working directory and a directory's path
+//! are real paths, and a `..` after a name that has not been looked at asks for
+//! the path before it first (`settle`). The result is built in one of two static buffers (two
 //! paths ride a `Rename` or a `Link`) and lent as a `Read` area, so a path is
 //! never more than `PATH_MAX - 1` bytes and one area.
 
-import nsproto.{Frame, NAME_MAX, NsErr, Reply, Request}
+import nsproto.{FileKind, Frame, HOPS_MAX, LinkAnswer, NAME_MAX, NsErr, Reply, Request,
+                dir_end, link_cut, real_dotdot}
 import sosposix.cabi.views.{Fd, PATH_MAX, Path}
 import sosposix.core.errno.{Errno}
 import sosposix.core.io.{CALL, CALL_OK, CALL_PEER_CLOSED, NAMESPACE, NO_ADOPT, call_at,
-                         clear_lends, errno_of, lend_read}
+                         clear_lends, errno_of, lend_read, lend_write}
 import sosposix.core.port.{port}
 import sosposix.core.state.{STATE, fd_entry}
-import sosposix.core.work.{PATH_A_AT, PATH_B_AT, work_at}
+import sosposix.core.work.{CANDIDATE_AT, PATH_A_AT, PATH_B_AT, PATH_BUFFER, SAVED_CWD_BYTES_AT, WALK_DIR,
+                           WALK_REST_A, WALK_REST_B, WALK_TEXT, walk_at, work_at}
 import procproto.{FdKind}
 
 /// The directory a relative path is taken from.
@@ -105,18 +109,18 @@ public func build(which: Int, base: UInt, base_len: Int, rel: Path) unsafe -> Re
     return len
 }
 
-/// The absolute path of `rel` taken from `dir`, built in buffer `which`.
-/// A path that begins with `/` needs no directory, and an empty one is
-/// `ENOENT` whatever the directory is.
-public func resolve(dir: Dir, rel: Path, which: Int) unsafe -> Result<Int, Errno> {
+/// The directory a path is taken from: the bytes at the address and how many.
+/// None is needed for a path that begins with `/`.
+func origin(dir: Dir, rel: Path) unsafe -> Result<(UInt, Int), Errno> {
     if rel.len == 0 {
         return Errno.ENOENT
     }
-    if rel.len > 0 && (rel.addr as UnsafePointer<UInt8>)[0] == SLASH {
-        return build(which, 0, 0, rel)
+    if (rel.addr as UnsafePointer<UInt8>)[0] == SLASH {
+        let none: UInt = 0
+        return (none, 0)
     }
     match dir {
-        case Cwd -> build(which, STATE.cwd_at, STATE.cwd_len, rel),
+        case Cwd -> return (STATE.cwd_at, STATE.cwd_len),
         case Fd(fd) -> {
             let entry = fd_entry(fd.number)
             if not entry.open {
@@ -128,9 +132,25 @@ public func resolve(dir: Dir, rel: Path, which: Int) unsafe -> Result<Int, Errno
             if entry.path_len == NO_PATH {
                 return Errno.ENAMETOOLONG
             }
-            build(which, entry.path_at, entry.path_len, rel)
+            return (entry.path_at, entry.path_len)
         },
     }
+}
+
+/// The absolute path of `rel` taken from `dir`, made lexically, built in
+/// buffer `which`. A path that begins with `/` needs no directory, and an
+/// empty one is `ENOENT` whatever the directory is.
+public func resolve_lexical(dir: Dir, rel: Path, which: Int) unsafe -> Result<Int, Errno> {
+    let (base, base_len) = try origin(dir, rel)
+    return try build(which, base, base_len, rel)
+}
+
+/// `resolve_lexical`, with a `..` after a name that may be a link settled by
+/// asking (`settle`). The links a path follows are counted from its resolve.
+public func resolve(dir: Dir, rel: Path, which: Int) unsafe -> Result<Int, Errno> {
+    let (base, base_len) = try origin(dir, rel)
+    HOPS[which] = 0
+    return try settle(which, base, base_len, rel.addr, rel.len, 0)
 }
 
 /// Whether `rel` is one plain name: no `/`, not `.` or `..`, not empty.
@@ -220,13 +240,25 @@ public func same_directory(dir: Dir, conn: Int) unsafe -> Result<Void, Errno> {
 
 /// The reply of the directory's own server to `req` by the plain name `path`,
 /// or none when the name is one the namespace holds apart (a mount point, an
-/// alias: `EXDEV`) and the caller goes by the path: which it may only when the
+/// alias: `EXDEV`) or is a link (`ELOOP`) and the caller goes by the path: which it may only when the
 /// path still names the directory (`same_directory`).
 public func at_asked(dir: Dir, conn: Int, req: &Request, path: Path) unsafe -> Result<Frame?, Errno> {
-    match at_op(conn, &req, path, None) {
+    at_asked_lent(dir, conn, &req, path, Lent(addr: 0, len: 0, write: false))
+}
+
+/// `at_asked` of a request with the area 1 of `lent`.
+public func at_asked_lent(dir: Dir, conn: Int, req: &Request, path: Path,
+                          lent: Lent) unsafe -> Result<Frame?, Errno> {
+    clear_lends()
+    lend_read(0, path.addr, path.len)
+    lend_second(lent)
+    match exchange(conn, &req, NO_ADOPT) {
         case Ok(r) -> r,
         case Err(e) -> {
-            if e == Errno.EXDEV {
+            // An answer that is a link, or a mount point, is the path's to
+            // settle: the walk follows a link, and what the path names may
+            // lie in another server.
+            if e == Errno.EXDEV || e == Errno.ELOOP {
                 try same_directory(dir, conn)
                 return None
             }
@@ -278,6 +310,17 @@ public func lend_path(slot: Int, which: Int, len: Int) {
 /// are `EIO`. When `adopt` is not `NO_ADOPT` the connection the reply carries
 /// is kept as that connection.
 public func exchange(conn: Int, req: &Request, adopt: Int) unsafe -> Result<Frame, Errno> {
+    let reply = try exchange_frame(conn, &req, adopt)
+    if Reply.is_link(&reply) {
+        // A caller that does not walk meets a link as a server's `ELOOP`.
+        return Errno.ELOOP
+    }
+    return reply
+}
+
+/// `exchange`, which answers a link (an `ELOOP` with a link's words) as the
+/// reply it is, for a walk to follow; every other refusal is its error.
+public func exchange_frame(conn: Int, req: &Request, adopt: Int) unsafe -> Result<Frame, Errno> {
     let frame = req.encode()
     CALL.body = frame.bytes
     CALL.body_len = frame.len
@@ -295,23 +338,408 @@ public func exchange(conn: Int, req: &Request, adopt: Int) unsafe -> Result<Fram
         return Errno.EIO
     }
     if said != NsErr.Ok {
+        if said == NsErr.ELOOP && Reply.is_link(&reply) {
+            return reply
+        }
         return errno_of(said)
     }
     return reply
 }
 
 /// A path op: `req` with the path of buffer 0, `len` bytes, as area 0, on the
-/// namespace server's connection.
+/// namespace server's connection, with each link the server answers followed.
 public func path_op(req: &Request, len: Int) -> Result<Frame, Errno> {
-    clear_lends()
-    lend_path(0, 0, len)
-    exchange(NAMESPACE, &req, NO_ADOPT)
+    let walked = try walk(&req, len, -1, NO_ADOPT, false)
+    return walked.reply
 }
 
-/// A path op on two paths, buffers 0 and 1, as areas 0 and 1.
-public func path2_op(req: &Request, len_a: Int, len_b: Int) -> Result<Frame, Errno> {
+/// A path op on two paths, buffers 0 and 1, as areas 0 and 1. A path that
+/// leads, through a link, into another server than the other path's is `EXDEV`
+/// only once the paths are the real ones: the server compares them as they
+/// were sent, and a link may be why they differ, so an `EXDEV` is asked again
+/// once with the real directory of each path, when that changes one.
+public func path2_op(req: &Request, len_a: Int, len_b: Int) unsafe -> Result<Frame, Errno> {
+    let walked = walk(&req, len_a, len_b, NO_ADOPT, false)
+    match walked {
+        case Ok(w) -> return w.reply,
+        case Err(e) -> {
+            if e != Errno.EXDEV {
+                return e
+            }
+            // The walk may have followed a link before the server compared
+            // the paths: the buffers hold what was sent last.
+            let sent_a = SENT[0]
+            let sent_b = SENT[1]
+            let a = try under_real_parent(0, sent_a)
+            let b = try under_real_parent(1, sent_b)
+            if a < 0 && b < 0 {
+                return Errno.EXDEV
+            }
+            let again = try walk(&req, if a < 0 { sent_a } else { a }, if b < 0 { sent_b } else { b },
+                                 NO_ADOPT, false)
+            return again.reply
+        },
+    }
+}
+
+/// The path in buffer `which` (`len` bytes) with the directory it is in made
+/// the real one, followed through its links, in the same buffer: the new
+/// length, or -1 when the path is the same.
+func under_real_parent(which: Int, len: Int) unsafe -> Result<Int, Errno> {
+    let path = built_at(which)
+    let parent = dir_end_at(path, len)
+    var name_at = parent + 1
+    var parent_len = parent
+    if parent == 0 {
+        name_at = 1
+        parent_len = 1
+    }
+    let name_len = len - name_at
+    if name_len < 1 {
+        return -1
+    }
+    // The path as it was, and the name, are kept while the parent is walked.
+    let kept = work_at(CANDIDATE_AT)
+    copy_bytes(kept, path, len)
+    copy_bytes(work_at(SAVED_CWD_BYTES_AT), path + UInt.from(truncating: name_at), name_len)
+    let walked = try walk_in(which, &Request.stat(0), parent_len, -1, NO_ADOPT, false, Lent(addr: 0, len: 0, write: false))
+    var total = walked.len
+    let out = path as UnsafePointer<UInt8>
+    if total > 1 {
+        out[total] = SLASH
+        total = total + 1
+    }
+    if total + name_len > PATH_BUFFER {
+        return Errno.ENAMETOOLONG
+    }
+    copy_bytes(path + UInt.from(truncating: total), work_at(SAVED_CWD_BYTES_AT), name_len)
+    total = total + name_len
+    if total == len {
+        let was = kept as UnsafePointer<UInt8>
+        var i = 0
+        while i < len && out[i] == was[i] {
+            i = i + 1
+        }
+        if i == len {
+            return -1
+        }
+    }
+    return total
+}
+
+// =============================================================================
+// Symbolic links
+// =============================================================================
+//
+// A path is sent whole. A server that meets a link answers it (`ELOOP` and the
+// link's words, `nsproto`), and the walk makes the next path from the link's
+// text and what followed the link's name, and sends that from the top, as
+// many times as it takes, 40 links and no more (`HOPS_MAX`). A path whose
+// names are no links costs the one request it always did.
+//
+// A walk's state is the call's own, in storage the call alone writes: the
+// path sent is in buffer 0 or 1 (`built_at`), and the text of a link, the
+// directory a path is taken from and the rest of a path that a link's text
+// makes (in two buffers it alternates between) are in the walk's own. None is
+// written while it is lent, and none is read from while it is written: a
+// request is lent buffers 0 and 1 only. A signal's handler runs between two
+// core calls and never between two requests of one, since a request that a
+// wake may end is a read of a description (`call_on`) and a walk asks no
+// such thing.
+
+/// The links followed since `resolve` began each path of a call: forty for a
+/// path, not for all of a `Rename`'s.
+unsafe static var HOPS: [Int; 2] = [0; 2]
+
+/// The length of the path in each buffer as a walk last sent it, for a caller
+/// that goes on after the walk ended in an error.
+unsafe static var SENT: [Int; 2] = [0; 2]
+
+/// What the walk of a path answers: the reply, and the length of each path as
+/// it was finally sent, the second -1 when no second path rode along.
+public struct Walked {
+    reply: Frame,
+    len: Int,
+    len2: Int,
+}
+
+func hop(which: Int) unsafe -> Result<Void, Errno> {
+    if HOPS[which] >= HOPS_MAX {
+        return Errno.ELOOP
+    }
+    HOPS[which] = HOPS[which] + 1
+    return
+}
+
+/// Copy `n` bytes from `from` to `to`.
+func copy_bytes(to: UInt, from: UInt, n: Int) unsafe {
+    let d = to as UnsafePointer<UInt8>
+    let s = from as UnsafePointer<UInt8>
+    var i = 0
+    while i < n {
+        d[i] = s[i]
+        i = i + 1
+    }
+}
+
+/// `real_dotdot` of the `n` bytes at `at`.
+func dotdot_at(at: UInt, n: Int) unsafe -> Int {
+    borrow let rel = (at as UnsafePointer<UInt8>)[0..n] {
+        return real_dotdot(&rel)
+    }
+}
+
+/// `link_cut` of the `n` bytes at `at`.
+func cut_at(at: UInt, n: Int, left: UInt32) unsafe -> Int {
+    borrow let abs = (at as UnsafePointer<UInt8>)[0..n] {
+        return link_cut(&abs, left)
+    }
+}
+
+/// `dir_end` of the `n` bytes at `at` cut at `cut`.
+func dir_end_at(at: UInt, cut: Int) unsafe -> Int {
+    borrow let abs = (at as UnsafePointer<UInt8>)[0..cut] {
+        return dir_end(&abs, cut)
+    }
+}
+
+/// The text of the link `l` a reply named in the `len` bytes of buffer `which`,
+/// cut at `cut`, in the walk's text buffer: its length, or -1 when it is not
+/// to be had (a long text, whose `Readlink` finds the name changed since the
+/// answer) and the walk starts over.
+func link_text(which: Int, cut: Int, l: &LinkAnswer) unsafe -> Result<Int, Errno> {
+    let text = (try walk_at(WALK_TEXT))
+    let into = text as UnsafePointer<UInt8>
+    if l.inline {
+        var i = 0
+        while i < l.len {
+            into[i] = l.text[i]
+            i = i + 1
+        }
+        return l.len
+    }
     clear_lends()
-    lend_path(0, 0, len_a)
-    lend_path(1, 1, len_b)
-    exchange(NAMESPACE, &req, NO_ADOPT)
+    lend_read(0, built_at(which), cut)
+    lend_write(1, text, PATH_BUFFER)
+    let got = exchange_frame(NAMESPACE, &Request.readlink(), NO_ADOPT)
+    match got {
+        case Ok(reply) -> {
+            if Reply.is_link(&reply) {
+                return -1
+            }
+            let n = try Reply.counted(&reply) catch { return Errno.EIO }
+            if n != (l.len as UInt64) || l.len > PATH_BUFFER {
+                return -1
+            }
+            return l.len
+        },
+        case Err(e) -> {
+            if e == Errno.ENOENT || e == Errno.EINVAL || e == Errno.ELOOP {
+                return -1
+            }
+            return e
+        },
+    }
+}
+
+/// Where a walk goes on after a link.
+struct Onward {
+    /// The length of the directory that is left in the walk's directory
+    /// buffer (0 for the root), and the rest of the path's place and length:
+    /// -1 when the walk starts over from the same path.
+    dir_len: Int,
+    rest_at: UInt,
+    rest_len: Int,
+}
+
+/// The walk after the link the answer `reply` names in the `len` bytes of
+/// buffer `which`: the link's text then what followed its name, then `extra`
+/// (a `/` and the `extra_len` bytes at `extra_at` when there are any), the
+/// rest, in the walk's buffer that is not `avoid`; the directory the text is
+/// taken from, in the walk's directory buffer. The link's hop is counted.
+func onward(which: Int, len: Int, reply: &Frame, avoid: UInt, extra_at: UInt,
+            extra_len: Int) unsafe -> Result<Onward, Errno> {
+    let l = try Reply.link_of(&reply) catch { return Errno.EIO }
+    let cut = cut_at(built_at(which), len, l.left)
+    if cut < 0 {
+        return Errno.EIO
+    }
+    try hop(which)
+    let n = try link_text(which, cut, &l)
+    if n < 0 {
+        return Onward(dir_len: -1, rest_at: 0, rest_len: -1)
+    }
+    let text = (try walk_at(WALK_TEXT))
+    let dir = (try walk_at(WALK_DIR))
+    let path = built_at(which)
+    var dir_len = 0
+    if (text as UnsafePointer<UInt8>)[0] != SLASH {
+        dir_len = dir_end_at(path, cut)
+        copy_bytes(dir, path, dir_len)
+    }
+    var rest = (try walk_at(WALK_REST_A))
+    if rest == avoid {
+        rest = (try walk_at(WALK_REST_B))
+    }
+    let tail = len - cut
+    var total = n + tail
+    if extra_len > 0 {
+        total = total + 1 + extra_len
+    }
+    if total > PATH_BUFFER {
+        return Errno.ENAMETOOLONG
+    }
+    copy_bytes(rest, text, n)
+    copy_bytes(rest + UInt.from(truncating: n), path + UInt.from(truncating: cut), tail)
+    if extra_len > 0 {
+        let at = n + tail
+        (rest as UnsafePointer<UInt8>)[at] = SLASH
+        copy_bytes(rest + UInt.from(truncating: at + 1), extra_at, extra_len)
+    }
+    return Onward(dir_len: dir_len, rest_at: rest, rest_len: total)
+}
+
+/// The canonical path of `rel_len` bytes at `rel`, taken from the directory of
+/// `base_len` bytes at `base`, which holds no link, built in buffer `which`:
+/// its length. Every `..` that takes off a name not looked at goes to the real
+/// path of what came before it, which is asked for (a `Stat` that follows the
+/// links it meets), and the rest is taken from the directory above. The last
+/// name is not looked at.
+func settle(which: Int, base: UInt, base_len: Int, rel: UInt, rel_len: Int,
+            rel_buf: UInt) unsafe -> Result<Int, Errno> {
+    var dir_at = base
+    var dir_len = base_len
+    var rest_at = rel
+    var rest_len = rel_len
+    // The walk's buffer the rest is in: none while it is the caller's path.
+    var rest_buf = rel_buf
+    while true {
+        let at = dotdot_at(rest_at, rest_len)
+        if at < 0 {
+            return try build(which, dir_at, dir_len, Path(addr: rest_at, len: rest_len))
+        }
+        let head = try build(which, dir_at, dir_len, Path(addr: rest_at, len: at))
+        clear_lends()
+        lend_read(0, built_at(which), head)
+        let reply = try exchange_frame(NAMESPACE, &Request.stat(0), NO_ADOPT)
+        if Reply.is_link(&reply) {
+            let next = try onward(which, head, &reply, rest_buf, rest_at + UInt.from(truncating: at),
+                                  rest_len - at)
+            if next.rest_len >= 0 {
+                dir_at = (try walk_at(WALK_DIR))
+                dir_len = next.dir_len
+                rest_at = next.rest_at
+                rest_buf = next.rest_at
+                rest_len = next.rest_len
+            }
+            continue
+        }
+        let record = try Reply.stat_of(&reply) catch { return Errno.EIO }
+        if record.kind != FileKind.Directory {
+            return Errno.ENOTDIR
+        }
+        let up = dir_end_at(built_at(which), head)
+        copy_bytes((try walk_at(WALK_DIR)), built_at(which), up)
+        dir_at = (try walk_at(WALK_DIR))
+        dir_len = up
+        var after = at + 2
+        let bytes = rest_at as UnsafePointer<UInt8>
+        while after < rest_len && bytes[after] == SLASH {
+            after = after + 1
+        }
+        if after >= rest_len {
+            if up == 0 {
+                (built_at(which) as UnsafePointer<UInt8>)[0] = SLASH
+                return 1
+            }
+            return up
+        }
+        rest_at = rest_at + UInt.from(truncating: after)
+        rest_len = rest_len - after
+    }
+    return Errno.EIO
+}
+
+/// The length of buffer `which`'s path, and the length of each path of a
+/// request once the walk is done: the request `req` with the path of buffer 0,
+/// `len` bytes, and, when `len2` is not -1, the path of buffer 1 as area 1,
+/// asked again with each link the server answers followed. With `nofollow` a
+/// link at the end of the path is `ELOOP`, as `O_NOFOLLOW` says. The connection
+/// `adopt` names takes the connection the reply carries.
+public func walk(req: &Request, len: Int, len2: Int, adopt: Int, nofollow: Bool) unsafe -> Result<Walked, Errno> {
+    walk_in(0, &req, len, len2, adopt, nofollow, Lent(addr: 0, len: 0, write: false))
+}
+
+/// What a request lends as its area 1 besides a second path: a link's text to
+/// read (`Symlink`), or room for one to be written (`Readlink`); none when
+/// `len` is 0.
+public struct Lent {
+    addr: UInt,
+    len: Int,
+    write: Bool,
+}
+
+/// Lend `lent` as the area 1 of the request, when it has any bytes.
+func lend_second(lent: Lent) {
+    if lent.len < 1 {
+        return
+    }
+    if lent.write {
+        lend_write(1, lent.addr, lent.len)
+    } else {
+        lend_read(1, lent.addr, lent.len)
+    }
+}
+
+/// `walk` of a request with the area 1 of `lent`.
+public func walk_lent(req: &Request, len: Int, lent: Lent) unsafe -> Result<Walked, Errno> {
+    walk_in(0, &req, len, -1, NO_ADOPT, false, lent)
+}
+
+/// `walk` of a request whose first path is in buffer `buf` (0 or 1, and then
+/// no second path rides along).
+func walk_in(buf: Int, req: &Request, len: Int, len2: Int, adopt: Int,
+             nofollow: Bool, lent: Lent) unsafe -> Result<Walked, Errno> {
+    var first = len
+    var second = len2
+    while true {
+        clear_lends()
+        lend_path(0, buf, first)
+        if second >= 0 {
+            lend_path(1, 1, second)
+        }
+        lend_second(lent)
+        SENT[buf] = first
+        if second >= 0 {
+            SENT[1] = second
+        }
+        let reply = try exchange_frame(NAMESPACE, &req, adopt)
+        if not Reply.is_link(&reply) {
+            return Walked(reply: reply, len: first, len2: second)
+        }
+        let l = try Reply.link_of(&reply) catch { return Errno.EIO }
+        var which = buf
+        var n = first
+        if l.second {
+            if second < 0 {
+                return Errno.EIO
+            }
+            which = 1
+            n = second
+        }
+        if nofollow && which == buf && l.left == 0 {
+            return Errno.ELOOP
+        }
+        let next = try onward(which, n, &reply, 0, 0, 0)
+        if next.rest_len < 0 {
+            continue
+        }
+        let got = try settle(which, (try walk_at(WALK_DIR)), next.dir_len, next.rest_at, next.rest_len, next.rest_at)
+        if which == buf {
+            first = got
+        } else {
+            second = got
+        }
+    }
+    return Errno.EIO
 }
