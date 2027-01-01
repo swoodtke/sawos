@@ -322,6 +322,8 @@ struct Rig {
     isn: FixedIsn,
 }
 
+extension Rig: NoCopy {}
+
 extension Rig {
     /// An empty table. Its ids name nothing yet: a listener that was opened
     /// and closed again.
@@ -330,7 +332,7 @@ extension Rig {
         var out = Recorder.fresh()
         let gone = try! table.listen(1)
         let _ = table.shutdown(gone, 0, &var out)
-        Rig(table: table, id: gone, listener: gone, out: out,
+        Rig(table: move table, id: gone, listener: gone, out: out,
             isn: FixedIsn.of(1000))
     }
 
@@ -391,7 +393,7 @@ func listening() -> Rig {
     var r = Rig.fresh()
     r.id = try! r.table.listen(80)
     r.listener = r.id
-    r
+    move r
 }
 
 /// A connection a listener spawned for B's SYN, no MSS offered.
@@ -400,14 +402,14 @@ func syn_received() -> Rig {
     let _ = r.feed(&syn_from_b(None))
     r.id = r.table.find(end_a(), end_b())!
     let _ = r.out.silent()
-    r
+    move r
 }
 
 /// The passive open, done.
 func established() -> Rig {
     var r = syn_received()
     let _ = r.feed(&from_b(9001, 1001, ACK))
-    r
+    move r
 }
 
 /// An active open, SYN sent.
@@ -415,48 +417,48 @@ func syn_sent() -> Rig {
     var r = Rig.fresh()
     r.id = try! r.table.connect(end_a(), end_b(), 0, &var r.isn, &var r.out)
     let _ = r.out.silent()
-    r
+    move r
 }
 
 func fin_wait_1() -> Rig {
     var r = established()
     let _ = r.table.shutdown(r.id, 0, &var r.out)
     let _ = r.out.silent()
-    r
+    move r
 }
 
 func fin_wait_2() -> Rig {
     var r = fin_wait_1()
     let _ = r.feed(&from_b(9001, 1002, ACK))
-    r
+    move r
 }
 
 func closing() -> Rig {
     var r = fin_wait_1()
     let _ = r.feed(&from_b(9001, 1001, FIN | ACK))
     let _ = r.out.silent()
-    r
+    move r
 }
 
 func time_wait() -> Rig {
     var r = fin_wait_2()
     let _ = r.feed_at(&from_b(9001, 1002, FIN | ACK), 500)
     let _ = r.out.silent()
-    r
+    move r
 }
 
 func close_wait() -> Rig {
     var r = established()
     let _ = r.feed(&from_b(9001, 1001, FIN | ACK))
     let _ = r.out.silent()
-    r
+    move r
 }
 
 func last_ack() -> Rig {
     var r = close_wait()
     let _ = r.table.shutdown(r.id, 0, &var r.out)
     let _ = r.out.silent()
-    r
+    move r
 }
 
 // -----------------------------------------------------------------------------
@@ -632,14 +634,24 @@ func closing_transitions() {
 // Resets
 // -----------------------------------------------------------------------------
 
+/// The `k`th of the states a reset ends, each made as its turn comes: a rig
+/// holds its table's connections, so the seven are not held at once.
+func reset_fixture(k: Int) -> Rig {
+    if k == 0 { return established() }
+    if k == 1 { return fin_wait_1() }
+    if k == 2 { return fin_wait_2() }
+    if k == 3 { return close_wait() }
+    if k == 4 { return closing() }
+    if k == 5 { return last_ack() }
+    time_wait()
+}
+
 func resets() {
     // A reset in the window ends every synchronized state.
-    let fixtures = [established(), fin_wait_1(), fin_wait_2(), close_wait(),
-                    closing(), last_ack(), time_wait()]
     let next = [9001u32, 9001, 9001, 9002, 9002, 9002, 9002]
     var k = 0
     while k < 7 {
-        var f = fixtures[k]
+        var f = reset_fixture(k)
         let before = f.state()
         check(dropped(f.feed(&from_b(next[k], 0, RST)), TcpDrop.Reset) &&
               f.out.silent() &&
@@ -1119,6 +1131,8 @@ struct End {
     out: Recorder,
     isn: FixedIsn,
 }
+
+extension End: NoCopy {}
 
 /// Delivers what `sent` holds to `to`, in order, at `now`, and empties it.
 func deliver(sent: &var Recorder, to: &var End, now: UInt64) {
