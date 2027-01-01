@@ -5,6 +5,23 @@
 //!
 //!   - `driver`: runs each of the scenarios below as a program of its own,
 //!     waits for it and says how it ended;
+//!   - `job`: a child that computes for ever, a line after each burst that this
+//!     program answers when it likes, is stopped, goes on, is stopped and ended,
+//!     and each change is what `Wait` says of it, once. That it does not run
+//!     while it is stopped is what a line it did not write says, ordered by
+//!     an Event this program signals after it has let every thread that can
+//!     run do so;
+//!   - `tstp`: the same for `SIGTSTP`, which a child that asked for it is
+//!     stopped by;
+//!   - `stopfirst`: a child begun into a group is stopped by a signal to the
+//!     group before it has started, and has not run when it has;
+//!   - `stopexec`: a child in the middle of an exec is stopped, and the image it
+//!     becomes has not run when it has started;
+//!   - `stopbefore`: a child is stopped just before the request that begins its
+//!     exec is served, and goes on at `SIGCONT`;
+//!   - `orphan`: ends with a child it has stopped, which its group's hang-up
+//!     lets go on, and the first signal in its pipe is the hang-up;
+//!   - `front`: a child asked to start in the front is told so by its record;
 //!   - `wait`: a child exits; `Wait` answers its pid and status, then ECHILD;
 //!   - `zombie`: a child that has ended is there until it is reaped;
 //!   - `kill`: SIGKILL and a signal the child reads, and the refusals;
@@ -79,8 +96,8 @@
 //!   - `unmapped`: a piece lent from memory the process has unmapped, which
 //!     the kernel ends it for.
 
-import sos.{MapAccess, PipeAreas, PipeHandles, PipeInlet, PipeOutlet, PipeReply, PipeRequest, Pool}
-import procproto.{FLAG_NOSPAWN, FLAG_SETPGROUP, PROCS_KEPT, PROCS_MAX, ProcOp, WAITS_HELD_MAX, ProcRequest, TAG_NAMESPACE, TAG_POOL,
+import sos.{AttachMode, MapAccess, PipeAreas, PipeHandles, PipeInlet, PipeOutlet, PipeReply, PipeRequest, Pool}
+import procproto.{FLAG_FOREGROUND, FLAG_NOSPAWN, FLAG_SETPGROUP, STATUS_CONTINUED, WCONTINUED, WUNTRACED, status_stopped, PROCS_KEPT, PROCS_MAX, ProcOp, WAITS_HELD_MAX, ProcRequest, TAG_NAMESPACE, TAG_POOL,
                   TAG_PROC, TAG_RECORD, TAG_SIGNALS, WNOHANG, WNOWAIT, fd_tag, read_record,
                   status_exited, status_signaled}
 import procdkit
@@ -92,7 +109,9 @@ static EXIT_FAILED: Int = 1
 
 static SIGKILL: Int = 9
 static SIGTERM: Int = 15
+static SIGCONT: Int = 18
 static SIGSTOP: Int = 19
+static SIGTSTP: Int = 20
 
 /// The program a scenario spawns.
 func child_path() -> String {
@@ -122,6 +141,284 @@ func start(ns: &PipeInlet, proc: &PipeInlet, mode: String, number: String,
 func serve(sink: &Sink?, until: String, fd: &PipeInlet?) {
     if sink.is_none() { return }
     let _ = procdkit.serve_up(&sink!.waiter, until, &fd)
+}
+
+// =============================================================================
+// Stops
+// =============================================================================
+
+unsafe static var FENCES: UInt = 0
+
+/// Spawns `/bin/child mode` in a group of its own, its fd 1 a sink: the errno of
+/// the first step to fail, its pid (which is its group's number) and the sink.
+func start_job(ns: &PipeInlet, proc: &PipeInlet, mode: String) -> (Int, Int, Sink?) {
+    start_job_with(&ns, &proc, mode, "")
+}
+
+/// `start_job` with a third argument, when it is not empty.
+func start_job_with(ns: &PipeInlet, proc: &PipeInlet, mode: String,
+                    number: String) -> (Int, Int, Sink?) {
+    var argv = Vector<String>()
+    try! argv.push(child_path())
+    try! argv.push(mode)
+    if not number.is_empty() { try! argv.push(number) }
+    var sink = try procdkit.sink_make() catch { return (procdkit.NO_ANSWER, 0, None) }
+    let (errno, pid) = procdkit.spawn(&ns, &proc, &argv, FLAG_SETPGROUP, 0, sink.inlet.take())
+    let held: Sink? = move sink
+    return (errno, pid, move held)
+}
+
+/// What the sink holds once every thread that can run has had its turn: a yield
+/// returns when each thread that was ready at it has run until it blocked, so
+/// a child that is not stopped has written its next line by then, and an Event
+/// signalled after it is behind that line in the waiter. `true` is the Event
+/// first: the child wrote nothing. The line otherwise, held.
+@inline(never)
+func after_its_turn(sink: &Sink?) unsafe -> (Bool, String, PipeRequest?) {
+    if sink.is_none() { return (false, "", None) }
+    let me = try sosmain.context().process().thread_self() catch { return (false, "", None) }
+    let _ = me.yield_now()
+    let _ = me.yield_now()
+    FENCES = FENCES + 1
+    let key = 90 + FENCES
+    let fence = try sosmain.context().process().event_create() catch { return (false, "", None) }
+    try sink!.waiter.add(event: &fence, key: key, mode: AttachMode.OneShot) catch { return (false, "", None) }
+    try fence.signal(bits: 1) catch { return (false, "", None) }
+    procdkit.serve_hold_or_fence(&sink!.waiter, key)
+}
+
+/// A child that computes for ever: stopped, it has not run on; it goes on when
+/// it is continued; stopped again, it is ended, and each change is `Wait`'s,
+/// once.
+func job_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
+    let (errno, pid, sink) = start_job(&ns, &proc, "count")
+    procdkit.check(&fd, errno == 0, "parent: the child that computes for ever is spawned")
+    if sink.is_none() || errno != 0 { return }
+    let (line, held) = procdkit.serve_hold(&sink!.waiter)
+    procdkit.check(&fd, line.equals("child: tick 1"), "parent: it ticks: tick 1 is held, its child waits")
+    let stopped = procdkit.ask(&proc, &ProcRequest.KillGroupRuns(pid, SIGSTOP), ProcOp.KillGroupRuns)
+    procdkit.check(&fd, stopped.errno == 0 && stopped.id == 0,
+                   "parent: SIGSTOP to its group holds its only member: none runs")
+    let seen = procdkit.wait(&proc, pid, WUNTRACED | WNOHANG)
+    procdkit.check(&fd, seen.errno == 0 && seen.id == pid && seen.status == status_stopped(19),
+                   "parent: Wait(WUNTRACED) says the stop was by signal 19")
+    let again = procdkit.wait(&proc, pid, WUNTRACED | WNOHANG)
+    procdkit.check(&fd, again.errno == 0 && again.id == 0, "parent: and says so once")
+    // Its call is answered, and nothing comes of it while it is stopped.
+    procdkit.answer_line(move held, line)
+    let (fenced, extra, extra_held) = after_its_turn(&sink)
+    procdkit.check(&fd, fenced, "parent: the child held by the stop did not run on")
+    if not fenced { procdkit.answer_line(move extra_held, extra) }
+
+    procdkit.check(&fd, procdkit.kill(&proc, pid, SIGCONT) == 0, "parent: SIGCONT is answered Ok")
+    let went = procdkit.wait(&proc, pid, WCONTINUED | WNOHANG)
+    procdkit.check(&fd, went.errno == 0 && went.id == pid && went.status == STATUS_CONTINUED,
+                   "parent: Wait(WCONTINUED) says it went on, 0xFFFF")
+    let went_again = procdkit.wait(&proc, pid, WCONTINUED | WNOHANG)
+    procdkit.check(&fd, went_again.errno == 0 && went_again.id == 0, "parent: and says so once")
+    let (fenced2, next, next_held) = after_its_turn(&sink)
+    procdkit.check(&fd, not fenced2 && next.equals("child: tick 2"), "parent: the continued child goes on: tick 2")
+
+    procdkit.check(&fd, procdkit.kill(&proc, pid, SIGSTOP) == 0, "parent: SIGSTOP again is answered Ok")
+    let second = procdkit.wait(&proc, pid, WUNTRACED | WNOHANG)
+    procdkit.check(&fd, second.errno == 0 && second.id == pid && second.status == status_stopped(19),
+                   "parent: the second stop is reported too")
+    procdkit.check(&fd, procdkit.kill(&proc, pid, SIGKILL) == 0, "parent: SIGKILL of the held child is answered Ok")
+    let ended = procdkit.wait(&proc, pid, WUNTRACED)
+    procdkit.check(&fd, ended.errno == 0 && ended.id == pid && ended.status == status_signaled(9),
+                   "parent: Wait says the held child ended by signal 9")
+    let _ = move next_held
+}
+
+/// `SIGTSTP` stops a child that asked for it, and one that did not is not
+/// stopped by it.
+func tstp_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
+    let (errno, pid, sink) = start_job(&ns, &proc, "countstops")
+    procdkit.check(&fd, errno == 0, "parent: the child that takes the stops is spawned")
+    if sink.is_none() || errno != 0 { return }
+    let (line, held) = procdkit.serve_hold(&sink!.waiter)
+    procdkit.check(&fd, line.equals("child: tick 1"), "parent: it ticks: tick 1 is held")
+    procdkit.check(&fd, procdkit.kill(&proc, pid, SIGTSTP) == 0, "parent: SIGTSTP is answered Ok")
+    let seen = procdkit.wait(&proc, pid, WUNTRACED | WNOHANG)
+    procdkit.check(&fd, seen.errno == 0 && seen.id == pid && seen.status == status_stopped(20),
+                   "parent: Wait(WUNTRACED) says the stop was by signal 20")
+    procdkit.answer_line(move held, line)
+    let (fenced, extra, extra_held) = after_its_turn(&sink)
+    procdkit.check(&fd, fenced, "parent: the child held by SIGTSTP did not run on")
+    if not fenced { procdkit.answer_line(move extra_held, extra) }
+    procdkit.check(&fd, procdkit.kill(&proc, pid, SIGKILL) == 0, "parent: SIGKILL is answered Ok")
+    let ended = procdkit.wait(&proc, pid, 0)
+    procdkit.check(&fd, ended.errno == 0 && ended.status == status_signaled(9),
+                   "parent: the child ended by signal 9")
+
+    let (errno2, pid2, sink2) = start_job(&ns, &proc, "count")
+    procdkit.check(&fd, errno2 == 0, "parent: a child that did not ask is spawned")
+    if sink2.is_none() || errno2 != 0 { return }
+    let (line2, held2) = procdkit.serve_hold(&sink2!.waiter)
+    procdkit.check(&fd, line2.equals("child: tick 1"), "parent: it ticks: tick 1 is held")
+    procdkit.check(&fd, procdkit.kill(&proc, pid2, SIGTSTP) == 0, "parent: SIGTSTP to it is answered Ok")
+    let none = procdkit.wait(&proc, pid2, WUNTRACED | WNOHANG)
+    procdkit.check(&fd, none.errno == 0 && none.id == 0, "parent: and is no stop: it is the child's own")
+    let _ = procdkit.kill(&proc, pid2, SIGKILL)
+    let _ = procdkit.wait(&proc, pid2, 0)
+    let _ = move held2
+}
+
+/// A child begun into a group, stopped by a signal to the group before it has
+/// started.
+func stopfirst_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
+    let (errno, helper, helper_sink) = start_job(&ns, &proc, "count")
+    procdkit.check(&fd, errno == 0, "parent: a helper that leads a group is spawned")
+    if helper_sink.is_none() || errno != 0 { return }
+    let (hline, hheld) = procdkit.serve_hold(&helper_sink!.waiter)
+    procdkit.check(&fd, hline.equals("child: tick 1"), "parent: it ticks: tick 1 is held")
+    // A process beside this one sends the signal: this one has a spawn half
+    // built, and a request of anything else would end it.
+    var number = StringBuilder()
+    try! number.append(helper)
+    let (sig_errno, signaller, signal_sink) = start_job_with(&ns, &proc, "stopgroup", number.build())
+    procdkit.check(&fd, sig_errno == 0, "parent: a process that will signal the group is spawned")
+    if signal_sink.is_none() || sig_errno != 0 { return }
+    let (ready, ready_held) = procdkit.serve_hold(&signal_sink!.waiter)
+    procdkit.check(&fd, ready.equals("child: ready"), "parent: it is ready")
+    var sink = try procdkit.sink_make() catch {
+        procdkit.check(&fd, false, "parent: the sink is made")
+        return
+    }
+    var argv = Vector<String>()
+    try! argv.push(child_path())
+    try! argv.push("countfirst")
+    procdkit.PGROUP.store(helper)
+    let begun = procdkit.begin(&ns, &proc, &argv, FLAG_SETPGROUP, 0, true, 0)
+    procdkit.PGROUP.store(0)
+    procdkit.check(&fd, begun == 0, "parent: a spawn into the helper's group is begun")
+    procdkit.answer_line(move ready_held, ready)
+    let (counted, counted_held) = procdkit.serve_hold(&signal_sink!.waiter)
+    procdkit.check(&fd, counted.equals("child: the group runs 0"),
+                   "parent: SIGSTOP to the group counts the helper and the child not started as held")
+    procdkit.answer_line(move counted_held, counted)
+    let fds = procdkit.spawn_fd(&proc, sink.inlet.take()!)
+    procdkit.check(&fd, fds == 0, "parent: the spawn's fds are sent")
+    let (go_errno, pid) = procdkit.spawn_go(&proc)
+    procdkit.check(&fd, go_errno == 0, "parent: the spawn goes")
+    let held_sink: Sink? = move sink
+    let (fenced, extra, extra_held) = after_its_turn(&held_sink)
+    procdkit.check(&fd, fenced, "parent: the child held before its first instruction has not run")
+    if not fenced { procdkit.answer_line(move extra_held, extra) }
+    let seen = procdkit.wait(&proc, pid, WUNTRACED | WNOHANG)
+    procdkit.check(&fd, seen.errno == 0 && seen.id == pid && seen.status == status_stopped(19),
+                   "parent: Wait(WUNTRACED) says the stop came before it started")
+    procdkit.check(&fd, procdkit.kill(&proc, pid, SIGCONT) == 0, "parent: SIGCONT is answered Ok")
+    let (fenced2, first, first_held) = after_its_turn(&held_sink)
+    procdkit.check(&fd, not fenced2 && first.equals("child: first instruction"),
+                   "parent: and it says its first instruction when it goes on")
+    let _ = procdkit.kill(&proc, pid, SIGKILL)
+    let _ = procdkit.kill(&proc, helper, SIGKILL)
+    let _ = procdkit.wait(&proc, pid, 0)
+    let _ = procdkit.wait(&proc, helper, 0)
+    let _ = procdkit.wait(&proc, signaller, 0)
+    let _ = move first_held
+    let _ = move hheld
+}
+
+/// A child is stopped in the middle of an exec: the image it becomes has not
+/// run when it has started.
+func stopexec_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
+    let (errno, pid, sink) = start_job(&ns, &proc, "stopexec")
+    procdkit.check(&fd, errno == 0, "parent: the child that execs is spawned")
+    if sink.is_none() || errno != 0 { return }
+    let _ = procdkit.serve_up(&sink!.waiter, "child: exec begun", &fd)
+    let (line, held) = procdkit.serve_hold(&sink!.waiter)
+    procdkit.check(&fd, line.equals("child: the signal is sent"), "parent: the exec is half built")
+    procdkit.check(&fd, procdkit.kill(&proc, pid, SIGSTOP) == 0,
+                   "parent: SIGSTOP in the middle of the exec is answered Ok")
+    let early = procdkit.wait(&proc, pid, WUNTRACED | WNOHANG)
+    procdkit.check(&fd, early.errno == 0 && early.id == 0, "parent: and it is not a stop yet")
+    procdkit.answer_line(move held, line)
+    let (fenced, extra, extra_held) = after_its_turn(&sink)
+    procdkit.check(&fd, fenced, "parent: the image the exec made has not run")
+    if not fenced { procdkit.answer_line(move extra_held, extra) }
+    let seen = procdkit.wait(&proc, pid, WUNTRACED | WNOHANG)
+    procdkit.check(&fd, seen.errno == 0 && seen.id == pid && seen.status == status_stopped(19),
+                   "parent: Wait(WUNTRACED) says the stop came once the new image has started")
+    procdkit.check(&fd, procdkit.kill(&proc, pid, SIGCONT) == 0, "parent: SIGCONT is answered Ok")
+    let (fenced2, first, first_held) = after_its_turn(&sink)
+    procdkit.check(&fd, not fenced2 && first.equals("child: tick 1"), "parent: the new image runs when it is continued")
+    let _ = procdkit.kill(&proc, pid, SIGKILL)
+    let _ = procdkit.wait(&proc, pid, 0)
+    let _ = move first_held
+}
+
+/// A child is stopped just before the request that begins its exec is served:
+/// it goes on at `SIGCONT`, for it alone can send the rest of the exec.
+func stopbefore_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
+    let (errno, pid, sink) = start_job(&ns, &proc, "stopbefore")
+    procdkit.check(&fd, errno == 0, "parent: the child that will exec is spawned")
+    if sink.is_none() || errno != 0 { return }
+    let (line, held) = procdkit.serve_hold(&sink!.waiter)
+    procdkit.check(&fd, line.equals("child: exec next"), "parent: it holds its image and waits")
+    // Its next request is sent before this signal is served.
+    procdkit.answer_line(move held, line)
+    procdkit.check(&fd, procdkit.kill(&proc, pid, SIGSTOP) == 0,
+                   "parent: SIGSTOP just before the exec's request is served is answered Ok")
+    let seen = procdkit.wait(&proc, pid, WUNTRACED | WNOHANG)
+    procdkit.check(&fd, seen.errno == 0 && seen.id == pid && seen.status == status_stopped(19),
+                   "parent: and the stop is reported at once")
+    procdkit.check(&fd, procdkit.kill(&proc, pid, SIGCONT) == 0, "parent: SIGCONT is answered Ok")
+    let (next, next_held) = procdkit.serve_hold(&sink!.waiter)
+    procdkit.check(&fd, next.equals("child: tick 1"),
+                   "parent: the child goes on at SIGCONT, and the image its exec made runs")
+    let _ = procdkit.kill(&proc, pid, SIGKILL)
+    let _ = procdkit.wait(&proc, pid, 0)
+    let _ = move next_held
+}
+
+/// This program ends with a child it has stopped, whose group its end orphans:
+/// `procd` sends the group `SIGHUP` and `SIGCONT`. The child's fd 1 is this
+/// program's own, which its parent serves, so that the driver that serves it
+/// sees what the child says when it goes on: the first signal in its pipe, which
+/// is the hang-up.
+func orphan_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
+    if fd.is_none() { return }
+    let sibling = try fd!.mint() catch {
+        procdkit.check(&fd, false, "parent: a sibling of fd 1 is made")
+        return
+    }
+    var argv = Vector<String>()
+    try! argv.push(child_path())
+    try! argv.push("signal")
+    let held: PipeInlet? = move sibling
+    let (errno, pid) = procdkit.spawn(&ns, &proc, &argv, FLAG_SETPGROUP, 0, move held)
+    procdkit.check(&fd, errno == 0, "parent: the job is spawned in a group of its own")
+    if errno != 0 { return }
+    procdkit.check(&fd, procdkit.kill(&proc, pid, SIGSTOP) == 0, "parent: SIGSTOP holds the job")
+    procdkit.say(&fd, "parent: ends with the job held")
+}
+
+/// A child asked to start in the front, and one not, read their records.
+func front_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
+    var argv = Vector<String>()
+    try! argv.push(child_path())
+    try! argv.push("front")
+    var sink = try procdkit.sink_make() catch {
+        procdkit.check(&fd, false, "parent: the sink is made")
+        return
+    }
+    let (errno, pid) = procdkit.spawn(&ns, &proc, &argv, FLAG_SETPGROUP | FLAG_FOREGROUND, 0, sink.inlet.take())
+    procdkit.check(&fd, errno == 0, "parent: a child that asks to start in the front is spawned")
+    let _ = procdkit.serve_up(&sink.waiter, "", &fd)
+    let _ = procdkit.wait(&proc, pid, 0)
+    var other = try procdkit.sink_make() catch {
+        procdkit.check(&fd, false, "parent: the sink is made")
+        return
+    }
+    let (errno2, pid2) = procdkit.spawn(&ns, &proc, &argv, FLAG_SETPGROUP, 0, other.inlet.take())
+    procdkit.check(&fd, errno2 == 0, "parent: and one that does not")
+    let _ = procdkit.serve_up(&other.waiter, "", &fd)
+    let _ = procdkit.wait(&proc, pid2, 0)
+    var bare = try procdkit.sink_make() catch { return }
+    let (errno3, _) = procdkit.spawn(&ns, &proc, &argv, FLAG_FOREGROUND, 0, bare.inlet.take())
+    procdkit.check(&fd, errno3 == procdkit.EINVAL, "parent: a start in the front with no group of its own is EINVAL")
 }
 
 func wait_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
@@ -1014,6 +1311,13 @@ func driver_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     run_one(&ns, &proc, &fd, "ringkill", 0, false)
     run_one(&ns, &proc, &fd, "ringclosed", 0, false)
     run_one(&ns, &proc, &fd, "ceilings", 0, false)
+    run_one(&ns, &proc, &fd, "job", 0, false)
+    run_one(&ns, &proc, &fd, "tstp", 0, false)
+    run_one(&ns, &proc, &fd, "stopfirst", 0, false)
+    run_one(&ns, &proc, &fd, "stopexec", 0, false)
+    run_one(&ns, &proc, &fd, "stopbefore", 0, false)
+    run_one(&ns, &proc, &fd, "front", 0, false)
+    run_one(&ns, &proc, &fd, "orphan", 0, false)
 }
 
 func main() unsafe -> Int {
@@ -1043,6 +1347,20 @@ func main() unsafe -> Int {
     }
     if scenario.equals("driver") {
         driver_scenario(&ns, &proc, &fd)
+    } else if scenario.equals("job") {
+        job_scenario(&ns, &proc, &fd)
+    } else if scenario.equals("tstp") {
+        tstp_scenario(&ns, &proc, &fd)
+    } else if scenario.equals("stopfirst") {
+        stopfirst_scenario(&ns, &proc, &fd)
+    } else if scenario.equals("stopexec") {
+        stopexec_scenario(&ns, &proc, &fd)
+    } else if scenario.equals("stopbefore") {
+        stopbefore_scenario(&ns, &proc, &fd)
+    } else if scenario.equals("orphan") {
+        orphan_scenario(&ns, &proc, &fd)
+    } else if scenario.equals("front") {
+        front_scenario(&ns, &proc, &fd)
     } else if scenario.equals("wait") {
         wait_scenario(&ns, &proc, &fd)
     } else if scenario.equals("zombie") {

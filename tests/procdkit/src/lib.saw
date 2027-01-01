@@ -20,6 +20,10 @@ static_assert(nsproto.BODY_BYTES == PIPE_BODY_BYTES, "the wire's body is the ker
 /// takes (signal n is bit n - 1).
 public static IGNORED: Atomic<Int> = Atomic(0)
 
+/// The group the spawns that follow join when their flags ask for one
+/// (`FLAG_SETPGROUP`): 0 makes each lead a group of its own.
+public static PGROUP: Atomic<Int> = Atomic(0)
+
 /// What a call that no server answered reads as.
 public static NO_ANSWER: Int = 255
 
@@ -248,7 +252,7 @@ public func send_block(proc: &PipeInlet, handles: &var PipeHandles, flags: UInt3
         lend_piece(&var areas, taken, piece)
         var errno = 0
         if taken == 0 {
-            let req = ProcRequest.SpawnBegin(flags, 0, 0, UInt64.from(truncating: IGNORED.load()), 0o022, 0, 0, length, arg_bytes, fd_count)
+            let req = ProcRequest.SpawnBegin(flags, PGROUP.load(), 0, UInt64.from(truncating: IGNORED.load()), 0o022, 0, 0, length, arg_bytes, fd_count)
             let r = call(&proc, &req, &var handles, &areas)
             errno = answered(&r, ProcOp.SpawnBegin).0
         } else {
@@ -781,6 +785,29 @@ public func serve_hold(waiter: &Waiter) -> (String, PipeRequest?) {
         }
     }
     ("", None)
+}
+
+/// The next line of a sink, held as `serve_hold` holds it, or the fence: the
+/// Event attached to the waiter under `fence`, which the caller signals once
+/// it has let every thread that can run do so. `true` for the fence. A line the
+/// child wrote before the Event was signalled is in the waiter before it, so
+/// that it comes first.
+public func serve_hold_or_fence(waiter: &Waiter, fence: UInt) -> (Bool, String, PipeRequest?) {
+    while true {
+        let wake = try waiter.wait() catch { return (false, "", None) }
+        if wake.key == fence { return (true, "", None) }
+        if kind_gone(&wake) { return (false, "", None) }
+        var w = move wake
+        let (_, what) = (move w).open()
+        match what {
+            case Message(m, r) -> {
+                let (line, request) = sink_hold(move m, move r)
+                if request.is_some() { return (false, line, move request) }
+            },
+            case _ -> {},
+        }
+    }
+    (false, "", None)
 }
 
 /// Answers the write `serve_hold` held, which is `line`.

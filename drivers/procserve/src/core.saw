@@ -186,9 +186,9 @@
 //! by `procd` and its death is not reported.
 
 import procproto.{ARG_MAX, BlockInfo, Areas, BEGIN_HANDLES, BLOCK_HEADER_BYTES, BLOCK_MAX, Errno,
-                  FD_RECORD_BYTES, FD_ROOM, FLAG_EXEC, FLAG_NOSPAWN, FLAG_SETPGROUP,
+                  FD_RECORD_BYTES, FD_ROOM, FLAG_EXEC, FLAG_FOREGROUND, FLAG_NOSPAWN, FLAG_SETPGROUP,
                   FLAG_SETSID, PROCS_KEPT, PROCS_MAX, PROGRAM_NAME_BYTES, ProcRequest,
-                  RECORD_EXEC, RECORD_HEADER_BYTES, RECORD_INIT, RECORD_NOSPAWN, RecordHeader, Reply,
+                  RECORD_EXEC, RECORD_FOREGROUND, RECORD_HEADER_BYTES, RECORD_INIT, RECORD_NOSPAWN, RecordHeader, Reply,
                   SIGNAL_MAX, SPAWN_PENDING_MAX, STATUS_CONTINUED, TtyAnswer, TtyKind, WAIT_IGNORED,
                   WAITS_HELD_MAX, WCONTINUED, WNOHANG, WNOWAIT, WUNTRACED, ZOMBIES_MAX, piece_len,
                   status_signaled, status_stopped}
@@ -927,9 +927,16 @@ extension Procd<H: Host> {
             return refuse(Errno.EINVAL)
         }
         let exec = (b.flags & FLAG_EXEC) != 0
-        let known = FLAG_EXEC | FLAG_SETPGROUP | FLAG_SETSID | FLAG_NOSPAWN
+        let known = FLAG_EXEC | FLAG_SETPGROUP | FLAG_SETSID | FLAG_NOSPAWN | FLAG_FOREGROUND
         let exclusive = FLAG_SETPGROUP | FLAG_SETSID | FLAG_NOSPAWN
         if (b.flags & ~known) != 0 || (exec && (b.flags & exclusive) != 0) {
+            self.release_slice(&handles)
+            return refuse(Errno.EINVAL)
+        }
+        // A process that starts in the front needs a group of its own to put
+        // there: one that leads it, not one it joins.
+        let leads = (b.flags & FLAG_SETSID) != 0 || ((b.flags & FLAG_SETPGROUP) != 0 && b.pgroup == 0)
+        if (b.flags & FLAG_FOREGROUND) != 0 && not leads {
             self.release_slice(&handles)
             return refuse(Errno.EINVAL)
         }
@@ -1207,6 +1214,7 @@ extension Procd<H: Host> {
         var record_flags: UInt32 = 0
         if exec { record_flags = record_flags | RECORD_EXEC }
         if not may_spawn { record_flags = record_flags | RECORD_NOSPAWN }
+        if (self.spawns[c].flags & FLAG_FOREGROUND) != 0 { record_flags = record_flags | RECORD_FOREGROUND }
         if self.spawn_is_init(c, exec, pid) { record_flags = record_flags | RECORD_INIT }
         let header = RecordHeader(flags: record_flags, pid: pid,
                                   ppid: parent, pgid: group.pgid, sid: group.sid,

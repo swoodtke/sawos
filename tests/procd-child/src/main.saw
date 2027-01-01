@@ -13,6 +13,18 @@
 //!     connection whether pid 3 is there, from a thread on the second core,
 //!     says when it has seen it, then says when it has seen it gone;
 //!   - `bigarg`: says the length and last byte of its third argument;
+//!   - `count`, `countfirst`, `counthup`, `countstops`: compute for ever, a line
+//!     after each burst that the parent answers when it likes; `countfirst` says
+//!     `first instruction` before its first burst, `counthup` asks `procd` to end
+//!     it at `SIGHUP`, `countstops` to stop it at the three stop signals;
+//!   - `stopexec`: begins an exec into `count`, and lets its parent signal it in
+//!     the middle of it;
+//!   - `stopgroup`: says it is ready and, once it is answered, sends `SIGSTOP`
+//!     to the group of its third argument and says how many of it run;
+//!   - `stopbefore`: sends the request to begin an exec of `count` as the next
+//!     thing it does once a line is answered, so that a signal its parent sends
+//!     then is served first;
+//!   - `front`: says whether its record asks to start in the front;
 //!   - `exec`: begins an exec of `execd` and says so, waits for the fence
 //!     `procd` posts to its signal pipe, lets its parent send it a signal
 //!     (which `procd` holds), and goes on;
@@ -81,7 +93,7 @@
 import sos.{AttachMode, BootHandle, BootHandleKind, BootSet, MapAccess, MemoryRight, PipeAreas, PipeHandles,
             PipeInlet, PipeOutlet, PipeReply, PipeRequest, PoolRight, ProcessRight, QuotaKind, SosStatus,
             SystemRight, PIPE_BODY_BYTES}
-import procproto.{FD_ROOM, FLAG_EXEC, PROCS_MAX, ProcOp, SPAWN_PENDING_MAX, WAITS_HELD_MAX, ProcRequest, RECORD_EXEC, SignalMessage, status_exited,
+import procproto.{FD_ROOM, FLAG_EXEC, PROCS_MAX, ProcOp, SPAWN_PENDING_MAX, WAITS_HELD_MAX, ProcRequest, RECORD_EXEC, RECORD_FOREGROUND, SignalMessage, status_exited,
                   TAG_NAMESPACE, TAG_PIPED,
                   TAG_POOL, TAG_PROC, TAG_RECORD, TAG_SIGNALS, fd_tag, read_record}
 import hogkit
@@ -249,6 +261,8 @@ struct Facts {
     exec_after: Bool,
     /// Whether the record says this image replaced another.
     exec: Bool,
+    /// Whether the record says it is to start in the front.
+    foreground: Bool,
     /// The record's nanoseconds from the monotonic clock to the realtime one.
     clock_offset: Int64,
 }
@@ -641,6 +655,142 @@ func mode_hello(facts: &Facts, set: &var BootSet, fd: &PipeInlet?) -> Int {
     }
     return EXIT_OK
 
+}
+
+/// `front`: says whether its record asks for the front.
+@inline(never)
+func mode_front(facts: &Facts, fd: &PipeInlet?) -> Int {
+    if facts.foreground {
+        procdkit.say(&fd, "child: its record says to start in the front")
+    } else {
+        procdkit.say(&fd, "child: its record does not say to start in the front")
+    }
+    EXIT_OK
+}
+
+/// The signals `count`'s variants hand to `procd`: `SIGHUP`, whose default ends
+/// the process, and the three stops, which `procd` takes as it takes its own.
+static SIGHUP_BIT: UInt64 = 1 << 0
+static STOPS_BITS: UInt64 = (1 << 19) | (1 << 20) | (1 << 21)
+
+/// How many ticks a `count` makes at most: a program whose parent has gone
+/// must not compute for ever.
+static TICKS_MAX: Int = 1_000_000
+
+unsafe static var BURST: Int = 0
+
+/// `count`: computes for ever in bursts, each followed by one line, `child:
+/// tick N`, which it waits for the parent to answer: it is never ahead of its
+/// parent by more than the line it waits in, so that what it did is what the
+/// parent has been told. The variants first hand `procd` what it is to do
+/// with signals (`counthup`, `countstops`) or say that they have run
+/// (`countfirst`), which is the first thing they do.
+@inline(never)
+func mode_count(first: Bool, handed: UInt64, stops: UInt64, set: &var BootSet,
+                fd: &PipeInlet?) unsafe -> Int {
+    if handed != 0 || stops != 0 {
+        guard var proc_rec = set.take(TAG_PROC) else { return EXIT_FAILED }
+        guard let proc = proc_rec.take_inlet() else { return EXIT_FAILED }
+        let answer = procdkit.ask(&proc, &ProcRequest.Default(handed, 0, 0, 0, stops), ProcOp.Default)
+        if answer.errno != 0 {
+            procdkit.say(&fd, "FAILED: child: Default is answered {answer.errno}")
+            return EXIT_FAILED
+        }
+    }
+    if first { procdkit.say(&fd, "child: first instruction") }
+    var n = 0
+    while n < TICKS_MAX {
+        var i = 0
+        while i < 2000 {
+            BURST = BURST + i
+            i = i + 1
+        }
+        n = n + 1
+        procdkit.say(&fd, "child: tick {n}")
+    }
+    EXIT_FAILED
+}
+
+/// `stopexec`: begins an exec into `count` and lets its parent signal it in the
+/// middle, as `exec` does, and then carries the exec out.
+@inline(never)
+func mode_stopexec(set: &var BootSet, fd: &PipeInlet?) -> Int {
+    guard var ns_rec = set.take(TAG_NAMESPACE) else { return EXIT_FAILED }
+    guard let ns = ns_rec.take_inlet() else { return EXIT_FAILED }
+    guard var proc_rec = set.take(TAG_PROC) else { return EXIT_FAILED }
+    guard let proc = proc_rec.take_inlet() else { return EXIT_FAILED }
+    var argv = Vector<String>()
+    try! argv.push("/bin/child")
+    try! argv.push("count")
+    let begun = procdkit.begin(&ns, &proc, &argv, FLAG_EXEC, 0, true, 0)
+    if begun != 0 {
+        procdkit.say(&fd, "FAILED: child: the exec is begun")
+        return EXIT_FAILED
+    }
+    procdkit.say(&fd, "child: exec begun")
+    // This line is answered once the parent has sent its signal.
+    procdkit.say(&fd, "child: the signal is sent")
+    let sibling = try fd!.mint() catch { return EXIT_FAILED }
+    let fds = procdkit.spawn_fd(&proc, move sibling)
+    if fds != 0 {
+        procdkit.say(&fd, "FAILED: child: the exec's fds are carried")
+        return EXIT_FAILED
+    }
+    let go = procdkit.spawn_go(&proc)
+    procdkit.say(&fd, "FAILED: child: the exec returned {go.0}")
+    return EXIT_FAILED
+}
+
+/// `stopgroup`: says it is ready, and once it is answered asks `procd` to send
+/// `SIGSTOP` to the group named by its third argument, which is a request from
+/// a process that has no spawn half built, and says how many of its members
+/// are not stopped.
+@inline(never)
+func mode_stopgroup(facts: &Facts, set: &var BootSet, fd: &PipeInlet?) -> Int {
+    guard var proc_rec = set.take(TAG_PROC) else { return EXIT_FAILED }
+    guard let proc = proc_rec.take_inlet() else { return EXIT_FAILED }
+    procdkit.say(&fd, "child: ready")
+    let runs = procdkit.ask(&proc, &ProcRequest.KillGroupRuns(facts.number, 19), ProcOp.KillGroupRuns)
+    if runs.errno != 0 {
+        procdkit.say(&fd, "FAILED: child: KillGroupRuns is answered {runs.errno}")
+        return EXIT_FAILED
+    }
+    procdkit.say(&fd, "child: the group runs {runs.id}")
+    EXIT_OK
+}
+
+/// `stopbefore`: holds the image it will exec, says so, and begins the exec as
+/// the next thing it does, so that the request to begin it is sent before its
+/// parent's signal, sent once the line is answered, has been served.
+@inline(never)
+func mode_stopbefore(set: &var BootSet, fd: &PipeInlet?) -> Int {
+    guard var ns_rec = set.take(TAG_NAMESPACE) else { return EXIT_FAILED }
+    guard let ns = ns_rec.take_inlet() else { return EXIT_FAILED }
+    guard var proc_rec = set.take(TAG_PROC) else { return EXIT_FAILED }
+    guard let proc = proc_rec.take_inlet() else { return EXIT_FAILED }
+    var argv = Vector<String>()
+    try! argv.push("/bin/child")
+    try! argv.push("count")
+    var handles = PipeHandles.none()
+    if not procdkit.image_handles(&ns, "/bin/child", &var handles) {
+        procdkit.say(&fd, "FAILED: child: the image is asked for")
+        return EXIT_FAILED
+    }
+    procdkit.say(&fd, "child: exec next")
+    let begun = procdkit.begin_with(&proc, &var handles, &argv, FLAG_EXEC, 0, true, 0)
+    if begun != 0 {
+        procdkit.say(&fd, "FAILED: child: the exec is begun")
+        return EXIT_FAILED
+    }
+    let sibling = try fd!.mint() catch { return EXIT_FAILED }
+    let fds = procdkit.spawn_fd(&proc, move sibling)
+    if fds != 0 {
+        procdkit.say(&fd, "FAILED: child: the exec's fds are carried")
+        return EXIT_FAILED
+    }
+    let go = procdkit.spawn_go(&proc)
+    procdkit.say(&fd, "FAILED: child: the exec returned {go.0}")
+    return EXIT_FAILED
 }
 
 /// `execd` and `execdone`: what the image an exec made finds.
@@ -1039,7 +1189,7 @@ func main() unsafe -> Int {
     let base = try mapping.base() catch { return EXIT_FAILED }
     let len = try mapping.len() catch { return EXIT_FAILED }
     var facts = Facts(pid: 0, ppid: 0, pgid: 0, sid: 0, argc: 0, envc: 0, fds: 0, mode: "hello", number: 0,
-                      third_len: 0, third_last: 0, exec_after: false, exec: false, clock_offset: 0)
+                      third_len: 0, third_last: 0, exec_after: false, exec: false, foreground: false, clock_offset: 0)
     var refused = false
     borrow let bytes = (base as UnsafePointer<UInt8>)[0..(len as Int)] {
         match read_record(&bytes) {
@@ -1050,6 +1200,7 @@ func main() unsafe -> Int {
                 facts.pgid = h.pgid
                 facts.sid = h.sid
                 facts.exec = (h.flags & RECORD_EXEC) != 0
+                facts.foreground = (h.flags & RECORD_FOREGROUND) != 0
                 facts.clock_offset = h.clock_offset
                 facts.argc = view.block.argc
                 facts.envc = view.block.envc
@@ -1076,6 +1227,30 @@ func main() unsafe -> Int {
     }
     if facts.mode.equals("execdone") || facts.mode.equals("execd") {
         return mode_execd(&facts, &var set, &fd)
+    }
+    if facts.mode.equals("front") {
+        return mode_front(&facts, &fd)
+    }
+    if facts.mode.equals("count") {
+        return mode_count(false, 0, 0, &var set, &fd)
+    }
+    if facts.mode.equals("countfirst") {
+        return mode_count(true, 0, 0, &var set, &fd)
+    }
+    if facts.mode.equals("counthup") {
+        return mode_count(false, SIGHUP_BIT, 0, &var set, &fd)
+    }
+    if facts.mode.equals("countstops") {
+        return mode_count(false, 0, STOPS_BITS, &var set, &fd)
+    }
+    if facts.mode.equals("stopgroup") {
+        return mode_stopgroup(&facts, &var set, &fd)
+    }
+    if facts.mode.equals("stopbefore") {
+        return mode_stopbefore(&var set, &fd)
+    }
+    if facts.mode.equals("stopexec") {
+        return mode_stopexec(&var set, &fd)
     }
     if facts.mode.equals("exec") {
         return mode_exec(&facts, &var set, &fd)

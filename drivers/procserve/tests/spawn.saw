@@ -1,8 +1,8 @@
 // A spawn through the whole sequence: pids, the tree, groups and sessions,
 // the child's state, the block's pieces, and what a spawn that fails shows.
 
-import procproto.{ARG_MAX, Areas, BLOCK_MAX, Errno, FD_ROOM, FLAG_EXEC, RECORD_HEADER_BYTES, read_record,
-                  FLAG_SETPGROUP, FLAG_SETSID, ProcRequest, Reply}
+import procproto.{ARG_MAX, Areas, BLOCK_MAX, Errno, FD_ROOM, FLAG_EXEC, FLAG_FOREGROUND, RECORD_FOREGROUND, RECORD_HEADER_BYTES,
+                  read_record, FLAG_SETPGROUP, FLAG_SETSID, ProcRequest, Reply}
 import procserve.bench.{Plan, Rig}
 import procserve.core.{PID_LIMIT}
 
@@ -415,6 +415,43 @@ func a_clock_offset_is_told_to_any_connection() {
     clean(&r, "clock offset")
 }
 
+func a_child_may_ask_to_start_in_the_front() {
+    var r = Rig.new()
+    let a = r.boot()
+    let conn = r.conn_of(a)
+    let plain = r.spawn(conn, &Plan.minimal(), FLAG_SETPGROUP)
+    check(r.is_ok(&plain), "a child that leads a group")
+    let plain_record = try! read_record(&r.core.host.made[1].record)
+    check((plain_record.header.flags & RECORD_FOREGROUND) == 0, "is not in front unless it asks")
+    let front = r.spawn(conn, &Plan.minimal(), FLAG_SETPGROUP | FLAG_FOREGROUND)
+    check(r.is_ok(&front), "one that asks to start in the front, in a group of its own")
+    let record = try! read_record(&r.core.host.made[2].record)
+    check((record.header.flags & RECORD_FOREGROUND) != 0, "is told so by its record")
+    let session = r.spawn(conn, &Plan.minimal(), FLAG_SETSID | FLAG_FOREGROUND)
+    check(r.is_ok(&session), "a session's leader may too")
+    let leader = try! read_record(&r.core.host.made[3].record)
+    check((leader.header.flags & RECORD_FOREGROUND) != 0, "and is told")
+}
+
+func a_start_in_the_front_needs_a_group_to_lead() {
+    var r = Rig.new()
+    let a = r.boot()
+    let conn = r.conn_of(a)
+    let none = r.spawn(conn, &Plan.minimal(), FLAG_FOREGROUND)
+    check(r.errno(&none) == Errno.EINVAL, "no group of its own")
+    clean(&r, "foreground alone")
+    var plan = Plan.minimal()
+    plan.pgroup = 1
+    let joined = r.spawn(conn, &plan, FLAG_SETPGROUP | FLAG_FOREGROUND)
+    check(r.errno(&joined) == Errno.EINVAL, "a group it joins, not leads")
+    clean(&r, "foreground in a joined group")
+    let b = r.child_of(a)
+    let cb = r.conn_of(b)
+    let exec = r.spawn(cb, &Plan.minimal(), FLAG_EXEC | FLAG_FOREGROUND)
+    check(r.errno(&exec) == Errno.EINVAL, "an exec")
+    clean(&r, "exec and foreground")
+}
+
 func main() {
     the_first_program_is_pid_one()
     the_child_gets_the_state_the_plan_declared()
@@ -433,6 +470,8 @@ func main() {
     setpgroup_zero_makes_a_group_the_child_leads()
     setsid_makes_a_session_the_child_leads()
     flags_that_mean_nothing_are_refused()
+    a_child_may_ask_to_start_in_the_front()
+    a_start_in_the_front_needs_a_group_to_lead()
     an_unknown_or_closed_connection_is_esrch()
     the_pid_counter_refuses_to_wrap()
     group_and_session_ops_follow_posix()
