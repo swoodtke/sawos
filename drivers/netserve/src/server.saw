@@ -636,14 +636,14 @@ struct Io<M: Shared, L: Link> {
     fault: RingError?,
     owners: [Owner; UDP_SOCKETS],
     incoming: Vector<Incoming>,
-    dhcp_in: Inbox,
+    dhcp_in: Box<Inbox>,
     /// The datagram the last frame brought for a socket of the socket server
     /// (`SockCore`), and the stack's id of that socket: handed to the core
     /// before its next `settle`. A frame brings at most one datagram, and so
     /// does each datagram a client's `Send` names: `drain` leaves the next
     /// one in its ring while this place is full (`drain_stopped`), and
     /// `settle_turns` drains again once it has been handed over.
-    socks_in: Inbox,
+    socks_in: Box<Inbox>,
     socks_id: UInt8,
     /// A `drain` stopped at a datagram for want of `socks_in`'s place.
     drain_stopped: Bool,
@@ -727,10 +727,10 @@ extension Io<M: Shared, L: Link>: Sink {
             case Datagram(id, from) -> {
                 if ((self.socks_udp >> (id as UInt32)) & 1) != 0 {
                     self.socks_id = id
-                    return self.socks_in.put(&data, from)
+                    return self.socks_in.value().put(&data, from)
                 }
                 let owner = self.owners[id as Int]
-                if owner.conn == OWNER_DHCP { return self.dhcp_in.put(&data, from) }
+                if owner.conn == OWNER_DHCP { return self.dhcp_in.value().put(&data, from) }
                 if owner.conn < 0 { return SinkError.Full }
                 if owner.socket == RESOLVE_SLOT {
                     return self.incoming[owner.conn].dns.put(&data, from)
@@ -863,6 +863,45 @@ public struct Server<M: Shared, L: Link> {
 
 extension Server<M: Shared, L: Link>: NoCopy {}
 
+/// An inbox on the heap, made in a frame of its own.
+@inline(never)
+func boxed_inbox() -> Box<Inbox> {
+    try! Box<Inbox>.make(Inbox.empty())
+}
+
+/// The connections' places, each made in a frame of its own that is gone
+/// before the next, so that the server is built of parts and none is held
+/// twice on the worker's stack. The list is as long as it will be from the
+/// start: one that grew would leave its shorter selves as holes in the heap.
+@inline(never)
+func client_slots<M: Shared>(count: Int) -> Vector<Client<M>> {
+    var list = try! Vector<Client<M>>(capacity: count)
+    var i = 0
+    while i < count {
+        try! list.push(fresh_client<M>())
+        i = i + 1
+    }
+    move list
+}
+
+@inline(never)
+func fresh_client<M: Shared>() -> Client<M> { Client<M>.fresh() }
+
+/// What the connections were handed and keep, made as the places are.
+@inline(never)
+func incoming_slots(count: Int) -> Vector<Incoming> {
+    var list = try! Vector<Incoming>(capacity: count)
+    var i = 0
+    while i < count {
+        try! list.push(fresh_incoming())
+        i = i + 1
+    }
+    move list
+}
+
+@inline(never)
+func fresh_incoming() -> Incoming { Incoming.empty() }
+
 /// A stack on the heap, made in a frame of its own: the table of connections
 /// is built there and moved into its box, and the frame is gone before anything
 /// else is made.
@@ -954,17 +993,11 @@ extension Server<M: Shared, L: Link> {
             k = k + 1
         }
         stack.value().port_secret(&port_key)
-        var list = Vector<Client<M>>()
-        var incoming = Vector<Incoming>()
-        var i = 0
-        while i < clients {
-            try! list.push(Client<M>.fresh())
-            try! incoming.push(Incoming.empty())
-            i = i + 1
-        }
+        let list = client_slots<M>(clients)
+        let incoming = incoming_slots(clients)
         let io = Io(dev: dev, link: move link, link_up: false, lost: false, fault: None,
                     owners: [Owner.none(); UDP_SOCKETS], incoming: move incoming,
-                    dhcp_in: Inbox.empty(), socks_in: Inbox.empty(), socks_id: 0, drain_stopped: false,
+                    dhcp_in: boxed_inbox(), socks_in: boxed_inbox(), socks_id: 0, drain_stopped: false,
                     socks_udp: 0, counts: Counts.zero(),
                     tx_owed: SlotRange(first: 0, count: 0),
                     rx_owed: SlotRange(first: 0, count: 0))
@@ -1304,10 +1337,10 @@ extension Server<M: Shared, L: Link> {
     /// sockets, which the stack handed to the sink, before the core settles
     /// and answers the reads and polls it satisfies.
     func hand_datagram(&var self, core: &var SockCore) {
-        if not self.io.socks_in.full { return }
-        let _ = core.udp_in(self.io.socks_id, self.io.socks_in.from,
-                            &self.io.socks_in.data[..self.io.socks_in.len])
-        self.io.socks_in.full = false
+        if not self.io.socks_in.value().full { return }
+        let _ = core.udp_in(self.io.socks_id, self.io.socks_in.value().from,
+                            &self.io.socks_in.value().data[..self.io.socks_in.value().len])
+        self.io.socks_in.value().full = false
     }
 
     /// `frames`, with `core` settled after each frame and after what follows.
@@ -1480,11 +1513,11 @@ extension Server<M: Shared, L: Link> {
     func dhcp_step(&var self, now: UInt64) {
         guard let held = self.dhcp else { return }
         var client = held
-        if self.io.dhcp_in.full {
-            self.io.dhcp_in.full = false
+        if self.io.dhcp_in.value().full {
+            self.io.dhcp_in.value().full = false
             // A reply the client refuses changes nothing.
-            let step = try client.receive(now, &self.io.dhcp_in.data[..self.io.dhcp_in.len],
-                                          self.io.dhcp_in.from.addr) catch { dhcp.Step.Idle }
+            let step = try client.receive(now, &self.io.dhcp_in.value().data[..self.io.dhcp_in.value().len],
+                                          self.io.dhcp_in.value().from.addr) catch { dhcp.Step.Idle }
             self.dhcp_took(step, now)
         }
         var out: [UInt8; dhcp.MESSAGE_BYTES] = [0; dhcp.MESSAGE_BYTES]
@@ -2008,7 +2041,7 @@ extension Server<M: Shared, L: Link> {
             // A datagram for a socket of the socket server waits in its ring
             // while the place the stack hands it over in is taken.
             let next = self.clients[conn].claims[self.clients[conn].claim_head]
-            if self.io.socks_in.full && next != NO_SOCKET &&
+            if self.io.socks_in.value().full && next != NO_SOCKET &&
                self.clients[conn].sockets[next as Int].kind == Kind.Udp {
                 self.io.drain_stopped = true
                 return

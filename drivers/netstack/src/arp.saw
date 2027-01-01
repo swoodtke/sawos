@@ -233,9 +233,11 @@ struct Waiting {
     frame: [UInt8; MAX_FRAME_BYTES],
 }
 
-/// The frames waiting on resolutions, oldest first.
-public struct Pending {
-    private slots: [Waiting; PENDING_FRAMES],
+/// The frames waiting on resolutions, oldest first. The slots are on the heap:
+/// they are most of the stack's bytes, which is built and moved where it is
+/// made.
+public struct Pending: NoCopy {
+    private slots: Vector<Waiting>,
     /// How many of the slots, from the first, hold a frame.
     private count: Int,
     /// How long a frame waits before it is dropped: `PENDING_TIMEOUT_MS`
@@ -243,13 +245,30 @@ public struct Pending {
     private timeout_ms: UInt64,
 }
 
+/// The slots of a queue, each made on its own, in a frame that is gone before
+/// the next. A failure to allocate them stops the server, as that of its other
+/// tables does.
+@inline(never)
+func waiting_slots() -> Vector<Waiting> {
+    var slots = try! Vector<Waiting>(capacity: PENDING_FRAMES)
+    var i = 0
+    while i < PENDING_FRAMES {
+        try! slots.push(free_waiting())
+        i = i + 1
+    }
+    move slots
+}
+
+@inline(never)
+func free_waiting() -> Waiting {
+    Waiting(next_hop: Ipv4Addr.unspecified(), queued_at: 0, requested_at: 0, len: 0,
+            frame: [0; MAX_FRAME_BYTES])
+}
+
 extension Pending {
     /// No frames.
     public static func empty() -> Pending {
-        Pending(slots: [Waiting(next_hop: Ipv4Addr.unspecified(), queued_at: 0,
-                                requested_at: 0, len: 0,
-                                frame: [0; MAX_FRAME_BYTES]); PENDING_FRAMES],
-                count: 0, timeout_ms: PENDING_TIMEOUT_MS)
+        Pending(slots: waiting_slots(), count: 0, timeout_ms: PENDING_TIMEOUT_MS)
     }
 
     /// Makes a frame wait `ms` for its next hop before it is dropped. Only
