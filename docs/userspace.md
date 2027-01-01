@@ -580,9 +580,30 @@ server serves. `File.lock`, `try_lock` and `unlock` are `flock`'s exclusive
 lock on the file's description (std has no shared one), served by the servers
 that serve locks (`Lock` above): `lock` waits on a thread of the offloaded calls
 while its task parks, and a file closed is `InvalidArgument` as on a Mac. There
-are no symbolic links, and no owner. `tests/std-files` is a program
+are symbolic links where a server has them (below), and no owner. `tests/std-files` is a program
 that works on files, built for the host and for arm64, and the case that runs
 both holds the two outputs equal.
+
+**Symbolic links.** A server answers a path that comes to a link with the link's
+text and what is left of the path (`nsproto`), and the core asks again from the
+top with the path the text makes: a relative text from the directory the link is
+in, an absolute one from the root, so a link may lead into another server's
+tree. The 41st link of one path is `ELOOP`. A path with no link is the one
+request it always was. `lstat`, `unlink`, `rmdir`, `rename`, `link`, `readlink`
+and `symlink` do not follow the last name, nor does `O_NOFOLLOW` (`ELOOP`) or an
+exclusive create (`EEXIST`); a name with a `/` after it does, and is the
+directory the link leads to. A `..` after a name asks for the path before it
+first, since the name may be a link (`a/..` is the directory above `a`'s target);
+a path with no such `..` is made as before. The working directory and
+`realpath` are the path with the links followed. A name in a directory a
+descriptor holds that is a link is followed by the directory's own path
+(`ELOOP` for a directory that has none), and a walk that holds directories open
+and does not follow (`remove_all`) takes a link for no directory and removes the
+name. A `rename` or `link` the namespace refuses `EXDEV` because two paths were
+in two servers as they were sent asks for the directories that hold the two names
+with their links followed, and goes again once with the paths those make. What a
+server says of a link is checked before it is used: a word that is no cut of
+the path is `EIO`.
 
 **Its tasks wait on descriptors through one reactor.** A task that waits for a
 pipe, the terminal or a device asks the server one `Poll`, which the server holds
@@ -731,7 +752,7 @@ for under `/dev/term`, so in an image that mounts `ttyd` elsewhere there is no r
 mode; there are no sessions, so whoever has a terminal's descriptor may set its
 foreground group; and a group that nobody has is taken.
 
-**What it does not have.** There are no symbolic links. A lock on the file of a
+**What it does not have.** A lock on the file of a
 server that keeps no locks (a pipe) is `Unsupported`. Sockets are not served: the
 runtime's `Saw.toml` names every group of the ABI's it serves and leaves
 `network` out, so a program that names a socket is refused by the build at its
@@ -830,8 +851,8 @@ may be done with a file, its mode, its times (keep, now or an instant for each),
 a second name, which a path and a name in a held directory may make a pair of
 (the directory that holds the path's name is opened for the call), the creation
 mask, which is read without being set, and the kind of a descriptor, which is a
-terminal when its server says so. A system with no users takes owner 0 and -1,
-and has no symbolic links: `-Unsupported`. The output lock's try
+terminal when its server says so. A system with no users takes owner 0 and -1.
+The output lock's try
 (`__saw_rt_output_try_lock`) is refused while another thread holds the lock or a
 claim or a panic is outstanding.
 

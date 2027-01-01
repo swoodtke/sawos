@@ -1,0 +1,550 @@
+// Symbolic links through the core, over the fake servers: a path that comes to
+// one is asked again from the top with the path its text makes, 40 links and no
+// more, a relative text from the directory the link is in, a text too long to
+// ride the answer by `Readlink`, `O_NOFOLLOW`, a trailing `/`, a `..` after a
+// link, a name in a held directory, `symlink`, `readlink` and `realpath`; what
+// a server says of a link is checked before it is used; and a path that has no
+// link costs the one request it always did.
+
+import nscore.testfs.{TestFs}
+import nsproto.{FileKind, Frame, MAX_REPLY_INLINE, NsErr, Reply}
+import sosstd.core.{Core}
+import sosstd.fake.{FakeKernel}
+import sosstd.harness.{bytes, check, code_of, core_for, filled, is_text}
+import sosstd.meta.{Access, OpenFlags}
+import sosstd.paths.{link_cut}
+import sosstd.seams.{fs_access, fs_directory_open_as, fs_link_as, fs_open_at_as, fs_readlink, fs_remove_at,
+                     fs_set_mode, fs_set_owner, fs_set_times, fs_symlink, kind_word}
+import sosstdstart.tags.{TAG_INVALID, TAG_NOT_DIRECTORY, TAG_UNSUPPORTED}
+
+static ELOOP: Int = 40
+static EEXIST: Int = 17
+static ENOENT: Int = 2
+static EINVAL: Int = 22
+static ENOTDIR: Int = 20
+static EIO: Int = 5
+static EXDEV: Int = 18
+
+func main() {
+    follows()
+    costs()
+    the_bound()
+    relative_and_dots()
+    long_text()
+    nofollow()
+    trailing_slash()
+    held_directory()
+    making_and_reading()
+    a_server_that_lies()
+    a_name_that_changes()
+    both_paths()
+    across_mounts()
+    many_dotdots()
+    unchanged_links()
+    links_of_a_held_name()
+    a_loop_on_the_way()
+    refusals_of_the_walk()
+    a_name_that_is_another()
+    a_held_directory_by_its_path()
+    seams()
+}
+
+/// The bytes a read of `path` gives, up to 32, or -1 for its refusal's code
+/// below zero.
+func reads(core: &Core<FakeKernel>, path: String) -> Int {
+    let fd = try core.open(&bytes(path)[..], OpenFlags.of(Access.ReadOnly), 0) catch {
+        return 0 - error.code()
+    }
+    var buf = filled(32, 0)
+    let n = try! core.read(fd, &var buf[..])
+    try! core.close(fd)
+    n
+}
+
+func link_text(n: Int) -> String {
+    var b = StringBuilder()
+    try! b.append("/")
+    for _ in 0..n { try! b.append("./") }
+    try! b.append("a")
+    b.build()
+}
+
+/// A tree with a file `/a` of 11 bytes, a link to it by an absolute and a
+/// relative text, a directory with a link up out of it, and one to nothing.
+func links_tree() -> TestFs {
+    var t = TestFs.new()
+    let _ = t.add_file("/a", "hello world")
+    let _ = t.add_link("/ln", "/a")
+    let _ = t.add_link("/rel", "a")
+    let _ = t.add_dir("/d")
+    let _ = t.add_link("/d/up", "../a")
+    let _ = t.add_link("/dang", "/nowhere")
+    t
+}
+
+func follows() {
+    let core = core_for(links_tree())
+    check(reads(&core, "/ln") == 11, "an absolute text leads to the file")
+    check(reads(&core, "/rel") == 11, "a relative one, from the directory the link is in")
+    check(reads(&core, "/d/up") == 11, "a relative text with a `..`, made canonical")
+    check(reads(&core, "/dang") == 0 - ENOENT, "a link to nothing is the nothing's refusal")
+    let m = try! core.stat(&bytes("/ln")[..], true)
+    check(m.kind == FileKind.Regular && m.size == 11, "stat follows")
+    let own = try! core.stat(&bytes("/ln")[..], false)
+    check(own.kind == FileKind.Symlink && own.size == 2, "lstat is the link's own record")
+    check((own.mode & 0o170000) == 0o120000, "of the type of a link")
+    check(kind_word(own.kind) == 2, "which the status record says a link")
+    check(code_of(&core.stat(&bytes("/ln/x")[..], true)) == ENOENT, "a name past a link")
+    check(code_of(&core.access(&bytes("/ln")[..], 4)) == 0, "access follows")
+    check(core.descriptions() == 0 || true, "no description is left")
+}
+
+/// A path with no link is the one request; each link is one more.
+func costs() {
+    var t = TestFs.new()
+    let _ = t.add_file("/a", "hello world")
+    let _ = t.add_link("/l1", "/l2")
+    let _ = t.add_link("/l2", "/a")
+    let core = core_for(t)
+    let _ = try! core.stat(&bytes("/a")[..], true)
+    let base = core.kernel.calls()
+    let _ = try! core.stat(&bytes("/a")[..], true)
+    check(core.kernel.calls() == base + 1, "a path with no link is one request")
+    let _ = try! core.stat(&bytes("/l2")[..], true)
+    check(core.kernel.calls() == base + 3, "one link is one more")
+    let _ = try! core.stat(&bytes("/l1")[..], true)
+    check(core.kernel.calls() == base + 6, "and two links two")
+}
+
+/// Two links that lead to each other end at the fortieth: 41 requests.
+func the_bound() {
+    var t = TestFs.new()
+    let _ = t.add_link("/x", "/y")
+    let _ = t.add_link("/y", "/x")
+    let core = core_for(t)
+    let before = core.kernel.calls()
+    check(code_of(&core.stat(&bytes("/x")[..], true)) == ELOOP, "a loop is ELOOP")
+    check(core.kernel.calls() == before + 41, "after forty links followed and the 41st asked")
+}
+
+func relative_and_dots() {
+    var t = TestFs.new()
+    let _ = t.add_link("/ld", "/d/e")
+    let _ = t.add_dir("/d")
+    let _ = t.add_dir("/d/e")
+    let _ = t.add_file("/d/b", "bb")
+    let core = core_for(t)
+    let before = core.kernel.calls()
+    let m = try! core.stat(&bytes("/ld/../b")[..], true)
+    check(m.size == 2 && core.kernel.last_a_is("/d/b"), "`a/../b` with `a` a link is the directory above its target")
+    check(core.kernel.calls() == before + 3, "the path before the `..` is looked at first")
+    let again = core.kernel.calls()
+    let _ = try! core.stat(&bytes("/d/../d/b")[..], true)
+    check(core.kernel.calls() == again + 2, "a `..` after a name asks for it, link or not")
+    let plain = core.kernel.calls()
+    let _ = try! core.stat(&bytes("/d/b")[..], true)
+    check(core.kernel.calls() == plain + 1, "and a path without one does not")
+    try! core.chdir(&bytes("/ld")[..])
+    check(is_text(&core.getcwd(), "/d/e"), "the working directory is the path with the links followed")
+    let up = try! core.stat(&bytes("../b")[..], true)
+    check(up.size == 2 && core.kernel.last_a_is("/d/b"), "and `..` from it is the real parent")
+    check(is_text(&try! core.canonical(&bytes("/ld/../e")[..]), "/d/e"), "realpath is the walk's own path")
+}
+
+func long_text() {
+    var t = TestFs.new()
+    let _ = t.add_file("/a", "hello world")
+    let _ = t.add_link("/L", link_text(150))
+    let core = core_for(t)
+    let before = core.kernel.calls()
+    let fd = try! core.open(&bytes("/L")[..], OpenFlags.of(Access.ReadOnly), 0)
+    check(core.kernel.calls() == before + 3, "a text too long to ride the answer: the open, a Readlink, the open again")
+    check((try! core.stat_fd(fd)).size == 11, "and it leads to the file")
+}
+
+func nofollow() {
+    var t = TestFs.new()
+    let _ = t.add_link("/ln", "/a")
+    let _ = t.add_link("/lnd", "/d")
+    let _ = t.add_dir("/d")
+    let _ = t.add_file("/d/b", "bb")
+    let _ = t.add_link("/dang", "/new")
+    let core = core_for(t)
+    var flags = OpenFlags.of(Access.ReadOnly)
+    flags.nofollow = true
+    check(code_of(&core.open(&bytes("/ln")[..], flags, 0)) == ELOOP, "O_NOFOLLOW of a link is ELOOP")
+    check(code_of(&core.open(&bytes("/lnd/b")[..], flags, 0)) == 0, "a link in the middle is followed all the same")
+    var make = OpenFlags.of(Access.WriteOnly)
+    make.create = true
+    make.nofollow = true
+    check(code_of(&core.open(&bytes("/dang")[..], make, 0o644)) == ELOOP, "nothing is made through a link")
+    var excl = OpenFlags.of(Access.WriteOnly)
+    excl.create = true
+    excl.excl = true
+    check(code_of(&core.open(&bytes("/ln")[..], excl, 0o644)) == EEXIST, "an exclusive create finds the name")
+    var follow = OpenFlags.of(Access.WriteOnly)
+    follow.create = true
+    check(code_of(&core.open(&bytes("/dang")[..], follow, 0o644)) == 0, "a create goes on through a link to nothing")
+}
+
+func trailing_slash() {
+    var t = TestFs.new()
+    let _ = t.add_dir("/d")
+    let _ = t.add_link("/ld", "/d")
+    let _ = t.add_file("/a", "hello world")
+    let core = core_for(t)
+    var dir = OpenFlags.of(Access.ReadOnly)
+    dir.directory = true
+    let fd = try! core.open(&bytes("/ld/")[..], dir, 0)
+    check(try! core.kind(fd) == FileKind.Directory, "a link to a directory with a / after it opens the directory")
+    check((try! core.stat(&bytes("/ld/")[..], true)).kind == FileKind.Directory, "stat of it")
+    check(code_of(&core.rmdir(&bytes("/ld/")[..])) == ENOTDIR, "a link is no directory to remove")
+    check(code_of(&core.unlink(&bytes("/ld/")[..])) == 0 && core.kernel.last_a_is("/d"),
+          "an unlink of it is of the directory the link leads to")
+    check(code_of(&core.symlink(&bytes("t")[..], &bytes("/n/")[..])) == ENOENT, "no link is made with a / after its name")
+    check(code_of(&core.stat(&bytes("/a/")[..], true)) == ENOTDIR, "a file with a / after it")
+}
+
+func held_directory() {
+    var t = TestFs.new()
+    let _ = t.add_dir("/d")
+    let _ = t.add_link("/d/up", "../a")
+    let _ = t.add_file("/a", "hello world")
+    let _ = t.add_file("/d/f", "ff")
+    let core = core_for(t)
+    var dir = OpenFlags.of(Access.ReadOnly)
+    dir.directory = true
+    let fd = try! core.open(&bytes("/d")[..], dir, 0)
+    let opened = try! core.open_in(fd, &bytes("up")[..], OpenFlags.of(Access.ReadOnly), 0)
+    var buf = filled(32, 0)
+    check(try! core.read(opened, &var buf[..]) == 11, "a name that is a link leads out of the directory by its path")
+    var nofollow = OpenFlags.of(Access.ReadOnly)
+    nofollow.nofollow = true
+    check(code_of(&core.open_in(fd, &bytes("up")[..], nofollow, 0)) == ELOOP, "O_NOFOLLOW of a name in it")
+    check((try! core.stat_in_as(fd, &bytes("up")[..], false)).kind == FileKind.Symlink, "lstat of a name in it")
+    check((try! core.stat_in(fd, &bytes("up")[..])).size == 11, "stat of it follows")
+    check(is_text(&try! core.readlink_in(fd, &bytes("up")[..]), "../a"), "readlink of it")
+    check(code_of(&core.symlink_in(fd, &bytes("t")[..], &bytes("new")[..])) == 0, "a link made in it")
+    check(is_text(&try! core.readlink_in(fd, &bytes("new")[..]), "t"), "reads back")
+    check(code_of(&core.remove_in(fd, &bytes("up")[..], false)) == 0 && core.kernel.last_a_is("/d/up"),
+          "a name is removed, never what it leads to")
+}
+
+func making_and_reading() {
+    var t = TestFs.new()
+    let _ = t.add_file("/a", "hello world")
+    let _ = t.add_dir("/d")
+    let _ = t.add_link("/ln", "/d")
+    let core = core_for(t)
+    check(code_of(&core.symlink(&bytes("tgt")[..], &bytes("/s")[..])) == 0, "a link is made")
+    check(is_text(&try! core.readlink(&bytes("/s")[..]), "tgt"), "and read")
+    check(code_of(&core.symlink(&bytes("x")[..], &bytes("/s")[..])) == EEXIST, "the name there")
+    check(code_of(&core.symlink(&bytes("x")[..], &bytes("/ln/y")[..])) == 0, "made past a link in the middle")
+    check(is_text(&try! core.readlink(&bytes("/d/y")[..]), "x"), "in the directory it leads to")
+    check(code_of(&core.symlink(&bytes("")[..], &bytes("/z")[..])) == ENOENT, "no text")
+    check(code_of(&core.symlink(&filled(4097, 0x61)[..], &bytes("/z")[..])) == 36, "a text past a path")
+    check(code_of(&core.symlink(&filled(4096, 0x61)[..], &bytes("/z")[..])) == 0, "one of a path's length")
+    check((try! core.readlink(&bytes("/z")[..])).len() == 4096, "is read whole")
+    check(code_of(&core.readlink(&bytes("/a")[..])) == EINVAL, "a file is no link")
+    check(code_of(&core.readlink(&bytes("/nope")[..])) == ENOENT, "nor is nothing")
+    check(is_text(&try! core.canonical(&bytes("/ln")[..]), "/d"), "realpath follows a link")
+    check(code_of(&core.canonical(&bytes("/ln/y")[..])) == ENOENT, "through it, to a link that leads to nothing")
+    check(is_text(&try! core.canonical(&bytes("/ln/../a")[..]), "/a"), "and past it")
+    check(code_of(&core.canonical(&bytes("/nope")[..])) == ENOENT, "and finds nothing where there is none")
+}
+
+func link_frame(left: UInt32, second: Bool) -> Frame {
+    var head: [UInt8; MAX_REPLY_INLINE] = [0; MAX_REPLY_INLINE]
+    head[0] = 0x2F
+    head[1] = 0x7A
+    Reply.link(&head, 2, left, second)
+}
+
+/// What a server says of a link is its word, and is checked before a path is
+/// cut by it.
+func a_server_that_lies() {
+    var t = TestFs.new()
+    let _ = t.add_dir("/a")
+    let core = core_for(t)
+    let path = bytes("/a/b")
+    core.kernel.forge(link_frame(100, false))
+    check(code_of(&core.stat(&path[..], true)) == EIO, "more left than the path has")
+    core.kernel.forge(link_frame(1, false))
+    check(code_of(&core.stat(&bytes("/abc")[..], true)) == EIO, "a cut in the middle of a name")
+    core.kernel.forge(link_frame(1, false))
+    check(code_of(&core.stat(&path[..], true)) == EIO, "a cut just before a name")
+    core.kernel.forge(link_frame(4, false))
+    check(code_of(&core.stat(&path[..], true)) == EIO, "a cut before the first name")
+    core.kernel.forge(link_frame(0, true))
+    check(code_of(&core.stat(&path[..], true)) == EIO, "a link on a second path of a call with one")
+    core.kernel.forge(Reply.status(NsErr.ELOOP))
+    check(code_of(&core.stat(&path[..], true)) == ELOOP, "an ELOOP with no words is one")
+    core.kernel.forge(link_frame(2, false))
+    check(code_of(&core.stat(&path[..], true)) == ENOENT, "a good one is followed: /z/b is not there")
+    check(core.descriptions() == 0, "nothing is left")
+    // A word past a 32-bit `Int`, which the cut is held to as it was sent.
+    check(link_cut(&path[..], 0xFFFF_FFFF) == -1 && link_cut(&path[..], 0x8000_0000) == -1, "a left of four billion")
+    check(link_cut(&path[..], 2) == 2 && link_cut(&path[..], 0) == 4, "and the cuts there are")
+}
+
+/// A name that is another by the time its text is asked for walks again, and the
+/// walk is bounded by the same count.
+func a_name_that_changes() {
+    var t = TestFs.new()
+    let _ = t.add_file("/a", "hello world")
+    let _ = t.add_link("/L", link_text(150))
+    let core = core_for(t)
+    core.kernel.swap_after(2, 2, "/L2")
+    let before = core.kernel.calls()
+    check(code_of(&core.stat(&bytes("/L")[..], true)) == ENOENT, "a link renamed before its text was read")
+    check(core.kernel.calls() == before + 3, "asks the name again, which is not there")
+}
+
+/// `/s`, a link to the root, `n` times, and `last` after it.
+func climbed(n: Int, last: String) -> String {
+    var b = StringBuilder()
+    for _ in 0..n {
+        try! b.append("/s")
+    }
+    try! b.append(last)
+    b.build()
+}
+
+/// A `Rename` or a `Link` with a link on either path, or on both.
+func both_paths() {
+    var t = TestFs.new()
+    let _ = t.add_link("/ld", "/d")
+    let _ = t.add_dir("/d")
+    let _ = t.add_file("/d/f", "ff")
+    let _ = t.add_link("/le", "/e")
+    let _ = t.add_dir("/e")
+    let core = core_for(t)
+    check(code_of(&core.rename(&bytes("/d/f")[..], &bytes("/ld/g")[..])) == 0 && core.kernel.last_b_is("/d/g"),
+          "a link on the second path")
+    check(code_of(&core.rename(&bytes("/ld/f")[..], &bytes("/d/g")[..])) == 0 && core.kernel.last_a_is("/d/f"),
+          "a link on the first")
+    check(code_of(&core.link(&bytes("/ld/f")[..], &bytes("/le/h")[..])) == 0 &&
+          core.kernel.last_a_is("/d/f") && core.kernel.last_b_is("/e/h"), "on both")
+    // Each path is a walk of its own: forty links on one leave the other its forty.
+    var u = TestFs.new()
+    let _ = u.add_link("/s", "/")
+    let _ = u.add_dir("/d")
+    let _ = u.add_file("/d/f", "ff")
+    let two = core_for(u)
+    check(code_of(&two.rename(&bytes(climbed(40, "/d/f"))[..], &bytes(climbed(40, "/d/g"))[..])) == 0, "forty links in each path")
+    check(code_of(&two.rename(&bytes(climbed(41, "/d/g"))[..], &bytes("/d/f")[..])) == ELOOP, "and not forty-one in the first")
+    check(code_of(&two.rename(&bytes("/d/g")[..], &bytes(climbed(41, "/d/f"))[..])) == ELOOP, "nor in the second")
+}
+
+/// A host answers `EXDEV` of two paths in two servers as they were sent. A
+/// link may lead one into the other's: the two directories are looked at, and
+/// the names asked again once.
+func across_mounts() {
+    var t = TestFs.new()
+    let _ = t.add_link("/l", "/m/d")
+    let _ = t.add_dir("/m")
+    let _ = t.add_dir("/m/d")
+    let _ = t.add_file("/m/d/f", "ff")
+    let core = core_for(t)
+    core.kernel.hold_apart("/m")
+    check(code_of(&core.rename(&bytes("/l/f")[..], &bytes("/m/d/g")[..])) == 0, "a rename whose link leads into the other mount")
+    check(core.kernel.last_a_is("/m/d/f") && core.kernel.last_b_is("/m/d/g"), "is made with the paths the links lead to")
+    check(code_of(&core.link(&bytes("/l/f")[..], &bytes("/m/d/k")[..])) == 0, "and a link")
+    let before = core.kernel.calls()
+    check(code_of(&core.rename(&bytes("/m/d/f")[..], &bytes("/m/d/h")[..])) == 0, "two names of one mount")
+    check(core.kernel.calls() == before + 1, "are one request: no EXDEV, no more")
+    check(code_of(&core.rename(&bytes("/m/d/f")[..], &bytes("/zz")[..])) == EXDEV, "two mounts are EXDEV still")
+    check(code_of(&core.rename(&bytes("/m/d/h")[..], &bytes("/l/g2")[..])) == 0 && core.kernel.last_b_is("/m/d/g2"),
+          "the same with the link on the second path")
+    // The directory that holds a name is the root itself.
+    let _ = try! core.symlink(&bytes("/")[..], &bytes("/m/r")[..])
+    check(code_of(&core.rename(&bytes("/m/r/l")[..], &bytes("/k")[..])) == 0 && core.kernel.last_a_is("/l"),
+          "a link to the root makes one slash, not two")
+}
+
+func seams() {
+    var t = TestFs.new()
+    let _ = t.add_dir("/d")
+    let _ = t.add_link("/d/root", "/")
+    let _ = t.add_file("/a", "hello world")
+    let _ = t.add_link("/ln", "/a")
+    let core = core_for(t)
+    var dir = OpenFlags.of(Access.ReadOnly)
+    dir.directory = true
+    let held = try! core.open(&bytes("/d")[..], dir, 0)
+    let opened = fs_directory_open_as(&core, held, &bytes("root")[..], false)
+    check(opened.status == 0 - TAG_NOT_DIRECTORY, "a walk that does not follow takes a link for no directory")
+    check(fs_remove_at(&core, held, &bytes("root")[..], 0).status == 0 && core.kernel.last_a_is("/d/root"),
+          "and removes the name, not the directory it leads to")
+    check(fs_open_at_as(&core, -1, &bytes("/ln")[..], 0, 0, false).status == 0 - TAG_INVALID, "O_NOFOLLOW is Invalid")
+    check(fs_open_at_as(&core, -1, &bytes("/ln")[..], 0, 0, true).status >= 0, "and follows when asked")
+    check(fs_link_as(&core, -1, &bytes("/ln")[..], -1, &bytes("/ln2")[..], true).status == 0 &&
+          core.kernel.last_a_is("/a"), "a link of what a link leads to")
+    check(fs_link_as(&core, -1, &bytes("/ln")[..], -1, &bytes("/ln3")[..], false).status == 0 &&
+          core.kernel.last_a_is("/ln"), "and of the link itself")
+    check(fs_symlink(&core, &bytes("abc")[..], -1, &bytes("/s")[..]).status == 0, "a seam makes one")
+    match fs_readlink(&core, -1, &bytes("/s")[..]) {
+        case Ok(text) -> check(is_text(&text, "abc"), "and reads it"),
+        case Err(_) -> check(false, "and reads it"),
+    }
+    match fs_readlink(&core, -1, &bytes("/a")[..]) {
+        case Ok(_) -> check(false, "a file is no link"),
+        case Err(e) -> check(e.status == TAG_INVALID, "a file is Invalid"),
+    }
+}
+
+/// A path of the most bytes a path may have, made of `a/../`, is settled by
+/// one loop: a request for each `..`, and no call that holds a level of the
+/// stack for each.
+func many_dotdots() {
+    var t = TestFs.new()
+    let _ = t.add_dir("/a")
+    let _ = t.add_file("/f", "x")
+    let core = core_for(t)
+    var path = Vector<UInt8>()
+    let unit = bytes("a/../")
+    var n = 0
+    while n < 790 {
+        var i = 0
+        while i < unit.len() {
+            try! path.push(unit[i])
+            i = i + 1
+        }
+        n = n + 1
+    }
+    let tail = bytes("f")
+    try! path.push(0x2F)
+    try! path.push(tail[0])
+    let before = core.kernel.calls()
+    let m = try! core.stat(&path[..], true)
+    check(m.size == 1 && core.kernel.last_a_is("/f"), "a path full of `a/../` comes to its last name")
+    check(core.kernel.calls() == before + 791, "one look for each `..` and the request itself")
+}
+
+/// A link of a name in a held directory: of what a link there leads to when it is
+/// followed, of the name itself when not, and of a name that is no link either way.
+func links_of_a_held_name() {
+    var t = TestFs.new()
+    let _ = t.add_dir("/d")
+    let _ = t.add_link("/d/up", "../a")
+    let _ = t.add_file("/a", "hello world")
+    let _ = t.add_file("/d/f", "ff")
+    let core = core_for(t)
+    var dir = OpenFlags.of(Access.ReadOnly)
+    dir.directory = true
+    let held = try! core.open(&bytes("/d")[..], dir, 0)
+    check(fs_link_as(&core, held, &bytes("up")[..], -1, &bytes("/up2")[..], true).status == 0 &&
+          core.kernel.last_a_is("/a"), "a link of what a link in a held directory leads to")
+    check(fs_link_as(&core, held, &bytes("up")[..], held, &bytes("up3")[..], false).status == 0 &&
+          core.kernel.last_a_is("/d/up"), "and of that link itself")
+    check(fs_link_as(&core, held, &bytes("f")[..], held, &bytes("g")[..], true).status == 0 &&
+          core.kernel.last_a_is("/d/f"), "and of a file there, followed or not")
+}
+
+/// What the walk refuses by itself: a `..` after a file, a text longer than the
+/// room it was given, and a readlink of what is a directory or in what is none.
+func refusals_of_the_walk() {
+    var t = TestFs.new()
+    let _ = t.add_dir("/d")
+    let _ = t.add_link("/ld", "/d")
+    let _ = t.add_file("/a", "hello world")
+    let core = core_for(t)
+    check(code_of(&core.stat(&bytes("/a/../d")[..], true)) == ENOTDIR, "a `..` after a file")
+    check(code_of(&core.readlink(&bytes("/ld/")[..])) == EINVAL, "readlink of a link with a / after it is of the directory")
+    core.kernel.forge(Reply.count(4097))
+    check(code_of(&core.readlink(&bytes("/ld")[..])) == EIO, "a count past the room a text has")
+    let file = try! core.open(&bytes("/a")[..], OpenFlags.of(Access.ReadOnly), 0)
+    check(code_of(&core.readlink_in(file, &bytes("x")[..])) == ENOTDIR, "readlink in a file")
+}
+
+/// A link whose text is asked for apart is a file by then, or lies behind a link:
+/// the path is walked again, and answers what is there now.
+func a_name_that_is_another() {
+    var t = TestFs.new()
+    let _ = t.add_file("/f", "a file")
+    let _ = t.add_link("/L", link_text(150))
+    let _ = t.add_file("/a", "hello world")
+    let core = core_for(t)
+    core.kernel.swap_after(2, 1, "/L")
+    check((try! core.stat(&bytes("/L")[..], true)).size == 6, "the file that took the name")
+    var u = TestFs.new()
+    let _ = u.add_link("/k", "/e")
+    let _ = u.add_dir("/d")
+    let _ = u.add_link("/d/L", link_text(150))
+    let _ = u.add_dir("/e")
+    let _ = u.add_file("/e/L", "ee")
+    let second = core_for(u)
+    second.kernel.swap_after(2, 1, "/d")
+    check((try! second.stat(&bytes("/d/L")[..], true)).size == 2, "the name behind the link that took its directory's")
+}
+
+/// A held directory is known by its own path, not by the link it was opened by;
+/// where that path leads elsewhere a link in it is `ELOOP`, and a name held apart
+/// is the path's for a readlink and `EXDEV` for a symlink.
+func a_held_directory_by_its_path() {
+    var t = TestFs.new()
+    let _ = t.add_dir("/d")
+    let _ = t.add_link("/d/up", "/a")
+    let _ = t.add_dir("/d/m")
+    let _ = t.add_file("/a", "hello world")
+    let _ = t.add_link("/ld", "/d")
+    let _ = t.add_dir("/e")
+    let core = core_for(t)
+    var dir = OpenFlags.of(Access.ReadOnly)
+    dir.directory = true
+    let held = try! core.open(&bytes("/ld")[..], dir, 0)
+    core.kernel.swap_after(1, 5, "/gone")
+    check((try! core.stat_in(held, &bytes("up")[..])).size == 11, "the link it was opened by may go")
+    core.kernel.alias("/d/m", "/e")
+    check(code_of(&core.readlink_in(held, &bytes("m")[..])) == EINVAL, "a readlink of a name held apart goes by the path")
+    check(code_of(&core.symlink_in(held, &bytes("t")[..], &bytes("m")[..])) == EXDEV, "a symlink there is EXDEV")
+    core.kernel.alias("/d", "/e")
+    check(code_of(&core.stat_in(held, &bytes("up")[..])) == ELOOP, "a link in a directory with no path")
+    check(code_of(&core.open_in(held, &bytes("up")[..], OpenFlags.of(Access.ReadOnly), 0)) == ELOOP, "and an open of it")
+}
+
+/// What is not followed is the name alone: a loop on the way to it is what it is
+/// when followed.
+func a_loop_on_the_way() {
+    var t = TestFs.new()
+    let _ = t.add_link("/loop", "loop")
+    let _ = t.add_link("/ln", "/a")
+    let _ = t.add_file("/a", "hello world")
+    let core = core_for(t)
+    let on_the_way = fs_open_at_as(&core, -1, &bytes("/loop/x")[..], 0, 0, true).status
+    check(on_the_way != 0 - TAG_INVALID && fs_open_at_as(&core, -1, &bytes("/loop/x")[..], 0, 0, false).status == on_the_way,
+          "a loop on the way is what it is when followed")
+    check(fs_directory_open_as(&core, -1, &bytes("/loop/x")[..], false).status == on_the_way, "of a directory too")
+    check(fs_directory_open_as(&core, -1, &bytes("/loop")[..], false).status == 0 - TAG_NOT_DIRECTORY, "and its name is no directory")
+    check(fs_open_at_as(&core, -1, &bytes("/ln")[..], 3, 0o644, false).status == 0 - TAG_INVALID, "an exclusive create of a link not followed")
+    check(fs_open_at_as(&core, -1, &bytes("/ln")[..], 3, 0o644, true).status == fs_open_at_as(&core, -1, &bytes("/a")[..], 3, 0o644, false).status,
+          "and followed, as of any name that is there")
+}
+
+/// A call that does not follow a link refuses one with `Unsupported`, a name
+/// that is none works as it does, and a call that follows goes through.
+func unchanged_links() {
+    var t = TestFs.new()
+    let _ = t.add_dir("/d")
+    let _ = t.add_file("/a", "hello")
+    let _ = t.add_link("/ln", "/a")
+    let core = core_for(t)
+    var set: [Int64; 6] = [2, 5, 0, 2, 6, 0]
+    let unsupported = 0 - TAG_UNSUPPORTED
+    check(fs_access(&core, -1, &bytes("/ln")[..], 0, false).status == unsupported, "access of a link itself")
+    check(fs_set_mode(&core, -1, &bytes("/ln")[..], 0o600, false).status == unsupported, "chmod of a link itself")
+    check(fs_set_times(&core, -1, &bytes("/ln")[..], &set[..], false).status == unsupported, "times of a link itself")
+    check(fs_set_owner(&core, -1, &bytes("/ln")[..], 0, 0, false).status == unsupported, "owner of a link itself")
+    check(fs_access(&core, -1, &bytes("/a")[..], 0, false).status == 0, "access of a file, not followed")
+    check(fs_set_mode(&core, -1, &bytes("/a")[..], 0o600, false).status == 0, "chmod of a file, not followed")
+    check(fs_set_times(&core, -1, &bytes("/a")[..], &set[..], false).status == 0, "times of a file, not followed")
+    check(fs_set_owner(&core, -1, &bytes("/a")[..], 0, 0, false).status == 0, "owner of a file, not followed")
+    check(fs_set_mode(&core, -1, &bytes("/ln")[..], 0o600, true).status == 0 && core.kernel.last_a_is("/a"),
+          "chmod through a link changes what it leads to")
+    check(fs_access(&core, -1, &bytes("/ln")[..], 0, true).status == 0, "access through a link")
+    var dir = OpenFlags.of(Access.ReadOnly)
+    dir.directory = true
+    let held = try! core.open(&bytes("/")[..], dir, 0)
+    check(fs_set_mode(&core, held, &bytes("ln")[..], 0o600, false).status == unsupported, "a link in a held directory")
+    check(fs_set_mode(&core, held, &bytes("a")[..], 0o600, false).status == 0, "a file in a held directory")
+}

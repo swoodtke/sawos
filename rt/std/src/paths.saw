@@ -3,8 +3,11 @@
 //!
 //! Every server takes a canonical absolute path, so a path is made one before
 //! it is sent: a relative path is joined to the working directory, and its `.`
-//! and `..` components are resolved lexically, which is sound because no name
-//! is a symbolic link. A `..` at the root stays there, a repeated `/` is one,
+//! and `..` components are resolved lexically, which is sound where the name a
+//! `..` takes off is no symbolic link: the working directory is a path with the
+//! links followed, and a path with a `..` after a name that was not looked at
+//! has that name looked at first (`real_dotdot`, and `Core.settle_in`). A `..`
+//! at the root stays there, a repeated `/` is one,
 //! and a trailing `/` is dropped. A component over `NAME_MAX` bytes or a result
 //! over `PATH_MAX - 1` bytes is `ENAMETOOLONG`; an empty path is `ENOENT`; a
 //! NUL is `EINVAL`.
@@ -12,6 +15,9 @@
 //! What the canonical path drops, a `/` at the end of the path, still says
 //! something: the path names a directory, and a file there is `ENOTDIR`
 //! (`names_directory`). The canonical path's table does not change for it.
+//! The one place the fact is lost is a link whose text ends in `/` and ends
+//! the path: the path the walk makes is canonical, so `l -> file/` opens the
+//! file where Linux says `ENOTDIR`.
 
 import nsproto.{NAME_MAX, NsErr, PATH_MAX}
 import sosstd.errors.{IoError}
@@ -127,6 +133,107 @@ public func absolute(cwd: &[UInt8], rel: &[UInt8]) -> Result<Vector<UInt8>, IoEr
         try out.push(SLASH) catch {
             return IoError.of(NsErr.ENOMEM)
         }
+    }
+    return move out
+}
+
+// -----------------------------------------------------------------------------
+// Links
+// -----------------------------------------------------------------------------
+
+/// The most links one path walk follows: the 41st is `ELOOP`.
+public static HOPS_MAX: Int = 40
+
+/// Where the first `..` of `rel` that takes off a name this path has not
+/// looked at begins, or -1. A name before it may be a link, and `a/..` is then
+/// not the directory `rel` is joined to, so the path before it is looked at
+/// first (`Core.settle`). A `..` that takes off a component of the working
+/// directory, which is a path with no link in it, or the root's, is not one:
+/// every other path is made lexically, as it was before links.
+public func real_dotdot(rel: &[UInt8]) -> Int {
+    var pending = 0
+    var i = 0
+    while i < rel.len() {
+        while i < rel.len() && rel[i] == SLASH {
+            i = i + 1
+        }
+        if i >= rel.len() {
+            break
+        }
+        var j = i
+        while j < rel.len() && rel[j] != SLASH {
+            j = j + 1
+        }
+        let n = j - i
+        if n == 1 && rel[i] == DOT {
+            // The directory itself.
+        } else if n == 2 && rel[i + 1] == DOT && rel[i] == DOT {
+            if pending > 0 {
+                return i
+            }
+        } else {
+            pending = pending + 1
+        }
+        i = j
+    }
+    -1
+}
+
+/// Where the name of the link a server answered ends in `abs`, the path that
+/// was sent: `left` bytes before its end, which a server says. A `left` that
+/// is more than the path has, or that cuts it anywhere but after a whole name
+/// (not in the middle of one, and not before the first), is no cut: -1. It is
+/// held to the path as the word it is, which a 32-bit `Int` may not hold.
+public func link_cut(abs: &[UInt8], left: UInt32) -> Int {
+    if (left as UInt64) > (abs.len() as UInt64) {
+        return -1
+    }
+    let cut = abs.len() - (left as Int)
+    if cut < 2 || abs[0] != SLASH || abs[cut - 1] == SLASH {
+        return -1
+    }
+    if cut < abs.len() && abs[cut] != SLASH {
+        return -1
+    }
+    cut
+}
+
+/// Where the last `/` of `abs[0..cut]` is: the end of the directory that
+/// holds the name that ends at `cut`. The root's is 0.
+public func dir_end(abs: &[UInt8], cut: Int) -> Int {
+    var at = cut
+    while at > 0 && abs[at - 1] != SLASH {
+        at = at - 1
+    }
+    if at > 0 {
+        at = at - 1
+    }
+    at
+}
+
+/// The path a link makes: its `text` if that is absolute, else the text in the
+/// directory that holds the link, then what was left of the path after the
+/// link's name (`abs` from `cut` on). It has still to be made canonical.
+public func joined(abs: &[UInt8], cut: Int, text: &[UInt8]) -> Result<Vector<UInt8>, IoError> {
+    var out = Vector<UInt8>()
+    if text.len() == 0 || text[0] != SLASH {
+        let at = dir_end(&abs, cut)
+        var i = 0
+        while i < at {
+            try out.push(abs[i]) catch { return IoError.of(NsErr.ENOMEM) }
+            i = i + 1
+        }
+        try out.push(SLASH) catch { return IoError.of(NsErr.ENOMEM) }
+    }
+    var k = 0
+    while k < text.len() {
+        try out.push(text[k]) catch { return IoError.of(NsErr.ENOMEM) }
+        k = k + 1
+    }
+    var m = cut
+    while m < abs.len() {
+        try out.push(abs[m]) catch { return IoError.of(NsErr.ENOMEM) }
+        m = m + 1
     }
     return move out
 }

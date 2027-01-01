@@ -44,11 +44,14 @@ name = "trailing-on-path"
 why = "an unlink, access or chmod of a file named with a `/` goes through"
 test = "trailing"
 file = "src/core.saw"
-old = '''        if names_directory(&rel) {
-            let _ = try self.directory_or(&rel)
+old = '''
+        if names_directory(&rel) {
+            var hops = 0
+            let (real, _via, _record) = try self.real_dir(&rel, &var hops)
+            return try self.walked(move real, &req, &var hops)
         }
 '''
-new = ''''''
+new = ""
 
 [[mutant]]
 name = "trailing-rename"
@@ -84,23 +87,25 @@ name = "trailing-canonical"
 why = "the canonical path of a file named with a `/` is answered"
 test = "trailing"
 file = "src/core.saw"
-old = '''let _ = try self.stat(&path, true)
-        return move abs'''
-new = '''let _ = try self.stat(&abs[..], true)
-        return move abs'''
+old = '''
+        if names_directory(&path) {
+            let (real, _via, _record) = try self.real_dir(&path, &var hops)
+            return move real
+        }
+        let abs'''
+new = "        let abs"
 
 [[mutant]]
 name = "trailing-kind"
 why = "a directory check that finds a file lets it by"
 test = "trailing"
 file = "src/core.saw"
-old = '''        if record.kind != FileKind.Directory {
+old = '''
+        if record.kind != FileKind.Directory {
             return IoError.of(NsErr.ENOTDIR)
         }
-        return record
-'''
-new = '''        return record
-'''
+        let same'''
+new = "        let same"
 
 [[mutant]]
 name = "trailing-slash-end"
@@ -242,8 +247,8 @@ name = "made-file-mode-is-0"
 why = "the permission bits of a file made are 0"
 test = "files"
 file = "src/core.saw"
-old = "        Prepared(path: move path, mode: (mode & ~self.umask) & PERM_BITS)\n    }\n\n    func path_of(&self, rel: &[UInt8]) -> Result<Vector<UInt8>, IoError> {\n        absolute(&self.cwd[..], &rel)"
-new = "        Prepared(path: move path, mode: 0)\n    }\n\n    func path_of(&self, rel: &[UInt8]) -> Result<Vector<UInt8>, IoError> {\n        absolute(&self.cwd[..], &rel)"
+old = "(mode & ~self.umask) & PERM_BITS }"
+new = "0 }"
 
 [[mutant]]
 name = "path-nul-let-through"
@@ -398,8 +403,8 @@ name = "umask-not-applied"
 why = "a file or directory is made with the caller's mode, whole"
 test = "names"
 file = "src/core.saw"
-old = "Prepared(path: move path, mode: (mode & ~self.umask) & PERM_BITS)"
-new = "Prepared(path: move path, mode: mode & PERM_BITS)"
+old = "(mode & ~self.umask) & PERM_BITS }"
+new = "mode & PERM_BITS }"
 
 [[mutant]]
 name = "stat-ignores-follow"
@@ -699,8 +704,8 @@ name = "made-mode-keeps-file-type"
 why = "a mode keeps bits above the permission bits"
 test = "names"
 file = "src/core.saw"
-old = "Prepared(path: move path, mode: (mode & ~self.umask) & PERM_BITS)"
-new = "Prepared(path: move path, mode: mode & ~self.umask)"
+old = "(mode & ~self.umask) & PERM_BITS }"
+new = "mode & ~self.umask }"
 
 [[mutant]]
 name = "chmod-keeps-file-type"
@@ -1362,19 +1367,33 @@ new = "    value == -1 || (value >= 0 && value <= 4294967295)"
 
 [[mutant]]
 name = "seams-symlink-made"
-why = "a symbolic link is made"
-test = "seams"
+why = "a link made is said not to be"
+test = "links"
 file = "src/seams.saw"
-old = "    Answer.tag(TAG_UNSUPPORTED)\n}\n\n/// The text of a link"
-new = "    Answer.ok(0)\n}\n\n/// The text of a link"
+old = '''
+            match core.symlink(&text, &path) {
+                case Ok(_) -> return Answer.ok(0),'''
+new = '''
+            match core.symlink(&text, &path) {
+                case Ok(_) -> return Answer.tag(TAG_UNSUPPORTED),'''
 
 [[mutant]]
 name = "seams-readlink-file"
 why = "a file that is there is not found as a link"
-test = "seams"
+test = "links"
 file = "src/seams.saw"
-old = "        return Answer(status: TAG_INVALID, code: 0)"
-new = "        return Answer(status: TAG_NOT_FOUND, code: 0)"
+old = '''
+            match core.readlink(&path) {
+                case Ok(text) -> return move text,
+                case Err(e) -> {
+                    let said = Answer.failed(&e)
+                    return Answer(status: 0 - said.status, code: said.code)'''
+new = '''
+            match core.readlink(&path) {
+                case Ok(text) -> return move text,
+                case Err(e) -> {
+                    let said = Answer.failed(&e)
+                    return Answer(status: TAG_NOT_FOUND, code: said.code)'''
 
 [[mutant]]
 name = "seams-mask-asked-sets"
@@ -1510,7 +1529,9 @@ name = "held-op-exdev-refused"
 why = "a name the server holds apart is refused instead of asked by the path"
 test = "held_dirs"
 file = "src/core.saw"
-old = "                if not e.is_status(NsErr.EXDEV) || req.op == NsOp.Rename || req.op == NsOp.Link {"
+old = '''
+                if not e.is_status(NsErr.EXDEV) || req.op == NsOp.Rename || req.op == NsOp.Link ||
+                   req.op == NsOp.Symlink || req.op == NsOp.Readlink {'''
 new = "                if true {"
 
 [[mutant]]
@@ -1754,7 +1775,7 @@ new = "        let reply = try asked catch {\n            return true\n        }
 [[mutant]]
 name = "std-link-mode"
 why = "a link's mode has the type of a regular file"
-test = "links_unknown"
+test = "links"
 file = "src/meta.saw"
 old = '''
             case Symlink -> { bits = S_IFLNK },
@@ -1766,7 +1787,7 @@ new = '''
 [[mutant]]
 name = "std-link-kind-word"
 why = "a link's status record says a regular file"
-test = "links_unknown"
+test = "links"
 file = "src/seams.saw"
 old = '''
         case Symlink -> 2,
@@ -1782,3 +1803,316 @@ test = "transfers"
 file = "src/core.saw"
 old = "                self.kernel.drop_claim(claim)\n                return p.done"
 new = "                self.kernel.drop_claim(claim)\n                return cut"
+
+[[mutant]]
+name = "std-link-hops-bound"
+why = "the 41st link is followed too"
+test = "links"
+file = "src/core.saw"
+old = "        if hops >= HOPS_MAX {"
+new = "        if hops > HOPS_MAX {"
+
+[[mutant]]
+name = "std-link-hops-counted-twice"
+why = "a link followed counts for two"
+test = "links"
+file = "src/core.saw"
+old = '''
+        hops = hops + 1
+        var text = Vector<UInt8>()'''
+new = '''
+        hops = hops + 2
+        var text = Vector<UInt8>()'''
+
+[[mutant]]
+name = "std-link-left-mid-name"
+why = "a cut in the middle of a name is believed"
+test = "links"
+file = "src/paths.saw"
+old = '''
+    if cut < abs.len() && abs[cut] != SLASH {
+        return -1
+    }
+    cut'''
+new = "    cut"
+
+[[mutant]]
+name = "std-link-left-before-names"
+why = "a cut before the first name is believed"
+test = "links"
+file = "src/paths.saw"
+old = "    if cut < 2 || abs[0] != SLASH || abs[cut - 1] == SLASH {"
+new = "    if cut < 0 || abs[0] != SLASH || abs[cut - 1] == SLASH {"
+
+[[mutant]]
+name = "std-link-second-unknown"
+why = "a link on a call's one path is taken for a second path's"
+test = "links"
+file = "src/core.saw"
+old = "        if cut < 0 || l.second != second {"
+new = "        if cut < 0 {"
+
+[[mutant]]
+name = "std-link-second-path"
+why = "a link on the second path of a pair moves the first"
+test = "links"
+file = "src/core.saw"
+old = '''
+                if l.second {
+                    second = try'''
+new = '''
+                if not l.second {
+                    second = try'''
+
+[[mutant]]
+name = "std-link-nofollow"
+why = "O_NOFOLLOW goes on through a link"
+test = "links"
+file = "src/core.saw"
+old = "                        if flags.nofollow && self.names_last(&cur[..], &reply) {"
+new = "                        if false && self.names_last(&cur[..], &reply) {"
+
+[[mutant]]
+name = "std-link-nofollow-middle"
+why = "O_NOFOLLOW is ELOOP for a link in the middle too"
+test = "links"
+file = "src/core.saw"
+old = '''
+        l.left == 0
+    }'''
+new = '''
+        true
+    }'''
+
+[[mutant]]
+name = "std-link-dotdot-lexical"
+why = "a `..` after a name is taken off lexically"
+test = "links"
+file = "src/paths.saw"
+old = '''
+            if pending > 0 {
+                return i
+            }'''
+new = '''
+            if false {
+                return i
+            }'''
+
+[[mutant]]
+name = "std-link-readlink-gone"
+why = "a name that is no link by the time its text is asked for is the Readlink's refusal"
+test = "links"
+file = "src/core.saw"
+old = "                    if e.is_status(NsErr.ENOENT) || e.is_status(NsErr.EINVAL) || e.is_status(NsErr.ELOOP) {"
+new = "                    if e.is_status(NsErr.EINVAL) || e.is_status(NsErr.ELOOP) {"
+
+[[mutant]]
+name = "std-link-exdev-retry"
+why = "EXDEV is not asked again with the paths the links lead to"
+test = "links"
+file = "src/core.saw"
+old = "            if again && reply.len > 0 &&"
+new = "            if false && reply.len > 0 &&"
+
+[[mutant]]
+name = "std-link-rmdir-through-link"
+why = "rmdir of a link with a / after it removes the directory it leads to"
+test = "links"
+file = "src/core.saw"
+old = '''
+            if via {
+                return IoError.of(NsErr.ENOTDIR)'''
+new = '''
+            if false {
+                return IoError.of(NsErr.ENOTDIR)'''
+
+[[mutant]]
+name = "std-link-held-stat"
+why = "a name in a held directory that is a link is the link's refusal"
+test = "links"
+file = "src/core.saw"
+old = '''
+        if Reply.is_link(&reply) {
+            // The name is a link, and the request goes on'''
+new = '''
+        if false {
+            // The name is a link, and the request goes on'''
+
+[[mutant]]
+name = "std-link-symlink-slash"
+why = "a link is made with a / after its name"
+test = "links"
+file = "src/core.saw"
+old = '''
+        if names_directory(&path) {
+            return IoError.of(NsErr.ENOENT)
+        }
+        var hops = 0
+        var cur = try self.settled'''
+new = '''
+        var hops = 0
+        var cur = try self.settled'''
+
+[[mutant]]
+name = "std-link-text-long"
+why = "a text of 4097 bytes is made"
+test = "links"
+file = "src/core.saw"
+old = "    if text.len() > PATH_BUF {"
+new = "    if text.len() > PATH_BUF + 1 {"
+
+[[mutant]]
+name = "std-link-seam-directory"
+why = "a walk that does not follow takes a link for a directory"
+test = "links"
+file = "src/seams.saw"
+old = '''
+    if e.is_status(NsErr.ELOOP) && link_unchanged(&core, directory, &path, follow) {
+        return Answer.tag(TAG_NOT_DIRECTORY)'''
+new = '''
+    if false && link_unchanged(&core, directory, &path, follow) {
+        return Answer.tag(TAG_NOT_DIRECTORY)'''
+
+[[mutant]]
+name = "std-link-seam-link-follow"
+why = "a link of a link is of the link whatever follow says"
+test = "links"
+file = "src/seams.saw"
+old = "    if follow && existing_directory == -1 {"
+new = "    if false && existing_directory == -1 {"
+
+[[mutant]]
+name = "std-link-unchanged-path"
+why = "a call that does not follow a link finds it a file and changes what it leads to"
+test = "links"
+file = "src/seams.saw"
+old = "        match core.stat(&path, false) {\n            case Ok(m) -> return m.kind == FileKind.Symlink,"
+new = "        match core.stat(&path, true) {\n            case Ok(m) -> return m.kind == FileKind.Symlink,"
+
+[[mutant]]
+name = "std-link-unchanged-held"
+why = "a link in a held directory that a call does not follow is taken for its target"
+test = "links"
+file = "src/seams.saw"
+old = "    match core.stat_in_as(directory, &path, false) {\n        case Ok(m) -> return m.kind == FileKind.Symlink,"
+new = "    match core.stat_in_as(directory, &path, true) {\n        case Ok(m) -> return m.kind == FileKind.Symlink,"
+
+[[mutant]]
+name = "std-link-unchanged-follow"
+why = "a call that follows is refused at a link too"
+test = "links"
+file = "src/seams.saw"
+old = "    not follow && link_itself(&core, directory, &path)"
+new = "    link_itself(&core, directory, &path)"
+
+[[mutant]]
+name = "std-link-root-slash"
+why = "a name in a directory that is the root gets two slashes"
+test = "links"
+file = "src/core.saw"
+old = "if real.len() == 1 { Vector<UInt8>() } else { move real }"
+new = "move real"
+
+[[mutant]]
+name = "std-link-one-count"
+why = "two paths of a call share forty links"
+test = "links"
+file = "src/core.saw"
+old = "second = try self.next_path(&second[..], &reply, true, &var hops_to)"
+new = "second = try self.next_path(&second[..], &reply, true, &var hops)"
+
+[[mutant]]
+name = "std-link-held-link-follow"
+why = "a link of a link in a held directory is of the link whatever follow says"
+test = "links"
+file = "src/seams.saw"
+old = "    if follow && link_itself(&core, existing_directory, &existing) {"
+new = "    if false && link_itself(&core, existing_directory, &existing) {"
+
+[[mutant]]
+name = "std-link-loop-invalid"
+why = "a loop on the way to a name that is not followed is Invalid"
+test = "links"
+file = "src/seams.saw"
+old = '''
+       link_unchanged(&core, directory, &path, follow) {
+        return Answer.tag(TAG_INVALID)'''
+new = '''
+       not follow {
+        return Answer.tag(TAG_INVALID)'''
+
+[[mutant]]
+name = "std-link-exclusive-exists"
+why = "an exclusive creation that does not follow calls a link Exists"
+test = "links"
+file = "src/seams.saw"
+old = "    if (e.is_status(NsErr.ELOOP) || e.is_status(NsErr.EEXIST)) &&"
+new = "    if e.is_status(NsErr.ELOOP) &&"
+
+[[mutant]]
+name = "std-link-directory-loop"
+why = "a loop on the way to a directory is no directory"
+test = "links"
+file = "src/seams.saw"
+old = "    if e.is_status(NsErr.ELOOP) && link_unchanged(&core, directory, &path, follow) {"
+new = "    if e.is_status(NsErr.ELOOP) && not follow {"
+
+[[mutant]]
+name = "std-link-dotdot-file"
+why = "a `..` after a file is the directory that holds it"
+test = "links"
+file = "src/core.saw"
+old = '''
+            let (real, record) = try self.follow_to_real(&head[..], &var hops)
+            if record.kind != FileKind.Directory {'''
+new = '''
+            let (real, record) = try self.follow_to_real(&head[..], &var hops)
+            if false && record.kind != FileKind.Directory {'''
+
+[[mutant]]
+name = "std-link-readlink-file"
+why = "a name that is a file by the time its text is asked for is the Readlink's refusal"
+test = "links"
+file = "src/core.saw"
+old = "if e.is_status(NsErr.ENOENT) || e.is_status(NsErr.EINVAL) || e.is_status(NsErr.ELOOP) {"
+new = "if e.is_status(NsErr.ENOENT) || e.is_status(NsErr.ELOOP) {"
+
+[[mutant]]
+name = "std-link-text-count"
+why = "a count past the room is believed, and reads past the buffer"
+test = "links"
+file = "src/core.saw"
+old = "    if n > (buf.len() as UInt64) {"
+new = "    if false && n > (buf.len() as UInt64) {"
+
+[[mutant]]
+name = "std-link-exdev-second"
+why = "after EXDEV the second path stays as it was sent"
+test = "links"
+file = "src/core.saw"
+old = "                        second = move moved_second"
+new = "                        second = second.copy()"
+
+[[mutant]]
+name = "std-link-kept-path"
+why = "a directory opened by a link is known by the link's path"
+test = "links"
+file = "src/core.saw"
+old = "                        kept = cur.copy()"
+new = "                        kept = prepared.path.copy()"
+
+[[mutant]]
+name = "std-link-held-no-path"
+why = "a link in a held directory with no path is EXDEV"
+test = "links"
+file = "src/core.saw"
+old = "            let abs = try self.guarded(&lease, &name) catch { return IoError.of(NsErr.ELOOP) }\n            var hops = 0"
+new = "            let abs = try self.guarded(&lease, &name)\n            var hops = 0"
+
+[[mutant]]
+name = "std-link-dotdot-rest"
+why = "what follows a `..` is settled from the wrong place"
+test = "links"
+file = "src/core.saw"
+old = "            left = try copy_of(&left[rest..left.len()])"
+new = "            left = try copy_of(&left[at..left.len()])"

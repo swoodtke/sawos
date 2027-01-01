@@ -16,7 +16,8 @@ import sosstd.core.{Core}
 import sosstd.errors.{IoError}
 import sosstd.kernel.{Kernel}
 import sosstd.meta.{Access, Metadata, OpenFlags, TimeSpec, UTIME_NOW, UTIME_OMIT}
-import sosstdstart.tags.{TAG_INVALID, TAG_NOT_FOUND, TAG_UNSUPPORTED, tag_of}
+import nsproto.{NsErr}
+import sosstdstart.tags.{TAG_INVALID, TAG_NOT_DIRECTORY, TAG_NOT_FOUND, TAG_UNSUPPORTED, tag_of}
 
 /// How a seam ended: the status it answers, and the code to keep.
 public struct Answer {
@@ -174,7 +175,7 @@ public func fs_status<K: Kernel>(core: &Core<K>, directory: Int, path: &[UInt8],
             }
         },
         case In(fd) -> {
-            match core.stat_in(fd, &path) {
+            match core.stat_in_as(fd, &path, follow) {
                 case Ok(m) -> return Answer.ok(put_status(&m, out, count)),
                 case Err(e) -> return Answer.failed(&e),
             }
@@ -194,6 +195,27 @@ public func descriptor_status<K: Kernel>(core: &Core<K>, fd: Int, out: UnsafePoi
     }
 }
 
+/// Whether a call that does not follow a link is on one: what it would change
+/// is the link itself, which no server can do yet, so it is refused, and the
+/// file behind a link is never the one changed.
+func link_unchanged<K: Kernel>(core: &Core<K>, directory: Int, path: &[UInt8], follow: Bool) -> Bool {
+    not follow && link_itself(&core, directory, &path)
+}
+
+/// Whether the name `path` is a link itself.
+func link_itself<K: Kernel>(core: &Core<K>, directory: Int, path: &[UInt8]) -> Bool {
+    if directory == -1 {
+        match core.stat(&path, false) {
+            case Ok(m) -> return m.kind == FileKind.Symlink,
+            case Err(_) -> return false,
+        }
+    }
+    match core.stat_in_as(directory, &path, false) {
+        case Ok(m) -> return m.kind == FileKind.Symlink,
+        case Err(_) -> return false,
+    }
+}
+
 // -----------------------------------------------------------------------------
 // What may be done, and what changes a file
 // -----------------------------------------------------------------------------
@@ -201,11 +223,14 @@ public func descriptor_status<K: Kernel>(core: &Core<K>, fd: Int, out: UnsafePoi
 /// Whether the process may use the file as `wanted` says: 1 to execute, 2 to
 /// write and 4 to read, added up, or 0 for only whether it can be reached.
 public func fs_access<K: Kernel>(core: &Core<K>, directory: Int, path: &[UInt8],
-                                 wanted: Int) -> Answer {
+                                 wanted: Int, follow: Bool) -> Answer {
     if wanted < 0 || wanted > 7 {
         return Answer.tag(TAG_INVALID)
     }
     let place = try place_of(directory, &path) catch { return error }
+    if link_unchanged(&core, directory, &path, follow) {
+        return Answer.tag(TAG_UNSUPPORTED)
+    }
     let mode = UInt32.from(truncating: wanted)
     match place {
         case Path -> {
@@ -226,11 +251,14 @@ public func fs_access<K: Kernel>(core: &Core<K>, directory: Int, path: &[UInt8],
 /// Set the permission, set-user-id, set-group-id and sticky bits to `mode`,
 /// which is never masked.
 public func fs_set_mode<K: Kernel>(core: &Core<K>, directory: Int, path: &[UInt8],
-                                   mode: Int) -> Answer {
+                                   mode: Int, follow: Bool) -> Answer {
     if mode < 0 || mode > 0o7777 {
         return Answer.tag(TAG_INVALID)
     }
     let place = try place_of(directory, &path) catch { return error }
+    if link_unchanged(&core, directory, &path, follow) {
+        return Answer.tag(TAG_UNSUPPORTED)
+    }
     let bits = UInt32.from(truncating: mode)
     match place {
         case Path -> {
@@ -282,9 +310,12 @@ public func time_pair(times: &[Int64]) -> Result<(TimeSpec, TimeSpec), Answer> {
 
 /// Set the access and modification times as `times` says.
 public func fs_set_times<K: Kernel>(core: &Core<K>, directory: Int, path: &[UInt8],
-                                    times: &[Int64]) -> Answer {
+                                    times: &[Int64], follow: Bool) -> Answer {
     let place = try place_of(directory, &path) catch { return error }
     let (access, modified) = try time_pair(&times) catch { return error }
+    if link_unchanged(&core, directory, &path, follow) {
+        return Answer.tag(TAG_UNSUPPORTED)
+    }
     match place {
         case Path -> {
             match core.set_times(&path, access, modified) {
@@ -311,11 +342,14 @@ func owner_number(value: Int) -> Bool {
 /// is there; another number is `Unsupported`; a number no owner may be is
 /// `Invalid`.
 public func fs_set_owner<K: Kernel>(core: &Core<K>, directory: Int, path: &[UInt8], owner: Int,
-                                    group: Int) -> Answer {
+                                    group: Int, follow: Bool) -> Answer {
     if not owner_number(owner) || not owner_number(group) {
         return Answer.tag(TAG_INVALID)
     }
     let place = try place_of(directory, &path) catch { return error }
+    if link_unchanged(&core, directory, &path, follow) {
+        return Answer.tag(TAG_UNSUPPORTED)
+    }
     if (owner != 0 && owner != -1) || (group != 0 && group != -1) {
         return Answer.tag(TAG_UNSUPPORTED)
     }
@@ -400,6 +434,28 @@ func link_mixed<K: Kernel>(core: &Core<K>, path_is_existing: Bool, path: &[UInt8
 /// name, opened for the call).
 public func fs_link<K: Kernel>(core: &Core<K>, existing_directory: Int, existing: &[UInt8],
                                new_directory: Int, new: &[UInt8]) -> Answer {
+    fs_link_as(&core, existing_directory, &existing, new_directory, &new, false)
+}
+
+/// `fs_link`: with `follow` a link at `existing` is followed, and the new name
+/// is of what it leads to (`linkat` with `AT_SYMLINK_FOLLOW`); with none, of the
+/// link itself.
+public func fs_link_as<K: Kernel>(core: &Core<K>, existing_directory: Int, existing: &[UInt8],
+                                  new_directory: Int, new: &[UInt8], follow: Bool) -> Answer {
+    if follow && existing_directory == -1 {
+        match core.canonical(&existing) {
+            case Ok(real) -> return fs_link_as(&core, -1, &real[..], new_directory, &new, false),
+            case Err(e) -> return Answer.failed(&e),
+        }
+    }
+    // A name in a directory that is no link is the name itself, whatever became
+    // of the directory's path; only a link is followed, by that path.
+    if follow && link_itself(&core, existing_directory, &existing) {
+        match core.canonical_in(existing_directory, &existing) {
+            case Ok(real) -> return fs_link_as(&core, -1, &real[..], new_directory, &new, false),
+            case Err(e) -> return Answer.failed(&e),
+        }
+    }
     let from = try place_of(existing_directory, &existing) catch { return error }
     let to = try place_of(new_directory, &new) catch { return error }
     match from {
@@ -466,13 +522,22 @@ public func open_flags_of(mode: Int) -> OpenFlags? {
     None
 }
 
-/// `fs_open` of `path` in `directory`: the descriptor. No name is a link, so
-/// `follow` changes nothing. A `permission` past `0777` is `Invalid`.
+/// `fs_open_at` that goes on through a link at the end of `path`.
 public func fs_open_at<K: Kernel>(core: &Core<K>, directory: Int, path: &[UInt8], mode: Int,
                                   permission: Int) -> Answer {
-    guard let flags = open_flags_of(mode) else {
+    fs_open_at_as(&core, directory, &path, mode, permission, true)
+}
+
+/// `fs_open` of `path` in `directory`: the descriptor. With no `follow` a link
+/// at the end of `path` is `Invalid`, and nothing is made or opened through it
+/// (`O_NOFOLLOW`; an exclusive creation of a name that is a link too, as the ABI
+/// has it). A `permission` past `0777` is `Invalid`.
+public func fs_open_at_as<K: Kernel>(core: &Core<K>, directory: Int, path: &[UInt8], mode: Int,
+                                     permission: Int, follow: Bool) -> Answer {
+    guard var flags = open_flags_of(mode) else {
         return Answer.tag(TAG_INVALID)
     }
+    flags.nofollow = not follow
     if permission < 0 || permission > 0o777 {
         return Answer.tag(TAG_INVALID)
     }
@@ -482,24 +547,44 @@ public func fs_open_at<K: Kernel>(core: &Core<K>, directory: Int, path: &[UInt8]
         case Path -> {
             match core.open(&path, flags, bits) {
                 case Ok(fd) -> return Answer.ok(fd),
-                case Err(e) -> return Answer.failed(&e),
+                case Err(e) -> return refused_link(&core, directory, &path, &e, follow),
             }
         },
         case In(fd) -> {
             match core.open_in(fd, &path, flags, bits) {
                 case Ok(opened) -> return Answer.ok(opened),
-                case Err(e) -> return Answer.failed(&e),
+                case Err(e) -> return refused_link(&core, directory, &path, &e, follow),
             }
         },
     }
+}
+
+/// A refusal of an open that does not follow: a link at the end is `Invalid`, an
+/// exclusive creation's too. A loop on the way is what it is when followed.
+func refused_link<K: Kernel>(core: &Core<K>, directory: Int, path: &[UInt8], e: &IoError,
+                             follow: Bool) -> Answer {
+    if (e.is_status(NsErr.ELOOP) || e.is_status(NsErr.EEXIST)) &&
+       link_unchanged(&core, directory, &path, follow) {
+        return Answer.tag(TAG_INVALID)
+    }
+    Answer.failed(&e)
 }
 
 /// The directory `path` names in `directory`, as a descriptor. `..` alone is
 /// the directory that holds `directory` now, which this seam alone takes. What
 /// is no directory is `NotDirectory`, and nothing waits.
 public func fs_directory_open<K: Kernel>(core: &Core<K>, directory: Int, path: &[UInt8]) -> Answer {
+    fs_directory_open_as(&core, directory, &path, true)
+}
+
+/// `fs_directory_open`, which with no `follow` answers `NotDirectory` for a
+/// link at the end of `path`: a walk that does not follow takes a link for what
+/// is not a directory, and removes it as a name.
+public func fs_directory_open_as<K: Kernel>(core: &Core<K>, directory: Int, path: &[UInt8],
+                                            follow: Bool) -> Answer {
     var flags = OpenFlags.of(Access.ReadOnly)
     flags.directory = true
+    flags.nofollow = not follow
     if directory != -1 && path.len() == 2 && path[0] == 0x2E && path[1] == 0x2E {
         if directory > DESCRIPTOR_MAX || directory < 0 {
             return Answer.tag(TAG_INVALID)
@@ -514,16 +599,26 @@ public func fs_directory_open<K: Kernel>(core: &Core<K>, directory: Int, path: &
         case Path -> {
             match core.open(&path, flags, 0) {
                 case Ok(fd) -> return Answer.ok(fd),
-                case Err(e) -> return Answer.failed(&e),
+                case Err(e) -> return not_directory(&core, directory, &path, &e, follow),
             }
         },
         case In(fd) -> {
             match core.open_in(fd, &path, flags, 0) {
                 case Ok(opened) -> return Answer.ok(opened),
-                case Err(e) -> return Answer.failed(&e),
+                case Err(e) -> return not_directory(&core, directory, &path, &e, follow),
             }
         },
     }
+}
+
+/// A refusal of a directory's open: a link at the end, when it is not followed,
+/// is no directory.
+func not_directory<K: Kernel>(core: &Core<K>, directory: Int, path: &[UInt8], e: &IoError,
+                              follow: Bool) -> Answer {
+    if e.is_status(NsErr.ELOOP) && link_unchanged(&core, directory, &path, follow) {
+        return Answer.tag(TAG_NOT_DIRECTORY)
+    }
+    Answer.failed(&e)
 }
 
 /// Remove `path` in `directory`: `what` 0 a name that is no directory, 1 an empty
@@ -627,42 +722,52 @@ public func fs_rename_at<K: Kernel>(core: &Core<K>, from_directory: Int, from: &
     }
 }
 
-/// No file is a symbolic link: making one is `Unsupported`.
-public func fs_symlink() -> Answer {
-    Answer.tag(TAG_UNSUPPORTED)
-}
-
-/// The text of a link: no file is one, so a file that is there is `Invalid` and
-/// one that is not is its own refusal (`NotFound`), and the answer is the tag,
-/// positive, for the out-parameter.
-public func fs_readlink<K: Kernel>(core: &Core<K>, directory: Int, path: &[UInt8]) -> Answer {
-    let place = try place_of(directory, &path) catch { return Answer(status: 0 - error.status, code: 0) }
-    var there = true
-    var failed = Answer.ok(0)
+/// Make `path` in `directory` a link whose text is `text`.
+public func fs_symlink<K: Kernel>(core: &Core<K>, text: &[UInt8], directory: Int,
+                                  path: &[UInt8]) -> Answer {
+    let place = try place_of(directory, &path) catch { return error }
     match place {
         case Path -> {
-            match core.stat(&path, false) {
-                case Ok(_) -> {},
+            match core.symlink(&text, &path) {
+                case Ok(_) -> return Answer.ok(0),
+                case Err(e) -> return Answer.failed(&e),
+            }
+        },
+        case In(fd) -> {
+            match core.symlink_in(fd, &text, &path) {
+                case Ok(_) -> return Answer.ok(0),
+                case Err(e) -> return Answer.failed(&e),
+            }
+        },
+    }
+}
+
+/// The text of the link `path` names in `directory`, or the refusal with its
+/// tag positive, for the out-parameter: `Invalid` for a file that is no link,
+/// `NotFound` for a name that is not there.
+public func fs_readlink<K: Kernel>(core: &Core<K>, directory: Int,
+                                   path: &[UInt8]) -> Result<Vector<UInt8>, Answer> {
+    let place = try place_of(directory, &path) catch { return Answer(status: 0 - error.status, code: 0) }
+    match place {
+        case Path -> {
+            match core.readlink(&path) {
+                case Ok(text) -> return move text,
                 case Err(e) -> {
-                    there = false
-                    failed = Answer.failed(&e)
+                    let said = Answer.failed(&e)
+                    return Answer(status: 0 - said.status, code: said.code)
                 },
             }
         },
         case In(fd) -> {
-            match core.stat_in(fd, &path) {
-                case Ok(_) -> {},
+            match core.readlink_in(fd, &path) {
+                case Ok(text) -> return move text,
                 case Err(e) -> {
-                    there = false
-                    failed = Answer.failed(&e)
+                    let said = Answer.failed(&e)
+                    return Answer(status: 0 - said.status, code: said.code)
                 },
             }
         },
     }
-    if there {
-        return Answer(status: TAG_INVALID, code: 0)
-    }
-    Answer(status: 0 - failed.status, code: failed.code)
 }
 
 /// The creation mask before the call: `-1` asks and changes nothing, `0` to

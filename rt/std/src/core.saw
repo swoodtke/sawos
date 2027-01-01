@@ -41,13 +41,70 @@
 //! of `TOKENS`. When none is free the request goes as plain pieces, which are
 //! not one unit against another client's write.
 
-import nsproto.{AREA_BYTES, DIRENT_HEAD, DIRENT_MAX, FileKind, Frame, MAX_INLINE_DATA, NAME_MAX,
+import nsproto.{AREA_BYTES, DIRENT_HEAD, DIRENT_MAX, FileKind, Frame, LinkAnswer, MAX_INLINE_DATA,
+                NAME_MAX,
                 REPLY_INLINE_AT, NsErr, NsOp, NsStat, PIECE_BYTES, Reply, Request}
 import sosstd.errors.{IoError}
 import sosstd.gate.{Gate}
 import sosstd.kernel.{Claim, Conn, Failure, Kernel, Opened, Resolve, Target}
 import sosstd.meta.{Access, DirEntry, Metadata, OpenFlags, PERM_BITS, TimeSpec, Whence}
-import sosstd.paths.{absolute, ends_in_dot, names_directory}
+import sosstd.paths.{HOPS_MAX, absolute, dir_end, ends_in_dot, joined, link_cut, names_directory,
+                      real_dotdot}
+
+/// The bytes a link's text may take.
+static PATH_BUF: Int = 4096
+
+/// Whether `a` and `b` are the same bytes.
+func bytes_equal(a: &[UInt8], b: &[UInt8]) -> Bool {
+    if a.len() != b.len() {
+        return false
+    }
+    var i = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+/// Whether `text` can be a link's: 1 to `PATH_BUF` bytes.
+func link_text_ok(text: &[UInt8]) -> Result<Void, IoError> {
+    if text.len() == 0 {
+        return IoError.of(NsErr.ENOENT)
+    }
+    if text.len() > PATH_BUF {
+        return IoError.of(NsErr.ENAMETOOLONG)
+    }
+    return
+}
+
+/// The text a `Readlink` answered into `buf`: as many bytes as its count says.
+func text_of(reply: &Frame, buf: &[UInt8]) -> Result<Vector<UInt8>, IoError> {
+    let n = try Reply.counted(&reply) catch { return IoError.Failed }
+    if n > (buf.len() as UInt64) {
+        return IoError.Failed
+    }
+    var out = Vector<UInt8>()
+    var i = 0
+    while i < (n as Int) {
+        try out.push(buf[i]) catch { return IoError.of(NsErr.ENOMEM) }
+        i = i + 1
+    }
+    return move out
+}
+
+/// A copy of `bytes`.
+func copy_of(bytes: &[UInt8]) -> Result<Vector<UInt8>, IoError> {
+    var out = Vector<UInt8>()
+    var i = 0
+    while i < bytes.len() {
+        try out.push(bytes[i]) catch { return IoError.of(NsErr.ENOMEM) }
+        i = i + 1
+    }
+    return move out
+}
 
 /// The bits the wire's `Open` flags and `SetFlags` carry.
 static W_WRONLY: UInt32 = 1
@@ -416,11 +473,6 @@ extension State {
         Peek.Found(self.descs[self.slots[fd]].conn)
     }
 
-    func prepare(&self, rel: &[UInt8], mode: UInt32) -> Result<Prepared, IoError> {
-        let path = try absolute(&self.cwd[..], &rel)
-        Prepared(path: move path, mode: (mode & ~self.umask) & PERM_BITS)
-    }
-
     func path_of(&self, rel: &[UInt8]) -> Result<Vector<UInt8>, IoError> {
         absolute(&self.cwd[..], &rel)
     }
@@ -630,9 +682,12 @@ extension Core<K> {
         borrow var s = self.state.lock() { s.install(&taken, &made) }
     }
 
-    func prepare(&self, rel: &[UInt8], mode: UInt32) -> Result<Prepared, IoError> {
-        let got = borrow var s = self.state.lock() { s.prepare(&rel, mode) }
-        return move got
+    /// `rel` made an absolute path (`settled`), and `mode` less the umask.
+    func prepare(&self, rel: &[UInt8], mode: UInt32,
+                 hops: &var Int) -> Result<Prepared, IoError> {
+        let path = try self.settled(&rel, &var hops)
+        let bits = borrow var s = self.state.lock() { s.masked(mode) }
+        return Prepared(path: move path, mode: bits)
     }
 
     /// `rel` as an absolute path, taken from the working directory.
@@ -793,7 +848,8 @@ extension Core<K> {
 
     func open_reserved(&self, path: &[UInt8], flags: &OpenFlags, mode: UInt32,
                        kept: &var Vector<UInt8>) -> Result<Made, IoError> {
-        let looked = self.prepare(&path, mode)
+        var hops = 0
+        let looked = self.prepare(&path, mode, &var hops)
         let prepared = try move looked
         if names_directory(&path) {
             // A path with a `/` at its end is a directory or nothing: a file
@@ -815,22 +871,35 @@ extension Core<K> {
         }
         let wire = wire_flags(&flags)
         let req = Request.open(wire, prepared.mode)
-        let opened = try self.kernel.open(Target.Namespace, &req, &prepared.path[..]) catch {
-            return IoError.failed(&error)
+        var cur = prepared.path.copy()
+        while true {
+            let opened = try self.kernel.open(Target.Namespace, &req, &cur[..]) catch {
+                return IoError.failed(&error)
+            }
+            match opened {
+                case Refused(reply) -> {
+                    if Reply.is_link(&reply) {
+                        // The last name is a link that `O_NOFOLLOW` does not go
+                        // on to; one in the middle of the path always is.
+                        if flags.nofollow && self.names_last(&cur[..], &reply) {
+                            return IoError.of(NsErr.ELOOP)
+                        }
+                        cur = try self.next_path(&cur[..], &reply, false, &var hops)
+                        continue
+                    }
+                    try said(&reply)
+                    return IoError.Failed
+                },
+                case Made(reply, conn) -> {
+                    let made = try self.made_of(&reply, conn, &flags, wire)
+                    if made.kind == FileKind.Directory {
+                        kept = cur.copy()
+                    }
+                    return made
+                },
+            }
         }
-        match opened {
-            case Refused(reply) -> {
-                try said(&reply)
-                return IoError.Failed
-            },
-            case Made(reply, conn) -> {
-                let made = try self.made_of(&reply, conn, &flags, wire)
-                if made.kind == FileKind.Directory {
-                    kept = prepared.path.copy()
-                }
-                return made
-            },
-        }
+        return IoError.Failed
     }
 
     /// The description a successful open answered, on `conn`, the connection
@@ -1425,10 +1494,13 @@ extension Core<K> {
 
     /// A request on the namespace with the absolute path of `rel`, answered
     /// once its status is `Ok`. A path that has to name a directory is looked
-    /// at first, and a file there is `ENOTDIR`.
+    /// at first, and a file there is `ENOTDIR`; one that names it through a
+    /// link goes by the directory the link leads to.
     func on_path(&self, rel: &[UInt8], req: &Request) -> Result<Frame, IoError> {
         if names_directory(&rel) {
-            let _ = try self.directory_or(&rel)
+            var hops = 0
+            let (real, _via, _record) = try self.real_dir(&rel, &var hops)
+            return try self.walked(move real, &req, &var hops)
         }
         return try self.on_path_as_is(&rel, &req)
     }
@@ -1436,25 +1508,208 @@ extension Core<K> {
     /// The record of `rel`, which has to be a directory: `ENOTDIR` for
     /// anything else.
     func directory_or(&self, rel: &[UInt8]) -> Result<Metadata, IoError> {
-        let record = try self.stat_as_is(&rel, true)
+        var hops = 0
+        let (_real, _via, record) = try self.real_dir(&rel, &var hops)
+        return record
+    }
+
+    /// The directory `rel` names, with every link on the way and at its end
+    /// followed: the path of the directory itself, whether that is not the
+    /// path `rel` made (a link led there), and its record. `ENOTDIR` for
+    /// anything that is not a directory.
+    func real_dir(&self, rel: &[UInt8], hops: &var Int) -> Result<(Vector<UInt8>, Bool, Metadata), IoError> {
+        let abs = try self.settled(&rel, &var hops)
+        let (real, record) = try self.follow_to_real(&abs[..], &var hops)
         if record.kind != FileKind.Directory {
             return IoError.of(NsErr.ENOTDIR)
         }
-        return record
+        let same = abs.len() == real.len() && bytes_equal(&abs[..], &real[..])
+        return (move real, not same, record)
     }
 
     /// `on_path` without the look at a path that names a directory.
     func on_path_as_is(&self, rel: &[UInt8], req: &Request) -> Result<Frame, IoError> {
-        let abs = try self.path_of(&rel)
-        let reply = try self.kernel.exchange(Target.Namespace, &req, &abs[..]) catch {
-            return IoError.failed(&error)
-        }
-        try said(&reply)
-        return reply
+        var hops = 0
+        let abs = try self.settled(&rel, &var hops)
+        return try self.walked(move abs, &req, &var hops)
     }
 
-    /// The record of the file `path` names. No name is a symbolic link, so
-    /// `follow` changes nothing the server answers.
+    // Links. A server does not follow one: it answers the path as far as the
+    // link's name, with the link's text, and what is left of the path counted
+    // from its end (`nsproto`, "Symbolic links"). The path the text makes is
+    // sent from the top, through the namespace, which is how a link leads into
+    // another server's tree. A path with no link costs the one request it
+    // always did.
+
+    /// `rel` as an absolute path, made lexically from the working directory,
+    /// except where a `..` takes off a name that was not looked at, which may
+    /// be a link: the path before it is then looked at first (`settle_in`).
+    func settled(&self, rel: &[UInt8], hops: &var Int) -> Result<Vector<UInt8>, IoError> {
+        let cwd = borrow var s = self.state.lock() { s.cwd_copy() }
+        return try self.settle_in(&cwd[..], &rel, &var hops)
+    }
+
+    /// `rel`, from the directory `cwd`, which has no link in it. Each `..`
+    /// after a name not looked at goes to the real path of what came before
+    /// it, and what follows is settled from the directory above: a loop, for
+    /// a path may hold a great many.
+    func settle_in(&self, cwd: &[UInt8], rel: &[UInt8], hops: &var Int) -> Result<Vector<UInt8>, IoError> {
+        var dir = try copy_of(&cwd)
+        var left = try copy_of(&rel)
+        while true {
+            let at = real_dotdot(&left[..])
+            if at < 0 {
+                return try absolute(&dir[..], &left[..])
+            }
+            let head = try absolute(&dir[..], &left[0..at])
+            let (real, record) = try self.follow_to_real(&head[..], &var hops)
+            if record.kind != FileKind.Directory {
+                return IoError.of(NsErr.ENOTDIR)
+            }
+            let up = dir_end(&real[..], real.len())
+            var parent = Vector<UInt8>()
+            var i = 0
+            while i < up {
+                try parent.push(real[i]) catch { return IoError.of(NsErr.ENOMEM) }
+                i = i + 1
+            }
+            if parent.len() == 0 {
+                try parent.push(0x2F) catch { return IoError.of(NsErr.ENOMEM) }
+            }
+            // What follows the `..`, as a path from the directory above.
+            var rest = at + 2
+            while rest < left.len() && left[rest] == 0x2F {
+                rest = rest + 1
+            }
+            if rest >= left.len() {
+                return move parent
+            }
+            left = try copy_of(&left[rest..left.len()])
+            dir = move parent
+        }
+        return IoError.Failed
+    }
+
+    /// The path `abs` names with every link followed, and its record: a
+    /// `Stat` that follows, asked again with each link's path.
+    func follow_to_real(&self, abs: &[UInt8], hops: &var Int) -> Result<(Vector<UInt8>, Metadata), IoError> {
+        var cur = Vector<UInt8>()
+        var i = 0
+        while i < abs.len() {
+            try cur.push(abs[i]) catch { return IoError.of(NsErr.ENOMEM) }
+            i = i + 1
+        }
+        while true {
+            let reply = try self.kernel.exchange(Target.Namespace, &Request.stat(0), &cur[..]) catch {
+                return IoError.failed(&error)
+            }
+            if Reply.is_link(&reply) {
+                cur = try self.next_path(&cur[..], &reply, false, &var hops)
+                continue
+            }
+            try said(&reply)
+            let record = try self.metadata_of(&reply)
+            return (move cur, record)
+        }
+        return IoError.Failed
+    }
+
+    /// `req` on the namespace with the path `abs`, asked again from the top
+    /// with the path each link answered makes, until the answer is none.
+    func walked(&self, abs: Vector<UInt8>, req: &Request, hops: &var Int) -> Result<Frame, IoError> {
+        var cur = move abs
+        while true {
+            let reply = try self.kernel.exchange(Target.Namespace, &req, &cur[..]) catch {
+                return IoError.failed(&error)
+            }
+            if Reply.is_link(&reply) {
+                cur = try self.next_path(&cur[..], &reply, false, &var hops)
+                continue
+            }
+            try said(&reply)
+            return reply
+        }
+        return IoError.Failed
+    }
+
+    /// Whether the link `reply` answered is the last name of `abs`: nothing of
+    /// the path is left after it.
+    func names_last(&self, abs: &[UInt8], reply: &Frame) -> Bool {
+        let l = try Reply.link_of(&reply) catch { return false }
+        l.left == 0
+    }
+
+    /// The path the link `reply` makes of `abs`, the path that was sent, made
+    /// canonical (`settle_in`): one link followed, counted in `hops`. `ELOOP`
+    /// at the 41st. A server's word is checked before it is used: a `left` that
+    /// is no cut of the path, a link answer that is no link answer, or one for
+    /// the other path than the one that was asked about (`second`), is `EIO`.
+    func next_path(&self, abs: &[UInt8], reply: &Frame, second: Bool,
+                   hops: &var Int) -> Result<Vector<UInt8>, IoError> {
+        let l = try Reply.link_of(&reply) catch { return IoError.Failed }
+        let cut = link_cut(&abs, l.left)
+        if cut < 0 || l.second != second {
+            return IoError.Failed
+        }
+        return try self.after_link(&abs, cut, &l, &var hops)
+    }
+
+    /// `next_path`'s part that reads the text: the answer's own, or the one
+    /// `Readlink` of the path as far as the link gives. What changed in
+    /// between (the name is no link now, or another's) is the walk over again
+    /// from the same path, which the count of links bounds.
+    func after_link(&self, abs: &[UInt8], cut: Int, l: &LinkAnswer,
+                    hops: &var Int) -> Result<Vector<UInt8>, IoError> {
+        if hops >= HOPS_MAX {
+            return IoError.of(NsErr.ELOOP)
+        }
+        hops = hops + 1
+        var text = Vector<UInt8>()
+        if l.inline {
+            var i = 0
+            while i < l.len {
+                try text.push(l.text[i]) catch { return IoError.of(NsErr.ENOMEM) }
+                i = i + 1
+            }
+        } else {
+            let got = self.read_link_at(&abs[0..cut])
+            match got {
+                case Ok(bytes) -> {
+                    if bytes.len() != l.len {
+                        return try copy_of(&abs)
+                    }
+                    text = move bytes
+                },
+                case Err(e) -> {
+                    if e.is_status(NsErr.ENOENT) || e.is_status(NsErr.EINVAL) || e.is_status(NsErr.ELOOP) {
+                        return try copy_of(&abs)
+                    }
+                    return e
+                },
+            }
+        }
+        let made = try joined(&abs, cut, &text[..])
+        let root = [0x2F as UInt8]
+        return try self.settle_in(&root[..], &made[..], &var hops)
+    }
+
+    /// The text of the link at `abs`, a path with no link before its last name
+    /// (`ELOOP` when there is one after all).
+    func read_link_at(&self, abs: &[UInt8]) -> Result<Vector<UInt8>, IoError> {
+        var buf: [UInt8; PATH_BUF] = [0; PATH_BUF]
+        let reply = try self.kernel.exchange_text(Target.Namespace, &Request.readlink(), &abs,
+                                                  &var buf[..]) catch {
+            return IoError.failed(&error)
+        }
+        if Reply.is_link(&reply) {
+            return IoError.of(NsErr.ELOOP)
+        }
+        try said(&reply)
+        return try text_of(&reply, &buf[..])
+    }
+
+    /// The record of the file `path` names: of what a link at its end leads to
+    /// when `follow`, of the link itself when not.
     public func stat(&self, path: &[UInt8], follow: Bool) -> Result<Metadata, IoError> {
         if names_directory(&path) {
             return try self.directory_or(&path)
@@ -1480,12 +1735,10 @@ extension Core<K> {
         if ends_in_dot(&path) {
             let _ = try self.stat_as_is(&path, true)
         }
-        let prepared = try self.prepare(&path, mode)
-        let reply = try self.kernel.exchange(Target.Namespace, &Request.mkdir(prepared.mode),
-                                             &prepared.path[..]) catch {
-            return IoError.failed(&error)
-        }
-        return try said(&reply)
+        var hops = 0
+        let prepared = try self.prepare(&path, mode, &var hops)
+        let _ = try self.walked(prepared.path.copy(), &Request.mkdir(prepared.mode), &var hops)
+        return
     }
 
     /// Remove the name `path`: a file, never a directory.
@@ -1501,6 +1754,15 @@ extension Core<K> {
         if ends_in_dot(&path) {
             let _ = try self.directory_or(&path)
             return IoError.of(NsErr.EINVAL)
+        }
+        if names_directory(&path) {
+            // A path that ends in a `/` goes on through a link at its end, and
+            // a link is no directory to remove.
+            var hops = 0
+            let (_real, via, _record) = try self.real_dir(&path, &var hops)
+            if via {
+                return IoError.of(NsErr.ENOTDIR)
+            }
         }
         let _ = try self.on_path(&path, &Request.unlink(W_REMOVEDIR))
         return
@@ -1568,13 +1830,78 @@ extension Core<K> {
     }
 
     func on_pair(&self, from: &[UInt8], to: &[UInt8], req: &Request) -> Result<Frame, IoError> {
-        let first = try self.path_of(&from)
-        let second = try self.path_of(&to)
-        let reply = try self.kernel.exchange_pair(Target.Namespace, &req, &first[..],
-                                                  &second[..]) catch {
-            return IoError.failed(&error)
+        // Each path has its own count of links, as each is a walk of its own.
+        var hops = 0
+        var hops_to = 0
+        var first = try self.settled(&from, &var hops)
+        var second = try self.settled(&to, &var hops_to)
+        var again = true
+        while true {
+            let reply = try self.kernel.exchange_pair(Target.Namespace, &req, &first[..],
+                                                      &second[..]) catch {
+                return IoError.failed(&error)
+            }
+            if Reply.is_link(&reply) {
+                let l = try Reply.link_of(&reply) catch { return IoError.Failed }
+                if l.second {
+                    second = try self.next_path(&second[..], &reply, true, &var hops_to)
+                } else {
+                    first = try self.next_path(&first[..], &reply, false, &var hops)
+                }
+                continue
+            }
+            // Two paths whose servers differ as they were sent say `EXDEV` before
+            // anything is looked at. Where a link leads one of them into the
+            // other's server, they do not: the directories that hold the two
+            // names are looked at, and the names asked again once, by the
+            // paths those are.
+            if again && reply.len > 0 && reply.bytes[0] == (NsErr.EXDEV as UInt8) {
+                again = false
+                let moved_first = try self.under_real_parent(&first[..], &var hops)
+                let moved_second = try self.under_real_parent(&second[..], &var hops_to)
+                if moved_first.len() != 0 || moved_second.len() != 0 {
+                    if moved_first.len() != 0 {
+                        first = move moved_first
+                    }
+                    if moved_second.len() != 0 {
+                        second = move moved_second
+                    }
+                    continue
+                }
+            }
+            return reply
         }
-        return reply
+        return IoError.Failed
+    }
+
+    /// The name that ends `abs` in the directory that holds it, with every link
+    /// followed there; none, when that is where `abs` already is, or when the
+    /// directory cannot be looked at.
+    func under_real_parent(&self, abs: &[UInt8], hops: &var Int) -> Result<Vector<UInt8>, IoError> {
+        let at = dir_end(&abs, abs.len())
+        var parent = Vector<UInt8>()
+        var i = 0
+        while i < at {
+            try parent.push(abs[i]) catch { return IoError.of(NsErr.ENOMEM) }
+            i = i + 1
+        }
+        if parent.len() == 0 {
+            return Vector<UInt8>()
+        }
+        let (real, _record) = try self.follow_to_real(&parent[..], &var hops) catch {
+            return Vector<UInt8>()
+        }
+        if real.len() == parent.len() && bytes_equal(&real[..], &parent[..]) {
+            return Vector<UInt8>()
+        }
+        // The root's path is the `/` the name begins with.
+        var out = if real.len() == 1 { Vector<UInt8>() } else { move real }
+        var k = at
+        while k < abs.len() {
+            try out.push(abs[k]) catch { return IoError.of(NsErr.ENOMEM) }
+            k = k + 1
+        }
+        return move out
     }
 
     /// Whether `path` exists and may be accessed as `mode` says (4 read, 2
@@ -1607,6 +1934,95 @@ extension Core<K> {
         return
     }
 
+    /// Make `path` a link whose text is `text`, 1 to a path's length of any
+    /// bytes, which need not name anything.
+    public func symlink(&self, text: &[UInt8], path: &[UInt8]) -> Result<Void, IoError> {
+        try link_text_ok(&text)
+        // Linux: a name made with a `/` after it is no name to make.
+        if names_directory(&path) {
+            return IoError.of(NsErr.ENOENT)
+        }
+        var hops = 0
+        var cur = try self.settled(&path, &var hops)
+        while true {
+            let reply = try self.kernel.exchange_pair(Target.Namespace, &Request.symlink(),
+                                                      &cur[..], &text) catch {
+                return IoError.failed(&error)
+            }
+            if Reply.is_link(&reply) {
+                cur = try self.next_path(&cur[..], &reply, false, &var hops)
+                continue
+            }
+            return try said(&reply)
+        }
+        return IoError.Failed
+    }
+
+    /// The text of the link `path` names; `EINVAL` for what is no link.
+    public func readlink(&self, path: &[UInt8]) -> Result<Vector<UInt8>, IoError> {
+        var hops = 0
+        var cur = Vector<UInt8>()
+        if names_directory(&path) {
+            let (real, _via, _record) = try self.real_dir(&path, &var hops)
+            cur = move real
+        } else {
+            cur = try self.settled(&path, &var hops)
+        }
+        while true {
+            var buf: [UInt8; PATH_BUF] = [0; PATH_BUF]
+            let reply = try self.kernel.exchange_text(Target.Namespace, &Request.readlink(),
+                                                      &cur[..], &var buf[..]) catch {
+                return IoError.failed(&error)
+            }
+            if Reply.is_link(&reply) {
+                cur = try self.next_path(&cur[..], &reply, false, &var hops)
+                continue
+            }
+            try said(&reply)
+            return try text_of(&reply, &buf[..])
+        }
+        return IoError.Failed
+    }
+
+    /// `symlink` of the name `name` in the directory `fd` holds.
+    public func symlink_in(&self, fd: Int, text: &[UInt8], name: &[UInt8]) -> Result<Void, IoError> {
+        try link_text_ok(&text)
+        let _ = try self.in_dir(fd, &Request.symlink(), &name, &text)
+        return
+    }
+
+    /// `readlink` of the name `name` in the directory `fd` holds.
+    public func readlink_in(&self, fd: Int, name: &[UInt8]) -> Result<Vector<UInt8>, IoError> {
+        if not plain_name(&name) {
+            return IoError.of(NsErr.EINVAL)
+        }
+        let lease = try self.hold(fd)
+        let result = self.readlink_held(&lease, &name)
+        self.unhold(&lease)
+        return move result
+    }
+
+    func readlink_held(&self, lease: &Lease, name: &[UInt8]) -> Result<Vector<UInt8>, IoError> {
+        if lease.kind != FileKind.Directory {
+            return IoError.of(NsErr.ENOTDIR)
+        }
+        var buf: [UInt8; PATH_BUF] = [0; PATH_BUF]
+        let reply = try self.kernel.exchange_text(Target.Description(lease.conn), &Request.readlink(),
+                                                  &name, &var buf[..]) catch {
+            return IoError.failed(&error)
+        }
+        match said(&reply) {
+            case Ok(_) -> return try text_of(&reply, &buf[..]),
+            case Err(e) -> {
+                if not e.is_status(NsErr.EXDEV) {
+                    return e
+                }
+                let abs = try self.guarded(&lease, &name)
+                return try self.readlink(&abs[..])
+            },
+        }
+    }
+
     // Names in a directory a descriptor holds. The directory is the
     // description's, wherever it is now, and the server works in it by the
     // name alone (`nsproto`, "Names in a directory"): nothing here makes a path,
@@ -1636,13 +2052,22 @@ extension Core<K> {
                                                   &second) catch {
             return IoError.failed(&error)
         }
+        if Reply.is_link(&reply) {
+            // The name is a link, and the request goes on to what it names (the
+            // others are never answered one): from the link's own path, which
+            // the guard has held to be this directory's, as any path is.
+            let abs = try self.guarded(&lease, &name) catch { return IoError.of(NsErr.ELOOP) }
+            var hops = 0
+            return try self.walked(move abs, &req, &var hops)
+        }
         match said(&reply) {
             case Ok(_) -> return reply,
             case Err(e) -> {
                 // A name the server holds apart (a mount point, an alias) is
                 // the namespace's: the same request goes by the directory's
                 // path, which the guard has held to be this directory.
-                if not e.is_status(NsErr.EXDEV) || req.op == NsOp.Rename || req.op == NsOp.Link {
+                if not e.is_status(NsErr.EXDEV) || req.op == NsOp.Rename || req.op == NsOp.Link ||
+                   req.op == NsOp.Symlink || req.op == NsOp.Readlink {
                     return e
                 }
                 let abs = try self.guarded(&lease, &name)
@@ -1679,8 +2104,15 @@ extension Core<K> {
 
     /// The record of the file `name` names in the directory `fd` holds.
     public func stat_in(&self, fd: Int, name: &[UInt8]) -> Result<Metadata, IoError> {
+        return try self.stat_in_as(fd, &name, true)
+    }
+
+    /// The same: of what a link there leads to when `follow`, of the link
+    /// itself when not.
+    public func stat_in_as(&self, fd: Int, name: &[UInt8], follow: Bool) -> Result<Metadata, IoError> {
         let nothing = Vector<UInt8>()
-        let reply = try self.in_dir(fd, &Request.stat(0), &name, &nothing[..])
+        let flags: UInt32 = if follow { 0 } else { AT_NOFOLLOW }
+        let reply = try self.in_dir(fd, &Request.stat(flags), &name, &nothing[..])
         return try self.metadata_of(&reply)
     }
 
@@ -1862,6 +2294,13 @@ extension Core<K> {
         }
         match opened {
             case Refused(reply) -> {
+                if Reply.is_link(&reply) {
+                    // The open goes by the link's path, and there `O_NOFOLLOW`
+                    // is refused as of any last name.
+                    let abs = try self.guarded(&lease, &name) catch { return IoError.of(NsErr.ELOOP) }
+                    let made = try self.open_reserved(&abs[..], &flags, mode, &var kept)
+                    return made
+                }
                 match said(&reply) {
                     case Err(e) -> {
                         if not e.is_status(NsErr.EXDEV) {
@@ -1911,12 +2350,9 @@ extension Core<K> {
 
     /// Make `path` the working directory: it must name a directory.
     public func chdir(&self, path: &[UInt8]) -> Result<Void, IoError> {
-        let abs = try self.path_of(&path)
-        let record = try self.stat(&abs[..], true)
-        if record.kind != FileKind.Directory {
-            return IoError.of(NsErr.ENOTDIR)
-        }
-        borrow var s = self.state.lock() { s.set_cwd(&abs) }
+        var hops = 0
+        let (real, _via, _record) = try self.real_dir(&path, &var hops)
+        borrow var s = self.state.lock() { s.set_cwd(&real) }
         return
     }
 
@@ -1937,12 +2373,29 @@ extension Core<K> {
         borrow var s = self.state.lock() { s.cwd_copy() }
     }
 
-    /// The absolute path of `path`, once the server says it exists. No name is
-    /// a symbolic link, so this is the path made canonical and one look.
+    /// The absolute path of `path` with no link in it, once the server says it
+    /// exists: the path the walk of it ends at.
     public func canonical(&self, path: &[UInt8]) -> Result<Vector<UInt8>, IoError> {
-        let abs = try self.path_of(&path)
-        let _ = try self.stat(&path, true)
-        return move abs
+        var hops = 0
+        if names_directory(&path) {
+            let (real, _via, _record) = try self.real_dir(&path, &var hops)
+            return move real
+        }
+        let abs = try self.settled(&path, &var hops)
+        let (real, _record) = try self.follow_to_real(&abs[..], &var hops)
+        return move real
+    }
+
+    /// `canonical` of the name `name` in the directory `fd` holds.
+    public func canonical_in(&self, fd: Int, name: &[UInt8]) -> Result<Vector<UInt8>, IoError> {
+        if not plain_name(&name) {
+            return IoError.of(NsErr.EINVAL)
+        }
+        let lease = try self.hold(fd)
+        let abs = self.guarded(&lease, &name)
+        self.unhold(&lease)
+        let path = try move abs
+        return try self.canonical(&path[..])
     }
 
     /// Set the file creation mask to the permission bits of `mask`: the old

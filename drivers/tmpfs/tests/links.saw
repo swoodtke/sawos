@@ -21,6 +21,7 @@ func main() {
     answers()
     by_the_name()
     tables()
+    full()
     by_a_directory()
     texts()
 }
@@ -232,6 +233,33 @@ func tables() {
     check(r.net.violations == 0, "no area op outside what was lent")
 }
 
+/// A tree with no inode left, and one with no name left: `ENOSPC`, and nothing
+/// is taken of what there is.
+func full() {
+    var r = rig()
+    var made = 0
+    while r.tree.inodes_free() > 0 {
+        check(symlink(&var r, "/i{made}", "abc") == NsErr.Ok, "a link while there is an inode")
+        made = made + 1
+    }
+    let names = r.tree.names_free()
+    let blocks = r.tree.blocks_free()
+    check(names > 0 && blocks > 0, "only the inodes are out")
+    check(symlink(&var r, "/more", "abc") == NsErr.ENOSPC, "a link needs an inode: ENOSPC")
+    check(r.tree.names_free() == names && r.tree.blocks_free() == blocks, "and takes no name or block")
+    check(r.unlink("/i0") == NsErr.Ok, "one inode is free again")
+    var more = 0
+    while r.tree.names_free() > 0 {
+        check(r.link("/i1", "/n{more}") == NsErr.Ok, "a name while there is one")
+        more = more + 1
+    }
+    check(r.tree.inodes_free() == 1, "only the names are out")
+    let left = r.tree.blocks_free()
+    check(symlink(&var r, "/more", "abc") == NsErr.ENOSPC, "a link needs a name: ENOSPC")
+    check(r.tree.inodes_free() == 1 && r.tree.blocks_free() == left, "and takes no inode or block")
+    check(r.net.violations == 0, "no area op outside what was lent")
+}
+
 /// By a name in a directory a description holds.
 func by_a_directory() {
     var r = rig()
@@ -253,6 +281,17 @@ func by_a_directory() {
     check(r.net.status(s) == NsErr.Ok, "Symlink by a name")
     r.net.release(s)
     check(text_of(&var r, "/d/new").equals("to"), "it is in the directory")
+    // None is made in a directory that was removed while it is held.
+    check(r.mkdir("/gone") == NsErr.Ok, "a directory")
+    let gone = r.open("/gone", 0)
+    check(r.rmdir("/gone") == NsErr.Ok, "is removed")
+    let names = r.tree.names_free()
+    let sg = r.net.call(0, Source.Desc(gone), &Request.symlink(), 7, Lent.text("x"), Lent.text("to"))
+    serve(&var r.net, 0, &var r.core, &var r.tree)
+    check(r.net.status(sg) == NsErr.ENOENT && r.tree.names_free() == names,
+          "and a link in it is ENOENT and takes no name")
+    r.net.release(sg)
+    r.close(gone)
     let rl = r.net.call(0, Source.Desc(dir), &Request.readlink(), 7, Lent.text("rel"),
                         Lent.sink(AREA_BYTES))
     serve(&var r.net, 0, &var r.core, &var r.tree)

@@ -16,6 +16,7 @@ import nscore.path.{Path}
 import nscore.port.{Conn as ServerConn, Ob}
 import nscore.serve.{NsCore}
 import nscore.testfs.{TestFs}
+import nscore.tree.{FileId}
 import nsproto.{AREA_BYTES, Frame, NsErr, NsOp, Reply, Request}
 import sosstd.kernel.{Claim, Conn, Failure, Kernel, Opened, Resolve, Target}
 import std.channel.{Channel}
@@ -86,6 +87,21 @@ public struct World: NoCopy {
     poll_events: UInt64,
     /// How many closes the kernel side was told of.
     closings: Int,
+    /// The reply the next call gets in the server's place, when `forged`: what
+    /// a server that lies about a link says.
+    forged: Bool,
+    forge: Frame,
+    /// Before the call that is the `swap_at`th from now (0 for none) the node
+    /// `swap_node` of the tree takes the name `swap_to`: a name that changes
+    /// while a client walks it.
+    swap_at: Int,
+    swap_node: UInt64,
+    swap_to: String,
+    /// A mount point of the namespace the host holds apart: a `Rename` or a
+    /// `Link` whose two paths are not both under it, or both not, is `EXDEV`
+    /// as the paths were sent, as the host answers before anyone looks at a
+    /// link. Empty for none.
+    apart: Vector<UInt8>,
 }
 
 public struct FakeKernel: NoCopy {
@@ -111,7 +127,9 @@ extension FakeKernel {
                                              dropped: 0, open_flags: 0, open_mode: 0, words: [0; 4], gone: false,
                                              absent: false, gone_after: -1, cut_after: -1, over_by: 0, waits: 0, flags: 0, lent: 0, room: 0, claim_over: 0,
                                              open_fault: 0, dir_fault: 0, again: 0, unread: false, trail: Vector<UInt8>(), poll_words: [0; 2],
-                                             poll_events: 4, closings: 0)),
+                                             poll_events: 4, closings: 0, forged: false,
+                                             forge: Frame.zeroed(1), swap_at: 0, swap_node: 0,
+                                             swap_to: "", apart: Vector<UInt8>())),
                    entered: try! Channel<Int>(), gate: try! Channel<Int>(), hold: Atomic(0),
                    closing_entered: try! Channel<Int>(), closing_gate: try! Channel<Int>(),
                    hold_close: Atomic(0))
@@ -122,6 +140,37 @@ extension FakeKernel {
     /// and doing a path op on it as on `target`.
     public func alias(&self, name: String, target: String) {
         borrow var w = self.world.lock() { try! w.core.declare_alias(name, target) }
+    }
+
+    /// The next call is answered `frame`, whatever it was.
+    public func forge(&self, frame: Frame) {
+        borrow var w = self.world.lock() {
+            w.forged = true
+            w.forge = frame
+        }
+    }
+
+    /// Before the `calls`th call from now, the tree's node `index` (1 for the
+    /// first) is named `to`.
+    public func swap_after(&self, calls: Int, index: Int, to: String) {
+        borrow var w = self.world.lock() {
+            w.swap_at = calls
+            w.swap_node = index as UInt64
+            w.swap_to = to
+        }
+    }
+
+    /// The host holds `point` apart: see `World.apart`.
+    public func hold_apart(&self, point: String) {
+        borrow var w = self.world.lock() {
+            var v = Vector<UInt8>()
+            var i = 0
+            while i < point.len() {
+                try! v.push(point.byte_at(i))
+                i = i + 1
+            }
+            w.apart = move v
+        }
     }
 
     /// Connections released.
@@ -372,6 +421,12 @@ extension World {
     /// Serve `req` on `to` with the two areas, and answer the exchange.
     func serve(&var self, to: &Target, req: &Request, a0: Lent, a1: Lent) -> Result<Int, Failure> {
         self.calls = self.calls + 1
+        if self.swap_at > 0 {
+            self.swap_at = self.swap_at - 1
+            if self.swap_at == 0 {
+                self.tree.rename_node(FileId(id: self.swap_node), self.swap_to)
+            }
+        }
         if self.gone_after == 0 {
             self.gone = true
         } else if self.gone_after > 0 {
@@ -484,8 +539,61 @@ extension FakeKernel {
     }
 }
 
+extension FakeKernel {
+    /// The forged reply the test set for this call, if it did.
+    func take_forged(&self) -> Frame? {
+        borrow var w = self.world.lock() {
+            if w.forged {
+                w.forged = false
+                w.calls = w.calls + 1
+                return w.forge
+            }
+            let none: Frame? = None
+            none
+        }
+    }
+
+    /// Whether the host says `EXDEV` of these two paths without asking a
+    /// server: one is under the point it holds apart and the other is not.
+    func apart_answer(&self, req: &Request, first: &[UInt8], second: &[UInt8]) -> Frame? {
+        if req.op != NsOp.Rename && req.op != NsOp.Link {
+            return None
+        }
+        borrow var w = self.world.lock() {
+            if w.apart.len() == 0 {
+                let none: Frame? = None
+                return none
+            }
+            if under_point(&w.apart[..], &first) != under_point(&w.apart[..], &second) {
+                w.calls = w.calls + 1
+                return Reply.status(NsErr.EXDEV)
+            }
+            let none: Frame? = None
+            none
+        }
+    }
+}
+
+/// Whether `path` is the point or below it, by whole names.
+func under_point(point: &[UInt8], path: &[UInt8]) -> Bool {
+    if path.len() < point.len() {
+        return false
+    }
+    var i = 0
+    while i < point.len() {
+        if path[i] != point[i] {
+            return false
+        }
+        i = i + 1
+    }
+    path.len() == point.len() || path[point.len()] == 0x2F
+}
+
 extension FakeKernel: Kernel {
     func exchange(&self, to: Target, req: &Request, out: &[UInt8]) -> Result<Frame, Failure> {
+        if let frame = self.take_forged() {
+            return frame
+        }
         let scripted = borrow var w = self.world.lock() { w.scripted(&req) }
         if let frame = scripted {
             return frame
@@ -500,6 +608,12 @@ extension FakeKernel: Kernel {
 
     func exchange_pair(&self, to: Target, req: &Request, first: &[UInt8],
                        second: &[UInt8]) -> Result<Frame, Failure> {
+        if let frame = self.take_forged() {
+            return frame
+        }
+        if let frame = self.apart_answer(&req, &first, &second) {
+            return frame
+        }
         let a = lent_from(&first, 0, first.len())
         let b = lent_from(&second, 0, second.len())
         let asked = borrow var w = self.world.lock() { w.serve(&to, &req, a, b) }
@@ -569,6 +683,26 @@ extension FakeKernel: Kernel {
                 }
             }
             reply
+        }
+    }
+
+    func exchange_text(&self, to: Target, req: &Request, out: &[UInt8],
+                       into: &var [UInt8]) -> Result<Frame, Failure> {
+        if let frame = self.take_forged() {
+            return frame
+        }
+        let a = lent_from(&out, 0, out.len())
+        let b = if into.len() > 0 { Lent.sink(into.len()) } else { Lent.absent() }
+        let asked = borrow var w = self.world.lock() { w.serve(&to, &req, a, b) }
+        let e = try asked
+        self.wait_for(e)
+        borrow var w = self.world.lock() {
+            var i = 0
+            while i < into.len() {
+                into[i] = w.net.byte(e, 1, i)
+                i = i + 1
+            }
+            w.answer(e)
         }
     }
 

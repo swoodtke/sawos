@@ -23,6 +23,12 @@ extern "C" {
                              new: UnsafePointer<Int8>, follow: Int) -> Int
     func __saw_rt_fs_symlink(text: UnsafePointer<Int8>, directory: Int, path: UnsafePointer<Int8>) -> Int
     func __saw_rt_fs_readlink(directory: Int, path: UnsafePointer<Int8>, status_out: UnsafePointer<Int>) -> UnsafePointer<Int8>?
+    func __saw_rt_fs_realpath(path: UnsafePointer<Int8>, status_out: UnsafePointer<Int>) -> UnsafePointer<Int8>?
+    func __saw_rt_fs_open_at(directory: Int, path: UnsafePointer<Int8>, mode: Int, permission: Int,
+                                follow: Int) -> Int
+    func __saw_rt_fs_directory_open(directory: Int, path: UnsafePointer<Int8>, follow: Int) -> Int
+    func __saw_rt_fs_remove_at(directory: Int, path: UnsafePointer<Int8>, what: Int) -> Int
+    func __saw_rt_release_text(text: UnsafePointer<Int8>)
     func __saw_rt_fs_creation_mask(mask: Int) -> Int
     func __saw_rt_descriptor_is_terminal(fd: Int) safe -> Int
     func __saw_rt_output_try_lock() -> Int
@@ -207,8 +213,70 @@ func second_names() unsafe {
     let _ = __saw_rt_descriptor_close(held)
     var status = 0
     let text = __saw_rt_fs_readlink(-1, a.byte_ptr(), (&var status) as UnsafePointer<Int>)
-    print("symlink: made {}, readlink of a file {} (none: {})",
-          __saw_rt_fs_symlink(a.byte_ptr(), -1, c_path("/tmp/s").byte_ptr()), status, text == None)
+    let s = c_path("/tmp/s")
+    let made = __saw_rt_fs_symlink(a.byte_ptr(), -1, s.byte_ptr())
+    print("symlink: made {}, again over the name {}, readlink of a file {} (none: {})",
+          made, __saw_rt_fs_symlink(a.byte_ptr(), -1, s.byte_ptr()), status, text == None)
+    let want: [UInt8; 6] = [0x2F, 0x74, 0x6D, 0x70, 0x2F, 0x61]
+    var back = 0
+    let read = __saw_rt_fs_readlink(-1, s.byte_ptr(), (&var back) as UnsafePointer<Int>)
+    var same = read != None
+    if let r = read {
+        var i = 0
+        while i < 6 {
+            if UnsafeMemory<UInt8, Normal>((r as UInt) + (i as UInt)).read() != want[i] { same = false }
+            i = i + 1
+        }
+        if UnsafeMemory<UInt8, Normal>((r as UInt) + 6).read() != 0 { same = false }
+        __saw_rt_release_text(r)
+    }
+    print("symlink: read back status {}, the text it was made with {}", back, same)
+    var own = fresh()
+    var through = fresh()
+    let own_n = __saw_rt_fs_status(-1, s.byte_ptr(), 0, ((&var own) as UnsafePointer<Int64>), 19)
+    let through_n = __saw_rt_fs_status(-1, s.byte_ptr(), 1, ((&var through) as UnsafePointer<Int64>), 19)
+    print("symlink: lstat is kind {} of size {}, stat is kind {} ({} and {} words)",
+          own[0], own[1], through[0], own_n, through_n)
+    let fd = __saw_rt_fs_open(s.byte_ptr(), 0, 0)
+    print("symlink: an open through it opens {}, O_NOFOLLOW {}", fd >= 0,
+          __saw_rt_fs_open_at(-1, s.byte_ptr(), 0, 0, 0))
+    if fd >= 0 {
+        let _ = __saw_rt_descriptor_close(fd)
+    }
+    var real_status = 0
+    let real = __saw_rt_fs_realpath(s.byte_ptr(), (&var real_status) as UnsafePointer<Int>)
+    var real_ok = real != None
+    if let r = real {
+        var i = 0
+        while i < 6 {
+            if UnsafeMemory<UInt8, Normal>((r as UInt) + (i as UInt)).read() != want[i] { real_ok = false }
+            i = i + 1
+        }
+        __saw_rt_release_text(r)
+    }
+    print("symlink: realpath is the file's own path {}", real_ok)
+    // A link into another server's tree, and a `..` after one.
+    let words_link = c_path("/tmp/w2")
+    let _ = __saw_rt_fs_symlink(c_path("/data/words.txt").byte_ptr(), -1, words_link.byte_ptr())
+    var words = fresh()
+    let words_n = __saw_rt_fs_status(-1, words_link.byte_ptr(), 1, ((&var words) as UnsafePointer<Int64>), 19)
+    print("symlink: a link into the archive: {} words, kind {}, device not the file system's own {}",
+          words_n, words[0], words[6] != through[6])
+    let up = c_path("/tmp/up")
+    let _ = __saw_rt_fs_symlink(c_path("/data").byte_ptr(), -1, up.byte_ptr())
+    var past = fresh()
+    print("symlink: `..` after a link is the directory above its target: {} words",
+          __saw_rt_fs_status(-1, c_path("/tmp/up/../tmp/a").byte_ptr(), 1, ((&var past) as UnsafePointer<Int64>), 19))
+    // A directory that holds a link to the root is walked without it.
+    let tmp_dir = __saw_rt_fs_directory_open(-1, c_path("/tmp").byte_ptr(), 1)
+    let root_link = c_path("rootlink")
+    let _ = __saw_rt_fs_symlink(c_path("/").byte_ptr(), tmp_dir, root_link.byte_ptr())
+    print("symlink: a walk that does not follow takes the link to / for no directory {}, and removes the name {}",
+          __saw_rt_fs_directory_open(tmp_dir, root_link.byte_ptr(), 0),
+          __saw_rt_fs_remove_at(tmp_dir, root_link.byte_ptr(), 0))
+    print("symlink: and the root is there {}", __saw_rt_fs_status(-1, c_path("/data").byte_ptr(), 1,
+          ((&var past) as UnsafePointer<Int64>), 19) >= 0)
+    let _ = __saw_rt_descriptor_close(tmp_dir)
     let gone = __saw_rt_fs_readlink(-1, miss.byte_ptr(), (&var status) as UnsafePointer<Int>)
     print("symlink: readlink of a name that is not there {} (none: {})", status, gone == None)
 }
