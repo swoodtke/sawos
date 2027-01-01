@@ -65,6 +65,8 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
+import time
 
 # The upstream this resolver fetches from. Public over HTTPS (user, Aug 19), so
 # the fresh-machine promise needs no credentials.
@@ -78,6 +80,10 @@ UPSTREAM_URL = "https://github.com/swoodtke/sawlang.git"
 # unit 5 and names no consumer anywhere else.)
 CACHE_ENV = "SAW_TOOLCHAIN_CACHE"
 DEFAULT_CACHE = os.path.join("~", ".cache", "saw-toolchain")
+# The end of the name of a checkout that is being fetched, and how old one is
+# when the run that made it is taken to have died.
+PARTIAL = ".partial"
+ABANDONED_SECONDS = 24 * 3600
 
 # The packages a consumer compiles against, and where they sit in a checkout.
 # One table, so a package that moves — as `imgformat` just did, design 238
@@ -366,7 +372,9 @@ def _fetch(sha, env, verbose=False):
     """Step 3: `swoodtke/sawlang` at `sha`, cached.
 
     Publishes by RENAME so a fetch that dies half way leaves nothing a later
-    run can mistake for a complete checkout.
+    run can mistake for a complete checkout. Every project of a machine shares
+    the cache, so each run works in a directory of its own, and one that finds
+    the checkout published by another when it comes to its rename takes that.
     """
     dest = os.path.join(_cache_root(env), sha)
     if _looks_like_sawlang(dest):
@@ -383,9 +391,11 @@ def _fetch(sha, env, verbose=False):
 
     require("git")
 
-    tmp = dest + ".partial"
-    shutil.rmtree(tmp, ignore_errors=True)
     os.makedirs(os.path.dirname(dest), exist_ok=True)
+    _remove_abandoned(dest)
+    tmp = tempfile.mkdtemp(dir=os.path.dirname(dest), prefix=sha + ".", suffix=PARTIAL)
+    # `mkdtemp` shuts it to everybody else, which a checkout is not.
+    os.chmod(tmp, 0o755)
 
     def run(argv, cwd=None):
         r = subprocess.run(_git_argv(argv), cwd=cwd, env=_git_environment(),
@@ -401,7 +411,6 @@ def _fetch(sha, env, verbose=False):
         print(f"  fetching sawlang {sha[:12]} -> {dest}")
     # init + fetch rather than clone: a SHA is fetchable directly, and this
     # never downloads a branch history nobody asked for.
-    os.makedirs(tmp)
     run(["git", "init", "--quiet", tmp])
     run(["git", "remote", "add", "origin", UPSTREAM_URL], cwd=tmp)
     run(["git", "fetch", "--quiet", "--depth", "1", "origin", sha], cwd=tmp)
@@ -414,8 +423,33 @@ def _fetch(sha, env, verbose=False):
     # The compiler is not built here: the checkout's `bin/sawc` builds it on
     # first use, at its final path, which the runtime objects it records must
     # name.
-    os.replace(tmp, dest)
+    try:
+        os.rename(tmp, dest)
+    except OSError as e:
+        shutil.rmtree(tmp, ignore_errors=True)
+        if not _looks_like_sawlang(dest):
+            raise ToolchainError(
+                f"the fetched sawlang toolchain cannot be put at\n"
+                f"  {dest}\n"
+                f"({e.strerror}). What is there holds no bin/sawc: remove it and run\n"
+                f"this again.")
     return dest
+
+
+def _remove_abandoned(dest):
+    """Removes what a run that died left of a fetch of `dest`: a partial checkout
+    a day old, which no run still works in."""
+    parent, sha = os.path.split(dest)
+    for name in os.listdir(parent):
+        path = os.path.join(parent, name)
+        if not (name.startswith(sha + ".") and name.endswith(PARTIAL)):
+            continue
+        try:
+            abandoned = time.time() - os.stat(path).st_mtime > ABANDONED_SECONDS
+        except OSError:
+            continue
+        if abandoned:
+            shutil.rmtree(path, ignore_errors=True)
 
 
 def _refusal(consumer_root, tried):
