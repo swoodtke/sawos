@@ -10,7 +10,7 @@ import sos.{AttachMode, Memory, PipeAreas, PipeHandles, PipeInlet, PipeMsg, Pipe
 import nsproto
 import nsproto.{Frame, MAX_INLINE_DATA, NsErr, Reply, Request}
 import procproto
-import procproto.{AREA_LEN_MAX, BlockBuilder, FDS_PER_MESSAGE, FdKind, ProcBody, ProcOp, ProcRequest,
+import procproto.{InfoRecord, STATED_PATH_BYTES, StatedPath, AREA_LEN_MAX, BlockBuilder, FDS_PER_MESSAGE, FdKind, ProcBody, ProcOp, ProcRequest,
                   RECORD_HEADER_BYTES, RecordView, piece_len}
 import sosmain
 
@@ -23,6 +23,11 @@ public static IGNORED: Atomic<Int> = Atomic(0)
 /// The group the spawns that follow join when their flags ask for one
 /// (`FLAG_SETPGROUP`): 0 makes each lead a group of its own.
 public static PGROUP: Atomic<Int> = Atomic(0)
+
+/// The path the spawns that follow say they opened the program at, with a
+/// `SpawnPath` between their block and their fds: none when `STATED_LEN` is 0.
+unsafe static var STATED: [UInt8; STATED_PATH_BYTES] = [0; STATED_PATH_BYTES]
+public static STATED_LEN: Atomic<Int> = Atomic(0)
 
 /// What a call that no server answered reads as.
 public static NO_ANSWER: Int = 255
@@ -119,12 +124,32 @@ public func answer_of(r: &Result<PipeMsg, SosStatus>, op: ProcOp) -> Answer {
         case Ok(msg) -> {
             let body = ProcBody(bytes: msg.bytes)
             match procproto.Reply.decode(op, &body, msg.len) {
-                case Ok(reply) -> Answer(errno: reply.errno as Int, id: reply.id,
-                                         status: reply.status),
+                case Ok(reply) -> Answer(errno: reply.errno as Int, id: reply.id, status: reply.status),
                 case Err(_) -> Answer(errno: NO_ANSWER, id: 0, status: 0),
             }
         },
         case Err(_) -> Answer(errno: NO_ANSWER, id: 0, status: 0),
+    }
+}
+
+/// What an `Info` of `pid` says, or none when it is refused. It is no part of
+/// `Answer`, which the programs that only count replies pass by value.
+public func ask_info(proc: &PipeInlet, pid: Int) -> InfoRecord {
+    ask_record(&proc, &ProcRequest.Info(pid))
+}
+
+/// What the `Info` or `InfoOf` `req` is answered, or none when it is refused.
+public func ask_record(proc: &PipeInlet, req: &ProcRequest) -> InfoRecord {
+    var handles = PipeHandles.none()
+    let areas = PipeAreas.none()
+    let r = call(&proc, &req, &var handles, &areas)
+    match r {
+        case Ok(msg) -> {
+            let body = ProcBody(bytes: msg.bytes)
+            if msg.len <= 1 { return InfoRecord.none() }
+            return try InfoRecord.decode(&body, msg.len) catch { InfoRecord.none() }
+        },
+        case Err(_) -> InfoRecord.none(),
     }
 }
 
@@ -389,6 +414,32 @@ public func stall_split(ns: &PipeInlet, proc: &PipeInlet, argv: &Vector<String>,
     answered(&r, ProcOp.SpawnFds).0
 }
 
+/// Says the path the spawns that follow opened their program at, or none for
+/// "".
+public func say_path(path: String) unsafe {
+    var n = 0
+    while n < path.len() && n < STATED_PATH_BYTES {
+        STATED[n] = path.byte_at(n)
+        n = n + 1
+    }
+    STATED_LEN.store(n)
+}
+
+/// `SpawnPath` of the path said, when one is: the errno.
+@inline(never)
+public func spawn_path(proc: &PipeInlet) unsafe -> Int {
+    let n = STATED_LEN.load()
+    if n == 0 { return 0 }
+    var path = StatedPath.empty()
+    var i = 0
+    while i < n {
+        path.bytes[i] = STATED[i]
+        i = i + 1
+    }
+    path.len = n
+    ask(&proc, &ProcRequest.SpawnPath(path), ProcOp.SpawnPath).errno
+}
+
 /// `SpawnFds` carrying `inlet` as fd 1: the errno.
 public func spawn_fd(proc: &PipeInlet, inlet: PipeInlet) -> Int {
     var handles = PipeHandles.none()
@@ -475,6 +526,8 @@ public func spawn(ns: &PipeInlet, proc: &PipeInlet, argv: &Vector<String>, flags
     var held = move sink
     let errno = begin(&ns, &proc, &argv, flags, extra, held.is_some(), 0)
     if errno != 0 { return (errno, 0) }
+    let said = spawn_path(&proc)
+    if said != 0 { return (said, 0) }
     if let inlet = held.take() {
         let fds = spawn_fd(&proc, move inlet)
         if fds != 0 { return (fds, 0) }

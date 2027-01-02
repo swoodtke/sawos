@@ -1,0 +1,135 @@
+# The cases of the `procd_observers` image: the `procd_spawn` image's servers and
+# programs, with `/bin/ps` and `/bin/pl` listed as observers, a program
+# (`tests/observer-ps`) at `/bin/ps`, `/bin/pt` (which is not listed) and `/bin/pl`
+# (a hard link to `/bin/pt`). The driver runs the scenario `observers` when the
+# image has `/bin/ps`. A process without the right that maps the page is ended by
+# the kernel (`AccessDenied`, read by `procd` as a fault), which the line of
+# its scenario says.
+format = 1
+
+[[case]]
+name = "procd_observers"
+# A program started from a listed path maps the page and walks and describes
+# the processes; one started from any other path is ended for the page, a
+# client that says no path is given nothing whatever its first argument, what a
+# client hands over is not what runs, a link that is listed is given it, a
+# program that is not listed is refused the walk, a listed program's child has
+# what its own path says, and an exec of another program does not keep it.
+arches = ["arm64"]
+image-file = { arm64 = "procd_observers_arm64.toml" }
+timeout-s = 120
+expect-out = [
+  "{banner}",
+  "SOS procdclient: fd1: driver: scenario observers",
+  "SOS procdclient: fd1: ps: the page is mapped",
+  "SOS procdclient: fd1: ps: its walk sees itself among the processes",
+  "SOS procdclient: fd1: ps: it is described",
+  "SOS procdclient: fd1: ps: it is called ps",
+  "SOS procdclient: fd1: ps: the kernel's pid names it too",
+  "SOS procdclient: fd1: parent: a program started from a listed path maps the page",
+  "SOS: process fault: access denied",
+  "SOS procdclient: fd1: parent: a program started from a path that is not listed is ended for it",
+  "SOS: process fault: access denied",
+  "SOS procdclient: fd1: parent: a client that says no path is given nothing, whatever its first argument",
+  "SOS procdclient: fd1: ps: the page is mapped",
+  "SOS procdclient: fd1: parent: what the client hands over is not what runs",
+  "SOS procdclient: fd1: ps: the page is mapped",
+  "SOS procdclient: fd1: parent: the listed path is a link, and is given it",
+  "SOS procdclient: fd1: ps: a process that is no observer is refused a walk",
+  "SOS procdclient: fd1: ps: and a description of another process",
+  "SOS procdclient: fd1: ps: but not of itself",
+  "SOS procdclient: fd1: parent: a program that is not listed is refused the walk",
+  "SOS: process fault: access denied",
+  "SOS procdclient: fd1: ps: its child that says no path has no right to the page and is ended for it",
+  "SOS procdclient: fd1: ps: a listed program it starts itself maps the page",
+  "SOS procdclient: fd1: parent: a listed program starts children, and what it gives them is what their path says",
+  "SOS procdclient: fd1: ps: it execs a program that is not listed",
+  "SOS: process fault: access denied",
+  "SOS procdclient: fd1: parent: a listed program that execs another is ended for the page",
+  "SOS procdclient: fd1: driver: observers ended with status 0",
+  "root: client ended status=65536",
+]
+expect-absent = ["FAILED"]
+expect-tail = "root: client ended status=65536"
+
+[[case]]
+name = "procd_observers_mutant_handed_image"
+# The image the client hands over runs, and the listed path is only a claim.
+like = "procd_observers"
+red-by = ["what the client hands over is not what runs"]
+
+[[case.mutate]]
+package = "drivers/procserve"
+file = "src/core.saw"
+old = "        self.host.release(self.spawns[c].image)\n        self.spawns[c].image = found\n"
+new = "            self.host.release(found)\n"
+
+[[case]]
+name = "procd_observers_mutant_child"
+# A child of an observer is an observer.
+like = "procd_observers"
+red-by = ["its child that says no path has no right to the page"]
+
+[[case.mutate]]
+package = "drivers/procserve"
+file = "src/core.saw"
+old = "                             observer: observer)\n"
+new = "                             observer: observer || (parent > 0 && self.find_pid(parent) >= 0 && self.procs[self.find_pid(parent)].observer))\n"
+
+[[case]]
+name = "procd_observers_mutant_exec"
+# An exec keeps the right of the image it replaced.
+like = "procd_observers"
+red-by = ["a listed program that execs another is ended for the page"]
+
+[[case.mutate]]
+package = "drivers/procserve"
+file = "src/core.saw"
+old = "                             observer: observer)\n"
+new = "                             observer: observer || (exec && caller >= 0 && self.procs[caller].observer))\n"
+
+[[case]]
+name = "procd_observers_mutant_everyone"
+# Every process is given the System handle that sees the machine.
+like = "procd_observers"
+red-by = ["a program started from a path that is not listed is ended for it"]
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "        try self.narrow(&child, spec.observer) catch { return errno_of(&error) }\n"
+new = "        try self.narrow(&child, true) catch { return errno_of(&error) }\n"
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "        let system_rights = if spec.observer { OBSERVER_SYSTEM } else { CHILD_SYSTEM }\n"
+new = "        let system_rights = OBSERVER_SYSTEM\n"
+
+[[case]]
+name = "procd_observers_first"
+# A program `procd` launches itself is an observer when its path is listed: the
+# launching thread opens the listed images first and then says the path of each
+# program it launches. Without the right the program is ended for the page.
+arches = ["arm64"]
+image-file = { arm64 = "procd_observers_first_arm64.toml" }
+expect-out = [
+  "{banner}",
+  "SOS procd: the image lists 2 observers",
+  "SOS procd: first program /bin/ps: pid 1",
+  "root: procd ended status=65536",
+]
+expect-absent = ["stopped", "process fault"]
+expect-tail = "root: procd ended status=65536"
+
+[[case]]
+name = "procd_observers_first_mutant_unsaid"
+# The launching thread says no path: a program it launches is no observer.
+like = "procd_observers_first"
+red-by = ["missing expected output 'root: procd ended status=65536"]
+
+[[case.mutate]]
+package = "drivers/svc-proc"
+file = "src/main.saw"
+old = "    if OBSERVED > 0 && path.len() <= STATED_PATH_BYTES {\n"
+new = "    if false {\n"

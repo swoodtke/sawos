@@ -185,11 +185,12 @@
 //! keeps the pid, parent, group and children; the old kernel process is ended
 //! by `procd` and its death is not reported.
 
-import procproto.{ARG_MAX, BlockInfo, Areas, BEGIN_HANDLES, BLOCK_HEADER_BYTES, BLOCK_MAX, Errno,
+import procproto.{ARG_MAX, BlockInfo, BlockTexts, Areas, BEGIN_HANDLES, BLOCK_HEADER_BYTES, BLOCK_MAX, Errno,
                   FD_RECORD_BYTES, FD_ROOM, FLAG_EXEC, FLAG_FOREGROUND, FLAG_NOSPAWN, FLAG_SETPGROUP,
                   FLAG_SETSID, PROCS_KEPT, PROCS_MAX, PROGRAM_NAME_BYTES, ProcRequest,
-                  RECORD_EXEC, RECORD_FOREGROUND, RECORD_HEADER_BYTES, RECORD_INIT, RECORD_NOSPAWN, RecordHeader, Reply,
-                  SIGNAL_MAX, SPAWN_PENDING_MAX, STATUS_CONTINUED, TtyAnswer, TtyKind, WAIT_IGNORED,
+                  RECORD_EXEC, RECORD_FOREGROUND, RECORD_HEADER_BYTES, RECORD_INIT, RECORD_NOSPAWN, RECORD_OBSERVERS, RecordHeader, Reply,
+                  SIGNAL_MAX, SPAWN_PENDING_MAX, INFO_CUT, INFO_NAME_BYTES, INFO_STOPPED, InfoRecord, STATED_PATH_BYTES,
+                  StatedPath, STATUS_CONTINUED, TtyAnswer, TtyKind, WAIT_IGNORED,
                   WAITS_HELD_MAX, WCONTINUED, WNOHANG, WNOWAIT, WUNTRACED, ZOMBIES_MAX, piece_len,
                   status_signaled, status_stopped}
 import nscore.share.{Share, share}
@@ -293,6 +294,9 @@ public struct Proc {
     /// The signals whose default action would end the process, that came while
     /// it was suspended: they act once it goes on.
     stopped_held: SigSet,
+    /// Whether the process was started from a path the image lists: the
+    /// observers ask `Next` and `Info`, and hold the right to see the machine.
+    observer: Bool,
 }
 
 // A row is kept `PROCS_MAX` times and grown by doubling in the process's own
@@ -309,7 +313,8 @@ extension Proc {
              backlog: SigSet.empty(), fence_due: false, default_set: 0, guard_at: 0, stack: 0,
              stack_len: 0, doomed: false, program: [0; PROGRAM_NAME_BYTES], program_len: 0,
              entry: -1, adopted: false, stops: 0, stopped: false, stop_signal: 0,
-             stop_unreported: false, cont_unreported: false, stopped_held: SigSet.empty())
+             stop_unreported: false, cont_unreported: false, stopped_held: SigSet.empty(),
+             observer: false)
     }
 }
 
@@ -356,7 +361,7 @@ struct Spawn {
     inlets: Vector<Handle>,
     fds_started: Bool,
     /// The sequence number of the last spawn message on it.
-    seq: Int,
+    seq: UInt64,
     /// What was sent to the group the child is to join while it was half
     /// built: the child is a member from the first request, so it is told at
     /// its start.
@@ -364,6 +369,8 @@ struct Spawn {
     /// The sender of the latest of them: a slim record, since a table of these
     /// has a row for every connection.
     signalled_by: Int,
+    /// The path the client said it opened the program at, or none.
+    stated: StatedPath,
 }
 
 extension Spawn: NoCopy {}
@@ -374,7 +381,8 @@ extension Spawn {
         Spawn(active: false, image: none, exec: false, flags: 0, pgroup: 0, blocked: 0,
               ignored: 0, umask: 0, timer_left: 0, timer_interval: 0, length: 0, arg_bytes: 0,
               fd_count: 0, taken: 0, record: -1, numbers: Vector<Int>(),
-              inlets: Vector<Handle>(), fds_started: false, seq: 0, signalled: 0, signalled_by: 0)
+              inlets: Vector<Handle>(), fds_started: false, seq: 0, signalled: 0, signalled_by: 0,
+              stated: StatedPath.empty())
     }
 }
 
@@ -397,6 +405,9 @@ struct Begin {
     fd_count: Int,
 }
 
+/// The most paths an image lists.
+public static OBSERVERS_MAX: Int = 8
+
 func refuse(errno: Errno) -> Served {
     Served.Now(Reply.refused(errno))
 }
@@ -414,7 +425,9 @@ public struct Procd<H: Host> {
     /// each still counts against `PROCS_MAX`.
     retired: Vector<Int>,
     next_pid: Int,
-    seq: Int,
+    /// The count of spawn messages, which a client drives: it is compared for
+    /// age, and a 64-bit count does not come round on any board.
+    seq: UInt64,
     /// What `procd` launches at its start, and what the end of each does.
     private table: Launches,
     /// The entry the next spawn on the launcher's connection is.
@@ -424,6 +437,13 @@ public struct Procd<H: Host> {
     /// The group the terminal falls back to when its front group has no member,
     /// and whose session is the terminal's.
     home: Int,
+    /// The paths the image lists: a process started from one of them is an
+    /// observer.
+    private observers: Vector<StatedPath>,
+    /// What `Info` says in words of each row of `procs`.
+    private texts: Vector<BlockTexts>,
+    /// The texts of the spawn being finished, read while its record is `procd`'s.
+    private read_texts: BlockTexts,
 }
 
 /// An entry's start or end, kept until the caller gives a time to act on.
@@ -446,7 +466,8 @@ extension Procd<H: Host> {
         Procd<H>(host: move host, procs: Vector<Proc>(), zombies: Zombies.empty(),
                  conns: Vector<Conn>(), spawns: Vector<Spawn>(), retired: Vector<Int>(),
                  next_pid: 1, seq: 0, table: Launches.none(),
-                 next_entry: -1, unsettled_events: Vector<Settle>(), home: 1)
+                 next_entry: -1, unsettled_events: Vector<Settle>(), home: 1,
+                 observers: Vector<StatedPath>(), texts: Vector<BlockTexts>(), read_texts: BlockTexts.none())
     }
 
     // -- connections -----------------------------------------------------
@@ -655,6 +676,7 @@ extension Procd<H: Host> {
         var row = Proc.started(0, -1, 0, 0, 0, -1, false)
         row.live = false
         try! self.procs.push(row)
+        try! self.texts.push(BlockTexts.none())
         self.procs.len() - 1
     }
 
@@ -790,6 +812,11 @@ extension Procd<H: Host> {
                 self.seq = self.seq + 1
                 return self.spawn_fds(conn, count, &numbers, &handles)
             },
+            case SpawnPath(path) -> {
+                self.seq = self.seq + 1
+                self.release_slice(&handles)
+                return self.spawn_path(conn, &path)
+            },
             case SpawnGo(pending) -> {
                 self.seq = self.seq + 1
                 self.release_slice(&handles)
@@ -824,6 +851,9 @@ extension Procd<H: Host> {
             },
             case GroupRuns(pgid) -> return self.group_runs_op(pgid),
             case GetPpid(pid) -> return self.get_ppid(conn, pid),
+            case Next(after) -> return self.next_op(conn, after),
+            case Info(pid) -> return self.info_op(conn, ticket, pid),
+            case InfoOf(kernel) -> return self.info_of_op(conn, ticket, kernel),
             case TtyCheck(kpid, front, kind, group) -> return self.tty_check(kpid, front, kind, group),
             case _ -> return refuse(Errno.EINVAL),
         }
@@ -1013,7 +1043,8 @@ extension Procd<H: Host> {
                                arg_bytes: b.arg_bytes, fd_count: b.fd_count, taken: piece,
                                record: record,
                                numbers: Vector<Int>(), inlets: Vector<Handle>(),
-                               fds_started: false, seq: self.seq, signalled: 0, signalled_by: 0)
+                               fds_started: false, seq: self.seq, signalled: 0, signalled_by: 0,
+                               stated: StatedPath.empty())
         refuse_ok()
     }
 
@@ -1132,6 +1163,23 @@ extension Procd<H: Host> {
         refuse_ok()
     }
 
+    /// Puts the image the launching thread found at the path spawn `c` states in
+    /// place of the one it handed over, when that path is a listed one and was
+    /// opened at the start: whether it did.
+    @inline(never)
+    func swap_observer_image(&var self, c: Int) -> Result<Bool, Errno> {
+        if self.spawns[c].stated.len == 0 { return false }
+        let at = self.listed_at(&self.spawns[c].stated)
+        if at < 0 { return false }
+        let found = try self.host.observer_image(at) catch {
+            if error == Errno.ENOENT { return false }
+            return error
+        }
+        self.host.release(self.spawns[c].image)
+        self.spawns[c].image = found
+        return true
+    }
+
     func spawn_go(&var self, c: Int, pending: UInt64) -> Served {
         if not self.spawns[c].active { return refuse(Errno.EINVAL) }
         let length = self.spawns[c].length
@@ -1170,6 +1218,12 @@ extension Procd<H: Host> {
             }
             i = i + 1
         }
+        // What `Info` will say of the program is read while the record is still
+        // `procd`'s; a block that parsed has texts.
+        try self.host.read_block_texts(self.spawns[c].record, length, &var self.read_texts) catch {
+            self.abandon(c)
+            return refuse(Errno.EINVAL)
+        }
         let exec = self.spawns[c].exec
         var caller = -1
         if exec {
@@ -1182,6 +1236,13 @@ extension Procd<H: Host> {
         if not self.has_room(c) {
             self.abandon(c)
             return refuse(Errno.EAGAIN)
+        }
+        // A client that says it opened one of the listed paths is believed of
+        // nothing but the path: the image is what is found there, whatever it
+        // handed over, and a path that cannot be opened is the client's error.
+        let observer = try self.swap_observer_image(c) catch {
+            self.abandon(c)
+            return refuse(error)
         }
         var pid = self.next_pid
         var parent = 0
@@ -1217,6 +1278,7 @@ extension Procd<H: Host> {
         if not may_spawn { record_flags = record_flags | RECORD_NOSPAWN }
         if (self.spawns[c].flags & FLAG_FOREGROUND) != 0 { record_flags = record_flags | RECORD_FOREGROUND }
         if self.spawn_is_init(c, exec, pid) { record_flags = record_flags | RECORD_INIT }
+        if self.observers.len() > 0 { record_flags = record_flags | RECORD_OBSERVERS }
         let header = RecordHeader(flags: record_flags, pid: pid,
                                   ppid: parent, pgid: group.pgid, sid: group.sid,
                                   umask: umask, block_len: length,
@@ -1238,7 +1300,8 @@ extension Procd<H: Host> {
                              blocked: blocked, ignored: ignored,
                              umask: umask, timer_left: header.timer_left,
                              timer_interval: header.timer_interval, pending: header.pending,
-                             label: info.label, label_len: info.label_len)
+                             label: info.label, label_len: info.label_len,
+                             observer: observer)
         let kpid = try self.host.create(&spec) catch {
             self.close_conn(conn)
             self.abandon(c)
@@ -1252,6 +1315,7 @@ extension Procd<H: Host> {
             let idx = self.proc_slot()
             self.procs[idx] = Proc.started(pid, kpid, parent, group.pgid, group.sid, conn, may_spawn)
             self.name_it(idx, &info)
+            self.procs[idx].observer = observer
             try self.host.start(kpid) catch {
                 self.host.kill(kpid, SIGKILL)
                 try! self.retired.push(kpid)
@@ -1297,6 +1361,7 @@ extension Procd<H: Host> {
         self.procs[caller].stack = 0
         self.procs[caller].stack_len = 0
         self.name_it(caller, &info)
+        self.procs[caller].observer = observer
         try self.host.start(kpid) catch {
             self.host.kill(kpid, SIGKILL)
             try! self.retired.push(kpid)
@@ -1308,10 +1373,115 @@ extension Procd<H: Host> {
         Served.Silent
     }
 
+    /// A path the image lists: a process started from it is an observer. At
+    /// most `OBSERVERS_MAX` are held; false when there is no room.
+    public func add_observer(&var self, path: &StatedPath) -> Bool {
+        if self.observers.len() >= OBSERVERS_MAX || path.len < 1 { return false }
+        try! self.observers.push(path)
+        true
+    }
+
+    /// Where `path` is among the listed paths, byte for byte, or -1: "/bin//ps"
+    /// and a relative path are not "/bin/ps".
+    func listed_at(&self, path: &StatedPath) -> Int {
+        for i in 0..self.observers.len() {
+            let listed = self.observers[i]
+            if listed.len != path.len { continue }
+            var same = true
+            for k in 0..path.len {
+                if listed.bytes[k] != path.bytes[k] { same = false }
+            }
+            if same { return i }
+        }
+        -1
+    }
+
+    /// `SpawnPath`: the path the client says it opened the program at. Once per
+    /// spawn and once the block is whole, or the spawn is refused as any step
+    /// out of its order is.
+    @inline(never)
+    func spawn_path(&var self, c: Int, path: &StatedPath) -> Served {
+        if not self.spawns[c].active { return refuse(Errno.EINVAL) }
+        if self.spawns[c].taken < self.spawns[c].length || self.spawns[c].stated.len > 0 {
+            self.abandon(c)
+            return refuse(Errno.EINVAL)
+        }
+        self.spawns[c].stated = path
+        self.spawns[c].seq = self.seq
+        refuse_ok()
+    }
+
+    /// Whether the process that owns connection `c` is an observer.
+    func is_observer_conn(&self, c: Int) -> Bool {
+        let idx = self.find_pid(self.conns[c].pid)
+        idx >= 0 && self.procs[idx].observer
+    }
+
+    /// `Next`: the lowest pid above `after` of a process that has not ended, or
+    /// 0. Pids only grow and are never given twice, so a walk sees each process
+    /// that lives through it once.
+    @inline(never)
+    func next_op(&self, c: Int, after: Int) -> Served {
+        if after < 0 { return refuse(Errno.EINVAL) }
+        if not self.is_observer_conn(c) { return refuse(Errno.EPERM) }
+        var best = -1
+        for i in 0..self.procs.len() {
+            if not self.procs[i].live || self.procs[i].pid <= after { continue }
+            if best < 0 || self.procs[i].pid < self.procs[best].pid { best = i }
+        }
+        Served.Now(Reply.with_id(if best < 0 { 0 } else { self.procs[best].pid }))
+    }
+
+    /// `Info`: what is known of the process `pid`, to an observer and, of its own
+    /// pid, to the process. Who may ask is judged before whether the pid exists.
+    @inline(never)
+    func info_op(&var self, c: Int, ticket: Int, pid: Int) -> Served {
+        if pid < 1 { return refuse(Errno.EINVAL) }
+        if pid != self.conns[c].pid && not self.is_observer_conn(c) { return refuse(Errno.EPERM) }
+        let idx = self.find_pid(pid)
+        if idx < 0 { return refuse(Errno.ESRCH) }
+        self.say_info(ticket, idx)
+    }
+
+    /// `InfoOf`: the same of the process whose image the kernel calls `kernel`.
+    @inline(never)
+    func info_of_op(&var self, c: Int, ticket: Int, kernel: Int) -> Served {
+        if kernel < 1 { return refuse(Errno.EINVAL) }
+        let idx = self.find_kpid(kernel)
+        let own = idx >= 0 && self.procs[idx].pid == self.conns[c].pid
+        if not own && not self.is_observer_conn(c) { return refuse(Errno.EPERM) }
+        if idx < 0 { return refuse(Errno.ESRCH) }
+        self.say_info(ticket, idx)
+    }
+
+    /// Answers an `Info` or an `InfoOf` about the process in row `idx`.
+    func say_info(&var self, ticket: Int, idx: Int) -> Served {
+        var info = InfoRecord.none()
+        info.pid = self.procs[idx].pid
+        info.kernel = UInt64.from(truncating: self.procs[idx].kpid)
+        info.ppid = if self.procs[idx].parent == 0 && self.procs[idx].adopted { INIT_PID } else { self.procs[idx].parent }
+        info.pgid = self.procs[idx].pgid
+        info.sid = self.procs[idx].sid
+        info.flags = 0
+        if self.procs[idx].stopped { info.flags = info.flags | INFO_STOPPED }
+        if self.texts[idx].command_cut { info.flags = info.flags | INFO_CUT }
+        info.name = self.texts[idx].label
+        info.name_len = self.texts[idx].label_len
+        info.command = self.texts[idx].command
+        info.command_len = self.texts[idx].command_len
+        let _ = self.host.answer_info(ticket, &info)
+        Served.Answered
+    }
+
     /// Keeps the program's name from the block of `info` in the row `idx`.
+    @inline(never)
     func name_it(&var self, idx: Int, info: &BlockInfo) {
         self.procs[idx].program = info.program
         self.procs[idx].program_len = info.program_len
+        // What `Info` says of the program: the block's label and command line.
+        self.read_texts.label = info.label
+        self.read_texts.label_len = info.label_len
+        self.texts[idx] = self.read_texts
     }
 
     /// Whether what a connection spawns may spawn in turn: a connection no

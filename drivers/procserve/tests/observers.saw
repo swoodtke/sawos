@@ -1,0 +1,441 @@
+// Observers: a process started from a path the image lists has the right to see
+// the machine, and only it. What the client says of the path is a claim:
+// `procd` opens a listed path itself and runs what it finds. `Next` and `Info`
+// answer observers alone, and nothing of what they say is the environment.
+
+import procproto.{BlockBuilder, Errno, FLAG_EXEC, FLAG_SETPGROUP, INFO_COMMAND_BYTES, INFO_CUT, INFO_STOPPED,
+                  ProcRequest, ProcOp, RECORD_OBSERVERS, Reply, StatedPath, read_record}
+import procserve.bench.{Plan, Rig}
+import procserve.core.{OBSERVERS_MAX, Served}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+/// A plan of a program called `argv0`, with `x` for an argument.
+func plan_of(argv0: String) -> Plan {
+    var b = try! BlockBuilder(cwd: "/")
+    try! b.arg(argv0)
+    try! b.arg("x")
+    Plan.of(&b, &Vector<Int>())
+}
+
+/// The image lists `path`, and there is a program there.
+func list(r: &var Rig, path: String) {
+    check(r.core.add_observer(&StatedPath.of(path)), "a path is listed")
+    r.core.host.add_program(path)
+}
+
+/// A spawn by the process `parent` of a program whose first argument is
+/// `argv0`, stating `path` unless it is empty: the pid.
+func spawn_as(r: &var Rig, parent: Int, argv0: String, path: String) -> Int {
+    let conn = r.conn_of(parent)
+    let plan = plan_of(argv0)
+    let s = if path.is_empty() { r.spawn(conn, &plan, 0) } else { r.spawn_stating(conn, &plan, 0, path) }
+    r.reply(&s).id
+}
+
+func is_observer(r: &Rig, pid: Int) -> Bool {
+    r.core.process(pid)!.observer
+}
+
+func call_as(r: &var Rig, pid: Int, req: ProcRequest) -> Served {
+    let c = r.conn_of(pid)
+    r.call(c, req)
+}
+
+func a_program_started_from_a_listed_path_is_an_observer() {
+    var r = Rig.new()
+    let a = r.boot()
+    list(&var r, "/bin/ps")
+    let ps = spawn_as(&var r, a, "ps", "/bin/ps")
+    check(is_observer(&r, ps), "it is an observer")
+    check(r.core.host.made[ps - 1].observer, "and the kernel is told")
+    check(r.core.host.opens() == 1 && r.core.host.opened_at(0) == StatedPath.of("/bin/ps"),
+          "the listed path was opened once, at the start, and the spawn opened nothing")
+    check(r.core.host.gives() == 1, "and it was given the image that was opened")
+    check(not is_observer(&r, a), "the process that started it is not")
+}
+
+func what_the_first_argument_is_is_nothing() {
+    var r = Rig.new()
+    let a = r.boot()
+    list(&var r, "/bin/ps")
+    // The program is found by its path whatever it is called.
+    let names = ["ps", "/bin/ps", "x", ""]
+    for i in 0..names.len() {
+        let pid = spawn_as(&var r, a, names[i], "/bin/ps")
+        check(is_observer(&r, pid), "a program called {names[i]} started from the listed path")
+    }
+    // A first argument that is the listed path says nothing when the client
+    // says no path: an old client is asked nothing and has no right.
+    let plain = spawn_as(&var r, a, "/bin/ps", "")
+    check(not is_observer(&r, plain), "/bin/ps as its first argument and no path said")
+    check(r.core.host.gives() == 4 && r.core.host.opens() == 1, "and it was given nothing, and nothing was opened")
+}
+
+func a_path_that_is_not_listed_is_no_claim() {
+    var r = Rig.new()
+    let a = r.boot()
+    list(&var r, "/bin/ps")
+    let tmp = spawn_as(&var r, a, "ps", "/tmp/ps")
+    check(not is_observer(&r, tmp), "a program of the same name elsewhere")
+    let twice = spawn_as(&var r, a, "ps", "/bin//ps")
+    check(not is_observer(&r, twice), "a path that is spelled another way")
+    let relative = spawn_as(&var r, a, "ps", "bin/ps")
+    check(not is_observer(&r, relative), "a relative path")
+    let dir = spawn_as(&var r, a, "ps", "/bin/ps/")
+    check(not is_observer(&r, dir), "a path with a slash at its end")
+    let part = spawn_as(&var r, a, "ps", "/bin/p")
+    check(not is_observer(&r, part), "the start of a listed path")
+    let more = spawn_as(&var r, a, "ps", "/bin/psx")
+    check(not is_observer(&r, more), "a listed path and more")
+    check(r.core.host.gives() == 0 && r.core.host.opens() == 1, "none of them was given an image or opened anything")
+}
+
+func the_image_is_what_procd_found_and_not_what_the_client_handed() {
+    var r = Rig.new()
+    let a = r.boot()
+    list(&var r, "/bin/ps")
+    let held = r.core.host.handles_held()
+    let pid = spawn_as(&var r, a, "ps", "/bin/ps")
+    let made = r.core.host.made[pid - 1].image
+    check(r.core.host.opens() == 1 && r.core.host.gives() == 1, "procd asked the file server only at the start")
+    check(r.core.host.handles_held() == held, "the client's image was released, and the found one is the child's")
+    check(made.id == r.core.host.given_image(0), "the child's image is the one the launching thread found")
+    let plain = spawn_as(&var r, a, "ps", "")
+    let kept = r.core.host.made[plain - 1].image
+    check(kept.id != made.id, "a program that states no path runs the image it handed")
+}
+
+func a_listed_path_that_could_not_be_opened_is_not_listed() {
+    var r = Rig.new()
+    let a = r.boot()
+    check(r.core.add_observer(&StatedPath.of("/bin/ps")), "listed")
+    // The launching thread found no program there at the start.
+    let conn = r.conn_of(a)
+    let plan = plan_of("ps")
+    let s = r.spawn_stating(conn, &plan, 0, "/bin/ps")
+    check(r.is_ok(&s), "the spawn goes on with the client's own image")
+    let pid = r.reply(&s).id
+    check(not is_observer(&r, pid), "and it is given no right")
+    check(r.core.host.gives() == 0 && r.core.spawns_pending() == 0, "nothing was opened, and nothing is left half built")
+}
+
+func a_spawn_before_the_images_are_opened_is_tried_again() {
+    var r = Rig.new()
+    let a = r.boot()
+    list(&var r, "/bin/ps")
+    r.core.host.set_observers_ready(false)
+    let conn = r.conn_of(a)
+    let plan = plan_of("ps")
+    let made = r.core.host.made.len()
+    let s = r.spawn_stating(conn, &plan, 0, "/bin/ps")
+    check(r.errno(&s) == Errno.EAGAIN, "a spawn that states a listed path waits for the opens")
+    check(r.core.host.made.len() == made && r.core.spawns_pending() == 0, "and nothing is made or left half built")
+    let plain = r.spawn(conn, &plan, 0)
+    check(r.is_ok(&plain), "a spawn that states no path is as it was")
+    r.core.host.set_observers_ready(true)
+    let again = spawn_as(&var r, a, "ps", "/bin/ps")
+    check(is_observer(&r, again), "and once they are open it is given the right")
+}
+
+func a_record_says_whether_the_image_lists_observers() {
+    var r = Rig.new()
+    let a = r.boot()
+    let none = spawn_as(&var r, a, "sort", "")
+    let plain = try! read_record(&r.core.host.made[none - 1].record)
+    check((plain.header.flags & RECORD_OBSERVERS) == 0, "an image that lists none says so")
+    list(&var r, "/bin/ps")
+    let some = spawn_as(&var r, a, "sort", "")
+    let listing = try! read_record(&r.core.host.made[some - 1].record)
+    check((listing.header.flags & RECORD_OBSERVERS) != 0, "one that lists some says so to every program, observer or not")
+}
+
+func a_child_of_an_observer_is_not_one() {
+    var r = Rig.new()
+    let a = r.boot()
+    list(&var r, "/bin/ps")
+    list(&var r, "/bin/top")
+    let ps = spawn_as(&var r, a, "ps", "/bin/ps")
+    let child = spawn_as(&var r, ps, "sort", "/bin/sort")
+    check(not is_observer(&r, child), "a child of a listed program")
+    let plain = spawn_as(&var r, ps, "sort", "")
+    check(not is_observer(&r, plain), "and one that states no path")
+    let again = spawn_as(&var r, ps, "top", "/bin/top")
+    check(is_observer(&r, again), "a listed program it starts itself is one, for it is started from a listed path")
+    check(r.core.host.made[child - 1].observer == false, "the kernel is told of none")
+}
+
+func an_exec_makes_the_process_what_its_image_is() {
+    var r = Rig.new()
+    let a = r.boot()
+    list(&var r, "/bin/ps")
+    let p = spawn_as(&var r, a, "sh", "/bin/sh")
+    check(not is_observer(&r, p), "a shell")
+    let cp = r.conn_of(p)
+    let listed_exec = r.spawn_stating(cp, &plan_of("ps"), FLAG_EXEC, "/bin/ps")
+    check(listed_exec == Served.Silent, "the exec is carried out")
+    check(is_observer(&r, p), "it is an observer once it has exec'd a listed program")
+    let cp2 = r.conn_of(p)
+    let other = r.spawn_stating(cp2, &plan_of("sort"), FLAG_EXEC, "/bin/sort")
+    check(other == Served.Silent, "an exec of another program")
+    check(not is_observer(&r, p), "it is none after it")
+    let cp3 = r.conn_of(p)
+    let plain = r.spawn(cp3, &plan_of("ps"), FLAG_EXEC)
+    check(plain == Served.Silent, "an exec that says no path")
+    check(not is_observer(&r, p), "is none")
+    let cp4 = r.conn_of(p)
+    let again = r.spawn_stating(cp4, &plan_of("ps"), FLAG_EXEC, "/bin/ps")
+    check(again == Served.Silent && is_observer(&r, p), "and one that says it again is one")
+    let cp5 = r.conn_of(p)
+    let off = r.spawn(cp5, &plan_of("sort"), FLAG_EXEC)
+    check(off == Served.Silent && not is_observer(&r, p), "an exec that says no path takes it away")
+}
+
+func the_path_is_said_once_in_its_place() {
+    var r = Rig.new()
+    let a = r.boot()
+    list(&var r, "/bin/ps")
+    let conn = r.conn_of(a)
+    let none = r.stating(conn, "/bin/ps")
+    check(r.errno(&none) == Errno.EINVAL, "no spawn")
+    let plan = plan_of("ps")
+    let begun = r.begin(conn, &plan, 0)
+    check(r.is_ok(&begun), "a spawn begins")
+    let rest = r.rest(conn, &plan)
+    check(r.is_ok(&rest), "its pieces")
+    let first = r.stating(conn, "/bin/ps")
+    check(r.is_ok(&first), "the path is said")
+    let second = r.stating(conn, "/bin/ps")
+    check(r.errno(&second) == Errno.EINVAL, "a second time")
+    check(r.core.spawns_pending() == 0, "which ends the spawn, as a step out of its order does")
+    // Too early: the block is in two pieces and the second has not come.
+    let long = Plan.long(9000)
+    let begun2 = r.begin(conn, &long, 0)
+    check(r.is_ok(&begun2), "a spawn of two pieces begins")
+    let early = r.stating(conn, "/bin/ps")
+    check(r.errno(&early) == Errno.EINVAL, "the path is said before the block is whole")
+    check(r.core.spawns_pending() == 0, "which ends the spawn")
+}
+
+func next_and_info_are_for_observers() {
+    var r = Rig.new()
+    let a = r.boot()
+    list(&var r, "/bin/ps")
+    let b = spawn_as(&var r, a, "sort", "")
+    let ps = spawn_as(&var r, a, "ps", "/bin/ps")
+    let walk = call_as(&var r, b, ProcRequest.Next(0))
+    check(r.errno(&walk) == Errno.EPERM, "a process that is not an observer cannot walk")
+    let other = call_as(&var r, b, ProcRequest.Info(a))
+    check(r.errno(&other) == Errno.EPERM, "nor ask after another")
+    let nobody = call_as(&var r, b, ProcRequest.Info(999))
+    check(r.errno(&nobody) == Errno.EPERM, "and a pid there is none of is not told apart from one there is")
+    let own = call_as(&var r, b, ProcRequest.Info(b))
+    check(r.is_ok(&own), "it may ask after itself")
+    check(r.is_ok(&own) && r.last_info().ppid == a, "and is told its parent")
+    let outside = r.external()
+    let ext = r.call(outside, ProcRequest.Next(0))
+    check(r.errno(&ext) == Errno.EPERM, "a connection no process owns is no observer")
+    let seen = call_as(&var r, ps, ProcRequest.Next(0))
+    check(r.is_ok(&seen) && r.reply(&seen).id == a, "an observer is told the first")
+    let info = call_as(&var r, ps, ProcRequest.Info(b))
+    check(r.is_ok(&info) && r.last_info().ppid == a, "and can ask after any")
+    let gone = call_as(&var r, ps, ProcRequest.Info(999))
+    check(r.errno(&gone) == Errno.ESRCH, "an observer is told a pid is none")
+    let bad = call_as(&var r, ps, ProcRequest.Info(0))
+    check(r.errno(&bad) == Errno.EINVAL, "pid 0 is malformed")
+    let below = call_as(&var r, ps, ProcRequest.Next(-1))
+    check(r.errno(&below) == Errno.EINVAL, "so is a walk from below 0")
+}
+
+/// A process has two names, its pid and the kernel's of the image it runs. Each
+/// question says both, and an exec changes the second alone.
+func a_process_is_asked_after_by_the_kernels_pid_too() {
+    var r = Rig.new()
+    let a = r.boot()
+    list(&var r, "/bin/ps")
+    let b = spawn_as(&var r, a, "sort", "")
+    let ps = spawn_as(&var r, a, "ps", "/bin/ps")
+    let image = r.kpid_of(b)
+    let by_pid = call_as(&var r, ps, ProcRequest.Info(b))
+    check(r.is_ok(&by_pid) && r.last_info().pid == b && r.last_info().kernel == UInt64.from(truncating: image), "an Info says both")
+    let said = r.last_info()
+    let by_kernel = call_as(&var r, ps, ProcRequest.InfoOf(image))
+    check(r.is_ok(&by_kernel) && r.last_info() == said, "an InfoOf answers the same")
+    let none = call_as(&var r, ps, ProcRequest.InfoOf(image + 1_000))
+    check(r.errno(&none) == Errno.ESRCH, "a kernel pid of no process of procd's is none")
+    let bad = call_as(&var r, ps, ProcRequest.InfoOf(0))
+    check(r.errno(&bad) == Errno.EINVAL, "0 is malformed")
+    let own = call_as(&var r, b, ProcRequest.InfoOf(image))
+    check(r.is_ok(&own) && r.last_info().pid == b, "a process may ask after itself so")
+    let first = r.kpid_of(a)
+    let other = call_as(&var r, b, ProcRequest.InfoOf(first))
+    check(r.errno(&other) == Errno.EPERM, "and after no other")
+    let nobody = call_as(&var r, b, ProcRequest.InfoOf(image + 1_000))
+    check(r.errno(&nobody) == Errno.EPERM, "one there is none of is not told apart from one there is")
+}
+
+func a_walk_sees_each_living_process_once_as_they_come_and_go() {
+    var r = Rig.new()
+    let a = r.boot()
+    list(&var r, "/bin/ps")
+    let ps = spawn_as(&var r, a, "ps", "/bin/ps")
+    let b = spawn_as(&var r, a, "b", "")
+    let c = spawn_as(&var r, a, "c", "")
+    let d = spawn_as(&var r, a, "d", "")
+    var after = 0
+    var seen = Vector<Int>()
+    var step = 0
+    while true {
+        let n = call_as(&var r, ps, ProcRequest.Next(after))
+        check(r.is_ok(&n), "Next is answered")
+        let pid = r.reply(&n).id
+        if pid == 0 { break }
+        check(pid > after, "the walk goes up")
+        try! seen.push(pid)
+        after = pid
+        // As the walk goes on, processes end and begin.
+        if step == 0 { r.exit(c, 0) }
+        if step == 1 {
+            let e = spawn_as(&var r, a, "e", "")
+            check(e > d, "a new process has a higher pid than any")
+        }
+        step = step + 1
+    }
+    // a, ps and b were there throughout, c ended ahead of the walk and d was
+    // there; the new process came after and is seen.
+    var has_a = false
+    var has_ps = false
+    var has_b = false
+    var has_d = false
+    var c_seen = false
+    for i in 0..seen.len() {
+        if seen[i] == a { has_a = true }
+        if seen[i] == ps { has_ps = true }
+        if seen[i] == b { has_b = true }
+        if seen[i] == d { has_d = true }
+        if seen[i] == c { c_seen = true }
+    }
+    check(has_a && has_ps && has_b && has_d, "each that lived throughout is seen")
+    check(not c_seen, "and not one that had ended before the walk reached it")
+    for i in 1..seen.len() {
+        check(seen[i] > seen[i - 1], "once each, in the order of the pids")
+    }
+}
+
+func info_says_what_procd_knows_and_not_the_environment() {
+    var r = Rig.new()
+    let a = r.boot()
+    list(&var r, "/bin/ps")
+    let ps = spawn_as(&var r, a, "ps", "/bin/ps")
+    let conn = r.conn_of(a)
+    var b = try! BlockBuilder(cwd: "/")
+    try! b.arg("/usr/bin/sort")
+    try! b.arg("-r")
+    try! b.arg("/tmp/big")
+    try! b.env("API_KEY=hunter2")
+    let plan = Plan.of(&b, &Vector<Int>())
+    let s = r.spawn(conn, &plan, FLAG_SETPGROUP)
+    let p = r.reply(&s).id
+    let got = call_as(&var r, ps, ProcRequest.Info(p))
+    let info = r.last_info()
+    check(info.ppid == a && info.pgid == p && info.sid == 1, "its parent, group and session")
+    check(info.flags == 0, "running")
+    check(info.name_len == 4, "a label of the last component of its path")
+    check(info.name[0] == 0x73 && info.name[3] == 0x74, "which is sort")
+    check(info.command_len == 13 + 1 + 2 + 1 + 8, "its arguments with a space between them")
+    check(info.command[13] == 0x20 && info.command[14] == 0x2D, "as they were")
+    var leak = false
+    for i in 0..info.command_len {
+        if info.command[i] == 0x41 && i + 1 < info.command_len && info.command[i + 1] == 0x50 { leak = true }
+    }
+    check(not leak, "and no word of the environment")
+    let stop = call_as(&var r, a, ProcRequest.Kill(p, 19))
+    check(r.is_ok(&stop), "it is stopped")
+    let stopped = call_as(&var r, ps, ProcRequest.Info(p))
+    check((r.last_info().flags & INFO_STOPPED) != 0, "and Info says so")
+}
+
+func a_long_command_line_is_cut_and_says_so() {
+    var r = Rig.new()
+    let a = r.boot()
+    list(&var r, "/bin/ps")
+    let ps = spawn_as(&var r, a, "ps", "/bin/ps")
+    let conn = r.conn_of(a)
+    var b = try! BlockBuilder(cwd: "/")
+    try! b.arg("prog")
+    try! b.arg_filled(200, 0x61)
+    let plan = Plan.of(&b, &Vector<Int>())
+    let s = r.spawn(conn, &plan, 0)
+    let p = r.reply(&s).id
+    let got = call_as(&var r, ps, ProcRequest.Info(p))
+    let info = r.last_info()
+    check(info.command_len == INFO_COMMAND_BYTES, "at the bound")
+    check((info.flags & INFO_CUT) != 0, "and it says it is cut")
+    check(info.command[INFO_COMMAND_BYTES - 1] == 0x61, "at its first bytes")
+}
+
+func a_long_path_is_labelled_by_its_end() {
+    var r = Rig.new()
+    let a = r.boot()
+    list(&var r, "/bin/ps")
+    let ps = spawn_as(&var r, a, "ps", "/bin/ps")
+    let p = spawn_as(&var r, a, "/usr/local/bin/a-very-long-program-name", "")
+    let got = call_as(&var r, ps, ProcRequest.Info(p))
+    let info = r.last_info()
+    check(info.name_len == 15, "a label is fifteen bytes at most")
+    check(info.name[0] == 0x6E && info.name[14] == 0x65, "and they are the last: ng-program-name")
+}
+
+func the_parent_an_adopted_process_has_is_pid_1() {
+    var r = Rig.new()
+    let a = r.boot()
+    list(&var r, "/bin/ps")
+    let ps = spawn_as(&var r, a, "ps", "/bin/ps")
+    let mid = spawn_as(&var r, a, "mid", "")
+    let leaf = spawn_as(&var r, mid, "leaf", "")
+    r.exit(mid, 0)
+    let got = call_as(&var r, ps, ProcRequest.Info(leaf))
+    check(r.last_info().ppid == 1, "a process whose parent ended is pid 1's")
+    // And when pid 1 is gone, procd holds what its end leaves, and says 1 of it.
+    r.exit(a, 0)
+    let after = call_as(&var r, ps, ProcRequest.Info(leaf))
+    check(r.is_ok(&after) && r.last_info().ppid == 1, "so it does when pid 1 has ended")
+}
+
+func only_so_many_paths_are_listed() {
+    var r = Rig.new()
+    for i in 0..OBSERVERS_MAX {
+        var text = StringBuilder()
+        try! text.append("/bin/p")
+        try! text.append(i)
+        check(r.core.add_observer(&StatedPath.of(text.build())), "a path within the bound")
+    }
+    check(not r.core.add_observer(&StatedPath.of("/bin/more")), "one too many is refused")
+    check(not r.core.add_observer(&StatedPath.empty()), "and a path of no bytes")
+}
+
+func main() {
+    a_program_started_from_a_listed_path_is_an_observer()
+    what_the_first_argument_is_is_nothing()
+    a_path_that_is_not_listed_is_no_claim()
+    the_image_is_what_procd_found_and_not_what_the_client_handed()
+    a_listed_path_that_could_not_be_opened_is_not_listed()
+    a_spawn_before_the_images_are_opened_is_tried_again()
+    a_record_says_whether_the_image_lists_observers()
+    a_child_of_an_observer_is_not_one()
+    an_exec_makes_the_process_what_its_image_is()
+    the_path_is_said_once_in_its_place()
+    next_and_info_are_for_observers()
+    a_process_is_asked_after_by_the_kernels_pid_too()
+    a_walk_sees_each_living_process_once_as_they_come_and_go()
+    info_says_what_procd_knows_and_not_the_environment()
+    a_long_command_line_is_cut_and_says_so()
+    a_long_path_is_labelled_by_its_end()
+    the_parent_an_adopted_process_has_is_pid_1()
+    only_so_many_paths_are_listed()
+}

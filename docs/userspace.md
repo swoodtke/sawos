@@ -530,6 +530,18 @@ directory, and sends `procd` the image, the arguments and the fds. `procd`
 creates the process and answers its pid. `exec` is the same exchange with the
 caller replaced.
 
+**A program is an observer by the path it is started from.** An image that
+lists observers (`observers` in `docs/formats.md`) gives the right to see the
+machine, the stats page and `Next`, `Info` and `InfoOf`, to a program started from a
+listed path and to no other. A C program started by `posix_spawn` or `exec`
+does not have it yet: the backend has to say the absolute path it opened the
+program at, as it stood before links were followed, in a `SpawnPath` message
+(`procproto`, op 20: one length byte and the path, at most 72 bytes) sent once,
+after the last `SpawnArgs` and before `SpawnFds`, and only when its own record
+carries `RECORD_OBSERVERS`, which says its `procd` lists some. A backend that
+says none, as every one does today, gives its programs none of it, and a script's
+interpreter says none.
+
 **A script is run by the interpreter its first line names.** `procd` knows an
 image and no file, so when it answers that a file is none (`ENOEXEC`), the
 parent reads the file's first 256 bytes and, for a `#!` line, sends the exchange

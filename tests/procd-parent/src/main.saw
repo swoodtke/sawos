@@ -19,6 +19,8 @@
 //!     becomes has not run when it has started;
 //!   - `stopbefore`: a child is stopped just before the request that begins its
 //!     exec is served, and goes on at `SIGCONT`;
+//!   - `observers`: what an image that lists `/bin/ps` and `/bin/pl` gives its
+//!     programs, and to whom, when the image has them; the driver runs it then;
 //!   - `orphan`: ends with a child it has stopped, which its group's hang-up
 //!     lets go on, and the first signal in its pipe is the hang-up;
 //!   - `front`: a child asked to start in the front is told so by its record;
@@ -190,6 +192,7 @@ func after_its_turn(sink: &Sink?) unsafe -> (Bool, String, PipeRequest?) {
 /// A child that computes for ever: stopped, it has not run on; it goes on when
 /// it is continued; stopped again, it is ended, and each change is `Wait`'s,
 /// once.
+@inline(never)
 func job_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     let (errno, pid, sink) = start_job(&ns, &proc, "count")
     procdkit.check(&fd, errno == 0, "parent: the child that computes for ever is spawned")
@@ -232,6 +235,7 @@ func job_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
 
 /// `SIGTSTP` stops a child that asked for it, and one that did not is not
 /// stopped by it.
+@inline(never)
 func tstp_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     let (errno, pid, sink) = start_job(&ns, &proc, "countstops")
     procdkit.check(&fd, errno == 0, "parent: the child that takes the stops is spawned")
@@ -266,6 +270,7 @@ func tstp_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
 
 /// A child begun into a group, stopped by a signal to the group before it has
 /// started.
+@inline(never)
 func stopfirst_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     let (errno, helper, helper_sink) = start_job(&ns, &proc, "count")
     procdkit.check(&fd, errno == 0, "parent: a helper that leads a group is spawned")
@@ -323,6 +328,7 @@ func stopfirst_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
 
 /// A child is stopped in the middle of an exec: the image it becomes has not
 /// run when it has started.
+@inline(never)
 func stopexec_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     let (errno, pid, sink) = start_job(&ns, &proc, "stopexec")
     procdkit.check(&fd, errno == 0, "parent: the child that execs is spawned")
@@ -351,6 +357,7 @@ func stopexec_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
 
 /// A child is stopped just before the request that begins its exec is served:
 /// it goes on at `SIGCONT`, for it alone can send the rest of the exec.
+@inline(never)
 func stopbefore_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     let (errno, pid, sink) = start_job(&ns, &proc, "stopbefore")
     procdkit.check(&fd, errno == 0, "parent: the child that will exec is spawned")
@@ -378,6 +385,7 @@ func stopbefore_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
 /// program's own, which its parent serves, so that the driver that serves it
 /// sees what the child says when it goes on: the first signal in its pipe, which
 /// is the hang-up.
+@inline(never)
 func orphan_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     if fd.is_none() { return }
     let sibling = try fd!.mint() catch {
@@ -395,7 +403,54 @@ func orphan_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     procdkit.say(&fd, "parent: ends with the job held")
 }
 
+/// Spawns the program at `image` in `mode`, saying it opened it at `stated` (no
+/// path for ""), serves what it writes and says how it ended: its status word.
+@inline(never)
+func spawn_observer(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?, image: String, mode: String,
+                    stated: String) -> UInt32 {
+    var argv = Vector<String>()
+    try! argv.push(image)
+    try! argv.push(mode)
+    procdkit.say_path(stated)
+    var sink = try procdkit.sink_make() catch { return 0xFFFF }
+    let (errno, pid) = procdkit.spawn(&ns, &proc, &argv, 0, 0, sink.inlet.take())
+    procdkit.say_path("")
+    if errno != 0 { return 0xFFFE }
+    let _ = procdkit.serve_up(&sink.waiter, "", &fd)
+    procdkit.wait(&proc, pid, 0).status
+}
+
+/// What an image that lists `/bin/ps` and `/bin/pl` gives, and to whom.
+@inline(never)
+func observers_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
+    let fault = status_signaled(11)
+    procdkit.check(&fd, spawn_observer(&ns, &proc, &fd, "/bin/ps", "map", "/bin/ps") == 0,
+                   "parent: a program started from a listed path maps the page")
+    procdkit.check(&fd, spawn_observer(&ns, &proc, &fd, "/bin/pt", "map", "/bin/pt") == fault,
+                   "parent: a program started from a path that is not listed is ended for it")
+    procdkit.check(&fd, spawn_observer(&ns, &proc, &fd, "/bin/ps", "map", "") == fault,
+                   "parent: a client that says no path is given nothing, whatever its first argument")
+    procdkit.check(&fd, spawn_observer(&ns, &proc, &fd, "/bin/child", "map", "/bin/ps") == 0,
+                   "parent: what the client hands over is not what runs")
+    procdkit.check(&fd, spawn_observer(&ns, &proc, &fd, "/bin/pt", "map", "/bin/pl") == 0,
+                   "parent: the listed path is a link, and is given it")
+    procdkit.check(&fd, spawn_observer(&ns, &proc, &fd, "/bin/pt", "eperm", "/bin/pt") == 0,
+                   "parent: a program that is not listed is refused the walk")
+    procdkit.check(&fd, spawn_observer(&ns, &proc, &fd, "/bin/ps", "child", "/bin/ps") == 0,
+                   "parent: a listed program starts children, and what it gives them is what their path says")
+    procdkit.check(&fd, spawn_observer(&ns, &proc, &fd, "/bin/ps", "exec", "/bin/ps") == fault,
+                   "parent: a listed program that execs another is ended for the page")
+}
+
+/// Whether the image has the programs the observers' scenario tries.
+@inline(never)
+func has_observers(ns: &PipeInlet) -> Bool {
+    let opened = procdkit.open(&ns, "/bin/ps", procdkit.O_EXEC)
+    opened.status == 0
+}
+
 /// A child asked to start in the front, and one not, read their records.
+@inline(never)
 func front_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     var argv = Vector<String>()
     try! argv.push(child_path())
@@ -421,6 +476,7 @@ func front_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     procdkit.check(&fd, errno3 == procdkit.EINVAL, "parent: a start in the front with no group of its own is EINVAL")
 }
 
+@inline(never)
 func wait_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     let (errno, pid, sink) = start(&ns, &proc, "exit", "7", true)
     procdkit.check(&fd, errno == 0, "parent: the child is spawned")
@@ -436,6 +492,7 @@ func wait_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     procdkit.check(&fd, other.errno == procdkit.ECHILD, "parent: Wait on a pid that is no child is ECHILD")
 }
 
+@inline(never)
 func zombie_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     let (errno, pid, sink) = start(&ns, &proc, "exit", "3", true)
     procdkit.check(&fd, errno == 0, "parent: the child is spawned")
@@ -453,6 +510,7 @@ func zombie_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     procdkit.check(&fd, again.errno == procdkit.ECHILD, "parent: a reaped child is not waited twice")
 }
 
+@inline(never)
 func kill_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     let (errno, pid, sink) = start(&ns, &proc, "hang", "", true)
     procdkit.check(&fd, errno == 0, "parent: the child is spawned")
@@ -488,6 +546,7 @@ func serve_ready(sink: &Sink?, fd: &PipeInlet?) -> Bool {
     procdkit.serve_up(&sink!.waiter, "child: ready", &fd)
 }
 
+@inline(never)
 func held_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     let (errno, pid, sink) = start(&ns, &proc, "hang", "", true)
     procdkit.check(&fd, errno == 0, "parent: the child is spawned")
@@ -503,6 +562,7 @@ func held_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
                    "parent: a Wait held when the child ends is answered by its end")
 }
 
+@inline(never)
 func waitcap_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     let (errno, pid, sink) = start(&ns, &proc, "hang", "", true)
     procdkit.check(&fd, errno == 0, "parent: the child is spawned")
@@ -533,6 +593,7 @@ func waitcap_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
                    "parent: the child's end answers one of the Waits that were held")
 }
 
+@inline(never)
 func claimdrop_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     let (errno, pid, sink) = start(&ns, &proc, "hang", "", true)
     procdkit.check(&fd, errno == 0, "parent: the child is spawned")
@@ -549,6 +610,7 @@ func claimdrop_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
                    "parent: a Wait whose claim was let go left the child's end to the next Wait")
 }
 
+@inline(never)
 func grand_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     let (errno, pid, sink) = start(&ns, &proc, "grand", "", true)
     procdkit.check(&fd, errno == 0, "parent: the child is spawned")
@@ -558,6 +620,7 @@ func grand_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
                    "parent: the child that spawned a grandchild ended")
 }
 
+@inline(never)
 func exec_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     let (errno, pid, sink) = start(&ns, &proc, "exec", "", true)
     procdkit.check(&fd, errno == 0, "parent: the child is spawned")
@@ -575,6 +638,7 @@ func exec_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
                    "parent: the old image's end was no answer of a Wait")
 }
 
+@inline(never)
 func fair_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     let (errno, pid, sink) = start(&ns, &proc, "hang", "", true)
     procdkit.check(&fd, errno == 0 && pid == 3, "parent: the child is spawned as pid 3")
@@ -600,6 +664,7 @@ func fair_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
                    "parent: the poller ended after seeing pid 3 reaped")
 }
 
+@inline(never)
 func faults_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     let (errno, pid, sink) = start(&ns, &proc, "fault", "", true)
     procdkit.check(&fd, errno == 0, "parent: the child is spawned")
@@ -615,6 +680,7 @@ func faults_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
                    "parent: a bad buffer is read as SIGSEGV")
 }
 
+@inline(never)
 func rows_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     let (errno, pid, sink) = start(&ns, &proc, "rows", "", true)
     procdkit.check(&fd, errno == 0, "parent: the child is spawned")
@@ -624,6 +690,7 @@ func rows_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
                    "parent: the child read its rows")
 }
 
+@inline(never)
 func defaults_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     let (errno, pid, sink) = start(&ns, &proc, "defsignal", "", true)
     procdkit.check(&fd, errno == 0, "parent: the child is spawned")
@@ -646,6 +713,7 @@ func defaults_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
                    "parent: the child that dropped SIGURG ended on its own")
 }
 
+@inline(never)
 func overflow_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     let (errno, pid, sink) = start(&ns, &proc, "overflow", "", true)
     procdkit.check(&fd, errno == 0, "parent: the child is spawned")
@@ -667,6 +735,7 @@ func overflow_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
                    "parent: a fault of a child that told of no guard is read as SIGSEGV")
 }
 
+@inline(never)
 func panic_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     let (errno, pid, sink) = start(&ns, &proc, "panic", "", true)
     procdkit.check(&fd, errno == 0, "parent: the child is spawned")
@@ -676,6 +745,7 @@ func panic_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
                    "parent: a panic is read as SIGABRT")
 }
 
+@inline(never)
 func looks_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     // The first command of a pipeline leads a group and is over at once.
     var argv = Vector<String>()
@@ -721,6 +791,7 @@ func share_beside(others: Int) -> Int {
     (PROCS_MAX - PROCS_KEPT - others + 1) / 2
 }
 
+@inline(never)
 func limit_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     // Each child runs until it is killed, so every one counts.
     var pids = Vector<Int>()
@@ -801,6 +872,7 @@ func share_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
 /// what end it: the cap less the processes the image and the driver hold.
 static CHAIN_MIN: Int = PROCS_MAX - 16
 
+@inline(never)
 func caps_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     // A chain, each member the parent of the next, every one holding the
     // `Wait`s a connection may on the next and the first of them a spawn half
@@ -904,6 +976,7 @@ func empty_slab(proc: &PipeInlet, filler: Int, fd: &PipeInlet?) {
 /// to: a child takes the machine's slab whole, which no row of `procd`'s is.
 /// A held `Wait` whose claim the slab will not take is answered `EINTR`, and
 /// the create of a spawn half built before the slab was full `EAGAIN`.
+@inline(never)
 func slab_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     if slab_wait(&ns, &proc, &fd) {
         slab_spawn(&ns, &proc, &fd)
@@ -966,6 +1039,7 @@ func slab_spawn(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
 /// The most requests the wait for a group's ends makes.
 static SLAB_ASKS_MAX: Int = 100_000
 
+@inline(never)
 func nospawn_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     let (errno, _, _) = start(&ns, &proc, "exit", "0", false)
     procdkit.check(&fd, errno == procdkit.EPERM, "parent: a spawn without the spawn right is EPERM")
@@ -973,6 +1047,7 @@ func nospawn_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     procdkit.check(&fd, none.errno == procdkit.ECHILD, "parent: Wait still answers without it")
 }
 
+@inline(never)
 func stalled_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?,
                       signals: PipeOutlet) {
     var argv = Vector<String>()
@@ -984,6 +1059,7 @@ func stalled_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?,
     procdkit.park(move signals)
 }
 
+@inline(never)
 func unmapped_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?, pool: Pool) {
     var argv = Vector<String>()
     try! argv.push(child_path())
@@ -1095,6 +1171,7 @@ func kept_claim(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?, early: Bool) 
 /// before the `SpawnGo` is staged and runs only once this process waits, so it
 /// ends after `procd` was given the connection and before `procd` runs: the end
 /// joins behind the connection.
+@inline(never)
 func full_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     let (child, sink, request) = start_held(&ns, &proc, &fd, "exit", 0)
     if child == 0 { return }
@@ -1124,6 +1201,7 @@ func full_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     let _ = move sink
 }
 
+@inline(never)
 func orphanwait_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     var sink = try procdkit.sink_make() catch {
         procdkit.check(&fd, false, "parent: the sink is made")
@@ -1152,6 +1230,7 @@ func orphanwait_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
                    "parent: the child it waited for is killed")
 }
 
+@inline(never)
 func ring_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     let (pid, sink, request) = start_held(&ns, &proc, &fd, "late", 0)
     if pid == 0 { return }
@@ -1167,6 +1246,7 @@ func ring_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
                    "parent: the child took it again and ended")
 }
 
+@inline(never)
 func ringexec_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     let (pid, sink, request) = start_held(&ns, &proc, &fd, "lateexec", 0)
     if pid == 0 { return }
@@ -1178,6 +1258,7 @@ func ringexec_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
                    "parent: the exec with a full ring ended, and the new image took the rest")
 }
 
+@inline(never)
 func ringkill_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     let (first, sink, request) = start_held(&ns, &proc, &fd, "late", FLAG_SETPGROUP)
     if first == 0 { return }
@@ -1209,6 +1290,7 @@ func spawns_and_reaps(ns: &PipeInlet, proc: &PipeInlet) -> Bool {
     ended.errno == 0 && ended.status == status_exited(3)
 }
 
+@inline(never)
 func ringclosed_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     let (deaf, sink, request) = start_held(&ns, &proc, &fd, "deaf", 0)
     if deaf == 0 { return }
@@ -1223,6 +1305,7 @@ func ringclosed_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     let _ = move sink
 }
 
+@inline(never)
 func ceilings_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     let (errno, pid, sink) = start(&ns, &proc, "ceilings", "", true)
     procdkit.check(&fd, errno == 0, "parent: the child is spawned")
@@ -1240,6 +1323,7 @@ static CHURN: Int = 1_200
 /// Spawns and reaps `CHURN` children, one at a time. The exit code says what
 /// went wrong, since a first program of an image without a terminal has no
 /// fd to say it on: 2 a spawn, 3 a wait.
+@inline(never)
 func churn_scenario(ns: &PipeInlet, proc: &PipeInlet) -> Int {
     var done = 0
     while done < CHURN {
@@ -1284,10 +1368,12 @@ func run_one(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?, name: String, fl
     procdkit.check(&fd, ended.errno == 0 && ended.id == pid, line.build())
 }
 
+@inline(never)
 func fair_driver_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     run_one(&ns, &proc, &fd, "fair", 0, false)
 }
 
+@inline(never)
 func driver_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     run_one(&ns, &proc, &fd, "wait", 0, false)
     run_one(&ns, &proc, &fd, "zombie", 0, false)
@@ -1318,6 +1404,8 @@ func driver_scenario(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) {
     run_one(&ns, &proc, &fd, "stopbefore", 0, false)
     run_one(&ns, &proc, &fd, "front", 0, false)
     run_one(&ns, &proc, &fd, "orphan", 0, false)
+    // An image that lists observers has the programs to try them with.
+    if has_observers(&ns) { run_one(&ns, &proc, &fd, "observers", 0, false) }
 }
 
 func main() unsafe -> Int {
@@ -1361,6 +1449,8 @@ func main() unsafe -> Int {
         orphan_scenario(&ns, &proc, &fd)
     } else if scenario.equals("front") {
         front_scenario(&ns, &proc, &fd)
+    } else if scenario.equals("observers") {
+        observers_scenario(&ns, &proc, &fd)
     } else if scenario.equals("wait") {
         wait_scenario(&ns, &proc, &fd)
     } else if scenario.equals("zombie") {

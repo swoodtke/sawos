@@ -1,0 +1,191 @@
+//! The program an image lists as an observer (`/bin/ps`), and the same program
+//! at a path it does not list (`/bin/pt`). Its second argument is what it does:
+//!
+//!   - `map`: maps the page of the machine, which a process without the right
+//!     is ended for, walks the processes with `Next` and describes itself with
+//!     `Info`;
+//!   - `eperm`: asks `Next` and `Info` as a process that is no observer, and is
+//!     refused but for its own description;
+//!   - `child`: starts `/bin/pt` without saying a path and `/bin/ps` saying it, and
+//!     says how each ended: what is not passed on to a child, and what is given to
+//!     a program started from a listed path whoever starts it;
+//!   - `exec`: replaces itself with `/bin/pt`, which is refused the page.
+//!
+//! Every line goes to fd 1, which its parent serves.
+
+import sos.{MapAccess, Memory, PipeInlet}
+import procproto.{FLAG_EXEC, InfoRecord, ProcOp, ProcRequest, TAG_NAMESPACE, TAG_PROC, TAG_RECORD,
+                  fd_tag, read_record, status_signaled}
+import procdkit
+import procdkit.{Sink}
+import sosmain
+
+static EXIT_OK: Int = 0
+static EXIT_FAILED: Int = 1
+
+/// The signal `procd` reads a fault as.
+static SEGV: UInt32 = 11
+
+/// What a child does: it names a program of the image, and a mode of it.
+@inline(never)
+func spawn_and_wait(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?, path: String,
+                    stated: String) -> UInt32 {
+    var argv = Vector<String>()
+    try! argv.push(path)
+    try! argv.push("map")
+    procdkit.say_path(stated)
+    var sink = try procdkit.sink_make() catch { return 0xFFFF }
+    let (errno, pid) = procdkit.spawn(&ns, &proc, &argv, 0, 0, sink.inlet.take())
+    procdkit.say_path("")
+    if errno != 0 { return 0xFFFE }
+    let _ = procdkit.serve_up(&sink.waiter, "", &fd)
+    let ended = procdkit.wait(&proc, pid, 0)
+    ended.status
+}
+
+@inline(never)
+func mode_map(proc: &PipeInlet, pid: Int, fd: &PipeInlet?) -> Int {
+    let region = try sosmain.context().system().stats_region_map() catch {
+        procdkit.say(&fd, "FAILED: ps: the page is refused {error}")
+        return EXIT_FAILED
+    }
+    let _held = move region
+    procdkit.say(&fd, "ps: the page is mapped")
+    var after = 0
+    var count = 0
+    var self_seen = false
+    while true {
+        let n = procdkit.ask(&proc, &ProcRequest.Next(after), ProcOp.Next)
+        if n.errno != 0 {
+            procdkit.say(&fd, "FAILED: ps: Next is answered {n.errno}")
+            return EXIT_FAILED
+        }
+        if n.id == 0 { break }
+        if n.id == pid { self_seen = true }
+        count = count + 1
+        after = n.id
+    }
+    procdkit.check(&fd, self_seen && count >= 2, "ps: its walk sees itself among the processes")
+    let info = procdkit.ask_info(&proc, pid)
+    procdkit.check(&fd, info.name_len > 0, "ps: it is described")
+    var name = StringBuilder()
+    var i = 0
+    while i < info.name_len {
+        try! name.append(b: Byte(info.name[i]))
+        i = i + 1
+    }
+    procdkit.say(&fd, "ps: it is called {name.build()}")
+    both_names(&proc, pid, info.kernel, &fd)
+    EXIT_OK
+}
+
+/// This process's two names: what `procd` says the kernel calls it is what the
+/// kernel says, and asked by that one `procd` names the pid.
+@inline(never)
+func both_names(proc: &PipeInlet, pid: Int, kernel: UInt64, fd: &PipeInlet?) {
+    let me = try sosmain.context().process().pid() catch {
+        procdkit.say(&fd, "FAILED: ps: its kernel pid is refused {error}")
+        return
+    }
+    let back = procdkit.ask_record(&proc, &ProcRequest.InfoOf(Int.from(truncating: me)))
+    procdkit.check(&fd, kernel == me && back.pid == pid && back.kernel == me, "ps: the kernel's pid names it too")
+}
+
+@inline(never)
+func mode_eperm(proc: &PipeInlet, pid: Int, fd: &PipeInlet?) -> Int {
+    let walk = procdkit.ask(&proc, &ProcRequest.Next(0), ProcOp.Next)
+    procdkit.check(&fd, walk.errno == procdkit.EPERM, "ps: a process that is no observer is refused a walk")
+    let other = procdkit.ask(&proc, &ProcRequest.Info(1), ProcOp.Info)
+    procdkit.check(&fd, other.errno == procdkit.EPERM, "ps: and a description of another process")
+    let own = procdkit.ask(&proc, &ProcRequest.Info(pid), ProcOp.Info)
+    procdkit.check(&fd, own.errno == 0, "ps: but not of itself")
+    EXIT_OK
+}
+
+@inline(never)
+func mode_child(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) -> Int {
+    let unlisted = spawn_and_wait(&ns, &proc, &fd, "/bin/pt", "")
+    procdkit.check(&fd, unlisted == status_signaled(SEGV),
+                   "ps: its child that says no path has no right to the page and is ended for it")
+    let listed = spawn_and_wait(&ns, &proc, &fd, "/bin/ps", "/bin/ps")
+    procdkit.check(&fd, listed == 0, "ps: a listed program it starts itself maps the page")
+    EXIT_OK
+}
+
+@inline(never)
+func mode_exec(ns: &PipeInlet, proc: &PipeInlet, fd: &PipeInlet?) -> Int {
+    var argv = Vector<String>()
+    try! argv.push("/bin/pt")
+    try! argv.push("map")
+    procdkit.say(&fd, "ps: it execs a program that is not listed")
+    if fd.is_none() { return EXIT_FAILED }
+    let sibling = try fd!.mint() catch { return EXIT_FAILED }
+    let held: PipeInlet? = move sibling
+    procdkit.say_path("/bin/pt")
+    let (errno, _) = procdkit.spawn(&ns, &proc, &argv, FLAG_EXEC, 0, move held)
+    procdkit.say(&fd, "FAILED: ps: the exec returned {errno}")
+    EXIT_FAILED
+}
+
+/// What the record, the boot set and the inlets say: the two servers' inlets,
+/// fd 1, the mode and the pid. Read in a function of its own, so that its
+/// frame is gone before a mode runs.
+struct Start {
+    ns: PipeInlet,
+    proc: PipeInlet,
+    fd: PipeInlet?,
+    mode: String,
+    pid: Int,
+}
+
+extension Start: NoCopy {}
+
+/// The mode and the pid the record of `memory` says.
+@inline(never)
+func read_mode(memory: &Memory) unsafe -> Result<(String, Int), Int> {
+    let mapping = try sosmain.context().process().map(&memory, MapAccess.Read as UInt32) catch {
+        return EXIT_FAILED
+    }
+    let base = try mapping.base() catch { return EXIT_FAILED }
+    let len = try mapping.len() catch { return EXIT_FAILED }
+    var mode = ""
+    var pid = 0
+    borrow let bytes = (base as UnsafePointer<UInt8>)[0..(len as Int)] {
+        match read_record(&bytes) {
+            case Ok(view) -> {
+                pid = view.header.pid
+                if view.block.argc > 1 { mode = procdkit.arg_text(&view, &bytes, 1) }
+            },
+            case Err(_) -> {},
+        }
+    }
+    return (mode, pid)
+}
+
+@inline(never)
+func start() unsafe -> Result<Start, Int> {
+    var set = sosmain.take_boot_set()
+    guard var rec = set.take(TAG_RECORD) else { return EXIT_FAILED }
+    guard let memory = rec.take_memory() else { return EXIT_FAILED }
+    var fd: PipeInlet? = None
+    if var out = set.take(fd_tag(1)) {
+        fd = out.take_inlet()
+    }
+    guard var ns_rec = set.take(TAG_NAMESPACE) else { return EXIT_FAILED }
+    guard let ns = ns_rec.take_inlet() else { return EXIT_FAILED }
+    guard var proc_rec = set.take(TAG_PROC) else { return EXIT_FAILED }
+    guard let proc = proc_rec.take_inlet() else { return EXIT_FAILED }
+    let (mode, pid) = try read_mode(&memory) catch { return error }
+    return Start(ns: move ns, proc: move proc, fd: move fd, mode: mode, pid: pid)
+}
+
+func main() unsafe -> Int {
+    var boot = try start() catch { return EXIT_FAILED }
+    let mode = boot.mode
+    if mode.equals("map") { return mode_map(&boot.proc, boot.pid, &boot.fd) }
+    if mode.equals("eperm") { return mode_eperm(&boot.proc, boot.pid, &boot.fd) }
+    if mode.equals("child") { return mode_child(&boot.ns, &boot.proc, &boot.fd) }
+    if mode.equals("exec") { return mode_exec(&boot.ns, &boot.proc, &boot.fd) }
+    procdkit.say(&boot.fd, "ps: no such mode")
+    EXIT_FAILED
+}

@@ -1,9 +1,9 @@
 // The spawn block: the bytes a builder writes, a block read back, how argv
 // and envp are counted, and each shape the parser refuses.
 
-import procproto.{ARG_MAX, BLOCK_HEADER_BYTES, BlockBuilder, BlockError, BlockView,
+import procproto.{BlockTexts, parse_texts, ARG_MAX, BLOCK_HEADER_BYTES, BlockBuilder, BlockError, BlockView,
                   FD_ACCESS_MASK, FD_APPEND, FD_FLAGS_RDWR, FD_NONBLOCK, FD_RECORD_BYTES, FdKind,
-                  PROGRAM_LABEL_BYTES, PROGRAM_NAME_BYTES, SPAWN_META_MAX, parse_block, status_exit_code, status_exited, status_is_exited,
+                  PROGRAM_LABEL_BYTES, PROGRAM_NAME_BYTES, COMMAND_KEPT_BYTES, SPAWN_META_MAX, parse_block, status_exit_code, status_exited, status_is_exited,
                   status_signal, status_signaled, StringAt}
 import std.data.{Data}
 
@@ -228,6 +228,41 @@ func the_label_is_the_end_of_the_programs_name() {
     check(label_of("/bin/").equals("") && label_of("").equals(""), "a name that ends in a slash, and none, are no label")
 }
 
+func the_command_line_is_kept() {
+    var b = try! BlockBuilder(cwd: "/")
+    try! b.arg("/bin/sort")
+    try! b.arg("-r")
+    try! b.arg("/tmp/big")
+    try! b.env("SECRET=1")
+    var info = BlockTexts.none()
+    try! parse_texts(&try! b.finish(), &var info)
+    check(info.command_len == 9 + 1 + 2 + 1 + 8, "the arguments and a space between each")
+    check(info.command[9] == 0x20 && info.command[10] == 0x2D && info.command[12] == 0x20, "the spaces")
+    check(not info.command_cut, "not cut")
+    var i = 0
+    var secret = false
+    while i < info.command_len {
+        if info.command[i] == 0x53 && i + 1 < info.command_len && info.command[i + 1] == 0x45 { secret = true }
+        i = i + 1
+    }
+    check(not secret, "no environment string is in it")
+    var long = try! BlockBuilder(cwd: "/")
+    try! long.arg_filled(200, 0x61)
+    try! long.arg("b")
+    var cut = BlockTexts.none()
+    try! parse_texts(&try! long.finish(), &var cut)
+    check(cut.command_len == COMMAND_KEPT_BYTES && cut.command_cut, "a long one is cut and says so")
+    var alone = try! BlockBuilder(cwd: "/")
+    try! alone.arg_filled(200, 0x61)
+    var one = BlockTexts.none()
+    try! parse_texts(&try! alone.finish(), &var one)
+    check(one.command_len == COMMAND_KEPT_BYTES && one.command_cut, "one argument that is too long is cut and says so")
+    let bare = try! BlockBuilder(cwd: "/")
+    var none = BlockTexts.none()
+    try! parse_texts(&try! bare.finish(), &var none)
+    check(none.command_len == 0 && not none.command_cut, "no argument, no command line")
+}
+
 func an_empty_block_is_a_block() {
     let b = try! BlockBuilder(cwd: "")
     let bytes = try! b.finish()
@@ -374,6 +409,7 @@ func main() {
     arguments_are_counted_as_a_program_counts_them()
     the_programs_name_is_the_first_argument()
     the_label_is_the_end_of_the_programs_name()
+    the_command_line_is_kept()
     an_empty_block_is_a_block()
     each_malformed_block_is_refused_by_name()
     a_block_is_written_into_a_buffer()

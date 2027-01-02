@@ -18,7 +18,7 @@
 //! runs the other threads' operations: there they find the lock taken, which is
 //! what the tests hold the code to.
 
-import procproto.{Errno, FDS_PER_MESSAGE, FLAG_EXEC, ProcRequest, Reply, SIGNAL_MAX, STATUS_CONTINUED, WCONTINUED, WNOHANG,
+import procproto.{Errno, FDS_PER_MESSAGE, FLAG_EXEC, ProcRequest, Reply, SIGNAL_MAX, STATED_PATH_BYTES, STATUS_CONTINUED, StatedPath, WCONTINUED, WNOHANG,
                   WNOWAIT, WUNTRACED, piece_len}
 import sosstdproc.children.{Children, Take}
 import sosstdproc.error.{ProcError}
@@ -556,6 +556,20 @@ func await_fence<L: ProcLine>(line: &L, signals: &Signals, mark: Int) unsafe -> 
     }
 }
 
+/// Says the path the program was opened at. It is a call of its own, so that
+/// the path's bytes are not on the stack while the rest of a spawn runs.
+@inline(never)
+func send_stated<L: ProcLine>(line: &L, path: &[UInt8]) unsafe -> Result<Void, ProcError> {
+    var stated = StatedPath.empty()
+    while stated.len < path.len() {
+        stated.bytes[stated.len] = path[stated.len]
+        stated.len = stated.len + 1
+    }
+    let said = plain(&line, &ProcRequest.SpawnPath(stated))
+    let _ = try said
+    return
+}
+
 /// The requests of a spawn, with the lock held. A failure after `SpawnBegin`
 /// was taken sends `clear`, which `procd` answers `EINVAL` if the spawn is
 /// still half built, and which leaves nothing half built.
@@ -602,6 +616,12 @@ func send_spawn<L: ProcLine, B: Between>(line: &L, signals: &Signals, spec: &Spa
         offset = offset + n
     }
     between.before(1)
+    if spec.stated.len() > 0 && spec.stated.len() <= STATED_PATH_BYTES {
+        try send_stated(&line, &spec.stated[..]) catch {
+            clear(&line)
+            return SpawnError.Failed(error)
+        }
+    }
     var from = 0
     while from < plan.sources.len() {
         var n = plan.sources.len() - from

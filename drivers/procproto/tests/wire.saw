@@ -5,7 +5,7 @@
 import procproto.{ARG_MAX, AREA_LEN_MAX, Areas, BLOCK_MAX, BODY_BYTES, Errno, FLAG_EXEC,
                   FLAG_FOREGROUND, FLAG_NOSPAWN, PROCS_KEPT, PROCS_MAX, STATUS_CONTINUED, WAIT_IGNORED, WAITS_HELD_MAX, WCONTINUED,
                   WNOHANG, WNOWAIT, WUNTRACED, ZOMBIES_MAX,
-                  ProcBody, ProcOp, ProcRequest, Reply, SPAWN_META_MAX, SPAWN_PIECE, TtyAnswer, TtyKind,
+                  ProcBody, ProcOp, ProcRequest, Reply, InfoRecord, StatedPath, STATED_PATH_BYTES, INFO_COMMAND_BYTES, INFO_HEAD_BYTES, INFO_NAME_BYTES, INFO_STOPPED, INFO_CUT, SPAWN_META_MAX, SPAWN_PIECE, TtyAnswer, TtyKind,
                   WireError, piece_len, status_is_continued, status_is_stopped, status_is_exited, status_stop_signal,
                   status_stopped}
 
@@ -19,7 +19,7 @@ func check(ok: Bool, what: String) {
 func roundtrip(req: ProcRequest) -> Bool {
     var body = ProcBody.empty()
     let n = req.encode(&var body)
-    if n != req.op().request_bytes() { return false }
+    if n != req.op().request_bytes() && req.op() != ProcOp.SpawnPath { return false }
     match ProcRequest.decode(&body, n) {
         case Ok(got) -> got == req,
         case Err(_) -> false,
@@ -380,6 +380,126 @@ func the_status_words_are_linuxs() {
     check(not status_is_exited(status_stopped(19)), "a stop does not say the process exited")
 }
 
+func a_walk_and_a_description_are_asked_and_answered() {
+    var body = ProcBody.empty()
+    check(roundtrip(ProcRequest.Next(0)) && roundtrip(ProcRequest.Next(0x7FFF_FFFF)), "Next")
+    check(roundtrip(ProcRequest.Info(12)), "Info")
+    let n = ProcRequest.Next(7).encode(&var body)
+    check(n == 5 && body.bytes[0] == 18 && body.bytes[1] == 7, "a Next is op 18, 5 bytes")
+    let i = ProcRequest.Info(9).encode(&var body)
+    check(i == 5 && body.bytes[0] == 19 && body.bytes[1] == 9, "an Info is op 19, 5 bytes")
+    check(ProcOp.Next as UInt8 == 18 && ProcOp.Info as UInt8 == 19 && ProcOp.SpawnPath as UInt8 == 20,
+          "the ops are 18, 19 and 20")
+    // A Next answers a pid.
+    var reply = ProcBody.empty()
+    let r = Reply.with_id(33).encode(ProcOp.Next, &var reply)
+    check(r == 5 && reply.bytes[1] == 33, "a Next's answer is a word")
+    match Reply.decode(ProcOp.Next, &reply, 1) {
+        case Ok(_) -> check(false, "short Next reply"),
+        case Err(e) -> check(e == WireError.Length(ProcOp.Next, 1), "a Next reply of 1 byte"),
+    }
+    // An Info answers the record, whole or as long as its command line.
+    var rec = InfoRecord.none()
+    rec.ppid = 4
+    rec.pgid = 5
+    rec.sid = 6
+    rec.flags = INFO_STOPPED | INFO_CUT
+    rec.name_len = 4
+    rec.name[0] = 0x73
+    rec.name[1] = 0x6F
+    rec.name[2] = 0x72
+    rec.name[3] = 0x74
+    rec.command_len = 3
+    rec.command[0] = 0x61
+    rec.command[1] = 0x20
+    rec.command[2] = 0x62
+    rec.pid = 9
+    rec.kernel = 0x1_0000_0007
+    var info = ProcBody.empty()
+    let len = rec.encode(&var info)
+    check(len == (INFO_HEAD_BYTES + 3) as UInt, "an Info reply is its head and its command line")
+    check(info.bytes[0] == 0 && info.bytes[1] == 4 && info.bytes[5] == 5 && info.bytes[9] == 6, "the three ids")
+    check(info.bytes[13] == 3 && info.bytes[17] == 4 && info.bytes[18] == 3, "the flags, and the two lengths")
+    check(info.bytes[19] == 0x73 && info.bytes[46] == 0x61 && info.bytes[48] == 0x62, "the name, then the command")
+    check(info.bytes[34] == 9 && info.bytes[37] == 0 && info.bytes[38] == 7 && info.bytes[42] == 1,
+          "the pid is a word and the kernel's 64 bits")
+    let of = ProcRequest.InfoOf(0x1_0000_0007)
+    check(roundtrip(of), "an InfoOf, a kernel pid past 32 bits")
+    var asked = ProcBody.empty()
+    check(of.encode(&var asked) == 9 && asked.bytes[0] == 21 && asked.bytes[5] == 1, "it is op 21, 9 bytes")
+    match InfoRecord.decode(&info, len) {
+        case Ok(got) -> check(got == rec, "the record comes back"),
+        case Err(_) -> check(false, "an Info reply decodes"),
+    }
+    match Reply.decode(ProcOp.Info, &info, len) {
+        case Ok(got) -> check(got == Reply.ok(), "and it is an Ok reply"),
+        case Err(_) -> check(false, "an Info reply is a reply"),
+    }
+    match Reply.decode(ProcOp.Info, &info, len - 1) {
+        case Ok(_) -> check(false, "a command line a byte short"),
+        case Err(e) -> check(e == WireError.Length(ProcOp.Info, len - 1), "a reply a byte short"),
+    }
+    info.bytes[17] = 16
+    match Reply.decode(ProcOp.Info, &info, len) {
+        case Ok(_) -> check(false, "a name of 16"),
+        case Err(_) -> {},
+    }
+    info.bytes[17] = 4
+    info.bytes[13] = 4
+    match Reply.decode(ProcOp.Info, &info, len) {
+        case Ok(_) -> check(false, "a flag that is none"),
+        case Err(_) -> {},
+    }
+    // The longest command line fills the body.
+    var full = InfoRecord.none()
+    full.command_len = INFO_COMMAND_BYTES
+    var fbody = ProcBody.empty()
+    check(full.encode(&var fbody) == 128, "the longest Info reply is the body")
+    check(INFO_NAME_BYTES == 15 && INFO_COMMAND_BYTES == 82 && INFO_HEAD_BYTES == 46, "the sizes")
+    check(INFO_STOPPED == 1 && INFO_CUT == 2, "the flags")
+}
+
+func a_stated_path_is_its_length_and_its_bytes() {
+    var body = ProcBody.empty()
+    let path = StatedPath.of("/bin/ps")
+    check(path.len == 7, "a path of seven bytes")
+    let n = ProcRequest.SpawnPath(path).encode(&var body)
+    check(n == 9 && body.bytes[0] == 20 && body.bytes[1] == 7 && body.bytes[2] == 0x2F && body.bytes[8] == 0x73,
+          "a SpawnPath is op 20, a length and the path")
+    check(roundtrip(ProcRequest.SpawnPath(path)), "it comes back")
+    match ProcRequest.decode(&body, 8) {
+        case Ok(_) -> check(false, "a path a byte short"),
+        case Err(e) -> check(e == WireError.Length(ProcOp.SpawnPath, 8), "a path a byte short"),
+    }
+    match ProcRequest.decode(&body, 10) {
+        case Ok(_) -> check(false, "a path a byte long"),
+        case Err(e) -> check(e == WireError.Length(ProcOp.SpawnPath, 10), "a path a byte long"),
+    }
+    match ProcRequest.decode(&body, 1) {
+        case Ok(_) -> check(false, "no length"),
+        case Err(e) -> check(e == WireError.Length(ProcOp.SpawnPath, 1), "no length"),
+    }
+    body.bytes[1] = 0
+    match ProcRequest.decode(&body, 2) {
+        case Ok(_) -> check(false, "an empty path"),
+        case Err(e) -> check(e == WireError.Length(ProcOp.SpawnPath, 2), "an empty path"),
+    }
+    let long = StatedPath.of("/a/very/long/path/that/goes/on/and/on/and/on/and/on/and/on/and/on/and/on/and/on/and/on/and/on/and/on/and/on/and/on/and/on")
+    check(long.len == STATED_PATH_BYTES, "a path is cut at its bound")
+    check(roundtrip(ProcRequest.SpawnPath(long)), "the longest")
+    var big = ProcBody.empty()
+    let m = ProcRequest.SpawnPath(long).encode(&var big)
+    check(m == (2 + STATED_PATH_BYTES) as UInt, "its length is the bound and two")
+    big.bytes[1] = (STATED_PATH_BYTES + 1) as UInt8
+    match ProcRequest.decode(&big, (STATED_PATH_BYTES + 3) as UInt) {
+        case Ok(_) -> check(false, "a path past the bound"),
+        case Err(e) -> check(e == WireError.Length(ProcOp.SpawnPath, (STATED_PATH_BYTES + 3) as UInt),
+                             "a path past the bound"),
+    }
+    // Three numbers of 32 bits, each in a word, and seven words.
+    check(sizeof<StatedPath>() <= 10 * sizeof<UInt64>(), "a path makes no request larger than a SpawnBegin")
+}
+
 func main() {
     the_flags_and_bounds_are_fixed()
     every_request_round_trips()
@@ -392,4 +512,6 @@ func main() {
     an_older_default_means_what_it_meant()
     a_tty_check_is_judged_by_its_bytes()
     the_status_words_are_linuxs()
+    a_walk_and_a_description_are_asked_and_answered()
+    a_stated_path_is_its_length_and_its_bytes()
 }

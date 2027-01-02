@@ -69,12 +69,17 @@ public struct PortProcs: NoCopy {
     public piped: Int,
     /// The pipe the signals `procd` does not end the process by come on.
     public outlet: PipeOutlet?,
+    /// Whether the `procd` that started this process lists observers (its
+    /// record says so): only then does a spawn say the path it opened its
+    /// program at.
+    public lists_observers: Bool,
 }
 
 extension PortProcs {
     public static func new() unsafe -> PortProcs {
         PortProcs(procs: Procs.new(0, Guard(at: 0, stack: 0, len: 0)),
-                  images: Cell.new(Images<Memory>.new()), piped: -1, outlet: None)
+                  images: Cell.new(Images<Memory>.new()), piped: -1, outlet: None,
+                  lists_observers: false)
     }
 }
 
@@ -362,8 +367,11 @@ func drop_image(id: Int) unsafe {
 /// moves the search on; one that cannot be executed does, and is reported only
 /// if no later entry runs; any other failure stops it. The id of the image, or
 /// the negated tag. `given` is made the path it was found by: the program's own
-/// when it has a `/`, else the entry of `path` and the name.
-func find_image(dir: &Vector<UInt8>, program: &[UInt8], path: &[UInt8], given: &var Vector<UInt8>) unsafe -> Int {
+/// when it has a `/`, else the entry of `path` and the name. `stated` is made the
+/// absolute path the image was opened at, as it stood before links were followed,
+/// which a spawn says to `procd`.
+func find_image(dir: &Vector<UInt8>, program: &[UInt8], path: &[UInt8], given: &var Vector<UInt8>,
+                stated: &var Vector<UInt8>) unsafe -> Int {
     var slash = program.len() == 0
     var i = 0
     while i < program.len() {
@@ -375,7 +383,9 @@ func find_image(dir: &Vector<UInt8>, program: &[UInt8], path: &[UInt8], given: &
     if slash {
         append_bytes(&var given, &program)
         let whole = try absolute(&dir, &program) catch { return answer(error, 0) }
-        return image_at(&whole[..])
+        let id = image_at(&whole[..])
+        if id >= 0 { append_bytes(&var stated, &whole[..]) }
+        return id
     }
     var denied = false
     var last = TAG_NOT_FOUND
@@ -402,6 +412,7 @@ func find_image(dir: &Vector<UInt8>, program: &[UInt8], path: &[UInt8], given: &
                 let id = image_at(&found[..])
                 if id >= 0 {
                     append_bytes(&var given, &name[..])
+                    append_bytes(&var stated, &found[..])
                     return id
                 }
                 let tag = 0 - id
@@ -696,7 +707,9 @@ func launch(words: UnsafePointer<Int>, flags: Int, replace: Bool, held: &var Vec
     let path = search_path(&env)
     let program = bytes_of(words[0] as UInt)
     var given = Vector<UInt8>()
-    let image = find_image(&dir, &program[..], &path[..], &var given)
+    var stated = Vector<UInt8>()
+    let image = find_image(&dir, &program[..], &path[..], &var given, &var stated)
+    if not port()[0].lists_observers { stated = Vector<UInt8>() }
     if image < 0 {
         return answer(EXEC_FAILED_BIAS + (0 - image), 0)
     }
@@ -744,7 +757,8 @@ func launch(words: UnsafePointer<Int>, flags: Int, replace: Bool, held: &var Vec
     }
     var spec = SpawnSpec(image: image, args: strings_of(words[1] as UInt), env: move envs,
                          cwd: dir.copy(), fds: move fds,
-                         flags: spawn_flags, pgroup: pgroup, umask: core()[0].umask(), ignored: ignored)
+                         flags: spawn_flags, pgroup: pgroup, umask: core()[0].umask(), ignored: ignored,
+                         stated: move stated)
     let line = PortLine()
     var host = PortScripts()
     match spawn_scripts(&var host, &port()[0].procs, &line, &var spec, &dir, &given[..]) {

@@ -1,0 +1,226 @@
+// Spawns, execs begun and finished, stops and continues, ends and the walk, in
+// any order, from fixed seeds, held to a small model after each step: which
+// processes are observers (the image they last started is one a listed path
+// led to, and nothing is inherited), what `Next` and `Info` answer, and to
+// whom. The events cross: a stop or a continue while an exec is half built, a
+// process that ends in the middle of one, a walk while processes come and go.
+
+import procproto.{BlockBuilder, Errno, FLAG_EXEC, INFO_STOPPED, ProcRequest, StatedPath}
+import procserve.bench.{Plan, Rig}
+
+struct Rng { s: UInt64 }
+extension Rng {
+    func below(&var self, n: Int) -> Int {
+        self.s = self.s ^ (self.s << 13)
+        self.s = self.s ^ (self.s >> 7)
+        self.s = self.s ^ (self.s << 17)
+        ((self.s >> 3) % (n as UInt64)) as Int
+    }
+}
+
+struct M {
+    pid: Int,
+    parent: Int,
+    alive: Bool,
+    observer: Bool,
+    stopped: Bool,
+    /// An exec is half built: the path it will say, and the signals held.
+    pending: Bool,
+    pending_observer: Bool,
+    pend_stop: Bool,
+}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+func plan_of(argv0: String) -> Plan {
+    var b = try! BlockBuilder(cwd: "/")
+    try! b.arg(argv0)
+    try! b.arg("x")
+    Plan.of(&b, &Vector<Int>())
+}
+
+/// The paths a step may say: two that are listed, and three that are not.
+func path_of(pick: Int) -> String {
+    if pick == 0 { return "/bin/ps" }
+    if pick == 1 { return "/bin/top" }
+    if pick == 2 { return "/tmp/ps" }
+    if pick == 3 { return "/bin//ps" }
+    ""
+}
+
+func is_listed(pick: Int) -> Bool {
+    pick == 0 || pick == 1
+}
+
+func index_of(m: &Vector<M>, pid: Int) -> Int {
+    for i in 0..m.len() {
+        if m[i].pid == pid { return i }
+    }
+    -1
+}
+
+func main() {
+    var observers_seen = 0
+    var execs = 0
+    var walks = 0
+    var held_stops = 0
+    for seed in 1..151 {
+        var g = Rng(s: (seed as UInt64) + 0x9E37_79B9_7F4A_7C15)
+        var r = Rig.new()
+        let a = r.boot()
+        check(r.core.add_observer(&StatedPath.of("/bin/ps")), "listed")
+        check(r.core.add_observer(&StatedPath.of("/bin/top")), "listed")
+        r.core.host.add_program("/bin/ps")
+        r.core.host.add_program("/bin/top")
+        var m: Vector<M> = []
+        try! m.push(M(pid: a, parent: 0, alive: true, observer: false, stopped: false, pending: false,
+                      pending_observer: false, pend_stop: false))
+        for step in 0..100 {
+            let what = g.below(12)
+            let at = "seed {seed} step {step} op {what}"
+            // A living process that can make a request: it runs, and has no exec
+            // half built. Pid 1 is always one.
+            var free = Vector<Int>()
+            for i in 0..m.len() {
+                if m[i].alive && not m[i].stopped && not m[i].pending { try! free.push(i) }
+            }
+            var live = Vector<Int>()
+            for i in 0..m.len() {
+                if m[i].alive { try! live.push(i) }
+            }
+            let who = free[g.below(free.len())]
+            let parent = m[who].pid
+            if what < 3 {
+                // A spawn, saying a path or none.
+                let pick = g.below(5)
+                let path = path_of(pick)
+                let conn = r.conn_of(parent)
+                let plan = plan_of(if g.below(2) == 0 { "ps" } else { "/bin/ps" })
+                let s = if path.is_empty() { r.spawn(conn, &plan, 0) } else { r.spawn_stating(conn, &plan, 0, path) }
+                check(r.is_ok(&s), "{at}: the spawn")
+                let pid = r.reply(&s).id
+                try! m.push(M(pid: pid, parent: parent, alive: true, observer: is_listed(pick), stopped: false,
+                              pending: false, pending_observer: false, pend_stop: false))
+            } else if what < 5 {
+                // An exec begun, or one finished.
+                if live.len() == 1 { continue }
+                let pend = live[1 + g.below(live.len() - 1)]
+                if m[pend].stopped { continue }
+                if m[pend].pending {
+                    let pick = g.below(5)
+                    let path = path_of(pick)
+                    let conn = r.conn_of(m[pend].pid)
+                    if not path.is_empty() {
+                        let said = r.stating(conn, path)
+                        check(r.is_ok(&said), "{at}: the path is said")
+                    }
+                    let plan = plan_of("ps")
+                    let fds = r.fds(conn, &plan)
+                    check(r.is_ok(&fds), "{at}: the fds")
+                    let _ = r.go(conn, 0)
+                    m[pend].pending = false
+                    m[pend].observer = is_listed(pick)
+                    if m[pend].pend_stop { m[pend].stopped = true; held_stops += 1 }
+                    m[pend].pend_stop = false
+                    execs += 1
+                } else {
+                    // Half-built spawns are held up to a bound, past which the oldest
+                    // is given up: the walk of this test stays under it.
+                    var pending_now = 0
+                    for i in 0..m.len() { if m[i].pending { pending_now += 1 } }
+                    if pending_now >= 6 { continue }
+                    let conn = r.conn_of(m[pend].pid)
+                    let plan = plan_of("ps")
+                    let begun = r.begin(conn, &plan, FLAG_EXEC)
+                    check(r.is_ok(&begun), "{at}: an exec begins")
+                    let rest = r.rest(conn, &plan)
+                    check(r.is_ok(&rest), "{at}: its pieces")
+                    m[pend].pending = true
+                }
+            } else if what < 7 {
+                // A stop or a continue, of any living process.
+                let t = live[g.below(live.len())]
+                let stop = g.below(2) == 0
+                let sender = free[g.below(free.len())]
+                let sender_conn = r.conn_of(m[sender].pid)
+                let e = r.call(sender_conn, ProcRequest.Kill(m[t].pid, if stop { 19 } else { 18 }))
+                if m[t].pid == a && stop {
+                    check(r.errno(&e) == Errno.EPERM, "{at}: nothing stops pid 1")
+                } else {
+                    check(r.is_ok(&e), "{at}: the signal")
+                    if m[t].pending {
+                        if stop { m[t].pend_stop = true } else {
+                            m[t].pend_stop = false
+                            m[t].stopped = false
+                        }
+                    } else if m[t].pid != a {
+                        m[t].stopped = stop
+                    }
+                }
+            } else if what < 8 {
+                // An end: not pid 1, and whatever its children and its exec.
+                if live.len() > 1 {
+                    let t = live[1 + g.below(live.len() - 1)]
+                    r.exit(m[t].pid, 0)
+                    m[t].alive = false
+                    m[t].pending = false
+                    m[t].pend_stop = false
+                }
+            } else {
+                // A walk and a few questions, by an observer and by one that is not.
+                let caller = free[g.below(free.len())]
+                let cpid = m[caller].pid
+                var after = 0
+                while true {
+                    let cconn = r.conn_of(cpid)
+                    let n = r.call(cconn, ProcRequest.Next(after))
+                    if not m[caller].observer {
+                        check(r.errno(&n) == Errno.EPERM, "{at}: a walk by one that is no observer")
+                        break
+                    }
+                    check(r.is_ok(&n), "{at}: the walk is answered")
+                    var want = 0
+                    for i in 0..m.len() {
+                        if m[i].alive && m[i].pid > after && (want == 0 || m[i].pid < want) { want = m[i].pid }
+                    }
+                    check(r.reply(&n).id == want, "{at}: after {after} the walk says {r.reply(&n).id}, not {want}")
+                    if want == 0 { break }
+                    after = want
+                    walks += 1
+                }
+                let t = g.below(m.len())
+                let iconn = r.conn_of(cpid)
+                let info = r.call(iconn, ProcRequest.Info(m[t].pid))
+                if not m[caller].observer && m[t].pid != cpid {
+                    check(r.errno(&info) == Errno.EPERM, "{at}: Info by one that is no observer")
+                } else if not m[t].alive {
+                    check(r.errno(&info) == Errno.ESRCH, "{at}: Info of one that ended")
+                } else {
+                    check(r.is_ok(&info), "{at}: Info")
+                    let rec = r.last_info()
+                    var ppid = m[t].parent
+                    if ppid != 0 {
+                        let pi = index_of(&m, ppid)
+                        if not m[pi].alive { ppid = 1 }
+                    }
+                    check(rec.ppid == ppid, "{at}: the parent {rec.ppid} of {m[t].pid}, not {ppid}")
+                    check(((rec.flags & INFO_STOPPED) != 0) == m[t].stopped, "{at}: stopped")
+                }
+            }
+            for i in 0..m.len() {
+                if m[i].alive {
+                    check(r.core.process(m[i].pid)!.observer == m[i].observer,
+                          "{at}: {m[i].pid} observer is {r.core.process(m[i].pid)!.observer}")
+                    if m[i].observer { observers_seen += 1 }
+                }
+            }
+        }
+    }
+    assert(observers_seen > 2000 && execs > 200 && walks > 1000 && held_stops > 3,
+           "enough happened: {observers_seen} {execs} {walks} {held_stops}")
+}

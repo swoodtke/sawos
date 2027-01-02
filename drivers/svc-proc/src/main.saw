@@ -145,7 +145,7 @@ import sos.{AttachMode, Clock, Event, IoMemory, Mapping, MapAccess, Memory, Memo
             SosStatus, SystemRight, Timer, WaitResult, Waiter}
 import nsproto
 import procproto
-import procproto.{AREA_LEN_MAX, Areas, BlockBuilder, BlockError, BlockInfo, ProcBody, ProcOp, ProcRequest, Errno,
+import procproto.{BlockTexts, parse_texts, InfoRecord, STATED_PATH_BYTES, StatedPath, AREA_LEN_MAX, Areas, BlockBuilder, BlockError, BlockInfo, ProcBody, ProcOp, ProcRequest, Errno,
                   PROCS_MAX, RECORD_HEADER_BYTES, RecordHeader, Reply, SignalMessage, FD_ROOM, FdKind,
                   TAG_NAMESPACE, TAG_PIPED, TAG_POOL, TAG_PROC, TAG_RECORD, TAG_SIGNALS,
                   TAG_SYSTEM, fd_tag, parse_block, piece_len, write_header}
@@ -156,6 +156,7 @@ import sosmain
 import childpipes
 import procdlog.{per_death}
 import launches.{COUNT, args, envs, on_exit, terminal}
+import observers.{OBSERVED, observed}
 
 static_assert(procproto.BODY_BYTES == PIPE_BODY_BYTES, "the wire's body is the kernel's")
 static_assert(nsproto.SERVED_MAX >= 2 * PROCS_MAX,
@@ -200,6 +201,16 @@ static PAGE: Int = 4096
 /// What a child's System sibling may do.
 static CHILD_SYSTEM: UInt32 = (SystemRight.ProcessSelf | SystemRight.ClockGet
                                | SystemRight.Random | SystemRight.Transfer)
+
+
+/// The System handle an observer is given: a child's, and the two rights that
+/// see the machine. The right goes no further than the program it was given to:
+/// a message carries no System handle, the process has no `Mint` to make a
+/// sibling and no `ProcessCreate` to make a process to give one to, and a
+/// process it is refused as a parent is not its child.
+static OBSERVER_SYSTEM: UInt32 = (SystemRight.ProcessSelf | SystemRight.ClockGet
+                                  | SystemRight.Random | SystemRight.Transfer
+                                  | SystemRight.StatsRegionMap | SystemRight.ProcessObserve)
 
 /// What a child's sibling of the user pool may do.
 static CHILD_POOL: UInt32 = (PoolRight.Allocate | PoolRight.Map | PoolRight.MapWrite
@@ -380,6 +391,15 @@ struct KernelHost {
     /// the loop stops on the first it finds.
     met_calls: Vector<String>,
     met_whys: Vector<SosStatus>,
+    /// Where the launching thread's hand-over lies (`Launch`), which holds the
+    /// Images it opened of the listed programs, and whether they are taken.
+    launch_at: UInt,
+    observers_taken: Bool,
+    /// The slot of the Image of each listed path, in the list's order, or -1
+    /// for one that could not be opened. A slot the list names is kept: every
+    /// spawn of that program is given the same handle, which `create` and
+    /// `release` leave in place.
+    observer_slots: Vector<Int>,
 }
 
 extension KernelHost: NoCopy {}
@@ -391,7 +411,8 @@ extension KernelHost {
                    ticket_conns: Vector<Int>(), watched: Vector<Bool>(),
                    records: Vector<RecordSlot>(), kids: Vector<Kid>(),
                    outlets: Vector<PipeOutlet?>(), offset: offset,
-                   met_calls: Vector<String>(), met_whys: Vector<SosStatus>())
+                   met_calls: Vector<String>(), met_whys: Vector<SosStatus>(),
+                   launch_at: 0, observers_taken: false, observer_slots: Vector<Int>())
     }
 
     // -- the table of handles -------------------------------------------------
@@ -689,6 +710,13 @@ func parse_at(base: UInt, at: Int, len: Int) unsafe -> Result<BlockInfo, BlockEr
     }
 }
 
+/// The texts of the block, read where it lies in the record.
+func texts_at(base: UInt, at: Int, len: Int, into: &var BlockTexts) unsafe -> Result<Void, BlockError> {
+    borrow let held = (base as UnsafePointer<UInt8>)[at..(at + len)] {
+        parse_texts(&held, &var into)
+    }
+}
+
 /// The header, written at the front of the record.
 func write_at(base: UInt, header: &RecordHeader) unsafe -> Result<Void, procproto.RecordError> {
     borrow var bytes = (base as UnsafePointer<UInt8>)[0..RECORD_HEADER_BYTES] {
@@ -710,6 +738,17 @@ extension KernelHost: Host {
             case Ok(_) -> true,
             case Err(_) -> false,
         }
+    }
+
+    func answer_info(&var self, ticket: Int, info: &InfoRecord) -> Bool {
+        if ticket < 0 || ticket >= self.requests.len() { return false }
+        self.unwatch(ticket)
+        guard let request = self.requests[ticket].take() else { return false }
+        var body = ProcBody.empty()
+        let n = info.encode(&var body)
+        let r = move request
+        let _ = try (move r).reply(&body.bytes, n) catch { return false }
+        return true
     }
 
     func copy_area(&var self, ticket: Int, index: Int, into: &var [UInt8]) -> Result<Void, CopyError> {
@@ -774,6 +813,13 @@ extension KernelHost: Host {
         return parse_at(self.records[record].base, RECORD_HEADER_BYTES, length)
     }
 
+    func read_block_texts(&self, record: Int, length: Int, into: &var BlockTexts) -> Result<Void, BlockError> {
+        if record < 0 || record >= self.records.len() || self.records[record].mapping.is_none() {
+            return BlockError.Truncated
+        }
+        return try texts_at(self.records[record].base, RECORD_HEADER_BYTES, length, &var into)
+    }
+
     func write_record_header(&var self, record: Int, header: &RecordHeader) -> Result<Void, Errno> {
         if record < 0 || record >= self.records.len() || self.records[record].mapping.is_none() {
             return Errno.EINVAL
@@ -787,7 +833,7 @@ extension KernelHost: Host {
     }
 
     func release(&var self, handle: Handle) {
-        if not self.has_slot(handle.id) { return }
+        if not self.has_slot(handle.id) || self.keeps(handle.id) { return }
         let _ = self.slots[handle.id].memory.take()
         let _ = self.slots[handle.id].inlet.take()
     }
@@ -813,7 +859,7 @@ extension KernelHost: Host {
         try self.budget(&child) catch {
             return error
         }
-        try self.narrow(&child) catch { return errno_of(&error) }
+        try self.narrow(&child, spec.observer) catch { return errno_of(&error) }
         let signal = try self.hand_over(&child, &spec) catch {
             return error
         }
@@ -832,7 +878,7 @@ extension KernelHost: Host {
                                death_watched: true, room_watched: false))
         // The destination is the child's own once it is made; the executable's
         // image is no longer needed.
-        let _ = self.slots[spec.image.id].memory.take()
+        if not self.keeps(spec.image.id) { let _ = self.slots[spec.image.id].memory.take() }
         return kpid
     }
 
@@ -847,6 +893,51 @@ extension KernelHost: Host {
         let idx = self.kid_index(kpid)
         if idx < 0 { return }
         let _ = self.kids[idx].process!.kill(signal as UInt)
+    }
+
+    /// The Image of the listed program number `index`, which the launching
+    /// thread opened at the start: the loop asks no file server. It is one
+    /// handle for every spawn of that program, because an Image carries no
+    /// right to make another (`Map` and `Transfer` alone).
+    func observer_image(&var self, index: Int) -> Result<Handle, Errno> {
+        if not self.observers_taken {
+            if OBSERVERS_READY.load() == 0 { return Errno.EAGAIN }
+            self.take_observer_images()
+        }
+        if index < 0 || index >= self.observer_slots.len() || self.observer_slots[index] < 0 {
+            return Errno.ENOENT
+        }
+        let id = self.observer_slots[index]
+        let rights = try self.slots[id].memory!.rights() catch { return Errno.EIO }
+        memory_handle(id, rights)
+    }
+
+    /// Takes the Images the launching thread opened into the table of handles,
+    /// once it has said it is done opening them.
+    func take_observer_images(&var self) unsafe {
+        self.observers_taken = true
+        borrow var held = (self.launch_at as UnsafePointer<Launch>)[0..1] {
+            var i = 0
+            while i < held[0].images.len() {
+                if let memory = held[0].images[i].take() {
+                    let id = self.add_memory(move memory)
+                    try! self.observer_slots.push(id)
+                } else {
+                    try! self.observer_slots.push(-1)
+                }
+                i = i + 1
+            }
+        }
+    }
+
+    /// Whether slot `id` holds the Image of a listed program.
+    func keeps(&self, id: Int) -> Bool {
+        var i = 0
+        while i < self.observer_slots.len() {
+            if self.observer_slots[i] == id { return true }
+            i = i + 1
+        }
+        false
     }
 
     func suspend(&var self, kpid: Int) -> Bool {
@@ -991,8 +1082,8 @@ extension KernelHost {
 
     /// The child's rights ceilings, which cap what the kernel mints for it;
     /// what it is given keeps the rights it is given with.
-    func narrow(&self, child: &Process) -> Result<Void, SosStatus> {
-        try child.restrict_rights(system: CHILD_SYSTEM)
+    func narrow(&self, child: &Process, observer: Bool) -> Result<Void, SosStatus> {
+        try child.restrict_rights(system: if observer { OBSERVER_SYSTEM } else { CHILD_SYSTEM })
         try child.restrict_rights(process: CHILD_PROCESS_CEILING)
         try child.restrict_rights(memory: CHILD_MEMORY_CEILING)
         try child.restrict_rights(pool: CHILD_POOL_CEILING)
@@ -1020,7 +1111,8 @@ extension KernelHost {
             let _ = move back
             return errno_of(&why)
         }
-        let system = try sosmain.context().system().mint(CHILD_SYSTEM) catch { return errno_of(&error) }
+        let system_rights = if spec.observer { OBSERVER_SYSTEM } else { CHILD_SYSTEM }
+        let system = try sosmain.context().system().mint(system_rights) catch { return errno_of(&error) }
         try child.give(system: move system, tag: TAG_SYSTEM) catch {
             let (why, back) = move error
             let _ = move back
@@ -1302,9 +1394,29 @@ struct Launch {
     done: Event?,
     waiter: Waiter?,
     wake: Event?,
+    /// The Image of each listed program, in the list's order, which the thread
+    /// opens before it launches anything; the loop takes them once
+    /// `OBSERVERS_READY` says they are there.
+    images: Vector<Memory?>,
 }
 
 extension Launch: NoCopy {}
+
+/// The Image of the listed program at `path`; when there is none the path is
+/// not listed, and the line says which it is and why.
+func open_observer(ns: &PipeInlet, path: String) unsafe -> Memory? {
+    let (status, _, file) = first_open(&ns, path, O_EXEC)
+    guard var conn = move file else {
+        print("SOS procd: the observer {} is not listed: it cannot be opened (status {})", path, status)
+        return None
+    }
+    guard let image = first_image(&conn) else {
+        print("SOS procd: the observer {} is not listed: its Image is refused", path)
+        return None
+    }
+    var held: Memory? = move image
+    move held
+}
 
 /// Says that first program `path` was not launched; false.
 func first_stop(path: String, why: String) -> Bool {
@@ -1551,6 +1663,14 @@ func launch_one(ns: &PipeInlet, proc: &PipeInlet, run: Int, lead: Bool,
         if errno != 0 { return first_stop(path, "its spawn is refused") }
         taken = taken + piece
     }
+    // The path it is opened at, which the image may list: `procd` opens a listed
+    // path itself, and this one is the same file.
+    if OBSERVED > 0 && path.len() <= STATED_PATH_BYTES {
+        var no_handles = PipeHandles.none()
+        let said = first_call(&proc, &ProcRequest.SpawnPath(StatedPath.of(path)), ProcOp.SpawnPath,
+                              &var no_handles, &PipeAreas.none()).0
+        if said != 0 { return first_stop(path, "its path is refused") }
+    }
     if let zero = fds.zero.take() {
         let one = fds.one.take()!
         let two = fds.two.take()!
@@ -1590,6 +1710,10 @@ static NOT_LAUNCHED: UInt = 4
 /// when the spawn arrives, to tell the core whose it is.
 static LAUNCH_ENTRY: Atomic<Int>
 
+/// Whether the launching thread has opened the listed programs (1), which the
+/// loop reads before it gives a spawn the image of one.
+static OBSERVERS_READY: Atomic<Int>
+
 /// The word with bit `n` set.
 func bit_of(n: UInt) -> UInt {
     let one: UInt = 1
@@ -1622,6 +1746,15 @@ func launch_thread(arg: UInt) unsafe sync -> UInt {
         guard let done = held[0].done.take() else { return EXIT_FAILED }
         guard let waiter = held[0].waiter.take() else { return EXIT_FAILED }
         guard let _wake = held[0].wake.take() else { return EXIT_FAILED }
+        // The listed programs are opened here, once, before anything is
+        // launched, so that no spawn waits for a file server in the loop.
+        var listed = 0
+        while listed < OBSERVED {
+            let one = open_observer(&ns, observed(listed))
+            try! held[0].images.push(move one)
+            listed = listed + 1
+        }
+        OBSERVERS_READY.store(1)
         var run = 0
         var spawned = false
         while run < COUNT {
@@ -1671,7 +1804,7 @@ static ROW_WAITERS: Int = 4
 static ROW_TIMERS: Int = 1
 static ROW_MEMORIES: Int = 136
 static ROW_MAPPINGS: Int = 16
-static ROW_HANDLES: Int = 1521
+static ROW_HANDLES: Int = 1529
 static ROW_PIPES: Int = 4 + childpipes.OWN
 static ROW_ATTACHMENTS: Int = 460
 
@@ -1839,12 +1972,21 @@ func run() unsafe -> UInt {
     let conn = shell.core.connect_external()
     if not handles_at_rest(1) { return EXIT_FAILED }
     var pending: PipeOutlet? = move external
+    var listed = 0
+    while listed < OBSERVED {
+        let path = observed(listed)
+        if path.len() > STATED_PATH_BYTES || not shell.core.add_observer(&StatedPath.of(path)) {
+            return failed("the observers", &"a path is empty or too long, or there are too many")
+        }
+        listed = listed + 1
+    }
+    if OBSERVED > 0 { print("SOS procd: the image lists {} observers", OBSERVED) }
     let clock = try sosmain.context().system().clock_get() catch { return failed("the clock", &error) }
     let timer = try clock.timer_create() catch { return failed("the restart Timer", &error) }
     let wake = try sosmain.context().process().event_create() catch { return failed("the restart Event", &error) }
     let wake_tx = try wake.mint() catch { return failed("the restart Event's sibling", &error) }
     var supervisor = Supervisor(clock: move clock, timer: move timer, wake: move wake_tx)
-    if COUNT == 0 {
+    if COUNT == 0 && OBSERVED == 0 {
         try shell.core.host.watch(pending.take()!, conn) catch {
             return failed("the external connection's attach", &error)
         }
@@ -1891,14 +2033,15 @@ func run() unsafe -> UInt {
         return failed("the restart Timer's attach", &error)
     }
     var launch = Launch(ns: move sibling, proc: move inlet, done: move done_tx,
-                        waiter: move launch_waiter, wake: move wake)
+                        waiter: move launch_waiter, wake: move wake, images: Vector<Memory?>())
     let arg = ((&var launch) as UnsafePointer<Launch>) as UInt
+    shell.core.host.launch_at = arg
     let thread = try sosmain.context().process().thread_create(run: launch_thread, arg: arg,
                                                               stack_top: first_stack_top()) catch {
         return failed("the launching thread", &error)
     }
     try thread.start() catch { return failed("the launching thread's start", &error) }
-    let code = leave(serve(&var shell, conn, &var supervisor, true, &var pending))
+    let code = leave(serve(&var shell, conn, &var supervisor, COUNT > 0, &var pending))
     let _ = move launch
     let _ = move done
     code

@@ -31,6 +31,12 @@
 //! GetPpid     15 pid i32                                    ppid i32
 //! TtyCheck    16 kernel u64, front i32, kind u8, group i32  front i32, answer u32
 //! KillGroupRuns 17 pgid i32, signal i32                     running i32
+//! SpawnPath   20 len u8, path                               -
+//! Next        18 after i32                                  pid i32
+//! Info        19 pid i32                                    ppid, pgid, sid i32,
+//!                                                           flags u32, name, pid i32,
+//!                                                           kernel u64, command
+//! InfoOf      21 kernel u64                                 as Info
 //! ```
 //!
 //! A `Kill`'s pid is what C's `kill` takes: a pid, 0 for the sender's own
@@ -89,6 +95,32 @@
 //! answer is `Stopped`, the reader's group has been sent `SIGTTIN` (or
 //! `SIGTTOU` for a write and `SetFront`) and the reader suspended before the
 //! answer is given.
+//!
+//! A `SpawnPath` says, between a `SpawnBegin` and its `SpawnGo`, the absolute path
+//! the client opened the program at, as it stood before any link was followed, at
+//! most `STATED_PATH_BYTES`. It is a claim and no proof: when it is a path the image
+//! lists, `procd` opens that path itself and runs what it finds there, whatever
+//! image the client handed over, and gives the process the right to see the
+//! machine; any other path is not used for anything. A client that sends none is
+//! asked nothing and has no right. A second one in a spawn, and one with no
+//! spawn, is `EINVAL`, as any other step out of order is.
+//!
+//! A `Next` answers the lowest pid above `after` (0 to begin) of a process that
+//! has not ended, and 0 when there is none: pids are given once and only grow, so
+//! a walk that follows the answers sees every process that lives through it once
+//! and never twice. An `Info` answers what `procd` knows of the process `pid`:
+//! its parent, group and session, whether it is stopped, the label its row has
+//! (the first `INFO_NAME_BYTES` of its first argument) and its command line,
+//! which is its arguments with a space between them, cut at `INFO_COMMAND_BYTES`
+//! (and then `INFO_CUT` is in the flags); its environment is never answered. The
+//! record has both names of the process: the pid, which a `Kill` takes and an
+//! exec keeps, and the kernel's pid of the image that runs, which the stats page
+//! and a message's sender have and no other image is ever given. An `InfoOf` asks
+//! by that one.
+//! They are answered to an observer, a process started from a path the image
+//! lists, and an `Info` or an `InfoOf` about the caller itself to any process; another
+//! caller is `EPERM`, a pid there is none of or that ended is `ESRCH`, a pid
+//! below 1 `EINVAL`.
 //!
 //! A `KillGroupRuns` is a `KillGroup` whose answer says how many members of
 //! the group were not stopped when `procd` had made the signal's effect: the
@@ -281,6 +313,39 @@ public enum TtyAnswer: UInt32 {
 @synthesize
 extension TtyAnswer: Equatable {}
 
+/// The bytes of a path a `SpawnPath` says. With its length it is no larger than
+/// what a `SpawnBegin` holds, so it makes no `ProcRequest` larger: every client
+/// keeps requests on its stack, whether or not it says a path.
+public static STATED_PATH_BYTES: Int = 72
+
+/// A path a client says it opened a program at.
+public struct StatedPath {
+    len: Int,
+    bytes: [UInt8; STATED_PATH_BYTES],
+}
+
+@synthesize
+extension StatedPath: Equatable {}
+
+extension StatedPath {
+    /// No path.
+    public static func empty() -> StatedPath {
+        StatedPath(len: 0, bytes: [0; STATED_PATH_BYTES])
+    }
+
+    /// The path `text` says, cut at `STATED_PATH_BYTES`.
+    public static func of(text: String) -> StatedPath {
+        var p = StatedPath.empty()
+        var i = 0
+        while i < text.len() && i < STATED_PATH_BYTES {
+            p.bytes[i] = text.byte_at(i)
+            i = i + 1
+        }
+        p.len = i
+        p
+    }
+}
+
 /// The op byte. Raw-backed because it crosses a wire: each value is stated.
 public enum ProcOp: UInt8 {
     case SpawnBegin = 1,
@@ -300,6 +365,10 @@ public enum ProcOp: UInt8 {
     case GetPpid = 15,
     case TtyCheck = 16,
     case KillGroupRuns = 17,
+    case Next = 18,
+    case Info = 19,
+    case SpawnPath = 20,
+    case InfoOf = 21,
 }
 
 @synthesize
@@ -326,6 +395,10 @@ extension ProcOp {
             case GetPpid -> 5,
             case TtyCheck -> 18,
             case KillGroupRuns -> 9,
+            case Next -> 5,
+            case Info -> 5,
+            case SpawnPath -> 2,
+            case InfoOf -> 9,
         }
     }
 }
@@ -352,6 +425,10 @@ public enum ProcRequest {
     case GetPpid(pid: Int),
     case TtyCheck(kpid: Int, front: Int, kind: TtyKind, group: Int),
     case KillGroupRuns(pgid: Int, signal: Int),
+    case Next(after: Int),
+    case Info(pid: Int),
+    case SpawnPath(path: StatedPath),
+    case InfoOf(kernel: Int),
 }
 
 @synthesize
@@ -513,10 +590,16 @@ extension ProcRequest {
             case GetPpid(_) -> ProcOp.GetPpid,
             case TtyCheck(_, _, _, _) -> ProcOp.TtyCheck,
             case KillGroupRuns(_, _) -> ProcOp.KillGroupRuns,
+            case Next(_) -> ProcOp.Next,
+            case Info(_) -> ProcOp.Info,
+            case SpawnPath(_) -> ProcOp.SpawnPath,
+            case InfoOf(_) -> ProcOp.InfoOf,
         }
     }
 
-    /// The request's bytes in `body`: how many.
+    /// The request's bytes in `body`: how many. It is a call of its own, so that
+    /// what it copies is off the stack before the caller sends and waits.
+    @inline(never)
     public func encode(&self, body: &var ProcBody) -> UInt {
         let op = self.op()
         body.bytes = [0; BODY_BYTES]
@@ -584,6 +667,18 @@ extension ProcRequest {
                 body.put_signed(1, pgid)
                 body.put_signed(5, signal)
             },
+            case Next(after) -> body.put_signed(1, after),
+            case Info(pid) -> body.put_signed(1, pid),
+            case InfoOf(kernel) -> body.put(1, UInt64.from(truncating: kernel), 8),
+            case SpawnPath(path) -> {
+                body.bytes[1] = path.len as UInt8
+                var i = 0
+                while i < path.len {
+                    body.bytes[2 + i] = path.bytes[i]
+                    i = i + 1
+                }
+                return (2 + path.len) as UInt
+            },
         }
         op.request_bytes()
     }
@@ -596,6 +691,20 @@ extension ProcRequest {
         }
         // The `Default` an older client sends has no `stops` word.
         let older_default = op == ProcOp.Default && len == 33
+        // A `SpawnPath` is its two bytes and the path they say.
+        if op == ProcOp.SpawnPath {
+            if len < 2 { return WireError.Length(op, len) }
+            let n = body.bytes[1] as Int
+            if n < 1 || n > STATED_PATH_BYTES || (len as Int) != 2 + n { return WireError.Length(op, len) }
+            var path = StatedPath.empty()
+            path.len = n
+            var i = 0
+            while i < n {
+                path.bytes[i] = body.bytes[2 + i]
+                i = i + 1
+            }
+            return ProcRequest.SpawnPath(path)
+        }
         if len != op.request_bytes() && not older_default { return WireError.Length(op, len) }
         match op {
             case SpawnBegin -> {
@@ -655,7 +764,125 @@ extension ProcRequest {
             },
             case KillGroupRuns -> return ProcRequest.KillGroupRuns(body.get_signed(1),
                                                                    body.get_signed(5)),
+            case Next -> return ProcRequest.Next(body.get_signed(1)),
+            case Info -> return ProcRequest.Info(body.get_signed(1)),
+            case InfoOf -> return ProcRequest.InfoOf(Int.from(truncating: body.get(1, 8))),
+            case SpawnPath -> return WireError.Length(op, len),
         }
+    }
+}
+
+/// The bytes of a label an `Info` answers.
+public static INFO_NAME_BYTES: Int = 15
+
+/// The bytes of a command line an `Info` answers: what is left of the body after
+/// the fixed part of its reply.
+public static INFO_COMMAND_BYTES: Int = 82
+
+/// The bytes of an `Info` reply before its command line.
+public static INFO_HEAD_BYTES: Int = 46
+
+static_assert(INFO_HEAD_BYTES + INFO_COMMAND_BYTES == BODY_BYTES, "an Info reply fills the body")
+
+/// `Info`'s flag: the process is stopped.
+public static INFO_STOPPED: UInt32 = 1
+
+/// `Info`'s flag: the command line is longer than `INFO_COMMAND_BYTES` and is cut.
+public static INFO_CUT: UInt32 = 2
+
+/// What an `Info` says of a process.
+public struct InfoRecord {
+    ppid: Int,
+    pgid: Int,
+    sid: Int,
+    flags: UInt32,
+    name: [UInt8; 15],
+    name_len: Int,
+    command: [UInt8; 82],
+    command_len: Int,
+    /// The process's pid, and the kernel's pid of the image it runs now.
+    pid: Int,
+    kernel: UInt64,
+}
+
+@synthesize
+extension InfoRecord: Equatable {}
+
+extension InfoRecord {
+    /// A record of nothing.
+    public static func none() -> InfoRecord {
+        InfoRecord(ppid: 0, pgid: 0, sid: 0, flags: 0, name: [0; 15], name_len: 0,
+                   command: [0; 82], command_len: 0, pid: 0, kernel: 0)
+    }
+
+    /// An `Ok` `Info` reply's bytes in `body`: how many. The record is not part
+    /// of `Reply`, which every request's answer passes through by value.
+    public func encode(&self, body: &var ProcBody) -> UInt {
+        body.bytes = [0; BODY_BYTES]
+        body.put_signed(1, self.ppid)
+        body.put_signed(5, self.pgid)
+        body.put_signed(9, self.sid)
+        body.put(13, self.flags as UInt64, 4)
+        body.bytes[17] = self.name_len as UInt8
+        body.bytes[18] = self.command_len as UInt8
+        body.put_signed(34, self.pid)
+        body.put(38, self.kernel, 8)
+        var i = 0
+        while i < self.name_len {
+            body.bytes[19 + i] = self.name[i]
+            i = i + 1
+        }
+        i = 0
+        while i < self.command_len {
+            body.bytes[INFO_HEAD_BYTES + i] = self.command[i]
+            i = i + 1
+        }
+        return (INFO_HEAD_BYTES + self.command_len) as UInt
+    }
+
+    /// Whether an `Ok` `Info` reply of `len` bytes holds a record. It makes none:
+    /// every caller of `procd` has the room of `Reply.decode` on its stack while
+    /// it waits, and few ask for a record.
+    static func check(body: &ProcBody, len: UInt) -> Result<Void, WireError> {
+        let op = ProcOp.Info
+        if len < (INFO_HEAD_BYTES as UInt) { return WireError.Length(op, len) }
+        let name_len = body.bytes[17] as Int
+        let command_len = body.bytes[18] as Int
+        let flags = UInt32.from(truncating: body.get(13, 4))
+        let bad_size = name_len > INFO_NAME_BYTES || command_len > INFO_COMMAND_BYTES
+        let bad_flags = (flags & ~(INFO_STOPPED | INFO_CUT)) != 0
+        if bad_size || bad_flags || (len as Int) != INFO_HEAD_BYTES + command_len {
+            return WireError.Length(op, len)
+        }
+        return
+    }
+
+    /// The record of an `Ok` `Info` reply of `len` bytes.
+    public static func decode(body: &ProcBody, len: UInt) -> Result<InfoRecord, WireError> {
+        try InfoRecord.check(&body, len)
+        let name_len = body.bytes[17] as Int
+        let command_len = body.bytes[18] as Int
+        let flags = UInt32.from(truncating: body.get(13, 4))
+        var rec = InfoRecord.none()
+        rec.ppid = body.get_signed(1)
+        rec.pgid = body.get_signed(5)
+        rec.sid = body.get_signed(9)
+        rec.flags = flags
+        rec.name_len = name_len
+        rec.command_len = command_len
+        rec.pid = body.get_signed(34)
+        rec.kernel = body.get(38, 8)
+        var i = 0
+        while i < name_len {
+            rec.name[i] = body.bytes[19 + i]
+            i = i + 1
+        }
+        i = 0
+        while i < command_len {
+            rec.command[i] = body.bytes[INFO_HEAD_BYTES + i]
+            i = i + 1
+        }
+        return rec
     }
 }
 
@@ -757,6 +984,10 @@ extension Reply {
                 body.put(5, self.status as UInt64, 4)
                 return 9
             },
+            case Next -> {
+                body.put_signed(1, self.id)
+                return 5
+            },
             case _ -> return 1,
         }
     }
@@ -815,6 +1046,18 @@ extension Reply {
                     return WireError.TtyAnswerWord(word)
                 }
                 return Reply.checked(body.get_signed(1), answer)
+            },
+            case Next -> {
+                if len != 5 { return WireError.Length(op, len) }
+                return Reply.with_id(body.get_signed(1))
+            },
+            case Info -> {
+                try InfoRecord.check(&body, len)
+                return Reply.ok()
+            },
+            case InfoOf -> {
+                try InfoRecord.check(&body, len)
+                return Reply.ok()
             },
             case _ -> {
                 if len != 1 { return WireError.Length(op, len) }

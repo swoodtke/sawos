@@ -8,8 +8,8 @@
 //! area copy, the charge, the creation or start of a process, a full signal
 //! ring, an answer to a claim let go.
 
-import procproto.{BlockError, BlockInfo, Errno, PROGRAM_LABEL_BYTES, RECORD_HEADER_BYTES, RecordHeader, Reply,
-                  parse_block, read_header, write_header}
+import procproto.{BlockTexts, InfoRecord, StatedPath, BlockError, BlockInfo, Errno, PROGRAM_LABEL_BYTES, RECORD_HEADER_BYTES, RecordHeader, Reply,
+                  parse_block, parse_texts, read_header, write_header}
 import procserve.host.{ChildSpec, CopyError, Handle, HandleKind, Host}
 import procserve.lines.{Line}
 
@@ -58,6 +58,8 @@ public struct Made {
     pending: UInt64,
     image: Handle,
     numbers: Vector<Int>,
+    /// Whether the process was made an observer.
+    observer: Bool,
     /// The record as `create` took it: the header's bytes, then the block.
     record: Vector<UInt8>,
     /// The label `create` was given: `label_len` bytes of `label`.
@@ -102,6 +104,8 @@ struct Lent {
 extension Lent: NoCopy {}
 
 public struct FakeHost {
+    /// The record the last `Info` was answered with.
+    last_info: InfoRecord,
     /// The handles `procd` holds: made and neither released nor passed on.
     held: Vector<Int>,
     next_handle: Int,
@@ -138,6 +142,15 @@ public struct FakeHost {
     let_go: Vector<Int>,
     /// The kernel pids that are suspended now.
     suspended: Vector<Int>,
+    /// The listed paths the launching thread opened at the start, in the order
+    /// of the list, and (`opened`) the same, as the opens it made. A spawn opens
+    /// nothing.
+    programs: Vector<StatedPath>,
+    opened: Vector<StatedPath>,
+    /// Whether the launching thread has opened them yet.
+    observers_ready: Bool,
+    /// The handle each spawn of a listed path was given, in order.
+    opened_images: Vector<Int>,
     /// The kernel pids whose suspend and resume the kernel refuses.
     refusing: Vector<Int>,
     /// The lines the core said on the console, in order.
@@ -149,15 +162,48 @@ extension FakeHost: NoCopy {}
 extension FakeHost {
     /// A kernel with nothing in it.
     public static func new() -> FakeHost {
-        FakeHost(held: Vector<Int>(), next_handle: 1, lent: Vector<Lent>(), records: Vector<Rec>(),
+        FakeHost(last_info: InfoRecord.none(), held: Vector<Int>(), next_handle: 1, lent: Vector<Lent>(), records: Vector<Rec>(),
                  next_record: 1, copies: 0,
                  fail_copy_at: -1, fail_copy_with: CopyError.NoArea, charged: 0, charge_limit: -1,
                  made: Vector<Made>(), offset: 1_700_000_000_000_000_000,
                  next_kpid: 100, events: Vector<Event>(),
                  fail_create: Errno.Ok, fail_start: Errno.Ok, ring_room: true,
                  ring_budget: -1, landed: Vector<Delivery>(), answered: Vector<Int>(),
-                 let_go: Vector<Int>(), suspended: Vector<Int>(), refusing: Vector<Int>(),
+                 let_go: Vector<Int>(), suspended: Vector<Int>(), programs: Vector<StatedPath>(), opened: Vector<StatedPath>(), observers_ready: true,
+                 opened_images: Vector<Int>(),
+                 refusing: Vector<Int>(),
                  said: Vector<Line>())
+    }
+
+    /// The launching thread opened the next listed path, `path`, at the start.
+    public func add_program(&var self, path: String) {
+        try! self.programs.push(StatedPath.of(path))
+        try! self.opened.push(StatedPath.of(path))
+    }
+
+    /// Whether the launching thread has opened the listed paths yet.
+    public func set_observers_ready(&var self, ready: Bool) {
+        self.observers_ready = ready
+    }
+
+    /// How many opens of a program there were.
+    public func opens(&self) -> Int {
+        self.opened.len()
+    }
+
+    /// How many spawns were given the image of a listed path.
+    public func gives(&self) -> Int {
+        self.opened_images.len()
+    }
+
+    /// The handle the `i`th such spawn was given.
+    public func given_image(&self, i: Int) -> Int {
+        self.opened_images[i]
+    }
+
+    /// The path of the `i`th open.
+    public func opened_at(&self, i: Int) -> StatedPath {
+        self.opened[i]
     }
 
     /// The kernel refuses to suspend or resume the process `kpid` from now on:
@@ -443,6 +489,12 @@ extension FakeHost: Host {
         true
     }
 
+    func answer_info(&var self, ticket: Int, info: &InfoRecord) -> Bool {
+        self.last_info = info
+        var ok = Reply.ok()
+        return self.answer(ticket, &ok)
+    }
+
     func copy_area(&var self, ticket: Int, index: Int, into: &var [UInt8]) -> Result<Void, CopyError> {
         let n = self.copies
         self.copies = n + 1
@@ -524,6 +576,11 @@ extension FakeHost: Host {
         parse_block(&self.records[r].bytes[RECORD_HEADER_BYTES..RECORD_HEADER_BYTES + length])
     }
 
+    func read_block_texts(&self, record: Int, length: Int, into: &var BlockTexts) -> Result<Void, BlockError> {
+        let r = self.record_index(record)
+        return try parse_texts(&self.records[r].bytes[RECORD_HEADER_BYTES..RECORD_HEADER_BYTES + length], &var into)
+    }
+
     func write_record_header(&var self, record: Int, header: &RecordHeader) -> Result<Void, Errno> {
         let r = self.record_index(record)
         try write_header(&header, &var self.records[r].bytes[0..RECORD_HEADER_BYTES]) catch {
@@ -559,7 +616,7 @@ extension FakeHost: Host {
                                  blocked: spec.blocked, ignored: spec.ignored, umask: spec.umask,
                                  timer_left: spec.timer_left, timer_interval: spec.timer_interval,
                                  pending: spec.pending, image: spec.image,
-                                 numbers: spec.numbers.copy(),
+                                 numbers: spec.numbers.copy(), observer: spec.observer,
                                  record: self.take_record(spec.record),
                                  label: spec.label, label_len: spec.label_len))
         try! self.events.push(Event.Created(kpid, spec.pid))
@@ -580,6 +637,14 @@ extension FakeHost: Host {
     /// does until the death is read, so nothing is released here.
     func kill(&var self, kpid: Int, signal: Int) {
         try! self.events.push(Event.Killed(kpid, signal))
+    }
+
+    func observer_image(&var self, index: Int) -> Result<Handle, Errno> {
+        if not self.observers_ready { return Errno.EAGAIN }
+        if index < 0 || index >= self.programs.len() { return Errno.ENOENT }
+        let found = self.handle_of(HandleKind.Memory, true, true)
+        try! self.opened_images.push(found.id)
+        found
     }
 
     func suspend(&var self, kpid: Int) -> Bool {

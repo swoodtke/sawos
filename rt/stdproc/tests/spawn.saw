@@ -2,7 +2,7 @@
 // pid, the descriptors the child has, and what is left behind when a step is
 // refused or this side fails in the middle.
 
-import procproto.{Errno, FLAG_SETPGROUP, FdKind, ProcOp}
+import procproto.{Errno, FLAG_SETPGROUP, FdKind, ProcOp, STATED_PATH_BYTES}
 import sosstdproc.fake.{RigLine}
 import sosstdproc.harness.{check}
 import sosstdproc.error.{ProcError}
@@ -15,6 +15,7 @@ static ARGS: Int = ProcOp.SpawnArgs as Int
 static FDS: Int = ProcOp.SpawnFds as Int
 static GO: Int = ProcOp.SpawnGo as Int
 static CLEAR: Int = ProcOp.GroupRuns as Int
+static PATH: Int = ProcOp.SpawnPath as Int
 
 func spec_with(extra: Int, fds: Vector<ChildFd>) -> SpawnSpec {
     var args = Vector<Vector<UInt8>>()
@@ -25,7 +26,7 @@ func spec_with(extra: Int, fds: Vector<ChildFd>) -> SpawnSpec {
         i = i + 1
     }
     SpawnSpec(image: 1, args: move args, env: Vector<Vector<UInt8>>(), cwd: text("/"), fds: move fds,
-              flags: 0, pgroup: 0, umask: 18, ignored: 0)
+              flags: 0, pgroup: 0, umask: 18, ignored: 0, stated: Vector<UInt8>())
 }
 
 func fd(number: Int, source: Int) -> ChildFd {
@@ -36,7 +37,48 @@ func procs() -> Procs {
     Procs.new(0, Guard(at: 0, stack: 0, len: 0))
 }
 
+/// The path a spawn says it opened its program at goes between the block and the
+/// fds, once, and only when there is one that fits; `procd` gives a program an
+/// image lists by it the right to see the machine, and opens that path itself.
+func a_stated_path_is_said_after_the_block() unsafe {
+    let line = RigLine.new()
+    line.list_observer("/bin/ps")
+    let p = procs()
+    var listed = spec_with(0, Vector<ChildFd>())
+    listed.stated = text("/bin/ps")
+    let pid = try! p.spawn(&line, &listed)
+    check(is_trail(&line, &[BEGIN, PATH, GO]), "a path is said between the block and the end")
+    check(line.is_observer(pid) && line.gives() == 1, "the program of a listed path is an observer, and was given the image opened at the start")
+    let plain = try! p.spawn(&line, &spec_with(0, Vector<ChildFd>()))
+    check(not line.is_observer(plain), "a spawn that says no path is given nothing")
+    var elsewhere = spec_with(0, Vector<ChildFd>())
+    elsewhere.stated = text("/tmp/ps")
+    let tmp = try! p.spawn(&line, &elsewhere)
+    check(not line.is_observer(tmp), "nor one that says a path that is not listed")
+    let t = line.trail()
+    check(t.len() == 3 + 2 + 3 && t[3] == BEGIN && t[4] == GO, "one that says none sends no SpawnPath")
+    var huge = spec_with(0, Vector<ChildFd>())
+    var long = Vector<UInt8>()
+    var i = 0
+    while i <= STATED_PATH_BYTES {
+        try! long.push(0x61)
+        i = i + 1
+    }
+    huge.stated = move long
+    let big = try! p.spawn(&line, &huge)
+    check(not line.is_observer(big) && line.trail().len() == 3 + 2 + 3 + 2, "a path too long to say is not said")
+    var fds = Vector<ChildFd>()
+    try! fds.push(fd(1, 7))
+    var withfds = spec_with(0, move fds)
+    withfds.stated = text("/bin/ps")
+    let line2 = RigLine.new()
+    line2.list_observer("/bin/ps")
+    let q = try! p.spawn(&line2, &withfds)
+    check(is_trail(&line2, &[BEGIN, PATH, FDS, GO]) && line2.is_observer(q), "before the fds")
+}
+
 func main() unsafe {
+    a_stated_path_is_said_after_the_block()
     in_order()
     long_block_is_pieces()
     only_the_descriptors_it_is_given()
@@ -195,7 +237,7 @@ func plan_refusals() unsafe {
     }
     try! huge.push(text(big.build()))
     let long = SpawnSpec(image: 1, args: move huge, env: Vector<Vector<UInt8>>(), cwd: text("/"),
-                         fds: Vector<ChildFd>(), flags: 0, pgroup: 0, umask: 18, ignored: 0)
+                         fds: Vector<ChildFd>(), flags: 0, pgroup: 0, umask: 18, ignored: 0, stated: Vector<UInt8>())
     match p.spawn(&line, &long) {
         case Ok(_) -> check(false, "an argument over ARG_MAX"),
         case Err(e) -> {
@@ -209,7 +251,7 @@ func plan_refusals() unsafe {
     var wide = Vector<Vector<UInt8>>()
     try! wide.push(text(big.build()))
     let bare = SpawnSpec(image: 1, args: Vector<Vector<UInt8>>(), env: move wide, cwd: text("/"),
-                         fds: Vector<ChildFd>(), flags: 0, pgroup: 0, umask: 18, ignored: 0)
+                         fds: Vector<ChildFd>(), flags: 0, pgroup: 0, umask: 18, ignored: 0, stated: Vector<UInt8>())
     match p.spawn(&line, &bare) {
         case Ok(_) -> check(false, "an entry with no = over ARG_MAX"),
         case Err(e) -> {
@@ -245,12 +287,12 @@ func signalling() unsafe {
     var args = Vector<Vector<UInt8>>()
     try! args.push(text("prog"))
     let leader = SpawnSpec(image: 1, args: move args, env: Vector<Vector<UInt8>>(), cwd: text("/"),
-                           fds: Vector<ChildFd>(), flags: FLAG_SETPGROUP, pgroup: 0, umask: 18, ignored: 0)
+                           fds: Vector<ChildFd>(), flags: FLAG_SETPGROUP, pgroup: 0, umask: 18, ignored: 0, stated: Vector<UInt8>())
     let pid = try! p.spawn(&line, &leader)
     var more = Vector<Vector<UInt8>>()
     try! more.push(text("prog"))
     let joiner = SpawnSpec(image: 1, args: move more, env: Vector<Vector<UInt8>>(), cwd: text("/"),
-                           fds: Vector<ChildFd>(), flags: FLAG_SETPGROUP, pgroup: pid, umask: 18, ignored: 0)
+                           fds: Vector<ChildFd>(), flags: FLAG_SETPGROUP, pgroup: pid, umask: 18, ignored: 0, stated: Vector<UInt8>())
     let other = try! p.spawn(&line, &joiner)
     check(try! p.group_runs(&line, pid), "the group the child leads runs")
     try! p.signal(&line, pid, false, 15)
@@ -312,12 +354,12 @@ func a_signal_to_a_leaders_group() unsafe {
     var args = Vector<Vector<UInt8>>()
     try! args.push(text("prog"))
     let leader = SpawnSpec(image: 1, args: move args, env: Vector<Vector<UInt8>>(), cwd: text("/"),
-                           fds: Vector<ChildFd>(), flags: FLAG_SETPGROUP, pgroup: 0, umask: 18, ignored: 0)
+                           fds: Vector<ChildFd>(), flags: FLAG_SETPGROUP, pgroup: 0, umask: 18, ignored: 0, stated: Vector<UInt8>())
     let pid = try! p.spawn(&line, &leader)
     var more = Vector<Vector<UInt8>>()
     try! more.push(text("prog"))
     let joiner = SpawnSpec(image: 1, args: move more, env: Vector<Vector<UInt8>>(), cwd: text("/"),
-                           fds: Vector<ChildFd>(), flags: FLAG_SETPGROUP, pgroup: pid, umask: 18, ignored: 0)
+                           fds: Vector<ChildFd>(), flags: FLAG_SETPGROUP, pgroup: pid, umask: 18, ignored: 0, stated: Vector<UInt8>())
     let member = try! p.spawn(&line, &joiner)
     try! p.signal_group(&line, pid, 15)
     check(line.posted(pid, 15) == 1 && line.posted(member, 15) == 1, "the leader and its members")
@@ -347,7 +389,7 @@ func bytes_go_as_they_are() unsafe {
     var dir = text("/")
     try! dir.push(0xC3)
     let spec = SpawnSpec(image: 1, args: move args, env: move env, cwd: dir.copy(), fds: Vector<ChildFd>(),
-                         flags: 0, pgroup: 0, umask: 18, ignored: 0)
+                         flags: 0, pgroup: 0, umask: 18, ignored: 0, stated: Vector<UInt8>())
     let pid = try! p.spawn(&line, &spec)
     check(same(&line.arg_of(pid, 0), &word), "the argument is the bytes it was")
     check(same(&line.env_of(pid, 0), &one), "so is the variable")

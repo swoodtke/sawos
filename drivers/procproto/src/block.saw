@@ -116,6 +116,9 @@ public struct BlockInfo {
     label_len: Int,
 }
 
+/// The bytes of the command line `BlockTexts` keeps.
+public static COMMAND_KEPT_BYTES: Int = 82
+
 extension BlockInfo: NoCopy {}
 
 extension BlockInfo {
@@ -377,6 +380,64 @@ public func parse_block(bytes: &[UInt8]) -> Result<BlockInfo, BlockError> {
     return BlockInfo(argc: view.argc, envc: view.envc, arg_bytes: view.arg_bytes,
                      numbers: move numbers, kinds: move kinds, flags: move flags,
                      program: program, program_len: program_len, label: label, label_len: label_len)
+}
+
+/// What `Info` says of a program in words: the label, which a caller copies
+/// from `BlockInfo.label` (the one place that says what a program is called),
+/// and the command line, the arguments with a space between them, cut at
+/// `COMMAND_KEPT_BYTES`, never the environment. The command line is read apart
+/// from `BlockInfo`, which every process that reads its own record passes by
+/// value.
+public struct BlockTexts {
+    label: [UInt8; 15],
+    label_len: Int,
+    command: [UInt8; 82],
+    command_len: Int,
+    command_cut: Bool,
+}
+
+extension BlockTexts {
+    /// No text at all.
+    public static func none() -> BlockTexts {
+        BlockTexts(label: [0; 15], label_len: 0, command: [0; 82], command_len: 0, command_cut: false)
+    }
+}
+
+/// The command line of the spawn block `bytes`, written into `into`; the label is
+/// left as it was.
+public func parse_texts(bytes: &[UInt8], into: &var BlockTexts) -> Result<Void, BlockError> {
+    let view = try BlockView(&bytes)
+    into.command = [0; 82]
+    into.command_len = 0
+    into.command_cut = false
+    // One pass, and no further than what is kept: `view.arg` looks for its
+    // argument from the first one on, and a block has as many as it has room for.
+    var at = view.argv_at
+    var a = 0
+    while a < view.argc && not into.command_cut {
+        let one = view.string_at(&bytes, at)
+        at = one.next()
+        if a > 0 {
+            if into.command_len < COMMAND_KEPT_BYTES {
+                into.command[into.command_len] = 0x20
+                into.command_len = into.command_len + 1
+            } else {
+                into.command_cut = true
+            }
+        }
+        var k = 0
+        while k < one.len && not into.command_cut {
+            if into.command_len < COMMAND_KEPT_BYTES {
+                into.command[into.command_len] = bytes[one.offset + k]
+                into.command_len = into.command_len + 1
+            } else {
+                into.command_cut = true
+            }
+            k = k + 1
+        }
+        a = a + 1
+    }
+    return
 }
 
 func word_unsigned(bytes: &[UInt8], at: Int) -> UInt32 {
