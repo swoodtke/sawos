@@ -151,8 +151,11 @@ that has no page, and the page is written where that state is.
 
 **The levels** are three: `off`, `rows` (the process and core tables without
 times) and `threads` (everything). The boards with memory to spare, arm64 and
-riscv32, have `threads`; **the ESP32 boards have `off`, and an image made to
-measure asks for a level by its key.** `off` leaves no byte and no instruction.
+riscv32, have `rows`; **the ESP32 boards have `off`, and an image asks for another
+level by its key.** `off` leaves no byte and no instruction. (The owner's rulings
+of Jan 1 and Jan 2, 2027, SO-488 c5 and c9: P4 measured 1.41 % of a round trip on
+arm64, over the limit of 1 %, and the last word is "Only for images that ask, on
+every board".)
 On the ESP32-S3 the raw counter at level `threads` is the system timer's; `CCOUNT`
 is one instruction, but 32 bits (18 s at 240 MHz) and each core's own, so it would
 serve for a stint between ticks alone. That is for the day somebody needs it.
@@ -163,6 +166,15 @@ source of the ceilings are the three a call carries. So `ProcessOp.Label` gives 
 once, before the process starts. What Section 3.7 decides stands: the creator names
 the process before it runs, in at most fifteen bytes, and a label gives no
 authority. Root names its children and `procd` its programs in the same unit.
+
+**Who is an observer is decided by the path as it was said** (the owner's ruling of
+Jan 2, 2027, SO-489 c3: "Keep the exact path; C programs say theirs next"). Section
+8 has `procd` resolve the path and compare what it leads to. Instead the client
+says the absolute path it opened the program at, as it stood before links were
+followed; when that is a listed path byte for byte, `procd` runs the image it opened
+there itself at its start, whatever the client handed over. So no start of a
+program waits for a file server, and a link somebody makes gives nothing. A link to
+`/bin/ps` and `./ps` start a `ps` without the right.
 
 ## 1. What I ran, read and supposed
 
