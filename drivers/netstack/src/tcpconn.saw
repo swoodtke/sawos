@@ -255,7 +255,7 @@
 //! FIN is answered whenever it comes.
 
 import netstack.addr.{Ipv4Addr, SocketAddr}
-import netstack.bytes.{count_up, elapsed}
+import netstack.bytes.{count_up, elapsed, put_bytes}
 import netstack.ether
 import netstack.ipv4
 import netstack.siphash.{siphash}
@@ -263,7 +263,8 @@ import netstack.tcp
 import netstack.tcp.{ACK, FIN, Header, PSH, RST, SYN, TcpDrop}
 import netstack.udp.{EPHEMERAL_FIRST, EPHEMERAL_SPAN}
 
-/// How many connections, listeners included, the table holds.
+/// How many connections, listeners included, a table holds when nothing says
+/// otherwise (`Sizes.standard`).
 public static CONNECTIONS: Int = 8
 
 /// Where a listener's queue starts: its places count up from here for the tail
@@ -277,15 +278,108 @@ public static PORT_BUCKETS: Int = 16
 /// the remote address and the remote port.
 static PORT_TUPLE_BYTES: Int = 10
 
-/// The bytes a connection holds of what it was given to send: sent and
-/// unacknowledged, and not yet sent.
+/// The bytes a connection holds of what it was given to send, sent and
+/// unacknowledged and not yet sent, when nothing says otherwise.
 public static SEND_BUFFER: Int = 2048
 
-/// The bytes a connection holds of what it received in order and was not
-/// read yet: the largest window it offers.
+/// The bytes a connection holds of what it received in order and was not read
+/// yet, the largest window it offers, when nothing says otherwise.
 public static RECEIVE_BUFFER: Int = 4096
 
-static_assert(RECEIVE_BUFFER <= 65_535, "the window field is 16 bits")
+/// The most a buffer holds: the window field is 16 bits, and a connection's
+/// positions in both rings are kept in a `UInt16` of the sequence space's
+/// distance.
+public static BUFFER_MAX: Int = 65_535
+
+/// The most connections a table holds: an id names its slot in a byte.
+public static CONNECTIONS_MAX: Int = 255
+
+/// What a table is made of: how many connections it holds, listeners
+/// included, and the bytes of each one's send and receive buffers. The image
+/// states them, and `check` refuses what the ids and the window cannot name.
+public struct Sizes {
+    public connections: Int,
+    public send_buffer: Int,
+    public receive_buffer: Int,
+}
+
+/// Something made on the heap: `blocks` allocations of `bytes` each.
+public struct Part {
+    public name: String,
+    public blocks: Int,
+    public bytes: Int,
+}
+
+/// How many parts `Sizes.parts` lists.
+public static TABLE_PARTS: Int = 4
+
+/// Why a set of sizes is refused, naming the one.
+public enum SizeError {
+    case Connections(value: Int),
+    case SendBuffer(value: Int),
+    case ReceiveBuffer(value: Int),
+}
+
+extension SizeError: Printable {
+    func format(&self, into: &var StringBuilder) {
+        match self {
+            case Connections(v) -> {
+                try! into.append("connections ")
+                try! into.append(v)
+                try! into.append(" is not 1 to ")
+                try! into.append(CONNECTIONS_MAX)
+            },
+            case SendBuffer(v) -> {
+                try! into.append("send_buffer ")
+                try! into.append(v)
+                try! into.append(" is not 1 to ")
+                try! into.append(BUFFER_MAX)
+            },
+            case ReceiveBuffer(v) -> {
+                try! into.append("receive_buffer ")
+                try! into.append(v)
+                try! into.append(" is not 1 to ")
+                try! into.append(BUFFER_MAX)
+            },
+        }
+    }
+}
+
+extension Sizes {
+    /// The sizes a table has when nothing says otherwise.
+    public static func standard() -> Sizes {
+        Sizes(connections: CONNECTIONS, send_buffer: SEND_BUFFER,
+              receive_buffer: RECEIVE_BUFFER)
+    }
+
+    /// What a table of these sizes takes of the heap, part by part: the
+    /// connections, their generations, and every connection's two buffers.
+    /// `Table.init` makes exactly these and nothing else.
+    public func parts(&self) -> [Part; TABLE_PARTS] {
+        [Part(name: "tcp connections", blocks: 1,
+              bytes: self.connections * (sizeof<Connection>() as Int)),
+         Part(name: "tcp generations", blocks: 1,
+              bytes: self.connections * (sizeof<UInt32>() as Int)),
+         Part(name: "tcp send buffers", blocks: self.connections,
+              bytes: self.send_buffer),
+         Part(name: "tcp receive buffers", blocks: self.connections,
+              bytes: self.receive_buffer)]
+    }
+
+    /// Holds the sizes to what an id and the window field can name.
+    public func check(&self) -> Result<Void, SizeError> {
+        if self.connections < 1 || self.connections > CONNECTIONS_MAX {
+            return SizeError.Connections(value: self.connections)
+        }
+        if self.send_buffer < 1 || self.send_buffer > BUFFER_MAX {
+            return SizeError.SendBuffer(value: self.send_buffer)
+        }
+        if self.receive_buffer < 1 || self.receive_buffer > BUFFER_MAX {
+            return SizeError.ReceiveBuffer(value: self.receive_buffer)
+        }
+        return
+    }
+}
 
 /// The smallest segment sent, whatever size the peer offers. This departs
 /// from the peer's offer on purpose, as common stacks do: a peer offering a
@@ -753,15 +847,17 @@ struct Connection {
     ended: CallError,
 
     /// The send buffer, a ring: `send_len` bytes from `send_head`, the first
-    /// at sequence number `data_seq`.
-    send_buf: [UInt8; SEND_BUFFER],
+    /// at sequence number `data_seq`. Every connection has its buffers: they
+    /// are optional only so that `clear` can take them out of the old one and
+    /// build the new around them.
+    send_buf: Vector<UInt8>?,
     send_head: Int,
     send_len: Int,
     data_seq: UInt32,
     /// CLOSE was called: a FIN follows the data, at `data_seq + send_len`.
     fin_queued: Bool,
     /// The receive buffer, a ring: `recv_len` bytes from `recv_head`.
-    recv_buf: [UInt8; RECEIVE_BUFFER],
+    recv_buf: Vector<UInt8>?,
     recv_head: Int,
     recv_len: Int,
     /// An acknowledgment is owed: the next segment carries it, or one goes
@@ -908,18 +1004,53 @@ struct Connection {
     ended_now: Bool,
 }
 
+/// `count` zero bytes on the heap, made once when a table is.
+@inline(never)
+func zeroed(count: Int) -> Vector<UInt8> {
+    var bytes = try! Vector<UInt8>(capacity: count)
+    var i = 0
+    while i < count {
+        try! bytes.push(0)
+        i = i + 1
+    }
+    move bytes
+}
+
+extension Connection: NoCopy {}
+
+/// Copies `from` into the ring `ring`, its first byte at `start`, which is
+/// inside the ring: in at most two runs, to the ring's end and on from its
+/// start, so that no byte costs a division. `from` is no longer than the ring.
+func ring_put(ring: &var Vector<UInt8>, start: Int, from: &[UInt8]) {
+    let first = from.len().min(ring.len() - start)
+    put_bytes(&var ring[start..start + first], 0, &from[..first])
+    put_bytes(&var ring[..from.len() - first], 0, &from[first..])
+}
+
+/// Copies what `ring` holds from `start`, inside the ring, into `into`: in at
+/// most two runs, as `ring_put` does. `into` is no longer than the ring.
+func ring_get(ring: &Vector<UInt8>, start: Int, into: &var [UInt8]) {
+    let first = into.len().min(ring.len() - start)
+    put_bytes(&var into[..first], 0, &ring[start..start + first])
+    let rest = into.len() - first
+    put_bytes(&var into[first..], 0, &ring[..rest])
+}
+
 extension Connection {
-    /// No connection.
-    static func free() -> Connection {
+    /// No connection, around the two buffers it is given: every other field is
+    /// set here, and only here, so that a connection made free again has
+    /// nothing of the last one.
+    static func make(send_buf: Vector<UInt8>,
+                     recv_buf: Vector<UInt8>) -> Connection {
         let nowhere = SocketAddr(addr: Ipv4Addr.unspecified(), port: 0)
         Connection(state: State.Closed, passive: false, local: nowhere,
                    remote: nowhere, iss: 0, snd_una: 0, snd_nxt: 0, snd_max: 0,
                    snd_wnd: 0, max_wnd: 0, snd_wl1: 0, irs: 0, rcv_nxt: 0,
                    rcv_adv: 0, send_mss: tcp.DEFAULT_MSS, received: 0,
                    time_wait_at: 0, ended: CallError.NoConnection,
-                   send_buf: [0; SEND_BUFFER], send_head: 0, send_len: 0,
+                   send_buf: move send_buf, send_head: 0, send_len: 0,
                    data_seq: 0, fin_queued: false,
-                   recv_buf: [0; RECEIVE_BUFFER], recv_head: 0, recv_len: 0,
+                   recv_buf: move recv_buf, recv_head: 0, recv_len: 0,
                    ack_due: false, min_rto: MIN_RTO_MS, rto: INITIAL_RTO_MS,
                    srtt: 0, rttvar: 0, sampled: false, timer_on: false,
                    timer_from: 0, retries: 0, timing: false, timed_seq: 0,
@@ -945,23 +1076,32 @@ extension Connection {
                    listener_gen: 0, ready: 0, backlog: 0, ended_now: false)
     }
 
-    /// A connection in `state` from `local` to `remote` whose SYN is at
-    /// `iss` and not sent yet, with the table's least timeout `min_rto`.
-    static func begin(state: State, local: SocketAddr, remote: SocketAddr,
-                      iss: UInt32, min_rto: UInt64) -> Connection {
-        var c = Connection.free()
-        c.state = state
-        c.local = local
-        c.remote = remote
-        c.iss = iss
-        c.snd_una = iss
-        c.snd_nxt = iss
-        c.snd_max = iss
-        c.data_seq = iss &+ 1
-        c.syn_owed = true
-        c.min_rto = min_rto
-        c.rto = if INITIAL_RTO_MS < min_rto { min_rto } else { INITIAL_RTO_MS }
-        c
+    /// Makes this connection free again, in the buffers it has: what the last
+    /// one sent and received is in them still, and no byte of it is read
+    /// before it is written, since a ring is read only inside what its length
+    /// says.
+    func clear(&var self) {
+        let send = self.send_buf.take()
+        let recv = self.recv_buf.take()
+        self = Connection.make(move send!, move recv!)
+    }
+
+    /// Makes this free connection one in `state` from `local` to `remote`
+    /// whose SYN is at `iss` and not sent yet, with the table's least timeout
+    /// `min_rto`.
+    func start(&var self, state: State, local: SocketAddr, remote: SocketAddr,
+               iss: UInt32, min_rto: UInt64) {
+        self.state = state
+        self.local = local
+        self.remote = remote
+        self.iss = iss
+        self.snd_una = iss
+        self.snd_nxt = iss
+        self.snd_max = iss
+        self.data_seq = iss &+ 1
+        self.syn_owed = true
+        self.min_rto = min_rto
+        self.rto = if INITIAL_RTO_MS < min_rto { min_rto } else { INITIAL_RTO_MS }
     }
 
     /// Sends a segment of `flags` with no data. A SYN carries this stack's
@@ -1008,7 +1148,7 @@ extension Connection {
     /// before the peer's SYN is known, the room in the buffer.
     func window(&self) -> UInt16 {
         if self.state == State.SynSent {
-            (RECEIVE_BUFFER - self.recv_len) as UInt16
+            (self.recv_buf!.len() - self.recv_len) as UInt16
         } else {
             (self.rcv_adv &- self.rcv_nxt) as UInt16
         }
@@ -1040,7 +1180,7 @@ extension Connection {
     func take_syn(&var self, header: &Header) {
         self.irs = header.seq
         self.rcv_nxt = header.seq &+ 1
-        let room = (RECEIVE_BUFFER - self.recv_len) as UInt32
+        let room = (self.recv_buf!.len() - self.recv_len) as UInt32
         self.rcv_adv = self.rcv_nxt &+ room
         self.send_mss = send_mss(header.mss)
         self.snd_wnd = header.window
@@ -1459,7 +1599,7 @@ extension Connection {
         if seq_lt(self.data_seq, ack) {
             let covered = (ack &- self.data_seq) as Int
             let n = covered.min(self.send_len)
-            self.send_head = (self.send_head + n) % SEND_BUFFER
+            self.send_head = (self.send_head + n) % self.send_buf!.len()
             self.send_len = self.send_len - n
             self.data_seq = self.data_seq &+ (n as UInt32)
         }
@@ -1575,12 +1715,8 @@ extension Connection {
         let fresh = data.len() - skip
         let room = (self.rcv_adv &- self.rcv_nxt) as Int
         let take = fresh.min(room)
-        var i = 0
-        while i < take {
-            let at = (self.recv_head + self.recv_len + i) % RECEIVE_BUFFER
-            self.recv_buf[at] = data[skip + i]
-            i = i + 1
-        }
+        let start = (self.recv_head + self.recv_len) % self.recv_buf!.len()
+        ring_put(&var self.recv_buf!, start, &data[skip..skip + take])
         self.recv_len = self.recv_len + take
         self.received = self.received + (take as UInt64)
         self.rcv_nxt = self.rcv_nxt &+ (take as UInt32)
@@ -1685,14 +1821,10 @@ extension Connection {
             if n > OOO_RANGES {
                 return false
             }
+            let start = (self.recv_head + self.recv_len + ahead) %
+                self.recv_buf!.len()
+            ring_put(&var self.recv_buf!, start, &data[..fit])
             var i = 0
-            while i < fit {
-                let at = (self.recv_head + self.recv_len + ahead + i) %
-                    RECEIVE_BUFFER
-                self.recv_buf[at] = data[i]
-                i = i + 1
-            }
-            i = 0
             while i < n {
                 self.ahead_seq[i] = starts[i]
                 self.ahead_len[i] = lens[i]
@@ -1788,12 +1920,9 @@ extension Connection {
                                    now: UInt64,
                                    sink: &var S) -> Result<Void, SegmentError> {
         var bytes: [UInt8; SEGMENT_BYTES] = [0; SEGMENT_BYTES]
-        var i = 0
-        while i < n {
-            let at = (self.send_head + off + i) % SEND_BUFFER
-            bytes[tcp.HEADER_BYTES + i] = self.send_buf[at]
-            i = i + 1
-        }
+        let start = (self.send_head + off) % self.send_buf!.len()
+        ring_get(&self.send_buf!, start,
+                 &var bytes[tcp.HEADER_BYTES..tcp.HEADER_BYTES + n])
         let header = Header(src_port: self.local.port,
                             dst_port: self.remote.port, seq: self.snd_nxt,
                             ack: self.rcv_nxt, flags: flags,
@@ -2184,16 +2313,12 @@ extension Connection {
             case CloseWait -> {},
             case _ -> return CallError.Closing,
         }
-        let n = data.len().min(SEND_BUFFER - self.send_len)
+        let n = data.len().min(self.send_buf!.len() - self.send_len)
         if n == 0 && data.len() != 0 {
             return CallError.WouldBlock
         }
-        var i = 0
-        while i < n {
-            let at = (self.send_head + self.send_len + i) % SEND_BUFFER
-            self.send_buf[at] = data[i]
-            i = i + 1
-        }
+        let start = (self.send_head + self.send_len) % self.send_buf!.len()
+        ring_put(&var self.send_buf!, start, &data[..n])
         self.send_len = self.send_len + n
         let _ = self.output(now, &var sink, Push.Normal)
         return n
@@ -2217,11 +2342,7 @@ extension Connection {
             return CallError.WouldBlock
         }
         let n = self.recv_len.min(into.len())
-        var i = 0
-        while i < n {
-            into[i] = self.recv_buf[(self.recv_head + i) % RECEIVE_BUFFER]
-            i = i + 1
-        }
+        ring_get(&self.recv_buf!, self.recv_head, &var into[..n])
         return n
     }
 
@@ -2238,15 +2359,15 @@ extension Connection {
         if n == 0 {
             return
         }
-        self.recv_head = (self.recv_head + n) % RECEIVE_BUFFER
+        self.recv_head = (self.recv_head + n) % self.recv_buf!.len()
         self.recv_len = self.recv_len - n
         if self.state == State.Closed && self.recv_len == 0 {
             self.kept = false
         }
         if self.takes_text() {
-            let room = RECEIVE_BUFFER - self.recv_len
+            let room = self.recv_buf!.len() - self.recv_len
             let offered = (self.rcv_adv &- self.rcv_nxt) as Int
-            let worth = (RECEIVE_BUFFER / 2).min(self.send_mss as Int)
+            let worth = (self.recv_buf!.len() / 2).min(self.send_mss as Int)
             if room - offered >= worth {
                 self.rcv_adv = self.rcv_nxt &+ (room as UInt32)
                 self.ack_due = true
@@ -2417,7 +2538,12 @@ public struct Table {
     /// connection with its buffers is built alone, and none is ever held twice.
     private slots: Vector<Connection>,
     /// Each slot's occupant: counted up each time the slot is taken.
-    private generations: [UInt32; CONNECTIONS],
+    private generations: Vector<UInt32>,
+    /// How many connections the table holds: the image's number.
+    private count: Int,
+    /// The bytes of each connection's send and receive buffer.
+    private send_cap: Int,
+    private recv_cap: Int,
     /// The least retransmission timeout of every connection.
     private min_rto: UInt64,
     /// The ephemeral ports' two keys, once they are given: F's picks a
@@ -2447,22 +2573,41 @@ extension Table: NoCopy {}
 /// The table's connections, free, each made on its own on the heap. A failure
 /// to allocate them stops the server, as that of its other tables does.
 @inline(never)
-func connection_slots() -> Vector<Connection> {
-    var slots = try! Vector<Connection>(capacity: CONNECTIONS)
+func connection_slots(sizes: &Sizes) -> Vector<Connection> {
+    var slots = try! Vector<Connection>(capacity: sizes.connections)
     var i = 0
-    while i < CONNECTIONS {
-        try! slots.push(Connection.free())
+    while i < sizes.connections {
+        try! slots.push(Connection.make(zeroed(sizes.send_buffer),
+                                        zeroed(sizes.receive_buffer)))
         i = i + 1
     }
     move slots
 }
 
+/// The slots' generations, all 0.
+@inline(never)
+func slot_generations(count: Int) -> Vector<UInt32> {
+    var list = try! Vector<UInt32>(capacity: count)
+    var i = 0
+    while i < count {
+        try! list.push(0)
+        i = i + 1
+    }
+    move list
+}
+
 extension Table {
-    /// No connections, with retransmission timeouts of at least
-    /// `min_rto_ms`.
-    public init(min_rto_ms: UInt64) -> Table {
-        Table(slots: connection_slots(),
-              generations: [0; CONNECTIONS], min_rto: min_rto_ms,
+    /// No connections, with retransmission timeouts of at least `min_rto_ms`,
+    /// of `sizes`, which must be ones `Sizes.check` accepts: any other stops
+    /// the program by naming the size that is wrong.
+    public init(min_rto_ms: UInt64, sizes: &Sizes) -> Table {
+        try sizes.check() catch {
+            panic("a TCP table cannot be made: {}", error)
+        }
+        Table(slots: connection_slots(&sizes),
+              generations: slot_generations(sizes.connections), count: sizes.connections,
+              send_cap: sizes.send_buffer, recv_cap: sizes.receive_buffer,
+              min_rto: min_rto_ms,
               port_f0: 0, port_f1: 0, port_g0: 0, port_g1: 0,
               ports_keyed: false, buckets: [0; PORT_BUCKETS],
               queue_tail: QUEUE_START + 1, queue_head: QUEUE_START, lost: 0,
@@ -2495,7 +2640,16 @@ extension Table {
 
     /// No connections, with RFC 6298's least timeout, `MIN_RTO_MS`.
     public static func empty() -> Table {
-        Table(min_rto_ms: MIN_RTO_MS)
+        Table(min_rto_ms: MIN_RTO_MS, sizes: &Sizes.standard())
+    }
+
+    /// How many connections the table holds.
+    public func connections(&self) -> Int { self.count }
+
+    /// The sizes the table was made of.
+    public func sizes(&self) -> Sizes {
+        Sizes(connections: self.count, send_buffer: self.send_cap,
+              receive_buffer: self.recv_cap)
     }
 
     /// RFC 9293 §3.10.1's passive OPEN: a listener on `port` of every address
@@ -2507,7 +2661,7 @@ extension Table {
         if port == 0 {
             return OpenError.BadAddress
         }
-        self.listen_on(Ipv4Addr.unspecified(), port, CONNECTIONS)
+        self.listen_on(Ipv4Addr.unspecified(), port, self.count)
     }
 
     /// A listener on `addr` and `port`: it takes the SYNs sent to that
@@ -2535,11 +2689,11 @@ extension Table {
         } else {
             port
         }
-        var c = Connection.free()
-        c.state = State.Listen
-        c.local = SocketAddr(addr: addr, port: chosen)
-        c.backlog = if backlog < 1 { 1 } else { backlog }
-        return self.occupy(i, c)
+        self.slots[i].clear()
+        self.slots[i].state = State.Listen
+        self.slots[i].local = SocketAddr(addr: addr, port: chosen)
+        self.slots[i].backlog = if backlog < 1 { 1 } else { backlog }
+        return self.occupy(i)
     }
 
     /// A connection listener `id` spawned whose handshake is done and that
@@ -2552,7 +2706,7 @@ extension Table {
         }
         var first: Int? = None
         var i = 0
-        while i < CONNECTIONS {
+        while i < self.count {
             if self.spawned_by(i, l) && not self.slots[i].accepted &&
                self.slots[i].state != State.SynReceived {
                 let earlier = if let f = first {
@@ -2604,7 +2758,7 @@ extension Table {
         }
         var q = Queued(ready: 0, half_made: 0, backlog: self.slots[l].backlog)
         var i = 0
-        while i < CONNECTIONS {
+        while i < self.count {
             if self.spawned_by(i, l) && not self.slots[i].accepted {
                 if self.slots[i].state == State.SynReceived {
                     q.half_made = q.half_made + 1
@@ -2645,8 +2799,9 @@ extension Table {
         guard let i = self.free_slot(true) else { return OpenError.Full }
         self.retire(i, &var sink)
         let iss = isn.isn(local, remote)
-        let id = self.occupy(i, Connection.begin(State.SynSent, local, remote,
-                                                 iss, self.min_rto))
+        self.slots[i].clear()
+        self.slots[i].start(State.SynSent, local, remote, iss, self.min_rto)
+        let id = self.occupy(i)
         let _ = self.slots[i].output(now, &var sink, Push.Normal)
         return id
     }
@@ -2666,8 +2821,8 @@ extension Table {
         try self.check_open(local, remote)
         self.abort_spawned(i, &var sink)
         let iss = isn.isn(local, remote)
-        self.slots[i] = Connection.begin(State.SynSent, local, remote, iss,
-                                         self.min_rto)
+        self.slots[i].clear()
+        self.slots[i].start(State.SynSent, local, remote, iss, self.min_rto)
         let _ = self.slots[i].output(now, &var sink, Push.Normal)
         return
     }
@@ -2782,7 +2937,7 @@ extension Table {
     /// another address, 127.0.0.1's among them.
     public func addr_lost(&var self, addr: Ipv4Addr) {
         var i = 0
-        while i < CONNECTIONS {
+        while i < self.count {
             if self.slots[i].state != State.Closed &&
                self.slots[i].state != State.Listen &&
                self.slots[i].local.addr == addr {
@@ -2821,7 +2976,7 @@ extension Table {
 
     func clear_ended(&var self) {
         var i = 0
-        while i < CONNECTIONS {
+        while i < self.count {
             self.slots[i].ended_now = false
             i = i + 1
         }
@@ -2833,7 +2988,7 @@ extension Table {
     public func kept(&self) -> Int {
         var n = 0
         var i = 0
-        while i < CONNECTIONS {
+        while i < self.count {
             if self.slots[i].state == State.Closed && self.slots[i].kept {
                 n = n + 1
             }
@@ -2903,7 +3058,7 @@ extension Table {
             &var self, now: UInt64,
             sink: &var S) -> Result<Void, SegmentError> {
         var i = 0
-        while i < CONNECTIONS {
+        while i < self.count {
             try self.slots[i].output(now, &var sink, Push.Normal)
             i = i + 1
         }
@@ -2916,7 +3071,7 @@ extension Table {
     /// `SWS_OVERRIDE_MS`.
     public func poll<S: SegmentSink>(&var self, now: UInt64, sink: &var S) {
         var i = 0
-        while i < CONNECTIONS {
+        while i < self.count {
             self.slots[i].tick(now, &var sink)
             i = i + 1
         }
@@ -2947,7 +3102,8 @@ extension Table {
     /// of the three addresses and the remote port gives an offset into the
     /// range; G's hash picks a bucket, whose count is added to the offset
     /// and steps once for each port tried. One is found within
-    /// `CONNECTIONS + 1` tries: at most `CONNECTIONS` are used.
+    /// one more than the table's connections of tries: at most its connections
+    /// are used.
     public func ephemeral_port(&var self, local: Ipv4Addr,
                                remote: SocketAddr) -> UInt16 {
         var tuple: [UInt8; PORT_TUPLE_BYTES] = [0; PORT_TUPLE_BYTES]
@@ -2986,7 +3142,7 @@ extension Table {
     /// Whether a connection or listener uses `port` as its own.
     public func uses_port(&self, port: UInt16) -> Bool {
         var i = 0
-        while i < CONNECTIONS {
+        while i < self.count {
             if self.slots[i].state != State.Closed &&
                self.slots[i].local.port == port {
                 return true
@@ -3019,13 +3175,13 @@ extension Table {
         guard let i = self.free_slot(false) else { return TcpDrop.TableFull }
         self.retire(i, &var sink)
         let iss = isn.isn(local, remote)
-        var c = Connection.begin(State.SynReceived, local, remote, iss,
-                                 self.min_rto)
-        c.passive = true
-        c.listener = l
-        c.listener_gen = self.generations[l]
-        c.take_syn(&header)
-        let _ = self.occupy(i, c)
+        self.slots[i].clear()
+        self.slots[i].start(State.SynReceived, local, remote, iss, self.min_rto)
+        self.slots[i].passive = true
+        self.slots[i].listener = l
+        self.slots[i].listener_gen = self.generations[l]
+        self.slots[i].take_syn(&header)
+        let _ = self.occupy(i)
         let _ = self.slots[i].output(now, &var sink, Push.Normal)
         return
     }
@@ -3040,7 +3196,7 @@ extension Table {
     /// handed out.
     func abort_spawned<S: SegmentSink>(&var self, l: Int, sink: &var S) {
         var i = 0
-        while i < CONNECTIONS {
+        while i < self.count {
             if self.spawned_by(i, l) && not self.slots[i].accepted {
                 let _ = self.slots[i].abort(&var sink)
             }
@@ -3061,10 +3217,9 @@ extension Table {
         return
     }
 
-    /// Puts `c` in free slot `i` as its next occupant, and answers its id.
-    func occupy(&var self, i: Int, c: Connection) -> ConnId {
+    /// Takes free slot `i`, which holds its new occupant, and answers its id.
+    func occupy(&var self, i: Int) -> ConnId {
         self.generations[i] = self.generations[i] &+ 1
-        self.slots[i] = c
         ConnId(slot: i as UInt8, generation: self.generations[i])
     }
 
@@ -3107,7 +3262,7 @@ extension Table {
     /// is none: its remote end is 0.0.0.0, which no connection's is.
     func find_slot(&self, local: SocketAddr, remote: SocketAddr) -> Int? {
         var i = 0
-        while i < CONNECTIONS {
+        while i < self.count {
             if self.slots[i].state != State.Closed &&
                self.slots[i].local == local && self.slots[i].remote == remote {
                 return i
@@ -3121,7 +3276,7 @@ extension Table {
     /// the port that has `dst` for its address, or any address.
     func listener_for(&self, dst: Ipv4Addr, port: UInt16) -> Int? {
         var i = 0
-        while i < CONNECTIONS {
+        while i < self.count {
             if self.slots[i].state == State.Listen &&
                self.slots[i].local.port == port &&
                (self.slots[i].local.addr.is_unspecified() ||
@@ -3137,7 +3292,7 @@ extension Table {
     /// same, or either is 0.0.0.0.
     func listener_overlapping(&self, addr: Ipv4Addr, port: UInt16) -> Int? {
         var i = 0
-        while i < CONNECTIONS {
+        while i < self.count {
             if self.slots[i].state == State.Listen &&
                self.slots[i].local.port == port &&
                (self.slots[i].local.addr.is_unspecified() ||
@@ -3154,7 +3309,7 @@ extension Table {
     func unaccepted(&self, l: Int) -> Int {
         var n = 0
         var i = 0
-        while i < CONNECTIONS {
+        while i < self.count {
             if self.spawned_by(i, l) && not self.slots[i].accepted {
                 n = n + 1
             }
@@ -3187,7 +3342,7 @@ extension Table {
     /// unsent or unacknowledged, whose data is then lost.
     func free_slot(&self, allow_loss: Bool) -> Int? {
         var i = 0
-        while i < CONNECTIONS {
+        while i < self.count {
             if self.slots[i].state == State.Closed &&
                not self.slots[i].reset_owed && not self.slots[i].kept &&
                not (self.holding && self.slots[i].ended_now) {
@@ -3197,7 +3352,7 @@ extension Table {
         }
         var oldest: Int? = None
         i = 0
-        while i < CONNECTIONS {
+        while i < self.count {
             if self.slots[i].state == State.TimeWait &&
                not self.slots[i].has_reader() {
                 let older = if let o = oldest {
@@ -3213,7 +3368,7 @@ extension Table {
             return oldest
         }
         i = 0
-        while i < CONNECTIONS {
+        while i < self.count {
             if self.slots[i].app_gone && self.slots[i].state != State.Closed &&
                self.slots[i].everything_acked() {
                 let older = if let o = oldest {
@@ -3229,7 +3384,7 @@ extension Table {
             return oldest
         }
         i = 0
-        while i < CONNECTIONS {
+        while i < self.count {
             if self.slots[i].app_gone && self.slots[i].state != State.Closed {
                 let older = if let o = oldest {
                     self.slots[i].closed_at < self.slots[o].closed_at

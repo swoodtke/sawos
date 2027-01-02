@@ -175,7 +175,8 @@ public import netstack.counters.{COUNT_KINDS, Count, Counters, DROP_KINDS, Drop}
 public import netstack.ipv4.{Config, ConfigError}
 public import netstack.udp.{BindError}
 public import netstack.tcp.{TcpDrop}
-public import netstack.tcpconn.{CallError, ConnId, OpenError, Queued}
+public import netstack.tcpconn.{CallError, ConnId, OpenError, Part, Queued, SizeError, Sizes,
+                                BUFFER_MAX, CONNECTIONS_MAX, TABLE_PARTS}
 
 import netstack.arp
 import netstack.ether
@@ -336,16 +337,53 @@ public struct Stack {
 
 extension Stack: NoCopy {}
 
+/// How many parts `Stack.parts` lists.
+public static STACK_PARTS: Int = TABLE_PARTS + 3
+
 extension Stack {
+    /// What a stack of these sizes takes of the heap besides its own bytes, part
+    /// by part: its TCP table (`Sizes.parts`), the frames that wait on an
+    /// address, and the outbox's two tables. `init` makes exactly these.
+    public static func parts(sizes: &Sizes) -> [Part; STACK_PARTS] {
+        let table = sizes.parts()
+        let (out, looped) = tcpout.Outbox.table_bytes()
+        var all = [Part(name: "waiting frames", blocks: 1, bytes: arp.Pending.table_bytes());
+                   STACK_PARTS]
+        all[1] = Part(name: "segments out", blocks: 1, bytes: out)
+        all[2] = Part(name: "segments looped", blocks: 1, bytes: looped)
+        var i = 0
+        while i < TABLE_PARTS {
+            all[3 + i] = table[i]
+            i = i + 1
+        }
+        all
+    }
+
     /// A stack for the interface whose hardware address is `mac`, with no IPv4
     /// address yet.
     public init(mac: MacAddr) -> Stack {
+        Stack(mac: mac, sizes: &Sizes.standard())
+    }
+
+    /// A stack whose TCP table is made of `sizes`.
+    public init(mac: MacAddr, sizes: &Sizes) -> Stack {
         Stack(link_addr: mac, settings: None, cache: arp.Cache.empty(),
               pending: arp.Pending.empty(), ports: udp.PortTable.empty(),
               unreachable: icmp.RateLimit.fresh(), ident: 0,
-              tally: Counters.zero(), tcp: tcpconn.Table.empty(),
+              tally: Counters.zero(), tcp: tcpconn.Table(tcpconn.MIN_RTO_MS, &sizes),
               tcp_tally: tcp.TcpCounts.zero(), tcp_out: tcpout.Outbox.empty(),
               tcp_isn: isn.KeyedIsn.unkeyed())
+    }
+
+    /// How many TCP connections, listeners included, the stack holds.
+    public func tcp_connections(&self) -> Int {
+        self.tcp.connections()
+    }
+
+    /// The sizes the TCP table was made of: its connections and the bytes of
+    /// each one's send and receive buffer.
+    public func tcp_sizes(&self) -> Sizes {
+        self.tcp.sizes()
     }
 
     /// Makes a frame wait `ms` on its next hop's address before `poll` drops

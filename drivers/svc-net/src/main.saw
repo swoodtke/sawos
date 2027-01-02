@@ -82,7 +82,7 @@
 //! `SEED_RETRY_MS` on the Timer it later runs the stack's clock on, and
 //! does nothing else until it has the secret.
 
-import sos.{AttachMode, Clock, MapAccess, Mapping, Memory, MemoryRight, PipeInlet,
+import sos.{arena_free_bytes, heap_block, AttachMode, Clock, MapAccess, Mapping, Memory, MemoryRight, PipeInlet,
             PipeMsg, PipeOutlet, PipeRequest, SosStatus, Timer, WaitResult, Waiter,
             PIPE_BODY_BYTES, PIPE_MSG_HANDLES}
 import pktring.{Endpoint, Layout, RingError, SharedWindow, SlotRange}
@@ -91,8 +91,10 @@ import netdevproto.{AttachInfo, NetdevBody, NetdevError, attach_reply, event_rep
 import sockproto
 import sockproto.{SockBody, SockStatus}
 import netstack.{Config, Ipv4Addr, MacAddr}
-import netserve.{Counts, DnsNote, Keys, Link, LinkError, Server, MAX_HELD, SECRET_BYTES}
+import netserve.{Counts, DnsNote, Keys, Link, LinkError, Server, MAX_HELD, SECRET_BYTES,
+                 SERVER_PARTS}
 import netconfig.{setup}
+import netsizes.{sizes}
 import nettiming.{timing}
 import seeddraw.{draw_seeded}
 import nsport
@@ -102,7 +104,7 @@ import nscore.port.{Ob}
 import nscore.share.{Limits}
 import nsproto.{DeviceNumber, NsErr, Reply}
 import netfs.{NetFs}
-import netstack.tcpconn.{CONNECTIONS}
+import netstack.tcpconn.{Part, Sizes}
 import sosmain
 
 static_assert(netdevproto.BODY_BYTES == PIPE_BODY_BYTES, "the driver's wire's body is the kernel's")
@@ -250,6 +252,63 @@ func failed<E: Printable>(what: String, why: &E) -> UInt {
 func failed_plainly(what: String) -> UInt {
     print("SOS svcnet: {}", what)
     EXIT_FAILED
+}
+
+/// What the arena is short of for the server's parts: the bytes they take and
+/// the bytes it has free.
+struct Short {
+    needs: UInt,
+    has: UInt,
+}
+
+/// The bytes the parts take of the arena, each block with its header and
+/// rounding (`heap_block`).
+func bytes_of(parts: &[Part; SERVER_PARTS]) -> UInt {
+    var total: UInt = 0
+    var i = 0
+    while i < SERVER_PARTS {
+        total = total + (parts[i].blocks as UInt) * heap_block(parts[i].bytes as UInt, 1)
+        i = i + 1
+    }
+    total
+}
+
+/// `Some` when the arena has less free than the parts take.
+func arena_short(parts: &[Part; SERVER_PARTS]) -> Short? {
+    let needs = bytes_of(&parts)
+    let has = arena_free_bytes()
+    if has < needs {
+        return Short(needs: needs, has: has)
+    }
+    return None
+}
+
+func report_short_total(short: &Short) {
+    print("SOS svcnet: the arena has {} bytes free and the server's parts take {}: raise the image's arena or lower netsizes",
+          short.has, short.needs)
+}
+
+func report_part(part: &Part) {
+    print("SOS svcnet:   {}: {} x {} bytes", part.name, part.blocks, part.bytes)
+}
+
+/// Says what the arena lacks, part by part, and ends the process.
+func report_short(parts: &[Part; SERVER_PARTS], short: &Short) -> Result<Shell, UInt> {
+    report_short_total(&short)
+    var i = 0
+    while i < SERVER_PARTS {
+        report_part(&parts[i])
+        i = i + 1
+    }
+    return EXIT_FAILED
+}
+
+/// Says that the server took more of the arena than its parts add up to, so
+/// that one is missing from `Server.parts`: the check before the server is made
+/// rests on that sum, and would let one start that does not fit.
+func report_unlisted(took: UInt, needs: UInt) {
+    print("SOS svcnet: the server took {} bytes of the arena and its parts are {}: a part is not listed",
+          took, needs)
 }
 
 func report_attached(info: &AttachInfo) {
@@ -970,15 +1029,17 @@ func attach_driver(inlet: &PipeInlet) -> Result<DevRing, UInt> {
 /// is made on the worker's stack.
 @inline(never)
 func make_server(mac: MacAddr, mtu: UInt16, end: Endpoint<SharedWindow>, link: PipeLink,
-                 secret: &[UInt8; SECRET_BYTES]) -> Result<Box<Server<SharedWindow, PipeLink>>, AllocError> {
+                 secret: &[UInt8; SECRET_BYTES],
+                 sizes: &Sizes) -> Result<Box<Server<SharedWindow, PipeLink>>, AllocError> {
     Box<Server<SharedWindow, PipeLink>>.make(Server(mac, mtu, move end, move link, setup(),
-                                                    &secret, CLIENTS))
+                                                    &secret, CLIENTS, &sizes))
 }
 
 /// The namespace's tables, made in a frame of their own as the server is.
 @inline(never)
-func make_fs(mounted: Bool, dev: DeviceNumber, limits: &Limits) -> Result<NetFs, AllocError> {
-    var fs = try NetFs.new(mounted, dev, &limits, CONNECTIONS)
+func make_fs(mounted: Bool, dev: DeviceNumber, limits: &Limits,
+             connections: Int) -> Result<NetFs, AllocError> {
+    var fs = try NetFs.new(mounted, dev, &limits, connections)
     try fs.enable_udp(UDP_DATAGRAMS, UDP_PER_SOCKET)
     move fs
 }
@@ -1013,34 +1074,58 @@ func start(inlet: PipeInlet, outlets: Vector<PipeOutlet?>, mount: PipeInlet?,
     let (info, dev_view, end) = (move dev).open()
     let link_waiter = try waiter.mint() catch { return failed("the Waiter's sibling", &error) }
     let link = PipeLink(inlet: move inlet, waiter: move link_waiter)
-    var server = try make_server(MacAddr(octets: info.mac), info.mtu, move end, move link,
-                                 &secret) catch {
-        return failed_plainly("no room for the server")
+    let size = sizes()
+    try size.check() catch {
+        return failed("netsizes", &error)
     }
-    server.value().set_timing(timing())
-    try timer.arm(after_ns: POLL_MS * 1_000_000, interval_ns: POLL_MS * 1_000_000) catch {
-        return failed("the Timer's arm", &error)
-    }
-    var views = Vector<Mapping?>()
-    var over = Vector<Bool>()
-    var c = 0
-    while c < CLIENTS {
-        try! views.push(None)
-        try! over.push(false)
-        c = c + 1
-    }
+    // The tables the rows give are made first and the server's, which the sizes
+    // give, are held to what is left of the arena before the first of them is.
     let limits = try nsport.limits(&OWN) catch { return failed("its rows", &error) }
     let port_waiter = try waiter.mint() catch { return failed("the Waiter's sibling", &error) }
     let port = try SosPort.new(move port_waiter, KEY_CONN, &limits) catch {
         return failed_plainly("no room for the port's tables")
     }
     let dev_number = try nsport.own_device() catch { return failed("its device number", &error) }
-    let fs = try make_fs(mount.is_some(), dev_number, &limits) catch {
+    let fs = try make_fs(mount.is_some(), dev_number, &limits, size.connections) catch {
         return failed_plainly("no room for the namespace's tables")
+    }
+    // So is what the shell keeps, as large as it gets: the check leaves no more
+    // than the server takes, and nothing may be asked for after it.
+    var views = try Vector<Mapping?>(capacity: CLIENTS) catch {
+        return failed_plainly("no room for the shell's tables")
+    }
+    var over = try Vector<Bool>(capacity: CLIENTS) catch {
+        return failed_plainly("no room for the shell's tables")
+    }
+    let held = try Vector<Held>(capacity: HELD_MOST) catch {
+        return failed_plainly("no room for the shell's tables")
+    }
+    let parts = Server<SharedWindow, PipeLink>.parts(CLIENTS, &size)
+    if let short = arena_short(&parts) {
+        return report_short(&parts, &short)
+    }
+    let before = arena_free_bytes()
+    var server = try make_server(MacAddr(octets: info.mac), info.mtu, move end, move link,
+                                 &secret, &size) catch {
+        return failed_plainly("no room for the server")
+    }
+    let took = before - arena_free_bytes()
+    if took > bytes_of(&parts) {
+        report_unlisted(took, bytes_of(&parts))
+    }
+    server.value().set_timing(timing())
+    try timer.arm(after_ns: POLL_MS * 1_000_000, interval_ns: POLL_MS * 1_000_000) catch {
+        return failed("the Timer's arm", &error)
+    }
+    var c = 0
+    while c < CLIENTS {
+        try! views.push(None)
+        try! over.push(false)
+        c = c + 1
     }
     var shell = Shell(server: move server, waiter: move waiter, clock: move clock,
                       timer: move timer, dev_view: move dev_view, outlets: move outlets,
-                      views: move views, over: move over, held: Vector<Held>(),
+                      views: move views, over: move over, held: move held,
                       keys: Keys(KEY_HELD, HELD_KEYS), next_seq: 0, port: move port, fs: move fs,
                       mount: None, mount_live: false, ns_live: false,
                       serving: false, started: false, event_owed: true, driver_reported: false)

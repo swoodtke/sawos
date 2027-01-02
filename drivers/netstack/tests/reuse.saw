@@ -1,0 +1,161 @@
+// A slot that is used again is a free one: a table of one connection carries a
+// connection through a life of data, options and a close, and the connection
+// made in its slot next has every number a fresh table's has (`Status`), not
+// one of the last connection's left in it. The ring's bytes are written across
+// the end of the buffer on the way, in both directions.
+
+import netstack.{Config, ConnId, Delivery, Ipv4Addr, MacAddr, Sink, SinkError, SocketAddr, Sizes,
+                 Stack}
+import netstack.bytes.{put_bytes}
+import netstack.tcpconn.{State, Status}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+static FRAME_BYTES: Int = 1514
+
+struct Packet {
+    len: Int,
+    bytes: [UInt8; FRAME_BYTES],
+}
+
+struct Line {
+    frames: Vector<Packet>,
+}
+
+extension Line: NoCopy {}
+
+extension Line: Sink {
+    func transmit(&var self, frame: &[UInt8]) -> Result<Void, SinkError> {
+        var p = Packet(len: frame.len(), bytes: [0; FRAME_BYTES])
+        put_bytes(&var p.bytes, 0, &frame)
+        try! self.frames.push(p)
+        return
+    }
+
+    func deliver(&var self, delivery: Delivery, data: &[UInt8]) -> Result<Void, SinkError> {
+        return
+    }
+}
+
+func ip_a() -> Ipv4Addr { Ipv4Addr(a: 10, b: 0, c: 0, d: 1) }
+func ip_b() -> Ipv4Addr { Ipv4Addr(a: 10, b: 0, c: 0, d: 2) }
+
+func config(addr: Ipv4Addr) -> Config {
+    try! Config(addr: addr, netmask: Ipv4Addr(a: 255, b: 255, c: 255, d: 0),
+                gateway: Ipv4Addr.unspecified())
+}
+
+func pump(a: &var Stack, pa: &var Line, b: &var Stack, pb: &var Line) {
+    var turns = 0
+    while pa.frames.len() + pb.frames.len() != 0 {
+        turns = turns + 1
+        check(turns < 64, "the conversation ends")
+        let to_b = pa.frames.len()
+        var i = 0
+        while i < to_b {
+            let f = pa.frames[i]
+            b.receive(&f.bytes[..f.len], 0, &var pb)
+            i = i + 1
+        }
+        pa.frames.clear()
+        let to_a = pb.frames.len()
+        i = 0
+        while i < to_a {
+            let f = pb.frames[i]
+            a.receive(&f.bytes[..f.len], 0, &var pa)
+            i = i + 1
+        }
+        pb.frames.clear()
+    }
+}
+
+func key() -> [UInt8; 16] {
+    var k: [UInt8; 16] = [0; 16]
+    for i in 0..16 { k[i] = (i * 3 + 1) as UInt8 }
+    k
+}
+
+/// A stack whose table holds `slots` connections, its buffers 2 KiB and 4 KiB, with
+/// its address on `line`.
+func station(last: UInt8, ip: Ipv4Addr, slots: Int, line: &var Line) -> Stack {
+    let sizes = Sizes(connections: slots, send_buffer: 2048, receive_buffer: 4096)
+    var s = Stack(mac: MacAddr(octets: [0x02, 0, 0, 0, 0, last]), sizes: &sizes)
+    s.tcp_secret(&key())
+    s.configure(config(ip), &var line)
+    move s
+}
+
+/// Whether two statuses say the same of a connection made at the same time to
+/// the same peer: all but the sequence numbers' values, which the ISN makes,
+/// and the port.
+func alike(x: &Status, y: &Status) -> Bool {
+    x.state == y.state && x.remote == y.remote &&
+    x.snd_nxt &- x.snd_una == y.snd_nxt &- y.snd_una && x.snd_wnd == y.snd_wnd &&
+    x.rcv_nxt == y.rcv_nxt && x.rcv_wnd == y.rcv_wnd && x.send_mss == y.send_mss &&
+    x.received == y.received && x.readable == y.readable && x.queued == y.queued &&
+    x.rto_ms == y.rto_ms && x.srtt_ms == y.srtt_ms && x.rttvar_ms == y.rttvar_ms &&
+    x.retries == y.retries && x.cwnd == y.cwnd && x.ssthresh == y.ssthresh &&
+    x.dupacks == y.dupacks && x.recovering == y.recovering && x.probes == y.probes &&
+    x.keepalive == y.keepalive && x.keepalives == y.keepalives && x.ahead == y.ahead &&
+    x.ahead_runs == y.ahead_runs
+}
+
+func main() {
+    var pa = Line(frames: Vector<Packet>())
+    var pb = Line(frames: Vector<Packet>())
+    var a = station(0x0A, ip_a(), 1, &var pa)
+    var b = station(0x0B, ip_b(), 2, &var pb)
+    pump(&var a, &var pa, &var b, &var pb)
+    let to = SocketAddr(addr: ip_b(), port: 7)
+    let l = try! b.tcp_listen_on(Ipv4Addr.unspecified(), 7, 1)
+    let id = try! a.tcp_connect_from(5000, to, 0, &var pa)
+    pump(&var a, &var pa, &var b, &var pb)
+    let child = try! b.tcp_accept(l)
+    // A life: options, more than the send buffer holds, read in pieces so that
+    // both rings wrap, and the close.
+    let _ = try! a.tcp_nodelay(id, true, 0, &var pa)
+    try! a.tcp_keepalive(id, true, 0)
+    var data: [UInt8; 1500] = [0; 1500]
+    var got: [UInt8; 1000] = [0; 1000]
+    var round = 0
+    var sent = 0
+    var read = 0
+    while round < 8 {
+        // Each byte of the stream is a function of its place in it, so a byte
+        // put or taken at the wrong place in a ring is found when it is read.
+        for i in 0..1500 { data[i] = (((sent + i) * 7 + 3) % 251) as UInt8 }
+        let n = try! a.tcp_write(id, &data, 0, &var pa)
+        check(n == 1500, "the send buffer had room for the round")
+        sent = sent + n
+        pump(&var a, &var pa, &var b, &var pb)
+        var more = true
+        while more {
+            let r = try b.tcp_read(child, &var got, 0, &var pb) catch { 0 }
+            for i in 0..r {
+                check(got[i] == (((read + i) * 7 + 3) % 251) as UInt8, "the stream arrives in order")
+            }
+            read = read + r
+            more = r > 0
+            pump(&var a, &var pa, &var b, &var pb)
+        }
+        round = round + 1
+    }
+    check(sent == read && sent > 4096 + 2048 + 2048, "more than the rings hold went through")
+    try! a.tcp_close(id, 0, &var pa)
+    try! b.tcp_close(child, 0, &var pb)
+    pump(&var a, &var pa, &var b, &var pb)
+    // The slot is used again.
+    let again = try! a.tcp_connect_from(5001, to, 0, &var pa)
+    var pf = Line(frames: Vector<Packet>())
+    var fresh = station(0x0A, ip_a(), 1, &var pf)
+    let plain = try! fresh.tcp_connect_from(5001, to, 0, &var pf)
+    check(alike(&(try! a.tcp_status(again)), &(try! fresh.tcp_status(plain))),
+          "a connection in a used slot has a fresh one's numbers")
+    check(a.tcp_sizes().send_buffer == 2048 && a.tcp_sizes().receive_buffer == 4096,
+          "and its buffers")
+}

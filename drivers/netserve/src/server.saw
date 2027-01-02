@@ -78,7 +78,7 @@
 //!
 //! # What is shared
 //!
-//! The stack's TCP connections (`tcpconn.CONNECTIONS`), its UDP sockets
+//! The stack's TCP connections (as many as its `Sizes` say), its UDP sockets
 //! (`udp.SOCKETS`) and its queue of frames waiting on an address are one pool
 //! for every connection, taken first come: no connection has a share of its
 //! own. A full TCP table gives a new connection the slot of the one longest
@@ -88,8 +88,8 @@ import pktring.{Endpoint, FaultCounts, Layout, MAX_SLOTS, Ring, RingError, Share
 import sockproto
 import sockproto.{Accepted, Frame, InterfaceStatus, Opened, RingCounts, SockBody,
                   SockStatus, MAX_SOCKETS, SLOT_BYTES, datagram, put_datagram_header}
-import netstack.{CallError, Config, ConnId, Delivery, Ipv4Addr, MacAddr, OpenError, Sink,
-                 SinkError, SocketAddr, Stack, MAX_UDP_DATA, PORT_KEY_BYTES}
+import netstack.{CallError, Config, ConnId, Delivery, Ipv4Addr, MacAddr, OpenError, Part, Sink, Sizes,
+                 SinkError, SocketAddr, Stack, MAX_UDP_DATA, PORT_KEY_BYTES, STACK_PARTS}
 import netstack.bytes.{count_up, put_bytes}
 import netstack.arp
 import netstack.dhcp
@@ -190,11 +190,6 @@ static OWNER_DHCP: Int = -2
 static UDP_SOCKETS: Int = 16
 
 static_assert(UDP_SOCKETS == udp.SOCKETS, "an owner for each of the stack's UDP sockets")
-
-/// The TCP connections the stack has, as an array length.
-static TCP_CONNECTIONS: Int = 8
-
-static_assert(TCP_CONNECTIONS == tcpconn.CONNECTIONS, "a closing connection for each the stack has")
 
 // =============================================================================
 // What the process sees
@@ -836,6 +831,9 @@ func word_at(inbox: &Inbox, at: Int) -> UInt16 {
     ((inbox.data[at] as UInt16) << 8) | (inbox.data[at + 1] as UInt16)
 }
 
+/// How many parts `Server.parts` lists.
+public static SERVER_PARTS: Int = 6 + STACK_PARTS
+
 /// One interface's stack, served to `clients` connections.
 public struct Server<M: Shared, L: Link> {
     private dns_note: DnsNote,
@@ -856,7 +854,7 @@ public struct Server<M: Shared, L: Link> {
     private draws: UInt64,
     /// The TCP connections a client closed, which go on to their end after
     /// the socket is gone.
-    private closing: [ConnId?; TCP_CONNECTIONS],
+    private closing: Vector<ConnId?>,
     /// The tries a `Resolve` gets (`Timing.dns_tries`).
     private dns_tries: UInt32,
 }
@@ -906,8 +904,20 @@ func fresh_incoming() -> Incoming { Incoming.empty() }
 /// is built there and moved into its box, and the frame is gone before anything
 /// else is made.
 @inline(never)
-func new_stack(mac: MacAddr) -> Box<Stack> {
-    try! Box<Stack>.make(Stack(mac: mac))
+func new_stack(mac: MacAddr, sizes: &Sizes) -> Box<Stack> {
+    try! Box<Stack>.make(Stack(mac: mac, sizes: &sizes))
+}
+
+/// The places of the connections that closed and go on to their end.
+@inline(never)
+func closing_slots(count: Int) -> Vector<ConnId?> {
+    var list = try! Vector<ConnId?>(capacity: count)
+    var i = 0
+    while i < count {
+        try! list.push(None)
+        i = i + 1
+    }
+    move list
 }
 
 /// The eight bytes of `key` from `at`, least significant first.
@@ -975,10 +985,19 @@ extension Server<M: Shared, L: Link> {
     @lint(allow=shadowed-qualifier)
     public init(mac: MacAddr, mtu: UInt16, dev: Endpoint<M>, link: L, setup: Setup,
                 secret: &[UInt8; SECRET_BYTES], clients: Int) -> Server<M, L> {
+        Server(mac: mac, mtu: mtu, dev: move dev, link: move link, setup: setup, secret: &secret,
+               clients: clients, sizes: &Sizes.standard())
+    }
+
+    /// A server whose stack's TCP table is made of `sizes`.
+    @lint(allow=shadowed-qualifier)
+    public init(mac: MacAddr, mtu: UInt16, dev: Endpoint<M>, link: L, setup: Setup,
+                secret: &[UInt8; SECRET_BYTES], clients: Int,
+                sizes: &Sizes) -> Server<M, L> {
         if (dev.layout().slot_bytes() as Int) > SLOT {
             panic("Server: the driver's slots are larger than {}", SLOT)
         }
-        var stack = new_stack(mac)
+        var stack = new_stack(mac, &sizes)
         var isn_key: [UInt8; KEY_BYTES] = [0; KEY_BYTES]
         var k = 0
         while k < KEY_BYTES {
@@ -1008,7 +1027,32 @@ extension Server<M: Shared, L: Link> {
         }
         Server(dns_note: DnsNote.none(), stack: move stack, io: move io, clients: move list, setup: setup, mtu: mtu, dhcp: None,
                dns_server: dns_server, k0: le64(&secret, KEY_BYTES), k1: le64(&secret, KEY_BYTES + 8), draws: 0,
-               closing: [None; TCP_CONNECTIONS], dns_tries: DNS_TRIES)
+               closing: closing_slots(sizes.connections), dns_tries: DNS_TRIES)
+    }
+
+    /// What a server of `clients` connections over a stack of `sizes` takes of
+    /// the heap, part by part: the server and the stack (each in a box of its
+    /// own), what the stack makes (`Stack.parts`), and what `init` makes for
+    /// the connections and for the TCP connections that closed.
+    public static func parts(clients: Int, sizes: &Sizes) -> [Part; SERVER_PARTS] {
+        let stack = Stack.parts(&sizes)
+        var all = [Part(name: "the server", blocks: 1, bytes: sizeof<Server<M, L>>() as Int);
+                   SERVER_PARTS]
+        all[1] = Part(name: "the stack", blocks: 1, bytes: sizeof<Stack>() as Int)
+        var i = 0
+        while i < STACK_PARTS {
+            all[2 + i] = stack[i]
+            i = i + 1
+        }
+        all[2 + STACK_PARTS] = Part(name: "closing connections", blocks: 1,
+                                    bytes: sizes.connections * (sizeof<ConnId?>() as Int))
+        all[3 + STACK_PARTS] = Part(name: "client records", blocks: 1,
+                                    bytes: clients * (sizeof<Client<M>>() as Int))
+        all[4 + STACK_PARTS] = Part(name: "incoming records", blocks: 1,
+                                    bytes: clients * (sizeof<Incoming>() as Int))
+        all[5 + STACK_PARTS] = Part(name: "datagram inboxes", blocks: 2,
+                                    bytes: sizeof<Inbox>() as Int)
+        return all
     }
 
     /// Sets the limits the server gives up at, in place of
@@ -1097,7 +1141,7 @@ extension Server<M: Shared, L: Link> {
             c = c + 1
         }
         var i = 0
-        while i < TCP_CONNECTIONS {
+        while i < self.closing.len() {
             if let id = self.closing[i] {
                 let state = self.stack.value().tcp_state(id)
                 if state != State.Closed && state != State.TimeWait { return false }
@@ -1288,7 +1332,7 @@ extension Server<M: Shared, L: Link> {
             c = c + 1
         }
         var i = 0
-        while i < TCP_CONNECTIONS {
+        while i < self.closing.len() {
             if let id = self.closing[i] {
                 if self.stack.value().tcp_state(id) != State.Closed { n = n + 1 }
             }
@@ -1479,7 +1523,7 @@ extension Server<M: Shared, L: Link> {
             c = c + 1
         }
         var i = 0
-        while i < TCP_CONNECTIONS {
+        while i < self.closing.len() {
             if let tcp = self.closing[i] {
                 if self.stack.value().tcp_state(tcp) != State.Closed {
                     let _ = self.stack.value().tcp_abort(tcp, now, &var self.io)
@@ -2150,7 +2194,7 @@ extension Server<M: Shared, L: Link> {
     /// Keeps `tcp`, a connection a client closed, until it ends.
     func linger(&var self, tcp: ConnId) {
         var i = 0
-        while i < TCP_CONNECTIONS {
+        while i < self.closing.len() {
             let free = if let held = self.closing[i] {
                 self.stack.value().tcp_state(held) == State.Closed
             } else {

@@ -1183,7 +1183,7 @@ the tree.
 
 ## svc-net's inputs
 
-The network server (`drivers/svc-net`) takes two build inputs, each a Saw
+The network server (`drivers/svc-net`) takes three build inputs, each a Saw
 module an image's `[[process]] inputs` names by path.
 
 - `netconfig` exports `setup() -> Setup`: how the interface gets its address
@@ -1200,6 +1200,18 @@ module an image's `[[process]] inputs` names by path.
   goes again each second): only how long the server keeps trying moves. An
   image that must not give up on a stalled peer states a `nettiming` with
   limits far past any stall.
+- `netsizes` exports `sizes() -> Sizes` (`netstack.Sizes`), what the server's TCP
+  table is made of:
+  - `connections`: how many TCP connections it holds, listeners included, 1 to
+    255;
+  - `send_buffer` and `receive_buffer`: the bytes each connection's two buffers
+    hold, 1 to 65,535. The receive buffer is the largest window it offers.
+
+  Its default, `Sizes.standard()`, is 8 connections of 2048 and 4096 bytes. The
+  table is on the process's heap, so an image with larger sizes states a larger
+  `arena` for the server too. A number out of its range stops the server at its
+  start by its name, and an arena that does not hold the server stops it with a
+  line for each part it is made of.
 
 ## board.toml
 

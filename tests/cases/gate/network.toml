@@ -1187,6 +1187,122 @@ riscv32-flat = "net_svc_tcp_flat.toml"
 arm64 = "net_svc_tcp_arm64.toml"
 
 [[case]]
+name = "net_svc_sizes"
+# `net_svc_tcp` with an image that states its own `netsizes`: sixteen
+# connections, which the table is made of, in an arena that holds them, and the
+# echo goes through as it does with the stack's own. The server takes of the
+# arena what its parts add up to, or says that one is not listed.
+# The application ends at once; `svc-net` ends only when the close it
+# asked for has reached TIME-WAIT, the peer's FIN acknowledged.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+net = { script = "svc" }
+expect-out = [
+  "{banner}",
+  { list = "driver_up" },
+  "SOS svcnet: driver attached, mac 52:54:00:12:34:56, mtu 1500",
+  "SOS svcnet: up 10.0.2.15 netmask 255.255.255.0 gateway 10.0.2.2 dns 10.0.2.2, static",
+  "SOS sockclient: attached, slots 4 and 4",
+  "SOS sockclient: tcp socket 0 on an ephemeral port",
+  "SOS sockclient: tcp keepalive on",
+  "SOS sockclient: tcp read back: hello over tcp",
+  "SOS sockclient: tcp closed",
+  "SOS: process exit: code={zero} process={three}",
+  "SOS svcnet: connection 0 gone",
+  "SOS svcnet: idle: aborted=0 ring_faults=0 rings_refused=0 short=0 dropped=0",
+  "SOS: process exit: code={zero} process={two}",
+  "SOS netdrv: client gone: device reset, ring unmapped",
+  "SOS: process exit: code={zero} process={one}",
+  "root: net ended status=65536",
+]
+expect-absent = "a part is not listed"
+expect-peer = [
+  "peer: arp announce 10.0.2.15 at 52:54:00:12:34:56",
+  "peer: arp request for 10.0.2.2 from 10.0.2.15 at 52:54:00:12:34:56, answered",
+  "peer: tcp syn from 10.0.2.15:ephemeral to port 7, answered",
+  "peer: tcp established",
+  "peer: tcp 14 bytes, echoed",
+  "peer: tcp fin, answered with fin",
+  "peer: tcp closed",
+  "peer: closed after 8 frames",
+]
+
+[case.image-file]
+riscv32 = "net_svc_sizes.toml"
+riscv32-flat = "net_svc_sizes_flat.toml"
+arm64 = "net_svc_sizes_arm64.toml"
+
+[[case]]
+name = "net_svc_sizes_mutant_part_unlisted"
+# The frames that wait on an address are left out of what the stack says it
+# takes: the sum lets a server start that runs out of memory as it is made.
+like = "net_svc_sizes"
+red-by = ["a part is not listed"]
+
+[[case.mutate]]
+package = "drivers/netstack"
+file = "src/lib.saw"
+old = "        var all = [Part(name: \"waiting frames\", blocks: 1, bytes: arp.Pending.table_bytes());\n"
+new = "        var all = [Part(name: \"waiting frames\", blocks: 0, bytes: arp.Pending.table_bytes());\n"
+
+[[case]]
+name = "net_svc_sizes_none"
+# An image whose `netsizes` states no connection: the server stops at its
+# start and names the input and the number that is wrong, before it has made
+# anything, and the image stops with it.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+net = { script = "svc" }
+expect-out = [
+  "{banner}",
+  "SOS svcnet: netsizes: connections 0 is not 1 to 255",
+]
+expect-peer = ["peer: closed after 0 frames"]
+
+[case.image-file]
+riscv32 = "net_svc_sizes_none.toml"
+riscv32-flat = "net_svc_sizes_none_flat.toml"
+arm64 = "net_svc_sizes_none_arm64.toml"
+
+[[case]]
+name = "net_svc_sizes_arena"
+# An image whose `netsizes` are larger than its arena: the server works out what
+# its parts take from the sizes, finds the arena short of it and says so, part
+# by part, before it has made the table; it does not fail at an allocation. The
+# numbers that depend on the board (the free bytes, the connection's size) are
+# matched as numbers, the parts the sizes give as they are.
+arches = ["riscv32", "riscv32-flat", "arm64"]
+net = { script = "svc" }
+expect-out = [
+  "{banner}",
+  "SOS svcnet: the arena has ",
+  "SOS svcnet:   tcp send buffers: 64 x 16384 bytes\n",
+  "SOS svcnet:   tcp receive buffers: 64 x 16384 bytes\n",
+]
+expect-regex = [
+  "SOS svcnet: the arena has [0-9]+ bytes free and the server's parts take [0-9]+: raise the image's arena or lower netsizes",
+  "SOS svcnet:   tcp connections: 1 x [0-9]+ bytes",
+]
+expect-peer = ["peer: closed after 0 frames"]
+
+[case.image-file]
+riscv32 = "net_svc_sizes_arena.toml"
+riscv32-flat = "net_svc_sizes_arena_flat.toml"
+arm64 = "net_svc_sizes_arena_arm64.toml"
+
+[[case]]
+name = "net_svc_sizes_arena_mutant_unchecked"
+# The arena is not asked what it has free: the server goes on to make its
+# parts and fails at the first allocation that does not fit, which says nothing
+# of what was needed.
+like = "net_svc_sizes_arena"
+red-by = ["SOS svcnet: the arena has "]
+
+[[case.mutate]]
+package = "drivers/svc-net"
+file = "src/main.saw"
+old = "    if has < needs {\n"
+new = "    if has < needs && needs < 1 {\n"
+
+[[case]]
 name = "net_ns_listen"
 # A native client of `/net` on the connection the image binds to `svc-net`,
 # with no `namespaced` in the image: `tcp` opens a socket, one listens on 8080,
@@ -1909,33 +2025,6 @@ package = "drivers/nsport"
 file = "src/peak.saw"
 old = "public func limit(&self) -> Int { (self.words / 4) * 3 }"
 new = "public func limit(&self) -> Int { (self.words / 4) * 1 }"
-
-[[case]]
-name = "net_svc_tcp_mutant_by_value"
-# The table of connections is held by value in the frame that makes it, so the
-# peak of the stack is above its bound.
-like = "net_svc_tcp"
-red-by = ["SOS svcnet: the stack peaked at"]
-
-[[case.mutate]]
-package = "drivers/netstack"
-file = "src/tcpconn.saw"
-old = "    var slots = try! Vector<Connection>(capacity: CONNECTIONS)\n"
-new = "    var slots = try! Vector<Connection>(capacity: CONNECTIONS)\n    let held = [Connection.free(); CONNECTIONS]\n    let again = [Connection.free(); CONNECTIONS]\n    if held[0].iss != again[0].iss { panic(\"a free connection has one number\") }\n"
-
-# The stack is made large enough for that frame, and the bound is kept at what
-# it is: the run is red by its peak and not by a fault.
-[[case.mutate]]
-package = "drivers/svc-net"
-file = "src/main.saw"
-old = "static WORK_STACK_BYTES: Int = 0x1_4000"
-new = "static WORK_STACK_BYTES: Int = 0x2_8000"
-
-[[case.mutate]]
-package = "drivers/nsport"
-file = "src/peak.saw"
-old = "public func limit(&self) -> Int { (self.words / 4) * 3 }"
-new = "public func limit(&self) -> Int { (self.words / 8) * 3 }"
 
 [[case]]
 name = "net_svc_client_dies"
