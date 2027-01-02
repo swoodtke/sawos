@@ -1,0 +1,97 @@
+// Two tasks look at one child that has ended, each on a thread of its own, as
+// two that the same `SIGCHLD` woke do: one asks for its change, whose request
+// reaps the child, and one for its end. Each is told the end, whichever asks
+// first and however their requests cross.
+
+import sosstdproc.fake.{RigLine}
+import sosstdproc.harness.{check}
+import sosstdproc.marker.{Marks}
+import sosstdproc.procs.{Change, ChildState, Guard, Procs}
+import sosstdproc.{text, ChildFd, SpawnSpec}
+import std.thread.{Thread}
+
+extern "C" {
+    func __saw_rt_thread_yield() safe
+}
+
+static ROUNDS: Int = 3000
+
+/// The round the lookers are in, the child of it, and how many have looked.
+static ROUND: Atomic<Int> = Atomic(0)
+static CHILD: Atomic<Int> = Atomic(0)
+static LOOKED: Atomic<Int> = Atomic(0)
+
+func spec() -> SpawnSpec {
+    var args = Vector<Vector<UInt8>>()
+    try! args.push(text("prog"))
+    SpawnSpec(image: 1, args: move args, env: Vector<Vector<UInt8>>(), cwd: text("/"), fds: Vector<ChildFd>(),
+              flags: 0, pgroup: 0, umask: 18, ignored: 0)
+}
+
+/// How many rounds the looker was not told the end in. `which` 0 looks for a
+/// change, 1 for the end, 2 reaps.
+func looker(line: Arc<RigLine>, procs: Arc<Procs>, which: Int) -> Int {
+    var wrong = 0
+    borrow let l = line.value() {
+        borrow let p = procs.value() {
+            for round in 1..=ROUNDS {
+                while ROUND.load() < round { __saw_rt_thread_yield() }
+                let pid = CHILD.load()
+                let told = if which == 0 {
+                    match p.change(&l, pid) { case Ok(Ended(_)) -> true, case _ -> false }
+                } else if which == 1 {
+                    match p.status(&l, pid) { case Ok(Ended(_)) -> true, case _ -> false }
+                } else {
+                    match p.reap(&l, pid) { case Ok(Ended(_)) -> true, case _ -> false }
+                }
+                if not told { wrong += 1 }
+                let _ = LOOKED.fetch_add(1)
+            }
+        }
+    }
+    wrong
+}
+
+func beside_a_look_for_a_change(which: Int) unsafe {
+    ROUND.store(0)
+    LOOKED.store(0)
+    let line = try! Arc(value: RigLine.new())
+    let procs = try! Arc(value: Procs.new(0, Guard(at: 0, stack: 0, len: 0)))
+    let marks = Marks.new()
+    var a = try! Thread.spawn { [line, procs] in looker(line, procs, 0) }
+    var b = try! Thread.spawn { [line, procs, which] in looker(line, procs, which) }
+    for round in 1..=ROUNDS {
+        let pid = try! procs.value().spawn(&line.value(), &spec())
+        // A look for a change asks once for each signal: two looks need two.
+        if which == 0 { line.value().send_to(pid, 19) }
+        line.value().exit(pid, 3)
+        let _ = line.value().feed(&procs.value().children, &marks)
+        CHILD.store(pid)
+        LOOKED.store(0)
+        ROUND.store(round)
+        while LOOKED.load() < 2 { __saw_rt_thread_yield() }
+        let _ = procs.value().reap(&line.value(), pid)
+    }
+    let changes = a.join()
+    let others = b.join()
+    let beside = if which == 0 { "another look for a change" } else if which == 1 { "a look for the end" } else { "a reap" }
+    check(others == 0, "{beside} beside a look for a change is told the end: {others} of {ROUNDS} were not")
+    if which != 2 { check(changes == 0, "and so is the look for the change: {changes} of {ROUNDS} were not") }
+}
+
+/// A reap that nobody looked before finds the end and leaves no child.
+func a_reap_alone() unsafe {
+    let line = RigLine.new()
+    let procs = Procs.new(0, Guard(at: 0, stack: 0, len: 0))
+    let pid = try! procs.spawn(&line, &spec())
+    line.exit(pid, 3)
+    let told = match procs.reap(&line, pid) { case Ok(Ended(_)) -> true, case _ -> false }
+    check(told && procs.reap(&line, pid).is_err(), "a reap finds the end, and the child is gone for the next")
+}
+
+func main() unsafe {
+    a_reap_alone()
+    beside_a_look_for_a_change(0)
+    beside_a_look_for_a_change(1)
+    beside_a_look_for_a_change(2)
+}

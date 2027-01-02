@@ -42,11 +42,111 @@ extension Death: Between {
         let p = self.procs as UnsafeConstPointer<Procs>
         let m = self.marks as UnsafeConstPointer<Marks>
         line[0].exit(self.pid, 4)
-        let _ = p[0].children.arrived(&m[0])
+        let _ = line[0].feed(&p[0].children, &m[0])
     }
 }
 
+/// Runs after a spawn's `SpawnGo` has been answered and before the child is
+/// known: the child ends, and its `SIGCHLD` is taken off the pipe by the thread
+/// that polls. With `merged` another child's end went into the same kept bit.
+struct Unknown {
+    line: UInt,
+    procs: UInt,
+    marks: UInt,
+    merged: Bool,
+    fired: Bool,
+}
+
+extension Unknown: Between {
+    func before(&var self, step: Int) unsafe sync {
+        if step != 3 || self.fired {
+            return
+        }
+        self.fired = true
+        let line = self.line as UnsafeConstPointer<RigLine>
+        let p = self.procs as UnsafeConstPointer<Procs>
+        let m = self.marks as UnsafeConstPointer<Marks>
+        let _ = line[0].exit_newest(4)
+        if self.merged {
+            line[0].pause()
+        }
+        let _ = line[0].feed(&p[0].children, &m[0])
+    }
+}
+
+func strays_of(p: &Procs) unsafe -> Int { p.children.strays() }
+
+func a_child_that_ends_before_it_is_known() unsafe {
+    let line = RigLine.new()
+    let p = procs()
+    let marks = Marks.new()
+    var hook = Unknown(line: ((&line) as UnsafeConstPointer<RigLine>) as UInt,
+                       procs: ((&p) as UnsafeConstPointer<Procs>) as UInt,
+                       marks: ((&marks) as UnsafeConstPointer<Marks>) as UInt, merged: false, fired: false)
+    let pid = try! p.spawn_via(&line, &spec(), &var hook)
+    check(hook.fired, "the child ended between the answer and the record")
+    check(p.children.strays() == 1 && p.children.records() == 1, "its signal was a stray, and made no record")
+    var none = NoBetween()
+    try! p.listen(&line, &marks, pid, 100, 100, &var none)
+    check(marks.count_of(100) == 1, "a task that waits for it is told at once")
+    check(line.waits() == 0, "without a request")
+    match try! p.change(&line, pid) {
+        case Ended(_) -> {},
+        case _ -> check(false, "the first look asks, and finds its end"),
+    }
+    check(line.waits() == 1, "by one request")
+}
+
+func a_child_whose_end_was_taken_into_anothers_is_not_lost() unsafe {
+    let line = RigLine.new()
+    let p = procs()
+    let marks = Marks.new()
+    let first = try! p.spawn(&line, &spec())
+    line.fill_ring(0)
+    line.exit(first, 1)
+    var hook = Unknown(line: ((&line) as UnsafeConstPointer<RigLine>) as UInt,
+                       procs: ((&p) as UnsafeConstPointer<Procs>) as UInt,
+                       marks: ((&marks) as UnsafeConstPointer<Marks>) as UInt, merged: true, fired: false)
+    let second = try! p.spawn_via(&line, &spec(), &var hook)
+    check(hook.fired, "the second child ended as the ring had room")
+    var none = NoBetween()
+    try! p.listen(&line, &marks, second, 200, 200, &var none)
+    check(marks.count_of(200) == 1, "the second child's waiter is told, though the signal named the other")
+    match try! p.change(&line, second) {
+        case Ended(_) -> {},
+        case _ -> check(false, "and finds its end"),
+    }
+    match try! p.change(&line, first) {
+        case Ended(_) -> {},
+        case _ -> check(false, "the first finds its own"),
+    }
+}
+
+func a_signal_after_the_reap_leaves_no_record() unsafe {
+    let line = RigLine.new()
+    let p = procs()
+    let marks = Marks.new()
+    var i = 0
+    while i < 100 {
+        let pid = try! p.spawn(&line, &spec())
+        line.exit(pid, 0)
+        match try! p.status(&line, pid) {
+            case Ended(_) -> {},
+            case Running -> check(false, "it ended"),
+        }
+        let _ = try! p.reap(&line, pid)
+        i = i + 1
+    }
+    check(p.children.records() == 0, "the children are reaped and their records gone")
+    check(line.feed(&p.children, &marks) == 100, "their signals come after")
+    check(p.children.records() == 0, "and make no record")
+    check(p.children.strays() == 100, "they are counted as strays")
+}
+
 func main() unsafe {
+    a_child_that_ends_before_it_is_known()
+    a_child_whose_end_was_taken_into_anothers_is_not_lost()
+    a_signal_after_the_reap_leaves_no_record()
     ended_between_listing_and_asking()
     ended_before()
     ended_after()
@@ -76,9 +176,11 @@ func ended_before() unsafe {
     let marks = Marks.new()
     let pid = try! p.spawn(&line, &spec())
     line.exit(pid, 1)
+    let _ = line.feed(&p.children, &marks)
     var none = NoBetween()
     try! p.listen(&line, &marks, pid, 100, 100, &var none)
-    check(marks.count_of(100) == 1 && p.children.listed() == 0, "a child that has ended marks the task at the ask")
+    check(marks.count_of(100) == 1 && p.children.listed() == 0, "a child that has ended marks the task at the listing")
+    check(line.waits() == 0, "which asked procd nothing")
 }
 
 func ended_after() unsafe {
@@ -91,11 +193,16 @@ func ended_after() unsafe {
     check(marks.total() == 0 && p.children.listed() == 1, "a child that runs leaves the task on the list")
     line.exit(pid, 1)
     check(line.posted(1, 17) == 1, "procd posts SIGCHLD")
-    check(p.children.arrived(&marks) == 1 && marks.count_of(100) == 1, "which marks the task")
-    check(p.children.listed() == 0, "and empties the list")
-    check(p.children.arrived(&marks) == 0, "a second SIGCHLD finds nobody")
+    check(line.feed(&p.children, &marks) == 1 && marks.count_of(100) == 1, "which marks the task")
+    check(p.children.listed() == 0, "and takes it off the list")
+    check(line.feed(&p.children, &marks) == 0, "a second look at the pipe finds nothing")
+    match try! p.status(&line, pid) {
+        case Ended(_) -> {},
+        case Running -> check(false, "it ended"),
+    }
     try! p.listen(&line, &marks, pid, 100, 100, &var none)
-    check(marks.count_of(100) == 2, "a task that asks again is told at once")
+    check(marks.count_of(100) == 2, "a task that asks again, when the child has ended, is told at once")
+    check(line.waits() == 1, "and procd was asked once, by the look")
 }
 
 func listed_once() unsafe {
@@ -132,13 +239,14 @@ func a_task_that_lists_again_from_its_mark() unsafe {
     let pid = try! p.spawn(&line, &spec())
     let again = try! p.spawn(&line, &spec())
     line.exit(pid, 0)
+    let _ = line.feed(&p.children, &Marks.new())
     let m = Relist(procs: ((&p) as UnsafeConstPointer<Procs>) as UInt, pid: again)
     var none = NoBetween()
     try! p.listen(&line, &m, pid, 100, 100, &var none)
     check(p.children.listed() == 1, "the entry the task made when it was marked is its own")
     let marks = Marks.new()
     line.exit(again, 0)
-    check(p.children.arrived(&marks) == 1 && marks.count_of(100) == 1, "and its end is heard")
+    check(line.feed(&p.children, &marks) == 1 && marks.count_of(100) == 1, "and its end is heard")
 }
 
 func a_refused_question_leaves_no_entry() unsafe {
@@ -150,7 +258,7 @@ func a_refused_question_leaves_no_entry() unsafe {
     check(refused.is_err() && p.children.listed() == 0, "no such child: not on the list")
     let pid = try! p.spawn(&line, &spec())
     line.fail_on(1)
-    let broken = p.listen(&line, &marks, pid, 101, 101, &var none)
+    let broken = p.listen(&line, &marks, 98, 101, 101, &var none)
     check(broken.is_err() && p.children.listed() == 0, "a line that fails: not on the list")
     check(marks.total() == 0, "nobody was marked")
     try! p.listen(&line, &marks, pid, 102, 102, &var none)

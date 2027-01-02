@@ -18,15 +18,16 @@
 //! runs the other threads' operations: there they find the lock taken, which is
 //! what the tests hold the code to.
 
-import procproto.{Errno, FDS_PER_MESSAGE, FLAG_EXEC, ProcRequest, Reply, SIGNAL_MAX, WNOHANG, WNOWAIT, piece_len}
-import sosstdproc.children.{Children}
+import procproto.{Errno, FDS_PER_MESSAGE, FLAG_EXEC, ProcRequest, Reply, SIGNAL_MAX, STATUS_CONTINUED, WCONTINUED, WNOHANG,
+                  WNOWAIT, WUNTRACED, piece_len}
+import sosstdproc.children.{Children, Take}
 import sosstdproc.error.{ProcError}
 import sosstdproc.line.{Carry, LineFailure, ProcLine}
 import sosstdproc.lock.{Cell}
 import sosstdproc.marks.{Marker}
 import sosstdproc.plan.{Plan, PlanError, SpawnSpec, make_plan}
 import sosstdproc.signals.{Signals, WatchError}
-import sosstdstart.{default_set}
+import sosstdstart.{default_set, stops_set}
 
 /// Why a spawn is not made.
 public enum SpawnError {
@@ -39,6 +40,37 @@ public enum ChildState {
     case Running,
     /// Ended, with the Linux status word.
     case Ended(status: UInt32),
+}
+
+/// Where a process that starts in the front of the terminal takes it.
+public trait Seat {
+    /// Makes `group` the terminal's foreground group, and lets go of the
+    /// descriptor the launcher gave for it, whether the group was made or not.
+    /// False when it was not.
+    func take_front(&self, group: Int) unsafe -> Bool
+}
+
+/// Why a process's first requests did not go.
+public enum StartError {
+    /// The terminal would not put the group in front.
+    case Front,
+    /// `procd` refused the sets, or could not be asked.
+    case Procd(why: ProcError),
+}
+
+/// What happened to a child that has not been said.
+public enum Change {
+    /// A child this process did not make, asked about as for its end: it runs.
+    case Running,
+    /// Nothing yet: the child's wait descriptor tells of a change as it tells
+    /// of an end.
+    case Nothing,
+    /// It ended, with the Linux status word; said each time.
+    case Ended(status: UInt32),
+    /// The signal stopped it: said once.
+    case Stopped(signal: Int),
+    /// It went on after a stop: said once.
+    case Continued,
 }
 
 /// Called with the lock held, before each step that follows one of a spawn's
@@ -110,8 +142,8 @@ func clear<L: ProcLine>(line: &L) unsafe {
 /// The set `procd` is to end the process by, sent with the lock held, computed
 /// in the same window, so that two threads that change it never leave `procd`
 /// the set of the one that sent first.
-func send_set<L: ProcLine>(line: &L, set: UInt64, guard_at: &Guard) unsafe -> Result<Void, ProcError> {
-    let req = ProcRequest.Default(set, guard_at.at, guard_at.stack, guard_at.len, 0)
+func send_set<L: ProcLine>(line: &L, set: UInt64, stops: UInt64, guard_at: &Guard) unsafe -> Result<Void, ProcError> {
+    let req = ProcRequest.Default(set, guard_at.at, guard_at.stack, guard_at.len, stops)
     let answered = plain(&line, &req)
     let _ = try answered
     return
@@ -130,6 +162,34 @@ extension Procs {
         self.guard_at = guard_at
     }
 
+    /// The start of a process: with `front`, its group (`group`) is made the
+    /// terminal's front, and then `procd` is told the sets of signals it ends
+    /// and stops the process by (`Default`), and where the stack's guard is.
+    ///
+    /// The front comes first. The process is in the background when it asks for
+    /// the front, and the terminal's server asks `procd` whether it may: a
+    /// process whose stop set holds `SIGTTOU` is stopped for it, and one that
+    /// has sent no `Default` yet has an empty one and is let through. Sent in
+    /// the other order the child would stop itself before its first
+    /// instruction.
+    public func start<L: ProcLine, S: Seat>(&var self, line: &L, seat: &S, front: Bool, group: Int,
+                                            ignored: UInt64, guard_at: Guard) unsafe -> Result<Void, StartError> {
+        if front && not seat.take_front(group) {
+            return StartError.Front
+        }
+        self.begin(ignored, guard_at)
+        borrow var held = self.line.lock() {
+            let sent = tell_sets(&line, self.ignored, &self.signals, &self.guard_at)
+            let _ = try sent catch {
+                if error == ProcError.Absent {
+                    return
+                }
+                return StartError.Procd(error)
+            }
+            return
+        }
+    }
+
     // -- a spawn -------------------------------------------------------------
 
     public func spawn<L: ProcLine>(&self, line: &L, spec: &SpawnSpec) unsafe -> Result<Int, SpawnError> {
@@ -140,20 +200,43 @@ extension Procs {
     public func spawn_via<L: ProcLine, B: Between>(&self, line: &L, spec: &SpawnSpec,
                                                    between: &var B) unsafe -> Result<Int, SpawnError> {
         let plan = try make_plan(&spec) catch { return SpawnError.Plan(error) }
-        borrow var held = self.line.lock() {
-            return send_spawn(&line, &self.signals, &spec, &plan, &var between)
+        // The signals that name no child yet made are counted from before the
+        // first request: one that comes before `know` may be this child's.
+        let mark = self.children.strays()
+        let spawned = borrow var held = self.line.lock() {
+            send_spawn(&line, &self.signals, &spec, &plan, &var between)
         }
+        let pid = try spawned
+        between.before(3)
+        if (spec.flags & FLAG_EXEC) == 0 {
+            self.children.know(pid, mark)
+        }
+        return pid
     }
 
     // -- the children --------------------------------------------------------
 
-    /// How child `pid` stands, without reaping it.
+    /// How child `pid` stands, without reaping it. An end that is known is said
+    /// without asking.
     public func status<L: ProcLine>(&self, line: &L, pid: Int) unsafe -> Result<ChildState, ProcError> {
         if pid < 1 {
             return ProcError.Refused(Errno.EINVAL)
         }
         borrow var held = self.line.lock() {
-            return looked(&line, pid, WNOHANG | WNOWAIT)
+            // What is known is read with the line held, and every look keeps
+            // what it finds before it lets go: another may have found the end
+            // while this one waited for the line, and the one for a change
+            // reaps it, after which `procd` does not know the child.
+            match self.children.found(pid) {
+                case Ended(status, _) -> return ChildState.Ended(status),
+                case Running -> {},
+            }
+            let now = try looked(&line, pid, WNOHANG | WNOWAIT)
+            match now {
+                case Running -> {},
+                case Ended(status) -> self.children.ended(pid, status, false),
+            }
+            return now
         }
     }
 
@@ -163,7 +246,66 @@ extension Procs {
             return ProcError.Refused(Errno.EINVAL)
         }
         borrow var held = self.line.lock() {
-            return looked(&line, pid, WNOHANG)
+            match self.children.found(pid) {
+                case Ended(status, reaped) -> {
+                    if not reaped {
+                        let _ = try looked(&line, pid, WNOHANG)
+                    }
+                    self.children.forget(pid)
+                    return ChildState.Ended(status)
+                },
+                case Running -> {},
+            }
+            let state = try looked(&line, pid, WNOHANG)
+            match state {
+                case Ended(_) -> self.children.forget(pid),
+                case Running -> {},
+            }
+            return state
+        }
+    }
+
+    /// What happened to child `pid` that has not been said. A child made here
+    /// is asked about only when a `SIGCHLD` of it has come, once for each:
+    /// nothing is asked while it runs. The answer is a stop or a continue (said
+    /// once), its end (said each time, and the reap that found it is kept), or
+    /// nothing, which says the descriptor of its end tells of the next change.
+    public func change<L: ProcLine>(&self, line: &L, pid: Int) unsafe -> Result<Change, ProcError> {
+        if pid < 1 {
+            return ProcError.Refused(Errno.EINVAL)
+        }
+        match self.children.take(pid) {
+            case Unknown -> {
+                let state = try self.status(&line, pid)
+                match state {
+                    case Running -> return Change.Running,
+                    case Ended(status) -> return Change.Ended(status),
+                }
+            },
+            case Ended(status) -> return Change.Ended(status),
+            case Nothing -> return Change.Nothing,
+            case Ask -> {
+                borrow var held = self.line.lock() {
+                    match self.children.found(pid) {
+                        case Ended(status, _) -> return Change.Ended(status),
+                        case Running -> {},
+                    }
+                    let reply = try plain(&line, &ProcRequest.Wait(pid, WNOHANG | WUNTRACED | WCONTINUED))
+                    if reply.id == 0 {
+                        return Change.Nothing
+                    }
+                    if reply.status == STATUS_CONTINUED {
+                        return Change.Continued
+                    }
+                    if (reply.status & 0xFF) == 0x7F {
+                        return Change.Stopped(((reply.status >> 8) & 0xFF) as Int)
+                    }
+                    // The child ended since the signal, and this request reaped
+                    // it: kept before the line is let go.
+                    self.children.ended(pid, reply.status, true)
+                    return Change.Ended(reply.status)
+                }
+            },
         }
     }
 
@@ -177,6 +319,15 @@ extension Procs {
         }
         try self.children.list(pid, token, owner) catch { return ProcError.Broken }
         between.before(0)
+        // A child made here has a record of the signals that came, and a signal
+        // that came before the listing is shown by it: `procd` is not asked.
+        if self.children.known(pid) {
+            if self.children.tells(pid, owner) {
+                self.children.unlist(token)
+                m.mark(token)
+            }
+            return
+        }
         // Any way out but a child that runs leaves nothing on the list, and the
         // entry is taken off before the task is marked: once marked it may run
         // on another thread and list the same token again.
@@ -285,29 +436,35 @@ extension Procs {
 
     // -- the signals ---------------------------------------------------------
 
-    /// Whether the process ignores `signal`: its parent left it so and no
-    /// watch has taken it. A watch that ends puts the disposition back, which
-    /// is the parent's.
+    /// Whether the process ignores `signal`: its parent left it so, or the
+    /// program asked (`ignore`), and no watch has taken it. A watch that ends
+    /// puts the disposition back, which is the parent's.
     public func is_ignored(&self, signal: Int) unsafe -> Bool {
         if signal < 1 || signal > SIGNAL_MAX {
             return false
         }
         let bit = (1 as UInt64) << ((signal - 1) as UInt64)
-        (self.ignored & bit) != 0 && (self.signals.watched() & bit) == 0
+        ((self.ignored | self.signals.ignoring()) & bit) != 0 && (self.signals.watched() & bit) == 0
     }
 
-    /// The set `procd` ends the process by now: the signals whose default ends a
-    /// process, less those the parent ignored and those a watch has taken out.
+    /// The set `procd` ends the process by now: the signals whose default ends
+    /// a process, less those ignored, at the start or since, and those a watch
+    /// has taken out.
     public func default_signals(&self) unsafe -> UInt64 {
-        default_set(self.ignored) & ~self.signals.watched()
+        default_set(self.ignored | self.signals.ignoring()) & ~self.signals.watched()
     }
 
-    /// Watch `signal`: it is taken out of the set `procd` ends the process by.
+    /// The set `procd` stops the process by now: the stop signals, less those
+    /// ignored and those a watch has taken out.
+    public func stop_signals(&self) unsafe -> UInt64 {
+        stops_set(self.ignored | self.signals.ignoring()) & ~self.signals.watched()
+    }
+
+    /// Watch `signal`: it is taken out of the sets `procd` acts by.
     public func watch<L: ProcLine>(&self, line: &L, signal: Int) unsafe -> Result<Void, WatchError> {
         borrow var held = self.line.lock() {
             try self.signals.watch(signal)
-            let set = default_set(self.ignored) & ~self.signals.watched()
-            let sent = send_set(&line, set, &self.guard_at)
+            let sent = tell_sets(&line, self.ignored, &self.signals, &self.guard_at)
             let _ = try sent catch {
                 self.signals.drop(signal)
                 return WatchError.Procd(error)
@@ -316,14 +473,39 @@ extension Procs {
         }
     }
 
-    /// End the watch of `signal`: it is put back in the set.
+    /// End the watch of `signal`: it is put back in the sets.
     public func unwatch<L: ProcLine, M: Marker>(&self, line: &L, m: &M, signal: Int) unsafe {
         borrow var held = self.line.lock() {
             self.signals.unwatch(signal, &m)
-            let set = default_set(self.ignored) & ~self.signals.watched()
-            let _ = send_set(&line, set, &self.guard_at)
+            let _ = tell_sets(&line, self.ignored, &self.signals, &self.guard_at)
         }
     }
+
+    /// Ignore `signal` (`on`) or take one such request back: `procd` is told
+    /// the sets, and a refusal of it leaves the count as it was.
+    public func ignore<L: ProcLine>(&self, line: &L, signal: Int, on: Bool) unsafe -> Result<Void, WatchError> {
+        borrow var held = self.line.lock() {
+            let changed = try self.signals.ignore(signal, on)
+            if not changed {
+                // A request taken back with none standing asks `procd` nothing.
+                return
+            }
+            let sent = tell_sets(&line, self.ignored, &self.signals, &self.guard_at)
+            let _ = try sent catch {
+                let _ = self.signals.ignore(signal, not on)
+                return WatchError.Procd(error)
+            }
+            return
+        }
+    }
+}
+
+/// Tells `procd` the sets of signals it ends and stops the process by now: the
+/// caller holds the line.
+func tell_sets<L: ProcLine>(line: &L, ignored: UInt64, signals: &Signals, guard_at: &Guard) unsafe -> Result<Void, ProcError> {
+    let held = ignored | signals.ignoring()
+    let watched = signals.watched()
+    send_set(&line, default_set(held) & ~watched, stops_set(held) & ~watched, &guard_at)
 }
 
 /// A request that found nobody (`ESRCH`) did what it was for: the child or the

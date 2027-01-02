@@ -8,7 +8,7 @@ import sosstdproc.marker.{Marks}
 import sosstdproc.procs.{Guard, Procs}
 import sosstdproc.error.{ProcError}
 import sosstdproc.signals.{WatchError}
-import sosstdstart.{default_set}
+import sosstdstart.{default_set, stops_set}
 
 static INT: Int = 2
 static TERM: Int = 15
@@ -18,7 +18,78 @@ func bit(signal: Int) -> UInt64 {
     (1 as UInt64) << ((signal - 1) as UInt64)
 }
 
+static TSTP: Int = 20
+static TTIN: Int = 21
+
+/// A signal ignored by request is out of the sets `procd` acts by, as one the
+/// parent ignored is; the requests count, a watch and an ignore exclude each
+/// other, and what cannot be ignored is refused before anything is sent.
+func ignoring_a_signal() unsafe {
+    let marks = Marks.new()
+    let line = RigLine.new()
+    let p = Procs.new(0, guard_of())
+    check(p.ignore(&line, TTIN, true).is_ok(), "a stop signal is ignored")
+    check((line.stops_of(1) & bit(TTIN)) == 0, "and procd no longer stops the process by it")
+    check((line.stops_of(1) & bit(TSTP)) != 0, "the others still")
+    check(p.is_ignored(TTIN), "the process ignores it")
+    check(p.ignore(&line, INT, true).is_ok(), "so is one that ends it")
+    check((line.default_set_of(1) & bit(INT)) == 0, "procd does not end the process by it")
+    check(p.ignore(&line, INT, true).is_ok(), "twice")
+    check(p.ignore(&line, INT, false).is_ok() && p.is_ignored(INT), "one request taken back leaves the other")
+    check(code_of(&p.watch(&line, INT)) == 2, "a signal that is ignored is not watched")
+    check(p.ignore(&line, INT, false).is_ok() && not p.is_ignored(INT), "the last taken back ends it")
+    check((line.default_set_of(1) & bit(INT)) != 0, "and procd ends the process by it again")
+    check(p.ignore(&line, INT, false).is_ok() && not p.is_ignored(INT), "a request taken back with none standing is nothing")
+    check(p.watch(&line, TERM).is_ok(), "a watch")
+    check(code_of(&p.ignore(&line, TERM, true)) == 2, "keeps a signal from being ignored")
+    check(code_of(&p.ignore(&line, 9, true)) == 1, "SIGKILL is Invalid")
+    check(code_of(&p.ignore(&line, 19, true)) == 1, "SIGSTOP is")
+    check(code_of(&p.ignore(&line, 17, true)) == 1, "SIGCHLD is")
+    check(code_of(&p.ignore(&line, 11, true)) == 1, "a fault's signal is")
+    check(code_of(&p.ignore(&line, 0, true)) == 1, "no signal is")
+    check(code_of(&p.ignore(&line, 65, true)) == 1, "and one past 64")
+    check(p.stop_signals() == (stops_set(0) & ~bit(TTIN)), "the set the client holds is the one procd has")
+    check(line.stops_of(1) == p.stop_signals(), "the stops")
+}
+
+/// What the parent ignored is neither ended by nor stopped by, and a watch of a
+/// stop signal takes it out of the stops.
+func stops_follow_the_sets() unsafe {
+    let marks = Marks.new()
+    let line = RigLine.new()
+    let p = Procs.new(bit(TSTP), guard_of())
+    check(p.stop_signals() == (stops_set(0) & ~bit(TSTP)), "a stop signal the parent ignored is not one")
+    check(p.watch(&line, TTIN).is_ok(), "a watch of one")
+    check(line.stops_of(1) == p.stop_signals() && (line.stops_of(1) & bit(TTIN)) == 0, "takes it out of the stops")
+    p.unwatch(&line, &marks, TTIN)
+    check((line.stops_of(1) & bit(TTIN)) != 0, "and its end puts it back")
+}
+
+/// A request taken back with none standing is nothing: it is answered at once,
+/// asks `procd` nothing, and a `procd` that refuses the next request does not
+/// leave a request that nobody made.
+func taking_back_what_nobody_asked() unsafe {
+    let line = RigLine.new()
+    let p = Procs.new(0, guard_of())
+    check(p.ignore(&line, INT, false).is_ok(), "none standing, none taken back")
+    check(line.calls() == 0, "and procd is asked nothing")
+    check(code_of(&p.ignore(&line, 9, false)) == 1, "a signal that cannot be ignored is still Invalid")
+    line.fail_on(1)
+    check(code_of(&p.ignore(&line, INT, true)) == 4, "a request procd cannot be told of fails")
+    check(not p.is_ignored(INT), "and is not standing")
+    check(p.ignore(&line, INT, false).is_ok(), "so taking it back is nothing")
+    check(line.calls() == 1 && not p.is_ignored(INT), "and nothing stands that nobody asked")
+    check(p.ignore(&line, INT, true).is_ok() && p.is_ignored(INT), "one request stands")
+    line.fail_on(1)
+    check(code_of(&p.ignore(&line, INT, false)) == 4, "taking it back fails when procd cannot be told")
+    check(p.is_ignored(INT), "and it stands as it did")
+    check(p.ignore(&line, INT, false).is_ok() && not p.is_ignored(INT), "taken back")
+}
+
 func main() unsafe {
+    taking_back_what_nobody_asked()
+    ignoring_a_signal()
+    stops_follow_the_sets()
     a_watch_takes_a_signal_out()
     a_refused_set_leaves_no_watch()
     what_comes_off_the_pipe()

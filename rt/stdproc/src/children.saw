@@ -1,15 +1,40 @@
-//! The children whose end a task waits for.
+//! The children whose end or change a task waits for.
 //!
-//! A task that waits for a child's end puts it on this list and then asks `procd`
-//! once, without waiting. `procd` posts `SIGCHLD` at each death and keeps it while
-//! a process's pipe is full, so the signal marks every task on the list and
-//! empties it, and each task asks again. The task lists first and asks after: a
-//! death between the two is the signal's to see, when the task is already on the
-//! list, or the ask's.
+//! `procd` posts `SIGCHLD` to a child's parent at each change of the child: its
+//! end, a stop, a continue. The signal carries the child's pid, and this table
+//! keeps what each pid's signals have said, so that a task that waits asks
+//! `procd` nothing while its child runs, and one question for each signal that
+//! came, whether the task was waiting when it did or not:
 //!
-//! The list has a lock of its own, which is held across no call of `procd`: the
-//! thread that takes the signal off the pipe marks the tasks and asks nothing,
-//! so it is not held up by a spawn.
+//!   - a child that is *known* (made by a spawn here) has a record, which counts
+//!     the signals that came (`came`), those not yet looked at for a change
+//!     (`changes`), and keeps what a look at its end found;
+//!   - a task that waits is listed for a pid on a descriptor, and the `SIGCHLD`
+//!     of that pid marks it and takes it off the list; the others stay;
+//!   - each descriptor remembers the count of signals it was last told of
+//!     (`told`), and is told once for each signal, whoever looks at what it
+//!     said: a wait for the end that is woken by a stop looks, finds the child
+//!     running and waits again, and is not woken again by the same stop. A
+//!     descriptor opened anew has been told of none;
+//!   - the list, the records and what the descriptors were told are under one
+//!     lock, held across no call of `procd`: the thread that takes the signal
+//!     off the pipe marks the tasks and asks nothing, so it is not held up by
+//!     a spawn.
+//!
+//! A task lists first and looks at the record after, so that a signal between
+//! the two is the record's to show, when the task is already listed, or the
+//! listing's.
+//!
+//! **What takes a change.** `take` takes one counted signal of a pid, and the
+//! caller asks `procd` for the one change that signal was for. That request may
+//! find the child's end as well (a stop that was followed by an end), which
+//! reaps it; the end is kept (`ended`), so that every later look says it
+//! without asking and the reap is not made twice.
+//!
+//! **A signal for more than one child.** `procd` keeps a `SIGCHLD` as one bit
+//! while the process's ring is full, which names one sender whatever children
+//! ended; the message says it stands for more (`merged`), and it is counted for
+//! every known child and marks every task.
 
 import sosstdproc.lock.{Cell}
 import sosstdproc.marks.{Marker}
@@ -23,45 +48,172 @@ struct Listed {
     owner: Int,
 }
 
+/// What is known of one child.
+struct Seen {
+    pid: Int,
+    /// Made by a spawn of this process: nothing is asked about it while no
+    /// signal has come. A record that a signal made before the spawn's answer
+    /// is not known yet.
+    known: Bool,
+    /// The `SIGCHLD`s of this pid that came, and those of them `take` has not
+    /// taken.
+    came: Int,
+    changes: Int,
+    /// The child has ended, with `status` (the Linux word), and whether `procd`
+    /// has reaped it already.
+    ended: Bool,
+    status: UInt32,
+    reaped: Bool,
+}
+
+/// How many signals of its pid a descriptor has been told of.
+struct Told {
+    owner: Int,
+    came: Int,
+}
+
+/// What `take` finds.
+public enum Take {
+    /// The child is not one this process made: the caller asks as it did.
+    case Unknown,
+    /// It has ended: the word, said again each time.
+    case Ended(status: UInt32),
+    /// A signal came that has not been looked at: ask for its change.
+    case Ask,
+    /// Nothing has come.
+    case Nothing,
+}
+
+/// What a look at the end found, when it was made.
+public enum Found {
+    case Running,
+    case Ended(status: UInt32, reaped: Bool),
+}
+
+struct Tables: NoCopy {
+    list: Vector<Listed>,
+    seen: Vector<Seen>,
+    told: Vector<Told>,
+    /// The signals that named no child made here: one of a child not made yet
+    /// (its spawn has not answered), or one that stands for several. A spawn
+    /// reads it before its first request, and a child whose record begins after
+    /// it has moved begins with a signal not looked at.
+    strays: Int,
+}
+
 public struct Children: NoCopy {
-    private list: Cell<Vector<Listed>>,
+    private cell: Cell<Tables>,
+}
+
+func fresh(pid: Int) -> Seen {
+    Seen(pid: pid, known: false, came: 0, changes: 0, ended: false, status: 0, reaped: false)
+}
+
+func find(t: &Tables, pid: Int) -> Int {
+    var i = 0
+    while i < t.seen.len() {
+        if t.seen[i].pid == pid {
+            return i
+        }
+        i = i + 1
+    }
+    -1
+}
+
+/// The record of `pid`, made when it is not there.
+func record(t: &var Tables, pid: Int) -> Int {
+    let at = find(&t, pid)
+    if at >= 0 {
+        return at
+    }
+    try t.seen.push(fresh(pid)) catch { return -1 }
+    return t.seen.len() - 1
+}
+
+/// The place of descriptor `owner` in what descriptors were told, made when it
+/// is not there.
+func told_at(t: &var Tables, owner: Int) -> Int {
+    var i = 0
+    while i < t.told.len() {
+        if t.told[i].owner == owner {
+            return i
+        }
+        i = i + 1
+    }
+    try t.told.push(Told(owner: owner, came: 0)) catch { return -1 }
+    return t.told.len() - 1
+}
+
+/// Whether descriptor `owner`, which waits for `pid`, is to be told now: the
+/// child has ended, or a signal has come that it was not told of. Telling it is
+/// remembered, so that the same signal does not tell it again.
+func tell(t: &var Tables, owner: Int, pid: Int) -> Bool {
+    let at = find(&t, pid)
+    if at < 0 {
+        return false
+    }
+    if owner < 0 {
+        return t.seen[at].ended || t.seen[at].came > 0
+    }
+    let k = told_at(&var t, owner)
+    if k < 0 {
+        return t.seen[at].ended || t.seen[at].came > 0
+    }
+    if t.seen[at].ended {
+        t.told[k].came = t.seen[at].came
+        return true
+    }
+    if t.seen[at].came > t.told[k].came {
+        t.told[k].came = t.seen[at].came
+        return true
+    }
+    return false
 }
 
 extension Children {
     public static func new() unsafe -> Children {
-        Children(list: Cell.new(Vector<Listed>()))
+        Children(cell: Cell.new(Tables(list: Vector<Listed>(), seen: Vector<Seen>(), told: Vector<Told>(), strays: 0)))
     }
 
-    /// Put the task of `token`, which waits for child `pid`'s end on the
-    /// descriptor `owner`, on the list. A task is on it once, and a descriptor
-    /// has one entry: a later wait of the same token, or of the same descriptor
-    /// under another key, takes its place.
+    /// Put the task of `token`, which waits for child `pid` on the descriptor
+    /// `owner`, on the list. A task is on it once, and a descriptor has one
+    /// entry: a later wait of the same token, or of the same descriptor under
+    /// another key, takes its place.
     public func list(&self, pid: Int, token: Int, owner: Int) unsafe -> Result<Void, AllocError> {
-        borrow var l = self.list.lock() {
-            var i = l.len()
+        borrow var t = self.cell.lock() {
+            var i = t.list.len()
             while i > 0 {
                 i = i - 1
-                if l[i].token == token || (owner >= 0 && l[i].owner == owner) {
-                    let last = l.len() - 1
-                    l.swap(i, last)
-                    let _ = l.pop()
+                if t.list[i].token == token || (owner >= 0 && t.list[i].owner == owner) {
+                    let last = t.list.len() - 1
+                    t.list.swap(i, last)
+                    let _ = t.list.pop()
                 }
             }
-            try l.push(Listed(pid: pid, token: token, owner: owner))
+            try t.list.push(Listed(pid: pid, token: token, owner: owner))
             return
         }
     }
 
     /// The descriptor `owner` is closed: its entry goes.
     public func unlist_owner(&self, owner: Int) unsafe {
-        borrow var l = self.list.lock() {
-            var i = l.len()
+        borrow var t = self.cell.lock() {
+            var k = t.told.len()
+            while k > 0 {
+                k = k - 1
+                if t.told[k].owner == owner {
+                    let last = t.told.len() - 1
+                    t.told.swap(k, last)
+                    let _ = t.told.pop()
+                }
+            }
+            var i = t.list.len()
             while i > 0 {
                 i = i - 1
-                if l[i].owner == owner {
-                    let last = l.len() - 1
-                    l.swap(i, last)
-                    let _ = l.pop()
+                if t.list[i].owner == owner {
+                    let last = t.list.len() - 1
+                    t.list.swap(i, last)
+                    let _ = t.list.pop()
                 }
             }
         }
@@ -69,39 +221,189 @@ extension Children {
 
     /// The task of `token` waits no longer.
     public func unlist(&self, token: Int) unsafe {
-        borrow var l = self.list.lock() {
-            var i = l.len()
+        borrow var t = self.cell.lock() {
+            var i = t.list.len()
             while i > 0 {
                 i = i - 1
-                if l[i].token == token {
-                    let last = l.len() - 1
-                    l.swap(i, last)
-                    let _ = l.pop()
+                if t.list[i].token == token {
+                    let last = t.list.len() - 1
+                    t.list.swap(i, last)
+                    let _ = t.list.pop()
                 }
             }
         }
     }
 
-    /// A `SIGCHLD` has come off the signal pipe: mark every task on the list, in
-    /// place and under the list's lock, and empty it. The tasks ask again. Answers
-    /// how many were marked. A mark takes no lock of this list and needs no
-    /// memory: it is a delivery to the reactor, whose table takes no lock of any
-    /// list, so the locks are taken in one order, the list's and then the table's.
-    public func arrived<M: Marker>(&self, m: &M) unsafe -> Int {
-        borrow var l = self.list.lock() {
-            let n = l.len()
-            var i = 0
-            while i < n {
-                m.mark(l[i].token)
-                i = i + 1
+    /// A `SIGCHLD` of child `pid` has come off the signal pipe: it is counted
+    /// for the pid, and the tasks listed for it are marked, in place and under
+    /// the lock, and taken off the list. The tasks look again. A signal that
+    /// names no pid (`pid` below 1) marks every task.
+    ///
+    /// One that `procd` kept as a bit while the ring was full, and that another
+    /// child's took in (`merged`), names the latest of several: it is counted
+    /// for every child made here, and marks every task. A signal of a pid that
+    /// has no record (a child whose spawn has not answered, or one that was
+    /// reaped already) and a merged one may be for a child not made yet: they
+    /// raise `strays` and make no record.
+    ///
+    /// Answers how many tasks were marked. A mark takes no lock of this table
+    /// and needs no memory: it is a delivery to the reactor, whose table takes
+    /// no lock of any list, so the locks are taken in one order, this table's
+    /// and then the reactor's.
+    public func arrived_from<M: Marker>(&self, m: &M, pid: Int, merged: Bool) unsafe -> Int {
+        borrow var t = self.cell.lock() {
+            if merged {
+                var k = 0
+                while k < t.seen.len() {
+                    if t.seen[k].known {
+                        t.seen[k].changes = t.seen[k].changes + 1
+                        t.seen[k].came = t.seen[k].came + 1
+                    }
+                    k = k + 1
+                }
             }
-            l.clear()
-            return n
+            if merged {
+                t.strays = t.strays + 1
+            }
+            if pid >= 1 {
+                let at = find(&t, pid)
+                if at >= 0 && t.seen[at].known {
+                    if not merged {
+                        t.seen[at].changes = t.seen[at].changes + 1
+                        t.seen[at].came = t.seen[at].came + 1
+                    }
+                } else if not merged {
+                    t.strays = t.strays + 1
+                }
+            }
+            var marked = 0
+            var i = t.list.len()
+            while i > 0 {
+                i = i - 1
+                if merged || pid < 1 || t.list[i].pid == pid {
+                    // The descriptor is told of every signal that has come.
+                    let owner = t.list[i].owner
+                    let listed_pid = t.list[i].pid
+                    let _ = tell(&var t, owner, listed_pid)
+                    m.mark(t.list[i].token)
+                    marked = marked + 1
+                    let last = t.list.len() - 1
+                    t.list.swap(i, last)
+                    let _ = t.list.pop()
+                }
+            }
+            return marked
         }
+    }
+
+    /// Every task on the list is marked and the list is emptied, as a signal of
+    /// no pid does.
+    public func arrived<M: Marker>(&self, m: &M) unsafe -> Int {
+        self.arrived_from(&m, 0, false)
     }
 
     /// How many tasks are on the list.
     public func listed(&self) unsafe -> Int {
-        borrow var l = self.list.lock() { l.len() }
+        borrow var t = self.cell.lock() { t.list.len() }
+    }
+
+    /// How many signals named no child made here (see `arrived_from`).
+    public func strays(&self) unsafe -> Int {
+        borrow var t = self.cell.lock() { t.strays }
+    }
+
+    /// How many children have a record.
+    public func records(&self) unsafe -> Int {
+        borrow var t = self.cell.lock() { t.seen.len() }
+    }
+
+    /// Child `pid` was made here, by a spawn that read `strays` as `mark`
+    /// before its first request. When the count has moved since, a signal may
+    /// have been the child's, and the record begins with one that is not looked
+    /// at. A record that cannot be made leaves the child unknown, which is
+    /// asked about as any pid is.
+    public func know(&self, pid: Int, mark: Int) unsafe {
+        borrow var t = self.cell.lock() {
+            let at = record(&var t, pid)
+            if at >= 0 {
+                t.seen[at].known = true
+                if t.strays > mark {
+                    t.seen[at].came = 1
+                    t.seen[at].changes = 1
+                }
+            }
+        }
+    }
+
+    /// Whether nothing is to be asked of `procd` for a task listed for `pid`:
+    /// the child is one this process made. With `true` the task is marked when
+    /// a signal has come, and the caller goes no further.
+    public func known(&self, pid: Int) unsafe -> Bool {
+        borrow var t = self.cell.lock() {
+            let at = find(&t, pid)
+            at >= 0 && t.seen[at].known
+        }
+    }
+
+    /// Whether descriptor `owner`, waiting for `pid`, is told now: the child
+    /// has ended, or a signal came that the descriptor was not told of. It is
+    /// told once for each signal, whoever looks at what it said.
+    public func tells(&self, pid: Int, owner: Int) unsafe -> Bool {
+        borrow var t = self.cell.lock() { tell(&var t, owner, pid) }
+    }
+
+    /// The look at `pid`'s end found that it has ended, with `status`, and
+    /// whether `procd` has reaped it.
+    public func ended(&self, pid: Int, status: UInt32, reaped: Bool) unsafe {
+        borrow var t = self.cell.lock() {
+            let at = find(&t, pid)
+            if at < 0 {
+                return
+            }
+            t.seen[at].ended = true
+            t.seen[at].status = status
+            t.seen[at].reaped = t.seen[at].reaped || reaped
+        }
+    }
+
+    /// What is known of the end of `pid`, without asking.
+    public func found(&self, pid: Int) unsafe -> Found {
+        borrow var t = self.cell.lock() {
+            let at = find(&t, pid)
+            if at >= 0 && t.seen[at].ended {
+                return Found.Ended(t.seen[at].status, t.seen[at].reaped)
+            }
+            return Found.Running
+        }
+    }
+
+    /// The look at the changes of `pid`: takes one counted signal.
+    public func take(&self, pid: Int) unsafe -> Take {
+        borrow var t = self.cell.lock() {
+            let at = find(&t, pid)
+            if at < 0 || not t.seen[at].known {
+                return Take.Unknown
+            }
+            if t.seen[at].ended {
+                return Take.Ended(t.seen[at].status)
+            }
+            if t.seen[at].changes > 0 {
+                t.seen[at].changes = t.seen[at].changes - 1
+                return Take.Ask
+            }
+            return Take.Nothing
+        }
+    }
+
+    /// The child has been reaped: its record goes.
+    public func forget(&self, pid: Int) unsafe {
+        borrow var t = self.cell.lock() {
+            let at = find(&t, pid)
+            if at >= 0 {
+                let last = t.seen.len() - 1
+                t.seen.swap(at, last)
+                let _ = t.seen.pop()
+            }
+        }
     }
 }

@@ -15,9 +15,10 @@
 //! made by the thread that calls the seam.
 
 import nsproto.{FileKind, NsErr, Request}
-import procproto.{ARG_MAX, Errno, FD_ROOM, FLAG_EXEC, FLAG_SETPGROUP, FLAG_SETSID, FdKind, ProcBody, ProcOp, ProcRequest, Reply}
+import procproto.{ARG_MAX, Errno, FD_ROOM, FLAG_EXEC, FLAG_FOREGROUND, FRONT_FD, FLAG_SETPGROUP, FLAG_SETSID, FdKind, ProcBody, ProcOp, ProcRequest, Reply}
 import sos.{Memory, PipeAreas, PipeMsg, PipeHandles, PipeReply, PipeOutlet, SosStatus}
 import sosstd.core.{Core, Lease}
+import sosstd.terminal.{terminal_group}
 import sosstd.kernel.{Conn, Failure, Opened, Target}
 import sosstd.meta.{Access, OpenFlags}
 import procproto.{SCRIPT_READ_MAX}
@@ -50,6 +51,7 @@ static FLAG_NEW_GROUP: Int = 2
 static FLAG_NEW_SESSION: Int = 4
 static FLAG_JOIN_GROUP: Int = 8
 static FLAG_IGNORE: Int = 16
+static FLAG_FRONT: Int = 32
 
 static STREAM_INHERIT: Int = -1
 static STREAM_NULL: Int = -2
@@ -553,16 +555,18 @@ func ignored_set(word: Int) -> Result<UInt64, Int> {
     return (word as UInt64) >> 1
 }
 
-/// A launch, from the twelve words of `request`, of which the eleventh and
-/// twelfth are read when the flags say so. A child that is in front of the
-/// terminal before it runs (the ABI's flag 32) is refused as a flag that is not
-/// known: `procd` gives a process its pid, and with it a group of its own, as it
-/// starts it, so nothing here can put the group in front before the child runs.
+/// A launch, from the thirteen words of `request`, of which the eleventh,
+/// twelfth and thirteenth are read when the flags say so. A child that is in
+/// front of the terminal before it runs (the ABI's flag 32) puts its own group
+/// there itself, before `main`, through the terminal's description that the
+/// launch gives it at `FRONT_FD` (`procd` makes the group as it starts the
+/// child, so no one else can): a launch that fails has started nothing and has
+/// moved nothing. The group is the one it leads or the one it joins.
 @export("__saw_rt_proc_start")
 func rt_proc_start(request: UnsafePointer<Int>) unsafe -> Int {
     let words = request
     let flags = words[9]
-    let known = FLAG_NO_INHERIT | FLAG_NEW_GROUP | FLAG_NEW_SESSION | FLAG_JOIN_GROUP | FLAG_IGNORE
+    let known = FLAG_NO_INHERIT | FLAG_NEW_GROUP | FLAG_NEW_SESSION | FLAG_JOIN_GROUP | FLAG_IGNORE | FLAG_FRONT
     if (flags & ~known) != 0 {
         return answer(TAG_INVALID, 0)
     }
@@ -570,6 +574,11 @@ func rt_proc_start(request: UnsafePointer<Int>) unsafe -> Int {
     let joins = (flags & FLAG_JOIN_GROUP) != 0
     if joins && (leads || words[10] < 1) {
         return answer(TAG_INVALID, 0)
+    }
+    if (flags & FLAG_FRONT) != 0 {
+        if not (leads || joins) || (flags & FLAG_NEW_SESSION) != 0 || words[12] < 0 {
+            return answer(TAG_INVALID, 0)
+        }
     }
     var held = Vector<Held>()
     let launched = launch(words, flags, false, &var held)
@@ -625,11 +634,25 @@ func launch(words: UnsafePointer<Int>, flags: Int, replace: Bool, held: &var Vec
         if number >= FD_ROOM {
             return answer(TAG_BAD_DESCRIPTOR, 0)
         }
-        if numbers.contains(&number) {
+        if numbers.contains(&number) || ((flags & FLAG_FRONT) != 0 && number == FRONT_FD) {
             return answer(TAG_INVALID, 0)
         }
         try numbers.push(number) catch { return answer(TAG_EXHAUSTED, 0) }
         at = at + 1
+    }
+    // The terminal, asked about before anything is held or started: what is no
+    // terminal is the launch's failure, and the front is read only, not moved.
+    if (flags & FLAG_FRONT) != 0 {
+        match terminal_group(&core()[0], words[12]) {
+            case Ok(_) -> {},
+            case Err(said) -> {
+                let tag = 0 - said.status
+                if tag == TAG_BAD_DESCRIPTOR || tag == TAG_INVALID {
+                    return answer(tag, 0)
+                }
+                return answer(EXEC_FAILED_BIAS + tag, 0)
+            },
+        }
     }
     try hold_stream(0, words[4], 0, &var held) catch { return answer(error, 0) }
     try hold_stream(1, words[5], 1, &var held) catch { return answer(error, 0) }
@@ -649,6 +672,9 @@ func launch(words: UnsafePointer<Int>, flags: Int, replace: Bool, held: &var Vec
     while at < count {
         try hold_one(pairs[2 * at + 1], pairs[2 * at], &var held) catch { return answer(error, 0) }
         at = at + 1
+    }
+    if (flags & FLAG_FRONT) != 0 {
+        try hold_one(FRONT_FD, words[12], &var held) catch { return answer(error, 0) }
     }
     // The directory, the environment and the program.
     let c = core()
@@ -712,6 +738,9 @@ func launch(words: UnsafePointer<Int>, flags: Int, replace: Bool, held: &var Vec
     } else if (flags & FLAG_JOIN_GROUP) != 0 {
         spawn_flags = FLAG_SETPGROUP
         pgroup = words[10]
+    }
+    if (flags & FLAG_FRONT) != 0 {
+        spawn_flags = spawn_flags | FLAG_FOREGROUND
     }
     var spec = SpawnSpec(image: image, args: strings_of(words[1] as UInt), env: move envs,
                          cwd: dir.copy(), fds: move fds,
@@ -803,16 +832,38 @@ func rt_proc_exit_status(pid: Int) unsafe -> Int {
     }
 }
 
-/// What happened to a child that has not been said. No child of this system
-/// stops or goes on, so the one change is its end, which is said as
-/// `__saw_rt_proc_exit_status` says it, each time.
+/// What happened to a child that has not been said, as `__saw_rt_proc_change`
+/// answers: its end each time, as `__saw_rt_proc_exit_status` says it, `512 +
+/// n` for the stop by signal `n` and `1024` for a continue, each said once, and
+/// `2048` for nothing yet: the descriptor of the child's end tells of a change
+/// as it tells of an end. `procd` is asked once for each `SIGCHLD` of the child
+/// and not otherwise, so nothing is asked while it runs.
 @export("__saw_rt_proc_change")
 func rt_proc_change(pid: Int) unsafe -> Int {
-    if pid < 1 {
+    if pid < 1 || pid > 2147483647 {
         return answer(TAG_INVALID, 0)
     }
-    rt_proc_exit_status(pid)
+    let line = PortLine()
+    match port()[0].procs.change(&line, pid) {
+        case Ok(change) -> {
+            match change {
+                case Running -> return answer(TAG_WOULD_BLOCK, 0),
+                case Nothing -> return CHANGE_EVENTS,
+                case Ended(word) -> return status_answer(&ChildState.Ended(word)),
+                case Stopped(signal) -> return CHANGE_STOPPED + signal,
+                case Continued -> return CHANGE_CONTINUED,
+            }
+        },
+        case Err(e) -> return answer(proc_tag(&e), proc_code(&e)),
+    }
 }
+
+/// What `__saw_rt_proc_change` adds to the signal that stopped a child, says of
+/// one that went on, and says of nothing yet when the child's descriptor tells
+/// of a change.
+static CHANGE_STOPPED: Int = 512
+static CHANGE_CONTINUED: Int = 1024
+static CHANGE_EVENTS: Int = 2048
 
 @export("__saw_rt_proc_reap")
 func rt_proc_reap(pid: Int) unsafe -> Int {

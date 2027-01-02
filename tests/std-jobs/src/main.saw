@@ -1,0 +1,190 @@
+// What a job-control shell asks of the library: a child that leads a group of
+// its own and starts in the front of the terminal, a child's stop and continue
+// told once each, the first of several children to change, the terminal's
+// settings taken and put back by value, and a signal ignored for a while. With
+// an argument it is the child that mode names.
+
+import std.env.{Env}
+import std.file.{File}
+import std.path.{Path}
+import std.process.{Child, ChildStatus, Command, Process}
+import std.signal.{IgnoredSignal, Signal, SystemSignal}
+import std.systemerror.{SystemError}
+import std.terminal.{Terminal}
+
+func named(name: String) -> SystemSignal {
+    SystemSignal.named(name)!
+}
+
+func console() -> Result<File, SystemError> {
+    File.open(Path("/dev/console"))
+}
+
+/// A child of this program in a group of its own, run as `mode`.
+func job(mode: String) -> Command {
+    var command = Command(program: "/bin/jobs")
+    try! command.arg(mode)
+    command.new_process_group()
+    move command
+}
+
+func says(status: &ChildStatus) -> String {
+    match status {
+        case Running -> "goes on",
+        case Stopped(signal) -> {
+            let name = signal.name() ?? "?"
+            return "stopped by {name}"
+        },
+        case Ended(_) -> "ended",
+    }
+}
+
+/// The child that starts in the front asks whose group is in front: its own.
+func child_front() -> Result<Int, SystemError> {
+    let tty = try console()
+    guard let held = try Terminal.of(&tty) else {
+        print("front: no terminal")
+        return 1
+    }
+    let me = try Process.identity()
+    let front = try held.foreground_group()
+    print("front: the child's group is in front {}", front == me.group)
+    return 0
+}
+
+/// The second program of a pipeline asks whose group is in front: the first's,
+/// which it joined, and its own.
+func child_joined() -> Result<Int, SystemError> {
+    let tty = try console()
+    guard let held = try Terminal.of(&tty) else {
+        print("pipeline: no terminal")
+        return 1
+    }
+    let leader = (try Env.argument(2)).to_int() ?? -1
+    let me = try Process.identity()
+    let front = try held.foreground_group()
+    print("pipeline: the second program's group is the first's and in front {}",
+          front == me.group && me.group == leader)
+    return 0
+}
+
+/// `a | b` at a prompt: both start in front, the second in the group of the
+/// first.
+func pipeline() -> Result<Void, SystemError> {
+    let tty = try console()
+    guard let held = try Terminal.of(&tty) else {
+        print("pipeline: no terminal")
+        return
+    }
+    let mine = try held.foreground_group()
+    var first = job("spin")
+    try first.in_foreground(of: &held)
+    let head = try first.spawn()
+    var second = Command(program: "/bin/jobs")
+    try! second.arg("joined")
+    try! second.arg("{head.pid()}")
+    try second.in_foreground(of: &held)
+    let tail = try second.spawn(in_group_of: &head)
+    let _ = try tail.wait()
+    let _ = try head.kill()
+    try held.set_foreground_group(mine)
+    print("pipeline: back to the shell's {}", (try held.foreground_group()) == mine)
+    return
+}
+
+func front() -> Result<Void, SystemError> {
+    let tty = try console()
+    guard let held = try Terminal.of(&tty) else {
+        print("front: no terminal")
+        return
+    }
+    let mine = try held.foreground_group()
+    var command = job("front")
+    try command.in_foreground(of: &held)
+    let child = try command.spawn()
+    let _ = try child.wait()
+    // The front is not the child's to give back: its group ended with it.
+    try held.set_foreground_group(mine)
+    print("front: back to the shell's {}", (try held.foreground_group()) == mine)
+    return
+}
+
+func stops() -> Result<Void, SystemError> {
+    let child = try job("spin").spawn()
+    let group = child.pid()
+    try Process.signal_group(group, named("STOP"))
+    let first = try child.wait_change()
+    print("stops: the child {}", says(&first))
+    try Process.signal_group(group, named("CONT"))
+    let second = try child.wait_change()
+    print("stops: the child {}", says(&second))
+    try Process.signal_group(group, named("STOP"))
+    let third = try child.wait_change()
+    print("stops: the child {} again", says(&third))
+    let _ = try child.kill()
+    print("stops: killed while stopped")
+    return
+}
+
+func first_of_two() -> Result<Void, SystemError> {
+    let one = try job("spin").spawn()
+    let two = try job("spin").spawn()
+    try Process.signal_group(two.pid(), named("STOP"))
+    var both: Vector<Child> = []
+    try! both.push(move one)
+    try! both.push(move two)
+    let changed = try Child.wait_first_change(&both[..])
+    print("first: child {} {}", changed.index, says(&changed.status))
+    let _ = try both[0].kill()
+    let _ = try both[1].kill()
+    print("first: both ended")
+    return
+}
+
+func settings() -> Result<Void, SystemError> {
+    let tty = try console()
+    guard let held = try Terminal.of(&tty) else {
+        print("settings: no terminal")
+        return
+    }
+    let kept = try held.settings()
+    try held.apply(&kept)
+    print("settings: taken and put back")
+    return
+}
+
+func ignoring() -> Result<Void, SystemError> {
+    print("ignore: before {}", Signal.TerminalStop.is_ignored())
+    let _guard = try IgnoredSignal.ignore(named("TSTP"))
+    print("ignore: while held {}", Signal.TerminalStop.is_ignored())
+    return
+}
+
+func main() -> Int {
+    match Env.argument(1) {
+        case Ok(mode) -> {
+            if mode == "front" {
+                return try child_front() catch {
+                    print("front: {}", error)
+                    2
+                }
+            }
+            if mode == "joined" {
+                return try child_joined() catch {
+                    print("pipeline: {}", error)
+                    2
+                }
+            }
+            // A program that computes for ever.
+            while { }
+        },
+        case Err(_) -> {},
+    }
+    try front() catch { print("front: {}", error) }
+    try pipeline() catch { print("pipeline: {}", error) }
+    try stops() catch { print("stops: {}", error) }
+    try first_of_two() catch { print("first: {}", error) }
+    try settings() catch { print("settings: {}", error) }
+    try ignoring() catch { print("ignore: {}", error) }
+    0
+}

@@ -1,0 +1,90 @@
+// The start of a process that asked to be in the front of the terminal: its
+// group is made the front before `Default` is sent, and the requests it makes
+// are the ones the fake line saw.
+
+import procproto.{ProcOp}
+import sosstdproc.error.{ProcError}
+import sosstdproc.fake.{RigLine}
+import sosstdproc.harness.{check}
+import sosstdproc.procs.{Guard, Procs, Seat, StartError}
+import sosstdstart.{stops_set}
+
+/// A terminal that says how many requests `procd` had been sent when the front
+/// was asked for.
+struct Terminal {
+    line: UInt,
+    asked: Atomic<Int>,
+    taken: Atomic<Int>,
+    group: Atomic<Int>,
+    works: Bool,
+}
+
+extension Terminal: NoCopy {}
+
+extension Terminal: Seat {
+    func take_front(&self, group: Int) unsafe -> Bool {
+        let line = self.line as UnsafeConstPointer<RigLine>
+        self.asked.store(self.asked.load() + 1)
+        self.taken.store(line[0].calls())
+        self.group.store(group)
+        self.works
+    }
+}
+
+func terminal(line: &RigLine, works: Bool) unsafe -> Terminal {
+    Terminal(line: ((&line) as UnsafeConstPointer<RigLine>) as UInt, asked: Atomic(0), taken: Atomic(-1),
+             group: Atomic(0), works: works)
+}
+
+func guard_of() -> Guard {
+    Guard(at: 0x1000, stack: 0x2000, len: 0x1000)
+}
+
+func main() unsafe {
+    the_front_comes_before_default()
+    no_front_asked_for()
+    a_refused_front_sends_nothing()
+    no_procd_is_no_failure()
+}
+
+func the_front_comes_before_default() unsafe {
+    let line = RigLine.new()
+    let seat = terminal(&line, true)
+    var p = Procs.new(0, guard_of())
+    check(p.start(&line, &seat, true, 7, 0, guard_of()).is_ok(), "the start goes")
+    check(seat.asked.load() == 1 && seat.group.load() == 7, "the front was asked for, for the group")
+    check(seat.taken.load() == 0, "when procd had been sent nothing")
+    let trail = line.trail()
+    check(trail.len() == 1 && trail[0] == (ProcOp.Default as Int), "and Default is the request that follows")
+    check(line.stops_of(1) == stops_set(0), "with the process's stops")
+}
+
+func no_front_asked_for() unsafe {
+    let line = RigLine.new()
+    let seat = terminal(&line, true)
+    var p = Procs.new(0, guard_of())
+    check(p.start(&line, &seat, false, 7, 0, guard_of()).is_ok(), "a process that asked for none starts")
+    check(seat.asked.load() == 0, "and asks for none")
+    check(line.calls() == 1, "Default is sent")
+}
+
+func a_refused_front_sends_nothing() unsafe {
+    let line = RigLine.new()
+    let seat = terminal(&line, false)
+    var p = Procs.new(0, guard_of())
+    match p.start(&line, &seat, true, 7, 0, guard_of()) {
+        case Err(e) -> check(match e { case Front -> true, case _ -> false }, "the refusal says it was the front"),
+        case Ok(_) -> check(false, "a group that is not put in front is no start"),
+    }
+    check(seat.asked.load() == 1, "it was asked once")
+    check(line.calls() == 0, "and procd was told nothing")
+}
+
+func no_procd_is_no_failure() unsafe {
+    let line = RigLine.new()
+    line.make_absent()
+    let seat = terminal(&line, true)
+    var p = Procs.new(0, guard_of())
+    check(p.start(&line, &seat, true, 7, 0, guard_of()).is_ok(), "a process that has no procd has the front and no Default to send")
+    check(seat.asked.load() == 1, "it asked")
+}

@@ -1,0 +1,278 @@
+// What happened to a child that has not been said (`Procs.change`): a stop and
+// a continue once, an end each time, asked of `procd` once for each `SIGCHLD`
+// of the child and never while nothing came; the descriptor that tells of a
+// change (`listen`) is marked by the signal of its own child alone.
+
+import procproto.{Errno}
+import sosstdproc.fake.{RigLine}
+import sosstdproc.line.{ProcLine}
+import sosstdproc.harness.{check}
+import sosstdproc.marker.{Marks}
+import sosstdproc.procs.{Change, NoBetween, Procs, Guard}
+import sosstdproc.{text, ChildFd, SpawnSpec}
+
+static STOP: Int = 19
+static CONT: Int = 18
+
+func spec() -> SpawnSpec {
+    var args = Vector<Vector<UInt8>>()
+    try! args.push(text("prog"))
+    SpawnSpec(image: 1, args: move args, env: Vector<Vector<UInt8>>(), cwd: text("/"), fds: Vector<ChildFd>(),
+              flags: 0, pgroup: 0, umask: 18, ignored: 0)
+}
+
+func procs() -> Procs {
+    Procs.new(0, Guard(at: 0, stack: 0, len: 0))
+}
+
+/// 0 nothing, 1 a stop (with its signal in `signal`), 2 a continue, 3 an end,
+/// 4 a child that runs and is asked about as for its end.
+func kind(c: &Change) -> Int {
+    match c {
+        case Nothing -> 0,
+        case Stopped(_) -> 1,
+        case Continued -> 2,
+        case Ended(_) -> 3,
+        case Running -> 4,
+    }
+}
+
+func stopped_by(c: &Change) -> Int {
+    match c {
+        case Stopped(signal) -> signal,
+        case _ -> 0,
+    }
+}
+
+func main() unsafe {
+    nothing_is_asked_while_it_runs()
+    one_request_for_each_signal()
+    a_stop_and_a_continue_between_two_looks()
+    several_children_cost_one_request_for_each_that_changed()
+    an_end_is_said_each_time_and_asked_once()
+    an_end_after_a_stop()
+    a_signal_between_the_look_and_the_wait()
+    a_task_that_waits_for_the_end_is_woken_once_by_a_stop()
+    the_signal_of_another_child_wakes_nobody()
+    a_stop_taken_by_one_asker_is_not_said_to_the_next()
+    a_signal_that_stands_for_two_children_wakes_both()
+}
+
+func nothing_is_asked_while_it_runs() unsafe {
+    let line = RigLine.new()
+    let p = procs()
+    let marks = Marks.new()
+    let pid = try! p.spawn(&line, &spec())
+    var none = NoBetween()
+    try! p.listen(&line, &marks, pid, 100, 100, &var none)
+    check(kind(&try! p.change(&line, pid)) == 0, "a child that runs has nothing to say, and the descriptor will")
+    check(kind(&try! p.change(&line, pid)) == 0, "each time")
+    check(line.waits() == 0, "procd was asked nothing")
+    check(marks.total() == 0 && p.children.listed() == 1, "the task waits")
+    check(line.feed(&p.children, &marks) == 0, "no signal has come")
+}
+
+func one_request_for_each_signal() unsafe {
+    let line = RigLine.new()
+    let p = procs()
+    let marks = Marks.new()
+    let pid = try! p.spawn(&line, &spec())
+    var none = NoBetween()
+    let _ = try! p.change(&line, pid)
+    try! p.listen(&line, &marks, pid, 100, 100, &var none)
+    line.send_to(pid, STOP)
+    check(line.feed(&p.children, &marks) == 1 && marks.count_of(100) == 1, "a stop's SIGCHLD marks the task")
+    let first = try! p.change(&line, pid)
+    check(kind(&first) == 1 && stopped_by(&first) == STOP, "the stop is said, with its signal")
+    check(line.waits() == 1, "after one request")
+    check(kind(&try! p.change(&line, pid)) == 0, "and once")
+    check(line.waits() == 1, "with no request more")
+    line.send_to(pid, CONT)
+    let _ = line.feed(&p.children, &marks)
+    check(kind(&try! p.change(&line, pid)) == 2, "a continue is said")
+    check(line.waits() == 2, "after one request more")
+    line.send_to(pid, STOP)
+    let _ = line.feed(&p.children, &marks)
+    let third = try! p.change(&line, pid)
+    check(kind(&third) == 1 && stopped_by(&third) == STOP, "a second stop is said as the first was")
+    check(line.waits() == 3, "after one")
+}
+
+func a_stop_and_a_continue_between_two_looks() unsafe {
+    let line = RigLine.new()
+    let p = procs()
+    let marks = Marks.new()
+    let pid = try! p.spawn(&line, &spec())
+    let _ = try! p.change(&line, pid)
+    line.send_to(pid, STOP)
+    line.send_to(pid, CONT)
+    check(line.feed(&p.children, &marks) == 2, "two signals came")
+    check(kind(&try! p.change(&line, pid)) == 2, "the look finds the continue, which is the later")
+    check(kind(&try! p.change(&line, pid)) == 0, "and the stop is not said after it")
+    check(line.waits() == 2, "one request for each signal")
+    check(kind(&try! p.change(&line, pid)) == 0, "then none")
+    check(line.waits() == 2, "is asked")
+}
+
+func several_children_cost_one_request_for_each_that_changed() unsafe {
+    let line = RigLine.new()
+    let p = procs()
+    let marks = Marks.new()
+    let a = try! p.spawn(&line, &spec())
+    let b = try! p.spawn(&line, &spec())
+    let c = try! p.spawn(&line, &spec())
+    var none = NoBetween()
+    try! p.listen(&line, &marks, a, 1, 1, &var none)
+    try! p.listen(&line, &marks, b, 2, 2, &var none)
+    try! p.listen(&line, &marks, c, 3, 3, &var none)
+    let _ = try! p.change(&line, a)
+    let _ = try! p.change(&line, b)
+    let _ = try! p.change(&line, c)
+    check(line.waits() == 0, "a look at three that run asks nothing")
+    line.send_to(b, STOP)
+    let _ = line.feed(&p.children, &marks)
+    check(marks.count_of(2) == 1 && marks.count_of(1) == 0 && marks.count_of(3) == 0,
+          "only the task that waits for the child that changed is marked")
+    check(p.children.listed() == 2, "the others stay listed")
+    check(kind(&try! p.change(&line, a)) == 0 && kind(&try! p.change(&line, c)) == 0, "the others have nothing")
+    check(kind(&try! p.change(&line, b)) == 1, "and the one that changed says it")
+    check(line.waits() == 1, "one request for the one")
+    line.send_to(a, STOP)
+    line.send_to(c, STOP)
+    let _ = line.feed(&p.children, &marks)
+    let _ = try! p.change(&line, a)
+    let _ = try! p.change(&line, b)
+    let _ = try! p.change(&line, c)
+    check(line.waits() == 3, "two more changed, two more asked")
+}
+
+func an_end_is_said_each_time_and_asked_once() unsafe {
+    let line = RigLine.new()
+    let p = procs()
+    let marks = Marks.new()
+    let pid = try! p.spawn(&line, &spec())
+    let _ = try! p.change(&line, pid)
+    line.exit(pid, 3)
+    let _ = line.feed(&p.children, &marks)
+    check(kind(&try! p.change(&line, pid)) == 3, "an end is said")
+    check(line.waits() == 1, "after one request, which reaped the child")
+    check(kind(&try! p.change(&line, pid)) == 3, "and again")
+    check(kind(&try! p.change(&line, pid)) == 3, "and again")
+    check(line.waits() == 1, "with none asked")
+    match try! p.status(&line, pid) {
+        case Ended(word) -> check(((word >> 8) & 0xFF) == 3, "its status is the exit code"),
+        case Running -> check(false, "it ended"),
+    }
+    check(line.waits() == 1, "which is not asked for either")
+    match try! p.reap(&line, pid) {
+        case Ended(_) -> {},
+        case Running -> check(false, "it ended"),
+    }
+    check(line.waits() == 1, "nor the reap, which was made")
+    check(p.reap(&line, pid).is_err(), "the child is not there any more")
+}
+
+func an_end_after_a_stop() unsafe {
+    let line = RigLine.new()
+    let p = procs()
+    let marks = Marks.new()
+    let pid = try! p.spawn(&line, &spec())
+    let _ = try! p.change(&line, pid)
+    line.send_to(pid, STOP)
+    let _ = line.feed(&p.children, &marks)
+    check(kind(&try! p.change(&line, pid)) == 1, "a stop")
+    line.exit(pid, 5)
+    let _ = line.feed(&p.children, &marks)
+    check(kind(&try! p.change(&line, pid)) == 3, "then its end, which goes before a stop nobody heard of")
+    check(kind(&try! p.change(&line, pid)) == 3, "each time")
+}
+
+func a_signal_between_the_look_and_the_wait() unsafe {
+    let line = RigLine.new()
+    let p = procs()
+    let marks = Marks.new()
+    let pid = try! p.spawn(&line, &spec())
+    check(kind(&try! p.change(&line, pid)) == 0, "the look finds nothing")
+    line.send_to(pid, STOP)
+    let _ = line.feed(&p.children, &marks)
+    check(marks.total() == 0, "the signal came when nobody waited")
+    var none = NoBetween()
+    try! p.listen(&line, &marks, pid, 100, 100, &var none)
+    check(marks.count_of(100) == 1 && p.children.listed() == 0, "a task that waits after it is marked at once")
+    check(line.waits() == 0, "and procd was asked nothing")
+    check(kind(&try! p.change(&line, pid)) == 1, "the look says it")
+    try! p.listen(&line, &marks, pid, 100, 100, &var none)
+    check(marks.count_of(100) == 1 && p.children.listed() == 1, "and a wait after that waits")
+}
+
+func a_task_that_waits_for_the_end_is_woken_once_by_a_stop() unsafe {
+    let line = RigLine.new()
+    let p = procs()
+    let marks = Marks.new()
+    let pid = try! p.spawn(&line, &spec())
+    var none = NoBetween()
+    try! p.listen(&line, &marks, pid, 100, 100, &var none)
+    line.send_to(pid, STOP)
+    let _ = line.feed(&p.children, &marks)
+    check(marks.count_of(100) == 1, "a stop wakes the task, whose child may have ended")
+    match try! p.status(&line, pid) {
+        case Running -> {},
+        case Ended(_) -> check(false, "it runs"),
+    }
+    try! p.listen(&line, &marks, pid, 100, 100, &var none)
+    check(marks.count_of(100) == 1 && p.children.listed() == 1, "it finds the child running and waits again, not woken")
+    line.exit(pid, 0)
+    let _ = line.feed(&p.children, &marks)
+    check(marks.count_of(100) == 2, "and its end wakes it")
+}
+
+func the_signal_of_another_child_wakes_nobody() unsafe {
+    let line = RigLine.new()
+    let p = procs()
+    let marks = Marks.new()
+    let a = try! p.spawn(&line, &spec())
+    let b = try! p.spawn(&line, &spec())
+    var none = NoBetween()
+    try! p.listen(&line, &marks, a, 1, 1, &var none)
+    line.exit(b, 0)
+    let _ = line.feed(&p.children, &marks)
+    check(marks.total() == 0 && p.children.listed() == 1, "a task waits for its own child")
+    check(not p.children.tells(a, 1), "whose descriptor tells of nothing")
+}
+
+func a_stop_taken_by_one_asker_is_not_said_to_the_next() unsafe {
+    let line = RigLine.new()
+    let p = procs()
+    let marks = Marks.new()
+    let pid = try! p.spawn(&line, &spec())
+    let _ = try! p.change(&line, pid)
+    line.send_to(pid, STOP)
+    let _ = line.feed(&p.children, &marks)
+    check(kind(&try! p.change(&line, pid)) == 1, "the first asker has it")
+    check(kind(&try! p.change(&line, pid)) == 0, "the second does not")
+    check(line.waits() == 1, "and it was asked once")
+}
+
+/// `procd` keeps a `SIGCHLD` as one bit while the ring is full, and two
+/// children that end meanwhile give one signal that names one of them: it says
+/// it stands for more, and each child's waiter is woken and finds its own end.
+func a_signal_that_stands_for_two_children_wakes_both() unsafe {
+    let line = RigLine.new()
+    let p = procs()
+    let marks = Marks.new()
+    let one = try! p.spawn(&line, &spec())
+    let two = try! p.spawn(&line, &spec())
+    var none = NoBetween()
+    try! p.listen(&line, &marks, one, 1, 1, &var none)
+    try! p.listen(&line, &marks, two, 2, 2, &var none)
+    check(kind(&try! p.change(&line, one)) == 0 && kind(&try! p.change(&line, two)) == 0, "both run")
+    line.fill_ring(0)
+    line.exit(one, 1)
+    line.exit(two, 2)
+    check(line.feed(&p.children, &marks) == 0, "the ring took nothing")
+    line.pause()
+    check(line.feed(&p.children, &marks) == 1, "one signal comes when it has room")
+    check(marks.count_of(1) == 1 && marks.count_of(2) == 1, "and both waiters are woken")
+    check(kind(&try! p.change(&line, one)) == 3 && kind(&try! p.change(&line, two)) == 3, "each finds its own end")
+    check(line.waits() == 2, "by one request each")
+}

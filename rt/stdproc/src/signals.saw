@@ -49,6 +49,10 @@ extension Nobody: Marker {
 
 struct State: NoCopy {
     watched: UInt64,
+    /// How many requests to ignore each signal are standing, and the signals
+    /// with one.
+    ignores: Vector<Int>,
+    ignoring: UInt64,
     /// What has come of each signal, and (below) who waits for it: tables of 64,
     /// in the heap, since a program keeps this one in the frame of its start, on
     /// the short stack that it starts on.
@@ -70,6 +74,13 @@ public struct Signals: NoCopy {
     private state: Cell<State>,
 }
 
+/// `SIGKILL`, `SIGSTOP`, `SIGCHLD` and the signals of a fault (`SIGILL`,
+/// `SIGTRAP`, `SIGBUS`, `SIGFPE`, `SIGSEGV`) are nobody's to ignore.
+func can_ignore(signal: Int) -> Bool {
+    signal != 9 && signal != 19 && signal != 17 && signal != 4 && signal != 5 && signal != 7 &&
+        signal != 8 && signal != 11
+}
+
 func bit_of(signal: Int) -> UInt64 {
     (1 as UInt64) << ((signal - 1) as UInt64)
 }
@@ -78,13 +89,15 @@ extension Signals {
     public static func new() unsafe -> Signals {
         var pending = Vector<Int>()
         var waiting = Vector<Int>()
+        var ignores = Vector<Int>()
         var i = 0
         while i < 64 {
+            try! ignores.push(0)
             try! pending.push(0)
             try! waiting.push(0)
             i = i + 1
         }
-        Signals(state: Cell.new(State(watched: 0, pending: move pending, waiting: move waiting, fences: 0, pumping: 0,
+        Signals(state: Cell.new(State(watched: 0, ignores: move ignores, ignoring: 0, pending: move pending, waiting: move waiting, fences: 0, pumping: 0,
                                   closed: false)))
     }
 
@@ -100,12 +113,47 @@ extension Signals {
             return WatchError.Invalid
         }
         borrow var s = self.state.lock() {
-            if (s.watched & bit_of(signal)) != 0 {
+            if (s.watched & bit_of(signal)) != 0 || s.ignores[signal - 1] > 0 {
                 return WatchError.Exists
             }
             s.watched = s.watched | bit_of(signal)
             s.pending[signal - 1] = 0
             return
+        }
+    }
+
+    /// The signals a request to ignore holds.
+    public func ignoring(&self) unsafe -> UInt64 {
+        borrow var s = self.state.lock() { s.ignoring }
+    }
+
+    /// Ignore `signal` (`on`), or take one such request back. They count: the
+    /// signal is ignored while one stands, and a request taken back with none
+    /// standing is nothing. Not a signal that is watched, nor one that cannot
+    /// be ignored or whose ignoring is a fault's. Answers whether a count
+    /// changed.
+    public func ignore(&self, signal: Int, on: Bool) unsafe -> Result<Bool, WatchError> {
+        if signal < 1 || signal > 64 || not can_ignore(signal) {
+            return WatchError.Invalid
+        }
+        borrow var s = self.state.lock() {
+            if (s.watched & bit_of(signal)) != 0 {
+                return WatchError.Exists
+            }
+            if not on && s.ignores[signal - 1] == 0 {
+                return false
+            }
+            if on {
+                s.ignores[signal - 1] = s.ignores[signal - 1] + 1
+            } else {
+                s.ignores[signal - 1] = s.ignores[signal - 1] - 1
+            }
+            if s.ignores[signal - 1] > 0 {
+                s.ignoring = s.ignoring | bit_of(signal)
+            } else {
+                s.ignoring = s.ignoring & ~bit_of(signal)
+            }
+            return true
         }
     }
 

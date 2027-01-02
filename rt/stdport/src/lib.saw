@@ -35,7 +35,7 @@
 import sosstdport.words.{answer, answer_out}
 import bootplan.{CONSOLE_TAG}
 import nsproto.{FileKind, MAX_INLINE_DATA, Request}
-import procproto.{ProcBody, ProcRequest, RECORD_HEADER_BYTES, RecordView, TAG_NAMESPACE, TAG_PIPED, TAG_POOL, TAG_PROC,
+import procproto.{FRONT_FD, ProcBody, ProcRequest, RECORD_FOREGROUND, RECORD_HEADER_BYTES, RecordView, TAG_NAMESPACE, TAG_PIPED, TAG_POOL, TAG_PROC,
                   TAG_RECORD, TAG_SIGNALS, fd_tag, read_record}
 import sos.{System, Process, Pool, Clock, Memory, Mapping, MapAccess, PipeInlet, PipeReply, SosStatus, BootSet,
             BootHandleKind, HandleInfo, HandleKind, SystemRight, ProcessRight, ThreadRight,
@@ -46,7 +46,8 @@ import sos.rt.{ThreadBlock, enter_thread_block, adopt_console}
 import sos.exec.{end_thread_tasks, rt_wait_until, wait_word}
 import sosstd.core.{Core, Settings}
 import sosstd.meta.{OpenFlags}
-import sosstdport.files.{bind, read_raw_code}
+import sosstdport.files.{bind, core, read_raw_code}
+import sosstd.terminal.{terminal_set_group}
 import sosstdport.kept.{Kept, bind_kept, bind_offloads, bind_reactor, end_signaled, kept_at}
 import std.mutex.{Mutex}
 import sosstdport.claims.{resolve_by}
@@ -55,9 +56,9 @@ import sosstdport.gates as _
 import sosstdport.unsupported as _
 import sosstdport.pipes as _
 import sosstdport.signals.{signal_pump}
-import sosstdport.procs.{PortProcs, bind_procs, bind_pump, port}
+import sosstdport.procs.{PortLine, PortProcs, bind_procs, bind_pump, port, proc_tag}
 import sosstdport.virtuals.{Virtuals, bind_virtuals, first_look}
-import sosstdproc.{Guard}
+import sosstdproc.{Guard, Seat, StartError}
 import sosstdport.threads as _
 import sosstdport.offload as _
 import sosstdport.status as _
@@ -292,9 +293,16 @@ func stage(bytes: &[UInt8], process: &Process, set: UnsafePointer<BootSet>, kept
     }
     kept.pool = move pool
     let guard_at = top - stack_len - ROOM_BYTES - PAGE_BYTES
-    default_signals(&var kept, record.header.ignored, guard_at, top - stack_len, stack_len)
-    procs.procs.begin(record.header.ignored, Guard(at: guard_at as UInt64, stack: (top - stack_len) as UInt64,
-                                                       len: stack_len as UInt64))
+    let line = PortLine()
+    let seat = FrontSeat()
+    let front = (record.header.flags & RECORD_FOREGROUND) != 0
+    let guard_is = Guard(at: guard_at as UInt64, stack: (top - stack_len) as UInt64, len: stack_len as UInt64)
+    try procs.procs.start(&line, &seat, front, record.header.pgid, record.header.ignored, guard_is) catch {
+        match error {
+            case Front -> panic("sosstd: the terminal did not put the process's group in front"),
+            case Procd(why) -> panic("sosstd: the process server did not take the signals: {}", proc_tag(&why)),
+        }
+    }
     install_hooks()
 }
 
@@ -369,23 +377,16 @@ func adopt_descriptors(bytes: &[UInt8], record: &RecordView, set: UnsafePointer<
     }
 }
 
-/// Tell `procd` the signals to end the process by and where its stack's guard
-/// is, the first request it sends. A process with no connection to `procd`
-/// sends none.
-func default_signals(kept: &var Kept, ignored: UInt64, guard_at: UInt, stack: UInt,
-                     stack_len: UInt) unsafe {
-    if kept.proc == None {
-        return
-    }
-    var body = ProcBody.empty()
-    let request = ProcRequest.Default(default_set(ignored), guard_at as UInt64, stack as UInt64,
-                                      stack_len as UInt64, 0)
-    let len = request.encode(&var body)
-    let answer = try kept.proc!.send(&body.bytes, len) catch {
-        panic("sosstd: the process server did not take the signals: {}", error)
-    }
-    if answer.bytes[0] != 0 {
-        panic("sosstd: the process server refused the signals: {}", answer.bytes[0])
+/// Where a process that starts in the front takes the terminal: the description
+/// its launcher gave it at `FRONT_FD`, which is let go of whether it answered
+/// or not, so that no program sees the descriptor.
+struct FrontSeat {}
+
+extension FrontSeat: Seat {
+    func take_front(&self, group: Int) unsafe -> Bool {
+        let said = terminal_set_group(&core()[0], FRONT_FD, group)
+        let _ = core()[0].close(FRONT_FD)
+        said.status >= 0
     }
 }
 

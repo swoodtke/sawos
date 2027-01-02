@@ -906,8 +906,9 @@ extension Procd<H: Host> {
         }
         while let signal = self.procs[idx].held.first() {
             let sender = self.procs[idx].held.sender(signal)
+            let merged = self.procs[idx].held.is_merged(signal)
             self.procs[idx].held.remove(signal)
-            self.deliver(idx, signal, sender)
+            self.deliver_merged(idx, signal, sender, merged)
         }
     }
 
@@ -933,10 +934,10 @@ extension Procd<H: Host> {
             self.release_slice(&handles)
             return refuse(Errno.EINVAL)
         }
-        // A process that starts in the front needs a group of its own to put
-        // there: one that leads it, not one it joins.
-        let leads = (b.flags & FLAG_SETSID) != 0 || ((b.flags & FLAG_SETPGROUP) != 0 && b.pgroup == 0)
-        if (b.flags & FLAG_FOREGROUND) != 0 && not leads {
+        // A process that starts in the front needs a group to put there: the
+        // one it leads or the one it joins.
+        let has_group = (b.flags & (FLAG_SETSID | FLAG_SETPGROUP)) != 0
+        if (b.flags & FLAG_FOREGROUND) != 0 && not has_group {
             self.release_slice(&handles)
             return refuse(Errno.EINVAL)
         }
@@ -1754,6 +1755,12 @@ extension Procd<H: Host> {
     /// again to watch a full ring for each signal kept, since it may not have
     /// been able to before.
     func deliver(&var self, idx: Int, signal: Int, sender: Int) {
+        self.deliver_merged(idx, signal, sender, false)
+    }
+
+    /// `deliver` of a signal that already stands for more than one sender's (it
+    /// was kept as a bit, and is given back).
+    func deliver_merged(&var self, idx: Int, signal: Int, sender: Int, merged: Bool) {
         if not self.procs[idx].live { return }
         discard_opposite(&var self.procs[idx].backlog, signal)
         if self.procs[idx].holding {
@@ -1763,7 +1770,11 @@ extension Procd<H: Host> {
             // alone sends the rest of the exec.
             if signal == SIGCONT { self.continue_process(idx) }
             discard_opposite(&var self.procs[idx].held, signal)
-            self.procs[idx].held.add(signal, sender)
+            if merged {
+                self.procs[idx].held.add_merged(signal, sender)
+            } else {
+                self.procs[idx].held.add(signal, sender)
+            }
             if self.procs[idx].fence_due { self.host.watch_room(self.procs[idx].kpid) }
             return
         }
@@ -1781,12 +1792,20 @@ extension Procd<H: Host> {
             return
         }
         if self.procs[idx].backlog.has(signal) {
-            self.procs[idx].backlog.add(signal, sender)
+            if merged {
+                self.procs[idx].backlog.add_merged(signal, sender)
+            } else {
+                self.procs[idx].backlog.add(signal, sender)
+            }
             self.host.watch_room(self.procs[idx].kpid)
             return
         }
-        if not self.host.post_signal(self.procs[idx].kpid, signal, sender) {
-            self.procs[idx].backlog.add(signal, sender)
+        if not self.host.post_signal(self.procs[idx].kpid, signal, sender, merged) {
+            if merged {
+                self.procs[idx].backlog.add_merged(signal, sender)
+            } else {
+                self.procs[idx].backlog.add(signal, sender)
+            }
             self.host.watch_room(self.procs[idx].kpid)
         }
     }
@@ -1806,7 +1825,7 @@ extension Procd<H: Host> {
         }
         while let signal = self.procs[idx].backlog.first() {
             let sender = self.procs[idx].backlog.sender(signal)
-            if not self.host.post_signal(kpid, signal, sender) {
+            if not self.host.post_signal(kpid, signal, sender, self.procs[idx].backlog.is_merged(signal)) {
                 self.host.watch_room(kpid)
                 return
             }

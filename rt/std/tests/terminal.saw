@@ -4,14 +4,14 @@
 // own, put back by closing it, one terminal at a time.
 
 import nscore.testfs.{TestFs}
-import nsproto.{FileKind}
+import nsproto.{FileKind, NsErr, Reply}
 import sosstd.core.{Core}
 import sosstd.fake.{FakeKernel}
-import sosstd.harness.{bytes, check, core_for}
+import sosstd.harness.{bytes, check, code_of, core_for}
 import sosstd.meta.{Access, OpenFlags}
 import sosstd.seams.{Answer}
-import sosstd.terminal.{terminal_group, terminal_name, terminal_set_group, terminal_set_raw,
-                        terminal_size}
+import sosstd.terminal.{terminal_apply, terminal_group, terminal_name, terminal_set_group,
+                        terminal_set_raw, terminal_settings, terminal_size}
 import ttycore.{ECHO, ICANON, ICRNL, ISIG, Termios, VMIN, WIRE_BYTES}
 
 static OTHER: Int = 16
@@ -170,7 +170,59 @@ func a_refused_hold_leaves_nothing() {
     check(terminal_set_raw(&core, tty, 1).status == 0, "and the next one is taken")
 }
 
+func settings_come_back_by_value() {
+    let core = core_for(tree(0, 0))
+    let tty = open(&core, "/dev/term/0")
+    var mine: [UInt8; 128] = [0; 128]
+    let n = try! terminal_settings(&core, tty, &var mine[..])
+    check(n == WIRE_BYTES, "the settings are the bytes the server keeps")
+    var small: [UInt8; 35] = [0; 35]
+    check(group_tag(terminal_settings(&core, tty, &var small[..])) == INVALID, "room for fewer is Invalid")
+    let standard = Termios.from_wire(&mine[0..n])!
+    check(standard.local(ICANON) && standard.local(ECHO), "a terminal as it starts")
+    check(terminal_set_raw(&core, tty, 1).status == 0, "a raw mode is set")
+    check(group_tag(terminal_settings(&core, tty, &var mine[..])) == EXISTS, "no settings are taken under it")
+    check(terminal_apply(&core, tty, &mine[0..n]).status == 0 - EXISTS, "none are put back under it")
+    check(not held_settings(&core).local(ICANON), "and the raw mode stands")
+    check(terminal_set_raw(&core, tty, 0).status == 0, "the raw mode ends")
+    var other = standard
+    other.lflag = other.lflag & ~ECHO
+    var wire: [UInt8; WIRE_BYTES] = [0; WIRE_BYTES]
+    other.to_wire(&var wire[..])
+    check(terminal_apply(&core, tty, &wire[..]).status == 0, "settings are put back")
+    check(not held_settings(&core).local(ECHO), "at once")
+    check(core.kernel.terminal_saw(0x5402), "by an ordinary set, not a held mode")
+    check(terminal_apply(&core, tty, &mine[0..40]).status == 0 - INVALID, "another count is Invalid")
+    check(terminal_apply(&core, tty, &mine[0..10]).status == 0 - INVALID, "a shorter one too")
+    check(not held_settings(&core).local(ECHO), "before anything changes")
+    check(terminal_apply(&core, tty, &mine[0..n]).status == 0, "the ones taken first")
+    check(held_settings(&core).local(ECHO), "and the terminal is as it was")
+    let file = try! core.open(&bytes("/f")[..], OpenFlags.of(Access.ReadOnly), 0)
+    check(terminal_apply(&core, file, &mine[0..n]).status == 0 - OTHER, "a file is no terminal")
+    check(terminal_apply(&core, 77, &mine[0..n]).status == 0 - BAD_DESCRIPTOR, "nor a closed descriptor")
+}
+
+/// A terminal read whose reader was stopped is answered `ERESTART` and is made
+/// again, taking nothing, until a reply has bytes.
+func a_restarted_read_is_made_again() {
+    let core = core_for(tree(0, 0))
+    let tty = open(&core, "/dev/term/0")
+    let calls = core.kernel.calls()
+    core.kernel.forge(Reply.status(NsErr.ERESTART))
+    var buf: [UInt8; 8] = [0; 8]
+    let n = try! core.read(tty, &var buf[..])
+    check(core.kernel.calls() == calls + 2, "the read was made twice")
+    check(n == 0, "and that answer is the read's")
+    core.kernel.forge(Reply.status(NsErr.EIO))
+    check(code_of(&core.read(tty, &var buf[..])) == 5, "any other refusal is the read's")
+    core.kernel.forge(Reply.status(NsErr.ERESTART))
+    let file = try! core.open(&bytes("/f")[..], OpenFlags.of(Access.ReadOnly), 0)
+    check(code_of(&core.read(file, &var buf[..])) == 85, "a file's ERESTART is no one's to read again")
+}
+
 func main() {
+    settings_come_back_by_value()
+    a_restarted_read_is_made_again()
     size_is_none_until_set()
     name_is_the_path()
     no_terminal_behind()

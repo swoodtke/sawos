@@ -14,7 +14,9 @@ import procserve.core.{Served}
 import procserve.host.{Handle}
 import procserve.fake.{Event}
 import sosstdproc.line.{Carry, LineFailure, ProcLine}
+import sosstdproc.children.{Children}
 import sosstdproc.marker.{Marks}
+import sosstdproc.marks.{Marker}
 import sosstdproc.signals.{Signals}
 import std.mutex.{Mutex}
 
@@ -34,6 +36,8 @@ struct Inner: NoCopy {
     /// while they were, how many pauses are left before a full ring has room
     /// again (-1 for none waiting), and whether the pipe has no sender.
     cursor: Int,
+    /// How far the events have been read for the children's `SIGCHLD`s.
+    chld_cursor: Int,
     marks: Marks,
     room_after: Int,
     shut: Bool,
@@ -52,7 +56,7 @@ extension RigLine {
         let conn = rig.conn_of(first)
         RigLine(inner: Mutex(value: Inner(rig: move rig, conn: conn, trail: Vector<Int>(), carried: Vector<Int>(),
                                           calls: 0, fail_on: 0, absent: false, owner: first,
-                                          cursor: 0, marks: Marks.new(), room_after: -1, shut: false)))
+                                          cursor: 0, chld_cursor: 0, marks: Marks.new(), room_after: -1, shut: false)))
     }
 
     /// A server whose connection is that of a process `depth` generations
@@ -69,7 +73,7 @@ extension RigLine {
         let conn = rig.conn_of(at)
         RigLine(inner: Mutex(value: Inner(rig: move rig, conn: conn, trail: Vector<Int>(), carried: Vector<Int>(),
                                           calls: 0, fail_on: 0, absent: false, owner: at,
-                                          cursor: 0, marks: Marks.new(), room_after: -1, shut: false)))
+                                          cursor: 0, chld_cursor: 0, marks: Marks.new(), room_after: -1, shut: false)))
     }
 
     /// The process has no `procd`, as one that root started has none.
@@ -101,6 +105,17 @@ extension RigLine {
         borrow var s = self.inner.lock() { s.rig.exit(pid, code) }
     }
 
+    /// The child made last exits with `code`: the one a spawn that has just
+    /// been answered made. Its pid.
+    public func exit_newest(&self, code: UInt32) -> Int {
+        borrow var s = self.inner.lock() {
+            let at = s.rig.core.host.made.len() - 1
+            let pid = s.rig.core.host.made[at].pid
+            s.rig.exit(pid, code)
+            return pid
+        }
+    }
+
     /// How many processes `procd` holds.
     public func process_count(&self) -> Int {
         borrow var s = self.inner.lock() { s.rig.core.process_count() }
@@ -126,6 +141,16 @@ extension RigLine {
         borrow var s = self.inner.lock() {
             match s.rig.core.process(pid) {
                 case Some(p) -> p.default_set,
+                case None -> 0,
+            }
+        }
+    }
+
+    /// The signals `procd` stops the process of `pid` by.
+    public func stops_of(&self, pid: Int) -> UInt64 {
+        borrow var s = self.inner.lock() {
+            match s.rig.core.process(pid) {
+                case Some(p) -> p.stops,
                 case None -> 0,
             }
         }
@@ -188,6 +213,60 @@ extension RigLine {
     /// The pid of the connection's process.
     public func owner(&self) -> Int {
         borrow var s = self.inner.lock() { s.owner }
+    }
+
+    /// Send the process `pid` `signal` from a connection no process owns: a
+    /// stop, a continue or an end of a child, as a shell's job control does.
+    public func send_to(&self, pid: Int, signal: Int) {
+        borrow var s = self.inner.lock() {
+            let from = s.rig.external()
+            let _ = s.rig.call(from, ProcRequest.Kill(pid, signal))
+        }
+    }
+
+    /// Takes the `SIGCHLD`s posted to this process off the pipe, as the thread
+    /// that polls does: each is told to `children` with the pid of the child it
+    /// is of. Answers how many.
+    public func feed<M: Marker>(&self, children: &Children, m: &M) unsafe -> Int {
+        borrow var s = self.inner.lock() {
+            let kpid = s.rig.kpid_of(s.owner)
+            var n = 0
+            while s.chld_cursor < s.rig.core.host.events.len() {
+                match s.rig.core.host.events[s.chld_cursor] {
+                    case Posted(k, signal, sender) -> {
+                        if k == kpid && signal == 17 {
+                            // A `Merged` event follows a post that stood for
+                            // more.
+                            var merged = false
+                            if s.chld_cursor + 1 < s.rig.core.host.events.len() {
+                                match s.rig.core.host.events[s.chld_cursor + 1] {
+                                    case Merged(mk, ms) -> merged = mk == kpid && ms == 17,
+                                    case _ -> {},
+                                }
+                            }
+                            let _ = children.arrived_from(&m, sender, merged)
+                            n = n + 1
+                        }
+                    },
+                    case _ -> {},
+                }
+                s.chld_cursor = s.chld_cursor + 1
+            }
+            return n
+        }
+    }
+
+    /// How many `Wait`s were asked of `procd`.
+    public func waits(&self) -> Int {
+        borrow var s = self.inner.lock() {
+            var n = 0
+            var i = 0
+            while i < s.trail.len() {
+                if s.trail[i] == (ProcOp.Wait as Int) { n = n + 1 }
+                i = i + 1
+            }
+            return n
+        }
     }
 
     /// Send the process `signal` from a connection no process owns, as `procd`

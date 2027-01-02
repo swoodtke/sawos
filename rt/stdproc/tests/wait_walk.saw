@@ -1,0 +1,343 @@
+// A random walk of one child's signals beside two tasks that wait for it, one
+// for its changes (which looks with `change`) and one for its end (which looks
+// with `status`), each on a descriptor that is opened anew at times: every
+// crossing of a signal, a look for a change, a look for the end, a listing and
+// a second descriptor, and a child made apart whose end comes between its
+// spawn's answer and its record (the child's end closes a walk, and crosses
+// nothing after it). What it holds: each task is woken by a signal that came
+// while it was listed; it is woken once by a signal and not again, whoever
+// looked at what the signal said (no spin); the one look for a change that
+// follows a signal says the change the model has, which is told once and never
+// lost; and `procd` is asked no more than once for each signal and task.
+
+import sosstdproc.fake.{RigLine}
+import sosstdproc.harness.{check}
+import sosstdproc.marker.{Marks}
+import sosstdproc.procs.{Between, Change, ChildState, Guard, NoBetween, Procs}
+import sosstdproc.{text, ChildFd, SpawnSpec}
+
+static STOP: Int = 19
+static CONT: Int = 18
+static A: Int = 100
+static B: Int = 200
+static EVENTS: Int = 10
+static CROSSING: Int = 9
+static STEPS: Int = 20000
+
+func spec() -> SpawnSpec {
+    var args = Vector<Vector<UInt8>>()
+    try! args.push(text("prog"))
+    SpawnSpec(image: 1, args: move args, env: Vector<Vector<UInt8>>(), cwd: text("/"), fds: Vector<ChildFd>(),
+              flags: 0, pgroup: 0, umask: 18, ignored: 0)
+}
+
+func name(k: Int) -> String {
+    match k {
+        case 0 -> "a stop",
+        case 1 -> "a continue",
+        case 2 -> "the change task runs",
+        case 3 -> "the end task runs",
+        case 4 -> "a look for a change",
+        case 5 -> "a look for the end",
+        case 6 -> "the change task reopens its descriptor",
+        case 7 -> "the end task reopens its descriptor",
+        case 8 -> "a child made that ends before it is known",
+        case _ -> "the child ends",
+    }
+}
+
+/// 0 none, 1 stop, 2 continue, 3 end; as `Change` says.
+func kind(c: &Change) -> Int {
+    match c {
+        case Nothing -> 0,
+        case Stopped(_) -> 1,
+        case Continued -> 2,
+        case Ended(_) -> 3,
+        case Running -> 0,
+    }
+}
+
+struct Walk {
+    rng: UInt64,
+    /// The signals that came, the looks that asked procd about the end.
+    signals: Int,
+    end_asks: Int,
+    /// What procd has not told of the child: 0 nothing, 1 a stop, 2 a continue.
+    unreported: Int,
+    /// The signals the change task has not taken.
+    pending: Int,
+    stopped: Bool,
+    ended: Bool,
+    /// The descriptors each task is listed on, and how many it opened.
+    a_fd: Int,
+    b_fd: Int,
+    opened: Int,
+    /// The marks each task had when it last ran, and the signals that came
+    /// while it was listed.
+    a_ran: Int,
+    b_ran: Int,
+    /// Whether each task is on the list (it relisted and was not marked).
+    a_listed: Bool,
+    b_listed: Bool,
+    /// How many signals each task's descriptor has been told of.
+    a_told: Int,
+    b_told: Int,
+    pairs: [Int; 100],
+    recent: [Int; 3],
+    /// The requests of children made apart from the one the tasks wait for.
+    apart: Int,
+}
+
+func rand(w: &var Walk, n: Int) -> Int {
+    var x = w.rng
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    w.rng = x
+    ((x >> 11) % (n as UInt64)) as Int
+}
+
+func main() unsafe {
+    var seed: UInt64 = 88172645463325252
+    var all: [Int; 100] = [0; 100]
+    var run = 0
+    while run < 6 {
+        var w = Walk(rng: seed, signals: 0, end_asks: 0, unreported: 0, pending: 0, stopped: false, ended: false,
+                     a_fd: 1000, b_fd: 2000, opened: 0, a_ran: 0, b_ran: 0, a_listed: true, b_listed: true, a_told: 0, b_told: 0, pairs: [0; 100], recent: [-1; 3], apart: 0)
+        walk(&var w)
+        var i = 0
+        while i < 100 {
+            all[i] += w.pairs[i]
+            i = i + 1
+        }
+        seed = seed &* 6364136223846793005 &+ 1442695040888963407
+        run = run + 1
+    }
+    var missing = 0
+    var a = 0
+    while a < CROSSING {
+        var b = 0
+        while b < CROSSING {
+            if all[a * EVENTS + b] == 0 {
+                print("no crossing: {name(a)}, then {name(b)}")
+                missing = missing + 1
+            }
+            b = b + 1
+        }
+        a = a + 1
+    }
+    check(missing == 0, "every pair of events crossed")
+}
+
+func walk(w: &var Walk) unsafe {
+    let line = RigLine.new()
+    let p = Procs.new(0, Guard(at: 0, stack: 0, len: 0))
+    let marks = Marks.new()
+    let pid = try! p.spawn(&line, &spec())
+    var none = NoBetween()
+    // Both tasks look once, then wait.
+    try! p.listen(&line, &marks, pid, A, w.a_fd, &var none)
+    try! p.listen(&line, &marks, pid, B, w.b_fd, &var none)
+    var step = 0
+    while step < STEPS {
+        let k = rand(&var w, EVENTS)
+        var done = true
+        if k == 0 || k == 1 {
+            done = signal(&var w, &line, &p, &marks, pid, k == 0)
+        } else if k == 2 {
+            done = run_change(&var w, &line, &p, &marks, pid)
+        } else if k == 3 {
+            done = run_end(&var w, &line, &p, &marks, pid)
+        } else if k == 4 {
+            done = look_change(&var w, &line, &p, pid)
+        } else if k == 5 {
+            look_end(&var w, &line, &p, pid)
+        } else if k == 6 {
+            p.children.unlist_owner(w.a_fd)
+            w.opened = w.opened + 1
+            w.a_fd = 1000 + w.opened % 2
+            let before = marks.count_of(A)
+            try! p.listen(&line, &marks, pid, A, w.a_fd, &var none)
+            let marked = marks.count_of(A) > before
+            if not w.ended { check(marked == (w.signals > 0), "a descriptor opened anew has been told of none") }
+            w.a_told = if marked { w.signals } else { 0 }
+            w.a_listed = not marked
+        } else if k == 7 {
+            p.children.unlist_owner(w.b_fd)
+            w.opened = w.opened + 1
+            w.b_fd = 2000 + w.opened % 2
+            let before = marks.count_of(B)
+            try! p.listen(&line, &marks, pid, B, w.b_fd, &var none)
+            let marked = marks.count_of(B) > before
+            if not w.ended { check(marked == (w.signals > 0), "a descriptor opened anew has been told of none") }
+            w.b_told = if marked { w.signals } else { 0 }
+            w.b_listed = not marked
+        } else if k == 8 {
+            done = spawn_race(&var w, &line, &p, &marks)
+        } else {
+            if w.ended || step < STEPS - 100 { done = false } else {
+                line.exit(pid, 3)
+                w.ended = true
+                w.signals = w.signals + 1
+                let _ = line.feed(&p.children, &marks)
+            }
+        }
+        if done && k < CROSSING {
+            // An event crosses those of the three before it.
+            var r = 0
+            while r < 3 {
+                if w.recent[r] >= 0 { w.pairs[w.recent[r] * EVENTS + k] += 1 }
+                r = r + 1
+            }
+            w.recent[2] = w.recent[1]
+            w.recent[1] = w.recent[0]
+            w.recent[0] = k
+            // procd is asked once for each signal of the change task, and once
+            // for each look of the end task.
+            check(line.waits() <= w.signals + w.end_asks + w.apart, "procd is asked once for each signal and look")
+        }
+        step = step + 1
+    }
+    check(w.ended, "the child ended")
+    check(kind(&try! p.change(&line, pid)) == 3, "and its end is said")
+    match try! p.status(&line, pid) {
+        case Ended(_) -> {},
+        case Running -> check(false, "to a look at its end too"),
+    }
+}
+
+func signal(w: &var Walk, line: &RigLine, p: &Procs, marks: &Marks, pid: Int, stop: Bool) unsafe -> Bool {
+    if w.ended { return false }
+    // A stop comes when it runs, a continue when it is stopped.
+    if stop == w.stopped { return false }
+    let a_before = marks.count_of(A)
+    let b_before = marks.count_of(B)
+    line.send_to(pid, if stop { STOP } else { CONT })
+    w.stopped = stop
+    w.signals = w.signals + 1
+    w.pending = w.pending + 1
+    w.unreported = if stop { 1 } else { 2 }
+    check(line.feed(&p.children, &marks) == 1, "the signal comes")
+    if w.a_listed {
+        check(marks.count_of(A) == a_before + 1, "a task that is listed is woken by the signal")
+        w.a_listed = false
+        w.a_told = w.signals
+    }
+    if w.b_listed {
+        check(marks.count_of(B) == b_before + 1, "the other task too")
+        w.b_listed = false
+        w.b_told = w.signals
+    }
+    return true
+}
+
+func run_change(w: &var Walk, line: &RigLine, p: &Procs, marks: &Marks, pid: Int) unsafe -> Bool {
+    if marks.count_of(A) == w.a_ran { return false }
+    w.a_ran = marks.count_of(A)
+    look_change_now(&var w, &line, &p, pid)
+    var none = NoBetween()
+    let before = marks.count_of(A)
+    try! p.listen(&line, &marks, pid, A, w.a_fd, &var none)
+    let marked = marks.count_of(A) > before
+    if not w.ended {
+        check(marked == (w.signals > w.a_told), "a task is woken again exactly by a signal it was not told of")
+    }
+    if marked { w.a_told = w.signals }
+    w.a_listed = not marked
+    return true
+}
+
+func run_end(w: &var Walk, line: &RigLine, p: &Procs, marks: &Marks, pid: Int) unsafe -> Bool {
+    if marks.count_of(B) == w.b_ran { return false }
+    w.b_ran = marks.count_of(B)
+    look_end(&var w, &line, &p, pid)
+    var none = NoBetween()
+    let before = marks.count_of(B)
+    try! p.listen(&line, &marks, pid, B, w.b_fd, &var none)
+    let marked = marks.count_of(B) > before
+    if not w.ended {
+        check(marked == (w.signals > w.b_told), "a task is woken again exactly by a signal it was not told of")
+    }
+    if marked { w.b_told = w.signals }
+    w.b_listed = not marked
+    return true
+}
+
+func look_change(w: &var Walk, line: &RigLine, p: &Procs, pid: Int) unsafe -> Bool {
+    look_change_now(&var w, &line, &p, pid)
+    return true
+}
+
+/// The change task's look: what it is told is the model's, once.
+func look_change_now(w: &var Walk, line: &RigLine, p: &Procs, pid: Int) unsafe {
+    let got = kind(&try! p.change(&line, pid))
+    if w.ended {
+        check(got == 3, "an end is said each time")
+        return
+    }
+    var want = 0
+    if w.pending > 0 {
+        w.pending = w.pending - 1
+        want = w.unreported
+        w.unreported = 0
+    }
+    check(got == want, "the look says the change the model has, which is told once and never lost")
+}
+
+func look_end(w: &var Walk, line: &RigLine, p: &Procs, pid: Int) unsafe {
+    let before = line.waits()
+    let state = try! p.status(&line, pid)
+    match state {
+        case Ended(_) -> check(w.ended, "the end is only said once it came"),
+        case Running -> check(not w.ended, "a child that runs is not said to have ended"),
+    }
+    if line.waits() > before {
+        w.end_asks = w.end_asks + 1
+    }
+}
+
+/// A child made apart: it ends after its spawn is answered and before it is
+/// known, a task waits for it, and what is asked and kept is what the others'
+/// walk allows: one request, and no record once it is reaped.
+struct Apart {
+    line: UInt,
+    procs: UInt,
+    marks: UInt,
+}
+
+extension Apart: Between {
+    func before(&var self, step: Int) unsafe sync {
+        if step != 3 {
+            return
+        }
+        let line = self.line as UnsafeConstPointer<RigLine>
+        let p = self.procs as UnsafeConstPointer<Procs>
+        let m = self.marks as UnsafeConstPointer<Marks>
+        let _ = line[0].exit_newest(7)
+        let _ = line[0].feed(&p[0].children, &m[0])
+    }
+}
+
+func spawn_race(w: &var Walk, line: &RigLine, p: &Procs, marks: &Marks) unsafe -> Bool {
+    if w.ended { return false }
+    let records = p.children.records()
+    var hook = Apart(line: ((&line) as UnsafeConstPointer<RigLine>) as UInt,
+                     procs: ((&p) as UnsafeConstPointer<Procs>) as UInt,
+                     marks: ((&marks) as UnsafeConstPointer<Marks>) as UInt)
+    let x = try! p.spawn_via(&line, &spec(), &var hook)
+    let token = 300 + w.opened
+    let fd = 3000 + w.opened
+    var none = NoBetween()
+    let before = marks.count_of(token)
+    try! p.listen(&line, &marks, x, token, fd, &var none)
+    check(marks.count_of(token) == before + 1, "a task that waits for a child that ended before it was known is told")
+    let asks = line.waits()
+    check(kind(&try! p.change(&line, x)) == 3, "and finds its end")
+    check(line.waits() == asks + 1, "by one request")
+    w.apart = w.apart + 1
+    let _ = try! p.reap(&line, x)
+    p.children.unlist_owner(fd)
+    check(p.children.records() == records, "once it is reaped it has left no record")
+    w.opened = w.opened + 1
+    return true
+}

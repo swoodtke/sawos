@@ -16,6 +16,10 @@
 //! terminal raw after this process has gone. The descriptor the program asked
 //! about is not touched: it is shared with whoever else holds that description.
 //! One terminal is raw at a time (`Core.raw`).
+//!
+//! **Settings by value** are the `TCGETS` bytes of the terminal's server, kept
+//! by the program and given back by `TCSETS`; neither is made while a raw mode
+//! of this process is in force, since that mode's end puts back what it found.
 
 import nsproto.{FileKind, NsErr}
 import sosstd.core.{Core, NO_RAW, RAW_TAKING}
@@ -27,6 +31,7 @@ import sosstdstart.tags.{TAG_EXISTS, TAG_INVALID}
 import ttycore.{Termios, WIRE_BYTES}
 
 static TCGETS: UInt32 = 0x5401
+static TCSETS: UInt32 = 0x5402
 static TIOCGPGRP: UInt32 = 0x540F
 static TIOCSPGRP: UInt32 = 0x5410
 static TIOCGWINSZ: UInt32 = 0x5413
@@ -221,5 +226,45 @@ func put_back<K: Kernel>(core: &Core<K>) -> Answer {
     // A close is refused only for a descriptor that is closed already, and then
     // the description, and the raw mode with it, has gone.
     let _ = core.close(own)
+    Answer.ok(0)
+}
+
+/// The terminal's settings as the bytes `terminal_apply` reads, written to
+/// the front of `out`: how many. `Invalid` for room for fewer than
+/// `WIRE_BYTES`, and `Exists` while a raw mode of this process is in force.
+public func terminal_settings<K: Kernel>(core: &Core<K>, fd: Int,
+                                              out: &var [UInt8]) -> Result<Int, Answer> {
+    if out.len() < WIRE_BYTES {
+        return Answer.tag(TAG_INVALID)
+    }
+    try behind(&core, fd)
+    if core.raw.load() != NO_RAW {
+        return Answer.tag(TAG_EXISTS)
+    }
+    let none = Vector<UInt8>()
+    let n = try core.ioctl(fd, TCGETS, &none[..], &var out[..]) catch {
+        return refused(&error)
+    }
+    if n != WIRE_BYTES {
+        return refused(&IoError.Failed)
+    }
+    return n
+}
+
+/// Sets the terminal behind `fd` as `from`, bytes `terminal_settings` wrote,
+/// say, at once. `Invalid` for any other count, before anything changes, and
+/// `Exists` while a raw mode of this process is in force.
+public func terminal_apply<K: Kernel>(core: &Core<K>, fd: Int, from: &[UInt8]) -> Answer {
+    if from.len() != WIRE_BYTES {
+        return Answer.tag(TAG_INVALID)
+    }
+    try behind(&core, fd) catch { return error }
+    if core.raw.load() != NO_RAW {
+        return Answer.tag(TAG_EXISTS)
+    }
+    var out: [UInt8; 1] = [0; 1]
+    let _ = try core.ioctl(fd, TCSETS, &from, &var out[..]) catch {
+        return refused(&error)
+    }
     Answer.ok(0)
 }
