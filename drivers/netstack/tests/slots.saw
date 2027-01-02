@@ -1,0 +1,336 @@
+// A TCP segment the driver's ring has no slot for waits, and goes out when a
+// slot comes back: nothing is dropped for want of one (`Drop.TxFull` counts
+// none), by the stack's own count and not by time. A is a stack whose link has
+// `SLOTS` slots, which a driver turn frees; its connection has 16 KiB of buffer
+// each way, so a burst is more segments than slots.
+//
+// First the scene the slot's return must serve alone: the link full, a write
+// that cannot go, and the slot returning with nothing else to do, no frame
+// received and no time passing. Then 800,000 bytes asked for 16,000 at a time,
+// with the driver taking a turn after each round and the clock short of the
+// least retransmission timeout, so that no timer could send what waited.
+
+import netstack.{Config, Delivery, Drop, Ipv4Addr, MacAddr, PORT_KEY_BYTES, Sink, SinkError, SocketAddr,
+                 Sizes, Stack}
+import netstack.bytes.{put_bytes}
+import netstack.arp
+import netstack.tcpconn.{ConnId, State}
+
+func check(ok: Bool, what: String) {
+    if not ok {
+        print("failed: {what}")
+    }
+    assert(ok, what)
+}
+
+static FRAME_BYTES: Int = 1514
+
+/// The slots of A's link.
+static SLOTS: Int = 8
+
+struct Packet {
+    len: Int,
+    bytes: [UInt8; FRAME_BYTES],
+}
+
+/// A side of the wire: the frames it sent that the driver has not taken, and
+/// how many it refused for want of a slot, when it has `room` of them.
+struct Line {
+    frames: Vector<Packet>,
+    room: Int,
+    refused: Int,
+}
+
+extension Line: NoCopy {}
+
+extension Line: Sink {
+    func transmit(&var self, frame: &[UInt8]) -> Result<Void, SinkError> {
+        if self.frames.len() >= self.room {
+            self.refused = self.refused + 1
+            return SinkError.Full
+        }
+        var p = Packet(len: frame.len(), bytes: [0; FRAME_BYTES])
+        put_bytes(&var p.bytes, 0, &frame)
+        try! self.frames.push(p)
+        return
+    }
+
+    func deliver(&var self, delivery: Delivery, data: &[UInt8]) -> Result<Void, SinkError> {
+        return
+    }
+}
+
+func line(room: Int) -> Line {
+    Line(frames: Vector<Packet>(), room: room, refused: 0)
+}
+
+func ip_a() -> Ipv4Addr { Ipv4Addr(a: 10, b: 0, c: 0, d: 1) }
+func ip_b() -> Ipv4Addr { Ipv4Addr(a: 10, b: 0, c: 0, d: 2) }
+
+func config(addr: Ipv4Addr) -> Config {
+    try! Config(addr: addr, netmask: Ipv4Addr(a: 255, b: 255, c: 255, d: 0),
+                gateway: Ipv4Addr.unspecified())
+}
+
+func pump(a: &var Stack, pa: &var Line, b: &var Stack, pb: &var Line) {
+    var turns = 0
+    while pa.frames.len() + pb.frames.len() != 0 {
+        turns = turns + 1
+        check(turns < 64, "the conversation ends")
+        carry(&var a, &var pa, &var b, &var pb, 0)
+    }
+}
+
+func key() -> [UInt8; 16] {
+    var k: [UInt8; 16] = [0; 16]
+    for i in 0..16 { k[i] = (i * 3 + 1) as UInt8 }
+    k
+}
+
+/// A stack of eight connections of 16 KiB each way, with its address.
+func station(last: UInt8, ip: Ipv4Addr, wire: &var Line) -> Stack {
+    let sizes = Sizes(connections: 8, send_buffer: 16384, receive_buffer: 16384)
+    var s = Stack(mac: MacAddr(octets: [0x02, 0, 0, 0, 0, last]), sizes: &sizes)
+    s.tcp_secret(&key())
+    var ports: [UInt8; PORT_KEY_BYTES] = [0; PORT_KEY_BYTES]
+    for i in 0..PORT_KEY_BYTES { ports[i] = (i * 5 + 7) as UInt8 }
+    s.port_secret(&ports)
+    s.configure(config(ip), &var wire)
+    move s
+}
+
+/// The frames of both sides carried to the other, the driver taking all of
+/// A's and so freeing its slots: what a driver's turn does.
+func carry(a: &var Stack, pa: &var Line, b: &var Stack, pb: &var Line, now: UInt64) {
+    let to_b = pa.frames.len()
+    var i = 0
+    while i < to_b {
+        let f = pa.frames[i]
+        if f.len > 0 {
+            b.receive(&f.bytes[..f.len], now, &var pb)
+        }
+        i = i + 1
+    }
+    pa.frames.clear()
+    let to_a = pb.frames.len()
+    i = 0
+    while i < to_a {
+        let f = pb.frames[i]
+        a.receive(&f.bytes[..f.len], now, &var pa)
+        i = i + 1
+    }
+    pb.frames.clear()
+}
+
+/// How many frames of the link are real ones.
+func real(l: &Line) -> Int {
+    var n = 0
+    for i in 0..l.frames.len() {
+        if l.frames[i].len > 0 { n = n + 1 }
+    }
+    n
+}
+
+/// An established connection from A to B's port 7: A's and B's ids.
+func establish(a: &var Stack, pa: &var Line, b: &var Stack, pb: &var Line) -> (ConnId, ConnId) {
+    let l = try! b.tcp_listen_on(Ipv4Addr.unspecified(), 7, 1)
+    let id = try! a.tcp_connect_from(5000, SocketAddr(addr: ip_b(), port: 7), 0, &var pa)
+    pump(&var a, &var pa, &var b, &var pb)
+    let child = try! b.tcp_accept(l)
+    check((try! a.tcp_status(id)).state == State.Established, "the connection is up")
+    (id, child)
+}
+
+/// The slot's return is all that happens: the link is full, a write cannot
+/// go, and then the driver takes its frames and says so, with no frame
+/// received and no time passing.
+func alone() {
+    var pa = line(SLOTS)
+    var pb = line(1000)
+    var a = station(0x0A, ip_a(), &var pa)
+    var b = station(0x0B, ip_b(), &var pb)
+    pump(&var a, &var pa, &var b, &var pb)
+    let (id, child) = establish(&var a, &var pa, &var b, &var pb)
+    while pa.frames.len() < SLOTS {
+        try! pa.frames.push(Packet(len: 0, bytes: [0; FRAME_BYTES]))
+    }
+    var data: [UInt8; 3000] = [0; 3000]
+    for i in 0..3000 { data[i] = ((i * 7 + 3) % 251) as UInt8 }
+    let n = try! a.tcp_write(id, &data, 0, &var pa)
+    check(n == 3000, "the write was taken")
+    check(pa.refused > 0, "the link refused a segment")
+    check(real(&pa) == 0, "and none went")
+    check(a.drops(Drop.TxFull) == 0, "which was no drop")
+    pa.frames.clear()
+    a.tcp_tx_ready(0, &var pa)
+    check(real(&pa) > 0, "the segment went when the slot came back")
+    var got: [UInt8; 3000] = [0; 3000]
+    var read = 0
+    var turns = 0
+    while read < 3000 {
+        turns = turns + 1
+        check(turns < 100, "the bytes arrive")
+        carry(&var a, &var pa, &var b, &var pb, 0)
+        let r = try b.tcp_read(child, &var got[read..], 0, &var pb) catch { 0 }
+        read = read + r
+        carry(&var a, &var pa, &var b, &var pb, 0)
+        a.tcp_tx_ready(0, &var pa)
+    }
+    for i in 0..3000 { check(got[i] == data[i], "the bytes are the ones sent") }
+    check(a.drops(Drop.TxFull) == 0, "still no drop")
+}
+
+/// 800,000 bytes, asked for 16,000 at a time, over a link of `SLOTS` slots.
+func model() {
+    var pa = line(SLOTS)
+    var pb = line(1000)
+    var a = station(0x0A, ip_a(), &var pa)
+    var b = station(0x0B, ip_b(), &var pb)
+    pump(&var a, &var pa, &var b, &var pb)
+    let (id, child) = establish(&var a, &var pa, &var b, &var pb)
+    let total = 800_000
+    var data: [UInt8; 16000] = [0; 16000]
+    var got: [UInt8; 16000] = [0; 16000]
+    var sent = 0
+    var read = 0
+    var now: UInt64 = 0
+    var turns = 0
+    while read < total {
+        turns = turns + 1
+        check(turns < 20_000, "the transfer ends")
+        now = now + 1
+        if sent < total {
+            let want = if total - sent < 16000 { total - sent } else { 16000 }
+            for i in 0..want { data[i] = (((sent + i) * 7 + 3) % 251) as UInt8 }
+            let n = try a.tcp_write(id, &data[..want], now, &var pa) catch { 0 }
+            sent = sent + n
+        }
+        carry(&var a, &var pa, &var b, &var pb, now)
+        b.poll(now, &var pb)
+        var more = true
+        while more {
+            let r = try b.tcp_read(child, &var got, now, &var pb) catch { 0 }
+            for i in 0..r {
+                check(got[i] == (((read + i) * 7 + 3) % 251) as UInt8, "the stream arrives in order")
+            }
+            read = read + r
+            more = r > 0
+        }
+        carry(&var a, &var pa, &var b, &var pb, now)
+        a.tcp_tx_ready(now, &var pa)
+    }
+    check(pa.refused > 0, "the link was full at times")
+    check(a.drops(Drop.TxFull) == 0, "no frame was dropped for want of a slot")
+    check((try! a.tcp_status(id)).retries == 0, "and nothing was sent again")
+    check(now < 1000, "in less time than the least timeout")
+}
+
+/// The link refuses every frame while two sockets of the stack talk over
+/// loopback: the bulk arrives whole with no time passing, a segment for the
+/// wire waits all the while, and goes when a slot comes.
+func loopback() {
+    var pa = line(SLOTS)
+    var pb = line(1000)
+    var a = station(0x0A, ip_a(), &var pa)
+    var b = station(0x0B, ip_b(), &var pb)
+    pump(&var a, &var pa, &var b, &var pb)
+    let (id, child) = establish(&var a, &var pa, &var b, &var pb)
+    pa.room = 0
+    var wire: [UInt8; 3000] = [0; 3000]
+    for i in 0..3000 { wire[i] = ((i * 5 + 1) % 251) as UInt8 }
+    let w = try! a.tcp_write(id, &wire, 0, &var pa)
+    check(w == 3000 && pa.refused > 0, "a segment for the wire waits: the link refuses")
+    let here = SocketAddr(addr: Ipv4Addr(a: 127, b: 0, c: 0, d: 1), port: 9)
+    let listener = try! a.tcp_listen_on(Ipv4Addr.unspecified(), 9, 1)
+    let client = try! a.tcp_connect(here, 0, &var pa)
+    let server = try! a.tcp_accept(listener)
+    check((try! a.tcp_status(client)).state == State.Established, "loopback connects with the link full")
+    // One write of more than the queue holds, and then only reads: what the
+    // queue refused is asked for again by the flush, as no later write does.
+    var burst: [UInt8; 16000] = [0; 16000]
+    for i in 0..16000 { burst[i] = ((i * 11 + 5) % 251) as UInt8 }
+    let b16 = try! a.tcp_write(client, &burst, 0, &var pa)
+    check(b16 == 16000, "the burst was taken")
+    var back: [UInt8; 4000] = [0; 4000]
+    var have = 0
+    var tries = 0
+    while have < 16000 {
+        tries = tries + 1
+        check(tries < 100, "the burst arrives by reads alone")
+        let r = try a.tcp_read(server, &var back, 0, &var pa) catch { 0 }
+        for i in 0..r { check(back[i] == burst[have + i], "the burst arrives in order") }
+        have = have + r
+    }
+    var data: [UInt8; 4000] = [0; 4000]
+    var got: [UInt8; 4000] = [0; 4000]
+    var sent = 0
+    var read = 0
+    var turns = 0
+    while read < 100_000 {
+        turns = turns + 1
+        check(turns < 5000, "the bulk arrives")
+        if sent < 100_000 {
+            for i in 0..4000 { data[i] = (((sent + i) * 3 + 2) % 251) as UInt8 }
+            let n = try a.tcp_write(client, &data, 0, &var pa) catch { 0 }
+            sent = sent + n
+        }
+        let r = try a.tcp_read(server, &var got, 0, &var pa) catch { 0 }
+        for i in 0..r {
+            check(got[i] == (((read + i) * 3 + 2) % 251) as UInt8, "the bulk arrives in order")
+        }
+        read = read + r
+    }
+    check(real(&pa) == 0, "nothing went to the wire")
+    check(a.drops(Drop.TxFull) == 0, "no drop")
+    check(a.tcp_waiting(), "the segment for the wire still waits")
+    pa.room = SLOTS
+    pa.frames.clear()
+    a.tcp_tx_ready(0, &var pa)
+    var heard = 0
+    var rounds = 0
+    var into: [UInt8; 3000] = [0; 3000]
+    while heard < 3000 {
+        rounds = rounds + 1
+        check(rounds < 100, "the wire's bytes arrive")
+        carry(&var a, &var pa, &var b, &var pb, 0)
+        let r = try b.tcp_read(child, &var into[heard..], 0, &var pb) catch { 0 }
+        heard = heard + r
+        carry(&var a, &var pa, &var b, &var pb, 0)
+        a.tcp_tx_ready(0, &var pa)
+    }
+    for i in 0..3000 { check(into[i] == wire[i], "the wire's bytes are the ones written") }
+}
+
+/// A segment for an address not yet resolved, with the link full: the segment
+/// waits with the frames for that address, not in the outbox, and the question
+/// the link refused is a drop, counted, and asked again when
+/// `arp.REQUEST_INTERVAL_MS` has passed, as any unanswered one is.
+func unresolved() {
+    var pa = line(0)
+    var pb = line(1000)
+    var a = station(0x0A, ip_a(), &var pa)
+    var b = station(0x0B, ip_b(), &var pb)
+    let to = SocketAddr(addr: ip_b(), port: 7)
+    let l = try! b.tcp_listen_on(Ipv4Addr.unspecified(), 7, 1)
+    let before = a.drops(Drop.TxFull)
+    let id = try! a.tcp_connect_from(5000, to, 0, &var pa)
+    check(a.drops(Drop.TxFull) == before + 1, "the question the link refused is a drop")
+    check(not a.tcp_waiting(), "the segment is not the outbox's: it waits on the address")
+    a.poll(10, &var pa)
+    let asked = pa.refused
+    a.poll(20, &var pa)
+    check(pa.refused == asked, "not asked again before the interval")
+    pa.room = SLOTS
+    a.poll(arp.REQUEST_INTERVAL_MS, &var pa)
+    check(real(&pa) == 1, "asked again when the interval has passed")
+    pump(&var a, &var pa, &var b, &var pb)
+    check((try! a.tcp_status(id)).state == State.Established, "and the segment went with the answer")
+    let _ = try! b.tcp_accept(l)
+}
+
+func main() {
+    alone()
+    model()
+    loopback()
+    unresolved()
+}

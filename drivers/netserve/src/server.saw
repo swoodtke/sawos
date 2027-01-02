@@ -703,7 +703,8 @@ extension Io<M: Shared, L: Link> {
 extension Io<M: Shared, L: Link>: Sink {
     /// Writes `frame` into the next `ToServer` slot of the driver's ring,
     /// which `flush` publishes and rings `Tx` for with the rest. A full ring
-    /// is the stack's drop.
+    /// is refused: the stack keeps a TCP segment until `TxDone` says there is
+    /// room, and drops any other frame.
     func transmit(&var self, frame: &[UInt8]) -> Result<Void, SinkError> {
         if self.lost || frame.len() > SLOT { return SinkError.Full }
         var buf: [UInt8; SLOT] = [0; SLOT]
@@ -1310,8 +1311,9 @@ extension Server<M: Shared, L: Link> {
     // A run of frames settles after each without publishing: what the stack
     // and the core send waits in the driver's ring and is published, with one
     // doorbell, when the run ends. The ring has only so many slots for what
-    // goes out, and a frame it has no slot for is the stack's drop, which TCP
-    // sends again: the stack's own acknowledgments of a run pile up in it the
+    // goes out: a TCP segment it has no slot for waits in the stack until the
+    // driver has taken some (`tx_done_settled`), and any other frame is the
+    // stack's drop. The stack's own acknowledgments of a run pile up in it the
     // same way. Publishing early would not make room, since the driver takes
     // slots on its own turn and not in this one.
 
@@ -1393,6 +1395,23 @@ extension Server<M: Shared, L: Link> {
         self.receive_settled(&var core, &var port, now)
         self.after(now)
         self.settle_sockets(&var core, &var port, now)
+    }
+
+    /// The driver has taken frames from the ring (`TxDone`): the TCP segments
+    /// that waited for a slot go out, and `core` is settled after them.
+    public func tx_done_settled<P: Port>(&var self, core: &var SockCore, port: &var P,
+                                         now: UInt64) {
+        if self.stack.value().tcp_waiting() {
+            self.tx_done(now)
+            self.settle_sockets(&var core, &var port, now)
+        }
+    }
+
+    /// The driver has taken frames from the ring: the TCP segments that waited
+    /// for a slot go out.
+    public func tx_done(&var self, now: UInt64) {
+        self.stack.value().tcp_tx_ready(now, &var self.io)
+        self.after(now)
     }
 
     /// `tick`, with `core` settled after each frame, and after the timers and

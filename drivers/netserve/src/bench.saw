@@ -161,6 +161,8 @@ public struct Bench {
     now: UInt64,
     /// The driver takes no frame from the server's ring while set.
     driver_stopped: Bool,
+    /// The TCP segments with data the driver has taken from the ring.
+    tcp_data_taken: Int,
     /// The peer hears no frame the driver takes while set: each is dropped.
     peer_deaf: Bool,
     /// The peer's TCP echo reads what it received while set.
@@ -249,7 +251,7 @@ extension Bench {
                       dns_answers: true, peer_listener: listener,
                       peer_conns: Vector<ConnId>(), peer_done: Vector<Bool>(), ends: move ends,
                       stores: move stores, ended: move ended, reqs: Vector<Req>(), now: 0,
-                      driver_stopped: false, peer_deaf: false, peer_reads: true,
+                      driver_stopped: false, tcp_data_taken: 0, peer_deaf: false, peer_reads: true,
                       peer_bytes: 0, dns_ports: Vector<UInt16>(), syn_seqs: Vector<UInt32>(),
                       dhcp_xids: Vector<UInt32>(), serving: false)
         if started { b.server.value().start(0) }
@@ -651,6 +653,8 @@ extension Bench {
         }
         if took > 0 {
             let _ = try self.driver.release() catch { SlotRange(first: 0, count: 0) }
+            // The driver's `TxDone`: the slots are free.
+            self.server.value().tx_done(self.now)
             moved = true
         }
         if self.peer_apps() { moved = true }
@@ -683,6 +687,13 @@ extension Bench {
             return
         }
         let proto = frame[23]
+        if proto == 6 {
+            let total = ((frame[16] as Int) << 8) | (frame[17] as Int)
+            let header = ((frame[46] >> 4) as Int) * 4
+            if total > 20 + header {
+                self.tcp_data_taken = self.tcp_data_taken + 1
+            }
+        }
         if proto == 6 && (frame[47] & 0x12) == 0x02 {
             try! self.syn_seqs.push(be32_at(&frame, 38))
         } else if proto == 17 && frame[36] == 0 && frame[37] == 67 {
@@ -747,6 +758,9 @@ extension Bench {
         }
         moved
     }
+
+    /// How many TCP segments with data the driver has taken from the ring.
+    public func tcp_data_frames(&self) -> Int { self.tcp_data_taken }
 
     /// The state of the peer's `k`th connection, in the order it took them
     /// in.

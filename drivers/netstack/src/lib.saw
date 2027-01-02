@@ -332,6 +332,9 @@ public struct Stack {
     private tcp_tally: tcp.TcpCounts,
     /// What the TCP table sent during a call, for the stack to carry down.
     private tcp_out: tcpout.Outbox,
+    /// The link had no room for a TCP segment, which waits in the outbox for
+    /// `tcp_tx_ready` and is not a drop.
+    private tx_blocked: Bool,
     private tcp_isn: isn.KeyedIsn,
 }
 
@@ -372,6 +375,7 @@ extension Stack {
               unreachable: icmp.RateLimit.fresh(), ident: 0,
               tally: Counters.zero(), tcp: tcpconn.Table(tcpconn.MIN_RTO_MS, &sizes),
               tcp_tally: tcp.TcpCounts.zero(), tcp_out: tcpout.Outbox.empty(),
+              tx_blocked: false,
               tcp_isn: isn.KeyedIsn.unkeyed())
     }
 
@@ -929,11 +933,11 @@ extension Stack {
         header.write(&var frame)
         let len = ether.padded(PAYLOAD_AT + payload_bytes)
         if broadcast {
-            return self.transmit(&frame[..len], &var sink)
+            return self.carry(protocol, &frame[..len], &var sink)
         }
         if let mac = self.cache.lookup(hop, now) {
             mac.write(&var frame, 0)
-            return self.transmit(&frame[..len], &var sink)
+            return self.carry(protocol, &frame[..len], &var sink)
         }
         self.queue(hop, &frame[..len], reply, now, &var sink)
     }
@@ -1014,6 +1018,27 @@ extension Stack {
         }
         self.tally.add(Count.FramesSent)
         return
+    }
+
+    /// Hands a TCP segment's `frame` to the device. A refusal is no drop: the
+    /// segment stays with the outbox for `tcp_tx_ready`.
+    func transmit_kept<S: Sink>(&var self, frame: &[UInt8],
+                                sink: &var S) -> Result<Void, SendError> {
+        try sink.transmit(&frame) catch {
+            return SendError.LinkFull
+        }
+        self.tally.add(Count.FramesSent)
+        return
+    }
+
+    /// `transmit` for the frame `send_ipv4` carries: a TCP segment's waits for
+    /// room, any other's refusal is a drop.
+    func carry<S: Sink>(&var self, protocol: ipv4.Protocol, frame: &[UInt8],
+                        sink: &var S) -> Result<Void, SendError> {
+        if protocol == ipv4.Protocol.Tcp {
+            return self.transmit_kept(&frame, &var sink)
+        }
+        self.transmit(&frame, &var sink)
     }
 
     /// Whether `dst` is the stack itself: a loopback address, or the
@@ -1385,17 +1410,30 @@ extension Stack {
     /// it cannot hold stays owed. A segment taken in sends at most the
     /// outbox's and the queue's room, and one consumed sends nothing that is
     /// not bounded by the connections' buffers and windows, which no time
-    /// passing here changes, so the loop ends.
+    /// passing here changes, so the loop ends. While a segment waits for the
+    /// link the loop only takes the looped segments in, and the connections
+    /// are not asked again: what they owe for the wire waits for
+    /// `tcp_tx_ready`, and a looped segment's answers ask for the rest.
     func flush_tcp<S: Sink>(&var self, now: UInt64, sink: &var S) {
         self.tcp.hold_ended()
         var owed = false
+        self.tx_blocked = false
         while {
-            if self.send_tcp(now, &var sink) {
+            // A segment the link has no room for stays in the outbox, and a
+            // pass that meets one does not ask the link again.
+            if not self.tx_blocked && self.send_tcp(now, &var sink) {
                 owed = true
             }
             if self.tcp_out.loop_len() != 0 {
                 self.take_looped(now)
                 continue
+            }
+            if self.tx_blocked {
+                // What the connections owe for the wire stays owed until
+                // `tcp_tx_ready`. Loopback needs no more than it has: each
+                // segment taken in answers by acknowledgements, which ask the
+                // sender for more.
+                break
             }
             if not owed {
                 break
@@ -1432,8 +1470,10 @@ extension Stack {
 
     /// Sends each segment in the outbox as an IPv4 datagram and empties it.
     /// Answers whether the outbox refused a segment since it was last
-    /// emptied. A segment that cannot go was counted by its reason, and the
-    /// connection's timer sends it again. A reset and a SYN,ACK are replies
+    /// emptied. A segment the link has no room for stays, with those after it
+    /// (`tx_blocked`), and then the answer is false; one that cannot go for
+    /// another reason was counted by it, and the connection's timer sends it
+    /// again. A reset and a SYN,ACK are replies
     /// (`Outbox.is_reply`): each answers a source that may be forged, so they
     /// may hold only the replies' share of the frames waiting on an address
     /// (`arp.REPLY_FRAMES`).
@@ -1443,11 +1483,36 @@ extension Stack {
         while i < self.tcp_out.len() {
             let n = self.tcp_out.copy_out(i, &var frame, PAYLOAD_AT)
             let reply = self.tcp_out.is_reply(i)
-            let _ = self.send_ipv4(&var frame, self.tcp_out.dst(i),
-                                   ipv4.Protocol.Tcp, n, reply, now, &var sink)
+            let sent = self.send_ipv4(&var frame, self.tcp_out.dst(i),
+                                      ipv4.Protocol.Tcp, n, reply, now, &var sink)
+            let full = match sent {
+                case Err(LinkFull) -> true,
+                case _ -> false,
+            }
+            if full {
+                // No room on the link: this segment and the ones after it
+                // stay, in order, for `tcp_tx_ready`.
+                self.tx_blocked = true
+                self.tcp_out.keep_from(i)
+                return false
+            }
             i = i + 1
         }
         self.tcp_out.empty_out()
+    }
+
+    /// Whether a TCP segment waits for the link to have room.
+    public func tcp_waiting(&self) -> Bool {
+        self.tx_blocked
+    }
+
+    /// The link has room again: sends the TCP segments that waited for it, and
+    /// then what the connections owe. Nothing else need happen for them to
+    /// go: the link's own word that it has room is enough.
+    public func tcp_tx_ready<S: Sink>(&var self, now: UInt64, sink: &var S) {
+        if self.tx_blocked {
+            self.flush_tcp(now, &var sink)
+        }
     }
 }
 
