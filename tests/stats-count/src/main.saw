@@ -1,0 +1,188 @@
+// The count of threads in a process's row of the stats page, at the level the
+// image states (`rows` and `threads` both keep it).
+//
+//   SOS statscount: root has one thread
+//   SOS statscount: threads that are made and not started are not counted
+//   SOS statscount: threads that are started are, and those that exit are not
+//   SOS statscount: a process that is not started has none
+//   SOS statscount: a process that is started has its first thread counted
+//   SOS statscount: a process that is killed says none, whatever its thread did
+//   SOS statscount: done
+//
+// Each count is read off the row by the page's rule, and each wait is for a
+// value the page itself shows or a word the threads write, never for a time.
+
+import sos.{System, Process, Memory, Pool, Thread, SosStatus, SystemRight, StatsRegion,
+            sos_thread_id, sos_thread_wake, sos_park}
+
+static EXIT_OK: UInt = 0
+static EXIT_FAILED: UInt = 1
+
+/// A status no arm of this case can produce honestly.
+static BUG: SosStatus = SosStatus.Revoked
+
+static TAG_BOOT: UInt = 61
+
+static CHILD_SYSTEM: UInt32 = (SystemRight.Debug | SystemRight.ProcessSelf
+                               | SystemRight.Transfer)
+
+static REGION_LEN: UInt = 0x4_0000
+
+static STACK_WORDS: Int = 1024
+unsafe static var STACK_A: [UInt; STACK_WORDS] = [0; STACK_WORDS]
+unsafe static var STACK_B: [UInt; STACK_WORDS] = [0; STACK_WORDS]
+
+/// The ids the two threads say they have.
+static A_ID: Atomic<UInt> = Atomic(0)
+static B_ID: Atomic<UInt> = Atomic(0)
+
+func park_a(_arg: UInt) unsafe sync -> UInt {
+    A_ID.store(sos_thread_id())
+    let _ = sos_park()
+    0
+}
+
+func park_b(_arg: UInt) unsafe sync -> UInt {
+    B_ID.store(sos_thread_id())
+    let _ = sos_park()
+    0
+}
+
+func top_a() unsafe -> UInt {
+    (((&var STACK_A) as UnsafePointer<UInt>) as UInt) + (STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
+}
+
+func top_b() unsafe -> UInt {
+    (((&var STACK_B) as UnsafePointer<UInt>) as UInt) + (STACK_WORDS as UInt) * (sizeof<UInt>() as UInt)
+}
+
+func memory(proc: &Process) -> Result<Memory, SosStatus> {
+    var rec = try proc.boot_handle_next()
+    guard let m = rec.take_memory() else { return BUG }
+    return move m
+}
+
+/// The index of the row of the process `pid`.
+func row_of(region: &StatsRegion, pid: UInt64) -> Result<Int, SosStatus> {
+    var i = 0
+    while i < region.row_count() {
+        let row = try region.page_row(i)
+        if row.pid == pid && row.life != 0 {
+            return i
+        }
+        i = i + 1
+    }
+    return BUG
+}
+
+func count_of(region: &StatsRegion, at: Int) -> Result<UInt32, SosStatus> {
+    let row = try region.page_row(at)
+    return row.threads
+}
+
+/// Yield until row `at` counts `want` threads.
+func until_count(me: &Thread, region: &StatsRegion, at: Int, want: UInt32) -> Result<Void, SosStatus> {
+    while (try count_of(&region, at)) != want {
+        try me.yield_now()
+    }
+    return
+}
+
+/// Root's own threads: one, two more made and not started, started, ended.
+func own_threads(system: &System, proc: &Process, region: &StatsRegion) unsafe -> Result<Void, SosStatus> {
+    let me = try proc.thread_self()
+    let at = try row_of(&region, 1)
+    if (try count_of(&region, at)) != 1 {
+        return BUG
+    }
+    try system.debug_print("SOS statscount: root has one thread\n")
+    let a = try proc.thread_create(run: park_a, arg: 0, stack_top: top_a())
+    let b = try proc.thread_create(run: park_b, arg: 0, stack_top: top_b())
+    if (try count_of(&region, at)) != 1 {
+        return BUG
+    }
+    try system.debug_print("SOS statscount: threads that are made and not started are not counted\n")
+    try a.start(core: 0)
+    try b.start(core: 0)
+    while A_ID.load() == 0 || B_ID.load() == 0 {
+        try me.yield_now()
+    }
+    if (try count_of(&region, at)) != 3 {
+        return BUG
+    }
+    let _ = sos_thread_wake(A_ID.load())
+    let _ = try a.join()
+    if (try count_of(&region, at)) != 2 {
+        return BUG
+    }
+    let _ = sos_thread_wake(B_ID.load())
+    let _ = try b.join()
+    if (try count_of(&region, at)) != 1 {
+        return BUG
+    }
+    try system.debug_print("SOS statscount: threads that are started are, and those that exit are not\n")
+    return
+}
+
+/// A child that spins: none before it starts, its first thread once it does,
+/// none once it is killed.
+func child_threads(system: &System, proc: &Process, region: &StatsRegion,
+                   img: &Memory, dst: &Memory) -> Result<Void, SosStatus> {
+    let me = try proc.thread_self()
+    let child = try system.process_create(image: &img, memory: &dst)
+    try child.cores(0b10, 1)
+    let sib = try system.mint(rights: CHILD_SYSTEM)
+    try child.give(system: move sib, tag: TAG_BOOT) catch {
+        let (why, back) = move error
+        let _ = move back
+        return why
+    }
+    let pid = (try child.stats()).pid
+    let at = try row_of(&region, pid)
+    if (try count_of(&region, at)) != 0 {
+        return BUG
+    }
+    try system.debug_print("SOS statscount: a process that is not started has none\n")
+    try child.start(boot_tag: TAG_BOOT)
+    try until_count(&me, &region, at, 1)
+    try system.debug_print("SOS statscount: a process that is started has its first thread counted\n")
+    try child.kill(1)
+    while (try region.page_row(at)).life != 2 {
+        try me.yield_now()
+    }
+    let dead = try region.page_row(at)
+    if dead.threads != 0 || dead.pid != pid {
+        return BUG
+    }
+    try system.debug_print("SOS statscount: a process that is killed says none, whatever its thread did\n")
+    return
+}
+
+func run(system: &System, proc: &Process) -> Result<Void, SosStatus> {
+    let img = try memory(&proc)
+    var dests_rec = try proc.boot_handle_next()
+    guard let dests = dests_rec.take_pool() else { return BUG }
+    let dst = try dests.allocate(len: REGION_LEN)
+    let region = try system.stats_region_map()
+    try own_threads(&system, &proc, &region)
+    try child_threads(&system, &proc, &region, &img, &dst)
+    return
+}
+
+@export("_start")
+func _start(boot_handle: UInt) {
+    let system = System(boot_handle: boot_handle)
+    let proc = try system.process_self() catch {
+        let _ = system.debug_print("SOS statscount: no process handle\n")
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    try run(&system, &proc) catch {
+        print("SOS statscount: refused: {}\n", error)
+        let _ = system.shutdown(EXIT_FAILED)
+        return
+    }
+    let _ = system.debug_print("SOS statscount: done\n")
+    let _ = proc.exit(EXIT_OK)
+    let _ = system.shutdown(EXIT_FAILED)
+}

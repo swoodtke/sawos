@@ -2847,6 +2847,14 @@ another process's counters. Three things about the region:
   again, a bounded number of times, after which `System.stats_region_map`'s
   `StatsRegion.row` answers `WouldBlock`. So a reader never pairs one owner's
   pid with another's counts, and never reads a counter that fell.
+- **A process row's `threads` is the threads it has started and not ended.**
+  It rises by one where a thread starts (a thread made and not started is not
+  counted) and falls by one where a thread exits, each a single store of the
+  kernel under its lock, on any core, and not under `seq`: like a counter it is
+  taken as of some moment of the reader's copy. The row opens with 0 at the
+  process's create, before any of its threads starts, and a process that has
+  ended says 0 whatever its threads were doing, written with its `status` and
+  `life`. A process body past the published rows has no count.
 - **`rows` is a capacity, not a census.** There is a row for every body the
   build can hand out, not for every record. A row for an unoccupied body reads
   whatever its last occupant left until a create zeroes it; its `life` says

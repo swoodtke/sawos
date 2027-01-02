@@ -51,7 +51,7 @@ import sosstatspage.{VERSION, HEADER_BYTES, HEADER_VERSION, HEADER_HEADER_BYTES,
                      ENTRY_OFFSET, KIND_CORES, KIND_PROCESSES, KIND_THREADS,
                      CORE_ROW_BYTES, THREAD_ROW_BYTES, PROCESS_ROW_BYTES,
                      ROW_SYSCALLS, ROW_INTERRUPTS, ROW_FAULTS, ROW_PID,
-                     ROW_PINNED, ROW_MAPPED, ROW_SEQ, ROW_LIFE, ROW_STATUS,
+                     ROW_PINNED, ROW_MAPPED, ROW_THREADS, ROW_SEQ, ROW_LIFE, ROW_STATUS,
                      ROW_STARTED, ROW_LABEL, HEADER_COUNTER_HZ, get32, get64,
                      row_begin, row_end, bump_low, bump_split, store_counter,
                      put32, put64}
@@ -461,6 +461,54 @@ public(package) func stats_mapped_lower(row: BodyIndex, bytes: UInt) unsafe {
     put_level(at, STATS_STORAGE[at] - (bytes as UInt64))
 }
 
+/// A thread of the process in `row` starts (its first, or one made later): the
+/// row's `threads` rises by one. The count is the threads started and not yet
+/// ended: one aligned 32-bit store of a value the kernel computed under its
+/// lock, which a reader that copies the row between two looks at `seq` takes as
+/// of any moment of the copy, as it takes the counters. It is not under `seq`
+/// because it never changes which process the row describes. The row was opened
+/// (`stats_open`) when the process was created, before any of its threads
+/// starts, and a body past the published rows has no count.
+public(package) func stats_threads_raise(row: BodyIndex) unsafe {
+    if not STATS_ON {
+        return
+    }
+    if not row_ok(row) {
+        fatal_kernel("a thread started in a process body with no stats row",
+                     row as UInt)
+        return
+    }
+    if row >= STATS_ROWS {
+        return
+    }
+    let at = word_at(column_at(stats_first(), row, 0)) + ROW_THREADS
+    put32(at, get32(at) + 1)
+}
+
+/// A thread of the process in `row` exits: the row's `threads` falls by one. A
+/// fall past zero is the kernel disagreeing with itself. A process that ends
+/// with threads that never exited has the count put to zero by `stats_end`.
+public(package) func stats_threads_lower(row: BodyIndex) unsafe {
+    if not STATS_ON {
+        return
+    }
+    if not row_ok(row) {
+        fatal_kernel("a thread exited in a process body with no stats row",
+                     row as UInt)
+        return
+    }
+    if row >= STATS_ROWS {
+        return
+    }
+    let at = word_at(column_at(stats_first(), row, 0)) + ROW_THREADS
+    let count = get32(at)
+    if count == 0 {
+        fatal_kernel("a thread exited from a process with none counted", row as UInt)
+        return
+    }
+    put32(at, count - 1)
+}
+
 /// The process `pid` in `row` ends with `status` (the spec's status word),
 /// which is written with the row's `life` (ended) under its `seq`. The
 /// teardown calls it while the body is still the process's: a row that names
@@ -493,6 +541,7 @@ public(package) func stats_end(row: BodyIndex, pid: UInt64, status: UInt32,
     let seq = base + ROW_SEQ
     row_begin(seq)
     put32(base + ROW_STATUS, status)
+    put32(base + ROW_THREADS, 0)
     put32(seq + (ROW_LIFE - ROW_SEQ), 2)
     row_end(seq)
 }
