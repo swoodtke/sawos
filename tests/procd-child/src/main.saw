@@ -95,7 +95,7 @@ import sos.{AttachMode, BootHandle, BootHandleKind, BootSet, MapAccess, MemoryRi
             SystemRight, PIPE_BODY_BYTES}
 import procproto.{FD_ROOM, FLAG_EXEC, PROCS_MAX, ProcOp, SPAWN_PENDING_MAX, WAITS_HELD_MAX, ProcRequest, RECORD_EXEC, RECORD_FOREGROUND, SignalMessage, status_exited,
                   TAG_NAMESPACE, TAG_PIPED,
-                  TAG_POOL, TAG_PROC, TAG_RECORD, TAG_SIGNALS, fd_tag, read_record}
+                  TAG_POOL, TAG_PROC, TAG_RECORD, TAG_SIGNALS, fd_tag, read_record, TtyAnswer, TtyKind}
 import hogkit
 import nsproto.{Request}
 import procdkit
@@ -668,6 +668,22 @@ func mode_front(facts: &Facts, fd: &PipeInlet?) -> Int {
     EXIT_OK
 }
 
+/// Asks as the terminal's server does whether a process may read the terminal,
+/// naming this one by the kernel's pid, which is what that server has. This one
+/// is in a group of its own and the first program's is in front, so `procd`
+/// refuses it the read; one that `procd` does not know is allowed.
+@inline(never)
+func mode_reader(set: &var BootSet, fd: &PipeInlet?) -> Int {
+    guard var proc_rec = set.take(TAG_PROC) else { return EXIT_FAILED }
+    guard let proc = proc_rec.take_inlet() else { return EXIT_FAILED }
+    let me = try sosmain.context().process().pid() catch { return EXIT_FAILED }
+    let a = procdkit.ask(&proc, &ProcRequest.TtyCheck(Int.from(truncating: me), 1, TtyKind.Read, 0),
+                         ProcOp.TtyCheck)
+    procdkit.check(&fd, a.errno == 0 && a.status == (TtyAnswer.Refused as UInt32),
+                   "child: procd knows it by the kernel's pid, and refuses it a read from the background")
+    EXIT_OK
+}
+
 /// The signals `count`'s variants hand to `procd`: `SIGHUP`, whose default ends
 /// the process, and the three stops, which `procd` takes as it takes its own.
 static SIGHUP_BIT: UInt64 = 1 << 0
@@ -1227,6 +1243,9 @@ func main() unsafe -> Int {
     }
     if facts.mode.equals("execdone") || facts.mode.equals("execd") {
         return mode_execd(&facts, &var set, &fd)
+    }
+    if facts.mode.equals("reader") {
+        return mode_reader(&var set, &fd)
     }
     if facts.mode.equals("front") {
         return mode_front(&facts, &fd)
